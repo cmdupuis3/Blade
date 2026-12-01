@@ -3100,7 +3100,7 @@ let dev = reduce(back - T, (+), axes = 2)
                 let decisions = Blade.Effects.Decisions.drain ()
                 check "rank-2 stream: plan records the tile group_by and the elementwise consumers"
                     ((decisions |> List.filter (fun d -> d.Rule = "segment-streaming" && d.Outcome = Blade.Effects.Applied) |> List.length) >= 3)
-                    (sprintf "%A" (decisions |> List.map (fun d -> d.Subject)))
+                    (sprintf "%A" (decisions |> List.map _.Subject))
                 let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_segments_rank2"
                 check "rank-2 stream: tile windows and row bands, no whole-array buffer"
                     (cppCode.Contains "per-tile STREAMED windows" && cppCode.Contains "elementwise over segments" && not (cppCode.Contains "T_flat = new")) ""

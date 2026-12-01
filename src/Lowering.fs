@@ -634,7 +634,7 @@ let isZeroLevelWholeArrayApply (info: TypedApplyInfo) (loweredKernel: IRExpr) : 
     // consumes it whole (a generic `T^2` operand of a rank-1 row kernel --
     // sql-group-by/054's `rowdots` -- is a row map, not a call)
     && info.ArrayTypes.Length = info.Arrays.Length
-    && List.forall2 (fun (at: IRArrayTypeG<IRExpr>) (k: int) -> k > 0 && (at.IndexTypes |> List.sumBy (fun ix -> ix.Rank)) = k)
+    && List.forall2 (fun (at: IRArrayTypeG<IRExpr>) (k: int) -> k > 0 && (at.IndexTypes |> List.sumBy _.Rank) = k)
            info.ArrayTypes info.KernelInputRanks
     && not info.IsCoIteration
     && not info.HasReynolds
@@ -661,6 +661,8 @@ let rec private lowerUnwrapI32Literal (e: IRExpr) =
     | _ -> e
 /// Lower a TypedExpr to IRExpr
 let rec lowerTypedExpr (env: TypedLowerEnv) (texpr: TypedExpr) : IRExpr =
+    // TAILCALLS-OFF: grows with the depth of nested expressions; guarded by StackGuard.
+    StackGuard.check "lowering" texpr.Span
     if isUnseededSeed texpr then lowerUnseededSeed env texpr else
     match texpr.Kind with
     | TExprLit lit ->
@@ -2460,7 +2462,7 @@ let tryProviderWrite (env: TypedLowerEnv) (typeDefs: IRTypeDef list) (binding: T
                   // across slots is the writers' question, not this one's.
                   let repeatedTags =
                       arrTy.IndexTypes
-                      |> List.choose (fun idx -> idx.Tag)
+                      |> List.choose _.Tag
                       |> List.countBy id
                       |> List.choose (fun (t, n) -> if n > 1 then Some t else None)
                       |> Set.ofList
@@ -3065,7 +3067,7 @@ let private refuseUncountableStorage (modules: IRModule list) : unit =
 /// lambda(x) -> x)` called on a complex array) is fixed only by the instance.
 /// Checked once every instance is concrete, the same BL3033 the checker gives.
 let private refuseUnorderableSortKeys (modules: IRModule list) : unit =
-    let funcs = modules |> List.collect (fun m -> m.Functions) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+    let funcs = modules |> List.collect _.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let unorderable (t: IRType) =
         match stripUnits t with
         | IRTScalar (ETComplex64 | ETComplex128) | IRTTuple _ | ArrayElem _ -> true
@@ -3085,8 +3087,8 @@ let private refuseUnorderableSortKeys (modules: IRModule list) : unit =
                  | None ->
                      match letValues.TryGetValue kid with
                      | true, v when not (seen.Contains kid) -> callableRet (seen.Add kid) v
-                     | _ -> resolveCallable k |> Option.map (fun c -> c.RetType))
-            | _ -> resolveCallable k |> Option.map (fun c -> c.RetType)
+                     | _ -> resolveCallable k |> Option.map _.RetType)
+            | _ -> resolveCallable k |> Option.map _.RetType
         iterIRExpr (fun n ->
             match n with
             | IRSort (_, key) ->
@@ -3170,7 +3172,7 @@ let private forceEffectfulModuleLets (programFuncs: IRCallable list) (m: IRModul
 /// (Optimize.exprMayWriteWith / callableWriteSummaryWith).
 let private programWriteContext (modules: IRModule list) =
     let funcs =
-        modules |> List.collect (fun m -> m.Functions) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+        modules |> List.collect _.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     // Every let-bound value in the program (ids are unique per program): a leg
     // that NAMES a deferred computation, an alias of one, or an alias of a
     // callable resolves through it.
@@ -3251,8 +3253,8 @@ let private programWriteContext (modules: IRModule list) =
 /// per-module pass; a no-op in the reproducible build, where every fold is
 /// strict. Returns the program and the (twin id, origin id) pairs.
 let reproFoldUsesProgram (irModules: IRModule list) (builder: IRBuilder) : IRModule list * (IRId * IRId) list =
-    let allFuncs = irModules |> List.collect (fun m -> m.Functions)
-    if Blade.Toolchain.fpReproEnabled () || not (allFuncs |> List.exists (fun f -> f.IsRepro)) then irModules, []
+    let allFuncs = irModules |> List.collect _.Functions
+    if Blade.Toolchain.fpReproEnabled () || not (allFuncs |> List.exists _.IsRepro) then irModules, []
     else
     let funcs = allFuncs |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let twins = System.Collections.Generic.Dictionary<IRId, IRCallable>()   // origin id -> its repro twin
@@ -3314,7 +3316,7 @@ let reproFoldUsesProgram (irModules: IRModule list) (builder: IRBuilder) : IRMod
 /// the twin's emitted name gets its origin's recorded span.
 let copyTwinDeclSpans (program: IRProgram) (pairs: (IRId * IRId) list) : unit =
     if not pairs.IsEmpty then
-        let byId = program.Modules |> List.collect (fun m -> m.Functions) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+        let byId = program.Modules |> List.collect _.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
         for (tid, oid) in pairs do
             match Map.tryFind tid byId, Map.tryFind oid byId with
             | Some t, Some o ->
@@ -3330,8 +3332,8 @@ let copyTwinDeclSpans (program: IRProgram) (pairs: (IRId * IRId) list) : unit =
 /// Mint order: a source is never a callable minted later.
 let copyHoistDeclSpans (program: IRProgram) (pairs: (IRId * Optimize.HoistDeclSource) list) : unit =
     if not pairs.IsEmpty then
-        let fns = program.Modules |> List.collect (fun m -> m.Functions) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
-        let bs = program.Modules |> List.collect (fun m -> m.Bindings) |> List.map (fun b -> (b.Id, b)) |> Map.ofList
+        let fns = program.Modules |> List.collect _.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+        let bs = program.Modules |> List.collect _.Bindings |> List.map (fun b -> (b.Id, b)) |> Map.ofList
         for (mid, src) in pairs do
             match Map.tryFind mid fns with
             | Some m ->
@@ -3422,7 +3424,7 @@ let deferredExtentSourceOf (values: System.Collections.Generic.Dictionary<IRId, 
         match shapeOf a, shapeOf b with
         | Some x, Some y ->
             x.IndexTypes.Length = y.IndexTypes.Length
-            && (x.IndexTypes |> List.sumBy (fun ix -> ix.Rank)) = (y.IndexTypes |> List.sumBy (fun ix -> ix.Rank))
+            && (x.IndexTypes |> List.sumBy _.Rank) = (y.IndexTypes |> List.sumBy _.Rank)
             && x.IndexTypes |> List.forall (fun ix -> ix.Symmetry = SymNone)
         | _ -> false
     let rec source (seen: Set<IRId>) (e: IRExpr) : IRExpr option =
@@ -3595,7 +3597,7 @@ let private refuseWritingJoinLegs (modules: IRModule list) : unit =
     // A destructuring `let (a, b) = <join>` binds a hidden tuple whose name has
     // no surface span: locate it at the first name the pattern binds.
     let projSpans =
-        modules |> List.collect (fun m -> m.Bindings)
+        modules |> List.collect _.Bindings
         |> List.choose (fun b ->
             match b.Value with
             | ProjOfNamed (src, _, _, _) -> Some (src, b.Name)
@@ -3643,7 +3645,7 @@ let private refuseWritingJoinLegs (modules: IRModule list) : unit =
     // resolve to a callable, and the worst of them stands in for the callback.
     // An argument that does not resolve leaves the callback unresolved, which
     // a parallel body may not have (UnknownIsWrite: proof required).
-    let allFuncs = modules |> List.collect (fun m -> m.Functions)
+    let allFuncs = modules |> List.collect _.Functions
     // ONE shared collector (Optimize.callbackTable): the least fixpoint of the
     // function values every callback parameter and alias may hold -- module
     // bindings keep their identity, indirect calls feed every target, and
@@ -3664,7 +3666,7 @@ let private refuseWritingJoinLegs (modules: IRModule list) : unit =
                 | _ -> None)
             UnknownIsWrite = true }
     let users =
-        modules |> List.collect (fun m -> m.Bindings)
+        modules |> List.collect _.Bindings
         |> List.map (fun b -> (b, collectVarRefsIR b.Value))
     for m in modules do
         for f in m.Functions do
@@ -3699,7 +3701,7 @@ let private refuseWritingJoinLegs (modules: IRModule list) : unit =
 /// a parameter) and this one neither binds it nor receives it as a parameter
 /// or a capture; a capture bound nowhere known is not judged.
 let private refuseForeignKernelCaptures (modules: IRModule list) : unit =
-    let funcs = modules |> List.collect (fun m -> m.Functions)
+    let funcs = modules |> List.collect _.Functions
     // THIS program's callables, through let aliases (programWriteContext's
     // resolver; never the ambient analysis context, which a fresh process
     // leaves empty and a previous compilation leaves stale -- Codex diff review)
@@ -3716,8 +3718,8 @@ let private refuseForeignKernelCaptures (modules: IRModule list) : unit =
             | _ -> ()) f.Body
     for f in funcs do
         let received =
-            Set.union (f.Params |> List.map (fun p -> p.VarId) |> Set.ofList)
-                      (f.Captures |> List.map (fun c -> c.Id) |> Set.ofList)
+            Set.union (f.Params |> List.map _.VarId |> Set.ofList)
+                      (f.Captures |> List.map _.Id |> Set.ofList)
         iterIRExpr (fun n ->
             match n with
             | IRApplyCombinator info ->
@@ -4114,7 +4116,7 @@ let private acCodeOf (lossyNum: bool) = if lossyNum then "BL3020" else "BL3001"
 let rec private acKernelSig (rb: ArgConvBody) (k: IRExpr) : (string list * IRType list * IRType * IRExpr option * string) option =
     match acCalleeOf rb.Ac rb.LetValues k with
     | Some c when acIsSection c -> None
-    | Some c -> Some (c.Params |> List.map (fun p -> p.Name), c.Params |> List.map (fun p -> p.Type), c.RetType, Some c.Body, acCalleeName (Some c) k)
+    | Some c -> Some (c.Params |> List.map _.Name, c.Params |> List.map _.Type, c.RetType, Some c.Body, acCalleeName (Some c) k)
     | None ->
         match k with
         // a COMPOSED kernel ( <$> (L <@> g) is L <@> (g then f)):
@@ -4576,26 +4578,26 @@ let private refuseArgumentConversions (modules: IRModule list) : unit =
     let (funcs, programLets, _, _, resolve, _) = programWriteContext modules
     let structFields =
         modules
-        |> List.collect (fun m -> m.Types)
+        |> List.collect _.Types
         |> List.choose (fun td -> match td with IRTDStruct (n, fs) -> Some (n, fs) | _ -> None)
         |> Map.ofList
     // A named type is a CLASS of its own only when it is a struct or a sum type;
     // an alias is its target; anything else (an index or EnumIdx name) is open.
-    let typeDefs = modules |> List.collect (fun m -> m.Types)
+    let typeDefs = modules |> List.collect _.Types
     // An INTEGER `let static` name (a module binding the static desugar marks
     // IsConst) adapts its width like the literal it folds to (formalism 2.4),
     // at any depth of a tuple argument; a FLOAT static is a constant of its
     // own width and is judged like any value.
     let constIntIds =
         modules
-        |> List.collect (fun m -> m.Bindings)
+        |> List.collect _.Bindings
         |> List.filter (fun b ->
             b.IsConst && not b.IsMutable
             && (match stripUnits b.Type with
                 | IRTScalar (ETInt32 | ETInt64) -> true
                 | IRTIdxTagged (inner, _) -> (match stripUnits inner with IRTScalar (ETInt32 | ETInt64) -> true | _ -> false)
                 | _ -> false))
-        |> List.map (fun b -> b.Id)
+        |> List.map _.Id
         |> Set.ofList
     // THE NARROWING PROOF. An Int64 argument handed to an Int32 parameter is
     // refused unless it is STATICALLY PROVEN to fit Int32 (the user's decision
@@ -4738,7 +4740,7 @@ let private mutParamPositionsOf
                 (match Map.tryFind id origins with
                  | Some o when not (seen.Contains o)
                                && (match Map.tryFind o funcs with
-                                   | Some oc -> (oc.Params |> List.map (fun p -> p.Name)) = (c.Params |> List.map (fun p -> p.Name))
+                                   | Some oc -> (oc.Params |> List.map _.Name) = (c.Params |> List.map _.Name)
                                    | None -> true) -> viaOrigin (seen.Add id) o
                  | _ -> [])
             | l -> l
@@ -4818,7 +4820,7 @@ let private maCalleeReadsT (ma: MutArgRule) (c: IRCallable) : Set<IRId> * bool =
                 // the body AND the expressions its types carry (a range
                 // bound, a parameter's extent: G250 / Codex probe C)
                 let roots = maRootsWithExtents g.Body (g.Params |> List.map (fun p -> IRVar (p.VarId, p.Type)))
-                for r in Set.union (roots |> List.map collectVarRefsIR |> Set.unionMany) (g.Captures |> List.map (fun ci -> ci.Id) |> Set.ofList) do
+                for r in Set.union (roots |> List.map collectVarRefsIR |> Set.unionMany) (g.Captures |> List.map _.Id |> Set.ofList) do
                     if ma.ModuleIds.Contains r then acc.Add r |> ignore
                 // a captured LOCAL (G240 (4)) is a read of it by name
                 for ci in g.Captures do
@@ -4830,8 +4832,8 @@ let private maCalleeReadsT (ma: MutArgRule) (c: IRCallable) : Set<IRId> * bool =
                 // kernel, a sort key, a callable argument: Codex diff
                 // review round 3), except the value of a `let` that only
                 // BINDS a callable (`let unused = read_a`: round 2)
-                let ownParams = g.Params |> List.map (fun p -> p.Name) |> Set.ofList
-                let ownParamIds = g.Params |> List.map (fun p -> p.VarId) |> Set.ofList
+                let ownParams = g.Params |> List.map _.Name |> Set.ofList
+                let ownParamIds = g.Params |> List.map _.VarId |> Set.ofList
                 let rec walk (e: IRExpr) =
                     match e with
                     // (binding a function value, resolved or not, runs nothing)
@@ -4925,7 +4927,7 @@ let rec private maReadStorageFrom (ma: MutArgRule) (visited: System.Collections.
             let viaCallables =
                 refs |> Set.toList |> List.collect (fun r ->
                     match Map.tryFind r ma.Funcs with
-                    | Some c -> (c.Captures |> List.map (fun ci -> ci.Id)) @ Set.toList (maCalleeReads ma c)
+                    | Some c -> (c.Captures |> List.map _.Id) @ Set.toList (maCalleeReads ma c)
                     | None -> [])
             // a kernel of the map applying an untraceable function
             // value: unknown reads (fail closed)
@@ -5081,21 +5083,21 @@ let private maScanValueUses (ma: MutArgRule) (span: Blade.Ast.Span) (owner: IRCa
         | IRLet (_, (IRVar _ as v), b) when maIsMutCallable ma v -> scanV b
         | IRApplyCombinator info ->
             let kc = ma.Resolve info.Kernel
-            let kId = kc |> Option.map (fun c -> c.Id)
+            let kId = kc |> Option.map _.Id
             // the canonical loop's kernel: the judged kernel itself, or the
             // callable an ETA wrapper kernel calls directly
             let etaTarget =
                 kc |> Option.bind (fun c ->
                     let rec peel (x: IRExpr) = match x with IRLet (_, _, b) -> peel b | IRCompute y -> peel y | x -> x
                     match peel c.Body with
-                    | IRApp (f, _, _) -> ma.Resolve f |> Option.map (fun g -> g.Id)
+                    | IRApp (f, _, _) -> ma.Resolve f |> Option.map _.Id
                     | _ -> None)
             for ch in childrenOf e do
                 if obj.ReferenceEquals(ch, info.Kernel) && kId.IsSome then ()
                 elif obj.ReferenceEquals(ch, info.Loop) then
                     match info.Loop with
                     | IRObjectFor oi when kId.IsSome
-                                          && (let lk = ma.Resolve oi.Kernel |> Option.map (fun c -> c.Id)
+                                          && (let lk = ma.Resolve oi.Kernel |> Option.map _.Id
                                               lk = kId || (lk.IsSome && lk = etaTarget)) ->
                         for ch2 in childrenOf info.Loop do
                             if not (obj.ReferenceEquals(ch2, oi.Kernel)) then scanV ch2
@@ -5107,7 +5109,7 @@ let private maScanValueUses (ma: MutArgRule) (span: Blade.Ast.Span) (owner: IRCa
                     | IRVar _ when kId.IsSome
                                    && (match maCompositionOf ma Set.empty info.Loop with
                                        | Some (IRObjectFor oi) ->
-                                           let lk = ma.Resolve oi.Kernel |> Option.map (fun c -> c.Id)
+                                           let lk = ma.Resolve oi.Kernel |> Option.map _.Id
                                            lk = kId || (lk.IsSome && lk = etaTarget)
                                            || (let t = maForwardTarget ma oi.Kernel in t.IsSome && t = maForwardTarget ma info.Kernel)
                                        | _ -> false) -> ()
@@ -5270,7 +5272,7 @@ let private refuseAliasedMutArgumentsWith
         (exprHoldsStorage: IRExpr -> bool)
         (paramCands: IRExpr -> IRCallable list option)
         (sites: (Blade.Ast.Span * IRCallable option * IRExpr) list) : unit =
-    let moduleIds = allBindings |> List.map (fun b -> b.Id) |> Set.ofList
+    let moduleIds = allBindings |> List.map _.Id |> Set.ofList
     let bindingById = allBindings |> List.map (fun b -> (b.Id, b)) |> Map.ofList
     // the module bindings a callable reads by name, through the callables it
     // names (calls, kernels, captures) -- transitively
@@ -5560,7 +5562,7 @@ let private swFnValueCandidates (w: StorageWalk) (owner: IRCallable option) (f: 
     match swParamOfHead w owner f with
     | Some (c, k) ->
         (match swParamCandidatesFrom w Set.empty c k with
-         | Some cs -> cs |> List.distinctBy (fun g -> g.Id) |> List.filter fits
+         | Some cs -> cs |> List.distinctBy _.Id |> List.filter fits
          | None -> fallback ())
     | None -> fallback ()
 // `let a = Z` that every lane deep-copies: an ASSIGNABLE let (a block /
@@ -5796,7 +5798,7 @@ let rec private swStorageAt (w: StorageWalk) (seen: System.Collections.Generic.H
         | IRTupleDecons t -> all [ t ]
         // a match VALUE: every case body along the path, as an if's
         // arms (Codex review of W4B-A, finding 2: it used to be "fresh")
-        | IRMatch (_, cases) -> allAt path (cases |> List.map (fun c -> c.Body))
+        | IRMatch (_, cases) -> allAt path (cases |> List.map _.Body)
         // forms that may hand back (a view of) an operand's storage and
         // have no proved fresh-copy emission in every lane (residual
         // view nodes, pack projections): their operands, conservatively
@@ -6235,7 +6237,7 @@ let rec private writeRulesStagesOfLocal (e: IRExpr) : IRExpr list =
     | _ -> []
 let private writeRulesParamNamesOf (owner: IRCallable option) =
     match owner with
-    | Some c -> c.Params |> List.map (fun p -> p.Name) |> Set.ofList
+    | Some c -> c.Params |> List.map _.Name |> Set.ofList
     | None -> Set.empty
 // THE WRITE FIXPOINT: every site, until no judged or written binder is added.
 let private wjRunFixpoint (wj: WriteJudgment) (sites: (Blade.Ast.Span * IRCallable option * IRExpr) list) =
@@ -6906,7 +6908,7 @@ let private judgeBorrowsTables (part: string -> unit) (splices: SpliceTable) (pr
     part "setup: mentions: lets"
     for f in allFuncs do
         let (refs, spliced) = refsAndSplices (Some f) f.Body
-        let s = Set.union refs (f.Captures |> List.map (fun ci -> ci.Id) |> Set.ofList)
+        let s = Set.union refs (f.Captures |> List.map _.Id |> Set.ofList)
         tSucc.[f.Id] <- if spliced.Count > 0 then Set.union s (Set.ofSeq spliced) else s
     // (the lets' copies after the bodies, as a separate pass over the lets
     // added them)
@@ -7024,7 +7026,7 @@ let private judgeBorrowsTables (part: string -> unit) (splices: SpliceTable) (pr
                         for x in borrowKernelOperandWrites ctx owner k info.Arrays do acc.Add x |> ignore
                 | IRVar (id, _) when funcs.ContainsKey id -> callees.Add funcs.[id]
                 | _ -> ()) r
-        directWrites.[c.Id] <- (Set.ofSeq acc, List.ofSeq callees |> List.distinctBy (fun g -> g.Id))
+        directWrites.[c.Id] <- (Set.ofSeq acc, List.ofSeq callees |> List.distinctBy _.Id)
     part "setup: callable writes: direct"
     let mutable changed = true
     while changed do
@@ -7103,7 +7105,48 @@ let private borrowRefusal (wj: WriteJudgment) (bindingById: Map<IRId, IRBinding>
                 | Some b -> ($"`{b.Name}`", $"`let c = {b.Name} |> compute`")
                 | None -> ("an uncomputed value bound by a `let` inside a block or a function body", "`let c = <it> |> compute` at its `let`")
             $"a write to {storage} while {what}, an uncomputed value bound over it before the write, is still used after it{at}: binding an uncomputed array value makes the storage it reads read-only until its last use, so that it reads the same at its binding and at each use (the borrow, formalism 10.2). Either re-apply the loop object after the write instead of binding the value once (`let f = object_for(k)`, then `f <@> x` at each use: no extra memory, it reads the current cells), or take a snapshot before the write ({snapshot}: a full copy)."
-    Blade.Diagnostics.mkError "BL4005" Blade.Diagnostics.PhConstraints h.WriteSpan msg
+    let d = Blade.Diagnostics.mkError "BL4005" Blade.Diagnostics.PhConstraints h.WriteSpan msg
+    // THE PARTS AS DATA, for a NAMED top-level borrower (the only one a REPL
+    // session can place in another cell; ReplSession rewords the refusal in
+    // session terms from them, borrowSessionMessage below): role "borrower"
+    // (its name, its `let`), "write" (the storage as the message names it, the
+    // write) and "use" (the borrower, its later use; noSpan when the use is
+    // the print at the end of the program). Never rendered.
+    match bindingById.TryFind h.Borrower with
+    | Some b when h.Borrower <> borrowInlineOperandRoot ->
+        let useSpan = if h.UseSpan.StartLine > 0 then h.UseSpan else Blade.Ast.noSpan
+        { d with
+            Related =
+                [ ({ Role = "borrower"; Subject = b.Name; Span = IR.declSpanOf b.Name } : Blade.Diagnostics.Related)
+                  ({ Role = "write"; Subject = storage; Span = h.WriteSpan } : Blade.Diagnostics.Related)
+                  ({ Role = "use"; Subject = b.Name; Span = useSpan } : Blade.Diagnostics.Related) ] }
+    | _ -> d
+
+/// Where each part of a refused write lies, in a REPL session's own terms
+/// (ReplSession supplies them; each phrase is complete, e.g. "in this cell",
+/// "in cell 2 (line 1)", "in an earlier input (`let g = ...`)").
+type BorrowSessionPlaces =
+    { /// where the write is
+      Write: string
+      /// where the borrower is bound
+      Binding: string
+      /// why it is still used after the write: "this cell reads it", ...
+      Use: string
+      /// where to compute it, and what to run again: "in this cell" /
+      /// "in cell 2; run that cell again, then this one"
+      ComputeIn: string }
+
+/// THE REFUSAL IN A SESSION (D14, the owner's decision of 2026-11-30): a REPL or
+/// notebook session judges its cells as one program, exactly the file's rule,
+/// and this is the same refusal worded for a write, a borrower and a use that
+/// lie in different cells. An uncomputed value is a deferred computation, not
+/// stored numbers, so the remedies are the ones that hold in a session: compute
+/// it where it is bound (re-running that cell rebinds it in place), or re-apply
+/// the loop object. A snapshot taken after the fact (`let c = g |> compute`)
+/// does not release the borrow while `g` itself is still used, so it is not
+/// offered here. The file form (borrowRefusal) is unchanged.
+let borrowSessionMessage (storage: string) (borrower: string) (p: BorrowSessionPlaces) : string =
+    $"a write to {storage} {p.Write} while `{borrower}`, bound uncomputed {p.Binding}, is still used after it ({p.Use}): an uncomputed value is a deferred computation, not stored numbers -- `{borrower}` reads {storage} again wherever it is used, so the storage it reads is read-only until its last use (the borrow, formalism 10.2). Either compute it where it is bound (`let {borrower} = ... |> compute` {p.ComputeIn}), or re-apply the loop object after the write instead of binding the value once (`let f = object_for(k)`, then `f <@> x` at each use: it reads the current cells)."
 
 // ---- if values over computed arrays -----------------------------------------
 /// What the rule on `if` values reads, built once per run of the write rules.
@@ -7660,7 +7703,7 @@ let private refuseDeferredWritesAndUnorderedIfs (splices: SpliceTable) (modules:
     let parts = ResizeArray<string * int64>()
     let part (name: string) = parts.Add((name, swParts.ElapsedMilliseconds)); swParts.Restart()
     let (funcs, lets, mutableLets, _chaseAlias, resolve, _facts) = programWriteContext modules
-    let allBindings = modules |> List.collect (fun m -> m.Bindings)
+    let allBindings = modules |> List.collect _.Bindings
     // a root with the expressions its types carry, computed once per root (R12's
     // three scans share it)
     let extentRootsCache = System.Collections.Generic.Dictionary<IRExpr, IRExpr list>(HashIdentity.Reference)
@@ -7671,7 +7714,7 @@ let private refuseDeferredWritesAndUnorderedIfs (splices: SpliceTable) (modules:
             let l = e :: Optimize.embeddedExtentExprs e
             extentRootsCache.[e] <- l
             l
-    let allFuncs = modules |> List.collect (fun m -> m.Functions)
+    let allFuncs = modules |> List.collect _.Functions
     let bindingById = allBindings |> List.map (fun b -> (b.Id, b)) |> Map.ofList
     // ---- the deferred binders -------------------------------------------------
     let deferred = writeRulesDeferredBinders allBindings allFuncs mutableLets
@@ -7707,7 +7750,7 @@ let private refuseDeferredWritesAndUnorderedIfs (splices: SpliceTable) (modules:
     for (_, e) in sidePayloads do notePatBinds e
     part "setup: context"
     let valueUsedCallables = writeRulesValueUsedCallables withExtents funcs allBindings allFuncs sidePayloads
-    let valueUsedIds = valueUsedCallables |> List.map (fun c -> c.Id) |> Set.ofList
+    let valueUsedIds = valueUsedCallables |> List.map _.Id |> Set.ofList
     let origins = modules |> List.fold (fun acc m -> Map.fold (fun a k v -> Map.add k v a) acc m.DerivedFuncOrigins) Map.empty
     // Every parameter binder, with its callable and position (deep review
     // R12: a non-`mut` parameter is a protected root of the D9 judgment, and
@@ -7893,7 +7936,7 @@ let private bodyReadsUnitType (t: IRType) =
     | _ -> false
 
 let splitDeferredBodyReadsModule (builder: IRBuilder) (allModules: IRModule list) (modul: IRModule) : IRModule =
-    let allFuncs = allModules |> List.collect (fun m -> m.Functions)
+    let allFuncs = allModules |> List.collect _.Functions
     let deferredIds = IRLift.computeDeferredIds modul.Bindings
     let rec stripC (e: IRExpr) = match e with IRCompute x -> stripC x | e -> e
     let maps =
@@ -8078,7 +8121,7 @@ let splitDeferredBodyReadsModule (builder: IRBuilder) (allModules: IRModule list
                         minted.Add((c, d, f.Id))
                         Optimize.HoistDeclTable.record hid (Optimize.HoistDeclSource.LocatedAsCallable f.Id)
                         c
-                IRApp (IRVar (h.Id, mkFuncArrow (h.Params |> List.map (fun p -> p.Type)) h.RetType), idxs, h.RetType)
+                IRApp (IRVar (h.Id, mkFuncArrow (h.Params |> List.map _.Type) h.RetType), idxs, h.RetType)
             | _ -> read
         // the body's own binders (parameters, lets, loop variables): a later
         // event of the statement cannot write one the statement does not assign
@@ -8303,7 +8346,7 @@ let splitDeferredBodyReadsModule (builder: IRBuilder) (allModules: IRModule list
         // then escapes to module level, where a capturing closure's read is a
         // module force: wave-10 fable review F1), another module's -- must not
         // name the closure or an alias of it at all, nor capture it
-        let namedIds = namedFns |> List.map (fun f -> f.Id) |> Set.ofList
+        let namedIds = namedFns |> List.map _.Id |> Set.ofList
         ok.Value
         && allFuncs |> List.forall (fun c ->
                (c.Captures |> List.forall (fun cap -> cap.Id <> lid && not (aliases.Contains cap.Id)))
@@ -8322,7 +8365,7 @@ let splitDeferredBodyReadsModule (builder: IRBuilder) (allModules: IRModule list
                     let viaCallables =
                         refs |> Seq.collect (fun r ->
                             match callables.TryGetValue r with
-                            | true, g -> g.Captures |> List.map (fun ci -> ci.Id)
+                            | true, g -> g.Captures |> List.map _.Id
                             | _ -> []) |> Set.ofSeq
                     let caps = c'.Captures |> List.filter (fun cap -> not (deferredIds.Contains cap.Id) || refs.Contains cap.Id || viaCallables.Contains cap.Id)
                     Some (c.Id, { c' with Captures = caps })
@@ -8504,7 +8547,7 @@ let lowerTypedProgram (program: TypedProgram) (rawProgram: Program option) (buil
     // G45: an effectful named map runs once, at its definition, in every
     // scope (before the join refusal: a join over a stored map writes nothing)
     let irModules =
-        let allFuncs = irModules |> List.collect (fun m -> m.Functions)
+        let allFuncs = irModules |> List.collect _.Functions
         irModules |> List.map (forceEffectfulModuleLets allFuncs)
     refuseWritingJoinLegs irModules
     refuseForeignKernelCaptures irModules
@@ -8519,7 +8562,7 @@ let lowerTypedProgram (program: TypedProgram) (rawProgram: Program option) (buil
     let zeroStructFields =
         let m =
             irModules
-            |> List.collect (fun m -> m.Types)
+            |> List.collect _.Types
             |> List.choose (fun td -> match td with IRTDStruct (n, fs) -> Some (n, fs) | _ -> None)
             |> Map.ofList
         fun (name: string) -> Map.tryFind name m
@@ -8529,13 +8572,13 @@ let lowerTypedProgram (program: TypedProgram) (rawProgram: Program option) (buil
     // the repro demand on every fold use in a `where repro` body (gap G80):
     // whole-program, so a twin lives in the module that defines its origin
     let (irModules, reproTwins) = reproFoldUsesProgram irModules env.Builder
-    let programFuncs = irModules |> List.collect (fun m -> m.Functions)
+    let programFuncs = irModules |> List.collect _.Functions
     // Every module's binding names: the modules share one C++ `main` scope, so
     // a plan that mints an emitter name checks the WHOLE program's spellings
     // (stream-group-aggregate's `__sga` guard, round 4 wave 10 lane a, A3).
-    let programBindingNames = lazy (irModules |> List.collect (fun m -> m.Bindings |> List.map (fun b -> b.Name)))
+    let programBindingNames = lazy (irModules |> List.collect (fun m -> m.Bindings |> List.map _.Name))
     // Every module's type declarations (the EnumIdx key backstop, R3).
-    let programTypeDefs = irModules |> List.collect (fun m -> m.Types)
+    let programTypeDefs = irModules |> List.collect _.Types
     // The same snapshot with constant-scrutinee matches folded, as every module's
     // optimizer folds them first: the unseeded-seed resolution judges writes on
     // the code the emitters will see, imported callables included (gap G74).
@@ -8555,6 +8598,9 @@ let lowerTypedProgram (program: TypedProgram) (rawProgram: Program option) (buil
     // optimizer.
     Optimize.CallElideProgram.install (Optimize.programValueRefs irModules)
     let irModules =
+        // TAILCALLS-OFF: monomorphization and the optimizer walk whole modules; a span-less BL7006 from them is
+        // reported at the deepest declaration (IR.deepestDeclarationSpan), the likeliest to have run a walker dry.
+        StackGuard.atWith (fun () -> Blade.IR.deepestDeclarationSpan irModules) (fun () ->
         irModules |> List.map (fun irModule ->
         // Rewrite raw array-typed binops into object_for combinators now
         // that pack-element operand types are concrete (post Poly+HM):
@@ -8791,7 +8837,7 @@ let lowerTypedProgram (program: TypedProgram) (rawProgram: Program option) (buil
         // early pool-release schedule below reads its protected ids. Gate:
         // BLADE_SIBLING_MAPS.
         Optimize.planSiblingMaps programFuncs foreignRefs (irModules.Length < 2) irModule
-        irModule)
+        irModule))
     // A05 consumes every module's final executable/type/side payload and ALL
     // established owners. No planner runs after these typed resource barriers.
     let irModules = EarlyPoolRelease.scheduleModules builder irModules
@@ -8874,26 +8920,35 @@ let printTypeCheckWarnings (useColor: bool) (sm: Blade.Diagnostics.SourceMap opt
     | [] -> ()
     | ds -> eprintfn "%s" (Blade.Diagnostics.Render.renderAll useColor sm ds)
 
+// TAILCALLS-OFF: StackGuard's BL7006 can rise from the PARSE and the TYPE CHECK, which report by Result,
+// so nothing on these entry points' path catches it: each entry turns it into its own coded error, once.
+// Every other exception keeps the path it had.
+// It is a compile unit (StackGuard.compileUnit): a BL7006 swallowed inside it by a catch-all is answered too.
+let private frontGuarded (f: unit -> 'r) (onTooDeep: Blade.Diagnostics.Diagnostic -> 'r) : 'r =
+    StackGuard.compileUnit f onTooDeep
+
 // Convenience functions for testing
 
 /// Main pipeline: Parse -> TypeCheck -> Lower
 let lower (source: string) : Result<IRProgram, string> =
-    match Blade.Parser.parseProgram source with
-    | Ok program ->
-        match Blade.TypeCheck.typeCheck program with
-        | Ok (typedProgram, builder, _) ->
-            // Warnings go to stderr so the pipeline output (the IR program)
-            // stays clean; no SourceMap/TTY here, so rendering degrades to
-            // headers + `--> file:line:col` locations.
-            printTypeCheckWarnings false None false
-            // Lowering can THROW on a failed compile-time provider load; keep
-            // this convenience entry point from surfacing an unhandled exception.
-            (try Ok (lowerTypedProgram typedProgram (Some program) builder)
-             with Blade.Diagnostics.BladeDiagnosticException d -> Error d.Message | ex -> Error ex.Message)
-        | Error errors ->
-            let msgs = errors |> List.map Blade.TypeEnv.formatCompileError
-            Error (String.concat "\n" msgs)
-    | Error e -> Error $"Parse error at {e.Line}:{e.Col}: {e.Message}"
+    frontGuarded (fun () ->
+        match Blade.Parser.parseProgram source with
+        | Ok program ->
+            match Blade.TypeCheck.typeCheck program with
+            | Ok (typedProgram, builder, _) ->
+                // Warnings go to stderr so the pipeline output (the IR program)
+                // stays clean; no SourceMap/TTY here, so rendering degrades to
+                // headers + `--> file:line:col` locations.
+                printTypeCheckWarnings false None false
+                // Lowering can THROW on a failed compile-time provider load; keep
+                // this convenience entry point from surfacing an unhandled exception.
+                (try Ok (lowerTypedProgram typedProgram (Some program) builder)
+                 with Blade.Diagnostics.BladeDiagnosticException d -> Error d.Message | ex -> Error ex.Message)
+            | Error errors ->
+                let msgs = errors |> List.map Blade.TypeEnv.formatCompileError
+                Error (String.concat "\n" msgs)
+        | Error e -> Error $"Parse error at {e.Line}:{e.Col}: {e.Message}")
+        (fun d -> Error (Blade.Diagnostics.Render.renderShort d))
 
 /// Everything `lowerDiag` does AFTER the parse. Shared by the single-file,
 /// multi-file and already-parsed entry points so they cannot drift.
@@ -8909,7 +8964,9 @@ let phaseMark (sw: System.Diagnostics.Stopwatch) (name: string) : unit =
 let private lowerCheckedProgram (program: Program)
     : Result<IRProgram * string list, Blade.Diagnostics.Diagnostic list> =
     let sw = System.Diagnostics.Stopwatch.StartNew()
-    let tc = Blade.TypeCheck.typeCheck program
+    match frontGuarded (fun () -> Ok (Blade.TypeCheck.typeCheck program)) Error with
+    | Error d -> Error [ d ]
+    | Ok tc ->
     phaseMark sw "typecheck"
     match tc with
     | Error errors ->
@@ -8937,18 +8994,19 @@ let private lowerCheckedProgram (program: Program)
 /// spanned Diagnostics, warnings come back structured, and the retained
 /// source text returns as a SourceMap for snippet rendering. `fileName`
 /// (when known) is stamped into spans and keys the SourceMap.
-let lowerDiag (fileName: string option) (source: string)
+let private lowerDiagUnguarded (fileName: string option) (source: string)
     : Result<IRProgram * string list, Blade.Diagnostics.Diagnostic list> * Blade.Diagnostics.SourceMap =
     Blade.PerfCounters.refresh ()
     let key = defaultArg fileName "<input>"
     let sm = Blade.Diagnostics.SourceMap.ofSources [ key, source ]
     let sw = System.Diagnostics.Stopwatch.StartNew()
-    let parsed = Blade.Parser.parseProgramWithFile fileName source
+    let parsed = frontGuarded (fun () -> Ok (Blade.Parser.parseProgramWithFile fileName source)) Error
     phaseMark sw "parse"
     let result =
         match parsed with
-        | Error e -> Error [ Blade.Parser.diagnosticOfParseError fileName e ]
-        | Ok program -> lowerCheckedProgram program
+        | Error d -> Error [ d ]
+        | Ok (Error e) -> Error [ Blade.Parser.diagnosticOfParseError fileName e ]
+        | Ok (Ok program) -> lowerCheckedProgram program
     result, sm
 
 /// Multi-FILE twin of `lowerDiag`. `sources` is (path, source) in dependency
@@ -8960,12 +9018,12 @@ let lowerDiag (fileName: string option) (source: string)
 /// `Parser.parseMultiSource` because the latter renames a header-less module
 /// after its FILE NAME, which is right for the corpus harness and wrong for an
 /// absolute path; see the note there.
-let lowerDiagMulti (sources: (string * string) list)
+let private lowerDiagMultiUnguarded (sources: (string * string) list)
     : Result<IRProgram * string list, Blade.Diagnostics.Diagnostic list> * Blade.Diagnostics.SourceMap =
     Blade.PerfCounters.refresh ()
     let sm = Blade.Diagnostics.SourceMap.ofSources sources
     let sw = System.Diagnostics.Stopwatch.StartNew()
-    let parsed = Blade.ModuleResolve.parseResolved sources
+    let parsed = frontGuarded (fun () -> Blade.ModuleResolve.parseResolved sources) Error
     phaseMark sw "parse(multi)"
     let result =
         match parsed with
@@ -8985,12 +9043,14 @@ let lowerDiagMulti (sources: (string * string) list)
 /// imports at all) is checked from that one parse with the SourceMap keyed on
 /// `filePath` -- same key, same spans, same everything as before the module
 /// layer existed.
-let lowerFileDiag (filePath: string) (source: string)
+let private lowerFileDiagUnguarded (filePath: string) (source: string)
     : Result<IRProgram * string list, Blade.Diagnostics.Diagnostic list> * Blade.Diagnostics.SourceMap =
     Blade.PerfCounters.refresh ()
     let selfSm () = Blade.Diagnostics.SourceMap.ofSources [ filePath, source ]
     let sw = System.Diagnostics.Stopwatch.StartNew()
-    let parsedEntry = Blade.Parser.parseProgramWithFile (Some filePath) source
+    match frontGuarded (fun () -> Ok (Blade.Parser.parseProgramWithFile (Some filePath) source)) Error with
+    | Error d -> Error [ d ], selfSm ()
+    | Ok parsedEntry ->
     phaseMark sw "parse"
     match parsedEntry with
     | Error e ->
@@ -9007,7 +9067,7 @@ let lowerFileDiag (filePath: string) (source: string)
         | [], files ->
             let sm = Blade.Diagnostics.SourceMap.ofSources (Blade.ModuleResolve.sourcesOf files)
             sw.Restart()
-            let parsedAll = Blade.ModuleResolve.parseResolvedFiles files
+            let parsedAll = frontGuarded (fun () -> Blade.ModuleResolve.parseResolvedFiles files) Error
             phaseMark sw "parse(members)"
             let result =
                 match parsedAll with
@@ -9016,6 +9076,22 @@ let lowerFileDiag (filePath: string) (source: string)
             result, sm
         | ds, _ -> Error ds, Blade.ModuleResolve.sourceMapOf r
 
+/// The three structured entries above, each ONE COMPILE UNIT (TAILCALLS-OFF, StackGuard.compileUnit): a BL7006
+/// raised out of the front end, or raised inside it and swallowed by a catch-all, is this entry's coded error.
+let lowerDiag (fileName: string option) (source: string)
+    : Result<IRProgram * string list, Blade.Diagnostics.Diagnostic list> * Blade.Diagnostics.SourceMap =
+    StackGuard.compileUnit (fun () -> lowerDiagUnguarded fileName source)
+        (fun d -> Error [ d ], Blade.Diagnostics.SourceMap.ofSources [ defaultArg fileName "<input>", source ])
+
+let lowerDiagMulti (sources: (string * string) list)
+    : Result<IRProgram * string list, Blade.Diagnostics.Diagnostic list> * Blade.Diagnostics.SourceMap =
+    StackGuard.compileUnit (fun () -> lowerDiagMultiUnguarded sources)
+        (fun d -> Error [ d ], Blade.Diagnostics.SourceMap.ofSources sources)
+
+let lowerFileDiag (filePath: string) (source: string)
+    : Result<IRProgram * string list, Blade.Diagnostics.Diagnostic list> * Blade.Diagnostics.SourceMap =
+    StackGuard.compileUnit (fun () -> lowerFileDiagUnguarded filePath source)
+        (fun d -> Error [ d ], Blade.Diagnostics.SourceMap.ofSources [ filePath, source ])
 /// Harness twin of `lower`: the same parse -> typecheck -> lower pipeline and
 /// the same `Result`, but the typecheck warnings come back as coded
 /// `Diagnostic`s instead of being rendered to stderr.
@@ -9056,31 +9132,33 @@ let lowerCaptured (source: string) : Result<IRProgram, string> * Blade.Diagnosti
     // every unit name it was supposed to bring in degraded to a bare float.
     let entryPath =
         System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "__corpus_entry__.blade")
-    let r = Blade.ModuleResolve.resolveEntry entryPath source
-    match r.Errors with
-    | (d: Blade.Diagnostics.Diagnostic) :: _ ->
-        Error $"{d.Code}: {d.Message}", []
-    | [] ->
-    match Blade.ModuleResolve.parseResolvedFiles r.Files with
-    | Ok program ->
-        match Blade.TypeCheck.typeCheck program with
-        | Ok (typedProgram, builder, _) ->
-            let warnings = typeCheckWarningDiagnostics false
-            let result =
-                // Lowering can THROW on a failed compile-time provider load; keep
-                // this convenience entry point from surfacing an unhandled exception.
-                try Ok (lowerTypedProgram typedProgram (Some program) builder)
-                with Blade.Diagnostics.BladeDiagnosticException d -> Error d.Message | ex -> Error ex.Message
-            result, warnings
-        | Error errors ->
-            let warnings = typeCheckWarningDiagnostics false
-            let msgs = errors |> List.map Blade.TypeEnv.formatCompileError
-            Error (String.concat "\n" msgs), warnings
-    | Error d ->
-        Error $"Parse error: {d.Message}", []
+    frontGuarded (fun () ->
+        let r = Blade.ModuleResolve.resolveEntry entryPath source
+        match r.Errors with
+        | (d: Blade.Diagnostics.Diagnostic) :: _ ->
+            Error $"{d.Code}: {d.Message}", []
+        | [] ->
+        match Blade.ModuleResolve.parseResolvedFiles r.Files with
+        | Ok program ->
+            match Blade.TypeCheck.typeCheck program with
+            | Ok (typedProgram, builder, _) ->
+                let warnings = typeCheckWarningDiagnostics false
+                let result =
+                    // Lowering can THROW on a failed compile-time provider load; keep
+                    // this convenience entry point from surfacing an unhandled exception.
+                    try Ok (lowerTypedProgram typedProgram (Some program) builder)
+                    with Blade.Diagnostics.BladeDiagnosticException d -> Error d.Message | ex -> Error ex.Message
+                result, warnings
+            | Error errors ->
+                let warnings = typeCheckWarningDiagnostics false
+                let msgs = errors |> List.map Blade.TypeEnv.formatCompileError
+                Error (String.concat "\n" msgs), warnings
+        | Error d ->
+            Error $"Parse error: {d.Message}", [])
+        (fun d -> Error $"{d.Code}: {d.Message}", [])
 
 /// Lower multiple source files into a single IR program with cross-module imports
-let lowerMultiSource (sources: (string * string) list) : Result<IRProgram, string> =
+let private lowerMultiSourceUnguarded (sources: (string * string) list) : Result<IRProgram, string> =
     match Blade.Parser.parseMultiSource sources with
     | Ok program ->
         match Blade.TypeCheck.typeCheck program with
@@ -9094,24 +9172,30 @@ let lowerMultiSource (sources: (string * string) list) : Result<IRProgram, strin
             Error (String.concat "\n" msgs)
     | Error e -> Error $"Parse error at {e.Line}:{e.Col}: {e.Message}"
 
+/// `lowerMultiSourceUnguarded` as one compile unit (TAILCALLS-OFF, StackGuard.compileUnit).
+let lowerMultiSource (sources: (string * string) list) : Result<IRProgram, string> =
+    StackGuard.compileUnit (fun () -> lowerMultiSourceUnguarded sources) (fun d -> Error $"{d.Code}: {d.Message}")
+
 /// The multi-source twin of `lowerCaptured`, on exactly the same terms: same
 /// pipeline as `lowerMultiSource`, warnings returned rather than printed,
 /// drained on the typecheck-error arm as well as the Ok arm, and NOT drained
 /// after a parse error (where the checker never ran to reset the channels).
 let lowerMultiSourceCaptured (sources: (string * string) list)
     : Result<IRProgram, string> * Blade.Diagnostics.Diagnostic list =
-    match Blade.Parser.parseMultiSource sources with
-    | Ok program ->
-        match Blade.TypeCheck.typeCheck program with
-        | Ok (typedProgram, builder, _) ->
-            let warnings = typeCheckWarningDiagnostics false
-            let result =
-                try Ok (lowerTypedProgram typedProgram (Some program) builder)
-                with Blade.Diagnostics.BladeDiagnosticException d -> Error d.Message | ex -> Error ex.Message
-            result, warnings
-        | Error errors ->
-            let warnings = typeCheckWarningDiagnostics false
-            let msgs = errors |> List.map Blade.TypeEnv.formatCompileError
-            Error (String.concat "\n" msgs), warnings
-    | Error e ->
-        Error $"Parse error at {e.Line}:{e.Col}: {e.Message}", []
+    frontGuarded (fun () ->
+        match Blade.Parser.parseMultiSource sources with
+        | Ok program ->
+            match Blade.TypeCheck.typeCheck program with
+            | Ok (typedProgram, builder, _) ->
+                let warnings = typeCheckWarningDiagnostics false
+                let result =
+                    try Ok (lowerTypedProgram typedProgram (Some program) builder)
+                    with Blade.Diagnostics.BladeDiagnosticException d -> Error d.Message | ex -> Error ex.Message
+                result, warnings
+            | Error errors ->
+                let warnings = typeCheckWarningDiagnostics false
+                let msgs = errors |> List.map Blade.TypeEnv.formatCompileError
+                Error (String.concat "\n" msgs), warnings
+        | Error e ->
+            Error $"Parse error at {e.Line}:{e.Col}: {e.Message}", [])
+        (fun d -> Error $"{d.Code}: {d.Message}", [])

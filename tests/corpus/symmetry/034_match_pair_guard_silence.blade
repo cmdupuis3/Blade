@@ -1,21 +1,28 @@
 ﻿// TEST: Match whose guard tests the swapped pair stays silent
-// The negative control for symmetry/033, differing in exactly one token: the
-// guard is `x > y` instead of `s > 0.0`. Now the guard's two children are each
+// The negative control for symmetry/033, differing in the guard: it is
+// `x > y` instead of `s > 0.0`. Now the guard's two children are each
 // other's image under the swap, and opSwapClass OpGt is PBottom — comparisons
 // have no exchange law, and a guard that can select a DIFFERENT arm after the
 // swap destroys the argument that pattern binders are invariant. So the whole
-// match is PBottom, the declared clause stays trusted (PBottom is the analysis
-// saying "no claim", never "no"), and this file COMPILES.
+// match is PBottom for the parity tables (the analysis saying "no claim",
+// never "no"), and this file COMPILES.
 //
 // That makes the silence machine-checked rather than assumed: if the match
 // rule were over-eager about guards, this file would start failing with the
-// same contradiction error 033 asserts.
+// same contradiction error 033 asserts. Since the counterexample evaluator
+// runs `match` (lane s, decisions round 2026-11-30), the body must also be
+// TRUE: both arms are antisymmetric (`x - y` and `-(y - x)`), so the
+// evaluator finds no counterexample. The old body, whose arms differ by
+// 1.0, was a false `anticomm` trusted silently; it is symmetry/185 now,
+// refused with its counterexample. This file is the corpus witness for a
+// CONSISTENT claim: true, but behind a `match` guard none of the provers
+// reads, so the evaluator's samples are all the checker has.
 function pick(x, y) where anticomm(x, y) = match x + y with
-    | s if x > y -> x * y
-    | _ -> x * y + 1.0
-// (5, 2): guard holds, first arm -> 5 * 2.
-// (2, 5): guard fails, second arm -> 2 * 5 + 1.
+    | s if x > y -> x - y
+    | _ -> -(y - x)
+// (5, 2): guard holds, first arm -> 5 - 2.
+// (2, 5): guard fails, second arm -> -(5 - 2).
 let hi = pick(Float64(5.0), Float64(2.0))
 let lo = pick(Float64(2.0), Float64(5.0))
-// EXPECT: hi = 10.0
-// EXPECT: lo = 11.0
+// EXPECT: hi = 3.0
+// EXPECT: lo = -3.0

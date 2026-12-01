@@ -11,6 +11,9 @@ open Blade.ParserTypes
 open Blade.ParserPatterns
 
 let rec parseExprImpl (tokens: Token list) : ParseResult<Expr> =
+    // TAILCALLS-OFF: about twenty frames of this ladder per level of nested parentheses, calls, blocks,
+    // lambdas and right-nested operands; guarded by StackGuard (BL7006 at the head token).
+    StackGuard.checkWith "parsing" (fun () -> headSpan tokens)
     parseAssignment tokens
 
 /// Parse a body expression - either a block {...} or an inline expression

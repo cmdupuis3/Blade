@@ -89,7 +89,7 @@ let spliceDeferredFoldChainsModule (programFuncs: IRCallable list) (modul: IRMod
     // RECORDS that decline (round 4 wave 9, lane A, A4: the class-closure round
     // of BLADE_COMPUTE_ELIDE=chain, Codex a8651902 -- an unused `where cuda`
     // function made an eligible chain vanish from `blade plan` with no record)
-    let hasCuda = modul.Functions |> List.exists (fun f -> f.IsCudaKernel)
+    let hasCuda = modul.Functions |> List.exists _.IsCudaKernel
     let own =modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let funcs = programFuncs |> List.fold (fun m f -> if Map.containsKey f.Id m then m else Map.add f.Id f m) own
     let resolve (k: IRExpr) = resolveCallableIn funcs k
@@ -156,7 +156,7 @@ let spliceDeferredFoldChainsModule (programFuncs: IRCallable list) (modul: IRMod
     let funcRefs =
         modul.Functions |> List.fold (fun acc f ->
             Set.unionMany
-                [ acc; refsWithExtents f.Body; f.Captures |> List.map (fun c -> c.Id) |> Set.ofList
+                [ acc; refsWithExtents f.Body; f.Captures |> List.map _.Id |> Set.ofList
                   (f.Params |> List.collect (fun p -> irTypeExtentExprs p.Type) |> List.map refsWithExtents |> Set.unionMany)
                   (irTypeExtentExprs f.RetType |> List.map refsWithExtents |> Set.unionMany) ]) Set.empty
     let namedOnlyBy (id: IRId) (allowed: Set<IRId>) =
@@ -354,7 +354,7 @@ let recordJoinProducer (subject: string) (outcome: Blade.Effects.DecisionOutcome
           Subject = subject; Outcome = outcome; Evidence = evidence }
 
 let elideJoinProducersModule (programFuncs: IRCallable list) (modul: IRModule) : IRModule =
-    if modul.Functions |> List.exists (fun f -> f.IsCudaKernel) then modul else
+    if modul.Functions |> List.exists _.IsCudaKernel then modul else
     let enabled = joinProducerEnabled ()
     let own = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let funcs = programFuncs |> List.fold (fun m f -> if Map.containsKey f.Id m then m else Map.add f.Id f m) own

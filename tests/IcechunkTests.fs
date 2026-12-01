@@ -1104,7 +1104,7 @@ let runIcechunkTests () =
                      | Ok (node, _) -> Some node
                      | Error _ -> None
                  let idOf c n = nodeOf c n |> Option.map (fun x -> base32Encode x.Id)
-                 let jsonOf c n = nodeOf c n |> Option.map (fun x -> x.UserDataJson)
+                 let jsonOf c n = nodeOf c n |> Option.map _.UserDataJson
                  let manOf c n =
                      nodeOf c n |> Option.map (fun x -> x.ManifestRefs |> List.map (fst >> base32Encode))
                  check "real: an array keeps its node id across snapshots"
@@ -1643,7 +1643,7 @@ let total = reduce(B, (+), axes = 2)
             (match axisIdentities axisCoordRoot "lat" with
              | newest :: _ :: [] -> newest.SplitReason = Some "coordinate content differs"
              | _ -> false)
-            (sprintf "%A" (axisIdentities axisCoordRoot "lat" |> List.map (fun i -> i.SplitReason)))
+            (sprintf "%A" (axisIdentities axisCoordRoot "lat" |> List.map _.SplitReason))
         // The refusal is the ordinary named-axis one (BL3027): the two
         // identities carry DIFFERENT axis names, and a named index type does
         // not co-iterate with a differently-named one merely by matching
@@ -1655,7 +1655,7 @@ let total = reduce(B, (+), axes = 2)
                  newest.IndexType.Tag <> older.IndexType.Tag
                  && (defaultArg newest.IndexType.Tag "").StartsWith (axisTagPrefix + "lat@")
              | _ -> false)
-            (sprintf "%A" (axisIdentities axisCoordRoot "lat" |> List.map (fun i -> i.IndexType.Tag)))
+            (sprintf "%A" (axisIdentities axisCoordRoot "lat" |> List.map _.IndexType.Tag))
         (let r = lower (crossCheckoutSrc axisCoordRoot)
          check "axis: differencing across a REWRITTEN coordinate is REFUSED"
              (refusesOnAxes r)
@@ -1677,7 +1677,7 @@ let total = reduce(B, (+), axes = 2)
             (match axisIdentities axisRegridRoot "lat" with
              | newest :: _ :: [] -> newest.SplitReason = Some "extent 6 -> 5"
              | _ -> false)
-            (sprintf "%A" (axisIdentities axisRegridRoot "lat" |> List.map (fun i -> i.SplitReason)))
+            (sprintf "%A" (axisIdentities axisRegridRoot "lat" |> List.map _.SplitReason))
         (let r = lower (crossCheckoutSrc axisRegridRoot)
          check "axis: differencing across a REGRID is REFUSED"
              (match r with Error _ -> true | Ok _ -> false)
@@ -1888,7 +1888,7 @@ let total = reduce(d, (+), axes = 2)
                      && digest |> Seq.forall (fun c -> Char.IsDigit c || (c >= 'a' && c <= 'f'))
                  | _ -> false
              | _ -> false)
-            (sprintf "%A" (axisIdentities spellRoot "lat" |> List.map (fun i -> i.IndexType.Tag)))
+            (sprintf "%A" (axisIdentities spellRoot "lat" |> List.map _.IndexType.Tag))
      with ex -> check "path: two spellings of one repo" false ex.Message)
 
     // ---------------------------------------------------------------
@@ -2091,7 +2091,7 @@ let total = reduce(A, (+), axes = 2)
             (match axisIdentities tagRoot "lat" with
              | [ one ] -> tryAxisTagName (defaultArg one.IndexType.Tag "") = Some "lat"
              | _ -> false)
-            (sprintf "%A" (axisIdentities tagRoot "lat" |> List.map (fun i -> i.IndexType.Tag)))
+            (sprintf "%A" (axisIdentities tagRoot "lat" |> List.map _.IndexType.Tag))
      with ex -> check "axis tag: live decode" false ex.Message)
 
     // ---------------------------------------------------------------
@@ -2370,10 +2370,10 @@ let d = B - A
             (match poolIdentities poolChangedRoot "cov" with
              | newest :: _ :: [] -> newest.SplitReason = Some "packed variable content differs"
              | _ -> false)
-            (sprintf "%A" (poolIdentities poolChangedRoot "cov" |> List.map (fun i -> i.SplitReason)))
+            (sprintf "%A" (poolIdentities poolChangedRoot "cov" |> List.map _.SplitReason))
         check "pool: the split is PER-VARIABLE -- the untouched dense dim still shares"
             ((axisIdentities poolChangedRoot "r").Length = 1)
-            (sprintf "%A" (axisIdentities poolChangedRoot "r" |> List.map (fun i -> i.IndexType.Tag)))
+            (sprintf "%A" (axisIdentities poolChangedRoot "r" |> List.map _.IndexType.Tag))
 
         // (d) THE SHARING HALF. An UNCHANGED packed variable is one identity
         // across both checkouts -- the §5.2 rule, with the variable's own
@@ -2405,7 +2405,7 @@ let d = B - A
                  (defaultArg one.IndexType.Tag "").StartsWith (providerPoolTagPrefix + "cov@")
                  && one.IndexType.Id >= axisIdBase
              | _ -> false)
-            (sprintf "%A" (poolIdentities poolSharedRoot "cov" |> List.map (fun i -> i.IndexType.Tag)))
+            (sprintf "%A" (poolIdentities poolSharedRoot "cov" |> List.map _.IndexType.Tag))
         check "pool: a WREATH pool takes the orbit spelling, and its kind agrees"
             (match poolIdentities poolSharedRoot "w" with
              | [ one ] ->
@@ -2438,11 +2438,11 @@ let d = B - A
         check "pool: two DIFFERENT repos mint separate pool identities"
             ((poolIdentities poolTwinRoot "cov").Length = 1
              && (poolIdentities poolSharedRoot "cov").Length = 1
-             && (poolIdentities poolTwinRoot "cov" |> List.map (fun i -> i.IndexType.Id))
-                <> (poolIdentities poolSharedRoot "cov" |> List.map (fun i -> i.IndexType.Id)))
+             && (poolIdentities poolTwinRoot "cov" |> List.map _.IndexType.Id)
+                <> (poolIdentities poolSharedRoot "cov" |> List.map _.IndexType.Id))
             (sprintf "%A vs %A"
-                 (poolIdentities poolTwinRoot "cov" |> List.map (fun i -> i.IndexType.Tag))
-                 (poolIdentities poolSharedRoot "cov" |> List.map (fun i -> i.IndexType.Tag)))
+                 (poolIdentities poolTwinRoot "cov" |> List.map _.IndexType.Tag)
+                 (poolIdentities poolSharedRoot "cov" |> List.map _.IndexType.Tag))
      with ex -> check "pool: packed-pool axis identity" false ex.Message)
 
     // ZARR DID NOT MOVE. The pool hook is an OPTION threaded exactly the way
@@ -3811,7 +3811,7 @@ let total = reduce(F, (+), axes = 2)
                     try
                         let runs =
                             [| for _ in 1 .. 6 -> Threading.Tasks.Task.Run(fun () -> runTiled exeS1) |]
-                            |> Array.map (fun t -> t.Result)
+                            |> Array.map _.Result
                         let oks = runs |> Array.choose (function Ok o -> Some o | Error _ -> None)
                         let errs = runs |> Array.choose (function Error e -> Some e | Ok _ -> None)
                         check "tiles: six concurrent cold runs against one store all succeed"

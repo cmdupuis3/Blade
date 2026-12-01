@@ -65,7 +65,7 @@ let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: 
     // Callees are inlined only from THIS module: their kernels are spliced
     // by body, but a body from another module may name that module's
     // members, which this module's emission does not see under that id.
-    let localFuncs = modul.Functions |> List.map (fun f -> f.Id) |> Set.ofList
+    let localFuncs = modul.Functions |> List.map _.Id |> Set.ofList
     // Wave 3 (E-G5): the write predicate for the step-threading admission --
     // the slice and the whole time-loop body (producer and the bindings in
     // between), the G41 rule.
@@ -196,7 +196,7 @@ let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: 
                     if k.IsRepro then sawRepro <- true
                     let atoms = info.Arrays |> List.map (go env visiting false)
                     if atoms |> List.exists Option.isNone then None else
-                    let m = List.zip (k.Params |> List.map (fun p -> p.VarId)) (atoms |> List.map Option.get) |> Map.ofList
+                    let m = List.zip (k.Params |> List.map _.VarId) (atoms |> List.map Option.get) |> Map.ofList
                     Some (bind (substParams m (freshenLets k.Body)) k.RetType)
                  | Some k when atRoot && not (recStepOmpEnabled ()) && recStepKernelShape k info.Arrays.Length ->
                     // The knob keeps the request out of the fusion: the map
@@ -221,7 +221,7 @@ let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: 
                     if atoms |> List.exists Option.isNone then None else
                     if f.IsRepro then sawRepro <- true
                     // The callee sees only its parameters (lexical scope).
-                    let env' = List.zip (f.Params |> List.map (fun p -> p.VarId)) (atoms |> List.map Option.get) |> Map.ofList
+                    let env' = List.zip (f.Params |> List.map _.VarId) (atoms |> List.map Option.get) |> Map.ofList
                     go env' (visiting.Add fid) atRoot f.Body
                  | _ -> fail "a callee is not a plain function of dense row parameters (static, capturing, arity-polymorphic, or parallel)")
             // PM14 only (`objectForArm`, set by the fold-state arm; slice-write
@@ -249,7 +249,7 @@ let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: 
                         if k.IsRepro then sawRepro <- true
                         let atoms = elems |> List.map (go env visiting false)
                         if atoms |> List.exists Option.isNone then None else
-                        let m = List.zip (k.Params |> List.map (fun p -> p.VarId)) (atoms |> List.map Option.get) |> Map.ofList
+                        let m = List.zip (k.Params |> List.map _.VarId) (atoms |> List.map Option.get) |> Map.ofList
                         Some (bind (substParams m (freshenLets k.Body)) k.RetType)
                      | true, _ -> fail "an elementwise object_for kernel is not a plain pure capture-free scalar kernel that cannot abort"
                      | _ -> fail "an elementwise object_for kernel is not a resolvable callable")
@@ -291,7 +291,7 @@ let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: 
         | Some (IRVar (y, _)) when not (seen.Contains y) && moduleValues.ContainsKey y -> moduleReadable (seen.Add id) y
         | Some v -> not (isDeferredForm v)
         | None -> false
-    let moduleIds = modul.Bindings |> List.map (fun b -> b.Id) |> List.filter (moduleReadable Set.empty) |> Set.ofList
+    let moduleIds = modul.Bindings |> List.map _.Id |> List.filter (moduleReadable Set.empty) |> Set.ofList
     let mutable outer = moduleIds
     let mutable subjectName = ""
     // --- PM14 (round 4 wave 2): the leading-axis fold's state, in place ----

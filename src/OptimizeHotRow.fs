@@ -371,7 +371,7 @@ let planHotRowFolds (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
               Span = Blade.Ast.noSpan; Subject = subject
               Outcome = outcome; Evidence = evidence }
     let rec collapse (e: IRExpr) = match e with IRCompute i -> collapse i | e -> e
-    let flatRank (at: IRArrayType) = at.IndexTypes |> List.sumBy (fun ix -> ix.Rank)
+    let flatRank (at: IRArrayType) = at.IndexTypes |> List.sumBy _.Rank
     // A dense, plain, rank >= 2 pool of scalar cells with no device / rank
     // strategy on its kernel: the shape whose outer level completes one
     // contiguous row per iteration.
@@ -433,7 +433,7 @@ let planHotRowFolds (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
                     | Some (ci, cId, cName, cinfo, ck, k, seed) ->
                         let what = $"row fold of `{pName}`"
                         let declined (why: string) = decide cName (Blade.Effects.Declined why) [ what ]
-                        let captureIds = ck.Captures |> List.map (fun c -> c.Id) |> Set.ofList
+                        let captureIds = ck.Captures |> List.map _.Id |> Set.ofList
                         let kernelRefs = refs ck.Body
                         let between = [ pi + 1 .. ci - 1 ] |> List.map (fun i -> arr.[i])
                         // Is the row kernel MOVABLE (cannot fail)? Proved
@@ -615,7 +615,7 @@ let planHotRowFolds (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
         let declined (why: string) =
             recordCellEpilogue cName (Blade.Effects.Declined why)
                 [ $"`{cName}` folds the cells of `{pName}` after the producer has stored them all (two passes)" ]
-        let captureIds = ck.Captures |> List.map (fun c -> c.Id) |> Set.ofList
+        let captureIds = ck.Captures |> List.map _.Id |> Set.ofList
         let between = [ pi + 1 .. ci - 1 ] |> List.map (fun i -> arr.[i])
         let offending =
             between |> List.tryPick (fun (iId, iName, iVal0) ->

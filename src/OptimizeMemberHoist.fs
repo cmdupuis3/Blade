@@ -173,7 +173,7 @@ let planMembershipHoist (programFuncs: IRCallable list) (modul: IRModule) : unit
     let enabled = mode <> MemberHoistOff
     let forced = match mode with MemberHoistForce k -> k | _ -> 0
     let funcs = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
-    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id)
+    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy _.Id
     let callableById = allCallables |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let facts = cseFactsOf funcs
     let writes = scheduleMayWriteIn programFuncs modul
@@ -395,7 +395,7 @@ let planMembershipHoist (programFuncs: IRCallable list) (modul: IRModule) : unit
             for sid in setIds do
                 let probingKernels =
                     probes |> List.filter (fun (_, a) -> match a with IRVar (id, _) -> id = sid | _ -> false)
-                           |> List.map fst |> List.distinctBy (fun c -> c.Id)
+                           |> List.map fst |> List.distinctBy _.Id
                 let sites = probes |> List.filter (fun (_, a) -> match a with IRVar (id, _) -> id = sid | _ -> false) |> List.length
                 let kernelNames = probingKernels |> List.map (fun c -> $"`{c.SourceName}`") |> String.concat ", "
                 let setLabel =
@@ -531,7 +531,7 @@ let planMembershipHoist (programFuncs: IRCallable list) (modul: IRModule) : unit
                             // still reads it as its proof input
                             MemberHoistTable.record
                                 { HostId = host.Id; HostName = host.Name; SetId = sb.Id; SetName = sb.Name
-                                  Kernels = probingKernels |> List.map (fun c -> c.Id) |> Set.ofList
+                                  Kernels = probingKernels |> List.map _.Id |> Set.ofList
                                   Forced = forced; Admission = matrix; ScanOnly = true }
                             let scanLine =
                                 $"set `{sb.Name}` ({setShape}, Int64 keys): NO structure is built -- the {sites} probe site(s) in {kernelNames} keep the as-written scan (the admission below stands, recorded scan-only: compaction fusion's membership-probe certificate reads it)"
@@ -540,6 +540,6 @@ let planMembershipHoist (programFuncs: IRCallable list) (modul: IRModule) : unit
                         else
                             MemberHoistTable.record
                                 { HostId = host.Id; HostName = host.Name; SetId = sb.Id; SetName = sb.Name
-                                  Kernels = probingKernels |> List.map (fun c -> c.Id) |> Set.ofList
+                                  Kernels = probingKernels |> List.map _.Id |> Set.ofList
                                   Forced = forced; Admission = matrix; ScanOnly = false }
                             decide host.Name Blade.Effects.Applied evidence

@@ -6,6 +6,8 @@
 // an indirect call in tail position is a `.tail` call, which makes the function -- and the continuation methods
 // the compiler splits it into -- tail-call critical, so its own hand-offs turn into `.tail` calls through the
 // runtime's tail-call helper (the cleanup speed finding of 2026-11-21; the same fix as the buildApply* stages).
+// TAILCALLS-OFF: the build has had tail calls off since 2026-11-30 (Blade.fsproj), so those bindings are no longer
+// needed for speed and may be removed where they are ever in the way.
 module Blade.TypeCheckInferEntries
 
 open Blade.Ast

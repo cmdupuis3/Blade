@@ -30,13 +30,13 @@ let rec irTypeExtentExprs (t: IRType) : IRExpr list =
     | IRTLoop l -> List.collect irTypeExtentExprs l.ArrayTypes @ (l.KernelType |> Option.map irTypeExtentExprs |> Option.defaultValue [])
     | IRTComputation t | IRTPoly (t, _) | IRTUnitAnnotated (t, _) -> irTypeExtentExprs t
     | IRTIdxTagged (t, tag) -> irTypeExtentExprs t @ (match tag with IRefAnon (_, e) -> [ e ] | _ -> [])
-    | IRTDist (_, t, axes) -> irTypeExtentExprs t @ (axes |> List.map (fun ix -> ix.Extent))
+    | IRTDist (_, t, axes) -> irTypeExtentExprs t @ (axes |> List.map _.Extent)
     | IRTGroupKeys (a, b, _) -> [ a.Extent; b.Extent ]
     | IRTArrow (slots, r, _) ->
         (slots |> List.collect (function SIdx ix | SIdxVirt ix -> [ ix.Extent ] | SVal st -> irTypeExtentExprs st)) @ irTypeExtentExprs r
 
 let private arrayTypeExtentExprs (at: IRArrayType) : IRExpr list =
-    (at.IndexTypes |> List.map (fun ix -> ix.Extent)) @ irTypeExtentExprs at.ElemType
+    (at.IndexTypes |> List.map _.Extent) @ irTypeExtentExprs at.ElemType
 
 /// Every type and index expression embedded in the nodes of `e` -- a
 /// variable's or call's type, an array literal's, an apply's output, operand
@@ -708,7 +708,7 @@ let callbackTable (resolve: IRExpr -> IRCallable option) (funcs: IRCallable list
     for f in funcs do
         for p in f.Params do
             if (try mayHoldFunction p.Type with _ -> false) then isCbParam.Add p.VarId |> ignore
-    let analyzed = System.Collections.Generic.HashSet<IRId>(funcs |> Seq.map (fun f -> f.Id))
+    let analyzed = System.Collections.Generic.HashSet<IRId>(funcs |> Seq.map _.Id)
     // ---- one scan: call sites, alias definitions, escaping expressions ----
     let calls = ResizeArray<IRExpr * IRExpr list>()
     let defs = ResizeArray<IRId * IRExpr>()
@@ -915,8 +915,8 @@ let private retentionAnalyzer (facts: WriteFacts) =
         | true, s -> s
         | _ ->
             let locals0 =
-                (c.Params |> List.map (fun p -> p.VarId)) |> Set.ofList
-            let names0 = c.Params |> List.map (fun p -> p.Name) |> Set.ofList
+                (c.Params |> List.map _.VarId) |> Set.ofList
+            let names0 = c.Params |> List.map _.Name |> Set.ofList
             let rec iterate (current: bool) (round: int) =
                 summaries.[c.Id] <- current
                 let before = System.Collections.Generic.HashSet<IRId>(summaries.Keys)
@@ -1101,7 +1101,7 @@ let programDeferredId (modul: IRModule) (callables: IRCallable seq) (extraRoots:
         not (knownBinders.Contains id)
         || (match Map.tryFind id modul.ProviderReads with Some r -> r.Streamed | None -> false)
     IRLift.deferredValuePredicate modul.Bindings
-        (List.concat [ payloads; callables |> List.map (fun f -> f.Body); extraRoots ]) opaque
+        (List.concat [ payloads; callables |> List.map _.Body; extraRoots ]) opaque
 
 /// A pass's OWN deferred census widened by the program's classifier (gap G98
 /// class audit): the node test most passes use (`let d = <deferred form>`)
@@ -1134,7 +1134,7 @@ let widenDeferredWith (modul: IRModule) (callables: IRCallable seq) (extraRoots:
 let widenDeferredOpen (modul: IRModule) (callables: IRCallable seq) (own: IRId -> bool) : IRId -> bool =
     let roots =
         List.concat [ modul.Bindings |> List.collect (bindingPayload modul)
-                      callables |> Seq.map (fun f -> f.Body) |> List.ofSeq ]
+                      callables |> Seq.map _.Body |> List.ofSeq ]
     let classify = IRLift.deferredValuePredicate modul.Bindings roots (fun _ -> false)
     fun (id: IRId) -> own id || classify id
 

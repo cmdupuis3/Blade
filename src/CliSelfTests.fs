@@ -648,7 +648,59 @@ let private cliVerbsUsageLaterCases : CliCase list =
           Args = [ "plan"; "cov.blade"; "--json" ]
           Expect =
             [ ExitIs 0; OutHas "\"rule\":\"symmetric-storage\""; OutHas "\"outcome\":\"applied\""
-              OutHas "\"version\":1"; OutHas "\"evidence\":["; OutHas "\"inputs\":" ] } ]
+              OutHas "\"version\":1"; OutHas "\"evidence\":["; OutHas "\"inputs\":" ] }
+      // Every declared symmetry claim gets ONE verdict, printed by `plan`
+      // (deep review 2 row L13; TypeCheckIde.ClaimVerdicts): PROVED by
+      // deduction (here the ring normal form, which the parity tables miss),
+      // CONSISTENT (evaluated at every sample, not proved), UNEVALUATED (the
+      // evaluator stops at a named construct), LICENCE (under reynolds).
+      // Corpus witnesses: symmetry/179 to 182 and 058.
+      { cliCase with
+          Name = "cli: `plan` prints one verdict line per declared symmetry claim"
+          Files =
+            [ "claims.blade",
+              "let A: Array<Float64 like Idx<4>> = [1.0, -2.0, 3.5, 0.25]\n"
+              + "let W: Array<Float64 like Idx<3>, Idx<2>> = [[1.0, 2.0], [0.5, -1.0], [3.0, 0.25]]\n"
+              + "let p = method_for(W, W) <@> lambda(a: T^1, b: T^1) where comm(a, b) -> reduce(a * b + a + b, (+)) |> compute\n"
+              + "let c = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> (match a < b with | true -> a + b | false -> b + a) |> compute\n"
+              + "let mut G: Float64 = 0.0\n"
+              + "let u = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> { G = G + 1.0; a + b } |> compute\n"
+              + "let d = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> if a < b then b - a else a - b |> compute\n"
+              + "let r = method_for(A, A) <@> reynolds(lambda(x, y) where comm(x, y) -> x / y) |> compute\n" ]
+          Args = [ "plan"; "claims.blade" ]
+          Expect =
+            [ ExitIs 0
+              OutHas "claims: 5 declared symmetry claim(s)"
+              OutHas "comm(a, b) on <kernel> @ 3:30: PROVED -- equal as polynomials"
+              OutHas "comm(a, b) on <kernel> @ 4:30: CONSISTENT -- no counterexample at 7 evaluated sample(s)"
+              OutHas "comm(a, b) on <kernel> @ 6:30: UNEVALUATED -- the evaluator stops at a write"
+              OutHas "comm(a, b) on <kernel> @ 7:30: PROVED -- equal by cases on the order of the parameters"
+              OutHas "comm(x, y) on <kernel> @ 8:30: LICENCE"
+              OutLacks "[symmetry-claim" ]
+          Detail = OnFail (OutHead 2000) }
+      { cliCase with
+          Name = "cli: `plan --json` carries the claim verdicts in `claims`, beside the decisions"
+          Args = [ "plan"; "claims.blade"; "--json" ]
+          Expect =
+            [ ExitIs 0; OutHas "\"claims\":[{\"rule\":\"symmetry-claim\""
+              OutHas "\"subject\":\"comm(a, b) on <kernel>\""; OutHas "\"verdict: CONSISTENT\"" ] }
+      { cliCase with
+          Name = "cli: `ide check --json` carries the claim verdicts in `claims`"
+          Args = [ "ide"; "check"; "--json"; "claims.blade" ]
+          Expect =
+            [ ExitIs 0; OutHas "\"claims\":[{\"line\":3,\"col\":30"
+              OutHas "\"owner\":\"<kernel>\",\"claim\":\"comm(a, b)\",\"verdict\":\"PROVED\""
+              OutHas "\"verdict\":\"UNEVALUATED\",\"reason\":\"the evaluator stops at a write\"" ] }
+      { cliCase with
+          Name = "cli: a row claim that compact storage would serve wrongly is refused with the two rows (L12)"
+          Files =
+            [ "l12.blade",
+              "type R = Idx<3>\n"
+              + "let Y: Array<Float64 like R, Idx<4>> = [[0.5, -1.0, 2.0, 0.25], [1.5, 0.75, -0.5, 1.0], [-2.0, 0.5, 1.25, -0.75]]\n"
+              + "let k = method_for(Y, Y) <@> lambda(a, b) where comm(a, b) -> reduce(a * a * b, (+)) |> compute\n" ]
+          Args = [ "check"; "l12.blade" ]
+          Expect = [ ExitIsNot 0; ErrHas "BL4013"; ErrHas "at a = [2], b = [1] the body is 4" ]
+          Detail = OnFail ErrText } ]
 
 let private cliVerbsPoolCases (poolEnv: string -> string -> (string * string) list) (emptyToolchain: string) (armToolchain: string) (defaultLine: string) : CliCase list =
     // round 4 wave 6 (G185 (a)): `off` / `0` is the PRE-WAVE-6 limits,
@@ -3156,7 +3208,7 @@ let private cliSmokeNames (ctx: CliSmokeContext) : unit =
     let frameLines (s: string) =
         s.Replace("\r\n", "\n").Split('\n')
         |> Array.filter (fun l -> l.StartsWith "  at ")
-        |> Array.map (fun l -> l.TrimEnd())
+        |> Array.map _.TrimEnd()
         |> List.ofArray
     let arrowAbort =
         "type L = Idx<3>\n"
@@ -3219,7 +3271,7 @@ let private cliSmokeNames (ctx: CliSmokeContext) : unit =
         [ ("arrow", arrowAbort, [ "  at walk"; "  at outer" ]); ("hm", hmAbort, [ "  at divide" ]) ]
         @ lambdaAborts
     for (tag, src, frames) in expectedFrames do
-        let shown = frames |> List.map (fun l -> l.Trim()) |> String.concat "; "
+        let shown = frames |> List.map _.Trim() |> String.concat "; "
         let label = $"names: the interpreter's {tag} panic frames name the declaration ({shown})"
         match Blade.Lowering.lowerCaptured src with
         | Error e, _ -> record label TH.Fail e
@@ -3235,7 +3287,7 @@ let private cliSmokeNames (ctx: CliSmokeContext) : unit =
             for (tag, src, frames) in expectedFrames do
                 File.WriteAllText(Path.Combine(dir, $"{tag}.blade"), src)
                 let (code, out, err) = spawn dir [ "run"; $"{tag}.blade" ]
-                let shown = frames |> List.map (fun l -> l.Trim()) |> String.concat "; "
+                let shown = frames |> List.map _.Trim() |> String.concat "; "
                 expectCase $"names: the compiled {tag} panic frames name the declaration ({shown})"
                     // `run` relays the program's stderr on its own stdout.
                     (code <> 0 && frameLines (out + err) = frames && not (internalName (out + err))) (out + err)
@@ -5572,6 +5624,180 @@ let shown = d.emit(\"image/png\", \"AA==\")"
             record name TH.Pass ""
         | _ -> record name TH.Fail (sprintf "exit %d, adopted %d, responses: %A" code adopted responses)
 
+        // 32. THE BORROW IN A SESSION (D14, gap G311; formalism 10.2 "In a
+        // session"). A session is judged as one program -- the file's rule,
+        // exactly -- so these pin WHICH sessions are refused (that must not
+        // move) and, where the write, the binding and the use are in different
+        // cells, that the refusal is reported in the cell being run, names the
+        // other cell, and carries it as `related` data.
+        let evalCell (id: int) (session: string) (source: string) (cell: string) =
+            $"{{\"id\":{id},\"cmd\":\"eval\",\"session\":\"{(esc session)}\",\"source\":\"{(esc source)}\",\"cell\":\"{(esc cell)}\"}}"
+        let bx = "let mut x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]"
+        let bg = "let g = method_for(x) <@> lambda(v) -> v * 2.0"
+        let bw = "x(0) = 5.0"
+        let fileWording = "an uncomputed value bound over it before the write"
+        // 32a. A kept cell reads g at top level, so g is used to the session's
+        // end: a later cell's write under it is refused AT THE WRITE, in that
+        // cell's coordinates, naming the labelled cell that bound g.
+        let (code, responses, _) =
+            drive [ evalCell 1 "nb" bx "1"; evalCell 2 "nb" bg "2"; evalCell 3 "nb" "let h = g(0)" "3"
+                    evalCell 4 "nb" bw "4"; evalCell 5 "nb" "h" "5"; shutdownReq ]
+        let name = "borrow, cross-cell: the write is refused in its own cell, naming the binding cell"
+        match responses with
+        | [_; _; _; w; after] when code = 0
+                                   && w.Contains "\"kept\":false" && w.Contains "\"code\":\"BL4005\""
+                                   && w.Contains "\"line\":1,\"col\":1,\"endLine\":1,\"endCol\":11"
+                                   && w.Contains "a write to `x` in this cell while `g`, bound uncomputed in cell 2 (line 1)"
+                                   && w.Contains "so it stays in use to the session's end"
+                                   && w.Contains "in cell 2; run that cell again, then this one"
+                                   && w.Contains "\"related\":[{\"message\":\"`g` is bound here, uncomputed\",\"input\":2,\"cell\":\"2\",\"line\":1,\"col\":1,"
+                                   && not (w.Contains "elsewhere in session")
+                                   && not (w.Contains fileWording)
+                                   && after.Contains "{\"name\":\"\",\"type\":\"Float64\",\"value\":\"2.0\"}" ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %A" code responses)
+
+        // 32b. The same refusal from the REPL's side of the engine: no label,
+        // the `input` noun -- the other cell is named by its line's text.
+        let replName = "borrow, cross-cell, REPL wording: the other input is quoted"
+        let probe = Blade.ReplSession.ReplSession(entryDir)
+        try
+            probe.Noun <- "input"
+            let declare (text: string) =
+                probe.BeginSubmission None
+                let (cand, idx) = probe.DeclarationCandidate text
+                match probe.EvalCandidate(cand, None, None, ignore, [ { Index = idx; Prefix = 0; PrefixRow = 0; SubLine = 1 } ]) with
+                | Blade.ReplSession.CandidateRan r when r.ExitCode = 0 -> probe.Commit cand; true
+                | _ -> false
+            let ok = declare bx && declare bg && declare "let h = g(0)"
+            probe.BeginSubmission None
+            let (cand, idx, hidden, row) = probe.AssignmentCandidate bw
+            let placed : Blade.ReplSession.Placement = { Index = idx; Prefix = $"let {hidden} = ".Length; PrefixRow = row; SubLine = 1 }
+            // the write's line in the assembled session (snippets joined by a blank line)
+            let writeLine = 1 + (cand |> Seq.take idx |> Seq.sumBy (fun s -> s.Split('\n').Length + 1))
+            match probe.EvalCandidate(cand, None, None, ignore, [ placed ]) with
+            | Blade.ReplSession.CandidateRejected ([ d ], _)
+                when ok && d.Code = "BL4005"
+                     && d.Message.Contains $"a write to `x` in this input while `g`, bound uncomputed in an earlier input (line 1: `{bg}`)"
+                     && d.Message.Contains "in that input; run it again, then this one"
+                     // reported at the write the REPL is showing
+                     && d.Span.StartLine = writeLine ->
+                record replName TH.Pass ""
+            | other -> record replName TH.Fail (sprintf "declared %b, outcome %A" ok other)
+        finally probe.Cleanup()
+
+        // 32c. G311's shape: an earlier cell WROTE x while nothing used g (a
+        // bare `g` cell is not kept, so the write was accepted); this cell
+        // READS g, so this cell is refused -- reported at the read, in this
+        // cell, with the write's cell named and linked. Unlabelled cells: the
+        // other places are quoted, and `related` carries the submission ordinals.
+        let (code, responses, _) =
+            drive [ evalReq 1 "nb" bx; evalReq 2 "nb" bg; evalReq 3 "nb" "g"; evalReq 4 "nb" bw
+                    evalReq 5 "nb" "let c = g |> compute"; evalReq 6 "nb" bw; shutdownReq ]
+        let name = "borrow, cross-cell: a read after an earlier cell's write is refused at the read"
+        match responses with
+        | [_; _; shown; written; read; again] when code = 0
+                                                   && shown.Contains "\"kept\":true"
+                                                   && written.Contains "\"kept\":true"
+                                                   && read.Contains "\"kept\":false" && read.Contains "\"code\":\"BL4005\""
+                                                   && read.Contains "\"line\":1,\"col\":1,"
+                                                   && read.Contains "a write to `x` in an earlier cell (line 1: `x(0) = 5.0`) while `g`, bound uncomputed in an earlier cell (line 1: `let g = method_for(x)"
+                                                   && read.Contains "(this cell reads it)"
+                                                   && read.Contains "{\"message\":\"`g` is bound here, uncomputed\",\"input\":2,\"line\":1,\"col\":1,"
+                                                   && read.Contains "{\"message\":\"`x` is written here\",\"input\":4,\"line\":1,\"col\":1,\"endLine\":1,\"endCol\":11}"
+                                                   && not (read.Contains "elsewhere in session")
+                                                   && again.Contains "\"kept\":true" ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %A" code responses)
+
+        // 32d. What is NOT refused stays not refused: a write after cells that
+        // only showed g (A) or folded it (B), and a binding computed where it
+        // is bound (C), whose later display is the snapshot.
+        let (code, responses, _) =
+            drive [ evalReq 1 "a" bx; evalReq 2 "a" bg; evalReq 3 "a" "g"; evalReq 4 "a" bw
+                    evalReq 5 "b" bx; evalReq 6 "b" bg; evalReq 7 "b" "reduce(g, (+))"; evalReq 8 "b" bw
+                    evalReq 9 "c" bx; evalReq 10 "c" (bg + " |> compute"); evalReq 11 "c" "g"; evalReq 12 "c" bw
+                    evalReq 13 "c" "g"; shutdownReq ]
+        let name = "borrow in a session: shown, folded and computed values leave the write accepted"
+        match responses with
+        | [_; _; _; aw; _; _; bf; bw'; _; _; _; cw; cg] when code = 0
+                                                            && aw.Contains "\"kept\":true"
+                                                            && bf.Contains "\"value\":\"12.0\""
+                                                            && bw'.Contains "\"kept\":true"
+                                                            && cw.Contains "\"kept\":true"
+                                                            && cg.Contains "\"value\":\"[2.0, 4.0, 6.0]\"" ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %A" code responses)
+
+        // 32e. A write and its borrower in ONE cell keep the file's wording
+        // and carry no `related` (both a split cell and the mixed one).
+        let (code, responses, _) =
+            drive [ evalReq 1 "nb" bx; evalReq 2 "nb" (bg + "\n" + bw + "\nlet h = g(0)")
+                    evalReq 3 "m" bx; evalReq 4 "m" (bg + "\nlet h = g(0)"); evalReq 5 "m" bw; shutdownReq ]
+        let name = "borrow, same cell: the file wording, at the write, no related"
+        match responses with
+        | [_; same; _; _; mixed] when code = 0
+                                      && same.Contains "\"kept\":false"
+                                      && same.Contains "\"line\":2,\"col\":1,\"endLine\":2,\"endCol\":11"
+                                      && same.Contains fileWording && same.Contains "(at 7:1)"
+                                      && not (same.Contains "\"related\"")
+                                      // the binding is in cell 2, the write in cell 3: session form
+                                      && mixed.Contains "\"kept\":false"
+                                      && mixed.Contains "in this cell while `g`, bound uncomputed in an earlier cell (line 1:" ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %A" code responses)
+
+        // 32f. The session remedy the message offers works: compute the value
+        // where it is bound (re-running that cell rebinds it in place, before
+        // the write), then the write is kept and the reader keeps the
+        // pre-write value. (A snapshot AFTER the fact does not release g.)
+        let (code, responses, _) =
+            drive [ evalReq 1 "nb" bx; evalReq 2 "nb" bg; evalReq 3 "nb" "let h = g(0)"
+                    evalReq 4 "nb" bw; evalReq 5 "nb" "let c = g |> compute"; evalReq 6 "nb" bw
+                    evalReq 7 "nb" (bg + " |> compute"); evalReq 8 "nb" bw; evalReq 9 "nb" "h"
+                    shutdownReq ]
+        let name = "borrow in a session: computing at the binding releases it; a later snapshot does not"
+        match responses with
+        | [_; _; _; w1; snap; w2; recompute; w3; h] when code = 0
+                                                         && w1.Contains "\"kept\":false"
+                                                         && snap.Contains "\"kept\":true"
+                                                         && w2.Contains "\"kept\":false"
+                                                         && recompute.Contains "\"kept\":true"
+                                                         && w3.Contains "\"kept\":true"
+                                                         && h.Contains "\"value\":\"2.0\"" ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %A" code responses)
+
+        // 32g. ...and from G311's side: after an earlier cell's write, g's cell
+        // re-run with `|> compute` is placed before the write, so a copy of it
+        // read now is the PRE-write value, as the same cells read as a file.
+        let (code, responses, _) =
+            drive [ evalReq 1 "nb" bx; evalReq 2 "nb" bg; evalReq 3 "nb" bw
+                    evalReq 4 "nb" "let c = g |> compute"; evalReq 5 "nb" (bg + " |> compute")
+                    evalReq 6 "nb" "let c = g |> compute\nc"; shutdownReq ]
+        let name = "borrow in a session: after a write, recomputing g at its binding reads the pre-write cells"
+        match responses with
+        | [_; _; _; refused; _; c] when code = 0
+                                        && refused.Contains "\"kept\":false"
+                                        && c.Contains "\"value\":\"[2.0, 4.0, 6.0]\"" ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %A" code responses)
+
+        // 33. THE MEMO AND A KEPT REASSIGNMENT. A rebind placed BEFORE an
+        // earlier cell's write drops the snippets after it from the memo; one
+        // of them is the write's wrapper `let __assign = x(0) = 5.0`, which the
+        // reassignment scan has to see, or `x` is adopted at its END state and
+        // the rebound `s` reads the written cell (5.0) where the same session
+        // as a file reads 1.0.
+        let (code, responses, _) =
+            drive [ evalReq 1 "nb" bx; evalReq 2 "nb" "let s: Float64 = x(0)"; evalReq 3 "nb" bw
+                    evalReq 4 "nb" "let s: Float64 = x(0) + 0.0"; evalReq 5 "nb" "s"; shutdownReq ]
+        let name = "the memo does not adopt an array a dropped kept reassignment wrote"
+        match responses with
+        | [_; _; _; _; s] when code = 0 && s.Contains "{\"name\":\"\",\"type\":\"Float64\",\"value\":\"1.0\"}" ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %A" code responses)
+
         try Directory.Delete(tmpDir, true) with _ -> ()
     finally
         Directory.SetCurrentDirectory entryDir
@@ -6340,7 +6566,7 @@ let internal runCorpusWiringTestsWith (resolveTest: string list -> TestInvocatio
             |> List.collect (fun (n, parts) -> parts |> List.map (fun (_, src) -> ($"{d}: {n}", src)))))
     let unregisteredPins =
         [ for (where, src) in sources do
-            let errorCodes = Blade.Tests.Expect.parseDiagPins src |> fst |> List.map (fun p -> p.PinCode)
+            let errorCodes = Blade.Tests.Expect.parseDiagPins src |> fst |> List.map _.PinCode
             let warnCodes = Blade.Tests.Expect.parseWarnPins src |> fst
             let abortCodes =
                 Blade.Tests.Expect.parseAbortExpectations src
@@ -6409,6 +6635,7 @@ let internal runFullSuiteWith (resolveTest: string list -> TestInvocation) opts 
          (fun () -> Blade.Tests.KnobsTests.runKnobsSyncTests suiteClearedKnobs suitePinnedKnobs)
          Blade.Tests.IRTraversalTests.runIrTraversalFastTests
          Blade.Tests.EmitterNameTests.runEmitterNameSyncTests
+         Blade.Tests.RingProverTests.runRingProverTests
          runCorpusWiringTestsWith resolveTest] opts
 
 // --- The `blade test` key map as data (K18) ---
@@ -6446,6 +6673,8 @@ let internal testKeyTable : TestKeyRow list =
               if r.Failed = 0 then 0 else 1) }
       { Keys = [ "ir-traversal"; "irtraversal" ]; Run = Blocks [ Blade.Tests.IRTraversalTests.runIrTraversalTests ] }
       { Keys = [ "emitter-names"; "emitternames" ]; Run = Blocks [ Blade.Tests.EmitterNameTests.runEmitterNameTests ] }
+      { Keys = [ "stack-guard"; "stackguard" ]; Run = Blocks [ Blade.Tests.StackGuardTests.runStackGuardTests ] }
+      { Keys = [ "ring-prover"; "ringprover" ]; Run = Blocks [ Blade.Tests.RingProverTests.runRingProverTests ] }
       // Every tests/corpus directory is consumed by the default suite, the
       // interpreter differential and a `blade test <dir>` key. In-process,
       // no toolchain; also part of the full suite.

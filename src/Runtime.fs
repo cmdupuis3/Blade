@@ -18,11 +18,19 @@ module Blade.Runtime
 open System.Threading
 open System.Runtime.ExceptionServices
 
-/// Reserved stack for compile-pipeline worker threads: 64 MB, ~60x the
-/// observed worst case (~=316 frames / ~1 MB for the deepest elaborated chain).
+/// Reserved stack for compile-pipeline worker threads (and the interpreter's).
 /// This is a RESERVATION only -- pages commit on demand as recursion touches
 /// them -- so the cost is nil until a program actually recurses that deep.
-let largeStackBytes = 64 * 1024 * 1024
+///
+/// TAILCALLS-OFF: 256 MB since the decisions round of 2026-11-30 (it was 64 MB,
+/// ~60x the deepest elaborated chain then observed, ~316 frames / ~1 MB). With
+/// F# tail calls off (Blade.fsproj) every phase spends more stack per level of
+/// nesting: on that round's generated deep programs (nested parentheses, calls,
+/// blocks, an else-if chain) a 64 MB stack admitted 1.3x to 2.3x LESS depth
+/// than the tail-calling build, so the stack grew 4x to keep every program the
+/// old build compiled compiling, with headroom. The floor under it is
+/// StackGuard (BL7006). THIS is the one place the number lives.
+let largeStackBytes = 256 * 1024 * 1024
 
 /// Run `work` on a dedicated thread with a large stack and return its result.
 /// Any exception is re-raised on the caller's thread with its original stack

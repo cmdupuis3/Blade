@@ -396,7 +396,7 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
                            && not k.IsCudaKernel && not k.IsMpiParallel ->
                 let kf = facts k.Body
                 if kf.MayWrite then None else
-                let captureIds = System.Collections.Generic.HashSet<IRId>(k.Captures |> List.map (fun c -> c.Id))
+                let captureIds = System.Collections.Generic.HashSet<IRId>(k.Captures |> List.map _.Id)
                 let nonEmpty = lazy (nonEmptyOf info)
                 let kernelAssigns =
                     let mutable hit = false
@@ -447,7 +447,7 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
                 // per-cell ones. `abortSeen` is that earlier failure point.
                 let coIterationCheck =
                     (info.IsCoIteration || not info.SharedIndexTypes.IsEmpty) && info.Arrays.Length >= 2
-                    && (let exts = info.ArrayTypes |> List.map (fun at -> at.IndexTypes |> List.map (fun ix -> ix.Extent))
+                    && (let exts = info.ArrayTypes |> List.map (fun at -> at.IndexTypes |> List.map _.Extent)
                         not (exts |> List.forall (fun x ->
                                 x = exts.Head && x |> List.forall (function IRLit (IRLitInt _) -> true | _ -> false))))
                 // A plain zip (every operand of one rank, every axis shared):
@@ -458,7 +458,7 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
                 // Any other co-iteration keeps a value that may fail in the kernel.
                 let coIterationGuardable =
                     coIterationCheck
-                    && (let ranks = info.ArrayTypes |> List.map (fun at -> at.IndexTypes.Length)
+                    && (let ranks = info.ArrayTypes |> List.map _.IndexTypes.Length
                         ranks |> List.forall ((=) ranks.Head) && info.SharedIndexTypes.Length = ranks.Head)
                 let abortSeen = ref (coIterationCheck && not coIterationGuardable)
                 let keptForOrder = ResizeArray<IRExpr>()

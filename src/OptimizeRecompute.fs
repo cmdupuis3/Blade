@@ -80,7 +80,7 @@ let private recordRecompute (subject: string) (outcome: Blade.Effects.DecisionOu
 type RecomputePending = { RcSubject: string; RcProducer: ApplyInfo; RcEvidence: string list }
 
 let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IRModule * RecomputePending list =
-    if modul.Functions |> List.exists (fun f -> f.IsCudaKernel) then (modul, []) else
+    if modul.Functions |> List.exists _.IsCudaKernel then (modul, []) else
     let pending = ResizeArray<RecomputePending>()
     let enabled = recomputeEnabled ()
     let own = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList

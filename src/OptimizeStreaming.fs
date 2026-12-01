@@ -78,7 +78,7 @@ let planStreamGroupFold (programFuncs: IRCallable list) (foreignRefs: Set<IRId>)
     let facts = cseFactsOf funcs
     let writes = scheduleMayWriteIn programFuncs modul
     let lifetimeBarrier = scheduleHasLifetimeBarrierIn programFuncs modul
-    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id)
+    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy _.Id
     let deferred = programDeferredId modul allCallables Seq.empty
     let arr = List.toArray modul.Bindings
     let byId = modul.Bindings |> List.map (fun b -> (b.Id, b)) |> Map.ofList
@@ -296,7 +296,7 @@ let planStreamMaskReplay (programFuncs: IRCallable list) (foreignRefs: Set<IRId>
     let lifetimeBarrier = scheduleHasLifetimeBarrierIn programFuncs modul
     let arr = List.toArray modul.Bindings
     let indexOf (id: IRId) = arr |> Array.tryFindIndex (fun b -> b.Id = id)
-    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id)
+    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy _.Id
     let printSelection =
         Blade.PrintSelection.names ()
     let payloadWrites (b: IRBinding) =
@@ -653,7 +653,7 @@ let planProviderSinkStream (programFuncs: IRCallable list) (foreignRefs: Set<IRI
     let arr = List.toArray modul.Bindings
     let byId = arr |> Array.map (fun b -> (b.Id, b)) |> Map.ofArray
     let indexOf = arr |> Array.mapi (fun i b -> (b.Id, i)) |> Map.ofArray
-    let callables = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id)
+    let callables = (modul.Functions @ programFuncs) |> List.distinctBy _.Id
     let funcs = callables |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let resolve = resolveCallableIn funcs
     let writes = scheduleMayWriteIn programFuncs modul
@@ -661,12 +661,12 @@ let planProviderSinkStream (programFuncs: IRCallable list) (foreignRefs: Set<IRI
     let payloadOf = intervalPayloadOf modul
     let stored = storedArrayProof modul
     let roots = lazy (compactionRoots callables modul)
-    let deferredIds = arr |> Array.filter (fun b -> isDeferredForm b.Value) |> Array.map (fun b -> b.Id) |> Set.ofArray
+    let deferredIds = arr |> Array.filter (fun b -> isDeferredForm b.Value) |> Array.map _.Id |> Set.ofArray
     // the census widened by the program's deferred-value classifier (gap G98
     // class audit) for the totality audits below
     let deferredW = widenDeferred modul callables deferredIds.Contains
-    let hasCuda = callables |> List.exists (fun f -> f.IsCudaKernel)
-    let hasMpi = callables |> List.exists (fun f -> f.IsMpiParallel)
+    let hasCuda = callables |> List.exists _.IsCudaKernel
+    let hasMpi = callables |> List.exists _.IsMpiParallel
     let printSelection =
         Blade.PrintSelection.names ()
     let tileCacheOn =
@@ -808,7 +808,7 @@ let planProviderSinkStream (programFuncs: IRCallable list) (foreignRefs: Set<IRI
                 // write reading nothing (fail closed, not by coincidence)
                 let inputIds =
                     (h.Arrays |> List.collect (fun a -> collectVarRefsIR a |> Set.toList))
-                    @ (c.Captures |> List.map (fun cp -> cp.Id))
+                    @ (c.Captures |> List.map _.Id)
                 let ownerOf =
                     (yid :: inputIds) |> List.tryPick (fun id ->
                         ownedBy id |> Option.map (fun who ->
@@ -872,6 +872,6 @@ let planProviderSinkStream (programFuncs: IRCallable list) (foreignRefs: Set<IRI
             | Ok plan ->
                 let inputs =
                     (plan.Apply.Arrays |> List.collect (fun a -> collectVarRefsIR a |> Set.toList))
-                    @ (plan.Kernel.Captures |> List.map (fun cp -> cp.Id))
+                    @ (plan.Kernel.Captures |> List.map _.Id)
                 SinkStreamTable.record plan (Set.ofList inputs)
         | _ -> ()

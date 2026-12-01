@@ -73,7 +73,7 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
         Blade.Effects.Decisions.record
             { Blade.Effects.Rule = "decompact-row-fold"; Version = 1; Span = declSpanOf subject
               Subject = subject; Outcome = outcome; Evidence = evidence }
-    let owned = modul.Functions |> List.map (fun f -> f.Id) |> Set.ofList
+    let owned = modul.Functions |> List.map _.Id |> Set.ofList
     // the module's deferred-let census (as compute elision's): a kernel
     // reading a deferred computation is not audited as total
     let deferredIds =
@@ -395,7 +395,7 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
             | CallOfNamed (g, _, _, _) -> bump callHeads g
             | IRVar (g, _) -> bump varRefs g
             | _ -> ()) e
-    for g in (programFuncs @ modul.Functions) |> List.distinctBy (fun g -> g.Id) do countRefs g.Body
+    for g in (programFuncs @ modul.Functions) |> List.distinctBy _.Id do countRefs g.Body
     for b in modul.Bindings do
         for pl in bindingPayload modul b do countRefs pl
     let countOf (d: System.Collections.Generic.Dictionary<IRId, int>) (id: IRId) =
@@ -440,7 +440,7 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
                 match n with
                 | IRAssign (t, _) -> (match rootOf t with Some id -> s.Add id |> ignore | None -> ())
                 | _ -> ()) e
-        for g in (programFuncs @ modul.Functions) |> List.distinctBy (fun g -> g.Id) do
+        for g in (programFuncs @ modul.Functions) |> List.distinctBy _.Id do
             census g.Body
         for b in modul.Bindings do
             for pl in bindingPayload modul b do census pl

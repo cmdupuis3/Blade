@@ -33,3 +33,4 @@ let result = method_for(A, A) <@> lambda(x, y) -> {
 } |> compute
 // a12 = 2^12 * (A[i] - A[j]) = 4096 * (A[i] - A[j]), dense 3x3 row-major.
 // EXPECT: result = [0.0, -4096.0, -8192.0, 4096.0, 0.0, -4096.0, 8192.0, 4096.0, 0.0]
+// WARN: BL4010  (the ring normal form now reads the kept chain within its visit cap: 4096 * (x - y) is anticommutative)

@@ -12,11 +12,20 @@
 //
 // ...plus the NOTEBOOK lane, which evaluates cells with REPL semantics:
 //
-//   -> {"id":N,"cmd":"eval","session":"<key>","source":"<cell>","cwd":"<dir>"?}
+//   -> {"id":N,"cmd":"eval","session":"<key>","source":"<cell>","cwd":"<dir>"?,"cell":"<label>"?}
 //   <- {"id":N,"kept":B,"exitCode":E,"lane":"interp"|"gpp","elapsedMs":M,
 //       "stdout":"..","stderr":"..","bindings":[{name,type,value}],
-//       "diagnostics":[{severity,line,col,endLine,endCol,message,code?}],
+//       "diagnostics":[{severity,line,col,endLine,endCol,message,code?,
+//                       related?:[{message,input,cell?,line,col,endLine,endCol}]}],
 //       "display":[{v,mime,encoding,data,meta}]}
+//
+// `cell` is the label the client shows for the cell (its number, say): a later
+// diagnostic about this cell names it so in its text and echoes it in a
+// `related` entry. `related` lists the parts of a diagnostic that lie in OTHER
+// cells of the session (a borrow refusal whose binding an earlier cell made,
+// D14): `input` is that cell's 1-based submission ordinal since the session's
+// last reset, its span is in THAT cell's coordinates. Both are optional, so an
+// old client and an old compiler see exactly the bytes they did.
 //
 // `display` (Blade-REPL/docs/display-frames.md section 2) carries the rich
 // MIME outputs -- plots -- this submission produced, in production order. The
@@ -303,6 +312,20 @@ let evalResponse (id: int) (r: Blade.ReplSession.EvalResult) : string =
             d.Severity, d.Line, d.Col, d.EndLine, d.EndCol, esc d.Message) |> ignore
         if d.Code <> "" then
             sb.AppendFormat(",\"code\":\"{0}\"", esc d.Code) |> ignore
+        // The parts in OTHER cells (D14), emitted only when there are any, so
+        // every other diagnostic keeps exactly the bytes it had.
+        if not d.Related.IsEmpty then
+            sb.Append ",\"related\":[" |> ignore
+            d.Related
+            |> List.iteri (fun j r ->
+                if j > 0 then sb.Append ',' |> ignore
+                sb.AppendFormat("{{\"message\":\"{0}\",\"input\":{1}", esc r.Message, r.Input) |> ignore
+                match r.Cell with
+                | Some c -> sb.AppendFormat(",\"cell\":\"{0}\"", esc c) |> ignore
+                | None -> ()
+                sb.AppendFormat(",\"line\":{0},\"col\":{1},\"endLine\":{2},\"endCol\":{3}}}",
+                                r.Line, r.Col, r.EndLine, r.EndCol) |> ignore)
+            sb.Append ']' |> ignore
         sb.Append '}' |> ignore)
     sb.Append ']' |> ignore
     // Display frames (docs/display-frames.md section 2). Each entry is ALREADY a
@@ -617,7 +640,7 @@ let serveLoop (version: string) (input: TextReader) (output: TextWriter) : int =
     // session from its own list, and typeCheck resets its AsyncLocal channels
     // on the way in.
     let sessions = System.Collections.Generic.Dictionary<string, Blade.ReplSession.ReplSession>()
-    let runEval (id: int) (key: string) (source: string) (cwd: string option) =
+    let runEval (id: int) (key: string) (source: string) (cwd: string option) (cell: string option) =
         // The notebook's folder, so a provider's relative data path resolves
         // where the user's data actually is. Same guarded move as `check`,
         // which resolves against the request file's directory instead.
@@ -680,7 +703,9 @@ let serveLoop (version: string) (input: TextReader) (output: TextWriter) : int =
             let frame = if line.StartsWith sentinel then line.Substring sentinel.Length else line
             respond $"{{\"event\":\"display\",\"id\":{id},\"frame\":{frame}}}")
         let result =
-            try session.EvalOnce source
+            try (match cell with
+                 | Some c -> session.EvalOnce(source, c)
+                 | None -> session.EvalOnce source)
             finally Blade.Display.Frame.clearSink ()
         respond (evalResponse id result)
 
@@ -858,7 +883,7 @@ let serveLoop (version: string) (input: TextReader) (output: TextWriter) : int =
                  | None, _, _ -> errorResponse None "\"eval\" requires an integer \"id\""
                  | Some i, None, _ -> errorResponse (Some i) "\"eval\" requires a \"session\" key"
                  | Some i, _, None -> errorResponse (Some i) "\"eval\" requires a \"source\" string"
-                 | Some i, Some key, Some source -> runEval i key source (tryStr root "cwd"))
+                 | Some i, Some key, Some source -> runEval i key source (tryStr root "cwd") (tryStr root "cell"))
                 true
             | Some "render" ->
                 (match id, tryStr root "session", tryStrList root "bindings",

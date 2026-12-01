@@ -486,11 +486,11 @@ type TypeError =
     | ChainOpUndecidable of leftDesc: string * rightDesc: string
     | CommContradictsBody of param1: string * param2: string
     // `where comm(p1, p2)` on a body the checker DISPROVES by a concrete
-    // counterexample (Deduce.witnessSwapLawFailure): the witness is rendered
+    // counterexample (Deduce.checkSwapLaw): the witness is rendered
     // "f(a, b) = u but f(b, a) = v". Same code as CommContradictsBody (BL4013).
     | CommContradictsWitness of param1: string * param2: string * witness: string
     // `where anticomm(p1, p2)` on a body disproved the same way: a point where
-    // f(b, a) is not -f(a, b) (Deduce.witnessSwapLawFailure, negate = true).
+    // f(b, a) is not -f(a, b) (Deduce.checkSwapLaw, negate = true).
     // Same code (BL4013).
     | AnticommContradictsWitness of param1: string * param2: string * witness: string
     // `where anticomm(p1, p2)` on a body whose DIAGONAL is not 0: strict

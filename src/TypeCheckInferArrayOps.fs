@@ -1403,7 +1403,7 @@ and inferUngroup ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (groupe
                         (match outer.Extent with
                          | IRLit (IRLitInt n) when n <> g -> Error (SegmentedDomainErr $"ungroup: the outer slot has {n} tiles but segments({a}) has {g}")
                          | _ ->
-                             let sources = segs |> List.map (fun s -> s.Source)
+                             let sources = segs |> List.map _.Source
                              let rest = arrTy.IndexTypes |> List.skip 2
                              let resultType = mkArrayArrow (sources @ rest) arrTy.ElemType None
                              Ok (mkTyped (TExprUngroupGrid (tG, sources, bounds)) resultType))

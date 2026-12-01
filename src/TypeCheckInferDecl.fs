@@ -802,8 +802,8 @@ and checkImplDecl (env: TypeEnv) (implDecl: ImplDecl) : TypeResult<TypedDecl * T
                                     match env'.FuncSignParities.TryGetValue calleeId with
                                     | true, ps -> Some ps
                                     | _ -> None
-                                let deducedPairs = Blade.Deduce.deduceAdjacentPairs signResolver typedParams tBody
-                                declSymmetryContradiction env' typedParams deducedPairs commGroups antisymGroups tBody
+                                let deducedPairs = Blade.Deduce.deduceAdjacentPairs (witnessInlineFn env) signResolver typedParams tBody
+                                declSymmetryContradiction env' $"{tName}.{method.Name}" method.NameSpan typedParams deducedPairs commGroups antisymGroups tBody
                         symErr |> Option.iter (fun e -> methodErr <- Some e)
                         let effects = effectsOfBody env' (Some funcVarId) tBody
                         env'.FuncEffects.[funcVarId] <- effects
@@ -1510,7 +1510,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         // specialized on it. A sharing instance is no source of its own.
         if sharing.IsNone then
             noteSharingRelevance env envWithFunc funcVarId funcDecl typedParams retType tBody
-        pinSubscriptParams env (funcDecl.Params |> List.map (fun p -> p.Type.IsNone)) typedParams tBody
+        pinSubscriptParams env (funcDecl.Params |> List.map _.Type.IsNone) typedParams tBody
         unify env.Subst tBody.Type retType |> Result.bind (fun () ->
         // The wreath gate again, on the RESOLVED return type. The one at
         // the signature above sees only DECLARED annotations; an
@@ -1623,7 +1623,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                 Blade.Deduce.deduceSignParities signResolver typedParams tBody
         let deducedPairs =
             if not (List.isEmpty polyParams) then []
-            else Blade.Deduce.deduceAdjacentPairs signResolver typedParams tBody
+            else Blade.Deduce.deduceAdjacentPairs (witnessInlineFn env) signResolver typedParams tBody
         if not (List.isEmpty deducedPairs) then
             env.FuncDeducedPairs.[funcVarId] <-
                 (typedParams |> List.map (_.Name), deducedPairs)
@@ -1706,14 +1706,15 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                 | _ -> false
             complexElem tBody.Type
         let commContradiction =
-            declSymmetryContradiction env typedParams deducedPairs commGroups antisymGroups tBody
+            declSymmetryContradiction env funcDecl.Name funcDecl.NameSpan typedParams deducedPairs commGroups antisymGroups tBody
             // The pack twin (N2): a pack is ONE declared parameter, so the
             // pairs above never reach inside it. Its pairs exist per arity:
             // unroll the body at small arities (Deduce.witnessPackLawFailure)
-            // and witness the expanded group's pairs. Skipped when the
-            // all-arity template already PROVED the pack invariant (and for
-            // anticomm, where packs never deduce PNeg, the same evaluator
-            // also checks the diagonal).
+            // and witness the expanded group's pairs. An all-arity proof
+            // (the fold template, or the wrapper walk over one) makes the
+            // claim PROVED; the witness still runs, and a counterexample
+            // outranks the proof (for anticomm, where packs never deduce
+            // PNeg, the same evaluator also checks the diagonal).
             |> Option.orElseWith (fun () ->
                 match polyParams with
                 | [packP] when not bodyElemIsComplex ->
@@ -1727,13 +1728,65 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                         | IRTScalar (ETInt32 | ETInt64) -> true
                         | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), _) -> true
                         | _ -> false
-                    let provedInv =
-                        Blade.Deduce.deducePackFold funcDecl.Name packP.Name packP.VarId tBody = Blade.Deduce.PInv
-                    let packWitness (groups: int list list) (negate: bool)
+                    // THE ALL-ARITY PROOFS of a pack claim: the fold template on this
+                    // body, or the wrapper walk (every use of the pack is a whole-pack
+                    // call to a function itself deduced symmetric at every arity --
+                    // `mean(comoment_prod(a))`; PackDeducedComm holds deductions only,
+                    // never a declared clause).
+                    let packProof =
+                        if Blade.Deduce.deducePackFold funcDecl.Name packP.Name packP.VarId tBody = Blade.Deduce.PInv then
+                            Some "the all-arity pack-fold template (an associative, commutative fold, every arity; floats up to rounding)"
+                        else
+                            match env.PackDeducedComm.TryGetValue funcVarId with
+                            | true, (_, Blade.Deduce.PInv) ->
+                                Some "every use of the pack is a whole-pack call to a function deduced symmetric at every arity (the all-arity pack-fold template, through the wrapper; floats up to rounding)"
+                            | _ -> None
+                    let claimSpan = if funcDecl.NameSpan = noSpan then tBody.Span else funcDecl.NameSpan
+                    let claimText (kw: string) (g: int list) =
+                        let names =
+                            g |> List.distinct |> List.sort
+                            |> List.filter (fun k -> k >= 0 && k < typedParams.Length)
+                            |> List.map (fun k -> typedParams.[k].Name)
+                        $"""{kw}({String.concat ", " names})"""
+                    let recordPack (kw: string) (groups: int list list) (v: string) (r: string) =
+                        for g in groups |> List.filter (List.contains packIndex) do
+                            ClaimVerdicts.record claimSpan funcDecl.Name (claimText kw g) v r
+                    // `proof`: the all-arity proof of this claim, if deduction has one.
+                    // The evaluator still runs at the unrolled arities, and its
+                    // counterexample outranks the proof (as for a claimed pair).
+                    let packWitness (kw: string) (groups: int list list) (negate: bool) (proof: string option)
                                     (mk: string * string * string -> TypeError) =
-                        Blade.Deduce.witnessPackLawFailure (witnessInlineFn env) funcDecl.Name packP.Name packP.VarId packIndex
-                            (typedParams |> List.map (_.VarId)) elemTy groups negate (isIntTy elemTy) tBody
-                        |> Option.map (fun (k, p, q, expanded, w) ->
+                        let shapeOf (id: IRId) =
+                            match typedParams |> List.tryFind (fun tp -> tp.VarId = id) with
+                            | Some tp -> witnessShapeOf env tp.Type None
+                            | None -> Blade.Deduce.SampleScalar
+                        let packFn (gid: IRId) =
+                            match env.FuncPackBodies.TryGetValue gid with
+                            | true, v -> Some v
+                            | _ -> None
+                        match Blade.Deduce.checkPackLaw (witnessInlineFn env) packFn shapeOf (witnessShapeOf env elemTy None) env.Subst.Resolve funcDecl.Name packP.Name packP.VarId packIndex
+                                  (typedParams |> List.map (_.VarId)) elemTy groups negate (isIntTy elemTy) tBody, proof with
+                        | (Blade.Deduce.PackConsistent _ | Blade.Deduce.PackUnevaluated _ | Blade.Deduce.PackProved _), Some reason ->
+                            recordPack kw groups ClaimVerdicts.proved reason
+                            None
+                        | outcome, _ ->
+                        match outcome with
+                        | Blade.Deduce.PackConsistent n ->
+                            (if not (Blade.Deduce.bodyReads packP.VarId tBody) then recordPack kw groups ClaimVerdicts.proved "the body does not read the pack"
+                             elif n = 0 then recordPack kw groups ClaimVerdicts.unevaluated "no sample completed at arities 2, 3, 4"
+                             else recordPack kw groups ClaimVerdicts.consistent $"no counterexample at {n} evaluated sample(s), the pack unrolled at arities 2, 3, 4; other arities are not checked")
+                            None
+                        | Blade.Deduce.PackUnevaluated b ->
+                            recordPack kw groups ClaimVerdicts.unevaluated $"the evaluator stops at {b}"
+                            None
+                        // A proof at the unrolled arities certifies THOSE arities
+                        // only: the claim is about every arity, so it is not
+                        // PROVED (only the all-arity fold template proves one).
+                        | Blade.Deduce.PackProved arities ->
+                            let ks = arities |> List.map string |> String.concat ", "
+                            recordPack kw groups ClaimVerdicts.consistent $"{ClaimVerdicts.provedRing} at the unrolled arities {ks}; other arities are not checked"
+                            None
+                        | Blade.Deduce.PackRefuted (k, p, q, expanded, w) ->
                             let nameAt (pos: int) =
                                 if pos >= packIndex && pos < packIndex + k then $"{packP.Name}[{pos - packIndex}]"
                                 else
@@ -1744,14 +1797,17 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                                 w.Fixed |> List.choose (fun (id, c) ->
                                     expanded |> List.tryFindIndex (fun x -> x = id)
                                     |> Option.map (fun pos -> (nameAt pos, c)))
-                            let text = $"applied to {k} operands, " + swapWitnessText a b named negate w
+                            let note =
+                                match proof with
+                                | Some reason -> $" (deduction had claimed a proof -- {reason} -- and a concrete counterexample outranks it: please report this)"
+                                | None -> ""
+                            let text = $"applied to {k} operands, " + swapWitnessText a b named negate w + note
                             match w.Failure with
-                            | Blade.Deduce.DiagonalNonzero _ -> AnticommDiagonalNonzero (a, b, text)
-                            | Blade.Deduce.SwapLawFails _ -> mk (a, b, text))
-                    (if provedInv then None
-                     else packWitness commGroups false CommContradictsWitness)
+                            | Blade.Deduce.DiagonalNonzero _ -> Some (AnticommDiagonalNonzero (a, b, text))
+                            | Blade.Deduce.SwapLawFails _ -> Some (mk (a, b, text))
+                    packWitness "comm" commGroups false packProof CommContradictsWitness
                     |> Option.orElseWith (fun () ->
-                        packWitness antisymGroups true AnticommContradictsWitness)
+                        packWitness "anticomm" antisymGroups true None AnticommContradictsWitness)
                 | _ -> None)
         match commContradiction with
         | Some e -> Error e
@@ -1835,6 +1891,12 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         env.FuncEffects.[funcVarId] <- effects
         recordWitnessBody env funcVarId (typedParams |> List.map (_.VarId))
                           (not (List.isEmpty polyParams)) effects tBody
+        // A pure function with one pack parameter: its body, for the claim
+        // witness of a pack function that calls it with its pack.
+        (match polyParams with
+         | [ packP ] when Blade.Effects.isRepeatable effects ->
+             env.FuncPackBodies.[funcVarId] <- (funcDecl.Name, packP.VarId, packP.Name, typedParams |> List.map (_.VarId), tBody)
+         | _ -> env.FuncPackBodies.Remove funcVarId |> ignore)
         (match outerWritesOfBody env env tBody with
          | [] -> env.FuncOuterWrites.Remove funcVarId |> ignore
          | ws -> env.FuncOuterWrites.[funcVarId] <- ws)

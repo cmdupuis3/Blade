@@ -812,42 +812,42 @@ let private runChecks (blockName: string) (stateful: bool) (suiteCleared: string
         $"{readers.Length} readers, {tables.Length} rows"
 
     // ---- 2. the registry ----
-    let names = Knobs.all |> List.map (fun k -> k.Name)
+    let names = Knobs.all |> List.map _.Name
     let dups = names |> List.countBy id |> List.filter (fun (_, c) -> c > 1) |> List.map fst
     check "registry: names unique" dups.IsEmpty
         (if dups.IsEmpty then $"{names.Length} knobs" else $"""duplicated in src/Knobs.fs `all`: {String.concat ", " dups}""")
-    let longText = Knobs.all |> List.filter (fun k -> k.Text.Length = 0 || k.Text.Length >= 160) |> List.map (fun k -> k.Name)
+    let longText = Knobs.all |> List.filter (fun k -> k.Text.Length = 0 || k.Text.Length >= 160) |> List.map _.Name
     check "registry: one line under 160 characters each" longText.IsEmpty
         (if longText.IsEmpty then "" else $"""shorten the Text of {String.concat ", " longText} in src/Knobs.fs, {regen}""")
-    let noValues = Knobs.all |> List.filter (fun k -> k.Values.IsEmpty || k.Default = "") |> List.map (fun k -> k.Name)
+    let noValues = Knobs.all |> List.filter (fun k -> k.Values.IsEmpty || k.Default = "") |> List.map _.Name
     check "registry: a default and at least one value each" noValues.IsEmpty
         (if noValues.IsEmpty then "" else $"""give {String.concat ", " noValues} a Default and Values in src/Knobs.fs, {regen}""")
     let strayMirror =
-        Knobs.all |> List.filter (fun k -> k.Kind <> Knobs.OptimizerGate && k.Values |> List.exists (fun v -> v.Mirror))
-        |> List.map (fun k -> k.Name)
+        Knobs.all |> List.filter (fun k -> k.Kind <> Knobs.OptimizerGate && k.Values |> List.exists _.Mirror)
+        |> List.map _.Name
     check "registry: mirror arms only on optimizer gates" strayMirror.IsEmpty
         (if strayMirror.IsEmpty then "" else $"""{String.concat ", " strayMirror}: a mirror value on a knob whose Kind is not OptimizerGate""")
     check "registry: Knobs.tryFind finds every entry"
         (Knobs.all |> List.forall (fun k -> Knobs.tryFind k.Name = Some k)) ""
     setDiff "registry optimizer gates = Optimize.optimizerGates" "Optimize.optimizerGates (Kind = OptimizerGate)"
-        (Knobs.all |> List.filter (fun k -> k.Kind = Knobs.OptimizerGate) |> List.map (fun k -> k.Name))
+        (Knobs.all |> List.filter (fun k -> k.Kind = Knobs.OptimizerGate) |> List.map _.Name)
         Optimize.optimizerGates
     check "Optimize.optimizerGates has no duplicate"
         (List.length (List.distinct Optimize.optimizerGates) = Optimize.optimizerGates.Length) ""
     setDiff "registry mirror arms = Optimize.optimizerGateMirrors" "Optimize.optimizerGateMirrors (a `mirror` value)"
-        (Knobs.all |> List.collect (fun k -> k.Values |> List.filter (fun v -> v.Mirror) |> List.map (fun v -> k.Name + "=" + v.Spell)))
+        (Knobs.all |> List.collect (fun k -> k.Values |> List.filter _.Mirror |> List.map (fun v -> k.Name + "=" + v.Spell)))
         (Optimize.optimizerGateMirrors |> List.map (fun (k, v) -> k + "=" + v))
     setDiff "registry cleared knobs = suiteClearedKnobs" "CliSelfTests.suiteClearedKnobs (Suite = Cleared / ClearedAndPinned)"
         (Knobs.all
          |> List.filter (fun k -> match k.Suite with Knobs.Cleared | Knobs.ClearedAndPinned _ -> true | _ -> false)
-         |> List.map (fun k -> k.Name))
+         |> List.map _.Name)
         suiteCleared
     setDiff "registry pinned knobs = suitePinnedKnobs" "CliSelfTests.suitePinnedKnobs (Suite = Pinned / ClearedAndPinned)"
         (Knobs.all
          |> List.choose (fun k -> match k.Suite with Knobs.Pinned p | Knobs.ClearedAndPinned p -> Some (k.Name + "=" + p) | _ -> None))
         (suitePinned |> List.map (fun (k, v) -> k + "=" + v))
     setDiff "registry persisted keys = Setup.persistedToolchainKeys" "Setup.persistedToolchainKeys (Toolchain = Persisted)"
-        (Knobs.all |> List.filter (fun k -> k.Toolchain = Knobs.Persisted) |> List.map (fun k -> k.Name))
+        (Knobs.all |> List.filter (fun k -> k.Toolchain = Knobs.Persisted) |> List.map _.Name)
         Setup.persistedToolchainKeys
 
     match root with

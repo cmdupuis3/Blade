@@ -121,10 +121,23 @@ module IdeDeductions =
     let internal pairs = new System.Threading.AsyncLocal<(string * (string list * Blade.Deduce.Parity list)) list>()
     let internal packs = new System.Threading.AsyncLocal<(string * (string * Blade.Deduce.Parity)) list>()
     let internal kernels = new System.Threading.AsyncLocal<KernelInfo list>()
+    /// One declared symmetry claim and its verdict (see ClaimVerdicts below).
+    type ClaimInfo = {
+        CSpan: Span
+        /// The kernel or function the claim is written on (`<kernel>` for a lambda).
+        COwner: string
+        /// The clause as written, `comm(a, b)` / `anticomm(x, y)`.
+        CClaim: string
+        /// PROVED / REFUTED / CONSISTENT / UNEVALUATED / LICENCE.
+        CVerdict: string
+        CReason: string
+    }
+    let internal claims = new System.Threading.AsyncLocal<ClaimInfo list>()
     let reset () =
         pairs.Value <- []
         packs.Value <- []
         kernels.Value <- []
+        claims.Value <- []
     let addPairs (funcName: string) (paramNames: string list) (ps: Blade.Deduce.Parity list) =
         pairs.Value <- (funcName, (paramNames, ps)) :: pairs.Value
     let addPack (funcName: string) (packParam: string) (p: Blade.Deduce.Parity) =
@@ -136,4 +149,111 @@ module IdeDeductions =
     let getPairs () = read pairs
     let getPacks () = read packs
     let getKernels () = read kernels
+    let addClaim (info: ClaimInfo) =
+        claims.Value <- info :: (match box claims.Value with null -> [] | _ -> claims.Value)
+    let getClaims () = read claims
+
+/// The VERDICT on each declared symmetry claim (`where comm(...)` /
+/// `where anticomm(...)`, a pack's included; formalism 4, deep review 2 rows
+/// L12 / L13): PROVED by deduction (the parity tables), REFUTED by a concrete
+/// counterexample (the claim is then a BL4013 error and never reaches a
+/// plan), CONSISTENT (the counterexample evaluator ran at every sample and
+/// found none -- evidence, not a proof), UNEVALUATED (the evaluator stopped
+/// at a construct it does not run; the reason names it) or LICENCE (under
+/// `reynolds`, where the clause is an iteration licence, not a claim about
+/// the kernel). A CONSISTENT or UNEVALUATED claim is TRUSTED: its storage is
+/// what it declares. One record per claim, to `blade plan` (rule
+/// `symmetry-claim`) and to the `ide check` payload's `claims`.
+module ClaimVerdicts =
+    let proved = "PROVED"
+    let refuted = "REFUTED"
+    let consistent = "CONSISTENT"
+    let unevaluated = "UNEVALUATED"
+    let licence = "LICENCE"
+    /// The plan rule the records carry.
+    let rule = "symmetry-claim"
+    /// Worst first: a group's verdict is the worst of its pairs'.
+    let rank (v: string) =
+        if v = refuted then 4
+        elif v = unevaluated then 3
+        elif v = consistent then 2
+        elif v = licence then 1
+        else 0
+    let record (span: Span) (owner: string) (claim: string) (verdict: string) (reason: string) =
+      // A compiler-made copy of a declaration (`t__share1`) repeats its
+      // source's claim: the source's record is the one.
+      if not (owner.Contains "__") then
+        IdeDeductions.addClaim { CSpan = span; COwner = owner; CClaim = claim; CVerdict = verdict; CReason = reason }
+        Blade.Effects.Decisions.record
+            { Rule = rule; Version = 1; Span = span
+              Subject = $"{claim} on {owner}"
+              Outcome = Blade.Effects.Applied
+              Evidence = [ $"verdict: {verdict}"; $"reason: {reason}" ] }
+    /// The two kinds of proof. The parity tables prove a MIRROR-EXACT law:
+    /// both orders of the body are the same floating-point computation. The
+    /// ring normal form proves equality as polynomials: exact for (wrapping)
+    /// integers, and for floats up to rounding, because it reassociates.
+    let provedMirror = "mirror-exact (the parity tables: both orders are the same floating-point computation)"
+    let provedRing = "equal as polynomials (the ring normal form: exact for integers; floats up to rounding)"
+    let provedCases = "equal by cases on the order of the parameters (exact for integers; for floats over the reals: a NaN operand and the sign of zero are outside it)"
+    /// The reason text of a proof of one pair.
+    let rec proofText (k: Blade.Deduce.ProofKind) : string =
+        match k with
+        | Blade.Deduce.ProofMirror -> provedMirror
+        | Blade.Deduce.ProofRing -> provedRing
+        | Blade.Deduce.ProofCases -> provedCases
+        | Blade.Deduce.ProofTransposed inner ->
+            let kind =
+                match inner with
+                | Blade.Deduce.ProofMirror -> "mirror-exact"
+                | Blade.Deduce.ProofCases -> "equal by cases"
+                | _ -> "equal as polynomials"
+            $"the kernel is {kind} in its two cell parameters, so the result is its own transpose under the swap (the transposed law)"
+    /// A pair's verdict, from the deduction and the evaluator's outcome.
+    let ofOutcome (o: Blade.Deduce.SwapLawOutcome) : string * string =
+        match o with
+        | Blade.Deduce.LawRefuted _ -> refuted, "a counterexample"
+        // SYNTACTIC: neither parameter occurs (never inferred from a count).
+        | Blade.Deduce.LawNotRead -> proved, "the body does not read the pair"
+        | Blade.Deduce.LawConsistent (0, _) -> unevaluated, "no sample completed"
+        | Blade.Deduce.LawConsistent (n, reading) -> consistent, $"no counterexample at {n} evaluated sample(s){reading}"
+        | Blade.Deduce.LawUnevaluated b -> unevaluated, $"the evaluator stops at {b}"
+    /// THE VERDICT OF ONE CLAIMED PAIR, from its proof (if deduction found
+    /// one) and the counterexample evaluator's outcome (None: not run, complex
+    /// elements). A concrete counterexample OUTRANKS a proof: the claim is
+    /// refused, the note saying deduction had claimed one (a defect to report).
+    /// An anticomm proof covers the sign law, not the diagonal: without a
+    /// diagonal the evaluator ran, it is not PROVED.
+    let decide (proof: Blade.Deduce.ProofKind option) (negate: bool) (outcome: Blade.Deduce.SwapLawOutcome option)
+               : Result<string * string, Blade.Deduce.LawWitness * string> =
+        match outcome, proof with
+        | Some (Blade.Deduce.LawRefuted ({ Failure = Blade.Deduce.SwapLawFails _ } as w)), Some k ->
+            Error (w, $" (deduction had claimed a proof -- {proofText k} -- and a concrete counterexample outranks it: please report this)")
+        // The diagonal is not what the sign-law proof covers: a plain refusal.
+        | Some (Blade.Deduce.LawRefuted w), _ -> Error (w, "")
+        | None, Some k ->
+            if negate then Ok (unevaluated, $"the sign law is proved ({proofText k}) but the diagonal is not evaluated: complex elements")
+            else Ok (proved, proofText k)
+        | None, None -> Ok (unevaluated, "the evaluator stops at a complex element type")
+        | Some o, Some k ->
+            if not negate then Ok (proved, proofText k)
+            else
+                match o with
+                | Blade.Deduce.LawUnevaluated b -> Ok (unevaluated, $"the sign law is proved ({proofText k}) but the diagonal is not evaluated: the evaluator stops at {b}")
+                | Blade.Deduce.LawConsistent (0, _) -> Ok (unevaluated, $"the sign law is proved ({proofText k}) but no diagonal sample completed")
+                | _ -> Ok (proved, proofText k)
+        | Some o, None -> Ok (ofOutcome o)
+    /// Combine per-pair (verdict, reason) results into the group's: the
+    /// worst verdict, with the reasons of the pairs that carry it.
+    let combine (pairs: (string * string * string) list) : string * string =
+        match pairs with
+        | [] -> proved, "no pair to check"
+        | _ ->
+            let worst = pairs |> List.maxBy (fun (_, v, _) -> rank v)
+            let (_, wv, _) = worst
+            let reasons =
+                pairs |> List.filter (fun (_, v, _) -> v = wv)
+                |> List.map (fun (pair, _, r) -> if pairs.Length = 1 then r else $"({pair}) {r}")
+                |> List.distinct
+            wv, String.concat "; " reasons
 

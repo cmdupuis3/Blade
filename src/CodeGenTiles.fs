@@ -252,7 +252,7 @@ let planTiles (modul: IRModule) : Map<string, TilePlan> * Map<IRId, TilePlan> =
                                   Phase1 = p1; Phase2 = p2; Release = rel })
                         for (id, _, _, _) in resolved do claimed.Add id |> ignore
                         if verbose then
-                            let unread = inputPlans |> List.filter (fun i -> not i.Observed) |> List.map (fun i -> i.CppName)
+                            let unread = inputPlans |> List.filter (fun i -> not i.Observed) |> List.map _.CppName
                             let note =
                                 if unread.IsEmpty then ""
                                 else sprintf "; no reader but the nest for %s (unneeded chunks never fetched)" (String.concat ", " unread)
@@ -267,7 +267,7 @@ let planTiles (modul: IRModule) : Map<string, TilePlan> * Map<IRId, TilePlan> =
         | _ -> ()
     let byOutput = plans |> Seq.map (fun p -> p.Output, p) |> Map.ofSeq
     let byRead =
-        plans |> Seq.filter (fun p -> p.Hoisted)
+        plans |> Seq.filter _.Hoisted
         |> Seq.collect (fun p -> p.Inputs |> List.map (fun i -> i.ReadId, p))
         |> Map.ofSeq
     byOutput, byRead

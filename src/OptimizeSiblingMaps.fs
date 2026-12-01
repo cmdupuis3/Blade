@@ -116,7 +116,7 @@ let recordSiblingMaps (subject: string) (outcome: Blade.Effects.DecisionOutcome)
 /// side-table plan; before the early pool-release schedule, which reads the
 /// table's protected ids).
 let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (singleModule: bool) (modul: IRModule) : unit =
-    if modul.Functions |> List.exists (fun f -> f.IsCudaKernel) then () else
+    if modul.Functions |> List.exists _.IsCudaKernel then () else
     let enabled = siblingMapsEnabled ()
     // revision reuse (BLADE_TILE_CACHE) plans tiled bindings at emission: v1
     // leaves every map its own loop under it
@@ -263,7 +263,7 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
                           match Blade.IRTotality.auditCallable resolve (fun _ -> None) deferredW { k with Body = body' } [] with
                           | Error why -> Some (Error $"the halo kernel is not proved total beyond its certified window reads ({why})")
                           | Ok () ->
-                          let inputs = reads |> List.map (fun r -> r.ArrayId) |> Set.ofList
+                          let inputs = reads |> List.map _.ArrayId |> Set.ofList
                           if inputs |> Set.exists modul.ProviderReads.ContainsKey then
                               // E1 (G106): every window read goes to ONE streamed rank-1
                               // Zarr variable read through the certified uniform cursor
@@ -389,7 +389,7 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
             match v with
             | IRCompute (IRApplyCombinator info) ->
                 let ops = info.Arrays |> List.choose (function IRVar (a, _) -> Some a | _ -> None) |> Set.ofList
-                let caps = match resolve info.Kernel with Some k -> k.Captures |> List.map (fun c -> c.Id) |> Set.ofList | None -> Set.empty
+                let caps = match resolve info.Kernel with Some k -> k.Captures |> List.map _.Id |> Set.ofList | None -> Set.empty
                 Set.union ops caps
             | _ -> Set.empty
         // greedy grouping in spine order

@@ -1745,7 +1745,7 @@ let runFoldLanesTests () : BlockResult =
                   |> List.map (fun k -> pinEnv k null))
                  @ (env |> List.map (fun (k, v) -> pinEnv k v))
              let r = cppOf false name src
-             pins |> List.rev |> List.iter (fun d -> d.Dispose())
+             pins |> List.rev |> List.iter _.Dispose()
              match r with
              | Error e -> fail name e
              | Ok cpp ->
@@ -1933,7 +1933,7 @@ let runRowContractionTileTests () : BlockResult =
     for (name, env, src, must, mustNot) in cases do
         let pins = env |> List.map (fun (k, v) -> pinEnv k v)
         let r = cppOf false name src
-        pins |> List.rev |> List.iter (fun d -> d.Dispose())
+        pins |> List.rev |> List.iter _.Dispose()
         match r with
         | Error e -> fail name e
         | Ok cpp ->

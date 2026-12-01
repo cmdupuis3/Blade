@@ -1873,7 +1873,7 @@ let runOmpPragmaTests () : Blade.Tests.TestHarness.BlockResult =
      | Error e -> fail name ($"lower: {e}")
      | Ok ir ->
          let find (n: string) : IRBinding option =
-             ir.Modules |> List.collect (fun m -> m.Bindings) |> List.tryFind (fun (b: IRBinding) -> b.Name = n)
+             ir.Modules |> List.collect _.Bindings |> List.tryFind (fun (b: IRBinding) -> b.Name = n)
          let ixOf (b: IRBinding) =
              match b.Type with
              | ArrayElem at -> List.tryHead at.IndexTypes
@@ -1911,8 +1911,8 @@ let runOmpPragmaTests () : Blade.Tests.TestHarness.BlockResult =
      match lower src with
      | Error e -> fail name ($"lower: {e}")
      | Ok ir ->
-         let binds = ir.Modules |> List.collect (fun m -> m.Bindings)
-         let fns = ir.Modules |> List.collect (fun m -> m.Functions) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+         let binds = ir.Modules |> List.collect _.Bindings
+         let fns = ir.Modules |> List.collect _.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
          let res (x: IRExpr) =
              match x with
              | IRVar (id, _) when fns.ContainsKey id -> Some fns.[id]
@@ -3002,7 +3002,7 @@ let private compileProgramFileBacked (outputDir: string) (name: string) (src: st
     compileLoweredModeWith false Ok outputDir name (fun () ->
         match fst (Lowering.lowerDiag (Some path) src) with
         | Ok (ir, _) -> Ok ir
-        | Error ds -> Error (ds |> List.map (fun d -> d.Message) |> String.concat "; "))
+        | Error ds -> Error (ds |> List.map _.Message |> String.concat "; "))
 
 let private compileProgramMode (testMode: bool) (outputDir: string) (name: string) (src: string) : Result<string, string> =
     compileProgramModeWith testMode Ok outputDir name src
@@ -4552,7 +4552,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
                  let licensed = exactAll @ [ "a3 = 0.0"; "i3 = inf"; "n3 = 0.0"; "j3 = inf"; "a4 = 0.0"; "i4 = inf" ]
                  let strict = exactAll @ [ "a3 = -0.0"; "i3 = -inf"; "n3 = -0.0"; "j3 = -inf"; "a4 = -0.0"; "i4 = -inf" ]
                  let lacksOf (want: string list) (out: string) =
-                     let lines = (stripTiming out).Split('\n') |> Array.map (fun l -> l.Trim())
+                     let lines = (stripTiming out).Split('\n') |> Array.map _.Trim()
                      want |> List.filter (fun e -> not (Array.contains e lines))
                  let lacks = lacksOf licensed
                  let c1Of (out: string) = Map.tryFind "c1" (scalarBindings (stripTiming out))
@@ -4614,7 +4614,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
                              match runProgramFixedTeam exe t with
                              | Error e -> [ $"{tag} T={t}: {e}" ]
                              | Ok out ->
-                                 let lines = (stripTiming out).Split('\n') |> Array.map (fun x -> x.Trim())
+                                 let lines = (stripTiming out).Split('\n') |> Array.map _.Trim()
                                  want |> List.filter (fun w -> not (Array.contains w lines)) |> List.map (fun w -> $"{tag} T={t} lacks `{w}`"))
                      formBad @ runBad)
          if bad.IsEmpty then
@@ -4908,7 +4908,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
              | Error e -> Error e
              | Ok (ds, _) ->
                  let omp = ds |> List.filter (fun d -> d.Rule = "omp")
-                 let subjects = omp |> List.map (fun d -> d.Subject) |> List.sort
+                 let subjects = omp |> List.map _.Subject |> List.sort
                  let outcomeOf (d: Blade.Effects.Decision) =
                      match d.Outcome with
                      | Blade.Effects.Applied -> "applied [" + String.concat "; " d.Evidence + "]"
@@ -4944,7 +4944,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
              let e = e.Replace("\r\n", "\n").Trim()
              let e = if e.StartsWith "exit " then e.Substring(e.IndexOf(':') + 1).Trim() else e
              System.Text.RegularExpressions.Regex.Replace(e, @"--> [^\n]*?\.blade((?::\d+)+)", "--> <file>$1")
-         let lines (e: string) = (normalize e).Split('\n') |> Array.map (fun l -> l.Trim()) |> List.ofArray
+         let lines (e: string) = (normalize e).Split('\n') |> Array.map _.Trim() |> List.ofArray
          let fails (tag: string) (src: string) : Result<string, string> =
              match compileProgramFileBacked outputDir ("g55_ff_" + tag) src with
              | Error e -> Error ($"{tag} build: {e}")

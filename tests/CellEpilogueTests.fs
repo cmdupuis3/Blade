@@ -1063,7 +1063,7 @@ let runCellEpilogueTests () : BlockResult =
          let lowerIt () =
              match fst (Lowering.lowerDiag (Some path) src) with
              | Ok (ir, _) -> Ok ir
-             | Error ds -> Error (ds |> List.map (fun d -> d.Message) |> String.concat "; ")
+             | Error ds -> Error (ds |> List.map _.Message |> String.concat "; ")
          match lowerIt () with
          | Error e -> Error ("lower: " + e)
          | Ok _ ->

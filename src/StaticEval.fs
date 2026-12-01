@@ -535,7 +535,7 @@ type private Fuel = {
 /// every CHILD of a node, so both operands of a `+` received the same
 /// `fuel - 1` from their parent -- it bounded evaluation DEPTH while being
 /// documented as a step count. 100,000 nested `evalExpr` frames exhaust even
-/// the 64 MB stack every compiler entry point runs on
+/// the 64 MB stack every compiler entry point then ran on
 /// (`Runtime.largeStackBytes`), so the "step limit exceeded" error was
 /// unreachable for exactly the input it was written for: `static function
 /// bomb(n: Int) -> Int = bomb(n + 1)` killed the compiler process with an
@@ -548,9 +548,10 @@ let maxSteps = 100_000
 ///
 /// SIZED AGAINST THE STACK: one evaluation level costs well under 2 KB
 /// across its `Result.bind` closures, so 4,096 levels is a few MB against
-/// the 64 MB stack, two orders of magnitude of headroom. Lowering that
-/// thread's stack size without lowering this re-arms the crash described
-/// above.
+/// the compiler's stack (64 MB when this was sized; 256 MB since tail calls
+/// went off, TAILCALLS-OFF), two orders of magnitude of headroom. Lowering that
+/// thread's stack size without lowering this now meets StackGuard's BL7006
+/// (evalCore's guard) instead of the crash described above.
 ///
 /// A ceiling on NESTING, not on how many times a static function may
 /// recurse in total: a static call costs one level, so it admits ~4,000
@@ -713,6 +714,9 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
     elif fuel.Left <= 0 then
         Error "Static evaluation: step limit exceeded (possible infinite recursion)"
     else
+    // TAILCALLS-OFF: grows with the nesting of the folded expression and of static calls, under the
+    // `maxDepth` budget above; the stack guard is the floor under that budget.
+    StackGuard.check "static evaluation" expr.Span
     fuel.Left <- fuel.Left - 1
     match expr.Kind with
     // A LITERAL-ONLY subtree (literals, unary -, + - * / % ^, math

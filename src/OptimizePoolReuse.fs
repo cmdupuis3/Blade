@@ -175,7 +175,7 @@ let planPoolReuse (mayRetain: Set<IRId> -> Set<IRId> -> IRExpr -> bool) (modul: 
         // PM60: an IMMUTABLE array -- a parameter of this function or a let of
         // its own body, never named by an assignment (an array's extents never
         // change, so its run-time extents are one value for the whole call).
-        let paramIds = f.Params |> List.map (fun p -> p.VarId) |> Set.ofList
+        let paramIds = f.Params |> List.map _.VarId |> Set.ofList
         let ownIds = Set.union paramIds (lets |> List.map fst |> Set.ofList)
         let immutable (id: IRId) = ownIds.Contains id && not (assignedAnywhere.Contains id)
         // `literal` restricts the ANALYSIS to the previous literal-only planner;

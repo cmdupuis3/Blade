@@ -416,7 +416,7 @@ type BackendArtifact =
 /// program to the C++ lane unchanged. The lane can therefore only be
 /// all-correct or absent, which is what lets it grow against a byte-pinned
 /// corpus without ever half-compiling anything.
-let compileArtifactWith (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, string> =
+let private compileArtifactWithUnguarded (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, string> =
     if not (File.Exists filePath) then
         Error $"File not found: {filePath}"
     else
@@ -450,6 +450,14 @@ let compileArtifactWith (options: Blade.CodeGenState.ProgramEmissionOptions) (fi
                         | ks ->
                             eprintfn "[blade] llvm lane: %s (%s)" (EmitLlvm.ompCensusPhrase ()) (String.concat ", " ks)
                         Ok (LlvmArtifact ll)
+
+/// The artifact verbs' pipeline (emit, compile, run) as ONE COMPILE UNIT (TAILCALLS-OFF, StackGuard.compileUnit):
+/// a BL7006 raised out of it, or swallowed by a catch-all inside it (front end, validation, either back end), is
+/// the verb's coded failure instead of an artifact.
+let compileArtifactWith (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, string> =
+    Blade.StackGuard.compileUnit (fun () -> compileArtifactWithUnguarded options filePath verbose strictPins) (fun d ->
+        let sm = try Some (Blade.Diagnostics.SourceMap.ofSources [ filePath, File.ReadAllText filePath ]) with _ -> None
+        Error (Blade.Diagnostics.Render.render (not Console.IsErrorRedirected) sm d))
 
 /// The default-options spelling: no private-spool grant.
 let compileArtifact (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, string> =
@@ -666,8 +674,22 @@ let compileToExe (filePath: string) (outputPath: string option) (verbose: bool) 
 
 /// One stderr line naming an OS-level crash of the compiled program
 /// (Build.describeCrashExit); the exit code itself is passed through unchanged.
-let private reportCrash (exitCode: int) : unit =
-    match describeCrashExit exitCode with
+let private reportCrash (filePath: string) (exitCode: int) (programOutput: string) : unit =
+    // A compiled program that reported its own stack overflow (BL8017, blade_runtime.hpp's handler) names a
+    // FUNCTION, which is all its shadow stack holds; the declaration's place is known here, where the program
+    // was just lowered (IR.declSpanOf), so the report gets its `-->` line from this side.
+    let overflowAt =
+        if not (programOutput.Contains "error[BL8017]: ") then None
+        else
+            let m = System.Text.RegularExpressions.Regex.Match(programOutput, @"(?m)^  (?:in|under) `([^`\r\n]+)`")
+            if not m.Success then None
+            else
+                let s = Blade.IR.declSpanOf m.Groups[1].Value
+                if s.StartLine > 0 then
+                    Some $"  --> {defaultArg s.File filePath}:{s.StartLine}:{max 1 s.StartCol} (the declaration of `{m.Groups[1].Value}`)"
+                else None
+    overflowAt |> Option.iter (eprintfn "%s")
+    match describeCrashExitAfter exitCode programOutput with
     | Some line -> eprintfn "%s" line
     | None -> ()
 
@@ -702,7 +724,7 @@ let runFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: stri
                     1
                 | Ok (exitCode, output) ->
                     printf "%s" output
-                    reportCrash exitCode
+                    reportCrash filePath exitCode output
                     exitCode
         match mpiRanks with
         | None -> runIt ()
@@ -806,10 +828,10 @@ let replLoop () : int =
     /// `transient` is the synthetic name a bare expression was wrapped in
     /// (stripped in display), else None. Returns Some (lines, printedCount,
     /// info) on a clean exit, or None if the snippet must not be kept.
-    let compileRunEcho (candidate: ResizeArray<string>) (targetName: string option) (transient: string option)
+    let compileRunEcho (candidate: ResizeArray<string>) (current: RS.Placement) (targetName: string option) (transient: string option)
         : (string[] * int * Map<string, ReplTypes.Info>) option =
         let useColor = not Console.IsErrorRedirected
-        match engine.EvalCandidate(candidate, targetName, None, eprintfn "%s") with
+        match engine.EvalCandidate(candidate, targetName, None, eprintfn "%s", [ current ]) with
         | RS.CandidateRejected (ds, sm) ->
             // Front-end / validate rejection: same diagnostics as compileToExe's Error arm.
             eprintfn "%s" (Blade.Diagnostics.Render.renderAll useColor (Some sm) ds)
@@ -850,20 +872,25 @@ let replLoop () : int =
                 eprintfn "[exit %d -- snippet not kept]" r.ExitCode
                 None
 
+    // A diagnostic about another submission names it an "input" (and quotes
+    // its line: the prompt shows no numbers to name it by).
+    engine.Noun <- "input"
     let evaluate (snippet: string) =
         let trimmed = snippet.Trim()
         if trimmed = "" then () else
+        engine.BeginSubmission None
         if RS.declRe.IsMatch (RS.classifyTarget trimmed) then
             // Declaration: rebinding replaces the earlier definition IN PLACE
             // so later snippets referencing the name see the update.
-            let (candidate, _) = engine.DeclarationCandidate trimmed
+            let (candidate, idx) = engine.DeclarationCandidate trimmed
+            let current : RS.Placement = { Index = idx; Prefix = 0; PrefixRow = 0; SubLine = 1 }
             // The submission's "return value" is its LAST top-level binding
             // (a :paste block may declare several); echo only that one.
             let lastTarget =
                 trimmed.Replace("\r\n", "\n").Split('\n')
                 |> Array.choose RS.bindingName
                 |> Array.tryLast
-            match compileRunEcho candidate lastTarget None with
+            match compileRunEcho candidate current lastTarget None with
             | None -> ()
             | Some (lines, printed, info) ->
                 let mutable printed = printed
@@ -884,9 +911,10 @@ let replLoop () : int =
             // Reassignment (`b = b + 1`, `b += 1`, etc.): the engine wraps it
             // in a hidden binding whose value IS the ExprAssign, and KEEPS the
             // wrapper so the mutation persists.
-            let (candidate, _, _, _) = engine.AssignmentCandidate trimmed
+            let (candidate, idx, hidden, row) = engine.AssignmentCandidate trimmed
+            let current : RS.Placement = { Index = idx; Prefix = $"let {hidden} = ".Length; PrefixRow = row; SubLine = 1 }
             let root = (RS.assignRe.Match (RS.classifyTarget trimmed)).Groups.[1].Value
-            match compileRunEcho candidate (Some root) None with
+            match compileRunEcho candidate current (Some root) None with
             | None -> ()                                    // static/unknown/etc -> not kept
             | Some (lines, printed, _) ->
                 if printed = 0 then printfn "(ok)"          // e.g. array reassign isn't auto-printed
@@ -910,8 +938,9 @@ let replLoop () : int =
                 // signature straight from the typechecker.
                 printfn "%s\n\t%s" n s
             | None ->
-                let (candidate, _, transient, _) = engine.ExpressionCandidate trimmed
-                match compileRunEcho candidate (Some transient) (Some transient) with
+                let (candidate, idx, transient, row) = engine.ExpressionCandidate trimmed
+                let current : RS.Placement = { Index = idx; Prefix = $"let {transient} = ".Length; PrefixRow = row; SubLine = 1 }
+                match compileRunEcho candidate current (Some transient) (Some transient) with
                 | None -> ()
                 | Some (_, printed, info) ->
                     if printed = 0 then
@@ -1228,7 +1257,11 @@ let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
                 | Error errs ->
                     eprintfn "plan: IR validation failed (%s); emission decisions are missing" (String.concat "; " errs)
                     None
-            let ds = Blade.Effects.Decisions.drain ()
+            // The symmetry-claim verdicts (TypeCheckIde.ClaimVerdicts) are not
+            // optimization decisions: they print in their own section.
+            let ds, claims =
+                Blade.Effects.Decisions.drain ()
+                |> List.partition (fun d -> d.Rule <> Blade.TypeCheckIde.ClaimVerdicts.rule)
             // LANE-CORRECT PLAN (bench gap G23). With BLADE_LLVM on, the plan
             // asks the same question `compileArtifact` asks -- does the LLVM
             // lane take this program? -- and, when it does, re-states the C++-
@@ -1284,7 +1317,12 @@ let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
                         | Blade.Toolchain.PoolLaneCpp -> "cpp-blade_pool"
                     $",\"build\":{{\"pool_retain\":{{\"arm\":\"{retention.Arm}\",\"setting\":{Blade.Effects.Decisions.jsonString retention.Setting},\"source\":{Blade.Effects.Decisions.jsonString retention.Source},\"max_block\":{retention.MaxBlockBytes},\"budget\":{retention.BudgetBytes},\"budget_scope\":\"{Blade.Toolchain.poolBudgetScope poolLane}\",\"runtime\":\"{poolRuntime}\",\"malformed\":{malformed}}},\"print_form\":{Blade.Effects.Decisions.jsonString (Blade.PrintForm.describe ())}}}"
                 // `{"file":..,"decisions":[..]}` -> add the manifest as a sibling.
-                printfn "%s" (js.Substring(0, js.Length - 1) + laneJs + buildJs + ",\"inputs\":" + Blade.RunRecord.renderJson inputs + "}")
+                let claimsJs =
+                    let cjs = Blade.Effects.Decisions.renderJson filePath claims
+                    // `{"file":..,"decisions":[..]}` -> the array alone.
+                    let i = cjs.IndexOf ",\"decisions\":"
+                    cjs.Substring(i + ",\"decisions\":".Length, cjs.Length - i - ",\"decisions\":".Length - 1)
+                printfn "%s" (js.Substring(0, js.Length - 1) + laneJs + buildJs + ",\"inputs\":" + Blade.RunRecord.renderJson inputs + ",\"claims\":" + claimsJs + "}")
             else
                 printfn "plan: %s -- %d optimization decision(s)" filePath ds.Length
                 match lane with
@@ -1296,6 +1334,13 @@ let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
                 printfn "build: print form: %s" (Blade.PrintForm.describe ())
                 for d in ds do
                     printfn "  %s" (Blade.Effects.Decisions.render d)
+                // One line per declared symmetry claim: its verdict and reason.
+                if not claims.IsEmpty then
+                    printfn "claims: %d declared symmetry claim(s) (PROVED / CONSISTENT / UNEVALUATED / LICENCE; a REFUTED claim is a BL4013 error)" claims.Length
+                    for d in claims do
+                        let field (p: string) = Blade.Effects.Decisions.evidenceField p d |> Option.defaultValue ""
+                        let where = if d.Span.StartLine > 0 then $" @ {d.Span.StartLine}:{d.Span.StartCol}" else ""
+                        printfn "  %s%s: %s -- %s" d.Subject where (field "verdict") (field "reason")
                 printfn "inputs: %d (identity policy: `content` = folded at compile time, hashed; `version` = read at run time, size + mtime observed -- BLADE_RUN_RECORD=<path> writes the run record)" inputs.Length
                 for e in inputs do
                     printfn "  %s" (Blade.RunRecord.renderEntry e)
@@ -1307,6 +1352,10 @@ let checkFile (filePath: string) (strictPins: bool) : int =
     else
         let source = File.ReadAllText(filePath)
         let useColor = not Console.IsErrorRedirected
+        // TAILCALLS-OFF: ONE COMPILE UNIT (StackGuard.compileUnit's rule, by hand because the verb prints as it
+        // goes): a BL7006 raised out of a phase reaches Cli.dispatch; one swallowed inside by a catch-all is
+        // answered below, before `OK`.
+        let guardMark = Blade.StackGuard.mark ()
         // Same shape as compileFile's `lowerFileDiag`: parse the entry ONCE,
         // resolve file-based imports from that AST, then check the whole set as
         // ONE program. With nothing to resolve, the entry parse is the only
@@ -1377,6 +1426,9 @@ let checkFile (filePath: string) (strictPins: bool) : int =
                         let ds = errs |> List.map Blade.IRValidate.diagnosticOfValidationMessage
                         reportFailure (Blade.Diagnostics.Render.renderAll useColor (Some sm) ds)
                     | Ok _ ->
+                    match Blade.StackGuard.swallowedSince guardMark with
+                    | Some d -> reportFailure (Blade.Diagnostics.Render.render useColor (Some sm) d)
+                    | None ->
                         printfn "OK"
                         0
 

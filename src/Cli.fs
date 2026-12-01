@@ -230,6 +230,22 @@ let private dispatchInner (args: string[]) : int =
 
     | _ -> usageFailure ($"""unrecognized command: {(String.Join(" ", args))}""")
 
+/// The source StackGuard's BL7006 (which can rise from any phase, past the verbs' own rendering) is
+/// rendered against when it escapes a verb: the span's own file when it names one, else the file a file
+/// verb was given, so the report carries its snippet. None for every other code (their rendering here is
+/// pinned as it was) and when no source can be read.
+let private escapedSourceMap (args: string[]) (d: Blade.Diagnostics.Diagnostic) : Blade.Diagnostics.SourceMap option =
+    let fileArg =
+        match args with
+        | a when a.Length >= 2 && (a[0] = "run" || a[0] = "compile" || a[0] = "emit" || a[0] = "check" || a[0] = "plan") ->
+            a[1..] |> Array.tryFind (fun x -> x.EndsWith ".blade" && File.Exists x)
+        | _ -> None
+    let file = match d.Span.File with Some f when File.Exists f -> Some f | _ -> fileArg
+    match file with
+    | Some f when d.Span.StartLine > 0 && d.Code = Blade.StackGuard.Code ->
+        (try Some (Blade.Diagnostics.SourceMap.ofSources [ f, File.ReadAllText f ]) with _ -> None)
+    | _ -> None
+
 /// Top-level error boundary: turns any escaping exception into a rendered
 /// diagnostic on stderr (exit 1) instead of a raw .NET stack trace. A typed
 /// BladeDiagnosticException renders as itself; any other exception becomes a
@@ -242,7 +258,7 @@ let dispatch (args: string[]) : int =
     with
     | Blade.Diagnostics.BladeDiagnosticException d ->
         let useColor = not System.Console.IsErrorRedirected
-        eprintfn "%s" (Blade.Diagnostics.Render.render useColor None d)
+        eprintfn "%s" (Blade.Diagnostics.Render.render useColor (escapedSourceMap args d) d)
         1
     | ex ->
         // An exception is allowed to carry an empty Message (a bare `raise

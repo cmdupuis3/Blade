@@ -2405,7 +2405,7 @@ let installCppNameTable (modul: IRModule) : IRModule =
         | FuncElem _ -> true
         | _ -> false
     let bindingRaws =
-        modul.Bindings |> List.map (fun b -> b.Name) |> List.filter (fun n -> not (n.StartsWith "_(")) |> List.distinct
+        modul.Bindings |> List.map _.Name |> List.filter (fun n -> not (n.StartsWith "_(")) |> List.distinct
     let mutable census =
         seq {
             for n in bindingRaws do yield n; yield baseCppName n
@@ -2455,11 +2455,11 @@ let installCppNameTable (modul: IRModule) : IRModule =
         modul.Functions
         |> List.groupBy (fun f -> baseCppName f.Name)
         |> List.choose (fun (_, fs) ->
-            match fs |> List.distinctBy (fun f -> f.Id) with
+            match fs |> List.distinctBy _.Id with
             | [] | [_] -> None
             | many ->
                 let keep = many |> List.sortBy (fun f -> (if f.Name = f.SourceName then 0 else 1), f.Id) |> List.head
-                Some (many |> List.filter (fun f -> f.Id <> keep.Id) |> List.map (fun f -> f.Id)))
+                Some (many |> List.filter (fun f -> f.Id <> keep.Id) |> List.map _.Id))
         |> List.concat |> Set.ofList
     let callableNames = System.Collections.Generic.Dictionary<IRId, string>()
     for f in modul.Functions do

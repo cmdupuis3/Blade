@@ -127,7 +127,7 @@ let blasPreference () : BlasPreferenceDecision =
         match blasFlavor () with
         | FlavorMkl -> decide PreferLibrary "auto" (note + "the library is identified as MKL (BLADE_BLAS_FLAVOR=mkl): library preferred")
         | _ -> decide PreferNative "auto" (note + "the library is not identified as MKL: native kernels preferred where eligible")
-    match raw |> Option.map (fun v -> v.Trim().ToLowerInvariant()) with
+    match raw |> Option.map _.Trim().ToLowerInvariant() with
     | None | Some "" | Some "auto" -> resolveAuto ""
     | Some "native" -> decide PreferNative "native" ""
     | Some ("library" | "blas") -> decide PreferLibrary "library" ""

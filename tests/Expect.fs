@@ -366,7 +366,7 @@ let rec private tryParseNestedBoolPin (s: string) : bool list option =
         if String.IsNullOrWhiteSpace(inner) then None
         else
             let rows = splitTopLevelCommas inner
-            if rows |> List.forall (fun r -> r.Trim().StartsWith("[")) then
+            if rows |> List.forall _.Trim().StartsWith("[") then
                 let parsed =
                     rows |> List.map (fun r ->
                         match tryParseNestedBoolPin r with
@@ -1051,7 +1051,7 @@ let rawPointerLine (output: string) : string option =
     let re = System.Text.RegularExpressions.Regex(@"(?<![\w""])0x[0-9a-fA-F]{8,}\b")
     output.Replace("\r\n", "\n").Split('\n')
     |> Array.tryFind (fun l -> re.IsMatch l)
-    |> Option.map (fun l -> l.Trim())
+    |> Option.map _.Trim()
 
 /// The `// ERROR:` / `// ERROR-CONTAINS:` lines `parseDiagPins` cannot turn
 /// into the pin their author wrote, verbatim. `parseDiagPins` used to degrade

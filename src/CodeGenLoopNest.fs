@@ -63,7 +63,7 @@ let exprToCppWithSubst (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExp
 let domainPlanOfLevel (level: LoopIndexBinding) : DomainPlan option =
     match level.Extent with
     | IRSparseKeys (SkDomain plan)
-        when level.Elements |> List.exists (fun e -> e.Virtual.IsVirtualRange) -> Some plan
+        when level.Elements |> List.exists _.Virtual.IsVirtualRange -> Some plan
     | _ -> None
 
 /// The C++ name of field k's loop variable at this level.
@@ -91,7 +91,7 @@ let domainAffineCpp (fieldVar: int -> string) (f: DomainAffine) : string =
 let domainBoundCpp (fieldVar: int -> string) (isLower: bool) (b: DomainBound) : string =
     let fn = if isLower then "std::max<int64_t>" else "std::min<int64_t>"
     // Constant forms fold to their tightest one at plan time; affine forms stay.
-    let consts, affine = b |> List.distinct |> List.partition (fun f -> f.Coefs.IsEmpty)
+    let consts, affine = b |> List.distinct |> List.partition _.Coefs.IsEmpty
     let constForm =
         match consts with
         | [] -> []
@@ -2001,7 +2001,7 @@ let private openNestFoldTeam (codeGen: LoopNestCodeGen) (streamed: Map<string, P
                     e.Virtual.IsRealArray && e.ArrayRank = 1
                     && (match e.SlotTag with Some t -> not (t.StartsWith "__halowin") | None -> true)
                     && not (Map.containsKey e.ArrayName streamed))
-                |> List.map (fun e -> e.ArrayName)
+                |> List.map _.ArrayName
                 |> List.distinct
                 |> List.mapi (fun i nm -> (nm, $"__rsrc{i}_{plan.Tag}"))
             | ChunkSerial _ | ChunkRowSlots _ -> []
@@ -2543,7 +2543,7 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
     let mutable paramFinalNames : Map<int, string> =
         if codeGen.KernelParams.Length = codeGen.InputArrayNames.Length then
             let peeled =
-                codeGen.Bindings |> List.collect (fun b -> b.Elements |> List.map (fun e -> e.ArrayPosition)) |> Set.ofList
+                codeGen.Bindings |> List.collect (fun b -> b.Elements |> List.map _.ArrayPosition) |> Set.ofList
             List.zip codeGen.KernelParams codeGen.InputArrayNames
             |> List.indexed
             |> List.filter (fun (k, _) -> not (peeled.Contains k))
@@ -3875,7 +3875,7 @@ let internal siblingPreflight (g: Blade.Optimize.SiblingMapGroup) : Result<unit,
     | Blade.Optimize.SiblingMapKind.SibFlat _ ->
         let pragmas =
             built |> List.map (fun (_, info, cg) ->
-                (flatElementwisePlanOf Map.empty info.ArrayTypes cg Map.empty 0) |> Option.map (fun fp -> fp.Pragma))
+                (flatElementwisePlanOf Map.empty info.ArrayTypes cg Map.empty 0) |> Option.map _.Pragma)
         if (pragmas |> List.distinct |> List.length) > 1 then Error "the members' flat sweeps take different pragmas"
         else Ok ()
     | Blade.Optimize.SiblingMapKind.SibHalo _ ->

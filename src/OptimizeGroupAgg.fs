@@ -185,7 +185,7 @@ let groupAggRegimeText (r: GroupAggRegime) : string =
 let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit =
     let mode = groupAggMode ()
     let funcs = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
-    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id)
+    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy _.Id
     let callableById = allCallables |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let resolve (e: IRExpr) : IRCallable option =
         match fst (peelReynolds e) with
@@ -202,7 +202,7 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
               Outcome = outcome; Evidence = evidence }
     let strip (e: IRExpr) = match e with IRCompute inner -> inner | e -> e
     let refs (e: IRExpr) = collectVarRefsIR e
-    let bindingIds = modul.Bindings |> List.map (fun b -> b.Id) |> Set.ofList
+    let bindingIds = modul.Bindings |> List.map _.Id |> Set.ofList
     let bindingById = modul.Bindings |> List.map (fun b -> (b.Id, b)) |> Map.ofList
     let storedProof = storedArrayProof modul
     // Every let value in the program (module bindings and every body let):
@@ -335,7 +335,7 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
             | Ok regime ->
             // Dominating names: f's parameters, the spine lets before the
             // grouping, module bindings and callables.
-            let paramIds = f.Params |> List.map (fun p -> p.VarId) |> Set.ofList
+            let paramIds = f.Params |> List.map _.VarId |> Set.ofList
             let before = spine |> Array.take gi |> Array.map fst |> Set.ofArray
             let dominates (id: IRId) =
                 paramIds.Contains id || before.Contains id || bindingIds.Contains id || callableById.ContainsKey id
@@ -513,7 +513,7 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
                 | Some oe ->
                 let srcOf (arr: IRExpr) = match arr with IRVar (a, _) -> Map.find a gbSource | e -> e
                 let srcElem (e: IRExpr) = match stripUnits (typeOf e) with ArrayElem at -> scalarOf at.ElemType | _ -> None
-                let pIds = kc.Params |> List.map (fun p -> p.VarId)
+                let pIds = kc.Params |> List.map _.VarId
                 let operandOfParam (vid: IRId) = List.findIndex ((=) vid) pIds |> fun k -> srcOf info.Arrays.[k]
                 match kc.Params, kc.Body with
                 | [ r ], ReduceOfNamed (rv, _, fk, init) when rv = r.VarId ->
@@ -616,7 +616,7 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
             let seeds = triples |> List.collect (fun (_, _, ss) -> ss)
             let srcText =
                 sourceLines |> List.map (fun (e, r) ->
-                    let n = match e with IRVar (i, _) -> (match Map.tryFind i bindingById with Some b -> b.Name | None -> (f.Params |> List.tryFind (fun p -> p.VarId = i) |> Option.map (fun p -> p.Name) |> Option.defaultValue $"v{i}")) | _ -> "?"
+                    let n = match e with IRVar (i, _) -> (match Map.tryFind i bindingById with Some b -> b.Name | None -> (f.Params |> List.tryFind (fun p -> p.VarId = i) |> Option.map _.Name |> Option.defaultValue $"v{i}")) | _ -> "?"
                     match r with Ok (how, _) -> $"`{n}`: {how}" | Error _ -> "") |> String.concat "; "
             let producerParty = $"producers (the key and EVERY group_by operand, count-only and unused ones included, each by its provenance -- storedArrayProof's chain or the stored-let rule, every link's payload through scheduleMayWriteIn + the CSE facts, a parameter through every call site's argument): the key array: {keyHow}; value source(s) {srcText}; all dominating the grouping, none assigned anywhere (a supplementary syntactic check)"
             let peelParty =
@@ -664,6 +664,6 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
                     { GkId = gkId; Subject = subject; FuncId = f.Id; Regime = regime; Key = key
                       States = states; GroupBys = gbIds; Admission = matrix
                       EmittedCpp = ref false; EmittedLlvm = ref false }
-                let peelNames = states |> List.map (fun s -> s.PeelLabel) |> String.concat ", "
+                let peelNames = states |> List.map _.PeelLabel |> String.concat ", "
                 decide subject Blade.Effects.Applied
                     ([ $"one pass over the rows in source order; states {peelNames}; no perm, no gather (the grouped arrays' rows stay null); each peel reads its state" ] @ evidence)

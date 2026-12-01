@@ -157,7 +157,7 @@ let private runUnder (name: string) (gate: string option) (src: string) : Result
             | Ok (code, out) when code <> 0 -> Error $"exit {code}: {out.Trim()}"
             | Ok (_, out) ->
                 out.Split('\n')
-                |> Array.map (fun l -> l.TrimEnd('\r'))
+                |> Array.map _.TrimEnd('\r')
                 |> Array.filter (fun l -> not (l.Contains " completed in ") && l <> "")
                 |> List.ofArray
                 |> Ok
@@ -347,7 +347,7 @@ let private zeroFillCases =
 /// literal there could only be a zero buffer).
 let private zeroFillIrFacts (ir: IR.IRProgram) (dims: int list) : Result<unit, string> =
     let gradFns =
-        ir.Modules |> List.collect (fun m -> m.Functions) |> List.filter (fun f -> f.Name.EndsWith "__grad")
+        ir.Modules |> List.collect _.Functions |> List.filter (fun f -> f.Name.EndsWith "__grad")
     match gradFns with
     | [] -> Error "no __grad callable in the lowered program"
     | fns ->
@@ -362,7 +362,7 @@ let private zeroFillIrFacts (ir: IR.IRProgram) (dims: int list) : Result<unit, s
                     let mutable hit = false
                     ac |> IR.iterIRExpr (fun x ->
                         match x with
-                        | IR.IRRange (ixs, _) when (ixs |> List.map (fun ix -> ix.Extent)) = wantExt -> hit <- true
+                        | IR.IRRange (ixs, _) when (ixs |> List.map _.Extent) = wantExt -> hit <- true
                         | _ -> ())
                     if hit then zeroMaps <- zeroMaps + 1
                 | _ -> ())
@@ -482,7 +482,7 @@ let private zeroFillCase (c: ZeroFillCase) : bool option list =
                         | Error e -> resultLine Fail $"{name}_values_llvm_{n}" e; Some false
                         | Ok (code, out) when code <> 0 -> resultLine Fail $"{name}_values_llvm_{n}" $"exit {code}: {out.Trim()}"; Some false
                         | Ok (_, out) ->
-                            let lines = out.Split('\n') |> Array.map (fun l -> l.TrimEnd('\r')) |> List.ofArray
+                            let lines = out.Split('\n') |> Array.map _.TrimEnd('\r') |> List.ofArray
                             match checkValues "LLVM" c.Expected lines with
                             | Ok () -> resultLine Pass $"{name}_values_llvm_{n}" "pins hold, untouched cells exactly 0.0"; Some true
                             | Error e -> resultLine Fail $"{name}_values_llvm_{n}" e; Some false
@@ -892,7 +892,7 @@ let private replayPrunePins () : bool list =
             | Ok ds ->
                 let seen = ds |> List.map Blade.Effects.Decisions.render |> String.concat " | "
                 let targets =
-                    ds |> List.collect (fun d -> d.Evidence)
+                    ds |> List.collect _.Evidence
                        |> List.filter (fun e -> e.Contains "replayed statements dropped")
                        |> String.concat " "
                 let ok =
@@ -923,7 +923,7 @@ let private replayPrunePins () : bool list =
                 let seen = ds |> List.map Blade.Effects.Decisions.render |> String.concat " | "
                 let targets =
                     ds |> List.filter (fun d -> d.Outcome = Blade.Effects.Applied)
-                       |> List.collect (fun d -> d.Evidence)
+                       |> List.collect _.Evidence
                        |> List.filter (fun e -> e.Contains "replayed statements dropped")
                        |> String.concat " "
                 let ok =

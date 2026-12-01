@@ -54,6 +54,9 @@ let private unfoldFuel = 10_000
 /// `None` rebuilds the node with transformed children. Exhaustive over
 /// Expr so FS0025 audits future AST growth.
 let rec mapExprPre (f: Expr -> Expr option) (e: Expr) : Expr =
+    // TAILCALLS-OFF: grows with the depth of the AST, including a left-associative chain the parser built
+    // by a loop (`a |> f |> f ...`: no parser recursion bounded it); guarded by StackGuard.
+    StackGuard.check "type checking" e.Span
     match f e with
     | Some r -> r
     | None ->

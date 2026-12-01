@@ -837,7 +837,7 @@ let composeUnforcedStageCaptures (ctx: CodeGenContext) (composition: IRExpr) : s
     composeStageKernels ctx composition
     |> List.collect (fun k ->
         match resolveCallable k with
-        | Some c -> c.Captures |> List.filter (fun ci -> Map.containsKey ci.Id ctx.DeferredComputations) |> List.map (fun ci -> ci.Name)
+        | Some c -> c.Captures |> List.filter (fun ci -> Map.containsKey ci.Id ctx.DeferredComputations) |> List.map _.Name
         | None -> [])
     |> List.distinct
 
@@ -887,7 +887,7 @@ let genComposeApply
             if namedStage k1 && namedStage k2
                && composeStageInputRank k1 = 0 && composeStageInputRank k2 = 0
                && List.isEmpty (deferredCapsOf k1) then
-                deferredCapsOf k2 |> List.map (fun ci -> ci.Id)
+                deferredCapsOf k2 |> List.map _.Id
             else []
         | _ -> []
     match composeUnforcedStageCaptures ctx info.Composition with

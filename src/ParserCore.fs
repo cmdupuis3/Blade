@@ -537,8 +537,14 @@ let expectGt (tokens: Token list) : ParseResult<unit> =
     | t :: _ -> errorFull "BL1001" $"Expected '>' but got {describeToken t.Kind}" t.Line t.Col t.EndLine t.EndCol
     | [] -> errorEof "Expected '>' but got end of file"
 
-// Bind operator for chaining parsers
-let (>>=) (result: ParseResult<'a>) (f: 'a -> Token list -> ParseResult<'b>) : ParseResult<'b> =
+// Bind operator for chaining parsers.
+// TAILCALLS-OFF: INLINE, with the continuation inlined into the call site. Out of line, the parser's
+// list loops (`loop acc toks = p toks >>= fun x rest -> loop (x :: acc) rest`: a module's declarations,
+// a block's statements, a left-associative operator chain, a pipeline) each went through this operator
+// and a closure per element: one tail call reused the frame, and with tail calls off it was two frames
+// per element, so a long list overflowed. Inlined, the loop's call to itself is a direct self tail call,
+// which F# compiles to a jump whatever the tail-call setting.
+let inline (>>=) (result: ParseResult<'a>) ([<InlineIfLambda>] f: 'a -> Token list -> ParseResult<'b>) : ParseResult<'b> =
     match result with
     | Ok (v, rest) -> f v rest
     | Error e -> Error e

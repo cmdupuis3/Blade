@@ -193,7 +193,7 @@ type ComputeElisionPending = { PendingRule: string; PendingSubject: string; Host
                                SplicedKernel: IRId option }
 
 let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCallable list) (singleModule: bool) (modul: IRModule) : IRModule * ComputeElisionPending list =
-    if modul.Functions |> List.exists (fun f -> f.IsCudaKernel) then (modul, []) else
+    if modul.Functions |> List.exists _.IsCudaKernel then (modul, []) else
     let pending = ResizeArray<ComputeElisionPending>()
     let enabled = computeElideEnabled ()
     let own = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
@@ -696,7 +696,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                                       |> List.choose id
                                   kernels |> List.exists (fun (k: IRCallable) ->
                                       let binders =
-                                          let s = System.Collections.Generic.HashSet<IRId>(k.Params |> List.map (fun q -> q.VarId))
+                                          let s = System.Collections.Generic.HashSet<IRId>(k.Params |> List.map _.VarId)
                                           iterIRExpr (function IRLet (lid, _, _) -> s.Add lid |> ignore | _ -> ()) k.Body
                                           s
                                       let rec reach (seen: Set<IRId>) (body: IRExpr) : bool =
@@ -819,7 +819,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                 IRSequence (
                     (bindings' |> List.collect (fun b -> b.Value :: bindingSideOperands modul b.Id))
                     @ (modul.ProviderWrites |> Map.toList |> List.map (fun (_, w) -> IRVar (w.SourceId, IRTUnit)))
-                    @ (functions' |> List.map (fun f -> f.Body)))
+                    @ (functions' |> List.map _.Body))
             let spine = List.foldBack (fun (b: IRBinding) acc -> IRLet (b.Id, b.Value, acc)) bindings' (IRLit (IRLitBool false))
             topMode.Value <- Some sel
             let spine' = processSpine "top level" root spine

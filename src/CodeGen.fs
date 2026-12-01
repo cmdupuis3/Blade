@@ -2057,8 +2057,8 @@ let private captureParamDecls (caps: CaptureInfo list) : (string * string) list 
 /// binding visible at the lambda's definition. Such a parameter is renamed
 /// `<name>__p<id>`, so every reference resolves by binding identity.
 let private paramCppNames (ctx: CodeGenContext) (funcDef: IRFuncDef) : Map<IRId, string> =
-    let paramIds = funcDef.Params |> List.map (fun p -> p.VarId) |> Set.ofList
-    let pnames = funcDef.Params |> List.map (fun p -> p.Name) |> Set.ofList
+    let paramIds = funcDef.Params |> List.map _.VarId |> Set.ofList
+    let pnames = funcDef.Params |> List.map _.Name |> Set.ofList
     let clashing = ctx.VarNames |> Map.filter (fun id n -> pnames.Contains n && not (paramIds.Contains id))
     let plain = funcDef.Params |> List.map (fun p -> (p.VarId, p.Name)) |> Map.ofList
     if clashing.IsEmpty then plain else
@@ -2150,7 +2150,7 @@ and private genFuncDefCore (ctx: CodeGenContext) (builder: IRBuilder) (funcDef: 
             // must read it, never re-force it into a temporary of the body's
             // own (which would spell the producer's module-level inputs).
             { ctx with
-                ParamIds = funcDef.Params |> List.map (fun p -> p.VarId) |> Set.ofList
+                ParamIds = funcDef.Params |> List.map _.VarId |> Set.ofList
                 DeferredComputations =
                     funcDef.Captures |> List.fold (fun d cap -> Map.remove cap.Id d) ctx.DeferredComputations }
     // A captured GROUPING (`group_keys` / `segments` / `tiles` ...) is refused
@@ -3002,7 +3002,7 @@ let private genModuleCore (wholeProgram: bool) (spool: Blade.OptimizePrivateSpoo
                 setCurrentCodegenDecl binding.Name binding.Name
                 (currentDeclIdCell ()).Value <- binding.Id
                 let (memberBuild, memberFree) = memberHoistBracket c modul binding
-                let (code, c') = genModuleBinding c binding builder hoistIds
+                let (code, c') = StackGuard.at (Blade.IR.declSpanOf binding.Name) (fun () -> genModuleBinding c binding builder hoistIds)
                 bindLines.AddRange memberBuild
                 bindLines.AddRange code
                 bindLines.AddRange memberFree
@@ -3012,12 +3012,12 @@ let private genModuleCore (wholeProgram: bool) (spool: Blade.OptimizePrivateSpoo
                 setCurrentCodegenDecl funcDef.Name funcDef.SourceName
                 (currentDeclIdCell ()).Value <- funcDef.Id
                 if Set.contains funcDef.Id mainLocalFuncIds then
-                    let (code, c') = genFuncDefAsLambda c builder funcDef
+                    let (code, c') = StackGuard.at (let s = Blade.IR.declSpanOf funcDef.Name in if s.StartLine > 0 then s else Blade.IR.declSpanOf funcDef.SourceName) (fun () -> genFuncDefAsLambda c builder funcDef)
                     bindLines.AddRange code
                     bindLines.Add ""
                     c'
                 else
-                    let (code, c') = genFuncDef c builder funcDef
+                    let (code, c') = StackGuard.at (let s = Blade.IR.declSpanOf funcDef.Name in if s.StartLine > 0 then s else Blade.IR.declSpanOf funcDef.SourceName) (fun () -> genFuncDef c builder funcDef)
                     funcLines.AddRange code
                     funcLines.Add ""
                     c'
@@ -3135,7 +3135,7 @@ let private genModuleSplitCore (wholeProgram: bool) (spool: Blade.OptimizePrivat
                 setCurrentCodegenDecl binding.Name binding.Name
                 (currentDeclIdCell ()).Value <- binding.Id
                 let (memberBuild, memberFree) = memberHoistBracket c modul binding
-                let (code, c') = genModuleBinding c binding builder hoistIds
+                let (code, c') = StackGuard.at (Blade.IR.declSpanOf binding.Name) (fun () -> genModuleBinding c binding builder hoistIds)
                 let code = memberBuild @ code @ memberFree
                 if nowCompute then
                     computeLines.AddRange code
@@ -3152,7 +3152,7 @@ let private genModuleSplitCore (wholeProgram: bool) (spool: Blade.OptimizePrivat
                     // Lambda-as-binding (closure definition): follows the
                     // current phase -- setup if before the first compute, else
                     // compute -- so it never floats across a dependency.
-                    let (code, c') = genFuncDefAsLambda c builder funcDef
+                    let (code, c') = StackGuard.at (let s = Blade.IR.declSpanOf funcDef.Name in if s.StartLine > 0 then s else Blade.IR.declSpanOf funcDef.SourceName) (fun () -> genFuncDefAsLambda c builder funcDef)
                     if seen then
                         computeLines.AddRange code
                         computeLines.Add ""
@@ -3164,7 +3164,7 @@ let private genModuleSplitCore (wholeProgram: bool) (spool: Blade.OptimizePrivat
                 else
                     // True top-level function: always the function-def bucket,
                     // emitted in the preamble (no effect on the phase flag).
-                    let (code, c') = genFuncDef c builder funcDef
+                    let (code, c') = StackGuard.at (let s = Blade.IR.declSpanOf funcDef.Name in if s.StartLine > 0 then s else Blade.IR.declSpanOf funcDef.SourceName) (fun () -> genFuncDef c builder funcDef)
                     funcLines.AddRange code
                     funcLines.Add ""
                     (seen, c')
@@ -3784,7 +3784,7 @@ let computeDeferredIds (bindings: IRBinding list) : Set<int> = IRLift.computeDef
 let functionValuedBindingNames (modul: IRModule) : Set<string> =
     modul.Bindings
     |> List.filter (fun b -> match IR.stripUnits b.Type with FuncElem _ -> true | _ -> false)
-    |> List.map (fun b -> b.Name)
+    |> List.map _.Name
     |> Set.ofList
     |> Set.union modul.FunctionAliasNames
 
@@ -3972,7 +3972,7 @@ let genPrintStatements (modul: IRModule) : string list =
                     match Map.tryFind b.Id modul.ProviderReads with
                     | Some spec -> not spec.AllowMissing
                     | None -> true)
-                |> List.map (fun b -> b.Name) |> Set.ofList
+                |> List.map _.Name |> Set.ofList
                 |> Set.union modul.FunctionAliasNames
             let unknown = Set.difference names declared |> Set.toList
             // A SELECTED binding holding a FUNCTION has no printed form in
@@ -3986,7 +3986,7 @@ let genPrintStatements (modul: IRModule) : string list =
             let silent =
                 modul.Bindings
                 |> List.filter (fun b -> Set.contains b.Name names && not (isPrintableBinding b))
-                |> List.map (fun b -> b.Name) |> List.distinct
+                |> List.map _.Name |> List.distinct
             // A SELECTED binding of a kind with no printed form (a variant, a
             // compound array, a tuple holding a function, ...) prints nothing
             // either -- same refusal, third cause.
@@ -3994,7 +3994,7 @@ let genPrintStatements (modul: IRModule) : string list =
                 modul.Bindings
                 |> List.filter (fun b ->
                     Set.contains b.Name names && isPrintableBinding b && hasNoPrintedForm modul b)
-                |> List.map (fun b -> b.Name) |> List.distinct
+                |> List.map _.Name |> List.distinct
                 |> List.filter (fun n -> not (List.contains n functions))
             if unknown.IsEmpty && functions.IsEmpty && silent.IsEmpty && formless.IsEmpty then []
             elif not unknown.IsEmpty then
@@ -4675,7 +4675,7 @@ let getCudaFileContent () : string option =
 let private disambiguateModuleFunctions (modules: IRModule list) : IRModule list =
     let nameCounts =
         modules
-        |> List.collect (fun m -> m.Functions |> List.map (fun f -> f.Name))
+        |> List.collect (fun m -> m.Functions |> List.map _.Name)
         |> List.countBy id
         |> Map.ofList
     let lastIdx = modules.Length - 1
@@ -4870,7 +4870,7 @@ let beginProgramAssembly () : unit =
 
 /// Generate a self-contained C++ program from an IR program: THE program
 /// assembler (CLI, REPL, notebook and every test lane go through here).
-let genSelfContainedProgramFromIRWithOptions (options: ProgramEmissionOptions) (program: IRProgram) (testName: string) : string * string list =
+let private genSelfContainedProgramFromIRWithOptionsUnguarded (options: ProgramEmissionOptions) (program: IRProgram) (testName: string) : string * string list =
     beginProgramAssembly ()
     // The external stable sort's grant (round 4 wave 4 D1, ST14, rule
     // `external-sort v1`): the SAME explicit BLADE_PRIVATE_SPOOL policy, its
@@ -4989,6 +4989,17 @@ let genSelfContainedProgramFromIRWithOptions (options: ProgramEmissionOptions) (
                     "// " + Blade.CodeGenState.ompSuppressedPhrase why)
             code + "\n" + (lines |> String.concat "\n") + "\n"
     (code, cell.Value)
+
+/// The C++ back end's entry, ONE COMPILE UNIT (TAILCALLS-OFF, StackGuard.compileUnit): a BL7006 raised out of the
+/// generator, or swallowed by a catch-all inside it, is raised to the caller (every caller already turns
+/// BladeDiagnosticException into its own coded failure) instead of returning C++ built on an unproven fact.
+let genSelfContainedProgramFromIRWithOptions (options: ProgramEmissionOptions) (program: IRProgram) (testName: string) : string * string list =
+    Blade.StackGuard.compileUnit (fun () ->
+        // a span-less BL7006 from a whole-program pre-pass: at the deepest declaration (the per-declaration loop
+        // in genModuleCore names its own)
+        Blade.StackGuard.atWith (fun () -> Blade.IR.deepestDeclarationSpan program.Modules) (fun () ->
+            genSelfContainedProgramFromIRWithOptionsUnguarded options program testName))
+        (fun d -> raise (Blade.Diagnostics.BladeDiagnosticException d))
 
 /// Existing callers never acquire disk authority. The explicit options entry
 /// deliberately binds its validated policy to the generated artifact; optional

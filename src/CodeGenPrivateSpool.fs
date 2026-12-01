@@ -59,7 +59,7 @@ let parseKnob (raw: string) : Result<PrivateSpoolPolicy option, string> =
         match UInt64.TryParse(digits, Globalization.NumberStyles.None, Globalization.CultureInfo.InvariantCulture) with
         | true, n when n <= UInt64.MaxValue / mult -> Ok (n * mult)
         | _ -> Error $"`{key}={s}` is not a byte count (digits with an optional K, M or G suffix)"
-    let pairs = v.Split(',') |> Array.map (fun p -> p.Trim()) |> Array.filter (fun p -> p <> "")
+    let pairs = v.Split(',') |> Array.map _.Trim() |> Array.filter (fun p -> p <> "")
     let parsed =
         pairs |> Array.fold (fun acc p ->
             match acc with

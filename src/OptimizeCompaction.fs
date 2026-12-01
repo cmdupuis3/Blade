@@ -296,7 +296,7 @@ let fuseSelectedTerminalModule (builder: IRBuilder) (programFuncs: IRCallable li
     // The shared print selection (Blade.PrintSelection, gap G200). Empty /
     // unset observes every named top-level mask and selection.
     let selectedNames = Blade.PrintSelection.names () |> Option.defaultValue Set.empty
-    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id)
+    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy _.Id
     let roots = compactionRoots allCallables modul
     let arr = List.toArray modul.Bindings
     let indexOf id = arr |> Array.tryFindIndex (fun b -> b.Id = id)
@@ -1133,7 +1133,7 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
                         match indexOf s with
                         | Some i -> (match proveSource arr.[i] with Ok (_, ch) -> ch | Error _ -> [ arr.[i] ])
                         | None -> [])
-                    |> List.distinctBy (fun b -> b.Id)
+                    |> List.distinctBy _.Id
                 match chains |> List.tryFind payloadWrites with
                 | Some b -> Error $"the producer `{b.Name}` may write (its initializer or side-table payload, through the shared write analysis)"
                 | None -> Ok $"producers {sourceNames} and the mask source `{xName}`: proved stored through their alias chains (storedArrayProof), never assigned, no write in any payload"
@@ -1404,7 +1404,7 @@ let planCompactionFusion (programFuncs: IRCallable list) (foreignRefs: Set<IRId>
         | IRApplyCombinator info | IRCompute (IRApplyCombinator info) -> Some info
         | _ -> None
     let allCallables =
-        (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id)
+        (modul.Functions @ programFuncs) |> List.distinctBy _.Id
     let positionsDemand = cfPositionsDemand peelMap refs arr allCallables modul foreignRefs
     // The element's bytes per cell (both lanes' pool widths), for the cap.
     let elemBytes (t: IRType) : int64 option =
@@ -1464,7 +1464,7 @@ let planCompactionFusion (programFuncs: IRCallable list) (foreignRefs: Set<IRId>
             | IRIf (c, t, f) -> ok c && ok t && ok f
             | _ -> totalScalar p e || fail $"`{kb.Name}`'s predicate holds an operand that is not a pure, total scalar of the cell"
         let bodyOk = ok pc.Body
-        let certifiedIds = used |> Seq.map (fun hp -> hp.SetId) |> Set.ofSeq
+        let certifiedIds = used |> Seq.map _.SetId |> Set.ofSeq
         let strayCapture = pc.Captures |> List.tryFind (fun c -> not (certifiedIds.Contains c.Id))
         if not bodyOk then Error (defaultArg why "the predicate is not certified")
         elif used.Count = 0 then Error "the predicate holds no certified `contains` probe"

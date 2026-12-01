@@ -20,6 +20,41 @@
          RID, so this property never materializes.
          See docs/plan-compile-speed.md "Building for speed" for the command. -->
     <PublishReadyToRun Condition="'$(RuntimeIdentifier)' != ''">true</PublishReadyToRun>
+
+    <!-- NOTE SITE 1 of TAILCALLS-OFF (grep the tag for the rest). Three switches the
+         owner decided on 2026-11-30 (decisions round, K22 / K23 / D13).
+
+         Tailcalls=false (K23): the compiler is built WITHOUT F# tail calls. A `tail.`
+         call whose callee takes more stack-argument slots than its caller does not
+         reuse the frame cheaply: the runtime routes it through its tail-call helper
+         (RuntimeHelpers.DispatchTailCalls, visible in a stack trace), and the base
+         build carried 13,323 `tail.` prefixes in 10,376 methods. Measured: `blade check`
+         about 30 % faster. THE PRICE: every recursion that used to reuse its frame
+         through a tail call now grows the stack: mutual recursion and continuation
+         hand-offs (a function calling ITSELF in tail position is still compiled to a
+         jump). The compiler runs on a 256 MB stack (src/Runtime.fs largeStackBytes) and
+         the recursions over user-sized structure ask StackGuard (src/StackGuard.fs) at
+         their head, which turns a too-deep program into the diagnostic BL7006 instead
+         of a dead process (0xC00000FD). WHEN SOMETHING GOES WRONG: a raw "Stack
+         overflow." trace names the recursion in its repeated block; give that
+         function a `StackGuard.check` line and a TAILCALLS-OFF note, or make it a
+         loop. `[<TailCall>]` no longer says anything about stack use ACROSS functions.
+
+         TieredPGO=false (K22): no tier-1 instrumentation pass in the JIT. Blade is a
+         short batch process that rarely runs long enough to profit from the profile
+         it pays to collect. Measured on the borrow tip: `blade check` 4 to 6 % less
+         CPU on the reference programs. If a LONG in-process run (`blade test`,
+         `ide serve`, the REPL) gets slower, this is the switch to look at first.
+
+         TreatWarningsAsErrors (D13): a warning of the default set fails the build
+         (the build has stayed at 0 warnings by hand until now). NuGet advisory
+         warnings (NU1900-NU1905: a vulnerability notice about a package, published
+         from outside) stay warnings, so an outside advisory cannot break a build.
+         Opt-in warning codes are not switched on. -->
+    <Tailcalls>false</Tailcalls>
+    <TieredPGO>false</TieredPGO>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1900;NU1901;NU1902;NU1903;NU1904;NU1905</WarningsNotAsErrors>
   </PropertyGroup>
 
   <ItemGroup>
@@ -55,6 +90,11 @@
          renderers. Needs only Ast.Span; every later phase constructs
          these directly. -->
     <Compile Include="src/Diagnostics.fs" />
+    <!-- The stack guard (TAILCALLS-OFF, decisions round 2026-11-30): the one
+         question every recursion over user-sized structure asks at its head,
+         and the coded diagnostic (BL7006) it raises instead of a dead process.
+         Needs only Ast.Span and Diagnostics, so the parser can call it. -->
+    <Compile Include="src/StackGuard.fs" />
     <Compile Include="src/Types.fs" />
     <!-- Effect summaries + the optimization decision record (plan-fortran-
          killer-2.md section 3, P0): needs only Ast.Span, read by IR.fs
@@ -750,6 +790,10 @@
     <Compile Include="tests/DocTests.fs" />
     <Compile Include="tests/KnobsTests.fs" />
     <Compile Include="tests/EmitterNameTests.fs" />
+    <!-- `blade test stack-guard` (TAILCALLS-OFF): BL7006 in every guarded phase
+         and driver entry, BL8017 for a program's own runaway recursion. -->
+    <Compile Include="tests/StackGuardTests.fs" />
+    <Compile Include="tests/RingProverTests.fs" />
     <Compile Include="tests/RunAll.fs" />
     <!-- The CLI, three layers in dependency order: CliCommands.fs (compile/run/
          check/emit + the REPL loop), CliSelfTests.fs (the `blade test` blocks

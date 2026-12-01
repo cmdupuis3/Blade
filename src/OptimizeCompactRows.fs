@@ -232,11 +232,11 @@ let planCompactRowClasses (programFuncs: IRCallable list) (modul: IRModule) : un
         | IRLet (id, v, body) -> (id, $"__v{id}", v) :: chain body
         | _ -> []
     for f in modul.Functions do
-        planChain (f.Params |> List.map (fun p -> p.VarId) |> Set.ofList) (chain f.Body)
+        planChain (f.Params |> List.map _.VarId |> Set.ofList) (chain f.Body)
     planChain Set.empty (modul.Bindings |> List.map (fun b -> (b.Id, b.Name, b.Value)))
     modul.Bindings |> List.iteri (fun bi b ->
         match b.Value with
         | IRLet _ ->
-            let ahead = modul.Bindings |> List.take bi |> List.map (fun x -> x.Id) |> Set.ofList
+            let ahead = modul.Bindings |> List.take bi |> List.map _.Id |> Set.ofList
             planChain ahead (chain b.Value)
         | _ -> ())

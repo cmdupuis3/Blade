@@ -108,7 +108,7 @@ let normalize (s: string) : string =
     s.Replace("\r\n", "\n").Split('\n')
     |> Array.filter (fun l ->
         not (l.Contains "completed in") && not (l.Contains "input allocation took"))
-    |> Array.map (fun l -> l.TrimEnd())
+    |> Array.map _.TrimEnd()
     |> String.concat "\n"
     |> fun t -> t.Trim()
 

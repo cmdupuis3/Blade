@@ -25,7 +25,7 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
     let resolve = resolveCallableIn funcs
     let writes = scheduleMayWriteIn programFuncs modul
     let lifetimeBarrier = scheduleHasLifetimeBarrierIn programFuncs modul
-    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id)
+    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy _.Id
     let roots = compactionRoots allCallables modul
     let minted = ResizeArray<IRCallable * IRId>()
     let scalar64 = IRTScalar ETFloat64

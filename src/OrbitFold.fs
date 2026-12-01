@@ -363,7 +363,7 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
     | Some (levels, body) when levels.Length < 2 -> WalkNotOrbit
     | Some (levelsIx, body) ->
     let levels = levelsIx |> List.map fst
-    let levelIds = levels |> List.map (fun l -> l.VarId) |> Set.ofList
+    let levelIds = levels |> List.map _.VarId |> Set.ofList
     let innerName = (List.last levels).ParamName
     let isLevel (e: IRExpr) =
         match e with
@@ -407,7 +407,7 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
     | Some et ->
     let readTy = IRTScalar et
     let body' = substReads gid (fun xs -> tupleKey xs = tupleKey idxs0 && xs |> List.forall isLevel) readTy body
-    match pureScalarBody levelIds (Set.ofList (levels |> List.map (fun l -> l.ParamName))) Set.empty body' with
+    match pureScalarBody levelIds (Set.ofList (levels |> List.map _.ParamName)) Set.empty body' with
     | Some why -> decline why
     | None ->
     let nOpt = tryEvalIntIR gix.Extent
@@ -444,7 +444,7 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
           Body = body'
           Levels = levels
           LevelIds = levelIds
-          LevelNames = Set.ofList (levels |> List.map (fun l -> l.ParamName)) }
+          LevelNames = Set.ofList (levels |> List.map _.ParamName) }
 
 /// THE LICENSED PLAN (the orbit-class fold): today's vetoes, in today's order
 /// and words -- a builtin `+` at every level with its reorder licence, +0
@@ -672,8 +672,8 @@ and private strictCallable (resolveCl: IRExpr -> IRCallable option) (levels: Set
                            (visiting: Set<IRId>) (free: System.Collections.Generic.HashSet<IRId>) (cl: IRCallable) : string option =
     if cl.IsCudaKernel || cl.IsMpiParallel || cl.IsArityPoly then Some "the kernel carries a cuda / mpi / arity strategy"
     else
-    let bound = cl.Params |> List.map (fun p -> p.VarId) |> Set.ofList
-    let names = cl.Params |> List.map (fun p -> p.Name) |> Set.ofList
+    let bound = cl.Params |> List.map _.VarId |> Set.ofList
+    let names = cl.Params |> List.map _.Name |> Set.ofList
     let notScalarParam = cl.Params |> List.exists (fun p -> (Blade.IRTotality.scalarElem p.Type).IsNone)
     if notScalarParam then Some "a kernel parameter is not a scalar"
     elif cl.Captures |> List.exists (fun c -> levels.Contains c.Id) then Some coordWhy
@@ -1016,7 +1016,7 @@ let negatedBody (p: OrbitPlan) : IRExpr =
         | _ -> ValueNone)
 
 /// Did any level's fold ask for `omp`?
-let ompRequested (p: OrbitPlan) : bool = p.Levels |> List.exists (fun l -> l.Fold.IsOmpParallel)
+let ompRequested (p: OrbitPlan) : bool = p.Levels |> List.exists _.Fold.IsOmpParallel
 
 /// THE THREADED FORM (bench G32), the C++ lane's: an `omp` request on any
 /// level's fold is spent as a thread team over the OUTERMOST class level --

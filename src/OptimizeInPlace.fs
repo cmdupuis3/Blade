@@ -81,7 +81,7 @@ let planLuCompanion (lapackGateProbe: unit -> bool) (programFuncs: IRCallable li
         match b.Value with
         | IRLu _ ->
             let solves = solvesOf b.Id
-            let names = solves |> List.map (fun s -> s.Name) |> String.concat ", "
+            let names = solves |> List.map _.Name |> String.concat ", "
             let what =
                 $"`{b.Name}` keeps ?getrf's column-major factor and LAPACK's pivots beside its row-major (LU, piv) value (8 n^2 bytes until its last admitted solve); the solves {names} hand it to ?getrs instead of rebuilding it per right-hand side (8 n^2 transient bytes and an O(n^2) strided copy each); bitwise unchanged (the value is an exact copy of the companion, the rebuild its exact inverse)"
             let decision : Result<string list, string> =
@@ -99,7 +99,7 @@ let planLuCompanion (lapackGateProbe: unit -> bool) (programFuncs: IRCallable li
             | Error why -> recordLuCompanion b.Name (Blade.Effects.Declined why) []
             | Ok ev when not enabled -> recordLuCompanion b.Name (Blade.Effects.Declined "disabled by BLADE_LU_COMPANION") (what :: ev)
             | Ok ev ->
-                LuCompanionTable.recordFactor b.Id (solves |> List.map (fun s -> s.Id))
+                LuCompanionTable.recordFactor b.Id (solves |> List.map _.Id)
                 recordLuCompanion b.Name Blade.Effects.Applied (what :: ev)
         | _ -> ()
 
@@ -229,7 +229,7 @@ let private gvStoredAndFresh (byId: Map<IRId, IRBinding>) (indexOf: Map<IRId, in
         (match Map.tryFind vid byId, Map.tryFind vid indexOf, Map.tryFind g.Id indexOf with
          | Some vb, Some vi, Some gi when vi < gi ->
              (match fresh vb with
-              | Ok (how, chain) -> Ok ($"the values `{vb.Name}`: {how}", chain |> List.map (fun c -> c.Id) |> Set.ofList)
+              | Ok (how, chain) -> Ok ($"the values `{vb.Name}`: {how}", chain |> List.map _.Id |> Set.ofList)
               | Error why -> Error $"the values are not proved stored and fresh: {why}")
          | _ -> Error "the values are not an earlier top-level binding")
     | v when freshInline v -> Ok ("the values: an inline map materialized into a private temporary named by nothing else", Set.empty)
@@ -258,7 +258,7 @@ let planStructuralGroupView (programFuncs: IRCallable list) (foreignRefs: Set<IR
     let indexOf = arr |> Array.mapi (fun i b -> (b.Id, i)) |> Map.ofArray
     let fresh = freshStoredChain modul
     let closure = lazy (aliasWriteClosure programFuncs foreignRefs modul)
-    let callables = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id)
+    let callables = (modul.Functions @ programFuncs) |> List.distinctBy _.Id
     // Pools an explicit lifetime-region release names, anywhere.
     let released =
         lazy (
@@ -271,8 +271,8 @@ let planStructuralGroupView (programFuncs: IRCallable list) (foreignRefs: Set<IR
             for b in arr do visit b.Value
             for f in callables do visit f.Body
             s)
-    let hasCuda = callables |> List.exists (fun f -> f.IsCudaKernel)
-    let hasMpi = callables |> List.exists (fun f -> f.IsMpiParallel)
+    let hasCuda = callables |> List.exists _.IsCudaKernel
+    let hasMpi = callables |> List.exists _.IsMpiParallel
     let groupVerdict (g: IRBinding) (vals: IRExpr) (segB: IRBinding) : Result<string list, string> =
         match segB.Value with
         | IRSegmentsGrid _ -> Error "a tile grouping (segments(C0, C1)): a tile is a rectangular window of the row-major source, not a run of it"
@@ -389,9 +389,9 @@ let planGroupRowMap (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (mo
     let byId = arr |> Array.map (fun b -> (b.Id, b)) |> Map.ofArray
     let indexOf = arr |> Array.mapi (fun i b -> (b.Id, i)) |> Map.ofArray
     let closure = lazy (aliasWriteClosure programFuncs foreignRefs modul)
-    let callables = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id)
-    let hasCuda = callables |> List.exists (fun f -> f.IsCudaKernel)
-    let hasMpi = callables |> List.exists (fun f -> f.IsMpiParallel)
+    let callables = (modul.Functions @ programFuncs) |> List.distinctBy _.Id
+    let hasCuda = callables |> List.exists _.IsCudaKernel
+    let hasMpi = callables |> List.exists _.IsMpiParallel
     let released =
         lazy (
             let mutable s = Set.empty

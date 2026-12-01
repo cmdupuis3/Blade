@@ -301,6 +301,7 @@ function cov(a: T^1, b: T^1) -> T^0 = mean((a - mean(a)) * (b - mean(b)))
 let pairs = method_for(R, R)                       // the pair space, as a value
 let D = pairs <@> cov |> compute                   // 4 x 4 = 16 kernel calls
 // EXPECT: means = [0.5, 0.366666666666667, 1.0, 0.75]
+// WARN: BL4010
 ```
 
 `method_for(R, R)` is a *loop object*: a loop nest over the frames of its

@@ -1323,7 +1323,7 @@ let liftInlineFormsModule (modul: IRModule) (builder: IRBuilder) : IRModule =
     // operand); function bodies are left alone -- there the expression form's
     // structural reason (the context may already be a parallel region) holds.
     let ompKernelIds =
-        modul.Functions |> List.filter (fun f -> f.IsOmpParallel) |> List.map (fun f -> f.Id) |> Set.ofList
+        modul.Functions |> List.filter _.IsOmpParallel |> List.map _.Id |> Set.ofList
     let liftLicensedTupleFolds (value: IRExpr) : IRExpr =
         if Set.isEmpty ompKernelIds then value
         else

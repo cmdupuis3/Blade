@@ -153,7 +153,7 @@ let internal recordGramApplyAdvisory (modul: IRModule) : unit =
                          | Some g ->
                             (match g.Value with
                              | IRGram (IRVar (aId, _), IRVar (a2, _), true) when aId = a2 ->
-                                let nameOf id = modul.Bindings |> List.tryFind (fun x -> x.Id = id) |> Option.map (fun x -> x.Name) |> Option.defaultValue $"__v{id}"
+                                let nameOf id = modul.Bindings |> List.tryFind (fun x -> x.Id = id) |> Option.map _.Name |> Option.defaultValue $"__v{id}"
                                 Blade.Effects.Decisions.record
                                     { Blade.Effects.Rule = "gram-apply-advisory"; Version = 1
                                       Span = Blade.Ast.noSpan; Subject = b.Name

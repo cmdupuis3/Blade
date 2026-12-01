@@ -1289,7 +1289,7 @@ let functionParamIdsCell () : Set<IRId> ref =
 let computeFunctionParamIds (modul: IRModule) : Set<IRId> =
     modul.Functions
     |> List.filter (fun f -> not (f.Name.StartsWith "__lambda"))
-    |> List.collect (fun f -> f.Params |> List.map (fun p -> p.VarId))
+    |> List.collect (fun f -> f.Params |> List.map _.VarId)
     |> Set.ofList
 
 /// Every binding id some assignment REBINDS: the root of an assignment

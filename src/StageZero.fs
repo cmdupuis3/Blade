@@ -705,7 +705,7 @@ let stageZeroHits (program: TypedProgram) : StageZeroHit list =
 /// THE REFUSAL (BL4022, at the stage application's span): the first stage of
 /// the program, in source order, that fails its requirement.
 let refuseZeroMovingStages (program: TypedProgram) : unit =
-    match stageZeroHits program |> List.tryFind (fun h -> h.Refusal.IsSome) with
+    match stageZeroHits program |> List.tryFind _.Refusal.IsSome with
     | Some h ->
         raise (Blade.Diagnostics.BladeDiagnosticException
                 (Blade.Diagnostics.mkError "BL4022" Blade.Diagnostics.PhConstraints h.Span h.Refusal.Value))

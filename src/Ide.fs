@@ -213,6 +213,19 @@ type private KernelIdeInfo = {
     KMinRanks: (string * int) list
 }
 
+// One declared symmetry claim and its verdict (TypeCheckIde.ClaimVerdicts):
+// span-keyed like a kernel, at the kernel or the function's name.
+type private ClaimIdeInfo = {
+    CLLine: int
+    CLCol: int
+    CLEndLine: int
+    CLEndCol: int
+    CLOwner: string
+    CLClaim: string
+    CLVerdict: string
+    CLReason: string
+}
+
 // references[]: one entry per BINDER, with the span of its name token and the
 // spans of every use that resolves to it. Keyed internally by the binder's
 // IRId, never by name -- which is exactly what makes two shadowing `x`s two
@@ -292,7 +305,7 @@ let noEnvelope : Envelope = { Id = None; Tier = None; Windows = None }
 
 let private renderJson (env: Envelope) (diags: Diag list) (bindings: BindingInfo list) (providers: ProviderInfo list)
                        (deduced: DeducedInfo list) (calls: CallInfo list)
-                       (kernels: KernelIdeInfo list) (references: RefInfo list) =
+                       (kernels: KernelIdeInfo list) (references: RefInfo list) (claims: ClaimIdeInfo list) =
     let sb = StringBuilder()
     sb.Append '{' |> ignore
     match env.Id with
@@ -497,6 +510,15 @@ let private renderJson (env: Envelope) (diags: Diag list) (bindings: BindingInfo
             if j > 0 then sb.Append ',' |> ignore
             appendRefSpan u)
         sb.Append "]}" |> ignore)
+    // One entry per declared symmetry claim, with its verdict and reason.
+    sb.Append "],\"claims\":[" |> ignore
+    claims
+    |> List.iteri (fun i c ->
+        if i > 0 then sb.Append ',' |> ignore
+        sb.AppendFormat(
+            "{{\"line\":{0},\"col\":{1},\"endLine\":{2},\"endCol\":{3},\"owner\":\"{4}\",\"claim\":\"{5}\",\"verdict\":\"{6}\",\"reason\":\"{7}\"}}",
+            c.CLLine, c.CLCol, c.CLEndLine, c.CLEndCol,
+            jsonEscape c.CLOwner, jsonEscape c.CLClaim, jsonEscape c.CLVerdict, jsonEscape c.CLReason) |> ignore)
     sb.Append "]}" |> ignore
     sb.ToString()
 
@@ -504,7 +526,7 @@ let private renderJson (env: Envelope) (diags: Diag list) (bindings: BindingInfo
 /// produce. The certificate producers reset their channel on the way in,
 /// so a test cannot observe a staged fact through `ideCheck` end to end.
 let deducedJsonForTests () : string =
-    renderJson noEnvelope [] [] [] (certFactRecords ()) [] [] []
+    renderJson noEnvelope [] [] [] (certFactRecords ()) [] [] [] []
 
 // Type rendering
 
@@ -1622,6 +1644,15 @@ let private collectKernels () : KernelIdeInfo list =
                     KDeclaredW = k.KDeclared
                     KMinRanks = k.KRanks } ]
 
+/// One entry per declared symmetry claim (first record per span and clause).
+let private collectClaims () : ClaimIdeInfo list =
+    let seen = HashSet<int * int * string * string>()
+    [ for c in Blade.TypeCheckIde.IdeDeductions.getClaims () do
+        let (line, col, endLine, endCol) = clampSpan c.CSpan
+        if seen.Add((line, col, c.COwner, c.CClaim)) then
+            yield { CLLine = line; CLCol = col; CLEndLine = endLine; CLEndCol = endCol
+                    CLOwner = c.COwner; CLClaim = c.CClaim; CLVerdict = c.CVerdict; CLReason = c.CReason } ]
+
 // References (definition + use spans)
 
 let private refSpanOf (s: Span) : RefSpan =
@@ -1902,8 +1933,8 @@ let private applyConcrete (concrete: Map<string, string>) (bindings: BindingInfo
 /// `env` carries the serve protocol's id/tier (absent for the one-shot
 /// command). `upgrade` is Some only for the full tier, and runs only after a
 /// CLEAN typecheck -- a file with type errors has nothing to monomorphize.
-let ideCheckSourceWith (env: Envelope) (upgrade: FullTierUpgrade option)
-                       (filePath: string) (source: string) : string * int =
+let private ideCheckSourceUnguarded (env: Envelope) (upgrade: FullTierUpgrade option)
+                                    (filePath: string) (source: string) : string * int =
     let mutable exitCode = 0
     let diags = ResizeArray<Diag>()
     let mutable bindings = []
@@ -2153,7 +2184,22 @@ let ideCheckSourceWith (env: Envelope) (upgrade: FullTierUpgrade option)
                                     EndLine = endLine; EndCol = endCol
                                     Message = message; Code = code }
                     exitCode <- 1
-    (renderJson env (List.ofSeq diags) bindings providers deduced calls kernels references, exitCode)
+    (renderJson env (List.ofSeq diags) bindings providers deduced calls kernels references (try collectClaims () with _ -> []), exitCode)
+
+/// The `ide check` / `ide serve` pipeline. TAILCALLS-OFF: StackGuard's BL7006 (a program nested too deeply
+/// for the compiler) can rise from any phase above; it becomes the payload's one diagnostic, at its span, and
+/// the serving process carries on. One compile unit (StackGuard.compileUnit): a BL7006 swallowed by a catch-all
+/// inside the pipeline is answered the same way.
+let ideCheckSourceWith (env: Envelope) (upgrade: FullTierUpgrade option)
+                       (filePath: string) (source: string) : string * int =
+    Blade.StackGuard.compileUnit (fun () -> ideCheckSourceUnguarded env upgrade filePath source) (fun d ->
+        let s = d.Span
+        let line = max 1 s.StartLine
+        let col = max 1 s.StartCol
+        let diag =
+            { Severity = "error"; Line = line; Col = col; EndLine = max line s.EndLine
+              EndCol = (if s.EndCol >= 1 then s.EndCol else col); Message = d.Message; Code = d.Code }
+        (renderJson env [ diag ] [] [] [] [] [] [] [], 1))
 
 /// Fast tier over in-memory source, no envelope: the plain `ide check` payload.
 let ideCheckSource (filePath: string) (source: string) : string * int =
@@ -2167,7 +2213,7 @@ let ideCheck (filePath: string) : int =
             let missing =
                 { Severity = "error"; Line = 1; Col = 1; EndLine = 1; EndCol = 1
                   Message = $"File not found: {filePath}"; Code = "" }
-            (renderJson noEnvelope [missing] [] [] [] [] [] [], 1)
+            (renderJson noEnvelope [missing] [] [] [] [] [] [] [], 1)
         else
             ideCheckSource filePath (File.ReadAllText filePath)
     printfn "%s" json

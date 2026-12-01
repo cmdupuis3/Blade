@@ -1640,6 +1640,8 @@ let private intEnumEdges (e: TypedExpr) : TypedExpr =
 
 /// Zonk all types in a TypedExpr tree (bottom-up)
 let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
+    // TAILCALLS-OFF: grows with the depth of nested expressions; guarded by StackGuard.
+    StackGuard.check "type checking" expr.Span
     match subscriptGuardCtx.Value, expr.Kind with
     | Some ctx, _ when ctx.Retargets.Count > 0 && ctx.Retargets.ContainsKey expr ->
         zonkExpr subst ctx.Retargets[expr]

@@ -433,9 +433,11 @@ let private test_product_symmetry_fiber_type () =
         "[[[1.0,2.0,3.0,4.0],[5.0,6.0,7.0,8.0],[9.0,10.0,11.0,12.0]]," +
         "[[13.0,14.0,15.0,16.0],[17.0,18.0,19.0,20.0],[21.0,22.0,23.0,24.0]]]\n" +
         "let L = method_for(A, A)\n" +
-        "let k = lambda(a: Array<Float64 like TimeIdx>, b: Array<Float64 like TimeIdx>) where comm(a, b) -> reduce(a, (+))\n" +
+        "let k = lambda(a: Array<Float64 like TimeIdx>, b: Array<Float64 like TimeIdx>) where comm(a, b) -> reduce(a, (+)) + reduce(b, (+))\n" +
         "let result = L <@> k |> compute\n"
-    // Corrected: one joint symmetric record over (Lat x Lon); Time consumed.
+    // Corrected: one joint symmetric record over (Lat x Lon); Time consumed. (The kernel is commutative in
+    // fact: `reduce(a, (+))` alone under `comm(a, b)` is a false claim, refused BL4013 now that the claim
+    // evaluator samples a declared extent at that extent.)
     assertBindingType "joint product symmetry fiber (A,A over Time)" src "result"
         (arrOf anyElem [sym 2])
 

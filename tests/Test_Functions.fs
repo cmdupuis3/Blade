@@ -138,7 +138,7 @@ let runClosureCaptureEmissionTests () : BlockResult =
         + "let r4 = tally(Float64(1.5))\n"
     match cppOf "closure_capture" src with
     | Ok cpp ->
-        let lines = cpp.Split('\n') |> Array.map (fun l -> l.Trim())
+        let lines = cpp.Split('\n') |> Array.map _.Trim()
         let lineWith (needle: string) = lines |> Array.tryFind (fun l -> l.Contains needle)
         let show = function Some (l: string) -> l | None -> "<no such line>"
         // The returned closure: its own copy of `i`.

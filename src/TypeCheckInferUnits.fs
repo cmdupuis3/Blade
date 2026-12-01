@@ -723,7 +723,7 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
             | OpAdd -> "+" | OpSub -> "-" | OpMul -> "*" | OpDiv -> "/"
             | OpMod -> "%" | _ -> "^"
         env.CurrentGenericObligations
-        |> Option.iter (fun acc -> acc.Add(GOPromotion (vid, opName, partner, literal)))
+        |> Option.iter _.Add(GOPromotion (vid, opName, partner, literal))
         match IR.getUnits resTy0 with
         | Some u -> IRTUnitAnnotated (IRTInfer vid, u)
         | None -> IRTInfer vid

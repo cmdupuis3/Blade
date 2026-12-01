@@ -2268,7 +2268,7 @@ let attachEpilogueLegs (producerId: IRId) (producer: LoopNestCodeGen) (names: Ma
     match Blade.Optimize.EpilogueLegTable.tryProducer producerId with
     | None -> ep
     | Some lp ->
-    let legNames = lp.Legs |> List.map (fun l -> l.Name) |> String.concat ", "
+    let legNames = lp.Legs |> List.map _.Name |> String.concat ", "
     let decline (why: string) =
         lp.DecidedCpp.Value <- true
         Blade.Optimize.recordEpilogueLegs lp.Subject (Blade.Effects.Declined ("C++ lane: " + why))
@@ -2955,7 +2955,7 @@ let private genRaggedRowPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: stri
         | Some (_, vn, spec, gkName, genRows) ->
             (genRows spec.FilePath spec.VarName vn winName $"{gkName}__offsets[__g]" $"{gkName}__offsets[__g + 1]" spec.VarType
              |> List.map (fun s -> ind + "    " + s))
-            @ (subDeclLines0 |> List.map (fun l -> l.Replace($"{arrName}[__g]", winName)))
+            @ (subDeclLines0 |> List.map _.Replace($"{arrName}[__g]", winName))
     let outRank =
         match info.OutputType with
         | ArrayElem a -> arrayRank a
@@ -3138,7 +3138,7 @@ let private tryApplyRaggedPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: st
                                     |> Option.bind (fun vn -> Map.tryFind vn ctx.StreamedArrays |> Option.map (fun s -> (vn, s))),
                                     Map.tryFind arrName ctx.GroupedArrays with
                               | Some (vn, spec), Some gkName ->
-                                  (match (Blade.ProviderRegistry.tryFind spec.Provider) |> Option.bind (fun p -> p.GenStreamRows) with
+                                  (match (Blade.ProviderRegistry.tryFind spec.Provider) |> Option.bind _.GenStreamRows with
                                    | Some genRows -> Some (plan, vn, spec, gkName, genRows)
                                    | None -> None)
                               | _ -> None)
@@ -4223,7 +4223,7 @@ let private genApplySegmentLoop (name: string) (ind: string) (loopCode: string l
                      else $"{ind}    size_t __w_lo = __c_lo + ({rLo}LL); size_t __w_hi = __c_hi + ({rHi}LL);")
                     $"{ind}    if (__w_hi > {lastN}UL) __w_hi = {lastN}UL;" ]
                 @ (windows |> List.collect (fun (_, r, _) -> r))
-                @ (siblings |> List.collect (fun s -> s.GBody))
+                @ (siblings |> List.collect _.GBody)
                 @ memberBody (not siblings.IsEmpty)
                 @ [ $"{ind}}}" ]
                 @ (windows |> List.collect (fun (_, _, f) -> f site))
@@ -4240,7 +4240,7 @@ let private genApplySegmentLoop (name: string) (ind: string) (loopCode: string l
             | SegStashed lines -> lines
             | SegFlush lines -> lines @ render [] name
             | SegFuse stash ->
-                render stash (String.concat "+" ((stash |> List.map (fun s -> s.GName)) @ [ name ]))
+                render stash (String.concat "+" ((stash |> List.map _.GName) @ [ name ]))
 
 /// The array output of genApplyNest's host loop: extents, allocation, the loop nest (BLAS, row jam, flat
 /// elementwise, windowed or ordinary), MPI slab bounds and gather, and the segment run loop.
@@ -4384,7 +4384,7 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
                      s.VarType.IndexTypes.Length = 2
                      && s.VarType.IndexTypes.Head.Extent = IRLit (IRLitInt cMax)
                      && (Blade.ProviderRegistry.tryFind s.Provider
-                         |> Option.exists (fun p -> p.GenStreamRows.IsSome)))) ->
+                         |> Option.exists _.GenStreamRows.IsSome))) ->
             let evidence =
                 sources |> List.mapi (fun k (vn, spec) ->
                     let ids = ctx.VarNames |> Map.toList |> List.choose (fun (id, nm) -> if nm = vn then Some id else None)

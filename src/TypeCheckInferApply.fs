@@ -49,7 +49,155 @@ type ApplyOperands =
 [<NoEquality; NoComparison; RequireQualifiedAccess>]
 type ApplyGroups =
     { IterGroups: int list list
-      AntisymStorageGroups: int list list }
+      AntisymStorageGroups: int list list
+      /// The kernel's deduced adjacent-pair parities (buildApplySymmetry's
+      /// stage 3), for the claim check at buildApplyKernelGrid.
+      Stage3Pairs: Blade.Deduce.Parity list }
+
+/// The CLAIM CHECK of a lambda kernel's declared `comm` / `anticomm` groups
+/// (formalism 4; TypeCheckIde.ClaimVerdicts): every claimed pair -- the
+/// consecutive members of each group, in parameter order, which generate the
+/// group's permutations -- is PROVED by the deduced parities (`stage3Pairs`,
+/// adjacent pairs only), or put to the counterexample evaluator
+/// (Deduce.checkSwapLaw) with the other parameters held fixed. Returns the
+/// first refutation (BL4013's witness errors) or None. `shapeOf` says how the
+/// evaluator samples each parameter (a scalar, or a row of the kernel's
+/// input rank); with `record`, one verdict per declared group is recorded
+/// (`blade plan`, `ide check`). Under `reynolds` the clause is an iteration
+/// licence, recorded as such and never checked. Complex pairs stay
+/// unevaluated (the evaluator has no complex numbers).
+let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arrayTypes: IRArrayType list)
+                     (stage3Pairs: Blade.Deduce.Parity list) (commGroups: int list list) (antisymGroups: int list list)
+                     (isReynolds: bool) (kernelSpan: Span) (shapeOf: IRId -> Blade.Deduce.SampleShape) (record: bool)
+                     : TypeError option =
+    let claimedPairs (groups: int list list) =
+        groups
+        |> List.collect (fun g -> g |> List.distinct |> List.sort |> List.pairwise)
+        |> List.distinct
+    let slotElemIs (pred: IRType -> bool) (slots: int list) =
+        if ps.Length = arrayTypes.Length then
+            slots |> List.exists (fun k -> k >= 0 && k < arrayTypes.Length && pred arrayTypes.[k].ElemType)
+        else
+            arrayTypes |> List.exists (fun at -> pred at.ElemType)
+    let rec complexElemT (t: IRType) =
+        match IR.stripUnits (env.Subst.Resolve t) with
+        | IRTScalar (ETComplex64 | ETComplex128) -> true
+        | ArrayElem arr -> complexElemT arr.ElemType
+        | _ -> false
+    let rec intElemT (t: IRType) =
+        match IR.stripUnits (env.Subst.Resolve t) with
+        | IRTIdxTagged (inner, _) -> intElemT inner
+        | IRTScalar (ETInt32 | ETInt64) -> true
+        | ArrayElem arr -> intElemT arr.ElemType
+        | _ -> false
+    // A synthesized wrapper's (`__k`) clause is its function's, recorded at the decl.
+    let recordable = record && not (ps |> List.exists (fun p -> p.Name.StartsWith "__"))
+    let groupText (kw: string) (g: int list) =
+        let names = g |> List.distinct |> List.sort |> List.filter (fun k -> k >= 0 && k < ps.Length) |> List.map (fun k -> ps.[k].Name)
+        $"""{kw}({String.concat ", " names})"""
+    // One pair's outcome: Error = the refusal (it stops the walk), Ok =
+    // (verdict, reason) for the group's record.
+    let pairOutcome (negate: bool) (provedLaw: Blade.Deduce.Parity)
+                    (mk: string * string * string -> TypeError) (p: int, q: int)
+                    : Result<string * string, TypeError> =
+        let resolver (cid: IRId) =
+            match env.FuncSignParities.TryGetValue cid with
+            | true, sp -> Some sp
+            | _ -> None
+        let rankOf (id: IRId) =
+            match shapeOf id with
+            | Blade.Deduce.SampleArray (r, _, _) -> Some r
+            | Blade.Deduce.SampleScalar -> Some 0
+            | Blade.Deduce.SampleUnsupported _ -> None
+        let scalarParams =
+            ps |> List.filter (fun x ->
+                match IR.stripUnits (env.Subst.Resolve x.Type) with
+                | IRTScalar _ | IRTIdxTagged _ -> true
+                // An OPEN parameter the evaluator samples as a scalar: the case split
+                // admits it only as a direct operand of a comparison that is an `if`
+                // condition, which no array instantiation typechecks (BL3001: "used
+                // as a scalar ... an `if` condition").
+                | IRTInfer _ -> (match shapeOf x.VarId with Blade.Deduce.SampleScalar -> true | _ -> false)
+                | _ -> false)
+            |> List.map (_.VarId)
+        // Every deductive prover on the claimed pair, adjacent or not
+        // (Deduce.provePair); an adjacent pair stage 3 proved keeps that proof.
+        let proof =
+            if q = p + 1 && p < stage3Pairs.Length && stage3Pairs.[p] = provedLaw then
+                if Blade.Deduce.tablesPairLaw resolver ps.[p].VarId ps.[q].VarId body = provedLaw then Some Blade.Deduce.ProofMirror
+                else Some Blade.Deduce.ProofRing
+            else
+                Blade.Deduce.provePair (witnessInlineFn env) (witnessArrayKey env) env.Subst.Resolve resolver rankOf scalarParams
+                    ps.[p].VarId ps.[q].VarId negate body
+        // Complexity is judged per pair (an operand slot of the pair, or any
+        // operand when rows and params are not 1:1); integer semantics likewise.
+        let isComplex =
+            if ps.Length = arrayTypes.Length then slotElemIs complexElemT [ p; q ]
+            else slotElemIs complexElemT []
+        let (a, b) = (ps.[p], ps.[q])
+        let others = ps |> List.indexed |> List.filter (fun (k, _) -> k <> p && k <> q) |> List.map snd
+        let isInt = [ p; q ] |> List.exists (fun k -> k < arrayTypes.Length && intElemT arrayTypes.[k].ElemType)
+        // The evaluator runs on EVERY claimed pair, proved or not, in the pass
+        // that records and reports (`recordable`, rows as rows): its
+        // counterexample outranks a proof (ClaimVerdicts.decide). The scalar-
+        // sampled pre-pass leaves a proved pair to it, and a synthesized wrapper
+        // (`__k`) to its declaration, whose claim check evaluated the same body
+        // (declSymmetryContradiction). Only a proved COMM pair is left to
+        // another pass: under anticomm the diagonal is evaluated in every
+        // pass, since a kernel whose parameters are merely spelled `__a` has
+        // no declaration behind it.
+        let outcome =
+            if isComplex || (not recordable && proof.IsSome && not negate) then None
+            else
+                Some (Blade.Deduce.checkSwapLaw (witnessInlineFn env) (witnessArrayKey env) shapeOf env.Subst.Resolve
+                          a.VarId b.VarId (others |> List.map (_.VarId)) negate false isInt body)
+        match ClaimVerdicts.decide proof negate outcome with
+        | Ok vr -> Ok vr
+        | Error (w, note) ->
+            let named =
+                w.Fixed |> List.choose (fun (id, c) ->
+                    others |> List.tryFind (fun o -> o.VarId = id) |> Option.map (fun o -> (o.Name, c)))
+            let text = swapWitnessText a.Name b.Name named negate w + note
+            match w.Failure with
+            | Blade.Deduce.DiagonalNonzero _ -> Error (AnticommDiagonalNonzero (a.Name, b.Name, text))
+            | Blade.Deduce.SwapLawFails _ -> Error (mk (a.Name, b.Name, text))
+    let check (kw: string) (groups: int list list) (negate: bool) (provedLaw: Blade.Deduce.Parity)
+              (mk: string * string * string -> TypeError) : TypeError option =
+        if List.isEmpty groups || ps.Length < 2 then None
+        elif isReynolds then
+            if recordable then
+                for g in groups do
+                    ClaimVerdicts.record kernelSpan "<kernel>" (groupText kw g) ClaimVerdicts.licence
+                        "under reynolds the clause is an iteration licence over the symmetrized kernel, not a claim about the kernel"
+            None
+        else
+            let valid (p, q) = not (p < 0 || q >= ps.Length || p = q)
+            let rec walk (pairs: (int * int) list) (acc: ((int * int) * (string * string)) list) =
+                match pairs with
+                | [] -> Ok (List.rev acc)
+                | pq :: rest ->
+                    match pairOutcome negate provedLaw mk pq with
+                    | Error e -> Error e
+                    | Ok vr -> walk rest ((pq, vr) :: acc)
+            match walk (claimedPairs groups |> List.filter valid) [] with
+            | Error e -> Some e
+            | Ok results ->
+                if recordable then
+                    for g in groups do
+                      let members = g |> List.distinct |> List.sort |> List.filter (fun k -> k >= 0 && k < ps.Length)
+                      // A group naming fewer than two parameters claims nothing.
+                      if members.Length >= 2 then
+                        let mine =
+                            results |> List.choose (fun ((p, q), (v, r)) ->
+                                if List.contains p members && List.contains q members then
+                                    Some ($"{ps.[p].Name}, {ps.[q].Name}", v, r)
+                                else None)
+                        let (v, r) = ClaimVerdicts.combine mine
+                        ClaimVerdicts.record kernelSpan "<kernel>" (groupText kw g) v r
+                None
+    check "comm" commGroups false Blade.Deduce.PInv CommContradictsWitness
+    |> Option.orElseWith (fun () ->
+        check "anticomm" antisymGroups true Blade.Deduce.PNeg AnticommContradictsWitness)
 
 /// The kernel's grid shape, all of it known once buildApplyKernelGrid has computed it (the input ranks come
 /// from buildApplyKernelShape, the rest from buildApplyKernelGrid): handed to buildApplyKernelBody,
@@ -644,6 +792,8 @@ and buildApplyInfo (env: TypeEnv)
     // marks every call into it `.tail` (inferApply's seven included) -- and a `.tail` call into an
     // 11-to-23-parameter stage goes through the runtime's tail-call helper. Bound, the chain makes no
     // tail call: about 1.5 % of `blade check` on lsdft (cleanup speed finding, 2026-11-21).
+    // TAILCALLS-OFF: the build has had tail calls off since 2026-11-30 (Blade.fsproj), so this binding is no
+    // longer needed for speed and may be removed if it is ever in the way.
     let! applied = buildApplySymmetry env
                        { ApplyOperands.Arrays = arrays; ApplyOperands.Identities = identities
                          ApplyOperands.ArrayTypes = arrayTypes; ApplyOperands.SharedIndexTypes = sharedIndexTypes
@@ -714,7 +864,7 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
                     | true, ps -> Some ps
                     | _ -> None
                 (lambdaInfo.Params |> List.map (_.Name),
-                 Blade.Deduce.deduceAdjacentPairs signResolver lambdaInfo.Params lambdaInfo.Body)
+                 Blade.Deduce.deduceAdjacentPairs (witnessInlineFn env) signResolver lambdaInfo.Params lambdaInfo.Body)
     // RECORDING ONLY (channel (f)): the kernel's proved adjacent-pair
     // parities, so the editor can distinguish "you declared this" from "the
     // checker proved it". Deliberately BROADER than the confirm-and-pin
@@ -801,76 +951,14 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
             | _ -> false
         [i; i + 1] |> List.exists (fun k ->
             k >= 0 && k < arrayTypes.Length && intElem arrayTypes.[k].ElemType)
-    // WITNESSED LAW FAILURE, every claimed pair at every arity. A group
-    // `comm(p_1, ..., p_k)` claims invariance under the whole symmetric group
-    // on those slots, which the transpositions of CONSECUTIVE members (in
-    // parameter order) generate -- so checking each such pair checks the
-    // claim, adjacent in the kernel or not (`comm(x, z)` on (x, y, z) is the
-    // one pair (x, z)). `anticomm` is the same with the sign law: f is negated
-    // by each transposition. The other parameters are held at fixed values
-    // across the swap (Deduce.witnessSwapLawFailure); before, the evaluator
-    // gave up on any third parameter, so no false claim on a kernel of arity
-    // > 2 was ever refused, and the anticomm law had no witness at all. A
-    // pair the parity tables already PROVED (adjacent, PInv for comm / PNeg
-    // for anticomm) skips the search; complex pairs stay trusted (the
-    // evaluator has no complex numbers).
-    let claimedPairs (groups: int list list) =
-        groups
-        |> List.collect (fun g -> g |> List.distinct |> List.sort |> List.pairwise)
-        |> List.distinct
-    let slotElemIs (pred: IRType -> bool) (slots: int list) =
-        if lambdaInfo.Params.Length = arrayTypes.Length then
-            slots |> List.exists (fun k -> k >= 0 && k < arrayTypes.Length && pred arrayTypes.[k].ElemType)
-        else
-            arrayTypes |> List.exists (fun at -> pred at.ElemType)
-    let rec complexElemT (t: IRType) =
-        match IR.stripUnits (env.Subst.Resolve t) with
-        | IRTScalar (ETComplex64 | ETComplex128) -> true
-        | ArrayElem arr -> complexElemT arr.ElemType
-        | _ -> false
-    let rec intElemT (t: IRType) =
-        match IR.stripUnits (env.Subst.Resolve t) with
-        | IRTIdxTagged (inner, _) -> intElemT inner
-        | IRTScalar (ETInt32 | ETInt64) -> true
-        | ArrayElem arr -> intElemT arr.ElemType
-        | _ -> false
-    let swapWitnessError (groups: int list list) (negate: bool) (provedLaw: Blade.Deduce.Parity)
-                         (mk: string * string * string -> TypeError) =
-        let ps = lambdaInfo.Params
-        if isReynolds || List.isEmpty groups || ps.Length < 2 then None
-        else
-            claimedPairs groups
-            |> List.tryPick (fun (p, q) ->
-                if p < 0 || q >= ps.Length || p = q then None
-                else
-                    let proved = q = p + 1 && p < stage3Pairs.Length && stage3Pairs.[p] = provedLaw
-                    // Complexity is judged per pair exactly as before (an
-                    // operand slot of the pair, or any operand when rows and
-                    // params are not 1:1); integer semantics likewise.
-                    let isComplex =
-                        if ps.Length = arrayTypes.Length then slotElemIs complexElemT [ p; q ]
-                        else slotElemIs complexElemT []
-                    // A PROVED pair skips the swap search, but an anticomm
-                    // pair still has its DIAGONAL checked: the sign law does
-                    // not force f(a, a) = 0 (see witnessSwapLawFailure).
-                    if isComplex || (proved && not negate) then None
-                    else
-                        let (a, b) = (ps.[p], ps.[q])
-                        let others = ps |> List.indexed |> List.filter (fun (k, _) -> k <> p && k <> q) |> List.map snd
-                        let isInt = [ p; q ] |> List.exists (fun k -> k < arrayTypes.Length && intElemT arrayTypes.[k].ElemType)
-                        Blade.Deduce.witnessSwapLawFailure (witnessInlineFn env) (witnessArrayKey env) a.VarId b.VarId (others |> List.map (_.VarId)) negate proved isInt lambdaInfo.Body
-                        |> Option.map (fun w ->
-                            let named =
-                                w.Fixed |> List.choose (fun (id, c) ->
-                                    others |> List.tryFind (fun o -> o.VarId = id) |> Option.map (fun o -> (o.Name, c)))
-                            let text = swapWitnessText a.Name b.Name named negate w
-                            match w.Failure with
-                            | Blade.Deduce.DiagonalNonzero _ -> AnticommDiagonalNonzero (a.Name, b.Name, text)
-                            | Blade.Deduce.SwapLawFails _ -> mk (a.Name, b.Name, text)))
+    // WITNESSED LAW FAILURE, every claimed pair at every arity (kernelClaimCheck,
+    // above the stage chain). Here every parameter is sampled as a SCALAR: the
+    // kernel's input ranks are known only at buildApplyKernelGrid, which runs
+    // the check again with rows sampled as rows and records the verdicts.
+    let kernelSpan = if tKernel.Span = noSpan then tLoop.Span else tKernel.Span
     let commWitnessError () =
-        swapWitnessError commGroups false Blade.Deduce.PInv CommContradictsWitness
-        |> Option.orElseWith (fun () ->
-            swapWitnessError lambdaInfo.AntisymGroups true Blade.Deduce.PNeg AnticommContradictsWitness)
+        kernelClaimCheck env lambdaInfo.Params lambdaInfo.Body arrayTypes stage3Pairs commGroups lambdaInfo.AntisymGroups
+            isReynolds kernelSpan (fun _ -> Blade.Deduce.SampleScalar) false
     let contradictsIn (groups: int list list) (wanted: Blade.Deduce.Parity)
                       (needsComplexPair: bool) (mk: string -> string -> TypeError) =
         if List.isEmpty stage3Pairs || List.isEmpty groups then None
@@ -890,7 +978,7 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
           lambdaInfo.AntisymGroups, Blade.Deduce.PConj, true, (fun a b -> AntisymmContradictsConjBody (a, b)) ]
         |> List.tryPick (fun (g, wanted, needsComplexPair, mk) ->
                contradictsIn g wanted needsComplexPair mk)
-        // WITNESSED ASYMMETRY (see Deduce.witnessSwapLawFailure): a declared
+        // WITNESSED ASYMMETRY (see Deduce.checkSwapLaw): a declared
         // comm pair whose body the parity tables leave at PBottom may still
         // be DISPROVABLE by a concrete counterexample -- `x / y`, a lone `x`,
         // `x - 2.0 * y`. Same refusal, same stand-down under reynolds (where
@@ -1139,7 +1227,7 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
                          ApplyOperands.ArrayTypes = arrayTypes; ApplyOperands.SharedIndexTypes = sharedIndexTypes
                          ApplyOperands.LambdaInfo = lambdaInfo; ApplyOperands.Loop = tLoop; ApplyOperands.Kernel = tKernel
                          ApplyOperands.IsReynolds = isReynolds; ApplyOperands.IsReynoldsAntisym = isReynoldsAntisym }
-                       { ApplyGroups.IterGroups = iterGroups; ApplyGroups.AntisymStorageGroups = antisymStorageGroups }
+                       { ApplyGroups.IterGroups = iterGroups; ApplyGroups.AntisymStorageGroups = antisymStorageGroups; ApplyGroups.Stage3Pairs = stage3Pairs }
                        sDimsPerArray declaredTotalWidth declaredParamCount
     return applied
 }
@@ -1414,7 +1502,7 @@ and buildApplyKernelShape (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups:
                          ApplyOperands.ArrayTypes = arrayTypes; ApplyOperands.SharedIndexTypes = sharedIndexTypes
                          ApplyOperands.LambdaInfo = lambdaInfo; ApplyOperands.Loop = tLoop; ApplyOperands.Kernel = tKernel
                          ApplyOperands.IsReynolds = isReynolds; ApplyOperands.IsReynoldsAntisym = isReynoldsAntisym }
-                       { ApplyGroups.IterGroups = iterGroups; ApplyGroups.AntisymStorageGroups = antisymStorageGroups }
+                       applyGroups
                        kernelInputRanks resolvedParamTypes declaredTotalWidth declaredParamCount
     return applied
 }
@@ -1982,12 +2070,29 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                               widthDesc steer))
 
     do! kernelParamUnifyResult
+    // THE CLAIM CHECK, rows as rows (kernelClaimCheck): the kernel's input
+    // ranks are known and its parameters unified with the rows, so a row
+    // parameter is sampled as a small array of its rank (Deduce.checkSwapLaw)
+    // and the verdict on each declared group is recorded. buildApplySymmetry
+    // already refused what the scalar samples refute.
+    let claimShapes =
+        lambdaInfo.Params
+        |> List.mapi (fun i (p: TypedParam) ->
+            (p.VarId, witnessShapeOf env p.Type (if i < kernelInputRanks.Length then Some kernelInputRanks.[i] else None)))
+        |> Map.ofList
+    do! requireNone
+            (if List.isEmpty lambdaInfo.CommGroups && List.isEmpty lambdaInfo.AntisymGroups then None
+             else
+                 kernelClaimCheck env lambdaInfo.Params lambdaInfo.Body arrayTypes applyGroups.Stage3Pairs
+                     lambdaInfo.CommGroups lambdaInfo.AntisymGroups isReynolds
+                     (if tKernel.Span = noSpan then tLoop.Span else tKernel.Span)
+                     (fun id -> defaultArg (Map.tryFind id claimShapes) Blade.Deduce.SampleScalar) true)
     let! applied = buildApplyKernelBody env
                        { ApplyOperands.Arrays = arrays; ApplyOperands.Identities = identities
                          ApplyOperands.ArrayTypes = arrayTypes; ApplyOperands.SharedIndexTypes = sharedIndexTypes
                          ApplyOperands.LambdaInfo = lambdaInfo; ApplyOperands.Loop = tLoop; ApplyOperands.Kernel = tKernel
                          ApplyOperands.IsReynolds = isReynolds; ApplyOperands.IsReynoldsAntisym = isReynoldsAntisym }
-                       { ApplyGroups.IterGroups = iterGroups; ApplyGroups.AntisymStorageGroups = antisymStorageGroups }
+                       applyGroups
                        { ApplyKernelShape.KernelInputRanks = kernelInputRanks
                          ApplyKernelShape.GridArrayTypes = gridArrayTypes; ApplyKernelShape.KernelTDims = kernelTDims
                          ApplyKernelShape.KernelSignParities = kernelSignParities; ApplyKernelShape.States = states
@@ -2434,7 +2539,7 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                          ApplyOperands.ArrayTypes = arrayTypes; ApplyOperands.SharedIndexTypes = sharedIndexTypes
                          ApplyOperands.LambdaInfo = lambdaInfo; ApplyOperands.Loop = tLoop; ApplyOperands.Kernel = tKernel
                          ApplyOperands.IsReynolds = isReynolds; ApplyOperands.IsReynoldsAntisym = isReynoldsAntisym }
-                       { ApplyGroups.IterGroups = iterGroups; ApplyGroups.AntisymStorageGroups = antisymStorageGroups }
+                       applyGroups
                        { ApplyKernelShape.KernelInputRanks = kernelInputRanks
                          ApplyKernelShape.GridArrayTypes = gridArrayTypes; ApplyKernelShape.KernelTDims = kernelTDims
                          ApplyKernelShape.KernelSignParities = kernelSignParities; ApplyKernelShape.States = states
@@ -3037,7 +3142,7 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
         && gridArrayTypes.Length = arrays.Length
         && kernelInputRanks.Length = arrays.Length
         && computeSDimsPerArray gridArrayTypes |> List.forall ((=) 0)
-        && List.forall2 (fun (at: IRArrayTypeG<IRExpr>) (k: int) -> k > 0 && (at.IndexTypes |> List.sumBy (fun ix -> ix.Rank)) = k)
+        && List.forall2 (fun (at: IRArrayTypeG<IRExpr>) (k: int) -> k > 0 && (at.IndexTypes |> List.sumBy _.Rank) = k)
                gridArrayTypes kernelInputRanks
     match kernelTDims |> List.tryFind (fun ix -> ix.Symmetry <> SymNone) with
     | Some _ when zeroLevelCompactCall ->
@@ -3063,11 +3168,11 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
             let ms = ps |> List.map (fun p -> System.Text.RegularExpressions.Regex.Match(p.Name, @"^__k(\d+)_(\d+)$"))
             not ps.IsEmpty
             && List.isEmpty resolvedLambdaInfo.Captures
-            && ms |> List.forall (fun m -> m.Success)
+            && ms |> List.forall _.Success
             && (ms |> List.map (fun m -> m.Groups.[1].Value) |> List.distinct |> List.length) = 1
             && (ms |> List.mapi (fun i m -> m.Groups.[2].Value = string i) |> List.forall id)
         let callee =
-            let paramIds = resolvedLambdaInfo.Params |> List.map (fun p -> p.VarId)
+            let paramIds = resolvedLambdaInfo.Params |> List.map _.VarId
             match resolvedLambdaInfo.Body.Kind with
             | TExprApp ({ Kind = TExprVar _ } as f, args)
                 when synthesizedWrapper

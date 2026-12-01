@@ -1,0 +1,11 @@
+// TEST: Match Guard False Anticomm Refused (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: not -
+// The body symmetry/034 used to carry: its two arms differ by 1.0, so
+// pick(5, 2) = 10 while pick(2, 5) = 11, and `anticomm(x, y)` is false. It
+// was trusted while the counterexample evaluator did not run `match`; it
+// runs it now (first matching arm, guards included) and refuses the claim.
+function pick(x, y) where anticomm(x, y) = match x + y with
+    | s if x > y -> x * y
+    | _ -> x * y + 1.0
+let hi = pick(Float64(5.0), Float64(2.0))

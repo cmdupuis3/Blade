@@ -185,8 +185,8 @@ let private rowSlotAdmission (deferred: Map<IRId, IRExpr>) (baseName: IRId -> st
                  // end's write ban covers only parallel bodies) or that has an
                  // unaudited effect would change the operands. A reorder
                  // licence is not a purity certificate.
-                 let foldBound = foldCl.Params |> List.map (fun q -> q.VarId) |> Set.ofList
-                 let foldNames = foldCl.Params |> List.map (fun q -> q.Name) |> Set.ofList
+                 let foldBound = foldCl.Params |> List.map _.VarId |> Set.ofList
+                 let foldNames = foldCl.Params |> List.map _.Name |> Set.ofList
                  match rowSlotWalk deferred levels names Set.empty Set.empty (Set.singleton rowCl.Id) rowCl.Body,
                        rowSlotWalk deferred Map.empty Map.empty foldBound foldNames (Set.singleton foldCl.Id) foldCl.Body with
                  | Error why, _ -> Error why
@@ -515,7 +515,7 @@ let planRecPrintReplays (modul: IRModule) : unit =
     let replays = modul.Bindings |> List.filter IR.isRecReplayBinding
     if not replays.IsEmpty then
         let deferred = IRLift.computeDeferredIds modul.Bindings
-        let bindingIds = modul.Bindings |> List.map (fun b -> b.Id) |> Set.ofList
+        let bindingIds = modul.Bindings |> List.map _.Id |> Set.ofList
         let funcs = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
         let mayWrite = Blade.Optimize.scheduleMayWriteIn [] modul
         let stripRows (e: IRExpr) =
@@ -718,6 +718,9 @@ let private stagedArrayType (ctx: CodeGenContext) (value: IRExpr) : IRType optio
     | _ -> None
 
 let rec genBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) : string list * CodeGenContext =
+    // TAILCALLS-OFF: grows with the nesting of blocks and lets inside a binding's value; guarded by
+    // StackGuard, at the binding's declaration when it has one.
+    if not (StackGuard.sufficient ()) then StackGuard.trip "binding" "C++ generation" (Blade.IR.declSpanOf binding.Name)
     let binding =
         match stripUnits binding.Type, stagedArrayType ctx binding.Value with
         | ArrayElem _, _ | _, None -> binding
@@ -781,7 +784,7 @@ and genBindingDispatch (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
     // planned on J too: its operand is the selection, its join is the plan's)
     | IRReduce (IRVar _, kernel, seed)
         when (match Blade.OptimizeJoinAgg.JoinAggTable.tryFold binding.Id with
-              | Some p -> Blade.Optimize.EquiJoinTable.tryCompound p.JoinId |> Option.exists (fun jp -> jp.EmittedCpp.Value)
+              | Some p -> Blade.Optimize.EquiJoinTable.tryCompound p.JoinId |> Option.exists _.EmittedCpp.Value
               | None -> false) ->
         let p = (Blade.OptimizeJoinAgg.JoinAggTable.tryFold binding.Id).Value
         genJoinAggFold ctx binding p p.JoinId kernel seed
@@ -793,7 +796,7 @@ and genBindingDispatch (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
         genStreamGroupAggFoldBinding ctx binding
     // ... and the selection's mask and compound are never built
     | _ when (match Blade.OptimizeJoinAgg.JoinAggTable.elidedBy binding.Id with
-              | Some p -> Blade.Optimize.EquiJoinTable.tryCompound p.JoinId |> Option.exists (fun jp -> jp.EmittedCpp.Value)
+              | Some p -> Blade.Optimize.EquiJoinTable.tryCompound p.JoinId |> Option.exists _.EmittedCpp.Value
               | None -> false) ->
         let p = (Blade.OptimizeJoinAgg.JoinAggTable.elidedBy binding.Id).Value
         let name = bindingCppName binding
@@ -3139,7 +3142,7 @@ and genProviderReadBindingRuled (ctx: CodeGenContext) (binding: IRBinding) (buil
         // is read after the tiled binding (tileLoopLines).
         (tilesUsedCell ()).Value <- true
         let ip = plan.Inputs |> List.find (fun i -> i.ReadId = binding.Id)
-        let first = plan.Inputs |> List.minBy (fun i -> i.ReadId)
+        let first = plan.Inputs |> List.minBy _.ReadId
         let lines = (if first.ReadId = binding.Id then tileProbeLines plan else []) @ ip.Phase1
         (lines |> List.map (fun s -> ind + s), addVarName binding.Id name ctx)
     | None ->
@@ -3809,7 +3812,7 @@ and genCompoundInitBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: 
              match replayed with
              | Some (cnt, _) ->
                  not (rank1 && trailingDimCount = 0) || (streamedRank1Of ctx denseExpr).IsNone
-                 || (planHere |> Option.bind (fun p -> p.CountCpp.Value)) <> Some cnt
+                 || (planHere |> Option.bind _.CountCpp.Value) <> Some cnt
              | None -> false
          if replayBroken then
              (codegenError ctx ind $"stream-mask-replay: the mask of compound '{name}' was not stored but its compound cannot take the replay form (internal)", addVarName binding.Id name ctx)
@@ -3820,8 +3823,8 @@ and genCompoundInitBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: 
                  ([ refusalErrorLine ind $"compound() over the streamed variable '{spec.VarName}' streams a rank-1 compaction with no trailing dims only -- bind it with .read" ], addVarName binding.Id name ctx)
              else
              for f in folds do f.EmittedCpp.Value <- None
-             let fused = planHere |> Option.bind (fun p -> p.CountCpp.Value)
-             let positions = planHere |> Option.forall (fun p -> p.PositionsNeeded)
+             let fused = planHere |> Option.bind _.CountCpp.Value
+             let positions = planHere |> Option.forall _.PositionsNeeded
              let pos = if fused.IsSome && positions then Some $"{name}_pos" else None
              let cardExpr = match fused with Some c -> c | None -> $"{idxName}->cardinality"
              let gather (v: string) (i: string) =
@@ -3889,13 +3892,13 @@ and genCompoundInitBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: 
          | None ->
          // T4a: the mask's pass already gathered (and fed the folds it
          // published); otherwise the folds' handshakes start clean here.
-         let gathered = planHere |> Option.bind (fun p -> p.GatherCpp.Value)
+         let gathered = planHere |> Option.bind _.GatherCpp.Value
          if gathered.IsNone then
              for f in folds do f.EmittedCpp.Value <- None
-         let fusedCount = planHere |> Option.bind (fun p -> p.CountCpp.Value)
+         let fusedCount = planHere |> Option.bind _.CountCpp.Value
          match fusedCount with
          | Some cnt ->
-             let positions = planHere |> Option.forall (fun p -> p.PositionsNeeded)
+             let positions = planHere |> Option.forall _.PositionsNeeded
              let lines = genFusedCompaction ctx ind name elemCpp denseName maskName cnt folds positions gathered
              registerShapedAlloc name "deallocate_compound" name
              (densePre @ maskView @ extentGuard denseExtentText maskExtentText @ lines, addVarName binding.Id name ctx)
@@ -4333,7 +4336,7 @@ and genSharedCompanion (ctx: CodeGenContext) (ind: string) (binding: IRBinding) 
     if srcs |> List.exists (fun (_, _, n, _) -> n.IsNone)
        || s.Members |> List.exists (fun (_, _, src) -> ctx.DeferredComputations.ContainsKey src) then None
     else
-    let built = s.BuiltCpp.Value |> Option.filter (fun b -> b.AtMask)
+    let built = s.BuiltCpp.Value |> Option.filter _.AtMask
     let bufOf (cid: IRId) (j: int) =
         match built with
         | Some b when b.Compacts.ContainsKey cid -> b.Compacts.[cid]
@@ -5117,7 +5120,7 @@ and genGroupAggKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (key: IREx
     // Two equal trusted literals fold the test away.
     let sourceTests =
         plan.States
-        |> List.collect (fun st -> st.Sources)
+        |> List.collect _.Sources
         |> List.distinctBy (exprToCppCtx ctx)
         |> List.choose (fun s ->
             match trustedLiteralExtent ctx key 0, trustedLiteralExtent ctx s 0 with
@@ -5330,7 +5333,7 @@ and genGroupByBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
             let pspec = (Blade.ProviderRegistry.tryFind spec.Provider).Value
             let gaHere =
                 match gk with
-                | IRVar (gkId, _) -> Blade.Optimize.GroupAggTable.tryGk gkId |> Option.exists (fun p -> p.EmittedCpp.Value)
+                | IRVar (gkId, _) -> Blade.Optimize.GroupAggTable.tryGk gkId |> Option.exists _.EmittedCpp.Value
                 | _ -> true
             match pspec.GenStreamRows with
             | Some genRows when spec.VarType.IndexTypes.Length = 1 && not gaHere
@@ -6099,12 +6102,12 @@ and tryGenExternalSortBinding (ctx: CodeGenContext) (binding: IRBinding) (arrExp
     | Some cl when cl.Params.Length = 1 ->
         let plan = Blade.OptimizeSort.SortFormTable.tryKey cl.Id
         if ctx.Indent <> 0 then Error "not at main's top level (the spool protocol admits one serial owner per region)"
-        elif not (plan |> Option.exists (fun p -> p.KeyCache)) then
+        elif not (plan |> Option.exists _.KeyCache) then
             Error "the key is not cached by sort-form v1 (a key that is not proved total and write-free keeps the resident per-comparison sort)"
         else
         let source : Result<(string -> string) * (string * bool) * string list * int, string> =
             match Blade.OptimizeSort.identityRangeIx arrExpr, arrExpr with
-            | Some ix, IRRange (_, offset) when plan |> Option.exists (fun p -> p.Identity) ->
+            | Some ix, IRRange (_, offset) when plan |> Option.exists _.Identity ->
                 let boundDim =
                     match tryEvalIntIR ix.Extent with
                     | Some n -> (string n, true)
@@ -6642,7 +6645,7 @@ and genReduceBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuil
 
 and genReduceBindingInner (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (arrExpr: IRExpr) (kernelExpr: IRExpr) (initExpr: IRExpr option) : string list * CodeGenContext =
     // sort-terminal v1 (D5 / G127): the sort fed this fold in sorted order
-    match Blade.OptimizeSort.SortTerminalTable.tryFold binding.Id |> Option.bind (fun tp -> tp.Fed.Value) with
+    match Blade.OptimizeSort.SortTerminalTable.tryFold binding.Id |> Option.bind _.Fed.Value with
     | Some acc ->
         let name = bindingCppName binding
         let ty = irTypeToCpp binding.Type
@@ -7282,7 +7285,7 @@ and genReduceComputeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder:
             let arr' =
                 if runtimeOffset then IRRange (ixs, Some (IRParam ($"{rname}.offset", 0, IRTScalar ETInt64)))
                 else arr
-            Some (arr', rname, (i, Option.toList offset @ (ixs |> List.map (fun ix -> ix.Extent)), render))
+            Some (arr', rname, (i, Option.toList offset @ (ixs |> List.map _.Extent), render))
         | _ -> None
     // the apply under the hoisted-operand LET prelude (the lift pass's
     // `IRLet(v, .., apply)`; the unheld emitter emits those lets first, as the
@@ -8015,7 +8018,7 @@ and private tryReduceSpineRoute (ctx: CodeGenContext) (binding: IRBinding) (buil
     let leavesNow = dLeaves ctxS.DeferredComputations stored
     match stored, leavesNow with
     | IRVar (sid, sty), [ IRVar _ ] when not (Map.containsKey sid ctxS.DeferredComputations)
-                                      && (match sty with ArrayElem at -> at.IndexTypes |> List.sumBy (fun ix -> ix.Rank) = 1 | _ -> false) ->
+                                      && (match sty with ArrayElem at -> at.IndexTypes |> List.sumBy _.Rank = 1 | _ -> false) ->
         recordCodegenDecision "deferred-capture-force" fname Blade.Effects.Applied
             [ $"the fold operand `{Map.tryFind sid ctxS.VarNames |> Option.defaultValue (string sid)}` is captured by a kernel: forced once under its own name (a snapshot, G214), the fold reads the stored array" ]
         let (foldCode, ctxF) = genReduceBinding ctxS binding builder stored kernelExpr (Some seedExpr)
@@ -8934,8 +8937,8 @@ and private genReduceComputeSingleLeaf (ctx: CodeGenContext) (binding: IRBinding
         else
         match resolveCallable single.Kernel with
         | Some rowCl when rowCl.Params.Length = 1 && (rowViewFoldOf rowCl.Body).IsSome ->
-            let foldBound = callable.Params |> List.map (fun q -> q.VarId) |> Set.ofList
-            let foldNames = callable.Params |> List.map (fun q -> q.Name) |> Set.ofList
+            let foldBound = callable.Params |> List.map _.VarId |> Set.ofList
+            let foldNames = callable.Params |> List.map _.Name |> Set.ofList
             (match rowSlotWalk ctx.DeferredComputations Map.empty Map.empty foldBound foldNames (Set.singleton callable.Id) callable.Body with
              | Ok _ -> None
              | Error why -> Some why)

@@ -63,7 +63,7 @@ let runPrivateSpoolTests (workDirectory: string) : int =
     let emit (p: PrivateSpoolPolicy) (ir: IRProgram) =
         Blade.CodeGen.genSelfContainedProgramFromIRWithOptions {PrivateSpool=Some p} ir "D08_private_spool" |> fst
     let marker = "// private-statistic-spool-v1:"
-    let resultLine (output: string) = output.Split('\n') |> Array.tryFind (fun l -> l.Trim().StartsWith("result = ")) |> Option.map (fun value -> value.Trim())
+    let resultLine (output: string) = output.Split('\n') |> Array.tryFind _.Trim().StartsWith("result = ") |> Option.map _.Trim()
     let rootEmpty () = Directory.GetFileSystemEntries(ownedRoot).Length = 0
     let run (label: string) (cpp: string) =
         let file = Path.Combine(directory, label + ".cpp")

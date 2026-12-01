@@ -105,7 +105,7 @@ let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
     if assemblies.Length = 0 then () else
     let byId = arr |> Array.map (fun b -> (b.Id, b)) |> Map.ofArray
     let indexOf = arr |> Array.mapi (fun i b -> (b.Id, i)) |> Map.ofArray
-    let callables = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id)
+    let callables = (modul.Functions @ programFuncs) |> List.distinctBy _.Id
     let funcs = callables |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let resolve = resolveCallableIn funcs
     let writes = scheduleMayWriteIn programFuncs modul
@@ -113,9 +113,9 @@ let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
     let payloadOf = intervalPayloadOf modul
     let stored = storedArrayProof modul
     let roots = lazy (compactionRoots callables modul)
-    let deferredIds = arr |> Array.filter (fun b -> isDeferredForm b.Value) |> Array.map (fun b -> b.Id) |> Set.ofArray
-    let hasCuda = callables |> List.exists (fun f -> f.IsCudaKernel)
-    let hasMpi = callables |> List.exists (fun f -> f.IsMpiParallel)
+    let deferredIds = arr |> Array.filter (fun b -> isDeferredForm b.Value) |> Array.map _.Id |> Set.ofArray
+    let hasCuda = callables |> List.exists _.IsCudaKernel
+    let hasMpi = callables |> List.exists _.IsMpiParallel
     let printSelection =
         Blade.PrintSelection.names ()
     let tileCacheOn =
@@ -308,7 +308,7 @@ let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
                     | None ->
                     let inputIds =
                         (h.Arrays |> List.collect (fun o -> collectVarRefsIR o |> Set.toList))
-                        @ (c.Captures |> List.map (fun cp -> cp.Id))
+                        @ (c.Captures |> List.map _.Id)
                     let ownerOf =
                         (yid :: a.Id :: inputIds) |> List.tryPick (fun id ->
                             ownedBy id |> Option.map (fun who ->
@@ -328,7 +328,7 @@ let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
                         between |> List.tryFind (fun b ->
                             let p = payloadOf b.Id b.Value
                             writes p || (facts p).MayWrite)
-                        |> Option.map (fun b -> b.Name)
+                        |> Option.map _.Name
                     let chainW =
                         match pos with
                         | Choice1Of2 ci -> chainWriter (ci + 1)
@@ -357,6 +357,6 @@ let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
                 | Ok plan ->
                     let inputs =
                         (plan.Operands |> List.collect (fun o -> collectVarRefsIR o |> Set.toList))
-                        @ (plan.Kernel.Captures |> List.map (fun cp -> cp.Id))
+                        @ (plan.Kernel.Captures |> List.map _.Id)
                     AssemblyDestTable.record plan (Set.ofList inputs)
             | _ -> ()

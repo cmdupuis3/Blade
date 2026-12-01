@@ -1249,7 +1249,7 @@ let rec private rfDefault (t: System.Type) : obj =
     elif Microsoft.FSharp.Reflection.FSharpType.IsRecord(t, rfFlags) then
         Microsoft.FSharp.Reflection.FSharpValue.MakeRecord(t, Microsoft.FSharp.Reflection.FSharpType.GetRecordFields(t, rfFlags) |> Array.map (fun f -> rfDefault f.PropertyType), rfFlags)
     elif Microsoft.FSharp.Reflection.FSharpType.IsUnion(t, rfFlags) then
-        let c = Microsoft.FSharp.Reflection.FSharpType.GetUnionCases(t, rfFlags) |> Array.minBy (fun c -> c.GetFields().Length)
+        let c = Microsoft.FSharp.Reflection.FSharpType.GetUnionCases(t, rfFlags) |> Array.minBy _.GetFields().Length
         Microsoft.FSharp.Reflection.FSharpValue.MakeUnion(c, c.GetFields() |> Array.map (fun f -> rfDefault f.PropertyType), rfFlags)
     // any other value type (BigInteger in a unit scale, decimals, enums ..):
     // its default value
@@ -4011,7 +4011,7 @@ let private t4cLlvmEmission () =
             | Error r -> Error ($"the llvm lane refused: {r}")
     match llOf (), withGate "BLADE_COMPACTION_FUSION" "unshared" llOf with
     | Ok ll, Ok llOld ->
-        let lines = ll.Replace("\r\n", "\n").Split('\n') |> Array.map (fun l -> l.Trim())
+        let lines = ll.Replace("\r\n", "\n").Split('\n') |> Array.map _.Trim()
         let rx (p: string) = System.Text.RegularExpressions.Regex(p)
         let completed = lines |> Array.findIndex (fun l -> l.Contains "ONE selection (count, positions) for 3 companions, completed at `y1`")
         // the joint pass: the allocations of the m + 1 register just before the completion line
@@ -5488,7 +5488,7 @@ let private eplDuplicateReturnPinned () =
     | Error e -> resultLine Fail name e; false
     | Ok ir ->
         let rec unroll (e: IRExpr) = match e with IRLet (id, v, b) -> let (ls, r) = unroll b in ((id, v) :: ls, r) | _ -> ([], e)
-        let driver = ir.Modules |> List.collect (fun m -> m.Functions) |> List.tryFind (fun f -> f.SourceName = "driver")
+        let driver = ir.Modules |> List.collect _.Functions |> List.tryFind (fun f -> f.SourceName = "driver")
         match driver with
         | None -> resultLine Fail name "no driver"; false
         | Some f ->
@@ -5517,7 +5517,7 @@ let private eplValidateProvenance () =
     | Ok ir ->
     let rec unroll (e: IRExpr) = match e with IRLet (id, v, b) -> let (ls, r) = unroll b in ((id, v) :: ls, r) | _ -> ([], e)
     let refold (ls: (IRId * IRExpr) list) (r: IRExpr) = List.foldBack (fun (id, v) acc -> IRLet (id, v, acc)) ls r
-    let anyFn = ir.Modules |> List.collect (fun m -> m.Functions) |> List.head
+    let anyFn = ir.Modules |> List.collect _.Functions |> List.head
     let isEvent (v: IRExpr) = match v with IRReleasePools _ -> true | _ -> false
     let mutate (build: (IRId * IRType) -> (IRId * IRExpr) list -> (IRId * IRExpr) list * (IRId * IRExpr) list) =
         let fixB (b: IRBinding) =
@@ -6891,7 +6891,7 @@ let private pullSideTableProducerCase () : bool =
         let t, ss, z = byName "t", byName "ss", byName "z"
         let clean = { m with Bindings = m.Bindings |> List.filter (fun b -> b.Id <> z.Id) }
         let tainted = { clean with RandomInits = Map.add t.Id (IR.RandGen ("uniform", z.Value, [], None, None)) clean.RandomInits }
-        let funcs = ir.Modules |> List.collect (fun mm -> mm.Functions)
+        let funcs = ir.Modules |> List.collect _.Functions
         let auditOf (mm: IR.IRModule) =
             Blade.Optimize.OrbitPullTable.reset ()
             Blade.Optimize.planOrbitPull funcs mm
@@ -9793,7 +9793,7 @@ let private memberHoistFailClosedGuards () : bool list =
         match loweredValidated src id with
         | Error e -> resultLine Fail name e; false
         | Ok ir ->
-            let bs = ir.Modules |> List.collect (fun m -> m.Bindings)
+            let bs = ir.Modules |> List.collect _.Bindings
             match bs |> List.tryFind (fun b -> b.Name = "flags_b"), bs |> List.tryFind (fun b -> b.Name = "lazy") with
             | Some host, Some set ->
                 let kernels = System.Collections.Generic.HashSet<int>()
@@ -10004,7 +10004,7 @@ let private cmFirstMap (src: string) (fn: string) =
     match withGate "BLADE_COMPUTE_ELIDE" "0" (fun () -> withGate "BLADE_CALL_ELIDE" "0" (fun () -> lower src)) with
     | Error e -> Error e
     | Ok prog ->
-        let funcs = prog.Modules |> List.collect (fun m -> m.Functions)
+        let funcs = prog.Modules |> List.collect _.Functions
         let byId = funcs |> List.map (fun f -> (f.Id, f)) |> Map.ofList
         let resolve (k: IRExpr) = match k with IRVar (id, _) -> Map.tryFind id byId | _ -> None
         // the concrete instance (a generic origin the specializer copied keeps
@@ -11564,7 +11564,7 @@ let private wave9SiblingFoldTopCases () : bool list =
        match withGate "BLADE_SIBLING_FOLDS" "top" (fun () -> lower (corpus "062_top_level_carrier_name_beside_user_binding.blade")) with
        | Error e -> resultLine Fail name e; false
        | Ok ir ->
-           let names = ir.Modules |> List.collect (fun m -> m.Bindings |> List.map (fun b -> b.Name))
+           let names = ir.Modules |> List.collect (fun m -> m.Bindings |> List.map _.Name)
            let dups = names |> List.countBy id |> List.filter (fun (_, k) -> k > 1) |> List.map fst
            let user = ([ 30 .. 45 ] |> List.map (fun k -> $"__sfj{k}")) @ [ "__sfj33_0" ] |> Set.ofList
            let carriers = names |> List.filter (fun n -> n.StartsWith "__sfj" && not (user.Contains n))

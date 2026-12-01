@@ -260,7 +260,7 @@ let planSortTerminal (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
     let funcs = (programFuncs @ modul.Functions) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let resolve (k: IRExpr) = match k with IRVar (fid, _) -> Map.tryFind fid funcs | _ -> None
     let writes = Blade.Optimize.scheduleMayWriteIn programFuncs modul
-    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id)
+    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy _.Id
     let deferred = Blade.OptimizeAnalysis.programDeferredId modul allCallables Seq.empty
     let arr = List.toArray modul.Bindings
     let indexOf (id: IRId) = arr |> Array.tryFindIndex (fun b -> b.Id = id)

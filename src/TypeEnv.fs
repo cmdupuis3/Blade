@@ -735,9 +735,14 @@ type TypeEnv = {
     /// Function BINDER ID -> (parameter ids, typed body) of a PURE (Effects
     /// repeatable), NON-RECURSIVE, fixed-arity user function or module-level
     /// let-bound lambda: the bodies the comm/anticomm witness may evaluate
-    /// through when a kernel calls one (D12, Deduce.witnessSwapLawFailure).
+    /// through when a kernel calls one (D12, Deduce.checkSwapLaw).
     /// Shared by reference.
     FuncWitnessBodies: System.Collections.Generic.Dictionary<IRId, IRId list * TypedExpr>
+    /// Function BINDER ID -> (name, pack parameter id, pack parameter name,
+    /// every parameter id, typed body) of a PURE function with ONE `Poly`
+    /// pack parameter: the pack bodies the claim witness unrolls when a pack
+    /// function calls another with its pack (`comoment(a) = mean(comoment_prod(a))`).
+    FuncPackBodies: System.Collections.Generic.Dictionary<IRId, string * IRId * string * IRId list * TypedExpr>
     /// Function BINDER ID -> the GENERIC CASTS its body performs: casts whose
     /// operand is one of the declaration's own signature variables
     /// (`Float64(reduce(row, (+)))` over `row: T^1`), as (operand var id, cast
@@ -1017,6 +1022,7 @@ let emptyEnv () = {
     StoredAliasNeverWritten = ref (fun _ _ _ -> Error "the module's never-written proof was not installed (fail closed)")
     ProgramModules = []
     FuncWitnessBodies = System.Collections.Generic.Dictionary<IRId, IRId list * TypedExpr>()
+    FuncPackBodies = System.Collections.Generic.Dictionary<IRId, string * IRId * string * IRId list * TypedExpr>()
     FuncGenericObligations = System.Collections.Generic.Dictionary<IRId, GenericObligation list>()
     CurrentGenericObligations = None
     OpenNumericDemands = System.Collections.Generic.Dictionary<int, string * bool>()

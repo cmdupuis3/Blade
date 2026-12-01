@@ -103,7 +103,7 @@ let recordCallElision (subject: string) (outcome: Blade.Effects.DecisionOutcome)
 /// the same visitor on the same roots, so a direct call inside an extent
 /// stays balanced.
 let programValueRefs (modules: IRModule list) : Set<IRId> =
-    let fids = modules |> List.collect (fun m -> m.Functions |> List.map (fun f -> f.Id)) |> Set.ofList
+    let fids = modules |> List.collect (fun m -> m.Functions |> List.map _.Id) |> Set.ofList
     let heads = System.Collections.Generic.Dictionary<IRId, int>()
     let vars = System.Collections.Generic.Dictionary<IRId, int>()
     let bump (d: System.Collections.Generic.Dictionary<IRId, int>) (id: IRId) =
@@ -127,7 +127,7 @@ let programValueRefs (modules: IRModule list) : Set<IRId> =
         for b in m.Bindings do
             for p in bindingPayload m b do count p
     vars |> Seq.filter (fun kv -> kv.Value > (match heads.TryGetValue kv.Key with | true, n -> n | _ -> 0))
-         |> Seq.map (fun kv -> kv.Key) |> Set.ofSeq
+         |> Seq.map _.Key |> Set.ofSeq
 
 /// The setup of `elideCallsModule` that its callee judge and its per-statement elision read, built once
 /// per call (cleanup item 2). Field names are the bindings' own, so the lifted bodies read them unchanged.
@@ -325,7 +325,7 @@ let private ecJudge (ctx: EcContext) (callerRepro: bool) (c: IRCallable) (args: 
     let (lets0, tail0) = unroll c.Body
     match tail0 with
     | IRCompute (IRApplyCombinator p) ->
-        let pset = c.Params |> List.map (fun pp -> pp.VarId) |> Set.ofList
+        let pset = c.Params |> List.map _.VarId |> Set.ofList
         let binders = binderIds c.Body
         let localIds = Set.union pset binders
         let foreign =
@@ -387,9 +387,9 @@ let private ecJudge (ctx: EcContext) (callerRepro: bool) (c: IRCallable) (args: 
                 |> Set.toList
                 |> List.tryFind (fun id -> id <> c.Id && id <> pkc.Id && Map.containsKey id funcs && not (Map.containsKey id own))
         let kAllowed =
-            Set.unionMany [ pkc.Params |> List.map (fun pp -> pp.VarId) |> Set.ofList
+            Set.unionMany [ pkc.Params |> List.map _.VarId |> Set.ofList
                             binderIds pkc.Body
-                            pkc.Captures |> List.map (fun cap -> cap.Id) |> Set.ofList ]
+                            pkc.Captures |> List.map _.Id |> Set.ofList ]
         if foreignNamed.IsSome then
             Error $"the callee is defined in another module and its body or map kernel names another callable (`{funcs.[foreignNamed.Value].SourceName}`) of a module other than the caller's (a cross-module reference from the inlined copy is not audited in v1)"
         elif kernelRefs |> Set.exists (fun id -> id <> pkc.Id && Map.containsKey id funcs && not funcs.[id].Captures.IsEmpty) then
@@ -464,7 +464,7 @@ let private ecJudge (ctx: EcContext) (callerRepro: bool) (c: IRCallable) (args: 
     | _ -> Error "the callee's body is not a scalar let spine ending in one `|> compute` map"
 
 let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul: IRModule) : IRModule * ComputeElisionPending list =
-    if modul.Functions |> List.exists (fun f -> f.IsCudaKernel) then (modul, []) else
+    if modul.Functions |> List.exists _.IsCudaKernel then (modul, []) else
     let pending = ResizeArray<ComputeElisionPending>()
     let minted = ResizeArray<IRCallable * IRId>()
     let enabled = callElideEnabled ()
@@ -824,7 +824,7 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
     if minted.Count = 0 then ({ modul with Functions = functions'; Bindings = bindings' }, List.ofSeq pending)
     else
         let byOrigin = minted |> Seq.groupBy snd |> Seq.map (fun (o, cs) -> (o, cs |> Seq.map fst |> List.ofSeq)) |> Map.ofSeq
-        let ownIds = functions' |> List.map (fun f -> f.Id) |> Set.ofList
+        let ownIds = functions' |> List.map _.Id |> Set.ofList
         let loose = minted |> Seq.filter (fun (_, o) -> not (ownIds.Contains o)) |> Seq.map fst |> List.ofSeq
         ({ modul with
             Functions =

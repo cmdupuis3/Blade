@@ -84,7 +84,7 @@ let private printSelectionNames () : Set<string> option = Blade.PrintSelection.n
 let private selects (names: Set<string>) (name: string) : bool = Blade.PrintSelection.mayName names name
 
 let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) : unit =
-    let funcs = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+    let funcs = (modul.Functions @ programFuncs) |> List.distinctBy _.Id |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let resolve (k: IRExpr) = match k with IRVar (fid, _) -> Map.tryFind fid funcs | _ -> None
     let decide (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
         Blade.Effects.Decisions.record
@@ -134,7 +134,7 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
         let family = Set.add jid derived
         let refsDerived (e: IRExpr) = not (Set.isEmpty (Set.intersect derived (collectVarRefsIR e)))
         let refsFamily (e: IRExpr) = not (Set.isEmpty (Set.intersect family (collectVarRefsIR e)))
-        let nameOf (id: IRId) = modul.Bindings |> List.tryFind (fun b -> b.Id = id) |> Option.map (fun b -> b.Name) |> Option.defaultValue "?"
+        let nameOf (id: IRId) = modul.Bindings |> List.tryFind (fun b -> b.Id = id) |> Option.map _.Name |> Option.defaultValue "?"
         // every reader of J, top level and callables
         let extentOnly (e: IRExpr) =
             // every reference to J sits inside an `extents(J, d)`
@@ -199,8 +199,8 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
                     | _ -> Blade.Optimize.bindingPayload modul b |> List.collect Blade.Optimize.embeddedExtentExprs
                 (Blade.Optimize.irTypeExtentExprs b.Type @ payloadTypes)
                 |> List.exists refsFamily)
-            |> Option.map (fun b -> b.Name)
-            |> Option.orElse (modul.Functions |> List.tryFind (fun f -> Blade.Optimize.embeddedExtentExprs f.Body |> List.exists refsFamily) |> Option.map (fun f -> f.SourceName))
+            |> Option.map _.Name
+            |> Option.orElse (modul.Functions |> List.tryFind (fun f -> Blade.Optimize.embeddedExtentExprs f.Body |> List.exists refsFamily) |> Option.map _.SourceName)
             |> Option.orElse (modul.Types |> List.tryPick (fun td ->
                 match td with
                 | IRTDAlias (n, t) when Blade.Optimize.irTypeExtentExprs t |> List.exists refsFamily -> Some $"type {n}"
@@ -277,6 +277,6 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
                     match b.Value with
                     | ReduceOfNamed (id, _, _, _) when selections.ContainsKey id -> Some (b.Id, selections.[id])
                     | _ -> None) |> Map.ofList
-            JoinAggTable.record { JoinId = jid; JoinName = jname; Folds = folds |> List.map (fun b -> b.Id)
+            JoinAggTable.record { JoinId = jid; JoinName = jname; Folds = folds |> List.map _.Id
                                   Filtered = filtered; Elided = Set.toList derived }
             decide jname Blade.Effects.Applied evidence

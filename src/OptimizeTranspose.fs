@@ -204,15 +204,15 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
     let fnX (f: IRCallable) : IRExpr list =
         f.Body
         :: closedExtents [ f.Body ]
-               ((f.Params |> List.map (fun p -> p.Type)) @ [ f.RetType ] @ (f.Captures |> List.map (fun c -> c.Type)))
+               ((f.Params |> List.map _.Type) @ [ f.RetType ] @ (f.Captures |> List.map _.Type))
                f.SourceName
     let refsOfAll (es: IRExpr list) = es |> List.map collectVarRefsIR |> Set.unionMany
     let payRefs = payX |> Array.map refsOfAll
-    let callables = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id)
+    let callables = (modul.Functions @ programFuncs) |> List.distinctBy _.Id
     let callableX = callables |> List.map (fun f -> (f.Id, fnX f)) |> Map.ofList
     let calleeRefs =
         callables |> List.map (fun f ->
-            (f, Set.union (refsOfAll callableX.[f.Id]) (f.Captures |> List.map (fun c -> c.Id) |> Set.ofList)))
+            (f, Set.union (refsOfAll callableX.[f.Id]) (f.Captures |> List.map _.Id |> Set.ofList)))
     let assigned =
         let mutable s = Set.empty
         let visit (e: IRExpr) =
@@ -358,7 +358,7 @@ let private aliasableArrayType (t: IRType) : bool =
 /// The axis-index list of an array type, for the normal form's type check.
 let private axisIds (t: IRType) : IRId list option =
     match stripUnits t with
-    | ArrayElem at -> Some (at.IndexTypes |> List.map (fun ix -> ix.Id))
+    | ArrayElem at -> Some (at.IndexTypes |> List.map _.Id)
     | _ -> None
 
 /// Compose a swap chain (INNERMOST first) into p: base component k of the
@@ -529,7 +529,7 @@ let private tnAbsorbPointwise (ctx: TnContext) (mintedKernels: ResizeArray<IRId 
             let bases =
                 info.Arrays |> List.choose (function IRTranspose (IRVar (x, _), _, _) -> Some x | _ -> None) |> List.distinct
             let seeds =
-                bases |> List.collect (fun x -> match chainOf byId.[x] with Ok (_, ch) -> ch |> List.map (fun c -> c.Id) | Error _ -> [ x ])
+                bases |> List.collect (fun x -> match chainOf byId.[x] with Ok (_, ch) -> ch |> List.map _.Id | Error _ -> [ x ])
                 |> Set.ofList
             match closure.Force() seeds with
             | Error why -> decline $"a transposed base may be written ({why}): the copy is the snapshot that keeps the earlier cells"
@@ -561,7 +561,7 @@ let private tnAbsorbPointwise (ctx: TnContext) (mintedKernels: ResizeArray<IRId 
                 ok
             let body =
                 if binderFree then
-                    substituteIRVars (List.zip (c.Params |> List.map (fun p -> p.VarId)) reads |> Map.ofList) c.Body
+                    substituteIRVars (List.zip (c.Params |> List.map _.VarId) reads |> Map.ofList) c.Body
                 else IRApp (info.Kernel, reads, c.RetType)
             let parms : IRParam list =
                 [ { Name = "__tnf_i"; Type = tagTy ix0; Index = 0; VarId = pi }
@@ -806,7 +806,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
         (b.IsMutable || modul.MutableArrayLets.Contains b.Id) && aliasableArrayType b.Type
     // ---- RULE 3, ABSORPTION into a consumer (plan section 3) ---------------
     let funcs =
-        (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+        (modul.Functions @ programFuncs) |> List.distinctBy _.Id |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let kernelOf (k: IRExpr) : IRCallable option =
         match k with
         | IRVar (kid, _) -> Map.tryFind kid funcs
@@ -1060,7 +1060,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                     | Ok (how, chain) ->
                         if copyBind then Ok $"{copyTxt}; the base is {how}; the alias plan decides whether that copy is needed"
                         else
-                            match closure.Force() (chain |> List.map (fun c -> c.Id) |> Set.ofList) with
+                            match closure.Force() (chain |> List.map _.Id |> Set.ofList) with
                             | Ok why -> Ok $"the base is {how}, read in place: {why}"
                             | Error why -> Error $"the base is read in place by a larger expression, and {why}"
                 | Some _, _ -> Error "the base is neither a fresh value nor a stored top-level array"
@@ -1120,7 +1120,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                             match chainOf byId.[rid] with
                             | Error why -> declineSplice $"the root {why}"; None
                             | Ok (how, chain) ->
-                                let seeds = Set.ofList (mids @ (chain |> List.map (fun c -> c.Id)))
+                                let seeds = Set.ofList (mids @ (chain |> List.map _.Id))
                                 match closure.Force() seeds with
                                 | Error why -> declineSplice why; None
                                 | Ok why ->
@@ -1238,7 +1238,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
             { b with Value = v' })
     let functions' =
         modul.Functions |> List.map (fun f ->
-            let locals = f.Params |> List.map (fun p -> p.VarId) |> Set.ofList
+            let locals = f.Params |> List.map _.VarId |> Set.ofList
             { f with Body = rewriteIn f.SourceName None locals f.IsRepro false f.Body })
     // RULE 1c, THE SPLICED INTERMEDIATE: once every chain through `C` reads
     // its root, C is dead when nothing else reads it -- no binding payload,
@@ -1314,7 +1314,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
         if mintedKernels.Count = 0 then functions'
         else
             let byOrigin = mintedKernels |> Seq.groupBy fst |> Seq.map (fun (o, cs) -> (o, cs |> Seq.map snd |> List.ofSeq)) |> Map.ofSeq
-            let own = functions' |> List.map (fun f -> f.Id) |> Set.ofList
+            let own = functions' |> List.map _.Id |> Set.ofList
             let loose = mintedKernels |> Seq.filter (fun (o, _) -> not (own.Contains o)) |> Seq.map snd |> List.ofSeq
             (functions' |> List.collect (fun f -> match Map.tryFind f.Id byOrigin with Some cs -> f :: cs | None -> [ f ])) @ loose
     let derivedOut =
@@ -1339,7 +1339,7 @@ let private aliasPlanChain (programFuncs: IRCallable list) (modul: IRModule) : I
     let indexOf = arr |> Array.mapi (fun i b -> (b.Id, i)) |> Map.ofArray
     let payloadOf = intervalPayloadOf modul
     let payById = arr |> Array.map (fun b -> (b.Id, payloadOf b.Id b.Value)) |> Map.ofArray
-    let callables = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id)
+    let callables = (modul.Functions @ programFuncs) |> List.distinctBy _.Id
     let funcsById = callables |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     // The reach, or the ids it cannot account for. A reference that is
     // neither this module's binding, a callable, nor a binder local to a
@@ -1366,7 +1366,7 @@ let private aliasPlanChain (programFuncs: IRCallable list) (modul: IRModule) : I
                     for r in collectVarRefsIR p do visitIn ls r
                 | None, Some f ->
                     seen <- seen.Add id
-                    let ls = Set.union (localBinders f.Body) (f.Params |> List.map (fun q -> q.VarId) |> Set.ofList)
+                    let ls = Set.union (localBinders f.Body) (f.Params |> List.map _.VarId |> Set.ofList)
                     for r in collectVarRefsIR f.Body do visitIn ls r
                     for c in f.Captures do visitIn Set.empty c.Id
                 | None, None ->
@@ -1424,7 +1424,7 @@ let private aliasPlanAdmission (programFuncs: IRCallable list) (foreignRefs: Set
         match chainOf src with
         | Error why -> Error why
         | Ok (how, chain, reach) ->
-            match closure.Force() (Set.union reach (Set.add aid (chain |> List.map (fun c -> c.Id) |> Set.ofList))) with
+            match closure.Force() (Set.union reach (Set.add aid (chain |> List.map _.Id |> Set.ofList))) with
             | Error why -> Error $"the copy keeps the two independent: {why}"
             | Ok why -> Ok [ $"storage of `{src.Name}`: {how}"; why; "main's top level: the shared pool lives to program exit" ]
 

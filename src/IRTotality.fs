@@ -307,8 +307,8 @@ let auditCallable (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IR
     let lv = levels |> List.map (fun (p, ix) -> (p.VarId, ix)) |> Map.ofList
     let ln = levels |> List.map (fun (p, ix) -> (p.Name, ix)) |> Map.ofList
     let free = cl.Params |> List.filter (fun p -> not (lv.ContainsKey p.VarId))
-    let b = free |> List.map (fun p -> p.VarId) |> Set.ofList
-    let n = free |> List.map (fun p -> p.Name) |> Set.ofList
+    let b = free |> List.map _.VarId |> Set.ofList
+    let n = free |> List.map _.Name |> Set.ofList
     match walk resolve deferredOf isDeferred lv ln b n (Set.singleton cl.Id) cl.Body with
     | Ok _ -> Ok ()
     | Error why -> Error why

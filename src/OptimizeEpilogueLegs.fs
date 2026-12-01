@@ -259,7 +259,7 @@ let producerEpilogueLegAdmission (facts: EpilogueLegFacts) (r: EpilogueLegRegion
     let rows = ResizeArray<string>()
     let fail (why: string) = Error (why, List.ofSeq rows)
     let pinfo = r.ProducerInfo
-    let legNames = r.Legs |> List.map (fun l -> l.Name) |> String.concat ", "
+    let legNames = r.Legs |> List.map _.Name |> String.concat ", "
     let refs (e: IRExpr) = collectVarRefsIR e
     let opIds = pinfo.Arrays |> List.choose (function IRVar (id, _) -> Some id | _ -> None)
     let opNames =
@@ -295,7 +295,7 @@ let producerEpilogueLegAdmission (facts: EpilogueLegFacts) (r: EpilogueLegRegion
     if pk.IsOmpParallel && facts.ThreadsBuild then
         let strict = r.Legs |> List.filter (fun l -> not l.Licensed)
         if not strict.IsEmpty then
-            let names = strict |> List.map (fun l -> l.Name) |> String.concat ", "
+            let names = strict |> List.map _.Name |> String.concat ", "
             fail $"the producer runs a thread team; the strict legs {names} keep their serial pass"
         else
             fail $"the producer runs a thread team; the licensed legs {legNames} keep their own pass (v1 builds no per-chunk leg partial: the standalone fold's chunk partition and combine are not shown to be the producer's)"
@@ -339,7 +339,7 @@ let producerEpilogueLegAdmission (facts: EpilogueLegFacts) (r: EpilogueLegRegion
         |> List.choose (fun i -> let (b, n, _) = r.Stmts.[i] in b |> Option.map (fun id -> (id, n)))
     let kernelFree (k: IRExpr) =
         match facts.Resolve k with
-        | Some kc -> Set.union (refs kc.Body) (kc.Captures |> List.map (fun c -> c.Id) |> Set.ofList)
+        | Some kc -> Set.union (refs kc.Body) (kc.Captures |> List.map _.Id |> Set.ofList)
         | None -> Set.empty
     let seedProblem =
         r.Legs |> List.tryPick (fun l ->

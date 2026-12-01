@@ -292,6 +292,25 @@ export interface Reference {
   uses: Span[];
 }
 
+/** One declared symmetry claim (`where comm(...)` / `where anticomm(...)`,
+ *  a pack's included) and the checker's verdict on it. Span-keyed: the
+ *  lambda kernel, or the declared function's name token. src/Ide.fs
+ *  `collectClaims`, emitted last in `renderJson`. */
+export interface Claim extends Span {
+  /** The function the clause is written on, or `<kernel>` for a lambda. */
+  owner: string;
+  /** The clause as written, e.g. `comm(a, b)`. */
+  claim: string;
+  /** PROVED: deduced (the parity tables or the ring normal form).
+   *  CONSISTENT: the counterexample evaluator ran at every sample and found
+   *  none (evidence, not a proof). UNEVALUATED: the evaluator stopped at a
+   *  construct it does not run (`reason` names it). LICENCE: under
+   *  `reynolds`, an iteration licence rather than a claim. A REFUTED claim
+   *  is a BL4013 error and appears among the diagnostics instead. */
+  verdict: "PROVED" | "CONSISTENT" | "UNEVALUATED" | "LICENCE";
+  reason: string;
+}
+
 /** The whole check payload. */
 export interface CheckPayload {
   /** Echoed request id. Present on `ide serve` responses, absent from one-shot
@@ -310,4 +329,5 @@ export interface CheckPayload {
   calls: Call[];
   kernels: Kernel[];
   references: Reference[];
+  claims: Claim[];
 }

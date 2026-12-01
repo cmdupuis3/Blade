@@ -403,7 +403,7 @@ let private sfAdmit (ctx: SfContext) (tentative: SfUnit[]) (freeVarsOf: IRExpr -
         let ss = match s with IRTuple ss -> ss | s -> List.replicate leaves.Length s
         let isJoin = leaves.Length > 1
         let desc =
-            let ops = infos |> List.collect (fun i -> i.Arrays) |> List.map showAtom |> List.distinct |> String.concat ", "
+            let ops = infos |> List.collect _.Arrays |> List.map showAtom |> List.distinct |> String.concat ", "
             if isJoin then $"a join of {leaves.Length} folds over {{{ops}}}" else $"reduce(<map over {ops}>, ..)"
         if infos.Length <> leaves.Length then Error $"{desc}: a leaf is a named deferred map (one level of sharing only)"
         elif ks.Length <> leaves.Length || ss.Length <> leaves.Length then Error $"{desc}: an unexpected join encoding"
@@ -539,7 +539,7 @@ let private sfPlanEpilogueLegs (ctx: SfContext) (tentative: SfUnit[]) (freeVarsO
             | IRVar (id, _) -> nameOf id
             | _ -> "a total expression"
         applied |> Seq.iteri (fun gi (g, legs, _) ->
-            if legs |> List.forall (fun l -> l.Source.IsSome) then
+            if legs |> List.forall _.Source.IsSome then
                 let joinAt = (g |> List.minBy (fun m -> (m.Unit, m.Ordinal))).Unit
                 let legOps = legs |> List.map (fun l -> let (a, _, _) = l.Source.Value in a)
                 let producers =
@@ -574,13 +574,13 @@ let private sfPlanEpilogueLegs (ctx: SfContext) (tentative: SfUnit[]) (freeVarsO
                             { Name = $"{opName}-{suffix}"; OperandId = a; OperandName = opName; Kernel = k; Seed = s
                               SeedText = seedText; Licensed = reorderingBuild && l.Licensed }
                         spec)
-                let names = specs |> List.map (fun s -> s.Name) |> String.concat ", "
+                let names = specs |> List.map _.Name |> String.concat ", "
                 // Finding 5: a builtin `(+)` / `(*)` leg carries its OWN licence
                 // (formalism 2.4's recognised builtins), so it is strict only in
                 // the repro build; the record says which, per build.
                 let form =
                     if specs |> List.forall (fun s -> not s.Licensed) then "strict chains, ascending, own seeds"
-                    elif specs |> List.forall (fun s -> s.Licensed) then
+                    elif specs |> List.forall _.Licensed then
                         "builtin-licensed: each leg its own licence, its own K-lane state (C++) / fold flags (LLVM) and seed, never another leg's or the map's; strict under repro"
                     else "strict legs as ascending chains, licensed legs as their own K-lane states, each its own seed"
                 let headline = $"legs {names} ride {pName}'s producer pass ({form})"
@@ -593,7 +593,7 @@ let private sfPlanEpilogueLegs (ctx: SfContext) (tentative: SfUnit[]) (freeVarsO
                       Stmts = tentative |> Array.map (fun u ->
                                 (u.Binder, (match u.Binder with Some id -> nameOf id | None -> "the region's result"), u.Value))
                       ProducerAt = pu; JoinAt = joinAt
-                      MemberAts = g |> List.map (fun m -> m.Unit) |> List.distinct |> List.sort
+                      MemberAts = g |> List.map _.Unit |> List.distinct |> List.sort
                       Legs = specs }
                 let inlineKey = match tentative.[pu].Key with SfInl (i, c, _) -> Some (i, c) | SfOrig _ -> None
                 // The inlined callee's ARRAY lets (its stored pools), freed at the
@@ -969,7 +969,7 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
                     let firstConsumer =
                         seq { pu + 1 .. ui - 1 }
                         |> Seq.forall (fun i -> match oneCellConsumerOf tentative.[i].Value with Some (a, _, _) -> a <> pId | None -> true)
-                    let captureIds = ck.Captures |> List.map (fun c -> c.Id) |> Set.ofList
+                    let captureIds = ck.Captures |> List.map _.Id |> Set.ofList
                     let betweenOk =
                         seq { pu + 1 .. ui - 1 }
                         |> Seq.forall (fun i ->
@@ -1145,14 +1145,14 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
             // passes, not k. A member that is itself mixed (an existing
             // join) keeps the whole-group decline. `strict` = the opt-in
             // arm joining every leg in ONE strict traversal.
-            let legsOfTake = take |> List.collect (fun m -> m.Legs)
+            let legsOfTake = take |> List.collect _.Legs
             let mixed =
-                reorderingBuild && (legsOfTake |> List.exists (fun l -> l.Licensed)) && (legsOfTake |> List.exists (fun l -> not l.Licensed))
+                reorderingBuild && (legsOfTake |> List.exists _.Licensed) && (legsOfTake |> List.exists (fun l -> not l.Licensed))
             let uniform (m: SfMember) =
-                (m.Legs |> List.forall (fun l -> l.Licensed)) || (m.Legs |> List.forall (fun l -> not l.Licensed))
+                (m.Legs |> List.forall _.Licensed) || (m.Legs |> List.forall (fun l -> not l.Licensed))
             if mixed && licenceArm = "split" && take |> List.forall uniform then
-                let (lic, strict) = take |> List.partition (fun m -> m.Legs.Head.Licensed)
-                let showAll (ms: SfMember list) = ms |> List.map (fun m -> m.Desc) |> String.concat ", "
+                let (lic, strict) = take |> List.partition _.Legs.Head.Licensed
+                let showAll (ms: SfMember list) = ms |> List.map _.Desc |> String.concat ", "
                 for (part, other, label, otherLabel) in [ (lic, strict, "licensed", "strict"); (strict, lic, "strict", "licensed") ] do
                     // two MEMBERS at least: a lone member that is itself an existing
                     // join would be dissolved and re-minted identically (no sharing gained)
@@ -1171,7 +1171,7 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
 
     // Decide each group.
     let decideGroup (g: SfMember list) : Result<unit, string> =
-        let legs = g |> List.collect (fun m -> m.Legs)
+        let legs = g |> List.collect _.Legs
         // THE THREAD GATE, relaxed to the threaded join's own policy (G7):
         // in a threading licensed build a requesting leg may join only when
         // EVERY leg carries its own licence and the threaded join is on --
@@ -1185,10 +1185,10 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
         // a join the emitter would then refuse would serialize a fold
         // that threads on its own today. On any failure the originals stay.
         let threadedJoinRefusal () : string option =
-            let ops = legs |> List.map (fun l -> l.Op) |> List.distinct
+            let ops = legs |> List.map _.Op |> List.distinct
             if not (Blade.Toolchain.joinThreadsEnabled ()) then
                 Some "a leg requests threads in this build and BLADE_JOIN_THREADS=0 keeps a reduction join serial; the leg keeps its own team"
-            elif not (legs |> List.forall (fun l -> l.Licensed)) then
+            elif not (legs |> List.forall _.Licensed) then
                 Some "a leg requests threads in this build but not every leg carries its own reorder licence; the threaded join (G7) needs every leg licensed, so the requesting leg keeps its own team"
             elif not (ops = [ Some IRAdd ] || ops = [ Some IRMul ]) then
                 Some "a leg requests threads in this build but the legs do not all fold with ONE builtin `+` or `*`; the threaded join (G7) has no form for that, so the requesting leg keeps its own team"
@@ -1198,15 +1198,15 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
                     Some $"a leg requests threads in this build but a leg's map kernel is outside the threaded join's purity/totality whitelist ({why}); the joined team would be refused, so the requesting leg keeps its own team"
                 | None -> None
         let threadRefusal =
-            if threadsBuild && legs |> List.exists (fun l -> l.Threads) then threadedJoinRefusal () else None
+            if threadsBuild && legs |> List.exists _.Threads then threadedJoinRefusal () else None
         if threadRefusal.IsSome then
             Error threadRefusal.Value
-        elif reorderingBuild && (legs |> List.exists (fun l -> l.Licensed)) && (legs |> List.exists (fun l -> not l.Licensed))
+        elif reorderingBuild && (legs |> List.exists _.Licensed) && (legs |> List.exists (fun l -> not l.Licensed))
              && not (splitNote.ContainsKey g && licenceArm = "strict") then
-            let nl = legs |> List.filter (fun l -> l.Licensed) |> List.length
+            let nl = legs |> List.filter _.Licensed |> List.length
             Error $"legs disagree on the reorder licence in a reordering build ({nl} licensed, {legs.Length - nl} unlicensed); one traversal has one order, so the join would serialize the licensed legs"
-        elif reorderingBuild && (legs |> List.forall (fun l -> l.Licensed))
-             && (legs |> List.map (fun l -> l.Op) |> List.distinct) |> (fun ops -> ops.Length <> 1 || ops.Head.IsNone) then
+        elif reorderingBuild && (legs |> List.forall _.Licensed)
+             && (legs |> List.map _.Op |> List.distinct) |> (fun ops -> ops.Length <> 1 || ops.Head.IsNone) then
             Error "the licensed legs fold with different or non-builtin operators; the joined C++ form takes one builtin operator for every leg"
         else Ok ()
 
@@ -1235,7 +1235,7 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
     let inlineKeyOf (k: SfUnitKey) = match k with SfInl (i, c, _) -> Some (i, c) | SfOrig _ -> None
     let inlineDisp (key: int * int) = match inlineCache.TryGetValue key with | true, Ok (_, _, d) -> d | _ -> "?"
     let evidenceOf (now: bool) (g: SfMember list) (legs: SfLeg list) (dups: int) : string list =
-        let opNames = g |> List.collect (fun m -> m.Operands) |> List.distinct |> List.map nameOf |> String.concat ", "
+        let opNames = g |> List.collect _.Operands |> List.distinct |> List.map nameOf |> String.concat ", "
         let first = g.Head
         let inl =
             g |> List.choose (fun m -> inlineKeyOf m.UnitKey) |> List.distinct
@@ -1293,7 +1293,7 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
         | _ -> ()
     for g in groups do
         let (legs, idx) = layout g
-        let memberCount = g |> List.sumBy (fun m -> m.Legs.Length)
+        let memberCount = g |> List.sumBy _.Legs.Length
         let dups = memberCount - legs.Length
         if legs.Length < 2 then
             anyGroupRecord <- true
@@ -1399,7 +1399,7 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
         let jId = builder.FreshId()
         let jTy = typeOf rc
         let pIds = legs |> List.map (fun _ -> builder.FreshId())
-        let pTys = legs |> List.map (fun l -> l.ResultType)
+        let pTys = legs |> List.map _.ResultType
         // A7c: the admitted plan, keyed by the producer and by this join.
         (match legPlans.TryGetValue groupAt.Value with
          | true, (pId, pinfo, specs, inlinedCall) ->
@@ -1570,7 +1570,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
     let streamedIds =
         modul.ProviderReads |> Map.toSeq |> Seq.filter (fun (_, spec) -> spec.Streamed) |> Seq.map fst |> Set.ofSeq
     let isStreamed (id: IRId) = streamedIds.Contains id || streamedIds.Contains (resolveAlias 64 id)
-    let ownBindingIds = modul.Bindings |> List.map (fun b -> b.Id) |> Set.ofList
+    let ownBindingIds = modul.Bindings |> List.map _.Id |> Set.ofList
     let moduleValues = modul.Bindings |> List.map (fun b -> (b.Id, b.Value)) |> Map.ofList
     // MAY EVALUATING `e` WRITE? The CSE facts (callees resolved through the
     // whole program), CLOSED over what a read evaluates elsewhere: a deferred
@@ -1905,7 +1905,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
                       Evidence = [] }
                 f
             else
-                let ps = f.Params |> List.map (fun p -> p.VarId) |> Set.ofList
+                let ps = f.Params |> List.map _.VarId |> Set.ofList
                 { f with Body = processRegion f.SourceName (Some f.Id) ps f.Body })
     let bindings' =
         modul.Bindings |> List.map (fun b ->
@@ -1945,7 +1945,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
                 List.foldBack (fun (b: IRBinding) acc ->
                     IRLet (b.Id, (if opaque b then IRLit IRLitUnit else b.Value), acc)) bindings' (IRLit IRLitUnit)
             topLevel.Value <- true
-            topBarrier.Value <- bindings' |> List.filter opaque |> List.map (fun b -> b.Id) |> Set.ofList
+            topBarrier.Value <- bindings' |> List.filter opaque |> List.map _.Id |> Set.ofList
             let out =
                 try processRegion "top level" None Set.empty spine
                 finally
@@ -1963,7 +1963,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
                 // 0d750baf member 3)
                 let occupied =
                     System.Collections.Generic.HashSet<string>(
-                        (bindings' |> List.map (fun b -> b.Name))
+                        (bindings' |> List.map _.Name)
                         @ (modul.Functions |> List.collect (fun f -> [ f.Name; f.SourceName ])))
                 // (nor one a binding EXTENDS with `_`: the emitter names the
                 // join legs `<carrier>_0`, `<carrier>_1`, ...)

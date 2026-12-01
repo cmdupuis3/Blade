@@ -361,7 +361,7 @@ let private ejProducerParty (modul: IRModule) (arr: IRBinding[]) (storedProof: I
                  | Some i -> (match storedProof arr.[i] with Ok (_, ch) -> ch | Error _ -> [ arr.[i] ])
                  | None -> [])
             | _ -> [])
-        |> List.distinctBy (fun b -> b.Id)
+        |> List.distinctBy _.Id
     let srcNames = sources |> List.map (fun s -> $"`{ejNameOfVar arr s}`") |> String.concat ", "
     match chains |> List.tryFind (ejPayloadWrites modul facts writes) with
     | Some b -> Error $"the producer `{b.Name}` may write (its initializer or side-table payload, through the shared write analysis)"
@@ -424,7 +424,7 @@ let planEquiJoin (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul
     // `<|:>` query, an argument, an alias, a tuple, a capture, a map over J, a
     // provider write, a type extent other than `extents(J)` -- needs the
     // tuple table (and the mask), and is `Error <what demands it>`.
-    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id)
+    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy _.Id
     let joinDemand (jId: IRId) (jName: string) : Result<string list * (string * IRExpr * IRExpr option) list, string> =
         let uses = ResizeArray<string>()
         let folds = ResizeArray<string * IRExpr * IRExpr option>()

@@ -142,7 +142,7 @@ let extractBlocks (page: string) (text: string) : DocBlock list =
                 let flags = words |> Array.skip 1 |> Set.ofArray
                 let src = String.Join("\n", body) + "\n"
                 let firstLine =
-                    body |> Seq.map (fun l -> l.Trim()) |> Seq.tryFind (fun l -> l <> "") |> Option.defaultValue ""
+                    body |> Seq.map _.Trim() |> Seq.tryFind (fun l -> l <> "") |> Option.defaultValue ""
                 let unknown = flags - knownFlags
                 let optedIn = not isPlan || not (Set.intersect flags (set [ "check"; "rejects"; "prelude"; "cont" ])).IsEmpty
                 let isSketch =

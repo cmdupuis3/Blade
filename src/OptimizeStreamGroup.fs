@@ -76,7 +76,7 @@ let streamGroupAggEnabled () = Blade.Toolchain.envFlag "BLADE_STREAM_GROUP_AGG" 
 let private printSelectionNames () : Set<string> option = Blade.PrintSelection.names ()
 
 let planStreamGroupAggregate (programFuncs: IRCallable list) (programBindingNames: string list) (foreignRefs: Set<IRId>) (modul: IRModule) : unit =
-    let funcs = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+    let funcs = (modul.Functions @ programFuncs) |> List.distinctBy _.Id |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let resolve (k: IRExpr) = match k with IRVar (fid, _) -> Map.tryFind fid funcs | _ -> None
     let decide (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
         Blade.Effects.Decisions.record
@@ -104,7 +104,7 @@ let planStreamGroupAggregate (programFuncs: IRCallable list) (programBindingName
     for b in modul.Bindings do
         match b.Value with
         | IRGroupBy (IRVar (aId, aTy), IRVar (gkId, gkTy))
-            when (Map.tryFind aId modul.ProviderReads |> Option.exists (fun r -> r.Streamed)) ->
+            when (Map.tryFind aId modul.ProviderReads |> Option.exists _.Streamed) ->
             let gid, gname = b.Id, b.Name
             let refsG (e: IRExpr) = Set.contains gid (refsOf e)
             let elemEt =
@@ -170,7 +170,7 @@ let planStreamGroupAggregate (programFuncs: IRCallable list) (programBindingName
                 match resolve f.Kernel with
                 | None -> Some $"`{f.Name}`: the fold kernel does not resolve to a callable"
                 | Some c ->
-                    let types = c.RetType :: (c.Params |> List.map (fun p -> p.Type)) |> List.map scalarOf
+                    let types = c.RetType :: (c.Params |> List.map _.Type) |> List.map scalarOf
                     if c.Params.Length <> 2 || not c.Captures.IsEmpty || c.IsOmpParallel || c.IsCudaKernel || c.IsMpiParallel then
                         Some $"`{f.Name}`: the fold kernel is not a capture-free two-parameter kernel without a team / device request"
                     elif not (Blade.Optimize.totalScalarOver c.Params c.Body) then
@@ -205,7 +205,7 @@ let planStreamGroupAggregate (programFuncs: IRCallable list) (programBindingName
             // beside an imported module's state form redeclared it too (these
             // late-minted names are not owned by the C++ name table, gap G268)
             let sgaSpelled =
-                (modul.Bindings |> List.map (fun x -> x.Name))
+                (modul.Bindings |> List.map _.Name)
                 @ programBindingNames
                 @ ((modul.Functions @ programFuncs) |> List.collect (fun f -> [ f.Name; f.SourceName ]))
                 |> List.tryFind (fun n -> not (isNull n) && n.Contains "__sga")

@@ -484,6 +484,97 @@ namespace blade_rt {
   [[noreturn]] inline void dll_panic(const char* code, const char* msg) {
     panic(code, msg, nullptr, 0);
   }
+}
+
+// ---- A stack overflow names its function (BL8017; TAILCALLS-OFF round) -------
+//
+// A runaway recursion ends in the OS's stack-overflow status (0xC00000FD),
+// which no C++ code can catch, and `blade run` used to be able to say only
+// that. The shadow stack above already knows WHERE: blade_rt::Scope records
+// every frame it keeps, and once depth passes 64 the scratch slot stack[64]
+// holds the MOST RECENT frame -- in a runaway recursion, the recursing
+// function. So at program start (static initialization of the inline variable
+// below: no emitted code changes, nothing added per call or per frame) a
+// VECTORED exception handler is installed that, on EXCEPTION_STACK_OVERFLOW
+// on the MAIN thread, writes ONE report to stderr with WriteFile (no iostream,
+// no allocation, no TLS lookup: the main thread's stack / depth addresses are
+// taken at install time), then returns EXCEPTION_CONTINUE_SEARCH, so the
+// process still dies with 0xC00000FD and `blade run` adds only its note
+// (Build.describeCrashExitAfter). SetThreadStackGuarantee reserves the stack
+// the handler runs on. What it can tell:
+//   - `in `f``: the innermost frame is a function still recursing (the
+//     frame at slot 63 and the one in the scratch slot are the same function);
+//   - `under `g``: the innermost RECORDED frame -- the recursing function's
+//     own frame may have been resolved away (resolveShadowFrames keeps a frame
+//     only where a panic is reachable), so g is a caller, not the culprit;
+//   - nothing more when no frame is recorded (depth 0).
+// Frames carry a NAME only (BLADE_FRAME(name, nullptr, 0)): no declaration
+// line is available without changing every emitted body, so none is printed.
+// Not covered, falling back to `blade run`'s exit-code report: an OpenMP worker
+// or any other thread (the handler answers the main thread only, whose stack
+// guarantee it set), a CUDA program (nvcc host passes skip this block), and
+// POSIX, where catching SIGSEGV on an alternate stack is not equally small.
+// The declarations are hand-written, as in blade_run_record.hpp: <windows.h>
+// would drag its macros into every program; these redeclare the SDK's own
+// entry points compatibly in either include order.
+// AddressSanitizer (the --memcheck build) owns exception dispatch on Windows (it maps its shadow memory on
+// demand from its own handler); a program built under it keeps the exit-code report instead.
+#if defined(__SANITIZE_ADDRESS__) && !defined(BLADE_NO_STACK_REPORT)
+#define BLADE_NO_STACK_REPORT 1
+#endif
+#if defined(__has_feature) && !defined(BLADE_NO_STACK_REPORT)
+#if __has_feature(address_sanitizer)
+#define BLADE_NO_STACK_REPORT 1
+#endif
+#endif
+#if defined(_WIN32) && !defined(__CUDACC__) && !defined(BLADE_NO_STACK_REPORT)
+struct _EXCEPTION_POINTERS;
+struct _OVERLAPPED;
+extern "C" __declspec(dllimport) void* __stdcall AddVectoredExceptionHandler(unsigned long first, long (__stdcall* handler)(struct _EXCEPTION_POINTERS*));
+extern "C" __declspec(dllimport) int __stdcall SetThreadStackGuarantee(unsigned long* bytes);
+extern "C" __declspec(dllimport) void* __stdcall GetStdHandle(unsigned long which);
+extern "C" __declspec(dllimport) int __stdcall WriteFile(void* file, const void* buffer, unsigned long n, unsigned long* written, struct _OVERLAPPED* overlapped);
+extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
+namespace blade_rt {
+  inline unsigned long so_main_thread = 0;
+  inline Frame* so_stack = nullptr;
+  inline int* so_depth = nullptr;
+  inline volatile long so_reported = 0;
+  inline void so_write(void* h, const char* s) {
+    unsigned long n = 0, w = 0;
+    while (s[n]) ++n;
+    WriteFile(h, s, n, &w, nullptr);
+  }
+  inline long __stdcall so_handler(struct _EXCEPTION_POINTERS* info) {
+    // EXCEPTION_POINTERS -> EXCEPTION_RECORD, whose first field is the code.
+    const unsigned long code = **reinterpret_cast<unsigned long**>(info);
+    if (code != 0xC00000FDul || GetCurrentThreadId() != so_main_thread || so_reported) return 0;
+    so_reported = 1;
+    void* h = GetStdHandle(static_cast<unsigned long>(-12));   // STD_ERROR_HANDLE
+    so_write(h, "error[BL8017]: the program overflowed its stack: unbounded or very deep recursion\n");
+    const int d = so_depth ? *so_depth : 0;
+    if (d > 0 && so_stack) {
+      const char* fn = so_stack[d - 1 < 64 ? d - 1 : 64].fn;
+      const bool recursing = d > 64 && so_stack[63].fn == so_stack[64].fn;
+      so_write(h, recursing ? "  in `" : "  under `");
+      so_write(h, fn ? fn : "?");
+      so_write(h, recursing ? "`, still recursing when the stack ran out\n"
+                            : "`, the innermost function that keeps a frame\n");
+    }
+    return 0;   // EXCEPTION_CONTINUE_SEARCH: the process still ends with 0xC00000FD
+  }
+  inline bool install_stack_overflow_report() {
+    unsigned long guarantee = 64 * 1024;
+    SetThreadStackGuarantee(&guarantee);
+    so_main_thread = GetCurrentThreadId();
+    so_stack = stack;
+    so_depth = &depth;
+    return AddVectoredExceptionHandler(1, &so_handler) != nullptr;
+  }
+  inline const bool so_installed = install_stack_overflow_report();
+}
+#endif
+namespace blade_rt {
 
   // ---- The provider boundary rule (BL8015) --------------------------------
   //

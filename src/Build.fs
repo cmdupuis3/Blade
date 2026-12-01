@@ -1973,6 +1973,9 @@ let private prependNetcdfBin (psi: ProcessStartInfo) =
 /// as 128 + signo. STATUS_ILLEGAL_INSTRUCTION is worth its hint: the usual
 /// cause is an executable built with -march=native (the default) running on a
 /// different CPU, e.g. a stale exe-cache entry or a copied binary.
+/// The advice under a BL8017 report (the compiled program's own line, or describeCrashExit's).
+let private stackOverflowNote =
+    "  = note: bound the recursion's depth, or write the sequential structure as a recursive array (`let rec`) or a fold"
 let describeCrashExit (exitCode: int) : string option =
     let nt (name: string) (hint: string) =
         let hex = (uint32 exitCode).ToString("X8")
@@ -1982,7 +1985,14 @@ let describeCrashExit (exitCode: int) : string option =
         | 0xC0000005u -> nt "STATUS_ACCESS_VIOLATION" ""
         | 0xC0000094u -> nt "STATUS_INTEGER_DIVIDE_BY_ZERO" ""
         | 0xC0000095u -> nt "STATUS_INTEGER_OVERFLOW" ""
-        | 0xC00000FDu -> nt "STATUS_STACK_OVERFLOW" ""
+        // The program's own recursion ran out of stack: the interpreter's BL8017 panic, said by the
+        // OS. On Windows the compiled program reports it itself first, naming the function its
+        // shadow stack holds (blade_runtime.hpp / blade_llvm_shim.c, a vectored handler installed at
+        // start: nothing per call); describeCrashExitAfter then adds only the note. This line is the
+        // report when the program could not (another thread, a CUDA program, a build without it).
+        | 0xC00000FDu ->
+            Some ($"error[BL8017]: {StackGuard.programOverflowMessage} (STATUS_STACK_OVERFLOW, 0xC00000FD)\n"
+                  + stackOverflowNote)
         | 0xC000001Du ->
             nt "STATUS_ILLEGAL_INSTRUCTION"
                 " -- usually an executable built for another CPU (-march=native; set BLADE_MARCH or clear the exe cache)"
@@ -2007,6 +2017,14 @@ let describeCrashExit (exitCode: int) : string option =
         | 139 -> sg "SIGSEGV"
         | _ -> None
 
+/// describeCrashExit, given what the program wrote: a program that already reported its own stack
+/// overflow (the `error[BL8017]` line of its vectored handler, naming the function) gets only the note,
+/// so the sentence is never printed twice.
+let describeCrashExitAfter (exitCode: int) (programOutput: string) : string option =
+    if Platforms.os = Platforms.Windows && uint32 exitCode = 0xC00000FDu
+       && programOutput.Contains "error[BL8017]: " then
+        Some (stackOverflowNote.TrimStart() + " (STATUS_STACK_OVERFLOW, 0xC00000FD)")
+    else describeCrashExit exitCode
 /// Run a compiled executable with an explicit working directory. `blade run`
 /// builds in a private scratch directory but runs the program where its SOURCE
 /// lives, so relative data paths keep resolving exactly as they did when the

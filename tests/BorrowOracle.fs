@@ -348,7 +348,7 @@ let private writeCensus (path: string) (results: DirResult list) =
     line "values or scalars differ between the readings: the dynamic lower bound of what the borrow rule must refuse."
     line ""
     line (sprintf "Totals: %d agree, %d differ, %d failure-only, %d unsupported, %d refused, over %d directories."
-              (sum _.Agree) (sum (fun r -> r.Differ.Length)) (sum _.FailureOnly) (sum _.Unsupported) (sum _.Refused) results.Length)
+              (sum _.Agree) (sum _.Differ.Length) (sum _.FailureOnly) (sum _.Unsupported) (sum _.Refused) results.Length)
     line ""
     let borrowClass = Collections.Generic.List<string>()
     for r in results do
@@ -396,7 +396,7 @@ let runBorrowOracle (dirs: string list) (strict: bool) (censusPath: string optio
     censusPath |> Option.iter (fun p -> writeCensus p results)
     (try Directory.Delete(tmpRoot, true) with _ -> ())
     let sum f = results |> List.sumBy f
-    let differs = sum (fun r -> r.Differ.Length)
+    let differs = sum _.Differ.Length
     printFooter blockName
         [ $"{sum _.Agree} agree"
           $"{differs} differ" + (if strict then "" else " (findings)")

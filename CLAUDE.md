@@ -487,8 +487,11 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   and a non-adjacent repeat (`method_for(A, B, A)` with `comm(x, z)`) is stored dense in
   operand order with a BL4010 naming the adjacent spelling (formalism §8.3); both refusals
   are proved correct in the Rocq model (`docs/proofs.md` says what the model covers), and the
-  second is proved sound-but-not-optimal. A `comm` claim the checker cannot decide is TRUSTED:
-  a false one returns wrong values.
+  second is proved sound-but-not-optimal. Every `comm` / `anticomm` claim gets ONE verdict,
+  printed by `blade plan` (`claims:`): PROVED (mirror-exact by the parity tables, or equal as polynomials by the ring normal form),
+  REFUTED (BL4013, a counterexample -- rows are sampled as rows), CONSISTENT (no counterexample,
+  not proved), UNEVALUATED (the evaluator stops at a named construct), LICENCE (`reynolds`).
+  A CONSISTENT or UNEVALUATED claim is TRUSTED: a false one returns wrong values.
 - **Named runtime functions can self-recurse; mutual recursion is rejected (BL2001)** — a
   body sees only names bound before it. Restructure into one function, or make both
   `static function`s (compile-time, may mutually recurse).
@@ -536,9 +539,32 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   walks them (missed channels of exactly this kind are the optimizer's recurring bug class).
   A hand-written walker with a `| _ ->` default is not interchangeable with a generic one.
 - **Error-or-continue staircases** in the type checker use the `typed { }` builder
-  (`src/TypedBuilder.fs`). A new function boundary on a hot path can turn a cheap call into a
-  slow `tail.` helper call; bind the result at the hand-off (`let r = f x in r`) when a
-  type-checking time measurement moves.
+  (`src/TypedBuilder.fs`). The hand-offs earlier rounds BOUND (`let r = f x in r`) to dodge the
+  slow `tail.` helper are no longer needed for speed (tail calls are off, below).
+- **Build switches and the stack (`TAILCALLS-OFF`).** `Blade.fsproj` builds with
+  `<Tailcalls>false</Tailcalls>` (no F# tail calls: `blade check` about 30 % faster),
+  `<TieredPGO>false</TieredPGO>` (4 to 6 % less CPU on a short run) and
+  `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>` (a default-set warning fails the build;
+  the NuGet advisories NU1900-NU1905 stay warnings). With tail calls off, a recursion ACROSS
+  functions (mutual recursion, a continuation hand-off, a closure-based loop) grows the stack per
+  step; a function calling ITSELF in tail position is still a jump, and `[<TailCall>]` says nothing
+  about stack use across functions. The compiler runs on a 256 MB stack (`Runtime.largeStackBytes`,
+  the one place the number lives), and the floor under it is `src/StackGuard.fs`: a recursion over
+  user-sized structure (expressions, statements, declarations, arms, elements) calls
+  `StackGuard.check "<phase>" <span>` at its head, which raises the coded diagnostic BL7006 at
+  that span instead of letting the process die with 0xC00000FD (an IR-side guard knows no span:
+  the per-declaration loops re-raise it at the declaration, `StackGuard.at` / `atWith`). A trip
+  a catch-all swallows is still caught: every driver entry and both back ends' entries are
+  `StackGuard.compileUnit`s, which refuse with BL7006 when a trip inside them went unanswered (a
+  process-wide ledger; the only sites allowed to swallow one are the listed abstentions,
+  `abstainWhenTooDeep` and the LLVM lane declining). A catch-all around a guarded recursion should
+  still let it through (`with ex when not (StackGuard.isTooDeep ex) -> ...`). A loop that must
+  not grow the stack is a self-recursive function or an explicit loop. The program's own runaway
+  recursion is BL8017: an interpreter panic (`Interp/Core.fs`); a compiled program on Windows
+  reports it itself, naming the function its shadow stack recorded (a vectored handler in
+  `blade_runtime.hpp` / `blade_llvm_shim.c`, nothing per call), and `blade run` adds the note.
+  `grep TAILCALLS-OFF` lists every site whose stack use grows with user input; a raw "Stack
+  overflow." trace names the next one in its repeated block.
 - **Environment gates** are functions over the `Knobs` registry, not module-level `let`s, so
   tests can pin and restore them mid-process.
 - **The lanes are differential twins.** The interpreter (`src/Interp/`), the C++ generator and

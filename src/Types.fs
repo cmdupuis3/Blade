@@ -682,14 +682,14 @@ module PoolReuseTable =
 /// The center's first valid ordinal for a halo slot (a projection of the
 /// record; kept for its call sites).
 let haloStartOffsetOfTag (tag: string) : int64 option =
-    haloAccessOfTag tag |> Option.map (fun h -> h.Start)
+    haloAccessOfTag tag |> Option.map _.Start
 
 /// Interior loss of a halo slot (a projection of the record; kept for its
 /// call sites). Dense slots fold this into the extent at typecheck; compound
 /// slots (whose extent is the runtime mask cardinality) subtract it at the
 /// loop bound.
 let haloShrinkOfTag (tag: string) : int64 option =
-    haloAccessOfTag tag |> Option.map (fun h -> h.Shrink)
+    haloAccessOfTag tag |> Option.map _.Shrink
 
 // Provider PACKED-POOL provenance tags (icechunk plan section 5.3).
 //

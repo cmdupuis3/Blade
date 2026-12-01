@@ -647,7 +647,7 @@ let private instructionsOnly (ll: string) =
 // bump stores through a freshly computed element pointer, never a loaded
 // slot, so it is not mistaken for the fold's chain.
 let private accumulatorFadds (ll: string) : string list =
-    let lines = (instructionsOnly ll).Split('\n') |> Array.map (fun s -> s.Trim())
+    let lines = (instructionsOnly ll).Split('\n') |> Array.map _.Trim()
     let loadedSlots =
         lines |> Array.choose (fun s ->
             let m = System.Text.RegularExpressions.Regex.Match(s, @"= load double, ptr (%[\w.]+)")
@@ -824,7 +824,7 @@ let private returnPoolReuseProof (reuse: bool) (ll: string) : Result<string, str
         | None ->
             // Compare the arithmetic instruction/flag sequence. Operand/SSA
             // graph identity is checked in root's raw IR/emission review.
-            let arithmetic = matches @" = (?:fadd|fsub|fmul|fdiv) (?:[a-z]+ )*double " |> Seq.map (fun m -> m.Value) |> String.concat "|"
+            let arithmetic = matches @" = (?:fadd|fsub|fmul|fdiv) (?:[a-z]+ )*double " |> Seq.map _.Value |> String.concat "|"
             Ok arithmetic
 
 /// A04: prove the actual root/slot/return and the final same-index old-load
@@ -891,7 +891,7 @@ let private sameCellReturnProof (reuse: bool) (ll: string) : Result<string, stri
                         |> List.filter (fun load -> load.Index > tailStart)
                         |> List.map (fun load -> gep, load))
                     let loads = reads |> List.map snd
-                    let destAt = address |> Option.map (fun d -> d.Index) |> Option.defaultValue -1
+                    let destAt = address |> Option.map _.Index |> Option.defaultValue -1
                     let direct = all (@"load double, ptr " + donor + @"(?![0-9])") body |> List.filter (fun load -> load.Index > tailStart)
                     let oneOldRead =
                         match reads with
@@ -2186,7 +2186,7 @@ let one = contains(evens, Int64(44))
                         if m.Success then Some m.Groups.[1].Value else None)
                 let slotHost (i, slot: string) : string option =
                     let has = lines |> Array.indexed |> Array.filter (fun (_, l) -> l.Contains($"@blade_member_has_i64(ptr {slot},")) |> Array.map fst
-                    let fini = lines |> Array.tryFindIndex (fun l -> l.Contains($"call void @blade_member_fini_i64(ptr {slot})"))
+                    let fini = lines |> Array.tryFindIndex _.Contains($"call void @blade_member_fini_i64(ptr {slot})")
                     let noteRe = System.Text.RegularExpressions.Regex("call void @blade_member_note_llvm\\(ptr " + System.Text.RegularExpressions.Regex.Escape slot + @", ptr (@[A-Za-z0-9_.]+),")
                     let note = lines |> Array.indexed |> Array.tryPick (fun (k, l) -> let m = noteRe.Match l in if m.Success then Some (k, m.Groups.[1].Value) else None)
                     match fini, note with
@@ -4639,7 +4639,7 @@ let runLlvmMustNativeTestsFor (categories: string list) : BlockResult =
             | Error e -> Error e
             | Ok (code, out, err) when code <> 0 -> Error ($"exit {code}: {err.Trim()}")
             | Ok (_, out, _) ->
-                let lines = out.Replace("\r\n", "\n").Split('\n') |> Array.map (fun l -> l.Trim())
+                let lines = out.Replace("\r\n", "\n").Split('\n') |> Array.map _.Trim()
                 match pins |> List.filter (fun p -> not (Array.contains p lines)) with
                 | [] -> Ok ($"""native; {pins.Length} pins: {String.concat "; " pins}""")
                 | missing -> Error ($"""native output lacks {String.concat "; " missing}: {out.Trim()}""")

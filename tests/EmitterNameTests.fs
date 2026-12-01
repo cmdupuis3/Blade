@@ -187,7 +187,7 @@ let private tables = [ "OPEN", openTable; "CLOSED", closedTable; "MINTED AVOIDIN
 let private syncFailures (tokens: Token list) : string list =
     let fixedTokens = tokens |> List.filter (fun t -> t.Holes.IsEmpty && not t.Open)
     let templates = tokens |> List.filter (fun t -> not t.Holes.IsEmpty)
-    let openTokens = tokens |> List.filter (fun t -> t.Open)
+    let openTokens = tokens |> List.filter _.Open
     let fixedTexts = fixedTokens |> List.map _.Text |> Set.ofList
     let templateShapes = templates |> List.map _.Text |> Set.ofList
     let openTexts = openTokens |> List.map _.Text |> Set.ofList
@@ -341,7 +341,7 @@ let private runBlock (withCorpus: bool) : BlockResult =
     | Some root ->
         let tokens = extract root
         let sync = syncFailures tokens
-        let fixedCount = tokens |> List.filter (fun t -> t.Holes.IsEmpty) |> List.map _.Text |> List.distinct |> List.length
+        let fixedCount = tokens |> List.filter _.Holes.IsEmpty |> List.map _.Text |> List.distinct |> List.length
         let familyCount = tokens |> List.filter (fun t -> not t.Holes.IsEmpty) |> List.map _.Text |> List.distinct |> List.length
         record sync.IsEmpty "every name the generators write is a row of src/CodeGenEmitterNames.fs, and every row is written"
             (if sync.IsEmpty then $"{(sourceFiles root).Length} files, {fixedCount} fixed spellings, {familyCount} family shapes"

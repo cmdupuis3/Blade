@@ -64,6 +64,11 @@ export interface EvalRequest {
   source: string;
   /** Directory that relative data paths in the snippet resolve against. */
   cwd?: string;
+  /** The label the client SHOWS for this cell (its number, say). A later
+   *  diagnostic about this cell names it so in its message ("in cell 2 (line
+   *  1)") and echoes it as `related[].cell`. Without one the message quotes the
+   *  line instead. Ignored by a compiler that predates it. */
+  cell?: string;
 }
 
 /** Discard a session's accumulated bindings ("restart kernel"). Idempotent:
@@ -167,6 +172,34 @@ export interface DisplayFrame {
   meta?: Record<string, unknown>;
 }
 
+/** A part of an eval diagnostic that lies in ANOTHER cell of the session than
+ *  the one evaluated -- e.g. where a borrow refusal's uncomputed value was bound
+ *  (BL4005, docs/formalism.md 10.2 "In a session"). The span is in THAT cell's
+ *  1-based coordinates (`endCol` exclusive), so a client can link to it. */
+export interface RelatedLocation {
+  /** What is there: "`g` is bound here, uncomputed", "`x` is written here",
+   *  "`g` is used here". */
+  message: string;
+  /** Which submission holds it: its 1-based ordinal among this session's eval
+   *  requests since the last `resetSession` (a client that sends no `cell`
+   *  labels maps this onto its own eval history). */
+  input: number;
+  /** That submission's `cell` label, when its eval request carried one. */
+  cell?: string;
+  line: number;
+  col: number;
+  endLine: number;
+  endCol: number;
+}
+
+/** An eval diagnostic: the check payload's Diagnostic (in the CELL's
+ *  coordinates) plus, when some part of it lies in another cell, `related`.
+ *  The field is ABSENT otherwise, so every other diagnostic is byte-identical to
+ *  one from a compiler predating it. */
+export interface EvalDiagnostic extends Diagnostic {
+  related?: RelatedLocation[];
+}
+
 /** The `eval` response. src/IdeServe.fs:146-185. */
 export interface EvalResponse {
   id: number;
@@ -180,7 +213,7 @@ export interface EvalResponse {
   stdout: string;
   stderr: string;
   bindings: EvalBinding[];
-  diagnostics: Diagnostic[];
+  diagnostics: EvalDiagnostic[];
   /** Emitted ONLY when non-empty, so a program that never plots produces a
    *  response byte-identical to one from a compiler predating display frames.
    *  Frames are spliced in as raw JSON, not escaped strings. */

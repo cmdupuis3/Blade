@@ -871,7 +871,7 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
                 && payloads |> List.forall typeCarriedSimple
                 && cs |> List.forall (fun c ->
                     typeCarriedSimple c.Body
-                    && (c.RetType :: (c.Params |> List.map (fun p -> p.Type)))
+                    && (c.RetType :: (c.Params |> List.map _.Type))
                        |> List.forall (fun t -> irTypeExtentExprs t |> List.forall typeCarriedSimple
                                                  && irTypeExtentExprs t |> List.forall (fun e -> match e with IRLit _ | IRVar _ | IRParam _ | IRBinOp _ | IRUnaryOp _ -> true | _ -> false)))
             if writes chainMasked then

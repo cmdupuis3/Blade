@@ -603,6 +603,9 @@ let deferredStaticExtent (v: Value) (arrExpr: IRExpr) (dim: int) : int64 option 
 /// exceeding the step budget raises a loud panic (there is no matching C++
 /// output -- a runaway is a diagnostic, not a value).
 let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
+    // TAILCALLS-OFF: grows with the depth of nested expressions and of the program's own recursion; the stack
+    // guard answers with the run-time panic BL8017 (the PROGRAM ran out of stack), never a dead process.
+    if not (Blade.StackGuard.sufficient ()) then raise (InterpPanic ("BL8017", Blade.StackGuard.programOverflowMessage, None, 0))
     st.Steps <- st.Steps + 1L
     if st.Steps > st.Limits.MaxSteps then
         raise (InterpPanic ("BL8005", "interpreter step budget exceeded", None, 0))
@@ -1420,9 +1423,14 @@ and evalCall (st: InterpState) (callable: IRCallable) (captures: Map<IRId, Value
     // A HoistFrame helper (a kernel-invariant hoist, a G239 read helper) is
     // inline code of its caller: it is not a call level against the depth
     // budget either (it never recurses).
+    // TAILCALLS-OFF: one interpreter call level per Blade call; guarded by StackGuard (BL8017, located at the
+    // calling function's declaration by the handler below), and by the call-depth budget under it.
+    if not (Blade.StackGuard.sufficient ()) then raise (InterpPanic ("BL8017", Blade.StackGuard.programOverflowMessage, None, 0))
     if callable.HoistFrame.IsNone then st.Depth <- st.Depth + 1
     if st.Depth > st.Limits.MaxDepth then
-        raise (InterpPanic ("BL8002", $"interpreter call depth budget exceeded ({st.Limits.MaxDepth})", None, 0))
+        // the SAME line as the stack guard and the compiled lanes (the budget, InterpLimits.MaxDepth, is a
+        // ceiling on the same failure, not a different one)
+        raise (InterpPanic ("BL8017", Blade.StackGuard.programOverflowMessage, None, 0))
     // Shadow-stack frame at body entry, named by the Blade function -- the SAME
     // string CodeGen pushes via BLADE_FRAME (CodeGen.fs:9342/9392). Pushed AFTER
     // the depth guard (an over-budget call never ran a C++ body, so it pushed no

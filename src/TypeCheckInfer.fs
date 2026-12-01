@@ -239,6 +239,8 @@ type internal IntrinsicForm = TypeEnv -> Expr -> string -> Expr list -> TypeResu
 /// back-fills the source span onto the typed node so TypedExpr.Span is live
 /// (full-span AST).
 let rec inferExpr (env: TypeEnv) (expr: Expr) : TypeResult<TypedExpr> =
+    // TAILCALLS-OFF: grows with the depth of nested expressions; guarded by StackGuard.
+    StackGuard.check "type checking" expr.Span
     if expr.Span.StartLine > 0 then setCurrentExprSpan expr.Span
     let r = inferExprInner env expr
     (match r with Error e -> noteErrorSpan e | Ok _ -> ())
@@ -3571,6 +3573,7 @@ and inferBinOpCore env mode op left right : TypeResult<TypedExpr> =
     | _ ->
         // BOUND, not returned: a returned hand-off into a moved rule with more stack arguments goes through the
         // runtime's tail-call helper (TypeCheckInferEntries.fs).
+        // TAILCALLS-OFF: tail calls are off since 2026-11-30 (Blade.fsproj); the binding is no longer needed for speed.
         match inferArithBinOp inferEntries env left right op mode with
         | Ok t -> Ok t
         | Error e -> Error e
@@ -5382,6 +5385,8 @@ and inferExprAtExpected (env: TypeEnv) (expected: IRType) (expr: Expr) : TypeRes
                 | _ -> inferExpr env expr)
     | _ -> inferExpr env expr
 and checkExpr (env: TypeEnv) (expected: IRType) (expr: Expr) : TypeResult<TypedExpr> =
+    // TAILCALLS-OFF: grows with the depth of nested expressions; guarded by StackGuard.
+    StackGuard.check "type checking" expr.Span
     // As inferExpr: the span current when a mismatch is raised here is frozen
     // against it.
     let r = checkExprInner env expected expr
@@ -6657,7 +6662,8 @@ and warningChannelsRestorePoint (env: TypeEnv) : unit -> unit =
 /// pending applications): does `expr` check in `env`?
 and trialChecks (env: TypeEnv) (expr: Expr) : bool =
     let rollback = trialRestorePoint env
-    let ok = try inferExpr env expr |> Result.isOk with _ -> false
+    // TAILCALLS-OFF: the stack guard's BL7006 is not a "does not check" answer; it passes through.
+    let ok = try inferExpr env expr |> Result.isOk with ex when not (StackGuard.isTooDeep ex) -> false
     rollback ()
     ok
 
@@ -6668,7 +6674,7 @@ and trialRestorePoint (env: TypeEnv) : unit -> unit =
     let restoreWarnings = warningChannelsRestorePoint env
     let spans0 = saveSpanCells ()
     let pending0 = env.PendingArrowApps.Count
-    let obligations0 = env.CurrentGenericObligations |> Option.map (fun o -> o.Count)
+    let obligations0 = env.CurrentGenericObligations |> Option.map _.Count
     let decisions0 = Blade.Effects.Decisions.mark ()
     let subst0 = env.Subst.Snapshot()
     let arrowKeys0 = System.Collections.Generic.HashSet<string>(env.ArrowVariants.Keys)
@@ -6686,6 +6692,7 @@ and trialRestorePoint (env: TypeEnv) : unit -> unit =
     let declared0 = System.Collections.Generic.HashSet<IRId>(env.DeclaredFuncIds)
     let effects0 = keysOf env.FuncEffects
     let witness0 = keysOf env.FuncWitnessBodies
+    let packBodies0 = keysOf env.FuncPackBodies
     let retargets0 = keysOf env.ArrowRetargets
     let openArgs0 = System.Collections.Generic.HashSet<TypedExpr>(env.OpenCallArgs, HashIdentity.Reference)
     let parallel0 = keysOf env.FuncParallel
@@ -6696,6 +6703,7 @@ and trialRestorePoint (env: TypeEnv) : unit -> unit =
         trimSet env.DeclaredFuncIds declared0
         trimDict env.FuncEffects effects0
         trimDict env.FuncWitnessBodies witness0
+        trimDict env.FuncPackBodies packBodies0
         trimDict env.ArrowRetargets retargets0
         for a in List.ofSeq env.OpenCallArgs do
             if not (openArgs0.Contains a) then env.OpenCallArgs.Remove a |> ignore
@@ -6754,7 +6762,7 @@ and checkUnderDeclaredLayout (env: TypeEnv) (expected: IRType) (expr: Expr) : Ty
     // (open arrow applications, generic casts) are cut back as well: their
     // entries name nodes of a tree nobody keeps.
     let pending0 = env.PendingArrowApps.Count
-    let obligations0 = env.CurrentGenericObligations |> Option.map (fun o -> o.Count)
+    let obligations0 = env.CurrentGenericObligations |> Option.map _.Count
     let before = snapshot ()
     let decisions0 = Blade.Effects.Decisions.mark ()
     // The substitution itself (Codex second look: a failed attempt's
@@ -7723,8 +7731,8 @@ and private generalizableBlockLambdas (stmts: Stmt list) (finalExpr: Expr option
                 (match b.Pattern.Kind, b.Value.Kind with
                  | PatternKind.PatVar name, ExprKind.ExprLambda (parms, None, body)
                        when not parms.IsEmpty
-                            && parms |> List.forall (fun p -> p.Default.IsNone)
-                            && parms |> List.exists (fun p -> p.Type.IsNone) ->
+                            && parms |> List.forall _.Default.IsNone
+                            && parms |> List.exists _.Type.IsNone ->
                      let rest = mkExpr noSpan (ExprKind.ExprBlock (List.ofArray arr.[i + 1 ..], finalExpr))
                      let selfRef = Set.contains name (collectFreeVars (parms |> List.map (_.Name) |> Set.ofList) body)
                      if applications name rest >= 2 && not selfRef && not (usedAsValue name rest) then

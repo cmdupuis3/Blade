@@ -1142,8 +1142,8 @@ and reducePartialFold ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (a
                      { Kind = ExprMethodFor srcs },
                      { Kind = ExprLambda (parms, None, body) })
                 when srcs.Length = 2 && parms.Length = srcs.Length
-                     && srcs |> List.forall (fun s -> s.Kind.IsExprVar)
-                     && parms |> List.forall (fun p -> p.Default.IsNone) ->
+                     && srcs |> List.forall _.Kind.IsExprVar
+                     && parms |> List.forall _.Default.IsNone ->
             let operandOk =
                 match tArrCache.Force() |> Result.map (fun t -> env.Subst.Resolve t.Type) with
                 | Ok (ArrayElem at) ->

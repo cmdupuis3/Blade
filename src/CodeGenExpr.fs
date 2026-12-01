@@ -275,6 +275,8 @@ let private renderOrderedCall (parts: IRExpr list) (rendered: string list) (call
 
 /// Convert IRExpr to C++ expression string
 let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) : string =
+    // TAILCALLS-OFF: grows with the depth of the IR expression; guarded by StackGuard (no span in IR).
+    StackGuard.check "C++ generation" Blade.Ast.noSpan
     match expr with
     | IRLit lit -> litToCpp lit
     // INLINE PARTIAL SPARSE READS under any SCALAR-valued consumer (N7).
@@ -3126,7 +3128,7 @@ and materializeSortForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
             (code, wname, Some (callable.Id, pcpp))
         | _ -> ([], "[](auto) { return 0; }", None)
     let plan = keyParamCpp |> Option.bind (fun (id, _) -> Blade.OptimizeSort.SortFormTable.tryKey id)
-    let keyCache = plan |> Option.exists (fun p -> p.KeyCache)
+    let keyCache = plan |> Option.exists _.KeyCache
     // The cached key buffer, in the key's OWN type (never widened), filled in
     // ascending input order; `cellAt i` renders input cell i.
     let keyBufLines (cellAt: string -> string) (bound: string) =
@@ -3138,7 +3140,7 @@ and materializeSortForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
               $"for (size_t __ki = 0; __ki < {bound}; __ki++) {varName}__keys[__ki] = {keyCall}({cellAt kiVar});" ]
         | None -> []
     match Blade.OptimizeSort.identityRangeIx arrExpr, arrExpr with
-    | Some ix, IRRange (_, offset) when plan |> Option.exists (fun p -> p.Identity) ->
+    | Some ix, IRRange (_, offset) when plan |> Option.exists _.Identity ->
         // IDENTITY SOURCE (`sort(range<I>, key)` / `sort(lo..hi, key)`): the
         // output buffer starts as the iota lo + i and is stable-sorted IN
         // PLACE -- no index source, no permutation scratch, no gather.

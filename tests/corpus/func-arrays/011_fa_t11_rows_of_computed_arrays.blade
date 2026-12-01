@@ -32,3 +32,4 @@ let C: Array<Float64 like Idx<2>, Idx<2>, Idx<3>> = [S, S]
 // EXPECT: G = [5.0, 25.0, 25.0, 354.0]
 // EXPECT: S = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
 // EXPECT: C = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+// WARN: BL4010  (the ring normal form proves the prodsum / Gram kernel commutative: pin suggestion)

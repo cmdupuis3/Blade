@@ -41,7 +41,7 @@ type LoweredSession =
 /// diagnostics stay CODED and SPANNED, beside the SourceMap that renders them
 /// -- a notebook has to place squiggles, and only the interactive REPL wants
 /// the rustc-style block.
-let lowerSessionDiag (fileName: string option) (source: string)
+let private lowerSessionDiagUnguarded (fileName: string option) (source: string)
     : Result<LoweredSession, Blade.Diagnostics.Diagnostic list * Blade.Diagnostics.SourceMap> =
     // Fresh-compilation lifecycle reset, mirroring the IDE lanes and the CLI
     // driver. Safe here, and only here, because `source` is the WHOLE
@@ -112,6 +112,15 @@ let lowerSessionDiag (fileName: string option) (source: string)
                 reject (errs |> List.map Blade.IRValidate.diagnosticOfValidationMessage)
             | Ok validated ->
                 Ok { Prog = prog; Typed = tp; Builder = builder; Ir = validated; Warnings = warnings }
+
+/// The session's front end (above), ONE COMPILE UNIT. TAILCALLS-OFF: StackGuard's BL7006 can rise from the import
+/// resolution, the parse and the type check (they report by Result, nothing else on this path catches it), or be
+/// swallowed by a catch-all inside them (StackGuard.compileUnit): the submission is rejected with it and the
+/// session survives.
+let lowerSessionDiag (fileName: string option) (source: string)
+    : Result<LoweredSession, Blade.Diagnostics.Diagnostic list * Blade.Diagnostics.SourceMap> =
+    Blade.StackGuard.compileUnit (fun () -> lowerSessionDiagUnguarded fileName source)
+        (fun d -> Error ([ d ], Blade.Diagnostics.SourceMap.ofSources [ defaultArg fileName "<input>", source ]))
 
 /// `lowerSessionDiag` plus the render: a rejection comes back as the
 /// rustc-style diagnostics string, identical to what compileFile prints.

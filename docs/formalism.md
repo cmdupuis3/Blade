@@ -224,6 +224,8 @@ still hoisted — only the fold is gone.
 
 **Allocation failure is an environment outcome (rule R0, user decision 2026-11-08; gap G194).** The failure contract -- the same code at the same site, the FIRST failure of the as-written evaluation order -- is judged over environments in which every form of a program obtains every allocation it requests. An allocation the machine cannot satisfy (`std::bad_alloc`, reported as **BL8005** with no source position) is an outcome of the environment, like a full disk or a killed process, not of the program and its inputs: whether it happens depends on the memory available, the allocator's retained capacity and what else runs, none of which the program states. So an optimizer form may add, remove, resize or reorder allocations relative to the as-written evaluation -- a streamed read may move after an output allocation, a chunk cache may be allocated before the first read, a stored temporary may disappear -- and a BL8005 may then occur, not occur, or occur before a different failure than in the as-written form. Every PROGRAM-determined failure keeps its exact site and order in every form: the panics of the table above (BL8013, BL8014), checked reads (BL8006), the provider boundary and provider read failures (BL8015, a short or missing chunk), the private spool's own refusals (BL8016), and every other code a program and its inputs decide. The default routes that already change the allocation trace -- compute elision, the streamed provider sink, the stream mask replay, the halo chunk cache, runtime pool retention -- are consistent with this rule, and it is the rule they rely on.
 
+**Stack depth is an environment outcome too (the decisions round of 2026-11-30, K23).** A program's own recursion that runs out of stack -- a function that calls itself without end, or deeper than the stack holds -- is **BL8017**: the interpreter raises it as a panic before its own stack runs out (located at the recursive function's declaration, with the call stack), and a compiled program dies with the operating system's stack-overflow status, which it reports itself first on Windows (one `error[BL8017]` line naming the innermost function its shadow stack recorded, from a handler installed at start that adds nothing per call) and which `blade run` reports under the same code in every case, adding the place of that function's declaration when the program named one. Like an allocation failure, WHERE it happens depends on the stack the lane runs on, not on the program, so its site is not part of the failure contract; a back end may also turn a recursion into a loop and not fail at all. The compiler has the matching limit for the program's SHAPE: it walks a program by recursion on a 256 MB stack, and a program nested too deeply for that (an expression thousands of levels deep, a long chain of nested blocks, calls or lambdas) is refused with **BL7006** at the innermost span the refusing phase knows, never by a dead process. That limit is the implementation's, not the language's: binding an inner part to a name removes it.
+
 "The platform libm" is a per-platform claim: the interpreter P/Invokes the
 same library the compiled program links (ucrtbase on Windows), so the
 differential gates are byte-exact on one machine; two operating systems may
@@ -1617,20 +1619,148 @@ sharing a module-level binding never limits a lambda, and a module-level
 `let`'s own value (`let c = { let mut n = 0; lambda(k) -> ... }`) is not an
 escape.
 
-A `where comm(x, y)` clause is TRUSTED when the body's symmetry cannot be
-decided, and REFUSED (BL4013) when it is refuted: by a proved sign law
-(antisymmetric body) or by a concrete counterexample -- the body evaluated at
-sample points and their swaps (`x / y` is 2 at (2, 1) and 0.5 at (1, 2)).
-Under `reynolds(...)` the clause is an iteration license, not a claim about
-the bare kernel, and is never refuted (§5.3).
+A `where comm(x, y)` (or `anticomm`) clause gets ONE VERDICT, and `blade plan`
+prints it (a `claims:` section; `--json` `claims`; the `ide check` payload's
+`claims`), one line per declared group with its reason:
+
+- PROVED -- deduction, and the reason says which kind: MIRROR-EXACT (the
+  parity tables: body(y, x) is the same floating-point computation as
+  body(x, y), operand for operand) or EQUAL AS POLYNOMIALS (the ring normal
+  form below: exact for wrapping integers; for floats the two orders may
+  differ in the last place, because it reassociates), EQUAL BY CASES ON THE
+  ORDER OF THE PARAMETERS (below), or the TRANSPOSED law proved from the
+  kernel; every claimed pair is proved, adjacent or not. A body that does
+  not MENTION the pair at all (a syntactic fact, never inferred from how many
+  samples ran) is PROVED too. Under `anticomm` a proof covers the sign law
+  only: the claim is PROVED once the evaluator has also run the diagonal, and
+  UNEVALUATED (the reason says so) when it could not;
+- REFUTED -- a proved contrary sign law (an antisymmetric body under `comm`),
+  or a concrete counterexample: the body evaluated at sample points and their
+  swaps (`x / y` is 2 at (2, 1) and 0.5 at (1, 2)). A refuted claim is an
+  error, BL4013, never a plan line;
+- CONSISTENT -- the counterexample evaluator ran, AT LEAST ONE sample
+  completed in both orders, no counterexample was found, and deduction did
+  not prove it (evidence, not a proof: a `match` whose arms the provers do
+  not read);
+- UNEVALUATED -- the evaluator stopped at a construct it does not run, a
+  sample past its budget, or no sample completed at all (every evaluation
+  was non-finite or panicked); the reason names which;
+- LICENCE -- under `reynolds(...)` the clause is an iteration licence, not a
+  claim about the bare kernel, and is never checked (§5.3).
+
+A CONSISTENT or UNEVALUATED claim is TRUSTED: its storage is what it declares,
+so a false one still returns wrong values; what a claim neither tool settles
+should do is an open decision (deep review 2, rows L12 / L13).
 
 The counterexample evaluator runs §2.4 arithmetic: an integer kernel is
-evaluated in exact Int64 (wrapping `+ - *`, truncating `/ %`, the BL8013 and
-BL8014 panics), so it neither refutes a law that holds under wrap nor prints
-float approximations of integer values. A `where anticomm(x, y)` is checked
+evaluated at ITS OWN WIDTH (an Int32 body wraps at 32 bits in every step,
+negation and the diagonal test included; an Int64 body at 64: wrapping `+ - *`,
+truncating `/ %`, the BL8013 and BL8014 panics), so it neither refutes a law
+that holds under wrap nor prints float approximations of integer values. A
+float body is compared at 1e-9 relative (absolute below magnitude 1); every
+sample is a small integer or a dyadic fraction, so only the rounding of two
+evaluation orders is absorbed. Scalars are sampled at two scales -- small
+values around 0 and a second set past 10 (`(12, 15)`, `(-13, -11)`) -- so a
+body defined only away from the origin (`sqrt(a - 10.0) + b`) is still
+evaluated. A sample that completes in one order and is non-finite or panics in
+the other is a counterexample; one that fails in BOTH orders is no evidence
+either way.
+A `where anticomm(x, y)` is checked
 for the sign law AND, at sampled diagonal points, for f(a, a) = 0 — the
-claim strict-triangular storage relies on (§3.4) — even when the parity
-tables proved the sign law. A body that reads a CAPTURED Int/Float scalar
+claim strict-triangular storage relies on (§3.4) — even when deduction
+proved the sign law.
+
+ROWS. A parameter of rank k >= 1 -- a row kernel's parameter -- is sampled as
+a small dense array with small distinct integers and then dyadic fractions as
+cells. An axis with an open extent has length 1, 2 and then 3; an axis with a
+declared static extent is sampled AT THAT EXTENT only, whatever its size
+(unequal axes included), never at one its type excludes, as long as a sample
+stays within the sampling budget (4096 cells) -- past it the claim is
+UNEVALUATED with the extent named. The two swapped parameters are always sampled at the
+SAME shape (the swap exchanges whole rows: a claim about co-iterated rows is a
+claim about rows of one length); two of different declared shapes leave the
+claim UNEVALUATED. The budget is checked BEFORE a sample or an outer product
+is built (an outer product past 100000 cells abstains), so a high-rank
+parameter costs nothing: the evaluator abstains and a deductive proof
+stands.
+Elementwise arithmetic, comparisons, casts and the math intrinsics lift over
+the cells; `reduce` with a builtin operator or an evaluable two-parameter
+lambda folds the innermost axis as a left fold in ascending order, seeded or
+not; `prodsum` folds the cellwise products; `extents` answers a rank-1
+sample's length; a positional read `a(i)` reads the sample (out of range: not
+evaluated). A loop-object apply in the body -- written, or synthesized by
+implicit lifting (`a - mean(a)` over a row is a map, `x * y` over two rows a
+co-iteration) -- runs on the samples with an evaluable kernel (a lambda, an
+operator section or a pure user function): each operand iterated down to the
+kernel's input rank, co-iterated (`zip`, or one operand) or as an outer
+product, a range `lo..hi` sampled as its integers. A row kernel that compact
+storage would serve wrongly is refused:
+
+```blade rejects
+type R = Idx<3>
+type C = Idx<4>
+let Y: Array<Float64 like R, C> = [[0.5, -1.0, 2.0, 0.25], [1.5, 0.75, -0.5, 1.0], [-2.0, 0.5, 1.25, -0.75]]
+let k = method_for(Y, Y) <@> lambda(a, b) where comm(a, b) -> reduce(a * a * b, (+))
+// ERROR: BL4013
+```
+
+(at a = [2], b = [1] the body is 4, exchanged it is 2; before rows were
+evaluated this claim was trusted, stored as a triangle, and answered k(1, 0)
+with k(0, 1)'s value.) The evaluator never refutes by approximation: a
+construct it does not model exactly leaves the claim UNEVALUATED.
+
+THE TRANSPOSED READING. When a body's RESULT is an outer product whose axes
+are produced by iterating the swapped parameters themselves (`function f(x:
+T^1, y: T^1) where comm(x, y) = method_for(x, y) <@> k`), the law checked is
+the one the sharing partition below relies on: f(y, x) is f(x, y) with those
+two axis groups exchanged -- which is what makes f(A, A) symmetric and
+packable. The reason says so ("as the transposed law: the result's axes follow
+the swapped parameters"); with `a - b` as kernel it is refused
+(`symmetry/183`). Under `anticomm` the diagonal law is f(a, a) = -(f(a, a)
+transposed). When the swapped parameters are each exactly one operand, at one
+depth, and neither the kernel nor any other operand reads them, the law is
+PROVED from the kernel: f(y, x)[i, j] = k(y_i, x_j) and the exchanged f(x,
+y)[i, j] = k(x_j, y_i), so the transposed law holds exactly when the kernel is
+commutative (anticommutative) in its two parameters at those positions --
+proved by the tables or the ring normal form, the reason names which.
+
+CASES ON THE ORDER OF THE PARAMETERS. A body whose `if` conditions compare two
+of its own scalar parameters (`<`, `<=`, `>`, `>=`, `==`, `!=`) is piecewise
+polynomial. In each weak ordering of the parameters the conditions mention (2
+give 3 orderings, 3 give 13, 4 give 75; more, or a condition of another form,
+abstains) every condition is a constant for body(.., a, b, ..) and for the
+swapped body, equal parameters are one value, and the two resolved bodies must
+agree in the ring normal form (be opposite for `anticomm`, which makes the
+case a = b zero). All orderings agreeing is PROVED, "equal by cases on the
+order of the parameters": exact for integers; for floats over the reals -- a
+NaN operand and the sign of zero are outside it (`if a < b then b - a else a
+- b`, `symmetry/136`, `182`).
+
+A claim deduction proves is still put to the evaluator, in the same pass that
+reports errors, and a concrete counterexample OUTRANKS the proof: the claim is
+refused, BL4013, and the message adds that deduction had claimed a proof
+(naming its kind) -- a defect to report, which must never fire (`blade test
+ring-prover` checks every prover against exact evaluation on random bodies).
+
+A POLY PACK claim (`function comoment(a: Poly<T^1>) where comm(a)`) is a law
+about EVERY arity. Two deductions prove that, and are PROVED: the all-arity
+fold template (`g(head) op f(tail)`, `op` associative and commutative, over a
+base arm that is `| 1 -> g(head)` with the same `g`, or `| 0 -> c` with `c`
+free of the pack), and the WRAPPER over one -- a body whose every use of the
+pack is a whole-pack call to a function itself deduced symmetric at every
+arity (`mean(comoment_prod(a))`; deduced, never merely declared). A body that
+does not mention its pack is PROVED as well. The evaluator still runs on a
+proved pack claim at arities 2, 3 and 4, and a counterexample there outranks
+the proof, as for a pair. Otherwise the body is checked unrolled
+at arities 2, 3 and 4, through the pack functions it calls with its pack
+(`mean(comoment_prod(a))`) -- the program's applied arities are not known when
+the declaration is checked -- and the verdict is at most CONSISTENT, the
+reason naming the arities checked and saying that other arities are not: a
+ring-normal-form proof at each unrolled arity, or the evaluator finding no
+counterexample there. A body that branches on `arity(xs)` can be true at 2, 3
+and 4 and false at 5.
+
+A body that reads a CAPTURED Int/Float scalar
 evaluates with that capture bound to a sampled value: the clause is a law
 about the body as written, so it must hold for every value of the capture,
 and a claim true only for the capture's actual value is refused
@@ -1660,14 +1790,46 @@ because two names alias was refused. A call of a
 pure (no writes, output or external reads),
 non-recursive user function -- declared, or a module-level `let` of a
 lambda -- evaluates through the function's body with the arguments
-substituted. Everything else stays unevaluable and the claim stays trusted:
-a captured function or Bool, a structured array read (compound, sparse,
-orbit, Hermitian, a partial read), a higher-order parameter, a recursive or
-effectful callee, a reduction.
+substituted, array arguments included; a block of plain `let`s (a `let` of a
+lambda included, applied where it is called) evaluates in order. Everything
+else stays unevaluable and the claim is UNEVALUATED (trusted): a captured
+function, Bool or whole array, a structured array read or parameter
+(compound, sparse, orbit, Hermitian; a compact parameter), a higher-order
+parameter, a recursive or effectful callee, a composed loop object, a `match`
+pattern other than a literal, a wildcard or a binder (guards included), a
+block with a write ("a write"), a body too deep to walk. A row parameter whose
+every axis has one static extent of at most 8 is sampled at that extent only.
 
 **Symmetry deduction is exact-ring algebra.** The parity tables prove
-`x + y + z` commutative in every pair by associativity and commutativity of
-`+` over the reals, and a declared `comm`/`anticomm` stands on exactly that.
+`x * y * z` commutative in every pair node by node, and the RING NORMAL FORM
+completes them on the ring fragment: a pair the tables leave unproved is
+decided by expanding body(x, y) and body(y, x) as polynomials with exact
+rational coefficients (literals, the parameters and every other free name as
+symbols, `+ - *`, negation, `^` with a small non-negative literal exponent)
+and comparing -- equal is commutative, opposite is anticommutative. Within
+that fragment the test is complete, so `a * b + a + b`, which the tables
+cannot see (its top-level operands are not mirrors), is proved. Outside it, a
+pure operation is an uninterpreted symbol of its arguments' normal forms:
+`reduce(p, (+))` (the sum of the cellwise polynomial), a call of a pure user
+function (inlined first), a lambda applied in place, a map or co-iteration
+whose kernel takes cells -- implicit lifting -- read as its kernel's body over
+the operands, a math intrinsic or a cast (`abs` is even, so
+`abs(a - b)` is symmetric; the odd intrinsics carry the sign out; `conj` and
+`real` of a value typed real are the value), a read of an array (its identity
+the alias root the evaluator samples by; a SymIdx slot's subscripts sorted, an
+AntisymIdx slot's sorted with the permutation's sign and zero on a repeat), a float
+division (`p * inv(q)`), `extents` (the two swapped rows have one shape). A
+comparison, an `if`, a `match` or a discontinuous float operation (`floor`,
+`ceil`, a float-to-integer cast, float `%`) is outside it: `if a < b then b - a
+else a - b` is left to the evaluator. An integer body is proved exactly
+(Z / 2^64 is a ring); a float body is proved over the reals, and a declared
+`comm`/`anticomm` stands on exactly that. A ring proof changes nothing that is
+emitted: storage follows the declaration, and an undeclared kernel it proves
+only gains the BL4010 pin suggestion. THE CAP: a normal form of more than 512
+terms, or a product of more than 20,000 term pairs, abstains (no proof) --
+`(a + b + c) ^ 8` inside a product would otherwise expand without bound.
+`blade test ring-prover` checks the normal form against exact evaluation on
+random bodies and re-checks every counterexample the evaluator prints.
 Compact storage then evaluates the body ONCE per canonical (sorted) index
 tuple and serves every permutation of it from that one value, so over floats
 a permuted read can differ from evaluating the body in the permuted order —
@@ -2789,6 +2951,21 @@ x(0) = 5.0      // refused: g is used again below
 let b = g(0)
 // ERROR: BL4005
 ```
+
+**In a session** (the REPL and notebooks; the owner, 2026-11-30). A session is judged as ONE program, the
+file its kept cells assemble into in session order (a rebind in place, a reassignment kept, a bare expression
+run and not kept), so the borrow reads exactly as above and accepts exactly the same programs: an uncomputed
+value is a deferred computation, not stored numbers, and a cell's display does not compute it. A value is
+used at the session's end iff a KEPT cell has a module-level forcing use of it (a cell that only shows it or
+folds it keeps none); a session never ends, so such a value stays in use until that cell is rebound or the
+session is reset, and a write a cell made while nothing used the value leaves it unreadable after (a later
+read is refused, at that earlier write). When the write, the binding and the use lie in different cells,
+the refusal (still BL4005) is reported at the part in the cell being run -- the write, else the use, else
+the binding -- names the other cells (by the label the front end gave, with the line, or by the line's text),
+and offers the remedies that hold in a session: compute the value where it is bound (`|> compute` in its
+cell, run that cell again: the rebind replaces it in place, before the write), or re-apply the loop object.
+A snapshot taken after the fact (`let c = g |> compute`) does not release `g` while `g` itself is still
+used. `ide serve` carries the other cells' places as data (an eval diagnostic's `related`).
 
 **Deferred members of a tuple value (gaps G58, G59, G61, G62).** A tuple ALL
 of whose members are deferred computations is itself a deferred tuple: binding

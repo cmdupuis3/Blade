@@ -364,6 +364,10 @@ let runDiagnosticsCoreTests () : BlockResult =
         check "describeCrashExit: STATUS_INTEGER_DIVIDE_BY_ZERO is named with its hex"
             (crashLine (int 0xC0000094u) = Some "program crashed: STATUS_INTEGER_DIVIDE_BY_ZERO (0xC0000094)")
             (sprintf "%A" (crashLine (int 0xC0000094u)))
+        check "describeCrashExit: STATUS_STACK_OVERFLOW is the coded BL8017 report (TAILCALLS-OFF round)"
+            (crashLine (int 0xC00000FDu) |> Option.exists (fun s ->
+                s.StartsWith "error[BL8017]: the program overflowed its stack" && s.Contains "0xC00000FD"))
+            (sprintf "%A" (crashLine (int 0xC00000FDu)))
         check "describeCrashExit: STATUS_ILLEGAL_INSTRUCTION carries the -march hint"
             (crashLine (int 0xC000001Du) |> Option.exists (fun s -> s.Contains "STATUS_ILLEGAL_INSTRUCTION" && s.Contains "-march"))
             (sprintf "%A" (crashLine (int 0xC000001Du)))

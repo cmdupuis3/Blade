@@ -7,7 +7,7 @@
 //   BL0xxx lexer          BL1xxx parser         BL2xxx name resolution
 //   BL3xxx types          BL4xxx constraints/static
 //   BL5xxx elaborators (50 ml, 51 ppl, 52 math, 53 rand, 54 spectra, 55 grad)
-//   BL6xxx IR validation  BL7xxx backend limits
+//   BL6xxx IR validation  BL7xxx backend and implementation limits
 //   BL8xxx runtime (stamped into generated C++)
 //   BL9xxx internal compiler errors
 module Blade.Diagnostics
@@ -34,6 +34,15 @@ type Phase =
     | PhRuntime
     | PhInternal
 
+/// One part of what a diagnostic is about, as DATA: its role (a short fixed
+/// word the producer documents, e.g. the borrow refusal's "borrower", "write",
+/// "use"), the subject as the message spells it, and where it is (noSpan when
+/// it has no place). The renderers never print it -- the message already says
+/// it in the program's terms -- so a producer that adds parts changes no output;
+/// a front end that knows more about where a span lies than the program does
+/// (a REPL session's cells, ReplSession) reads it to say so in its own terms.
+type Related = { Role: string; Subject: string; Span: Span }
+
 type Diagnostic = {
     Code: string                          // "BL3001"
     Severity: Severity
@@ -42,6 +51,7 @@ type Diagnostic = {
     Message: string                       // one-line primary message
     Notes: (Span option * string) list    // secondary labels / "help:" lines
     Context: string list                  // innermost-first (CompileError.Context convention)
+    Related: Related list                 // data only, never rendered (see Related)
 }
 
 /// Carrier for phases that signal failure by exception rather than Result
@@ -81,7 +91,7 @@ module SourceMap =
 
 let mkDiagnostic code severity phase span message : Diagnostic =
     { Code = code; Severity = severity; Phase = phase; Span = span
-      Message = message; Notes = []; Context = [] }
+      Message = message; Notes = []; Context = []; Related = [] }
 
 let mkError code phase span message : Diagnostic =
     mkDiagnostic code SevError phase span message
@@ -502,6 +512,14 @@ module Codes =
             // incomplete. One per retained inline per lane; the default build
             // declines the inline and never emits it.
             "BL7005", "experimental kept inline with an incomplete lifetime audit"
+            // An IMPLEMENTATION limit of the compiler, not a backend one: the
+            // program nests so deeply (an expression, a chain, a list the
+            // compiler walks by recursion) that walking it would overflow the
+            // compiler's own stack. Raised by StackGuard.check at the head of
+            // the guarded recursions (grep TAILCALLS-OFF), in every phase, at
+            // the innermost span the site knows; the process would otherwise
+            // die with 0xC00000FD. The program is fine; its shape is not.
+            "BL7006", "nesting too deep for the compiler"
             // BL8xxx: runtime (generated C++)
             "BL8001", "constraint violation"
             "BL8002", "non-exhaustive match"
@@ -584,6 +602,17 @@ module Codes =
             // `alias.read_present` / `alias.present`.
             "BL8015", "provider read holds missing values"
             "BL8016", "private intermediate resource or protocol failure"
+            // The PROGRAM's own recursion ran out of stack (an unbounded or a
+            // very deep recursion of the user's functions). The interpreter
+            // raises it as a panic before its .NET stack runs out
+            // (Interp/Core.fs evalCall, through StackGuard.sufficient, and its
+            // call-depth budget); a compiled program dies with the OS status
+            // 0xC00000FD; on Windows it first writes its own BL8017 line naming
+            // the function its shadow stack recorded (a vectored handler set up
+            // at start, nothing per call: blade_runtime.hpp, blade_llvm_shim.c),
+            // and `blade run` reports the exit under this code
+            // (Build.describeCrashExitAfter).
+            "BL8017", "stack overflow"
             // BL9xxx: internal compiler errors
             "BL9001", "internal compiler error"
             "BL9002", "internal codegen invariant violated"
@@ -681,6 +710,11 @@ module Render =
 
     let private hasLocation (span: Span) = span.StartLine > 0
 
+    /// A snippet line longer than this is shown as a window of `longLineContext` characters either
+    /// side of the span (see `snippet`).
+    let private longLineLimit = 400
+    let private longLineContext = 60
+
     let private location (span: Span) =
         let line = span.StartLine
         let col = max 1 span.StartCol
@@ -729,6 +763,19 @@ module Render =
                 // Clamp to the visible line so a stale span cannot overflow.
                 let startCol = min startCol (text.Length + 1)
                 let underlineLen = max 1 (min underlineLen (text.Length - startCol + 2))
+                // A VERY long line (a generated program: the deep nests StackGuard's BL7006 reports
+                // are one line of hundreds of thousands of characters) shows a window around the
+                // span, `...` marking what is cut, instead of the whole line.
+                let text, startCol, underlineLen =
+                    if text.Length <= longLineLimit then text, startCol, underlineLen
+                    else
+                        let from = max 0 (startCol - 1 - longLineContext)
+                        let until = min text.Length (startCol - 1 + (min underlineLen longLineContext) + longLineContext)
+                        let lead = if from > 0 then "..." else ""
+                        let tail = if until < text.Length then "..." else ""
+                        lead + text.Substring(from, until - from) + tail,
+                        startCol - from + lead.Length,
+                        min underlineLen longLineContext
                 let gut = gutterColor useColor
                 [ $"""{(gut (pad + " |"))} {""}"""
                   $"""{(gut $"{lineNo} |")} {text}"""

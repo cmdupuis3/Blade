@@ -1028,6 +1028,17 @@
         "docs/features.md"
       ]
     },
+    "BL7006": {
+      "title": "nesting too deep for the compiler",
+      "explanation": "The program nests so deeply -- an expression inside an expression thousands of levels down, a chain of nested blocks, calls, tuples or lambdas -- that walking it would overflow the compiler's own stack (it runs on a 256 MB stack, and every phase walks the program by recursion). Rather than let the process die, the phase that ran out raises this diagnostic at the innermost span it knows; the phase is named in the message. The program may be perfectly valid: the limit is the compiler's, not the language's. In the REPL and the editor the submission is rejected and the session carries on.",
+      "fix": "Bind an inner part of the deep expression to a name (`let t = ...`) and use the name; split a long chain into steps of a few thousand levels each. A generated program can emit its nest as a sequence of `let` bindings instead of one expression.",
+      "examples": [
+        "tests/StackGuardTests.fs"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
     "BL8001": {
       "title": "constraint violation",
       "explanation": "A RUNTIME check stamped into the generated C++ failed: a `where` constraint on a struct or index type evaluated false for actual data, or `sparse(values, keys)` was given a values array whose length does not match the key count. Raised identically by the generated binary and by the interpreter.",
@@ -1167,6 +1178,17 @@
         "tests/PrivateSpoolTests.fs"
       ],
       "docs": []
+    },
+    "BL8017": {
+      "title": "stack overflow",
+      "explanation": "The PROGRAM's own recursion ran out of stack: a function that calls itself without end, or deeper than the stack holds. The interpreter raises it as a run-time panic before its stack runs out, located at the recursive function's declaration, with the call stack. A compiled program dies with the operating system's stack-overflow status (0xC00000FD on Windows), and on Windows the program reports it itself first, naming the innermost function its shadow stack recorded (`in` that function when it is still recursing, `under` it when the recursing function keeps no frame of its own); `blade run` reports the exit under this code either way.",
+      "fix": "Give the recursion a base case it reaches, or bound its depth. Sequential structure -- a running state, a time step, a recurrence -- is a recursive array (`let rec x = match x with ...`), which compiles to one buffer and has no call depth at all; a sum or a product over a range is a fold (`reduce`).",
+      "examples": [
+        "tests/StackGuardTests.fs"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
     },
     "BL9001": {
       "title": "internal compiler error",

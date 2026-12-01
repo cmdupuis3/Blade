@@ -664,6 +664,20 @@ type MixedSlot =
       /// A transient expression wrapper: run and echoed, never committed.
       Transient: bool }
 
+/// A place a diagnostic refers to in ANOTHER cell of the session than the one
+/// being evaluated (the diagnostic's `Related` parts, D14): what it is, which
+/// submission holds it -- its 1-based ordinal among this session's submissions
+/// since the last reset, and the label its eval request carried, if any -- and
+/// where, in THAT submission's cell-local 1-based coordinates.
+type EvalRelated =
+    { Message: string
+      Input: int
+      Cell: string option
+      Line: int
+      Col: int
+      EndLine: int
+      EndCol: int }
+
 /// A diagnostic in CELL-LOCAL 1-based coordinates (see `EvalResult`).
 type EvalDiagnostic =
     { Severity: string
@@ -673,7 +687,10 @@ type EvalDiagnostic =
       EndCol: int
       Message: string
       /// BLxxxx code; "" = none.
-      Code: string }
+      Code: string
+      /// The parts of the diagnostic that lie in other cells (empty when it
+      /// has none, which is every diagnostic but a cross-cell one).
+      Related: EvalRelated list }
 
 /// One submission's outcome, in the coordinate space of the SUBMISSION rather
 /// than of the assembled session file.
@@ -730,11 +747,27 @@ let installCompiledLane (f: CompiledLane) = compiledLane <- Some f
 /// `SubLine` the 1-based line of the SUBMISSION this snippet's text starts on
 /// -- 1 for a whole-submission placement whose `Trim()` ate nothing, and the
 /// statement's own line for each piece of a split (mixed) cell.
-type private Placement =
+///
+/// Public because a front end that builds its own candidates (the interactive
+/// REPL) hands its placements to `EvalCandidate`, which is how the session knows
+/// which snippets are the CURRENT submission's.
+type Placement =
     { Index: int
       Prefix: int
       PrefixRow: int
       SubLine: int }
+
+/// Where a COMMITTED snippet came from (D14): which submission -- its 1-based
+/// ordinal since the session's last reset, and the label its eval request
+/// carried, if any -- and its placement inside that submission (`SubLine`,
+/// `Prefix`, `PrefixRow`, as in `Placement`). It is what lets a diagnostic about
+/// an EARLIER cell say which cell, and where in it.
+type SnippetOrigin =
+    { Input: int
+      Cell: string option
+      SubLine: int
+      Prefix: int
+      PrefixRow: int }
 
 let private lineCount (s: string) =
     (s.Replace("\r\n", "\n").Split('\n')).Length
@@ -766,7 +799,54 @@ let private severityText (s: Blade.Diagnostics.Severity) =
 /// diagnostic with no span (a provider load that failed at lowering time)
 /// clamps to 1:1 as well, but earns no prefix: it is not elsewhere, it is
 /// nowhere.
+/// Is this span in the assembled session file `file` (and not in a module the
+/// session imports)? A span that names no file is the session's.
+let private inSessionFile (file: string) (sp: Blade.Ast.Span) =
+    match sp.File with
+    | None -> true
+    | Some f ->
+        try String.Equals(Path.GetFullPath f, Path.GetFullPath file, StringComparison.OrdinalIgnoreCase)
+        with _ -> f = file
+
+/// The candidate index whose snippet holds session line `sl`, if any.
+let private snippetAt (candidate: ResizeArray<string>) (sl: int) : int option =
+    if sl <= 0 then None
+    else
+        let mutable start = 1
+        let mutable found = None
+        let mutable i = 0
+        while found.IsNone && i < candidate.Count do
+            let n = lineCount candidate[i]
+            if sl >= start && sl <= start + n - 1 then found <- Some i
+            start <- start + n + 1
+            i <- i + 1
+        found
+
+/// A session-file span in the coordinates of the submission that holds it:
+/// `start` is the snippet's first session line, and `prefix` / `prefixRow` /
+/// `subLine` its placement inside that submission (Placement, SnippetOrigin).
+let private localSpan (start: int) (prefix: int) (prefixRow: int) (subLine: int) (sp: Blade.Ast.Span) =
+    // The wrapper's prefix sits on exactly one line of the snippet.
+    let prefixLine = start + prefixRow
+    let mapCol (l: int) (c: int) = if l = prefixLine then max 1 (c - prefix) else max 1 c
+    let shift = start - subLine
+    let line = max 1 (sp.StartLine - shift)
+    let col = mapCol sp.StartLine sp.StartCol
+    let endLine = max line (sp.EndLine - shift)
+    let endCol = if sp.EndCol >= 1 then mapCol sp.EndLine sp.EndCol else col
+    (line, col, endLine, max 1 endCol)
+
+/// What a `Related` part says on the wire, by its role (Lowering.borrowRefusal's
+/// roles; an unknown role says its subject).
+let private relatedText (r: Blade.Diagnostics.Related) =
+    match r.Role with
+    | "borrower" -> $"`{r.Subject}` is bound here, uncomputed"
+    | "write" -> $"{r.Subject} is written here"
+    | "use" -> $"`{r.Subject}` is used here"
+    | _ -> r.Subject
+
 let private remapDiagnostic (candidate: ResizeArray<string>) (ps: Placement list)
+                            (sessionFile: string) (originOf: int -> SnippetOrigin option)
                             (d: Blade.Diagnostics.Diagnostic) : EvalDiagnostic =
     let sev = severityText d.Severity
     let sl = d.Span.StartLine
@@ -777,26 +857,115 @@ let private remapDiagnostic (candidate: ResizeArray<string>) (ps: Placement list
                 p.Index >= 0 && p.Index < candidate.Count &&
                 let start = startLineOf candidate p.Index
                 sl >= start && sl <= start + lineCount candidate[p.Index] - 1)
+    // The parts that lie in an EARLIER submission's snippet, in that
+    // submission's own coordinates. A part in this submission is where the
+    // diagnostic itself points (or beside it), so it needs no link.
+    let related =
+        d.Related |> List.choose (fun r ->
+            match (if inSessionFile sessionFile r.Span then snippetAt candidate r.Span.StartLine else None) with
+            | Some i when not (ps |> List.exists (fun p -> p.Index = i)) ->
+                originOf i |> Option.map (fun o ->
+                    let (line, col, endLine, endCol) =
+                        localSpan (startLineOf candidate i) o.Prefix o.PrefixRow o.SubLine r.Span
+                    { Message = relatedText r; Input = o.Input; Cell = o.Cell
+                      Line = line; Col = col; EndLine = endLine; EndCol = endCol })
+            | _ -> None)
     match owner with
     | None when sl <= 0 ->
         { Severity = sev; Line = 1; Col = 1; EndLine = 1; EndCol = 1
-          Message = d.Message; Code = d.Code }
+          Message = d.Message; Code = d.Code; Related = related }
     | None ->
         { Severity = sev; Line = 1; Col = 1; EndLine = 1; EndCol = 1
-          Message = "elsewhere in session: " + d.Message; Code = d.Code }
+          Message = "elsewhere in session: " + d.Message; Code = d.Code; Related = related }
     | Some p ->
-        let start = startLineOf candidate p.Index
-        // The wrapper's prefix sits on exactly one line of the snippet.
-        let prefixLine = start + p.PrefixRow
-        let mapCol (l: int) (c: int) = if l = prefixLine then max 1 (c - p.Prefix) else max 1 c
-        let shift = start - p.SubLine
-        let line = max 1 (sl - shift)
-        let col = mapCol sl d.Span.StartCol
-        let endLine = max line (d.Span.EndLine - shift)
-        let endCol = if d.Span.EndCol >= 1 then mapCol d.Span.EndLine d.Span.EndCol else col
+        let (line, col, endLine, endCol) =
+            localSpan (startLineOf candidate p.Index) p.Prefix p.PrefixRow p.SubLine d.Span
         { Severity = sev; Line = line; Col = col
-          EndLine = endLine; EndCol = max 1 endCol
-          Message = d.Message; Code = d.Code }
+          EndLine = endLine; EndCol = endCol
+          Message = d.Message; Code = d.Code; Related = related }
+
+/// THE BORROW REFUSAL IN SESSION TERMS (D14, the owner's decision of
+/// 2026-11-30: keep the refusal, with a session message). A session is judged
+/// as one program -- exactly the file's rule, nothing about which sessions are
+/// accepted changes here -- so a write to storage that an uncomputed value
+/// still reads is refused even when the write, the binding and the later use
+/// are in three different cells. The file wording then points at a line in a
+/// cell the user is not looking at (gap G311), and its "after it" means a
+/// position in a file the user never wrote.
+///
+/// When the refusal's parts (Lowering.borrowRefusal's `Related`: "borrower",
+/// "write", "use") do NOT all lie in the current submission but at least one
+/// does, the diagnostic is re-reported at the part the user can see -- the
+/// write if it is here, else the use (an earlier cell wrote, this one reads:
+/// G311's case), else the binding -- and worded by
+/// Lowering.borrowSessionMessage, naming each other part's cell (its label and
+/// line, or, with no label, its line's text). All in this submission (a write
+/// and its borrower in one cell): the file wording, untouched. None in it (a
+/// rebind elsewhere broke an older pair): untouched too, "elsewhere in session".
+let private sessionBorrowForm (candidate: ResizeArray<string>) (current: Placement list)
+                              (sessionFile: string) (originOf: int -> SnippetOrigin option) (noun: string)
+                              (d: Blade.Diagnostics.Diagnostic) : Blade.Diagnostics.Diagnostic =
+    let part role = d.Related |> List.tryFind (fun r -> r.Role = role)
+    match d.Code, part "borrower", part "write", part "use" with
+    | "BL4005", Some borrower, Some write, Some useR ->
+        let placementOf i = current |> List.tryFind (fun p -> p.Index = i)
+        let at (sp: Blade.Ast.Span) = if inSessionFile sessionFile sp then snippetAt candidate sp.StartLine else None
+        let here (i: int option) = i |> Option.exists (fun i -> (placementOf i).IsSome)
+        let (wI, bI, uI) = (at write.Span, at borrower.Span, at useR.Span)
+        let useAtEnd = useR.Span.StartLine <= 0
+        let allHere = here wI && here bI && (useAtEnd || here uI)
+        let anyHere = here wI || here bI || here uI
+        if allHere || not anyHere || bI.IsNone || wI.IsNone then d
+        else
+            let lines = (String.concat "\n\n" candidate).Replace("\r\n", "\n").Split('\n')
+            // where an EARLIER snippet's span is, in its own cell
+            let elsewhere (i: int) (sp: Blade.Ast.Span) =
+                let start = startLineOf candidate i
+                let o = originOf i
+                let (prefix, prefixRow, subLine) =
+                    match o with
+                    | Some o -> (o.Prefix, o.PrefixRow, o.SubLine)
+                    | None -> (0, 0, 1)
+                let (line, _, _, _) = localSpan start prefix prefixRow subLine sp
+                match o |> Option.bind _.Cell with
+                | Some label -> $"in {noun} {label} (line {line})"
+                | None ->
+                    let text =
+                        let raw = if sp.StartLine - 1 < lines.Length then lines[sp.StartLine - 1] else ""
+                        let raw = if sp.StartLine = start + prefixRow && raw.Length >= prefix then raw.Substring prefix else raw
+                        let t = raw.Trim()
+                        if t.Length > 60 then t.Substring(0, 57) + "..." else t
+                    $"in an earlier {noun} (line {line}: `{text}`)"
+            let place (i: int option) (sp: Blade.Ast.Span) =
+                match i with
+                | Some i when (placementOf i).IsSome -> $"in this {noun}"
+                | Some i -> elsewhere i sp
+                | None -> $"in an earlier {noun}"
+            let useText =
+                if useAtEnd then
+                    let article = if "aeiou".Contains(noun.Substring(0, 1)) then "an" else "a"
+                    $"{article} {noun} of this session reads it at top level, so it stays in use to the session's end"
+                elif here uI then $"this {noun} reads it"
+                else $"it is read {place uI useR.Span}"
+            let computeIn =
+                if here bI then $"in this {noun}"
+                else
+                    match bI |> Option.bind originOf |> Option.bind _.Cell with
+                    | Some label -> $"in {noun} {label}; run that {noun} again, then this one"
+                    | None -> $"in that {noun}; run it again, then this one"
+            let places : Blade.Lowering.BorrowSessionPlaces =
+                { Write = place wI write.Span
+                  Binding = place bI borrower.Span
+                  Use = useText
+                  ComputeIn = computeIn }
+            let primary =
+                if here wI then write.Span
+                elif here uI then useR.Span
+                else borrower.Span
+            { d with
+                Span = primary
+                Message = Blade.Lowering.borrowSessionMessage write.Subject borrower.Subject places }
+    | _ -> d
 
 /// A failure with nothing to point at still has to SAY something. A front-end
 /// rejection arrives as spanned diagnostics, but a runtime guard panic and a
@@ -840,7 +1009,7 @@ let private ensureFailureDiagnostic (remap: Blade.Diagnostics.Diagnostic -> Eval
                 | None -> Blade.Ast.noSpan
             let d : Blade.Diagnostics.Diagnostic =
                 { Code = code; Severity = Blade.Diagnostics.SevError; Phase = Blade.Diagnostics.PhBackend
-                  Span = span; Message = msg; Notes = []; Context = [] }
+                  Span = span; Message = msg; Notes = []; Context = []; Related = [] }
             let mapped = remap d
             // The location line names the ASSEMBLED SESSION FILE: a temp path
             // the user never wrote, and a line counted from the top of every
@@ -863,7 +1032,7 @@ let private ensureFailureDiagnostic (remap: Blade.Diagnostics.Diagnostic -> Eval
             { r with
                 Diagnostics =
                     { Severity = "error"; Line = 1; Col = 1; EndLine = 1; EndCol = 1
-                      Message = r.Stderr.Trim(); Code = "" } :: r.Diagnostics }
+                      Message = r.Stderr.Trim(); Code = ""; Related = [] } :: r.Diagnostics }
 
 // The engine.
 
@@ -1036,6 +1205,22 @@ type ReplSession(runCwd: string) =
     /// memo and recomputed (measured: a 25 s training cell re-ran under the
     /// plot cell after it).
     let mutable memoTransients : Set<int> = Set.empty
+    /// Where each COMMITTED snippet came from (keyed by its text, which is
+    /// unique within a session: declarations by name, wrappers by their fresh
+    /// hidden names), the number of submissions since the last reset, the
+    /// label the current one carries, and the current one's pieces as the
+    /// last `EvalCandidate` placed them -- what `Commit` records.
+    let origins = Collections.Generic.Dictionary<string, SnippetOrigin>()
+    let mutable submissions = 0
+    let mutable currentCell : string option = None
+    let mutable lastCurrent : (string * Placement) list = []
+    /// The origin of a candidate's snippet, when it is a committed one.
+    let originOf (candidate: ResizeArray<string>) (i: int) : SnippetOrigin option =
+        if i < 0 || i >= candidate.Count then None
+        else
+            match origins.TryGetValue candidate[i] with
+            | true, o -> Some o
+            | _ -> None
     /// Set by the caller immediately before `EvalCandidate`: the transient
     /// positions of the candidate about to run. Consumed (reset) by it, so a
     /// caller that does not know -- the interactive front end -- passes none.
@@ -1054,18 +1239,52 @@ type ReplSession(runCwd: string) =
     /// through `Commit`.
     member _.Snippets = snippets
 
+    /// How a diagnostic about another submission names one: "cell" (the
+    /// notebook's word, the default) or "input" (the interactive REPL's).
+    member val Noun = "cell" with get, set
+
+    /// Start a submission: every front end calls this once per thing the user
+    /// submits, before building its candidate. `cell` is the label the front
+    /// end shows for it (a notebook cell's, from the eval request), if any; a
+    /// later diagnostic that points into this submission names it by that
+    /// label, or else quotes the line.
+    member _.BeginSubmission(cell: string option) =
+        submissions <- submissions + 1
+        currentCell <- cell
+        lastCurrent <- []
+
     member _.Reset() =
         snippets.Clear()
         // The cache describes a session that no longer exists.
         memoSnippets <- [||]
         memoTransients <- Set.empty
         memo <- Blade.Interp.Run.emptyMemo
+        origins.Clear()
+        submissions <- 0
+        currentCell <- None
+        lastCurrent <- []
 
     /// Adopt a candidate as the new session. Only ever called for a candidate
-    /// that ran to exit 0.
+    /// that ran to exit 0. A snippet the current submission placed takes its
+    /// origin; every other one keeps the origin it had.
     member _.Commit(candidate: ResizeArray<string>) =
         snippets.Clear()
         snippets.AddRange candidate
+        let fresh = Collections.Generic.Dictionary<string, SnippetOrigin>()
+        for text in candidate do
+            if not (fresh.ContainsKey text) then
+                match lastCurrent |> List.tryFind (fun (t, _) -> t = text) with
+                | Some (_, p) ->
+                    fresh[text] <- { Input = submissions; Cell = currentCell; SubLine = p.SubLine
+                                     Prefix = p.Prefix; PrefixRow = p.PrefixRow }
+                | None ->
+                    match origins.TryGetValue text with
+                    | true, o -> fresh[text] <- o
+                    | _ ->
+                        fresh[text] <- { Input = submissions; Cell = currentCell; SubLine = 1
+                                         Prefix = 0; PrefixRow = 0 }
+        origins.Clear()
+        for KeyValue (k, v) in fresh do origins[k] <- v
 
     member _.Cleanup() =
         try Directory.Delete(sessionDir, true) with _ -> ()
@@ -1195,11 +1414,27 @@ type ReplSession(runCwd: string) =
     /// compiled-parity print. Must be a SUPERSET of every name the caller
     /// resolves against the output; the g++ fallback lane ignores it (that
     /// lane always prints everything, a harmless superset).
+    ///
+    /// `current` is where the CURRENT submission's pieces landed in `candidate`
+    /// (one placement per piece); a caller that omits it has every snippet the
+    /// session has not committed taken as the current submission's. A
+    /// rejection is reworded in session terms when it is about another cell
+    /// (sessionBorrowForm), for every front end alike.
     member this.EvalCandidate(candidate: ResizeArray<string>, target: string option,
                               printOnly: Set<string> option,
-                              notice: string -> unit) : CandidateOutcome =
+                              notice: string -> unit, ?current: Placement list) : CandidateOutcome =
         let src = String.concat "\n\n" candidate + "\n"
         File.WriteAllText(srcPath, src)
+        let current =
+            match current with
+            | Some ps -> ps
+            | None ->
+                [ for i in 0 .. candidate.Count - 1 do
+                    if not (origins.ContainsKey candidate[i]) then
+                        yield { Index = i; Prefix = 0; PrefixRow = 0; SubLine = 1 } ]
+        lastCurrent <-
+            current |> List.choose (fun p ->
+                if p.Index >= 0 && p.Index < candidate.Count then Some (candidate[p.Index], p) else None)
         // THE PREFIX TEST. The cached values may be adopted only when every
         // snippet that produced them is still present, unchanged, at the same
         // position -- then they are exactly the state this candidate's prefix
@@ -1249,7 +1484,16 @@ type ReplSession(runCwd: string) =
                 let dropped = [ for i in shared .. kept.Length - 1 -> kept[i] ] @ transients
                 let names = dropped |> List.map topLevelBindingNames
                 let allNamed = names |> List.forall (List.isEmpty >> not)
-                let reassigns = dropped |> List.exists (fun s -> assignRe.IsMatch(s.Trim()))
+                // A COMMITTED reassignment is its wrapper, `let __assignN =
+                // x(0) = 5.0`, which `assignRe` (anchored at the lvalue) never
+                // matches: the wrapper's own name is what says it. Missing it
+                // adopted the written array's END state for a rebind placed
+                // before the write (a rebound `let s = x(0)` read 5.0 where the
+                // same session as a file reads 1.0).
+                let isReassignment (s: string) =
+                    assignRe.IsMatch(s.Trim())
+                    || (bindingName s |> Option.exists (fun n -> n.StartsWith "__assign"))
+                let reassigns = dropped |> List.exists isReassignment
                 if memo.MutationFree && allNamed && not reassigns then
                     let gone = names |> List.concat |> Set.ofList
                     // Frames travel with their value: a name whose value is
@@ -1268,7 +1512,7 @@ type ReplSession(runCwd: string) =
         match (if printOnly.IsSome then Blade.PrintSelection.withoutSelection lowerIt else lowerIt ()) with
         | Error (ds, sm) ->
             watch.Stop()
-            CandidateRejected (ds, sm)
+            CandidateRejected (ds |> List.map (sessionBorrowForm candidate current srcPath (originOf candidate) this.Noun), sm)
         | Ok lowered ->
             let info = ReplTypes.sessionInfoOf lowered
             // Drained HERE, where `lower` would have printed: the channels are
@@ -1334,7 +1578,12 @@ type ReplSession(runCwd: string) =
     /// structured data -- the notebook's entry point. Classification,
     /// splicing, evaluation, commit and diagnostic rebasing all happen here;
     /// nothing is printed and nothing is rendered.
-    member this.EvalOnce(source: string) : EvalResult =
+    ///
+    /// `cell` is the label the front end shows for this submission (the eval
+    /// request's optional `cell`): a later diagnostic about this cell names it
+    /// by it, and carries it in its related parts.
+    member this.EvalOnce(source: string, ?cell: string) : EvalResult =
+        this.BeginSubmission cell
         let trimmed = source.Trim()
         let blank =
             { Kept = true; ExitCode = 0; Lane = LaneInterp; ElapsedMs = 0
@@ -1367,12 +1616,16 @@ type ReplSession(runCwd: string) =
             // resolve against the run's output lines; the target rides along.
             let printOnly = Some (Set.ofList (reads @ Option.toList target))
             this.NextTransients <- transients
-            ensureFailureDiagnostic (remapDiagnostic candidate placements) <|
-            match this.EvalCandidate(candidate, target, printOnly, ignore) with
+            // (the origins are read before any commit this run makes: a
+            // rejection commits nothing, and a clean run's warnings carry no
+            // related parts)
+            let remap = remapDiagnostic candidate placements srcPath (originOf candidate)
+            ensureFailureDiagnostic remap <|
+            match this.EvalCandidate(candidate, target, printOnly, ignore, placements) with
             | CandidateRejected (ds, _) ->
                 { Kept = false; ExitCode = 1; Lane = LaneInterp; ElapsedMs = 0
                   Stdout = ""; Stderr = ""; Bindings = []
-                  Diagnostics = ds |> List.map (remapDiagnostic candidate placements)
+                  Diagnostics = ds |> List.map remap
                   Display = [] }
             | CandidateFailed msg ->
                 { Kept = false; ExitCode = 1; Lane = LaneGpp; ElapsedMs = 0
@@ -1422,7 +1675,7 @@ type ReplSession(runCwd: string) =
                         wanted r.Info |> List.map (fun (report, bound) ->
                             { Name = report; Type = typeOf bound; Value = valueOf bound })
                     else []
-                  Diagnostics = r.Warnings |> List.map (remapDiagnostic candidate placements) }
+                  Diagnostics = r.Warnings |> List.map remap }
         // How many TOP-LEVEL STATEMENTS did this submission bring? One is the
         // REPL's world and keeps its three lanes exactly as they were -- including
         // the bare-identifier function probe and the `it`/`__assign` naming a

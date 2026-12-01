@@ -2427,7 +2427,7 @@ let splitReynoldsPost (body: IRExpr) : IRExpr * IRCallable option =
 let rec functorWrapperRetType (w: IRExpr) : IRType option =
     match w with
     | IRCompose (_, f) -> functorWrapperRetType f
-    | _ -> resolveCallable w |> Option.map (fun c -> c.RetType)
+    | _ -> resolveCallable w |> Option.map _.RetType
 
 /// Beta-reduce one wrapper over `body`: a one-parameter callable's body with
 /// its parameter replaced by `body`; anything else (an unresolved reference,
@@ -2786,12 +2786,16 @@ let childrenOf (ExprShape (children, _)) : IRExpr list = children
 /// |> List.exists go` walker, whose special arms become `p`. A walker that
 /// STOPS at a node with `false` (does not look under it) is not this shape.
 let rec existsIRExpr (p: IRExpr -> bool) (expr: IRExpr) : bool =
+    // TAILCALLS-OFF: grows with the depth of the IR expression; guarded by StackGuard (no span in IR: the driver reports the declaration).
+    StackGuard.check "IR traversal" Blade.Ast.noSpan
     p expr || (childrenOf expr |> List.exists (existsIRExpr p))
 
 /// Visit TOP-DOWN: `f` sees a node first, and its children are visited left
 /// to right only when `f` answers true -- a collector that stops at the nodes
 /// it takes (pre-order, like `existsIRExpr`).
 let rec visitTopDown (f: IRExpr -> bool) (expr: IRExpr) : unit =
+    // TAILCALLS-OFF: grows with the depth of the IR expression; guarded by StackGuard (no span in IR: the driver reports the declaration).
+    StackGuard.check "IR traversal" Blade.Ast.noSpan
     if f expr then childrenOf expr |> List.iter (visitTopDown f)
 
 /// Rewrite TOP-DOWN: where `f` answers ValueSome r the node becomes r and is
@@ -2800,6 +2804,8 @@ let rec visitTopDown (f: IRExpr -> bool) (expr: IRExpr) : unit =
 /// pre-order. The twin of the bottom-up `mapIRExpr` (below), for the
 /// substitutions that must see a node before its children are changed.
 let rec rewriteTopDown (f: IRExpr -> IRExpr voption) (expr: IRExpr) : IRExpr =
+    // TAILCALLS-OFF: grows with the depth of the IR expression; guarded by StackGuard (no span in IR: the driver reports the declaration).
+    StackGuard.check "IR traversal" Blade.Ast.noSpan
     match f expr with
     | ValueSome r -> r
     | ValueNone ->
@@ -3048,6 +3054,8 @@ let rec isFreshPoolFormWith (appFresh: IRExpr -> bool) (e: IRExpr) : bool =
 /// Generic recursion is a fold over ExprShape -- variant-specific structure
 /// lives entirely in the shape enumeration above.
 let rec mapIRExpr (f: IRExpr -> IRExpr) (expr: IRExpr) : IRExpr =
+    // TAILCALLS-OFF: grows with the depth of the IR expression; guarded by StackGuard (no span in IR: the driver reports the declaration).
+    StackGuard.check "IR traversal" Blade.Ast.noSpan
     let mapped =
         match expr with
         | ExprShape ([], _) -> expr
@@ -3062,18 +3070,12 @@ let rec mapIRExpr (f: IRExpr -> IRExpr) (expr: IRExpr) : IRExpr =
 /// analysis pass. The post-order contract is load-bearing: accumulators that
 /// prepend, or dictionaries where a later write wins, depend on it.
 let rec iterIRExpr (f: IRExpr -> unit) (expr: IRExpr) : unit =
+    // TAILCALLS-OFF: grows with the depth of the IR expression; guarded by StackGuard (no span in IR: the driver reports the declaration).
+    StackGuard.check "IR traversal" Blade.Ast.noSpan
     (match expr with
      | ExprShape ([], _) -> ()
      | ExprShape (children, _) -> children |> List.iter (iterIRExpr f))
     f expr
-
-/// Resource sequencing is independent of language writes and FP licences.
-/// Motion passes use this predicate rather than pretending cleanup mutates
-/// source storage. The canonical children include scope/pool references.
-let containsPoolLifetimeEvent (expr: IRExpr) : bool =
-    let mutable found = false
-    iterIRExpr (function IRBeginPoolScope _ | IRReleasePools _ -> found <- true | _ -> ()) expr
-    found
 
 /// PRINT REPLAY (rec-print-replay v1, round 4 wave 4 B1). The module binding
 /// `__replay_<x>` the typechecker adds beside a module-level `let rec x`
@@ -3324,6 +3326,43 @@ let declSpanOf (name: string) : Blade.Ast.Span =
     | Some s -> s
     | None -> Blade.Ast.noSpan
 
+/// The DEPTH of an expression, measured WITHOUT recursion (an explicit stack over `childrenOf`), so it can
+/// run on a tree too deep for every recursive walker. TAILCALLS-OFF: what a whole-module stage uses to name
+/// the declaration a span-less BL7006 most likely came from.
+let iterativeDepth (e: IRExpr) : int =
+    let stack = System.Collections.Generic.Stack<struct (IRExpr * int)>()
+    stack.Push(struct (e, 1))
+    let mutable best = 0
+    while stack.Count > 0 do
+        let struct (x, d) = stack.Pop()
+        if d > best then best <- d
+        for c in childrenOf x do stack.Push(struct (c, d + 1))
+    best
+
+/// The declaration span (`declSpanOf`) of the deepest binding value or function body among `modules`, or
+/// noSpan: the location a whole-module stage gives a span-less BL7006 (StackGuard.atWith). The deepest is
+/// the likeliest to have run a walker out of stack; the report says "this expression", at that declaration.
+let deepestDeclarationSpan (modules: IRModule list) : Blade.Ast.Span =
+    let candidates =
+        [ for m in modules do
+            for b in m.Bindings do yield (b.Name, iterativeDepth b.Value)
+            for f in m.Functions do yield (f.Name, iterativeDepth f.Body) ]
+    match candidates with
+    | [] -> Blade.Ast.noSpan
+    | _ ->
+        candidates
+        |> List.sortByDescending snd
+        |> List.tryPick (fun (n, _) -> let s = declSpanOf n in if s.StartLine > 0 then Some s else None)
+        |> Option.defaultValue Blade.Ast.noSpan
+
+/// Resource sequencing is independent of language writes and FP licences.
+/// Motion passes use this predicate rather than pretending cleanup mutates
+/// source storage. The canonical children include scope/pool references.
+let containsPoolLifetimeEvent (expr: IRExpr) : bool =
+    let mutable found = false
+    iterIRExpr (function IRBeginPoolScope _ | IRReleasePools _ -> found <- true | _ -> ()) expr
+    found
+
 /// The declaration-span table TRAVELS WITH THE PROGRAM (gap G76): lowering
 /// stores the table it recorded in the IRProgram it returns
 /// (`IRProgram.DeclSpans`, after module qualification), and a consumer running
@@ -3495,6 +3534,9 @@ let rec typeOf (expr: IRExpr) : IRType =
             if PerfCounters.enabled then PerfCounters.typeOfMemoHit ()
             ty
         | _ ->
+            // TAILCALLS-OFF: a reconstruction recurses into the children it cannot answer from the memo, as
+            // deep as the expression; guarded by StackGuard on this (memo-miss) path only.
+            StackGuard.check "IR traversal" Blade.Ast.noSpan
             let ty = typeOfReconstruct expr
             // AddOrUpdate, not Add: two threads reconstructing the same node
             // compute the same (deterministic) answer, so a race is benign --
