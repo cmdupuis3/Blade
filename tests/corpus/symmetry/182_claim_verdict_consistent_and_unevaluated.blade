@@ -1,10 +1,12 @@
 // TEST: Claim Verdict Consistent And Unevaluated
-// Claims neither deduction nor the counterexample evaluator settles are
-// TRUSTED as before (their storage is what they declare), and `blade plan`
-// names them. The kernel that writes a captured `let mut` is UNEVALUATED
-// ("a write": a claim cannot be judged across an ordered side effect).
+// (The name is the file's history: both claims here were once undecided and
+// TRUSTED, and both are PROVED now. `blade plan` prints each verdict.)
+// The kernel that writes a captured `let mut` was UNEVALUATED ("a write").
+// Its value, a + b, does not read what it writes, so the claim is judged on
+// the value with the write set aside: PROVED, "judged on the value, which
+// does not read what the body writes (`W`)". The false twin is symmetry/187.
 // The conditional absolute difference beside it was CONSISTENT until the
-// case split on the order of the parameters: it is PROVED now, "equal by
+// case split on the order of the parameters: it is PROVED, "equal by
 // cases on the order of the parameters".
 let A: Array<Float64 like Idx<4>> = [1.0, -2.0, 3.5, 0.25]
 let c = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> if a < b then b - a else a - b |> compute

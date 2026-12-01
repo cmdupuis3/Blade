@@ -491,7 +491,10 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   printed by `blade plan` (`claims:`): PROVED (mirror-exact by the parity tables, or equal as polynomials by the ring normal form),
   REFUTED (BL4013, a counterexample -- rows are sampled as rows), CONSISTENT (no counterexample,
   not proved), UNEVALUATED (the evaluator stops at a named construct), LICENCE (`reynolds`).
-  A CONSISTENT or UNEVALUATED claim is TRUSTED: a false one returns wrong values.
+  A CONSISTENT or UNEVALUATED claim is TRUSTED: a false one returns wrong values. No claim in
+  the corpus, the examples or the docs is left in either state: a new one that lands there is a
+  checker gap to close (formalism §4 lists the rules, `blade test ring-prover` holds them), not
+  a claim to leave trusted.
 - **Named runtime functions can self-recurse; mutual recursion is rejected (BL2001)** — a
   body sees only names bound before it. Restructure into one function, or make both
   `static function`s (compile-time, may mutually recurse).

@@ -12584,7 +12584,9 @@ let private tnfPartitionSymSrc =
     "type K = Idx<3>\n"
     + "let v: Array<Float64 like K> = [1.0, 2.0, 3.0]\n"
     + "let S = method_for(v, v) <@> lambda(a, b) where comm(a, b) -> a * b |> compute\n"
-    + "function g(x: Array<Float64 like SymIdx<2, K>>, y: Array<Float64 like SymIdx<2, K>>) where comm(x, y) = {\n"
+    // No `comm(x, y)` on g: x(2, 1) * y(0, 1) is not symmetric in two different symmetric arguments, and the
+    // claim is refused (BL4013) since the claim evaluator samples SymIdx parameters (index-types/564, symmetry/186).
+    + "function g(x: Array<Float64 like SymIdx<2, K>>, y: Array<Float64 like SymIdx<2, K>>) = {\n"
     + "    let P = method_for(x, y) <@> lambda(a, b) where comm(a, b) -> a * b |> compute\n"
     + "    P((2 : K), (1 : K), (0 : K), (1 : K))\n"
     + "}\n"

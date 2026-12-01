@@ -195,7 +195,7 @@ module ClaimVerdicts =
     /// integers, and for floats up to rounding, because it reassociates.
     let provedMirror = "mirror-exact (the parity tables: both orders are the same floating-point computation)"
     let provedRing = "equal as polynomials (the ring normal form: exact for integers; floats up to rounding)"
-    let provedCases = "equal by cases on the order of the parameters (exact for integers; for floats over the reals: a NaN operand and the sign of zero are outside it)"
+    let provedCases = "equal by cases on the order of the parameters (exact for integers; for floats up to the sign of a zero)"
     /// The reason text of a proof of one pair.
     let rec proofText (k: Blade.Deduce.ProofKind) : string =
         match k with
@@ -223,8 +223,11 @@ module ClaimVerdicts =
     /// elements). A concrete counterexample OUTRANKS a proof: the claim is
     /// refused, the note saying deduction had claimed one (a defect to report).
     /// An anticomm proof covers the sign law, not the diagonal: without a
-    /// diagonal the evaluator ran, it is not PROVED.
-    let decide (proof: Blade.Deduce.ProofKind option) (negate: bool) (outcome: Blade.Deduce.SwapLawOutcome option)
+    /// diagonal the evaluator ran, it is not PROVED -- except where the law
+    /// itself decides the diagonal (`polynomial`: the body is a division-free
+    /// polynomial, Deduce.isDivisionFreePolynomial, so it is finite where
+    /// the pair is equal, and there the proved law makes it its own negation).
+    let decide (proof: Blade.Deduce.ProofKind option) (negate: bool) (polynomial: bool) (outcome: Blade.Deduce.SwapLawOutcome option)
                : Result<string * string, Blade.Deduce.LawWitness * string> =
         match outcome, proof with
         | Some (Blade.Deduce.LawRefuted ({ Failure = Blade.Deduce.SwapLawFails _ } as w)), Some k ->
@@ -232,8 +235,9 @@ module ClaimVerdicts =
         // The diagonal is not what the sign-law proof covers: a plain refusal.
         | Some (Blade.Deduce.LawRefuted w), _ -> Error (w, "")
         | None, Some k ->
-            if negate then Ok (unevaluated, $"the sign law is proved ({proofText k}) but the diagonal is not evaluated: complex elements")
-            else Ok (proved, proofText k)
+            if not negate then Ok (proved, proofText k)
+            elif polynomial then Ok (proved, $"{proofText k}; the diagonal is zero by that law (a polynomial body is finite where the pair is equal, and there it equals its own negation)")
+            else Ok (unevaluated, $"the sign law is proved ({proofText k}) but the diagonal is not evaluated: complex elements")
         | None, None -> Ok (unevaluated, "the evaluator stops at a complex element type")
         | Some o, Some k ->
             if not negate then Ok (proved, proofText k)

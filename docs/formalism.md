@@ -1633,15 +1633,21 @@ prints it (a `claims:` section; `--json` `claims`; the `ide check` payload's
   not MENTION the pair at all (a syntactic fact, never inferred from how many
   samples ran) is PROVED too. Under `anticomm` a proof covers the sign law
   only: the claim is PROVED once the evaluator has also run the diagonal, and
-  UNEVALUATED (the reason says so) when it could not;
+  UNEVALUATED (the reason says so) when it could not -- except where the law
+  itself decides the diagonal. A body that is a POLYNOMIAL in what it reads
+  (`+ - *`, negation, conj / real / imag, a literal power, a division by a
+  float constant; no other division, no intrinsic, no call) is finite where
+  the pair is equal, and there the proved law makes it its own negation, so
+  it is zero: `imag(x * conj(y))` over complex elements, which the evaluator
+  does not run, is PROVED (`symmetry/045`);
 - REFUTED -- a proved contrary sign law (an antisymmetric body under `comm`),
   or a concrete counterexample: the body evaluated at sample points and their
   swaps (`x / y` is 2 at (2, 1) and 0.5 at (1, 2)). A refuted claim is an
   error, BL4013, never a plan line;
 - CONSISTENT -- the counterexample evaluator ran, AT LEAST ONE sample
   completed in both orders, no counterexample was found, and deduction did
-  not prove it (evidence, not a proof: a `match` whose arms the provers do
-  not read);
+  not prove it (evidence, not a proof: a `match` on literal patterns, which
+  the provers do not read);
 - UNEVALUATED -- the evaluator stopped at a construct it does not run, a
   sample past its budget, or no sample completed at all (every evaluation
   was non-finite or panicked); the reason names which;
@@ -1650,7 +1656,28 @@ prints it (a `claims:` section; `--json` `claims`; the `ide check` payload's
 
 A CONSISTENT or UNEVALUATED claim is TRUSTED: its storage is what it declares,
 so a false one still returns wrong values; what a claim neither tool settles
-should do is an open decision (deep review 2, rows L12 / L13).
+should do is an open decision (deep review 2, rows L12 / L13). No claim in
+the corpus, the examples or the docs is left in either state.
+
+THE VALUE, APART FROM ITS WRITES. A kernel that counts its own calls -- `{
+calls = calls + 1; x * y }` -- makes a claim about the value it returns, and
+that value is a function of its arguments exactly when it reads nothing the
+body writes. Then the claim is judged (proved, or refuted, `symmetry/187`) on
+the body without those top-level assignments, and the verdict ends "judged on
+the value, which does not read what the body writes (`calls`)". The claim
+still changes how often the write runs: once per stored cell. The value is
+taken to read a written binding when a statement or the result mentions it,
+when a pure function it calls does, or when it calls any other function
+(which may read anything); a write below the top level of the body is not
+set aside. Such a kernel is not a function of its arguments and its claim is
+UNEVALUATED, "a write the value may read".
+
+A GUARDED MATCH AS AN `if`. The claim provers read a `match` whose every arm
+is irrefutable -- a binder or a wildcard, with at most one guard, the last
+arm unguarded -- as the `if` chain over those guards, the binder replaced by
+the scrutinee, so the case split below reaches a guard on the pair (`match x
++ y with | s if x > y -> x - y | _ -> -(y - x)`, `symmetry/034`). The parity
+tables that fuel suggestions keep the match.
 
 The counterexample evaluator runs §2.4 arithmetic: an integer kernel is
 evaluated at ITS OWN WIDTH (an Int32 body wraps at 32 bits in every step,
@@ -1683,6 +1710,15 @@ claim UNEVALUATED. The budget is checked BEFORE a sample or an outer product
 is built (an outer product past 100000 cells abstains), so a high-rank
 parameter costs nothing: the evaluator abstains and a deductive proof
 stands.
+A COMPACT parameter -- `Array<T like SymIdx<r, N>>` or `AntisymIdx<r, N>` -- is
+sampled as the dense logical array its type denotes, the group's law built
+into the sample: equal under every permutation of the group's r subscripts,
+or signed by the permutation with a zero where two repeat. Whole-group
+operations on it are exact (a full read, elementwise arithmetic, a loop that
+iterates whole groups); a part of a group -- a partial read, a loop that
+stops inside one, a fold of its innermost axis -- is the storage's business
+and is not evaluated. A false claim on two such parameters is refused with
+two symmetric arrays as the counterexample (`symmetry/186`).
 Elementwise arithmetic, comparisons, casts and the math intrinsics lift over
 the cells; `reduce` with a builtin operator or an evaluable two-parameter
 lambda folds the innermost axis as a left fold in ascending order, seeded or
@@ -1732,9 +1768,9 @@ abstains) every condition is a constant for body(.., a, b, ..) and for the
 swapped body, equal parameters are one value, and the two resolved bodies must
 agree in the ring normal form (be opposite for `anticomm`, which makes the
 case a = b zero). All orderings agreeing is PROVED, "equal by cases on the
-order of the parameters": exact for integers; for floats over the reals -- a
-NaN operand and the sign of zero are outside it (`if a < b then b - a else a
-- b`, `symmetry/136`, `182`).
+order of the parameters": exact for integers; for floats up to the sign of a
+zero (`if a < b then b - a else a - b`, `symmetry/136`, `182`). A NaN is not
+a value a Blade program holds: missing data is an index type's business.
 
 A claim deduction proves is still put to the evaluator, in the same pass that
 reports errors, and a concrete counterexample OUTRANKS the proof: the claim is
@@ -1748,7 +1784,17 @@ fold template (`g(head) op f(tail)`, `op` associative and commutative, over a
 base arm that is `| 1 -> g(head)` with the same `g`, or `| 0 -> c` with `c`
 free of the pack), and the WRAPPER over one -- a body whose every use of the
 pack is a whole-pack call to a function itself deduced symmetric at every
-arity (`mean(comoment_prod(a))`; deduced, never merely declared). A body that
+arity (`mean(comoment_prod(a))`; deduced, never merely declared). In the
+template `op` is `+ * && ||`, or a SELECTION BY ONE COMPARISON: `if g(head) >
+f(tail) then g(head) else f(tail)`, in any spelling (either comparison,
+either order of its operands or of its arms), returns the larger of the two
+every time or the smaller every time -- a maximum or a minimum fold
+(`arity/472`). The base's `g` and the step's are the same when they agree
+node for node or in the ring normal form, which reads a term written inline
+(`h - reduce(h, (+)) / Float64(extents(h))`). A wrapper may also name the
+head (`let h :: t = a`) to read its SHAPE, `extents(h)`, and nothing else of
+it: the members a claim exchanges have one shape, so that is the same
+whichever member is the head (`ad-jvp-comb/079`). A body that
 does not mention its pack is PROVED as well. The evaluator still runs on a
 proved pack claim at arities 2, 3 and 4, and a counterexample there outranks
 the proof, as for a pair. Otherwise the body is checked unrolled
@@ -1794,10 +1840,10 @@ substituted, array arguments included; a block of plain `let`s (a `let` of a
 lambda included, applied where it is called) evaluates in order. Everything
 else stays unevaluable and the claim is UNEVALUATED (trusted): a captured
 function, Bool or whole array, a structured array read or parameter
-(compound, sparse, orbit, Hermitian; a compact parameter), a higher-order
-parameter, a recursive or effectful callee, a composed loop object, a `match`
-pattern other than a literal, a wildcard or a binder (guards included), a
-block with a write ("a write"), a body too deep to walk. A row parameter whose
+(compound, sparse, ragged, orbit, Hermitian), a part of a compact group, a
+higher-order parameter, a recursive or effectful callee, a composed loop
+object, a `match` pattern other than a literal, a wildcard or a binder
+(guards included), a write the value may read, a body too deep to walk. A row parameter whose
 every axis has one static extent of at most 8 is sampled at that extent only.
 
 **Symmetry deduction is exact-ring algebra.** The parity tables prove

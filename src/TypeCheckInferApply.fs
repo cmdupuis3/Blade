@@ -92,6 +92,10 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
         | _ -> false
     // A synthesized wrapper's (`__k`) clause is its function's, recorded at the decl.
     let recordable = record && not (ps |> List.exists (fun p -> p.Name.StartsWith "__"))
+    // The claim is judged on the kernel's VALUE: writes it does not read are
+    // set aside and named in the verdict (claimValueApartFromWrites).
+    let (body, written) = claimValueApartFromWrites env body
+    let writeNote = claimWriteNote written
     let groupText (kw: string) (g: int list) =
         let names = g |> List.distinct |> List.sort |> List.filter (fun k -> k >= 0 && k < ps.Length) |> List.map (fun k -> ps.[k].Name)
         $"""{kw}({String.concat ", " names})"""
@@ -106,7 +110,7 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
             | _ -> None
         let rankOf (id: IRId) =
             match shapeOf id with
-            | Blade.Deduce.SampleArray (r, _, _) -> Some r
+            | Blade.Deduce.SampleArray (r, _, _, _) -> Some r
             | Blade.Deduce.SampleScalar -> Some 0
             | Blade.Deduce.SampleUnsupported _ -> None
         let scalarParams =
@@ -151,7 +155,7 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
             else
                 Some (Blade.Deduce.checkSwapLaw (witnessInlineFn env) (witnessArrayKey env) shapeOf env.Subst.Resolve
                           a.VarId b.VarId (others |> List.map (_.VarId)) negate false isInt body)
-        match ClaimVerdicts.decide proof negate outcome with
+        match ClaimVerdicts.decide proof negate (Blade.Deduce.isDivisionFreePolynomial body) outcome with
         | Ok vr -> Ok vr
         | Error (w, note) ->
             let named =
@@ -193,7 +197,7 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
                                     Some ($"{ps.[p].Name}, {ps.[q].Name}", v, r)
                                 else None)
                         let (v, r) = ClaimVerdicts.combine mine
-                        ClaimVerdicts.record kernelSpan "<kernel>" (groupText kw g) v r
+                        ClaimVerdicts.record kernelSpan "<kernel>" (groupText kw g) v (r + writeNote)
                 None
     check "comm" commGroups false Blade.Deduce.PInv CommContradictsWitness
     |> Option.orElseWith (fun () ->

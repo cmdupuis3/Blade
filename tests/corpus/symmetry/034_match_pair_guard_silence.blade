@@ -14,9 +14,10 @@
 // TRUE: both arms are antisymmetric (`x - y` and `-(y - x)`), so the
 // evaluator finds no counterexample. The old body, whose arms differ by
 // 1.0, was a false `anticomm` trusted silently; it is symmetry/185 now,
-// refused with its counterexample. This file is the corpus witness for a
-// CONSISTENT claim: true, but behind a `match` guard none of the provers
-// reads, so the evaluator's samples are all the checker has.
+// refused with its counterexample. The claim here was CONSISTENT while no
+// prover read a `match` guard; the claim provers now read an irrefutable
+// guarded match as its `if` chain, and it is PROVED by cases on the order of
+// x and y. (The parity tables that fuel suggestions still keep the match.)
 function pick(x, y) where anticomm(x, y) = match x + y with
     | s if x > y -> x - y
     | _ -> -(y - x)

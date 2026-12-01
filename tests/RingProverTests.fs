@@ -483,6 +483,58 @@ let runRingProverTests () : BlockResult =
     record (provedIn j9b && j9b.Contains "through the wrapper") "review 9b: a wrapper over a fold deduced symmetric is PROVED at every arity" ""
     let (j9c, _) = checkSrc (meanSrc + foldSrc "/" + wrapSrc + dataSrc)
     record (not (provedIn j9c)) "review 9c: a wrapper over a fold that is not symmetric is never PROVED" (if refusedIn j9c then "refused" else "not proved")
+    // THE CLAIM RESIDUE (deep review 2, decision 2; the twelve claims the
+    // decisions round left CONSISTENT or UNEVALUATED), one rule at a time,
+    // each with the false twin that must still be refused or left unproved.
+    let arr3 = "let I: Array<Int64 like Idx<3>> = [0, 2, 5]\nlet mut W: Int64 = 0\n"
+    let writing (value: string) = arr3 + "let m = method_for(I, I) <@> lambda(a, b) where comm(a, b) -> {\n    W = W + 1\n    " + value + "\n} |> compute\n"
+    // A. A write the value does not read is set aside; the verdict names it.
+    let (ja1, _) = checkSrc (writing "a + b")
+    record (provedIn ja1 && ja1.Contains "judged on the value, which does not read what the body writes (`W`)")
+        "residue A1: a kernel that counts its calls is PROVED on its value, the write named" ""
+    let (ja2, _) = checkSrc (writing "a - b")
+    record (refusedIn ja2) "residue A2: a false claim behind a write is refused" ""
+    let (ja3, _) = checkSrc (writing "a + b + W")
+    record (not (provedIn ja3) && not (refusedIn ja3) && ja3.Contains "a write the value may read")
+        "residue A3: a value that reads what the body writes is not judged apart from the write" ""
+    // B. An irrefutable guarded `match` is read as its `if` chain.
+    let (jb1, _) = checkSrc "function pick(x, y) where anticomm(x, y) = match x + y with\n    | s if x > y -> x - y\n    | _ -> -(y - x)\nlet r = pick(Float64(5.0), Float64(2.0))\n"
+    record (provedIn jb1 && jb1.Contains "by cases") "residue B1: a claim behind a match guard on the pair is PROVED by cases" ""
+    let (jb2, _) = checkSrc "function pick(x, y) where anticomm(x, y) = match x + y with\n    | s if x > y -> x * y\n    | _ -> x * y + 1.0\nlet r = pick(Float64(5.0), Float64(2.0))\n"
+    record (refusedIn jb2) "residue B2: a false claim behind a match guard is refused" ""
+    // C. A proved sign law decides the diagonal of a polynomial body (complex
+    //    elements, which the evaluator does not run); a division keeps it open.
+    let cx = "let A: Array<Complex128 like Idx<2>> = [complex(1.0, 2.0), complex(3.0, 4.0)]\n"
+    let (jc1, _) = checkSrc (cx + "let h = method_for(A, A) <@> lambda(x, y) where anticomm(x, y) -> imag(x * conj(y)) |> compute\n")
+    record (provedIn jc1 && jc1.Contains "the diagonal is zero by that law") "residue C1: a complex anticomm polynomial kernel is PROVED, diagonal by the sign law" ""
+    let (jc2, _) = checkSrc (cx + "let h = method_for(A, A) <@> lambda(x, y) where anticomm(x, y) -> imag(x * conj(y)) / (1.0 + real(x) * real(y)) |> compute\n")
+    record (not (provedIn jc2)) "residue C2: a complex anticomm kernel with a division is not PROVED by the sign law alone" ""
+    // D. The all-arity pack rule: a maximum / minimum fold (a selection by one
+    //    comparison), a fold whose term is read by the ring normal form (an
+    //    inline reduce, implicit lifting), and a wrapper that reads only the
+    //    shape of the head.
+    let selSrc (name: string) (step: string) =
+        "function " + name + "(a: Poly<T^0>) where comm(a) -> T^0 = {\n    match arity(a) with\n    | 1 -> { let head :: tail = a\n             head }\n    | _ -> { let head :: tail = a\n             " + step + " }\n}\nlet A = Float64([1.0, 5.0, 3.0])\nlet r = object_for(" + name + ") <@> (A, A) |> compute\n"
+    let (jd1, _) = checkSrc (selSrc "pmax" "if head > pmax(tail) then head else pmax(tail)")
+    record (provedIn jd1 && jd1.Contains "all-arity pack-fold template") "residue D1: a maximum fold is PROVED at every arity" ""
+    let (jd2, _) = checkSrc (selSrc "pmin" "if pmin(tail) <= head then pmin(tail) else head")
+    record (provedIn jd2 && jd2.Contains "all-arity pack-fold template") "residue D2: a minimum fold, the other spelling, is PROVED at every arity" ""
+    let (jd3, _) = checkSrc (selSrc "psel" "if head > psel(tail) then head - psel(tail) else psel(tail)")
+    record (not (provedIn jd3)) "residue D3: a selection whose arms are not the two compared values is never PROVED" (if refusedIn jd3 then "refused" else "not proved")
+    let cprodSrc =
+        "function cprod(a: Poly<T^1>) -> T^1 = {\n    match arity(a) with\n    | 1 -> { let h :: t = a\n             h - reduce(h, (+)) / Float64(extents(h)) }\n    | _ -> { let h :: t = a\n             (h - reduce(h, (+)) / Float64(extents(h))) * cprod(t) }\n}\n"
+    let (jd4, _) = checkSrc (cprodSrc + "function comoment(a: Poly<T^1>) where comm(a) -> T^0 = {\n    let h :: t = a\n    reduce(cprod(a), (+)) / Float64(extents(h))\n}\n" + dataSrc.Replace("co(x, y)", "comoment(x, y)"))
+    record (provedIn jd4 && jd4.Contains "through the wrapper") "residue D4: a comoment with an inline centring that reads the head's shape is PROVED at every arity" ""
+    let (jd5, _) = checkSrc (cprodSrc + "function lop(a: Poly<T^1>) where comm(a) -> T^0 = {\n    let h :: t = a\n    reduce(cprod(a), (+)) / reduce(h, (+))\n}\n" + dataSrc.Replace("co(x, y)", "lop(x, y)"))
+    record (not (provedIn jd5)) "residue D5: a wrapper that reads the head's cells is never PROVED" (if refusedIn jd5 then "refused" else "not proved")
+    // E. A SymIdx / AntisymIdx parameter is sampled as the dense array its
+    //    type denotes, the group's law built in.
+    let symHead = "type K = Idx<3>\nlet v: Array<Float64 like K> = [1.0, 2.0, 3.0]\n"
+    let (je1, _) = checkSrc (symHead + "let S = method_for(v, v) <@> lambda(a, b) where comm(a, b) -> a * b |> compute\nfunction g(x: Array<Float64 like SymIdx<2, K>>, y: Array<Float64 like SymIdx<2, K>>) where comm(x, y) = {\n    let P = method_for(x, y) <@> lambda(a, b) where comm(a, b) -> a * b |> compute\n    P((2 : K), (1 : K), (0 : K), (1 : K))\n}\nlet GS = g(S, S)\n")
+    record (refusedIn je1) "residue E1: a false claim on two SymIdx parameters is refused with two symmetric arrays" ""
+    let (je2, _) = checkSrc (symHead + "let A = method_for(v, v) <@> lambda(a, b) where anticomm(a, b) -> a - b |> compute\nfunction h(x: Array<Float64 like AntisymIdx<2, K>>, y: Array<Float64 like AntisymIdx<2, K>>) where anticomm(x, y) = x((0 : K), (1 : K)) * y((1 : K), (2 : K)) - y((0 : K), (1 : K)) * x((1 : K), (2 : K))\nlet r = h(A, A)\n")
+    record (not (refusedIn je2) && je2.Contains "\"owner\":\"h\",\"claim\":\"anticomm(x, y)\",\"verdict\":\"PROVED\"")
+        "residue E2: a true anticomm claim on two AntisymIdx parameters is PROVED, its diagonal evaluated on antisymmetric samples" ""
     // Int32 antisymmetric bodies at the wrap boundary, straight to the evaluator
     // (true under 32-bit wrapping; a 64-bit step anywhere would refute the first).
     let v32 (k: int) : TypedExpr = { Kind = TExprVar ($"x{k}", ids[k], None); Type = i32t; Span = noSpan }

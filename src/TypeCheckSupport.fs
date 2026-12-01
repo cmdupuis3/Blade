@@ -9727,21 +9727,32 @@ let witnessShapeOf (env: TypeEnv) (t: IRType) (rankHint: int option) : Blade.Ded
         | _ -> Error "a parameter whose cells are not Int or Float scalars"
     match IR.stripUnits (env.Subst.Resolve t) with
     | ArrayElem at ->
-        if at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1) then
+        // A plain axis, or a COMPACT group (SymIdx<r, N> / AntisymIdx<r, N>):
+        // the group is sampled as the r dense logical axes it denotes, with
+        // its law built into the sample (Deduce.SampleArray's `sym`).
+        let compact (ix: IRIndexType) = (ix.Symmetry = SymSymmetric || ix.Symmetry = SymAntisymmetric) && ix.Rank >= 2
+        let slotOk (ix: IRIndexType) = ix.IxKind = IxKPlain && ((ix.Symmetry = SymNone && ix.Rank <= 1) || compact ix)
+        if at.IndexTypes |> List.forall slotOk then
             match elemInt at.ElemType with
             | Ok e ->
                 // Each axis with a static extent is sampled at that extent,
                 // whatever its size (the sampling budget is checked by the
                 // evaluator, which leaves a claim past it unevaluated); an
                 // axis without one is open.
-                let axes =
-                    at.IndexTypes |> List.map (fun ix ->
-                        match ix.Extent with
-                        | IRLit (IRLitInt n) when n >= 1L -> Some (int (min n (int64 System.Int32.MaxValue)))
-                        | _ -> None)
-                Blade.Deduce.SampleArray (at.IndexTypes.Length, e, axes)
+                let extentOf (ix: IRIndexType) =
+                    match ix.Extent with
+                    | IRLit (IRLitInt n) when n >= 1L -> Some (int (min n (int64 System.Int32.MaxValue)))
+                    | _ -> None
+                let axes = at.IndexTypes |> List.collect (fun ix -> List.replicate (max 1 ix.Rank) (extentOf ix))
+                let sym =
+                    at.IndexTypes
+                    |> List.fold (fun (pos, acc) ix ->
+                        let r = max 1 ix.Rank
+                        (pos + r, (if compact ix then (pos, r, (if ix.Symmetry = SymSymmetric then 1 else -1)) :: acc else acc))) (0, [])
+                    |> snd |> List.rev
+                Blade.Deduce.SampleArray (axes.Length, e, axes, sym)
             | Error what -> Blade.Deduce.SampleUnsupported what
-        else Blade.Deduce.SampleUnsupported "a parameter with a structured (compact, compound, sparse, ragged or orbit) index slot"
+        else Blade.Deduce.SampleUnsupported "a parameter with a structured (compound, sparse, ragged, Hermitian or orbit) index slot"
     | IRTInfer id ->
         let k =
             match rankHint with
@@ -9750,7 +9761,7 @@ let witnessShapeOf (env: TypeEnv) (t: IRType) (rankHint: int option) : Blade.Ded
                 match env.Subst.GetArityConstraint id with
                 | Some k -> k
                 | None -> defaultArg (env.Subst.GetRankLowerBound id) 0
-        if k > 0 then Blade.Deduce.SampleArray (k, None, []) else Blade.Deduce.SampleScalar
+        if k > 0 then Blade.Deduce.SampleArray (k, None, [], []) else Blade.Deduce.SampleScalar
     // A cell type with a row rank from the context: the apply binds rows of
     // that rank (the checker can type an elementwise partner of a row as
     // its cell -- `a * a * b` -- while the loop still hands it the row).
@@ -9758,13 +9769,79 @@ let witnessShapeOf (env: TypeEnv) (t: IRType) (rankHint: int option) : Blade.Ded
         match rankHint with
         | Some k when k > 0 ->
             (match elemInt t with
-             | Ok e -> Blade.Deduce.SampleArray (k, e, [])
+             | Ok e -> Blade.Deduce.SampleArray (k, e, [], [])
              | Error what -> Blade.Deduce.SampleUnsupported what)
         | _ -> Blade.Deduce.SampleScalar
     | _ ->
         match rankHint with
-        | Some k when k > 0 -> Blade.Deduce.SampleArray (k, None, [])
+        | Some k when k > 0 -> Blade.Deduce.SampleArray (k, None, [], [])
         | _ -> Blade.Deduce.SampleScalar
+
+/// THE VALUE OF A CLAIMED BODY, APART FROM ITS WRITES (deep review 2, the
+/// claim residue). A kernel that counts its own calls -- `{ calls = calls + 1;
+/// x * y }` -- makes a claim about the value it returns, and that value is a
+/// function of its arguments exactly when it reads nothing the body writes.
+/// Then the claim is judged on the body without those assignments, and the
+/// verdict names them. Returns (the body to judge, the written names); the
+/// body unchanged and no names when there is no top-level write, or when the
+/// value may read one:
+///   - a statement or the final value mentions a written binder;
+///   - it does so through a function the checker holds a pure body for
+///     (walked), or calls anything else that is a function (which may read
+///     any binding: not set aside);
+///   - a write sits below the top level of the body (inside an `if`, a
+///     lambda, a nested block).
+/// A claim whose value does read what it writes is not a function of its
+/// arguments; the evaluator stops at the write, as before.
+let claimValueApartFromWrites (env: TypeEnv) (body: TypedExpr) : TypedExpr * string list =
+    let rec peel (x: TypedExpr) =
+        match x.Kind with
+        | TExprBlock ([], Some y) -> peel y
+        | _ -> x
+    let rec rootVar (lhs: TypedExpr) =
+        match lhs.Kind with
+        | TExprVar (n, id, _) -> Some (n, id)
+        | TExprIndex (a, _, _) | TExprApp (a, _) | TExprField (a, _, _) | TExprTupleIndex (a, _) -> rootVar a
+        | _ -> None
+    let target (s: TypedStmt) =
+        match s with
+        | TStmtAssign (lhs, _) | TStmtExpr { Kind = TExprAssign (lhs, _) } -> Some (rootVar lhs)
+        | _ -> None
+    match (peel body).Kind with
+    | TExprBlock (stmts, Some final) when stmts |> List.exists (fun s -> (target s).IsSome) ->
+        let targets = stmts |> List.choose target
+        if targets |> List.exists Option.isNone
+           || stmts |> List.exists (function TStmtForIn _ -> true | _ -> false) then (body, [])
+        else
+            let written = targets |> List.map Option.get
+            let ids = written |> List.map snd |> Set.ofList
+            let kept = stmts |> List.filter (fun s -> (target s).IsNone)
+            let value = { peel body with Kind = TExprBlock (kept, Some final) }
+            let seen = System.Collections.Generic.HashSet<IRId>()
+            let rec reads (e: TypedExpr) : bool =
+                match e.Kind with
+                | TExprAssign _ -> true
+                | TExprBlock (ss, _) when ss |> List.exists (function TStmtAssign _ | TStmtForIn _ -> true | _ -> false) -> true
+                | TExprVar (_, id, _) when ids.Contains id -> true
+                | TExprVar (_, id, _) ->
+                    (match env.FuncWitnessBodies.TryGetValue id with
+                     | true, (_, fbody) -> if seen.Add id then reads fbody else false
+                     | _ ->
+                         env.DeclaredFuncIds.Contains id
+                         || (match IR.stripUnits (env.Subst.Resolve e.Type) with
+                             | FuncElem _ -> true
+                             | _ -> false))
+                | _ -> typedExprChildren e |> List.exists reads
+            if reads value then (body, []) else (value, written |> List.map fst |> List.distinct)
+    | _ -> (body, [])
+
+/// The clause a verdict carries when its body's writes were set aside.
+let claimWriteNote (written: string list) : string =
+    match written with
+    | [] -> ""
+    | names ->
+        let shown = names |> List.map (fun n -> $"`{n}`") |> String.concat ", "
+        $"; judged on the value, which does not read what the body writes ({shown})"
 
 /// The declaration-level validation of `where comm(...)` / `where anticomm(...)`
 /// against the body (formalism 4): a pair the parity tables PROVE wrong
@@ -9826,6 +9903,10 @@ let declSymmetryContradiction (env: TypeEnv) (owner: string) (ownerSpan: Span) (
                 | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), _) -> true
                 | _ -> false
             let n = typedParams.Length
+            // The claim is judged on the body's VALUE: writes it does not read
+            // are set aside and named in the verdict (claimValueApartFromWrites).
+            let (judged, written) = claimValueApartFromWrites env tBody
+            let writeNote = claimWriteNote written
             // Each claimed pair's outcome (Error = the refusal, which stops
             // the walk); a group's verdict is recorded once every pair of
             // every group has passed (TypeCheckIde.ClaimVerdicts).
@@ -9845,7 +9926,7 @@ let declSymmetryContradiction (env: TypeEnv) (owner: string) (ownerSpan: Span) (
                     | None -> Blade.Deduce.SampleScalar
                 let rankOf (id: IRId) =
                     match shapeOf id with
-                    | Blade.Deduce.SampleArray (r, _, _) -> Some r
+                    | Blade.Deduce.SampleArray (r, _, _, _) -> Some r
                     | Blade.Deduce.SampleScalar -> Some 0
                     | Blade.Deduce.SampleUnsupported _ -> None
                 let scalarParams =
@@ -9866,7 +9947,7 @@ let declSymmetryContradiction (env: TypeEnv) (owner: string) (ownerSpan: Span) (
                         else Some Blade.Deduce.ProofRing
                     else
                         Blade.Deduce.provePair (witnessInlineFn env) (fun _ vid -> vid) env.Subst.Resolve resolver rankOf scalarParams
-                            typedParams.[p].VarId typedParams.[q].VarId negate tBody
+                            typedParams.[p].VarId typedParams.[q].VarId negate judged
                 let (a, b) = (typedParams.[p], typedParams.[q])
                 let others = typedParams |> List.indexed |> List.filter (fun (k, _) -> k <> p && k <> q) |> List.map snd
                 // The evaluator runs on every claimed pair, proved or not (real
@@ -9877,8 +9958,8 @@ let declSymmetryContradiction (env: TypeEnv) (owner: string) (ownerSpan: Span) (
                     if bodyElemIsComplex || (owner.Contains "__" && proof.IsSome && not negate) then None
                     else
                         Some (Blade.Deduce.checkSwapLaw (witnessInlineFn env) (fun _ vid -> vid) shapeOf env.Subst.Resolve a.VarId b.VarId (others |> List.map (_.VarId)) negate false
-                                  (isIntTy a.Type && isIntTy b.Type) tBody)
-                match ClaimVerdicts.decide proof negate outcome with
+                                  (isIntTy a.Type && isIntTy b.Type) judged)
+                match ClaimVerdicts.decide proof negate (Blade.Deduce.isDivisionFreePolynomial judged) outcome with
                 | Ok vr -> Ok vr
                 | Error (w, note) ->
                     let named =
@@ -9918,7 +9999,7 @@ let declSymmetryContradiction (env: TypeEnv) (owner: string) (ownerSpan: Span) (
                             else None)
                     let (v, r) = ClaimVerdicts.combine mine
                     let names = members |> List.map (fun k -> typedParams.[k].Name) |> String.concat ", "
-                    ClaimVerdicts.record claimSpan owner $"{kw}({names})" v r
+                    ClaimVerdicts.record claimSpan owner $"{kw}({names})" v (r + writeNote)
             match walk false Blade.Deduce.PInv CommContradictsWitness (groupPairs commGroups) [] with
             | Error e -> Some e
             | Ok commResults ->

@@ -1639,7 +1639,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         (match polyParams with
          | [packP] ->
              let packSummary =
-                 match Blade.Deduce.deducePackFold funcDecl.Name packP.Name packP.VarId tBody with
+                 match Blade.Deduce.deducePackFold (witnessInlineFn env) funcDecl.Name packP.Name packP.VarId tBody with
                  | Blade.Deduce.PInv -> Blade.Deduce.PInv
                  | _ ->
                      let resolver (fid: IRId) =
@@ -1734,12 +1734,12 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                     // `mean(comoment_prod(a))`; PackDeducedComm holds deductions only,
                     // never a declared clause).
                     let packProof =
-                        if Blade.Deduce.deducePackFold funcDecl.Name packP.Name packP.VarId tBody = Blade.Deduce.PInv then
+                        if Blade.Deduce.deducePackFold (witnessInlineFn env) funcDecl.Name packP.Name packP.VarId tBody = Blade.Deduce.PInv then
                             Some "the all-arity pack-fold template (an associative, commutative fold, every arity; floats up to rounding)"
                         else
                             match env.PackDeducedComm.TryGetValue funcVarId with
                             | true, (_, Blade.Deduce.PInv) ->
-                                Some "every use of the pack is a whole-pack call to a function deduced symmetric at every arity (the all-arity pack-fold template, through the wrapper; floats up to rounding)"
+                                Some "every use of the pack is a whole-pack call to a function deduced symmetric at every arity, or the shape of its head (the all-arity pack-fold template, through the wrapper; floats up to rounding)"
                             | _ -> None
                     let claimSpan = if funcDecl.NameSpan = noSpan then tBody.Span else funcDecl.NameSpan
                     let claimText (kw: string) (g: int list) =

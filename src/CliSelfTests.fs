@@ -664,18 +664,23 @@ let private cliVerbsUsageLaterCases : CliCase list =
               + "let p = method_for(W, W) <@> lambda(a: T^1, b: T^1) where comm(a, b) -> reduce(a * b + a + b, (+)) |> compute\n"
               + "let c = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> (match a < b with | true -> a + b | false -> b + a) |> compute\n"
               + "let mut G: Float64 = 0.0\n"
-              + "let u = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> { G = G + 1.0; a + b } |> compute\n"
+              + "let u = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> { G = G + 1.0; a + b + G } |> compute\n"
               + "let d = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> if a < b then b - a else a - b |> compute\n"
-              + "let r = method_for(A, A) <@> reynolds(lambda(x, y) where comm(x, y) -> x / y) |> compute\n" ]
+              + "let r = method_for(A, A) <@> reynolds(lambda(x, y) where comm(x, y) -> x / y) |> compute\n"
+              + "let mut N: Float64 = 0.0\n"
+              + "let w = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> { N = N + 1.0; a + b } |> compute\n" ]
           Args = [ "plan"; "claims.blade" ]
           Expect =
             [ ExitIs 0
-              OutHas "claims: 5 declared symmetry claim(s)"
+              OutHas "claims: 6 declared symmetry claim(s)"
               OutHas "comm(a, b) on <kernel> @ 3:30: PROVED -- equal as polynomials"
               OutHas "comm(a, b) on <kernel> @ 4:30: CONSISTENT -- no counterexample at 7 evaluated sample(s)"
-              OutHas "comm(a, b) on <kernel> @ 6:30: UNEVALUATED -- the evaluator stops at a write"
+              // A kernel whose value reads what it writes is not a function of
+              // its arguments; one that only counts its calls is judged on its value.
+              OutHas "comm(a, b) on <kernel> @ 6:30: UNEVALUATED -- the evaluator stops at a write the value may read"
               OutHas "comm(a, b) on <kernel> @ 7:30: PROVED -- equal by cases on the order of the parameters"
               OutHas "comm(x, y) on <kernel> @ 8:30: LICENCE"
+              OutHas "comm(a, b) on <kernel> @ 10:30: PROVED -- mirror-exact (the parity tables: both orders are the same floating-point computation); judged on the value, which does not read what the body writes (`N`)"
               OutLacks "[symmetry-claim" ]
           Detail = OnFail (OutHead 2000) }
       { cliCase with
@@ -690,7 +695,7 @@ let private cliVerbsUsageLaterCases : CliCase list =
           Expect =
             [ ExitIs 0; OutHas "\"claims\":[{\"line\":3,\"col\":30"
               OutHas "\"owner\":\"<kernel>\",\"claim\":\"comm(a, b)\",\"verdict\":\"PROVED\""
-              OutHas "\"verdict\":\"UNEVALUATED\",\"reason\":\"the evaluator stops at a write\"" ] }
+              OutHas "\"verdict\":\"UNEVALUATED\",\"reason\":\"the evaluator stops at a write the value may read\"" ] }
       { cliCase with
           Name = "cli: a row claim that compact storage would serve wrongly is refused with the two rows (L12)"
           Files =

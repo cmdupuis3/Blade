@@ -207,7 +207,7 @@ let rec private usesVar (v: IRId) (e: TypedExpr) : bool =
     | TExprExtents a -> usesVar v a
     | TExprProdSum args -> List.exists (usesVar v) args
     | TExprIndex (a, idxs, _) -> usesVar v a || List.exists (usesVar v) idxs
-    | TExprTuple es | TExprSequence es -> List.exists (usesVar v) es
+    | TExprTuple es | TExprSequence es | TExprZip es -> List.exists (usesVar v) es
     | TExprIf (c, t, f) -> usesVar v c || usesVar v t || usesVar v f
     | TExprField (o, _, _) -> usesVar v o
     | TExprMatch (scrut, cases) ->
@@ -489,13 +489,47 @@ let private reduceBlock (orig: TypedExpr) (stmts: TypedStmt list) (final: TypedE
                 fin
         else orig
 
+/// A `match` whose every arm is irrefutable -- a binder or a wildcard, with
+/// at most one guard -- and whose last arm has no guard, as the `if` chain
+/// over those guards, the binder replaced by the scrutinee (deep review 2,
+/// the claim residue: symmetry/034). None for any other match.
+let private matchAsIf (e: TypedExpr) (scrut: TypedExpr) (cases: TypedMatchCase list) : TypedExpr option =
+    let rec armOf (p: TypedPattern) : (IRId option * TypedExpr list) option =
+        match p.Kind with
+        | TPatWild -> Some (None, [])
+        | TPatVar (_, id) -> Some (Some id, [])
+        | TPatGuarded (inner, g) -> armOf inner |> Option.map (fun (b, gs) -> (b, gs @ [ g ]))
+        | _ -> None
+    let arms =
+        cases |> List.map (fun c ->
+            armOf c.Pattern |> Option.bind (fun (binder, gs) ->
+                let guards = gs @ Option.toList c.Guard
+                let sub (x: TypedExpr) =
+                    match binder with
+                    | Some id -> substVar id scrut x
+                    | None -> Some x
+                match guards, sub c.Body with
+                | [], Some body -> Some (None, body)
+                | [ g ], Some body -> sub g |> Option.map (fun g' -> (Some g', body))
+                | _ -> None))
+    if List.isEmpty arms || arms |> List.exists Option.isNone then None
+    else
+        match List.rev (arms |> List.map Option.get) with
+        | (None, last) :: earlier when earlier |> List.forall (fun (g, _) -> g.IsSome) ->
+            Some (earlier |> List.fold (fun acc (g, body) -> { e with Kind = TExprIf (g.Value, body, acc) }) last)
+        | _ -> None
+
 /// Normalize binding forms so every walker below sees a binding-free tree
 /// wherever possible (post-order: children first, then the node). Node
 /// kinds outside the rewritable world are UNCHANGED/UNRECURSED -- flattening
 /// inside a lambda body or apply-info record buys nothing and would need `Captures`/`ArrayTypes` support.
-let rec private flattenBindings (e: TypedExpr) : TypedExpr =
+///
+/// `matchIf` (the claim provers only, `claimForm`): an irrefutable guarded
+/// `match` becomes its `if` chain (`matchAsIf`). The provers read `if`; the
+/// deductions that fuel suggestions keep the match (they pass `false`).
+let rec private flattenWith (matchIf: bool) (e: TypedExpr) : TypedExpr =
     StackGuard.check "type checking" e.Span
-    let f = flattenBindings
+    let f = flattenWith matchIf
     let fs = List.map f
     let k kind = { e with Kind = kind }
     let rebuilt =
@@ -537,7 +571,37 @@ let rec private flattenBindings (e: TypedExpr) : TypedExpr =
     match rebuilt.Kind with
     | TExprBlock (stmts, final) -> reduceBlock rebuilt stmts final
     | TExprLet (n, vid, value, body) -> reduceLet n vid value body
+    | TExprMatch (scrut, cases) when matchIf -> defaultArg (matchAsIf rebuilt scrut cases) rebuilt
     | _ -> rebuilt
+
+let private flattenBindings (e: TypedExpr) : TypedExpr = flattenWith false e
+
+/// THE FORM THE CLAIM PROVERS READ (`provePair`): bindings flattened and an
+/// irrefutable guarded `match` as its `if` chain. A body too deep is itself.
+let claimForm (body: TypedExpr) : TypedExpr =
+    StackGuard.abstainWhenTooDeep (fun () -> flattenWith true body) (fun () -> body)
+
+/// Is the body a POLYNOMIAL in what it reads: literals, variables, `+ - *`,
+/// negation, conj / real / imag and a small literal power -- no division, no
+/// intrinsic, no call, no read? Such a body is finite at every finite input,
+/// which is what lets a proved sign law f(y, x) = -f(x, y) decide the
+/// diagonal: at x = y the value equals its own negation, so it is zero.
+/// (A division is where that fails: `1.0 / (x - y)` is not finite there.)
+let isDivisionFreePolynomial (body: TypedExpr) : bool =
+    let rec go (e: TypedExpr) : bool =
+        StackGuard.check "type checking" e.Span
+        match e.Kind with
+        | TExprLit _ | TExprVar _ -> true
+        | TExprComplexLit (re, im) -> go re && go im
+        | TExprBinOp (_, (OpAdd | OpSub | OpMul), l, r) -> go l && go r
+        | TExprBinOp (_, OpCaret, l, { Kind = TExprLit (LitInt n) }) -> n >= 0L && n <= 8L && go l
+        // A division by a non-zero float constant is a multiplication.
+        | TExprBinOp (_, OpDiv, l, { Kind = TExprLit (LitFloat c) }) -> c <> 0.0 && go l
+        | TExprUnaryOp ((OpNeg | OpConj | OpReal | OpImag), x) -> go x
+        | TExprArrayNegate x | TExprArrayConjugate x | TExprCompute x | TExprPure x | TExprBlock ([], Some x) -> go x
+        | TExprLet (_, _, v, b) -> go v && go b
+        | _ -> false
+    StackGuard.abstainWhenTooDeep (fun () -> go (flattenBindings body)) (fun () -> false)
 
 // Sign-linearity summaries (the interprocedural half of table 2)
 
@@ -1351,8 +1415,8 @@ let ringPairLaws (inlineFn: IRId -> (IRId list * TypedExpr) option)
 /// of any other form, abstains) every condition is a constant, equal
 /// parameters are one value, and body(x, y) and body(y, x) are polynomials
 /// the ring normal form compares (the swap permutes the ordering). Every
-/// ordering agreeing is a proof: exact for integers; for floats over the
-/// reals (a NaN operand and the sign of zero are outside it). Under
+/// ordering agreeing is a proof: exact for integers; for floats up to the
+/// sign of a zero (a NaN is not a value a Blade program holds). Under
 /// `negate` the two must be opposite in every ordering, which on the
 /// ordering where the pair is equal makes that case zero.
 let caseSplitLaw (inlineFn: IRId -> (IRId list * TypedExpr) option) (arrayKey: string -> IRId -> IRId)
@@ -1566,6 +1630,8 @@ let provePair (inlineFn: IRId -> (IRId list * TypedExpr) option) (arrayKey: stri
               (resolver: IRId -> SignParity list option) (rankOf: IRId -> int option) (scalarParams: IRId list)
               (pi: IRId) (pj: IRId) (negate: bool) (body: TypedExpr) : ProofKind option =
     let wanted = if negate then PNeg else PInv
+    // A claim is proved on its claim form (a guarded `match` read as `if`).
+    let body = claimForm body
     if tablesPairLaw resolver pi pj body = wanted then Some ProofMirror
     elif ringPairLawsWith inlineFn arrayKey resolve [ (pi, pj) ] body = [ Some wanted ] then Some ProofRing
     else
@@ -1771,7 +1837,12 @@ type SampleShape =
     /// an empty list is every axis open. A declared axis is sampled at
     /// exactly its extent (never at one the type excludes), an open one at
     /// lengths 1, 2 and 3.
-    | SampleArray of rank: int * elemInt: bool option * axes: int option list
+    /// `sym`: the compact index groups of the parameter's type, each (first
+    /// axis, axis count, +1 for a SymIdx group or -1 for an AntisymIdx one).
+    /// The sample is the DENSE logical array the type denotes, so it obeys
+    /// the group's law: equal under every permutation of the group's
+    /// subscripts, or signed by the permutation with a zero where two repeat.
+    | SampleArray of rank: int * elemInt: bool option * axes: int option list * sym: (int * int * int) list
     | SampleUnsupported of what: string
 
 /// ROWS AND REDUCTIONS (lane s, deep review 2 row L12). A parameter of rank
@@ -1865,7 +1936,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
         if n > cellSaturation then "more than a billion cells" else $"{n} cells"
     // TAILCALLS-OFF: `build` recurses once per axis (bounded by the rank);
     // StackGuard line all the same.
-    let sampleArray (role: int) (lens: int list) (asInt: bool) : WitnessVal =
+    let sampleArray (role: int) (lens: int list) (asInt: bool) (sym: (int * int * int) list) : WitnessVal =
         let pool = match role with 0 -> poolA | 1 -> poolB | r when r % 2 = 0 -> poolO | _ -> poolC
         let shift = if role >= 2 then 3 * (role - 2) else 0
         let rank = lens.Length
@@ -1875,14 +1946,39 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
             elif curSet = 0 then WFloat (float n)
             // Dyadic fractions: exact in binary, distinct from the integers.
             else WFloat (float n * 0.5 + 0.25)
-        let rec build (depth: int) (offset: int) =
+        let strides = List.init rank (fun d -> lens |> List.skip (d + 1) |> List.fold (*) 1) |> Array.ofList
+        // A cell of a compact group reads its CANONICAL cell (the group's
+        // subscripts sorted), signed for an antisymmetric group, zero where
+        // two of an antisymmetric group's subscripts repeat.
+        let symCell (ix: int[]) : WitnessVal =
+            let mutable sign = 1
+            for (start, count, s) in sym do
+                if sign <> 0 && start >= 0 && start + count <= rank then
+                    let seg = Array.sub ix start count
+                    if s < 0 then
+                        if (Array.distinct seg).Length < count then sign <- 0
+                        else
+                            let mutable inv = 0
+                            for a in 0 .. count - 1 do
+                                for b in a + 1 .. count - 1 do
+                                    if seg[a] > seg[b] then inv <- inv + 1
+                            if inv % 2 = 1 then sign <- -sign
+                    Array.blit (Array.sort seg) 0 ix start count
+            let offset = Array.fold2 (fun acc i st -> acc + i * st) 0 ix strides
+            match sign, cellVal offset with
+            | 0, WInt _ -> WInt 0L
+            | 0, _ -> WFloat 0.0
+            | s, WInt n when s < 0 -> WInt (0L - n)
+            | s, WFloat f when s < 0 -> WFloat (-f)
+            | _, v -> v
+        let rec build (depth: int) (offset: int) (path: int list) =
             StackGuard.check "type checking" body.Span
-            if depth = rank then cellVal offset
+            if depth = rank then
+                if List.isEmpty sym then cellVal offset else symCell (path |> List.rev |> Array.ofList)
             else
                 let len = lens[depth]
-                let stride = lens |> List.skip (depth + 1) |> List.fold (*) 1
-                WArr (List.init len (fun i -> build (depth + 1) (offset + i * stride)))
-        build 0 0
+                WArr (List.init len (fun i -> build (depth + 1) (offset + i * strides[depth]) (i :: path)))
+        build 0 0 []
     let rec rankOfVal (v: WitnessVal) =
         match v with
         | WArr (c :: _) -> 1 + rankOfVal c
@@ -2191,6 +2287,24 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
         | IRTScalar _ -> Some 0
         | IRTIdxTagged _ -> Some 0
         | _ -> None
+    // COMPACT GROUPS. A sample of a SymIdx / AntisymIdx parameter is the dense
+    // logical array, so whole-group operations on it are exact: a full read,
+    // an elementwise operation, a loop that iterates whole groups. What a
+    // PART of a group is (a partial read, a loop that stops inside one, a
+    // fold of its innermost axis) is the storage's business, not modelled:
+    // those are not evaluated. `splitsGroup t d`: do the first `d` logical
+    // axes of a value of type `t` end inside a compact group?
+    let compactGroups (t: IRType) : (int * int) list =
+        match stripUnits (resolve t) with
+        | ArrayElem at ->
+            at.IndexTypes
+            |> List.fold (fun (pos, acc) ix ->
+                let r = max 1 ix.Rank
+                (pos + r, (if r > 1 then (pos, r) :: acc else acc))) (0, [])
+            |> snd
+        | _ -> []
+    let splitsGroup (t: IRType) (d: int) =
+        compactGroups t |> List.exists (fun (s, c) -> d > s && d < s + c)
     // A `let` of a lambda inside the body: applied where the body calls it.
     let localLambdas = System.Collections.Generic.Dictionary<IRId, TypedLambdaInfo>()
     // TAILCALLS-OFF: `ev` recurses over the body, every inlined callee body
@@ -2212,7 +2326,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
         | TExprVar (_, id, _) when id = pj -> Some (pairVal curY e)
         | TExprVar (_, id, _) when fixedIdx.ContainsKey id ->
             (match shapeOf id with
-             | SampleArray (rank, eInt, sh) ->
+             | SampleArray (rank, eInt, sh, sym) ->
                  let key = (id, curLen, curSet)
                  (match fixedArrays.TryGetValue key with
                   | true, v -> Some v
@@ -2220,7 +2334,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                       let lens = lensFor rank sh
                       if cellsOf lens > int64 sampleCellBudget then blocked "an array input whose declared extent is past the sampling budget"
                       else
-                          let v = sampleArray (2 + 2 * fixedIdx[id]) lens (paramAsInt eInt)
+                          let v = sampleArray (2 + 2 * fixedIdx[id]) lens (paramAsInt eInt) sym
                           fixedArrays[key] <- v
                           Some v)
              | SampleUnsupported what -> blocked what
@@ -2271,10 +2385,12 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                      | None -> None)
                 | _ :: _ -> blocked "a block with statements"
             bindAll locals stmts
-        // A write is an ordered side effect the claim cannot be judged across.
+        // A write the value may read is an ordered side effect the claim
+        // cannot be judged across. (A write the value does NOT read was set
+        // aside before the body came here: TypeCheckSupport.claimValueApartFromWrites.)
         | TExprBlock (stmts, _) when stmts |> List.exists (function TStmtAssign _ | TStmtForIn _ | TStmtExpr { Kind = TExprAssign _ } -> true | _ -> false) ->
-            blocked "a write"
-        | TExprAssign _ -> blocked "a write"
+            blocked "a write the value may read"
+        | TExprAssign _ -> blocked "a write the value may read"
         // A lambda applied in place.
         | TExprApp ({ Kind = TExprLambda li }, args) when li.Params.Length = args.Length ->
             (match goAll args with
@@ -2393,6 +2509,10 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
              | None -> None)
         // A positional read of a sampled array (a parameter, a lambda's
         // parameter, or any array-valued subexpression).
+        | TExprIndex (arrE, idxs, _) when not (List.isEmpty idxs) && isSampled locals arrE && splitsGroup arrE.Type idxs.Length ->
+            blocked "a partial read of a compact index group"
+        | TExprApp (fE, idxs) when not (List.isEmpty idxs) && isSampled locals fE && splitsGroup fE.Type idxs.Length ->
+            blocked "a partial read of a compact index group"
         | TExprIndex (arrE, idxs, _) when not (List.isEmpty idxs) && isSampled locals arrE ->
             (match go arrE, goAll idxs with
              | Some v, Some cs when cs |> List.forall (function WInt _ -> true | _ -> false) ->
@@ -2495,6 +2615,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
         | Some k, Some vs ->
             let depths = List.map2 (fun v r -> rankOfVal v - r) vs info.KernelInputRanks
             if depths |> List.exists (fun d -> d < 0) then blocked "a loop-object apply over an operand below its kernel's input rank"
+            elif List.exists2 (fun (op: TypedExpr) d -> splitsGroup op.Type d) ops depths then blocked "a loop over part of a compact index group"
             elif coIter then
                 let d = depths.Head
                 if depths |> List.exists (fun x -> x <> d) then blocked "a co-iteration of operands of different depths"
@@ -2544,6 +2665,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
             | _ -> None
         match step with
         | None -> blocked "a reduction whose kernel is not a builtin operator or a two-parameter lambda"
+        | Some _ when not (List.isEmpty (compactGroups arr.Type)) -> blocked "a reduction over a compact index group"
         | Some step ->
             let seed =
                 match init with
@@ -2627,7 +2749,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                 match op.Kind with
                 | TExprVar (_, id, _) when id = pi || id = pj || fixedIdx.ContainsKey id ->
                     (match shapeOf id with
-                     | SampleArray (r, _, _) -> Some r
+                     | SampleArray (r, _, _, _) -> Some r
                      | SampleScalar -> Some 0
                      | SampleUnsupported _ -> None)
                 | _ -> None
@@ -2713,7 +2835,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
     // A declared static shape is sampled at exactly that shape (never at one
     // the type excludes); an open shape at every axis of length 1, 2, 3. A
     // sample past the cell budget is not taken: the claim is not evaluated.
-    let rowPlan (rank: int) (ex: bool option) (ey: bool option) (axes: int option list)
+    let rowPlan (rank: int) (ex: bool option) (ey: bool option) (axes: int option list) (sym: (int * int * int) list)
                 : Result<((unit -> unit) * Choice<float, WitnessVal> * Choice<float, WitnessVal>) list * ((unit -> unit) * Choice<float, WitnessVal>) list, string> =
         let axes = axesOf rank axes
         // (the length the open axes take, the sample's shape): a static axis
@@ -2735,7 +2857,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
         // Arrays are built under their own shape.
         let mk (l, lens, set) (role: int) (eInt: bool option) =
             at (l, lens, set) ()
-            sampleArray role lens (paramAsInt eInt)
+            sampleArray role lens (paramAsInt eInt) sym
         Ok (shapes |> List.map (fun s -> (at s, Choice2Of2 (mk s 0 ex), Choice2Of2 (mk s 1 ey))),
             shapes |> List.map (fun s -> (at s, Choice2Of2 (mk s 0 ex))))
     /// Per sample: (set the current shape, first input, second input); per
@@ -2747,7 +2869,9 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
         | SampleScalar, SampleScalar ->
             Ok (scalarSamples |> List.map (fun (a, b) -> (noSetup, Choice1Of2 a, Choice1Of2 b)),
                 scalarDiagonal |> List.map (fun a -> (noSetup, Choice1Of2 a)))
-        | SampleArray (rx, ex, lx), SampleArray (ry, ey, ly) when rx = ry ->
+        | SampleArray (rx, _, _, sx), SampleArray (ry, _, _, sy) when rx = ry && sx <> sy ->
+            Error "two parameters of different storage classes"
+        | SampleArray (rx, ex, lx, sx), SampleArray (ry, ey, ly, _) when rx = ry ->
             // Axis by axis: two declared extents must agree; one declared
             // extent is the axis's length for both (they are co-sampled).
             let merged =
@@ -2757,19 +2881,19 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                     | Some x, _ | _, Some x -> Ok (Some x)
                     | None, None -> Ok None) (axesOf rx lx) (axesOf ry ly)
             if merged |> List.exists Result.isError then Error "two parameters of different declared shapes"
-            else rowPlan rx ex ey (merged |> List.map (function Ok v -> v | Error () -> None))
+            else rowPlan rx ex ey (merged |> List.map (function Ok v -> v | Error () -> None)) sx
         // One member of the pair is a row and the other is typed as a cell
         // (an open type defaults to one, and the checker can type an
         // elementwise partner of a row as its cell -- `a * a * b`): the claim
         // pairs interchangeable slots, and the storage it licenses keys on the
         // SAME array in both, which hands both the same rows. So both are
         // sampled as rows of that rank -- the claim as compact storage reads it.
-        | SampleArray (r, e, l), SampleScalar | SampleScalar, SampleArray (r, e, l) -> rowPlan r e e l
+        | SampleArray (r, e, l, s), SampleScalar | SampleScalar, SampleArray (r, e, l, s) -> rowPlan r e e l s
         | _ ->
             let txt (sh: SampleShape) =
                 match sh with
                 | SampleScalar -> "a scalar"
-                | SampleArray (r, _, _) -> $"rank {r}"
+                | SampleArray (r, _, _, _) -> $"rank {r}"
                 | SampleUnsupported w -> w
             Error $"two parameters of different shapes ({txt shapeX} and {txt shapeY})"
     // Every sample is tried (a refutation at any one decides), counting the
@@ -2905,10 +3029,59 @@ let private consArm (packId: IRId) (armBody: TypedExpr) : (IRId * IRId * TypedEx
 ///     | _ -> { let head :: tail = pack; g(head) op fname(tail) }
 ///
 /// PInv when `op` is associative AND commutative (+ * && ||), the two g's
-/// are structurally identical (mirrorEq over the head binders), and neither
-/// touches a tail or the pack. Else PBottom; PNeg is impossible (no signed exchange law).
-let deducePackFold (fname: string) (packName: string) (packId: IRId) (body: TypedExpr) : Parity =
+/// are one function of the head, and neither touches a tail or the pack.
+/// Else PBottom; PNeg is impossible (no signed exchange law).
+///
+/// ONE FUNCTION OF THE HEAD: structurally identical (mirrorEq over the head
+/// binders), or equal in the ring normal form with the base's head renamed
+/// to the step's -- which reads a term the node-by-node comparison does not
+/// (`h - reduce(h, (+)) / Float64(extents(h))`, typed through implicit lifting).
+///
+/// A SELECTION BY ONE COMPARISON is the other associative, commutative step:
+/// `if g(head) > fname(tail) then g(head) else fname(tail)`, in any spelling
+/// (either comparison, either order of its operands, either order of the
+/// arms), returns the larger of the two every time or the smaller every
+/// time -- a maximum or a minimum fold over ordered values.
+let deducePackFold (inlineFn: IRId -> (IRId list * TypedExpr) option)
+                   (fname: string) (packName: string) (packId: IRId) (body: TypedExpr) : Parity =
     let isAcOp op = match op with OpAdd | OpMul | OpAnd | OpOr -> true | _ -> false
+    let sameTerm (h1: IRId) (h2: IRId) (baseG: TypedExpr) (g: TypedExpr) =
+        mirrorEq h1 h2 baseG g
+        || StackGuard.abstainWhenTooDeep
+               (fun () ->
+                   match polyNormalForm inlineFn id (fun v -> if v = h1 then h2 else v) baseG, polyNormalForm inlineFn id id g with
+                   | Some a, Some b -> (Pn.add a (Pn.neg b)).IsEmpty
+                   | _ -> false)
+               (fun () -> false)
+    // Two spellings of one expression (variables by binder, no pair swapped).
+    let same (x: TypedExpr) (y: TypedExpr) = mirrorEq System.Int32.MinValue System.Int32.MinValue x y
+    // The step as a binary operation: written `l op r`, or the cellwise map
+    // implicit lifting types an elementwise `l op r` over two arrays as
+    // (`method_for(zip(l, r)) <@> lambda(p, q) -> p op q`, or a section).
+    // (An array-valued arm is forced where it is written: `|> compute` wraps it.)
+    let rec peel (e: TypedExpr) : TypedExpr =
+        match (unwrapBlock e).Kind with
+        | TExprCompute x | TExprPure x -> peel x
+        | _ -> unwrapBlock e
+    let asBinOp (e: TypedExpr) : (BinOp * TypedExpr * TypedExpr) option =
+        match (peel e).Kind with
+        | TExprBinOp (_, op, l, r) -> Some (op, l, r)
+        | TExprApply info when not info.IsComposeApply && not info.SharedIndexTypes.IsEmpty
+                               && info.KernelInputRanks = [ 0; 0 ] ->
+            let ops =
+                match info.Arrays with
+                | [ { Kind = TExprZip es } ] -> es
+                | arrs -> arrs
+            (match ops, info.Kernel.Kind with
+             | [ l; r ], TExprSection op -> Some (op, l, r)
+             | [ l; r ], TExprLambda li when li.Params.Length = 2 ->
+                 let (p, q) = (li.Params[0].VarId, li.Params[1].VarId)
+                 (match (unwrapBlock li.Body).Kind with
+                  | TExprBinOp (_, op, { Kind = TExprVar (_, a, _) }, { Kind = TExprVar (_, b, _) }) when a = p && b = q -> Some (op, l, r)
+                  | TExprBinOp (_, op, { Kind = TExprVar (_, a, _) }, { Kind = TExprVar (_, b, _) }) when a = q && b = p -> Some (op, r, l)
+                  | _ -> None)
+             | _ -> None)
+        | _ -> None
     match (unwrapBlock body).Kind with
     | TExprMatch (scrut, [case1; caseN]) ->
         let scrutIsArity =
@@ -2940,18 +3113,27 @@ let deducePackFold (fname: string) (packName: string) (packId: IRId) (body: Type
                         n = fname && aid = t2
                     | _ -> false
                 let stepG =
-                    match stepExpr.Kind with
-                    | TExprBinOp (_, op, l, r) when isAcOp op ->
+                    match asBinOp stepExpr, (peel stepExpr).Kind with
+                    | Some (op, l, r), _ when isAcOp op ->
                         if selfCallOn r then Some l
                         elif selfCallOn l then Some r
                         else None
+                    | _, TExprIf ({ Kind = TExprBinOp (_, (OpLt | OpLe | OpGt | OpGe), a, b) }, t, f) ->
+                        // The comparison is between the term and the fold of
+                        // the tail; the arms are those same two.
+                        let term =
+                            if selfCallOn a && not (selfCallOn b) then Some b
+                            elif selfCallOn b && not (selfCallOn a) then Some a
+                            else None
+                        term |> Option.filter (fun g ->
+                            (same t g && selfCallOn f) || (selfCallOn t && same f g))
                     | _ -> None
                 match stepG with
                 | Some g when not (usesVar t2 g) && not (usesVar packId g) ->
                     if case0Ok then PInv
                     else
                         match consArm packId case1.Body with
-                        | Some (h1, t1, baseG) when mirrorEq h1 h2 baseG g
+                        | Some (h1, t1, baseG) when sameTerm h1 h2 baseG g
                                                     && not (usesVar t1 baseG) && not (usesVar packId baseG) ->
                             PInv
                         | _ -> PBottom
@@ -2964,12 +3146,36 @@ let deducePackFold (fname: string) (packName: string) (packId: IRId) (body: Type
 /// through EVERY operator (permuting invariant subvalues changes nothing).
 /// Base cases: expressions untouching the pack, `arity(pack)`, a whole-pack
 /// call to an already-invariant function, and the bare pack itself (unknown).
+///
+/// A block's `let head :: tail = pack` names two more pack-touching binders
+/// (`views`): the tail is a bare part of the pack (unknown), and the head is
+/// read only as `extents(head)`. THE SHAPE OF THE HEAD is the same whichever
+/// member is the head: the members a claim exchanges have one shape (compact
+/// storage keys on ONE array in both slots; the evaluator samples a swapped
+/// pair at one shape and the ring normal form reads their `extents` as one
+/// atom). A plain `let` of an invariant value binds an invariant name.
 let packParityOf (resolver: IRId -> Parity option) (packId: IRId) (body: TypedExpr) : Parity =
-    let rec go (e: TypedExpr) : Parity =
+    let rec goIn (views: IRId list) (heads: IRId list) (e: TypedExpr) : Parity =
+        let go = goIn views heads
+        let touches (x: TypedExpr) = usesVar packId x || views |> List.exists (fun v -> usesVar v x)
         let allInv es = if es |> List.forall (fun x -> go x = PInv) then PInv else PBottom
         match e.Kind with
-        | _ when not (usesVar packId e) -> PInv
-        | TExprVar _ -> PBottom   // the bare pack (pack-free vars hit the guard above)
+        | _ when not (touches e) -> PInv
+        | TExprExtents { Kind = TExprVar (_, h, _) } when List.contains h heads -> PInv
+        | TExprVar _ -> PBottom   // the bare pack, a tail, a head (pack-free vars hit the guard above)
+        | TExprBlock (stmts, Some inner) when not (List.isEmpty stmts) ->
+            let rec walk (vs: IRId list) (hs: IRId list) (ss: TypedStmt list) =
+                match ss with
+                | [] -> goIn vs hs inner
+                | TStmtLet b :: rest ->
+                    (match b.Destructure, b.SubBindings, (unwrapBlock b.Value).Kind with
+                     | DSConsRest, [ (_, headId, _); (_, tailId, _) ], TExprVar (_, vid, _) when vid = packId ->
+                         walk (headId :: tailId :: vs) (headId :: hs) rest
+                     | DSPositional, [], _ when List.isEmpty b.PostChecks ->
+                         if goIn vs hs b.Value = PInv then walk vs hs rest else PBottom
+                     | _ -> PBottom)
+                | _ -> PBottom
+            walk views heads stmts
         | TExprApp ({ Kind = TExprVar (_, fid, _) }, args) ->
             let argOk (a: TypedExpr) =
                 match a.Kind with
@@ -2999,7 +3205,7 @@ let packParityOf (resolver: IRId -> Parity option) (packId: IRId) (body: TypedEx
     // Same normalization the fixed-arity entry points get: `{ let s =
     // prod(a); mean(s) }` flattens to `mean(prod(a))` for the wrapper walk
     // (deducePackFold keeps the RAW body; DSConsRest is skipped by flattening).
-    go (flattenBindings body)
+    goIn [] [] (flattenBindings body)
 
 // Late tier, witness half: a declared comm/anticomm on a Poly pack.
 //

@@ -1,0 +1,16 @@
+// TEST: False Comm Behind A Write Refused (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: with the two exchanged
+// A kernel that counts its own calls makes a claim about the value it
+// returns. That value (a - b) does not read the counter, so the claim is
+// judged on it with the write set aside -- and a - b is not b - a. Before,
+// the evaluator stopped at the write and the claim was trusted: m(1, 0) read
+// the stored m(0, 1) = -2 where the truth is 2. (The true twin, a + b behind
+// the same write, is symmetry/182's second kernel: PROVED on its value.)
+let I: Array<Int64 like Idx<3>> = [0, 2, 5]
+let mut W: Int64 = 0
+let m = method_for(I, I) <@> lambda(a, b) where comm(a, b) -> {
+    W = W + 1
+    a - b
+} |> compute
+let m10 = m(1, 0)
