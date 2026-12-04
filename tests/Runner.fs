@@ -180,7 +180,7 @@ let private fsharpPipelineLock = obj()
 /// discipline of the Build.fs/CodeGen.fs environment gates: a test may pin and
 /// restore it mid-process.
 let private fsharpParallelEnabled () : bool =
-    match System.Environment.GetEnvironmentVariable "BLADE_TEST_FSHARP_PARALLEL" with
+    match Blade.Knobs.raw Blade.Knobs.testFsharpParallel with
     | "1" | "on" -> true
     | _ -> false
 

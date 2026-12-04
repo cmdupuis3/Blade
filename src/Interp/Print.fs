@@ -230,6 +230,7 @@ let rec private formatAggregate (name: string) (types: IRTypeDef list) (ap: Blad
 /// Same printability gate `printBindingsOnly` applies below.
 let checkAmbientSelection (forcedIds: System.Collections.Generic.HashSet<IRId>) (irModule: IRModule) (names: Set<string>) : unit =
     let deferredIds = Blade.CodeGen.computeDeferredIds irModule.Bindings
+    // WALKER: spine -- peels `|> compute` to decide printability (CodeGen.printableValue twin, identical text); default true = "prints", safe because checkAmbientSelection then type-dispatches and raises PrintUnsupported on what it cannot print
     let rec printableValue (v: IRExpr) =
         match v with
         | IRCompute (IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRVar _ | IRFunctorMap _ | IRChoice _ | IRFallback _ | IRComposeMeth _ | IRBind _ | IRGuard _ | IRSequence _) -> true
@@ -427,6 +428,7 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
 
     // Peel |> compute wrappers to reach the underlying materialization node
     // (mirrors genPrintStatements' unwrapMaterialization).
+    // WALKER: spine -- peels `|> compute`; default e = "the materialization node", safe because the ragged-peel test at printArrayBinding then just answers false and keeps the dense print route
     let rec unwrapMaterialization (e: IRExpr) : IRExpr =
         match e with
         | IRCompute inner -> unwrapMaterialization inner
@@ -580,6 +582,7 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
         // wrapped value itself would (mirrors genPrintStatements'
         // printableValue byte-for-byte -- an eager reduce/scalar is unchanged
         // by compute). Unmaterialized loop values never print.
+        // WALKER: spine -- peels `|> compute` to decide printability (CodeGen.printableValue twin, identical text); default true = "prints", safe because printBindings then type-dispatches and raises PrintUnsupported on what it cannot print
         let rec printableValue (v: IRExpr) =
             match v with
             | IRCompute (IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRVar _ | IRFunctorMap _ | IRChoice _ | IRFallback _ | IRComposeMeth _ | IRBind _ | IRGuard _ | IRSequence _) -> true

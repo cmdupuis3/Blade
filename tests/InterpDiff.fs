@@ -147,7 +147,7 @@ let private unsupportedFeature (r: Run.InterpResult) =
 let private defaultInterpTimeoutMs = 300000
 
 let private interpTimeoutMs : int =
-    match Environment.GetEnvironmentVariable "BLADE_INTERP_TIMEOUT_MS" with
+    match Blade.Knobs.raw Blade.Knobs.interpTimeoutMs with
     | null | "" -> defaultInterpTimeoutMs
     | s ->
         // A malformed value falls back to the SAME default as an unset one — a
@@ -252,7 +252,7 @@ let private bitsSuffix = System.Text.RegularExpressions.Regex(" #[0-9a-f]{8}(?:[
 /// A harness knob: no emission reads it. Read once per gate run.
 let private interpJobs () : int =
     let dflt = max 1 Environment.ProcessorCount
-    match Environment.GetEnvironmentVariable "BLADE_INTERP_JOBS" with
+    match Blade.Knobs.raw Blade.Knobs.interpJobs with
     | null | "" -> dflt
     | s ->
         match Int32.TryParse s with

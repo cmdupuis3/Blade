@@ -181,6 +181,7 @@ let private kindName (e: IRExpr) : string =
 
 /// The polynomial of one extent expression. `nameOf` spells a named extent
 /// (a scalar variable, a parameter, an array whose extent is read).
+// WALKER: whitelist -- spells an extent over literals, scalar names, size vars, extent reads and + - *; default Error = "not spellable", safe because cellsOf/mapCells fail and recompute/streaming then decline, elision lines say `cost: not priced`
 let rec extentPoly (nameOf: IRId -> string) (e: IRExpr) : Result<Poly, string> =
     match e with
     | IRLit (IRLitInt n) -> Ok (Poly.konst n)
@@ -270,6 +271,7 @@ let private opsZero = { Count = 0L; Heavy = [] }
 let private opsAdd (a: Ops) (b: Ops) = { Count = a.Count + b.Count; Heavy = a.Heavy @ b.Heavy |> List.distinct }
 let private opsOne (n: int64) (heavy: string list) = { Count = n; Heavy = heavy }
 
+// WALKER: whitelist -- prices real scalar ops (lit/var/binop/unop/fma/if/let/resolved call); default Error = "not priced", safe because kernelOps/mapPerCell fail and OptimizeRecompute.processSpine / OptimizeStreaming.planStreamMaskReplay then decline
 let rec private exprOps (resolve: IRExpr -> IRCallable option) (visiting: Set<IRId>) (e: IRExpr) : Result<Ops, string> =
     let go = exprOps resolve visiting
     let all (xs: IRExpr list) (own: Ops) =
@@ -344,6 +346,7 @@ let private mergeReads (a: (string * int64) list) (b: (string * int64) list) =
         if acc |> List.exists (fun (k2, _) -> k2 = k) then acc |> List.map (fun (k2, v2) -> if k2 = k then (k2, v2 + v) else (k2, v2))
         else acc @ [ (k, v) ]) a
 
+// WALKER: whitelist -- prices map operands: stored name, range, nested (computed) apply; default Error = "operand not priced", safe because OptimizeRecompute.processSpine declines and the elision cost lines print `cost: not priced` (legality is separate)
 let rec mapPerCell (resolve: IRExpr -> IRCallable option) (storedName: IRExpr -> string option) (p: ApplyInfo) : Result<PerCell, string> =
     match resolve p.Kernel with
     | None -> Error "the map kernel does not resolve to a callable"

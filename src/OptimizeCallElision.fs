@@ -161,6 +161,80 @@ type private EcContext =
       binderIds: IRExpr -> Set<IRId>
       unroll: IRExpr -> (IRId * IRExpr) list * IRExpr }
 
+// ---- call elision's admissions, the named checks (cleanup K9) ---------------
+// A check answers Ok or Error (the decline text: the first one is the
+// verdict); each admission runs its checks in order in one `admission { }`
+// block, in the order the ladder it replaces tested them.
+
+/// The map consumer reads the call's cell exactly once.
+let private ecReadsCallCellOnce (refsOf: IRId -> IRExpr -> int) (hk: IRCallable) (pos: int) : Result<unit, string> =
+    if refsOf hk.Params.[pos].VarId hk.Body <> 1 then
+        Error $"the consumer kernel reads the call's cell {refsOf hk.Params.[pos].VarId hk.Body} times (exactly once is required)"
+    else Ok ()
+
+/// The callee is called, never referenced as a value.
+let private ecCalledOnly (referencedAsValue: IRCallable -> bool) (c: IRCallable) : Result<unit, string> =
+    if referencedAsValue c then Error $"`{c.SourceName}` is referenced as a value (an alias, an argument or a kernel), not only called"
+    else Ok ()
+
+/// The callee's body: a scalar let spine ending in one `|> compute` map.
+let private ecSpineMap (tail0: IRExpr) : Result<ApplyInfo, string> =
+    match tail0 with
+    | IRCompute (IRApplyCombinator p) -> Ok p
+    | _ -> Error "the callee's body is not a scalar let spine ending in one `|> compute` map"
+
+/// Every callee let is a scalar proved total, in spine order.
+let private ecLetProblem (resolve: IRExpr -> IRCallable option) (deferredW: IRId -> bool) (c: IRCallable)
+                         (pset: Set<IRId>) (lets0: (IRId * IRExpr) list) : string option =
+    let scalarTy (e: IRExpr) = try (Blade.IRTotality.scalarElem (typeOf e)).IsSome with _ -> false
+    let rec letProblem (bound: Set<IRId>) (ls: (IRId * IRExpr) list) =
+        match ls with
+        | [] -> None
+        | (id, v) :: rest ->
+            if not (scalarTy v) then
+                Some $"callee let `__v{id}` is not a scalar (an inline that would allocate anything but scalars declines) -- gap G69: the inlined storage would need its release at an IR-level return-boundary event that every pass and both lanes honour, and IRReleasePools' lifetime is not audited for this inline (the boundary let can be deleted by a join rewrite, merged by CSE, reused by pool reuse); left for the plan's scope model A"
+            else
+            match Blade.IRTotality.walk resolve (fun _ -> None) deferredW Map.empty Map.empty bound Set.empty (Set.singleton c.Id) v with
+            | Error why -> Some $"callee let `__v{id}` is not proved total ({why})"
+            | Ok _ -> letProblem (bound.Add id) rest
+    letProblem pset lets0
+
+/// The callee's map kernel resolves to a callable.
+let private ecMapKernel (resolve: IRExpr -> IRCallable option) (p: ApplyInfo) : Result<IRCallable, string> =
+    match resolve p.Kernel with
+    | None -> Error "the callee's map kernel does not resolve to a callable"
+    | Some pkc -> Ok pkc
+
+/// The callee's map kernel is proved total (the IRTotality audit).
+let private ecMapTotal (resolve: IRExpr -> IRCallable option) (deferredW: IRId -> bool) (p: ApplyInfo) : Result<unit, string> =
+    match Blade.IRTotality.auditApply resolve (fun _ -> None) deferredW p with
+    | Error why -> Error $"the callee's map kernel is not proved total ({why})"
+    | Ok () -> Ok ()
+
+/// A foreign callee names no callable of a third module.
+let private ecForeignNamesOwn (funcs: Map<IRId, IRCallable>) (foreignNamed: IRId option) : Result<unit, string> =
+    if foreignNamed.IsSome then
+        Error $"the callee is defined in another module and its body or map kernel names another callable (`{funcs.[foreignNamed.Value].SourceName}`) of a module other than the caller's (a cross-module reference from the inlined copy is not audited in v1)"
+    else Ok ()
+
+/// A let-bound call's result `xn` is captured by no kernel or closure.
+let private ecResultNotCaptured (isCaptured: bool) (xn: string) : Result<unit, string> =
+    if isCaptured then Error $"`{xn}` (the call's result) is captured by a kernel or closure" else Ok ()
+
+/// A let-bound call's result `xn` is never assigned.
+let private ecResultNotAssigned (isAssigned: bool) (xn: string) : Result<unit, string> =
+    if isAssigned then Error $"`{xn}` (the call's result) is assigned" else Ok ()
+
+/// A let-bound call's result `xn` is read by no extent a type carries.
+let private ecResultNotInExtents (inExtent: bool) (xn: string) : Result<unit, string> =
+    if inExtent then Error $"`{xn}` (the call's result) is read by an extent expression a type carries" else Ok ()
+
+/// Every reference to a let-bound call's result `xn` is its one reader's.
+let private ecResultOneReader (total: int) (atReader: int) (xn: string) : Result<unit, string> =
+    if total <> atReader then
+        Error $"`{xn}` (the call's result) has more than one reader ({total} references; a single consumer is required)"
+    else Ok ()
+
 /// One statement's call elision (lifted from elideCallsModule, cleanup item 2): the setup through the
 /// context; the callee judge and the region's three flags (the same ref cells) as parameters.
 let private ecTryElideCore (ctx: EcContext) (regionKernel: bool ref) (regionParallel: bool ref) (judge: bool -> IRCallable -> IRExpr list -> Result<(IRId * IRExpr) list * ApplyInfo * IRCallable * IRCallable option * string list, string>) (regionRepro: bool ref) (caller: string) (stmtId: IRId option) (sv: IRExpr) (letBound: (string * string list) option) : ((IRId * IRExpr) list * IRExpr) option =
@@ -196,11 +270,10 @@ let private ecTryElideCore (ctx: EcContext) (regionKernel: bool ref) (regionPara
     let extraEv =
         (match letBound with Some (_, ev) -> ev | None -> [])
         @ (if regionKernel.Value then [ "the caller is a kernel (lambda) body: the call's arguments are its parameters, its captures or its own lets, all bound before the call" ] else [])
-    if countCalls sv > 1 then decline "several calls in one statement (v1 jointly lowers a statement's only call)" []
-    elif regionParallel.Value then
-        decline "the caller is a kernel with a parallel strategy (omp / cuda / mpi): v1 jointly lowers into serial kernel bodies only" []
-    else
-    match judge regionRepro.Value c args with
+    match admission {
+              do! require (not (countCalls sv > 1)) "several calls in one statement (v1 jointly lowers a statement's only call)"
+              do! require (not regionParallel.Value) "the caller is a kernel with a parallel strategy (omp / cuda / mpi): v1 jointly lowers into serial kernel bodies only"
+              return! judge regionRepro.Value c args } with
     | Error why -> decline why []
     | Ok (lets', p', pkc, clone, ev00) ->
     let ev0 = ev00 @ extraEv
@@ -218,11 +291,11 @@ let private ecTryElideCore (ctx: EcContext) (regionKernel: bool ref) (regionPara
     let commit (v': IRExpr) =
         clone |> Option.iter (fun k -> minted.Add((k, pkc.Id)))
         Some (lets', v')
-    if writer then decline "the consumer statement may write (its fold kernel, seed or map kernel): the inlined map would read the arguments after the write" ev0
-    else
-    match mutArg with
-    | Some why -> decline why ev0
-    | None ->
+    match admission {
+              do! require (not writer) "the consumer statement may write (its fold kernel, seed or map kernel): the inlined map would read the arguments after the write"
+              do! noProblem mutArg } with
+    | Error why -> decline why ev0
+    | Ok () ->
     // P5 step 2: the legality clause and the cost basis (the callee's
     // return pool is the materialized baseline; its scalar lets run in both)
     let clLegality =
@@ -244,20 +317,19 @@ let private ecTryElideCore (ctx: EcContext) (regionKernel: bool ref) (regionPara
     | Choice2Of2 (h, pos, _, _) ->
         let mapProblem =
             match tileKernelOf localCallables h with
-            | _ when not (Blade.Toolchain.envFlag "BLADE_FUSION" true) ->
+            | _ when not (Blade.Toolchain.envFlag Blade.Knobs.fusion true) ->
                 Some "elementwise fusion, the map consumer's realization, is disabled (BLADE_FUSION)"
             | None -> Some "the consumer's kernel is not a resolvable callable"
             | Some hk ->
-                if not (tilePlainInfo h) then Some "the consumer is not a plain dense map or co-iteration"
-                elif not (tilePlainKernel hk h.Arrays.Length) then Some "the consumer kernel declares symmetry, a parallel strategy or arity polymorphism"
-                elif not (tilePureBody resolver Set.empty hk.Body) then Some "the consumer kernel is not repeatable"
-                elif not (tilePureBody resolver Set.empty pkc.Body) then Some "the callee's map kernel is not repeatable"
-                elif refsOf hk.Params.[pos].VarId hk.Body <> 1 then
-                    Some $"the consumer kernel reads the call's cell {refsOf hk.Params.[pos].VarId hk.Body} times (exactly once is required)"
-                elif h.Arrays.Length + p'.Arrays.Length - 1 > 8 then Some "the fused operand count would exceed elementwise fusion's fan-in cap (8)"
-                elif h.SharedIndexTypes.IsEmpty && h.Arrays.Length + p'.Arrays.Length - 1 > 1 && p'.SharedIndexTypes.IsEmpty then
-                    Some "the fused node would read as an outer product (no shared index records)"
-                else None
+                admission {
+                    do! require (tilePlainInfo h) "the consumer is not a plain dense map or co-iteration"
+                    do! require (tilePlainKernel hk h.Arrays.Length) "the consumer kernel declares symmetry, a parallel strategy or arity polymorphism"
+                    do! require (tilePureBody resolver Set.empty hk.Body) "the consumer kernel is not repeatable"
+                    do! require (tilePureBody resolver Set.empty pkc.Body) "the callee's map kernel is not repeatable"
+                    do! ecReadsCallCellOnce refsOf hk pos
+                    do! require (not (h.Arrays.Length + p'.Arrays.Length - 1 > 8)) "the fused operand count would exceed elementwise fusion's fan-in cap (8)"
+                    do! require (not (h.SharedIndexTypes.IsEmpty && h.Arrays.Length + p'.Arrays.Length - 1 > 1 && p'.SharedIndexTypes.IsEmpty)) "the fused node would read as an outer product (no shared index records)" }
+                |> declineOf
         match mapProblem with
         | Some why -> decline why ev0
         | None ->
@@ -302,80 +374,46 @@ let private ecJudge (ctx: EcContext) (callerRepro: bool) (c: IRCallable) (args: 
         | IRVar _ -> None
         | _ -> Some "an argument is not a variable or a literal"
     let foreignCallee = not (Map.containsKey c.Id own)
-    if foreignCallee && (CallElideProgram.valueRefs ()).IsNone then
-        Error "the callee is defined in another module (v1 jointly lowers a callee of the caller's own module only) -- the program's cross-module value-reference census is unavailable here"
-    elif foreignCallee && not (Map.containsKey c.Id funcs) then
-        Error "the callee is defined in another module (v1 jointly lowers a callee of the caller's own module only) -- it is not in the program's callable table"
-    elif c.IsStatic then Error "a `static` callee"
-    elif c.IsArityPoly || hasTypeVarsInSignature c then Error "a generic or arity-polymorphic callee the shape specializer has not resolved to a concrete instance"
-    elif c.IsOmpParallel || not c.Parallelism.IsEmpty || c.IsCudaKernel || c.IsMpiParallel then
-        Error "the callee requests a parallel strategy (omp / cuda / mpi)"
-    elif c.IsRepro then Error "a `where repro` callee keeps its per-function contract"
-    elif callerRepro then Error "a `where repro` caller (the callee's arithmetic would take the caller's contraction and fold contract)"
-    elif not c.Captures.IsEmpty then Error "the callee captures"
-    elif c.Params.Length <> args.Length then Error "an argument-count mismatch"
-    elif Set.contains c.Id (collectVarRefsIR c.Body) then Error "a recursive callee"
-    elif referencedAsValue c then Error $"`{c.SourceName}` is referenced as a value (an alias, an argument or a kernel), not only called"
-    else
-    match args |> List.tryPick argProblem with
-    | Some why -> Error why
-    | None ->
-    if mayWrite c.Body then Error "the callee may write (an element write through a `mut` parameter included: a writing callee keeps its call, its effects happen once, at the call)"
-    else
-    let (lets0, tail0) = unroll c.Body
-    match tail0 with
-    | IRCompute (IRApplyCombinator p) ->
+    admission {
+        do! require (not (foreignCallee && (CallElideProgram.valueRefs ()).IsNone)) "the callee is defined in another module (v1 jointly lowers a callee of the caller's own module only) -- the program's cross-module value-reference census is unavailable here"
+        do! require (not (foreignCallee && not (Map.containsKey c.Id funcs))) "the callee is defined in another module (v1 jointly lowers a callee of the caller's own module only) -- it is not in the program's callable table"
+        do! require (not c.IsStatic) "a `static` callee"
+        do! require (not (c.IsArityPoly || hasTypeVarsInSignature c)) "a generic or arity-polymorphic callee the shape specializer has not resolved to a concrete instance"
+        do! require (not (c.IsOmpParallel || not c.Parallelism.IsEmpty || c.IsCudaKernel || c.IsMpiParallel)) "the callee requests a parallel strategy (omp / cuda / mpi)"
+        do! require (not c.IsRepro) "a `where repro` callee keeps its per-function contract"
+        do! require (not callerRepro) "a `where repro` caller (the callee's arithmetic would take the caller's contraction and fold contract)"
+        do! require c.Captures.IsEmpty "the callee captures"
+        do! require (not (c.Params.Length <> args.Length)) "an argument-count mismatch"
+        do! require (not (Set.contains c.Id (collectVarRefsIR c.Body))) "a recursive callee"
+        do! ecCalledOnly referencedAsValue c
+        do! noProblem (args |> List.tryPick argProblem)
+        do! require (not (mayWrite c.Body)) "the callee may write (an element write through a `mut` parameter included: a writing callee keeps its call, its effects happen once, at the call)"
+        let (lets0, tail0) = unroll c.Body
+        let! p = ecSpineMap tail0
         let pset = c.Params |> List.map _.VarId |> Set.ofList
         let binders = binderIds c.Body
         let localIds = Set.union pset binders
         let foreign =
             collectVarRefsIR c.Body |> Set.filter (fun id -> not (localIds.Contains id) && not (Map.containsKey id funcs))
         let mapKernelId = match p.Kernel with IRVar (kid, _) -> kid | _ -> -1
-        if not foreign.IsEmpty then Error "the callee body reads a name it does not bind (a module value or a capture)"
+        do! require foreign.IsEmpty "the callee body reads a name it does not bind (a module value or a capture)"
         // a capturing callable named outside the map kernel (a lambda
         // applied in a scalar let) would carry its captures of the
         // callee's names into the caller unremapped (Codex review)
-        elif collectVarRefsIR c.Body
-             |> Set.exists (fun id -> id <> mapKernelId && Map.containsKey id funcs && not funcs.[id].Captures.IsEmpty) then
-            Error "the callee body names a capturing callable outside its map kernel"
-        else
-        let scalarTy (e: IRExpr) = try (Blade.IRTotality.scalarElem (typeOf e)).IsSome with _ -> false
-        let rec letProblem (bound: Set<IRId>) (ls: (IRId * IRExpr) list) =
-            match ls with
-            | [] -> None
-            | (id, v) :: rest ->
-                if not (scalarTy v) then
-                    Some $"callee let `__v{id}` is not a scalar (an inline that would allocate anything but scalars declines) -- gap G69: the inlined storage would need its release at an IR-level return-boundary event that every pass and both lanes honour, and IRReleasePools' lifetime is not audited for this inline (the boundary let can be deleted by a join rewrite, merged by CSE, reused by pool reuse); left for the plan's scope model A"
-                else
-                match Blade.IRTotality.walk resolve (fun _ -> None) deferredW Map.empty Map.empty bound Set.empty (Set.singleton c.Id) v with
-                | Error why -> Some $"callee let `__v{id}` is not proved total ({why})"
-                | Ok _ -> letProblem (bound.Add id) rest
-        match letProblem pset lets0 with
-        | Some why -> Error why
-        | None ->
-        match resolve p.Kernel with
-        | None -> Error "the callee's map kernel does not resolve to a callable"
-        | Some pkc ->
-        if not (tilePlainInfo p) then
-            Error "the callee's map is not a plain dense map or co-iteration (structured storage, symmetry, or a non-scalar kernel)"
-        elif not (tilePlainKernel pkc p.Arrays.Length) then
-            Error "the callee's map kernel declares symmetry, a parallel strategy or arity polymorphism"
-        elif not (p.Arrays |> List.forall (function IRVar (id, _) -> pset.Contains id | IRRange _ -> true | _ -> false)) then
-            Error "an operand of the callee's map is not one of its parameters or a range"
-        elif not (embeddedExtentExprs (IRApplyCombinator p)
-                  |> List.forall (fun x -> plainExtent x && Set.isEmpty (Set.intersect (collectVarRefsIR x) localIds))) then
-            Error "an extent of the callee's map is not a literal or a plain extent free of its parameters (a shape the specializer did not bake, or one that could fail where the consumer runs)"
-        else
-        match Blade.IRTotality.auditApply resolve (fun _ -> None) deferredW p with
-        | Error why -> Error $"the callee's map kernel is not proved total ({why})"
-        | Ok () ->
-        if p.Arrays.Length > 1
-             && (let exts = p.ArrayTypes |> List.map staticExtents
-                 exts |> List.exists (List.exists Option.isNone) || (exts |> List.distinct |> List.length) > 1) then
-            Error "a co-iteration map over run-time or unequal extents (its agreement check would move to the consumer)"
-        elif not (sameLayout c.RetType p.OutputType) then
-            Error "the callee's declared return type is not the layout its map produces"
-        else
+        do! require (not (collectVarRefsIR c.Body
+                          |> Set.exists (fun id -> id <> mapKernelId && Map.containsKey id funcs && not funcs.[id].Captures.IsEmpty))) "the callee body names a capturing callable outside its map kernel"
+        do! noProblem (ecLetProblem resolve deferredW c pset lets0)
+        let! pkc = ecMapKernel resolve p
+        do! require (tilePlainInfo p) "the callee's map is not a plain dense map or co-iteration (structured storage, symmetry, or a non-scalar kernel)"
+        do! require (tilePlainKernel pkc p.Arrays.Length) "the callee's map kernel declares symmetry, a parallel strategy or arity polymorphism"
+        do! require (p.Arrays |> List.forall (function IRVar (id, _) -> pset.Contains id | IRRange _ -> true | _ -> false)) "an operand of the callee's map is not one of its parameters or a range"
+        do! require (embeddedExtentExprs (IRApplyCombinator p)
+                     |> List.forall (fun x -> plainExtent x && Set.isEmpty (Set.intersect (collectVarRefsIR x) localIds))) "an extent of the callee's map is not a literal or a plain extent free of its parameters (a shape the specializer did not bake, or one that could fail where the consumer runs)"
+        do! ecMapTotal resolve deferredW p
+        do! require (not (p.Arrays.Length > 1
+                          && (let exts = p.ArrayTypes |> List.map staticExtents
+                              exts |> List.exists (List.exists Option.isNone) || (exts |> List.distinct |> List.length) > 1))) "a co-iteration map over run-time or unequal extents (its agreement check would move to the consumer)"
+        do! require (sameLayout c.RetType p.OutputType) "the callee's declared return type is not the layout its map produces"
         let kernelRefs = collectVarRefsIR pkc.Body
         // a FOREIGN callee's body and kernel may name no other callable of
         // a module but the caller's own (a cross-module reference from the
@@ -390,15 +428,10 @@ let private ecJudge (ctx: EcContext) (callerRepro: bool) (c: IRCallable) (args: 
             Set.unionMany [ pkc.Params |> List.map _.VarId |> Set.ofList
                             binderIds pkc.Body
                             pkc.Captures |> List.map _.Id |> Set.ofList ]
-        if foreignNamed.IsSome then
-            Error $"the callee is defined in another module and its body or map kernel names another callable (`{funcs.[foreignNamed.Value].SourceName}`) of a module other than the caller's (a cross-module reference from the inlined copy is not audited in v1)"
-        elif kernelRefs |> Set.exists (fun id -> id <> pkc.Id && Map.containsKey id funcs && not funcs.[id].Captures.IsEmpty) then
-            Error "the callee's map kernel names a capturing callable"
-        elif pkc.Captures |> List.exists (fun cap -> not (localIds.Contains cap.Id)) then
-            Error "the callee's map kernel captures a value the callee does not bind"
-        elif kernelRefs |> Set.exists (fun id -> not (kAllowed.Contains id) && not (Map.containsKey id funcs)) then
-            Error "the callee's map kernel reads a name it neither binds nor captures"
-        else
+        do! ecForeignNamesOwn funcs foreignNamed
+        do! require (not (kernelRefs |> Set.exists (fun id -> id <> pkc.Id && Map.containsKey id funcs && not funcs.[id].Captures.IsEmpty))) "the callee's map kernel names a capturing callable"
+        do! require (not (pkc.Captures |> List.exists (fun cap -> not (localIds.Contains cap.Id)))) "the callee's map kernel captures a value the callee does not bind"
+        do! require (not (kernelRefs |> Set.exists (fun id -> not (kAllowed.Contains id) && not (Map.containsKey id funcs)))) "the callee's map kernel reads a name it neither binds nor captures"
         // ---- the joint lowering ----------------------------------------
         let argOf = List.zip c.Params args |> List.map (fun (pp, a) -> (pp.VarId, a)) |> Map.ofList
         let fresh = binders |> Seq.map (fun id -> (id, builder.FreshId())) |> Map.ofSeq
@@ -460,8 +493,7 @@ let private ecJudge (ctx: EcContext) (callerRepro: bool) (c: IRCallable) (args: 
             @ (if foreignCallee then
                    [ $"`{c.SourceName}` is defined in ANOTHER module: inlined under fresh ids into this one; its body and map kernel read only its parameters, its own lets and literals (no module value, so no qualified name, export contract or module-initialization order is involved), and no module passes it as a value (the program-wide census); its own module keeps its code and ABI" ]
                else [])
-        Ok (lets', p2, pkc, clone, ev)
-    | _ -> Error "the callee's body is not a scalar let spine ending in one `|> compute` map"
+        return (lets', p2, pkc, clone, ev) }
 
 let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul: IRModule) : IRModule * ComputeElisionPending list =
     if modul.Functions |> List.exists _.IsCudaKernel then (modul, []) else
@@ -711,26 +743,25 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
                         let between = [ for j in i + 1 .. (match at with Some j -> j - 1 | None -> lets.Length - 1) -> lets.[j] ]
                         let total = refsOf xid regionRoot.Value
                         let readerProblem =
-                            if Set.contains xid captured then Some $"`{xn}` (the call's result) is captured by a kernel or closure"
-                            // (an assignable body let is in MutableArrayLets by
-                            // default; what proves a write is an assignment
-                            // rooted at x -- an element write included -- and
-                            // passing x to a `mut` parameter is a second reader)
-                            elif assigned.Contains xid then Some $"`{xn}` (the call's result) is assigned"
-                            elif embeddedExtentExprs regionRoot.Value |> List.exists (fun x -> refsOf xid x > 0) then
-                                Some $"`{xn}` (the call's result) is read by an extent expression a type carries"
-                            // (a map's Loop repeats its operands: the reader's
-                            // references are all of x's, its consumer shape one slot)
-                            elif total <> refsOf xid sv then
-                                Some $"`{xn}` (the call's result) has more than one reader ({total} references; a single consumer is required)"
-                            else
-                            // the arguments' snapshot: nothing between the let
-                            // and its reader may write or touch a provider
-                            between |> List.tryPick (fun (bid, bv) ->
-                                let payload = payloadOf bid bv
-                                if intervalHasProviderEffect modul bid || mayWrite payload || (embeddedExtentExprs payload |> List.exists mayWrite) then
-                                    Some "an intervening statement may write between the call's let and its reader (the arguments' snapshot would move past the write)"
-                                else None)
+                            admission {
+                                do! ecResultNotCaptured (Set.contains xid captured) xn
+                                // (an assignable body let is in MutableArrayLets by
+                                // default; what proves a write is an assignment
+                                // rooted at x -- an element write included -- and
+                                // passing x to a `mut` parameter is a second reader)
+                                do! ecResultNotAssigned (assigned.Contains xid) xn
+                                do! ecResultNotInExtents (embeddedExtentExprs regionRoot.Value |> List.exists (fun x -> refsOf xid x > 0)) xn
+                                // (a map's Loop repeats its operands: the reader's
+                                // references are all of x's, its consumer shape one slot)
+                                do! ecResultOneReader total (refsOf xid sv) xn
+                                // the arguments' snapshot: nothing between the let
+                                // and its reader may write or touch a provider
+                                do! noProblem (between |> List.tryPick (fun (bid, bv) ->
+                                    let payload = payloadOf bid bv
+                                    if intervalHasProviderEffect modul bid || mayWrite payload || (embeddedExtentExprs payload |> List.exists mayWrite) then
+                                        Some "an intervening statement may write between the call's let and its reader (the arguments' snapshot would move past the write)"
+                                    else None)) }
+                            |> declineOf
                         match readerProblem with
                         | Some why -> recordCallElision subj (Blade.Effects.Declined why) []
                         | None ->

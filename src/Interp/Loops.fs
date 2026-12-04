@@ -468,6 +468,7 @@ and private forceKernelDeferredCaptures (st: InterpState) (env: Env) (anyDeferre
                     // it used to be forced only by an extent read inside the
                     // kernel, which no longer evaluates (G218, loops/694)
                     | VDeferred (IRTupleProj (inner, k, _), denv) ->
+                        // WALKER: spine -- follows a captured tuple projection's alias chain to its member; default false = "not a map root", safe because forceKernelDeferredCaptures (anyDeferred=false) then leaves it to be forced at its first read, mirroring the compiled isMap filter
                         let rec memberOf (seenT: Set<IRId>) (e: IRExpr) (tenv: Env) =
                             match e with
                             | IRVar (tid, _) when not (seenT.Contains tid) ->
@@ -527,6 +528,7 @@ and private forceArmCaptures (st: InterpState) (env: Env) (info: ApplyInfo) : un
 // Threads the env so a var bound to a VDeferred with its OWN captured env
 // resolves that env's captures correctly.
 // ----------------------------------------------------------------------------
+// WALKER: spine -- peels compute / `<$>` / deferred vars / guard / `@>>` (resolveComputation twin); default (expr, wrappers, env) = "this is the base", safe because forceExpr then dispatches on the base and refuses an unknown one
 and private resolveComp (st: InterpState) (env: Env) (expr: IRExpr) (wrappers: IRExpr list) : IRExpr * IRExpr list * Env =
     match expr with
     | IRVar (id, _) ->
@@ -553,6 +555,7 @@ and private resolveComp (st: InterpState) (env: Env) (expr: IRExpr) (wrappers: I
 /// A `<$>` stage as the stages it applies, innermost first: a composition
 /// `f >> g` is f then g, inline or bound to a name, nested to any depth; any
 /// other stage is itself.
+// WALKER: spine -- expands a `>>` composition (inline or named) into its stages; default [f] = "a single stage", safe because applyWrappersToValue / resolveComp then resolve it via resolveUnaryKernel, which refuses an unresolvable kernel
 and private expandStageIn (env: Env) (seen: Set<IRId>) (f: IRExpr) : IRExpr list =
     match f with
     | IRCompose (a, b) -> expandStageIn env seen a @ expandStageIn env seen b
@@ -567,6 +570,7 @@ and private expandStageIn (env: Env) (seen: Set<IRId>) (f: IRExpr) : IRExpr list
 
 /// Mirror resolveComputation's IRComposeMeth kernel extraction (7509): reach the
 /// right operand's inline kernel through deferred vars / functor-map composition.
+// WALKER: spine -- follows deferred vars / `<$>` to the `@>>` right operand's kernel; default None = "no inline kernel", safe because resolveComp keeps the IRComposeMeth whole and forceComposeMeth raises InterpUnsupported
 and private extractInlinableKernel (st: InterpState) (env: Env) (e: IRExpr) : IRExpr option =
     match e with
     | IRVar (id, _) ->
@@ -592,6 +596,7 @@ and private extractInlinableKernel (st: InterpState) (env: Env) (e: IRExpr) : IR
 /// result's element type (stageResultElem).
 and private applyWrappersToValue (st: InterpState) (env: Env) (staticElem: IRType option) (wrappers: IRExpr list) (v: Value) : Value =
     if List.isEmpty wrappers then v else
+    // WALKER: spine -- splits IRCompose(k, f) into f.k; default resolveUnaryKernel w = "a single kernel", safe because applyWrappersToValue then runs it, and resolveUnaryKernel refuses an unresolvable one
     let rec wrapperFn (w: IRExpr) : (Value -> Value) =
         match w with
         | IRCompose (k, f) -> let kf = wrapperFn k in let ff = wrapperFn f in (fun x -> ff (kf x))
@@ -648,6 +653,7 @@ and private stageResultElem (staticElem: IRType option) (wrappers: IRExpr list) 
     match staticElem with
     | Some s when isScalarType s -> s
     | _ ->
+    // WALKER: spine -- follows IRCompose to the last stage's declared scalar return; default typeOf/resolveKernel or None = "unknown", safe because stageResultElem then falls back to the first cell's kind, then the input's element type
     let rec declaredRet (w: IRExpr) : IRType option =
         match w with
         | IRCompose (_, f) -> declaredRet f
@@ -957,6 +963,7 @@ and private forceBind (st: InterpState) (env: Env) (comp: IRExpr) (cont: IRExpr)
         forceExpr st benv (wrappers |> List.fold (fun acc w -> IRFunctorMap (w, acc)) lInfo.Body)
     | _ -> raise (InterpUnsupported "bind continuation does not resolve to a callable")
 
+// WALKER: spine -- follows deferred vars to a bind continuation; default e = "end of chain", safe because forceBind then needs resolveCallable to succeed, else raises InterpUnsupported
 and private resolveContRef (st: InterpState) (env: Env) (e: IRExpr) : IRExpr =
     match e with
     | IRVar (id, _) ->
@@ -1012,7 +1019,9 @@ and private forceComposeMeth (st: InterpState) (env: Env) (left: IRExpr) (right:
 // `out[i] = wrapAll(k2(k1(A[i])))`, folding left-to-right like
 // applyFunctorWrappers.
 // ----------------------------------------------------------------------------
+// WALKER: evaluator -- evaluates `>>@` compose-apply; its defaults raise InterpUnsupported or keep the flowing element type, safe because unknown shapes then are refused
 and private materializeComposeApply (st: InterpState) (env: Env) (cinfo: ComposeApplyInfo) (wrappers: IRExpr list) : Value =
+    // WALKER: spine -- follows deferred vars / let-bound loop objects to the composition; default (e, en) = "end of chain", safe because materializeComposeApply then requires IRComposeObj, else raises InterpUnsupported
     let rec resolveDef (e: IRExpr) (en: Env) : IRExpr * Env =
         match e with
         | IRVar (id, _) ->
@@ -1038,12 +1047,14 @@ and private materializeComposeApply (st: InterpState) (env: Env) (cinfo: Compose
         // A wrapper is a unary transform; an extracted IRCompose(k,f) means
         // f.k (applyValue's compose convention). Fold all wrappers innermost-
         // first onto stage 2's result.
+        // WALKER: spine -- splits IRCompose(k, f) into f.k; default resolveUnaryKernel w = "a single kernel", safe because materializeComposeApply then runs it, and resolveUnaryKernel refuses an unresolvable one
         let rec wrapperFn (w: IRExpr) : (Value -> Value) =
             match w with
             | IRCompose (k, f) -> let kf = wrapperFn k in let ff = wrapperFn f in (fun v -> ff (kf v))
             | _ -> resolveUnaryKernel st cenv w
         let wrapAll = wrappers |> List.fold (fun acc w -> let wf = wrapperFn w in (fun v -> wf (acc v))) id
         // the kernels a wrapper runs (an extracted IRCompose (k, f) runs both)
+        // WALKER: spine -- lists the kernels a wrapper runs (IRCompose leaves, exactly the ones wrapperFn runs); default [w] = "one kernel", safe because forceKernelDeferredCaptures then forces that kernel's captures as a unit
         let rec wrapperLeaves (w: IRExpr) : IRExpr list =
             match w with
             | IRCompose (k, f) -> wrapperLeaves k @ wrapperLeaves f
@@ -1174,6 +1185,7 @@ and private materializeComposeApply (st: InterpState) (env: Env) (cinfo: Compose
 /// array -- the value-space twin of forceDeferredArrayInput. A bare virtual
 /// source fed directly to an eager op is not in the corpus (CodeGen's eager ops
 /// index a materialized `.extents[0]`), so it gates.
+// WALKER: evaluator -- forces an eager-op input to a stored array; default raises InterpUnsupported = "bare virtual source", safe because every eager-op caller then is refused (skip), never a wrong value
 and private forceInputArray (st: InterpState) (env: Env) (arrExpr: IRExpr) : BladeArray =
     match resolveArraySource st env arrExpr with
     | SReal a -> a
@@ -1569,6 +1581,7 @@ and private wreathArgValue (arr: BladeArray) (innerLevels: (int * bool) list)
     else
         A.readCompact arr (subKey |> List.map int64)
 
+// WALKER: evaluator -- evaluates an OrbIdx wreath apply; every default raises InterpUnsupported = "not interpreted", safe because test interp then skips the program
 and private materializeWreathApply
         (st: InterpState) (env: Env) (info0: ApplyInfo) (wrappers: IRExpr list)
         (tie: WreathTie) : Value =
@@ -2703,6 +2716,7 @@ let private resolveFusedArraySource (st: InterpState) (env: Env) (arr: IRExpr) :
                   // entry carries the copied apply -- so neither the alias
                   // nor the root is forced under its own name; the operand
                   // reads this private value
+                  // WALKER: spine -- follows a deferred alias chain to its root map (G266); default (e, eEnv, chain) = "root reached", safe because resolveFusedArraySource then forces that root privately and refuses a non-array
                   let rec rootOf (seen: Set<IRId>) (chain: IRId list) (e: IRExpr) (eEnv: Env) =
                       match e with
                       | IRVar (rid, _) when not (seen.Contains rid) && not (st.PrivateOperandVals.ContainsKey rid) ->
@@ -2765,6 +2779,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
     // IRLet arm does -- the combinator underneath then resolves its operand by
     // id -- and fold over that. Only ever turns an InterpUnsupported into a
     // value: an IRLet-wrapped computation had no other outcome here.
+    // WALKER: spine -- binds a hoisted let chain around a fold's computation; default e = "the computation", safe because forceReduceComputeBody then dispatches on it and refuses an unknown leaf
     let rec peelCompLets e =
         match e with
         | IRLet (id, value, body) ->
@@ -2783,10 +2798,12 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
           | Some cell when cell.V.IsVDeferred -> force st env (Core.evalExpr st env comp) |> ignore
           | _ -> ())
      | _ -> ())
+    // WALKER: spine -- follows deferred vars to their expression; default e = "end of chain", safe because collect / assemble / collectIds then treat it as one leaf
     let rec resolveDeferred e =
         match e with
         | IRVar (id, _) -> (match envTryFind env id with Some cell -> (match cell.V with VDeferred (e2, _) -> resolveDeferred e2 | _ -> e) | None -> e)
         | _ -> e
+    // WALKER: spine -- flattens a `<&!>` fusion tree into leaves; default [other] = "one leaf", safe because forceReduceComputeBody then admits only apply leaves and refuses others
     let rec collect e =
         match resolveDeferred e with
         | IRFusion (l, r) -> collect l @ collect r
@@ -2990,12 +3007,14 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
     // Reynolds, closed-form domains) and every slot share is read cell by cell
     // at the nest coordinates (one element per level, its own dimension);
     // anything else keeps the per-leg nests and the probe.
+    // WALKER: evaluator -- one shared nest for a join with shared operands; every admission default is None = "not admitted", safe because the caller then keeps the per-leg nests and the failure-order probe
     and jointTraversal () : Value list option =
         if not isJoinEncoding then None else
         let shares = shareOrderIds ()
         if shares.IsEmpty then None else
         let shareIds = shares |> List.map fst |> Set.ofList
         let leafIdOf =
+            // WALKER: spine -- fusion-tree leaf ids; default Some id for a var leaf else None = "no share", safe because jointTraversal then folds that leg on its own nest (a length mismatch disables all shares)
             let rec collectIds e =
                 match resolveDeferred e with
                 | IRFusion (l, r) -> collectIds l @ collectIds r
@@ -3128,6 +3147,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
         Some (List.ofArray accs)
     and shareOrderIds () : (IRId * ApplyInfo) list =
         if not isJoinEncoding then [] else
+        // WALKER: spine -- fusion-tree leaf ids; default Some id for a var leaf else None = "no share", safe because shareOrderIds then names no share for that leg and jointTraversal declines
         let rec collectIds e =
             match resolveDeferred e with
             | IRFusion (l, r) -> collectIds l @ collectIds r
@@ -3367,6 +3387,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
         // Reassemble the accumulators into the TREE shape (accVals is the
         // in-order leaf list, so consuming it left-to-right while walking the
         // fusion tree reproduces the type's nesting exactly).
+        // WALKER: evaluator -- rebuilds the fusion tree's tuple shape from the leaf accumulators; default takes one accumulator or raises InterpUnsupported on a shape mismatch, safe because collect used the same tree
         let rec assemble (e: IRExpr) (accs: Value list) : Value * Value list =
             match resolveDeferred e with
             | IRFusion (l, r) ->

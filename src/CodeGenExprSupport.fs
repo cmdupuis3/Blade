@@ -22,17 +22,8 @@ open Blade.CodeGenState
 // reinterpret with no casts). The gate below lets kernel BODIES emit thrust
 // vocabulary while host rendering is unaffected.
 
-/// AsyncLocal dialect gate (mirrors the other per-flow emission cells).
-let internal cudaDeviceDialectStorage =
-    System.Threading.AsyncLocal<bool ref>()
-
-let internal cudaDeviceDialectCell () : bool ref =
-    let v = cudaDeviceDialectStorage.Value
-    if isNull (box v) then
-        let fresh = ref false
-        cudaDeviceDialectStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Scope.CudaDeviceDialect` (CppEmission, CodeGenState.fs).
+let internal cudaDeviceDialectCell () : bool ref = (emission ()).Scope.CudaDeviceDialect
 
 /// Whether device-dialect (thrust) complex rendering is active.
 let inCudaDeviceDialect () : bool = (cudaDeviceDialectCell ()).Value
@@ -82,7 +73,7 @@ let inferElemTypeStrict (ctx: CodeGenContext) (ind: string) (expr: IRExpr) (opNa
 
 
 /// Variant of inferElemTypeStrict for ctx-less callers (e.g. inside
-/// `exprToCpp`). On failure, records a warning into the AsyncLocal
+/// `exprToCpp`). On failure, records a warning into the ambient
 /// exprWarnings collector and returns the sentinel `BLADE_UNRESOLVED_INLINE_ELEM_TYPE`
 /// (not a valid C++ identifier fragment in context) so a regression surfaces
 /// as a precise g++ "unknown type name" error rather than a silent `double`.
@@ -301,26 +292,23 @@ let i64SplitReachOf (modul: IRModule) : Set<IRId> =
     roots |> List.iter visit
     Set.ofSeq seen
 
-let private i64SplitReachStorage = System.Threading.AsyncLocal<Set<IRId>>()
-let private i64SplitScopeStorage = System.Threading.AsyncLocal<bool>()
-
 /// Install the module's split set (i64SplitReachOf); emission entry points
 /// call it once, before any body is rendered.
-let setI64SplitReach (ids: Set<IRId>) : unit = i64SplitReachStorage.Value <- ids
+let setI64SplitReach (ids: Set<IRId>) : unit = (emission ()).Facts.I64SplitReach <- ids
 
 /// Does this callable's body take the split?
 let i64SplitReaches (id: IRId) : bool =
-    let s = i64SplitReachStorage.Value
-    not (isNull (box s)) && Set.contains id s
+    Set.contains id (emission ()).Facts.I64SplitReach
 
 /// Is the code being rendered right now in split scope?
-let i64SplitInScope () : bool = i64SplitScopeStorage.Value
+let i64SplitInScope () : bool = (emission ()).Scope.I64SplitScope
 
 /// Render `f` with the split scope set to `on`, restoring it after.
 let withI64SplitScope (on: bool) (f: unit -> 'a) : 'a =
-    let saved = i64SplitScopeStorage.Value
-    i64SplitScopeStorage.Value <- on
-    try f () finally i64SplitScopeStorage.Value <- saved
+    let scope = (emission ()).Scope
+    let saved = scope.I64SplitScope
+    scope.I64SplitScope <- on
+    try f () finally scope.I64SplitScope <- saved
 
 /// Render a function-call unary op, choosing the spelling by operand type and
 /// active dialect. Host rendering is unaryOpToCpp verbatim. In the CUDA device
@@ -664,21 +652,8 @@ let isFreeableDenseArrayType (at: IRArrayType) : bool =
 
 // Copy-in-place mut cell (analysis lives with the deallocation block further down)
 
-let internal copyInPlaceMutsStorage =
-    System.Threading.AsyncLocal<Map<IRId, int> ref>()
-
-/// Module-level mut array bindings whose whole-array reassignments compile to a
-/// copy-into-place, mapped to the STATIC element count of the shared pool.
-/// Filled by `computeCopyInPlaceMuts` (below, where the freshness helpers live);
-/// read here so `exprToCppCore`'s IRAssign arm can consult it. AsyncLocal for the
-/// same per-parallel-test-task isolation as exprWarningsCell.
-let copyInPlaceMutsCell () : Map<IRId, int> ref =
-    let v = copyInPlaceMutsStorage.Value
-    if isNull (box v) then
-        let fresh = ref Map.empty
-        copyInPlaceMutsStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Facts.CopyInPlaceMuts` (CppEmission, CodeGenState.fs).
+let copyInPlaceMutsCell () : Map<IRId, int> ref = (emission ()).Facts.CopyInPlaceMuts
 
 /// The single decision point shared by the two IRAssign emission arms and
 /// computeScopeEscapes: does THIS assign compile to a copy-into-place?
@@ -700,23 +675,10 @@ let copyInPlaceAssign (target: IRExpr) (value: IRExpr) : (IRId * IRId * int) opt
 /// an OWNED array binding frees T's previous pool before T takes R's (the
 /// analysis below); `0`/`off` = the plain wrapper move, which drops T's
 /// previous pool on the floor (the pre-G92 emission, for A/B). Read per call.
-let ownedMoveEnabled () : bool = Blade.Toolchain.envFlag "BLADE_OWNED_MOVE" true
+let ownedMoveEnabled () : bool = Blade.Toolchain.envFlag Blade.Knobs.ownedMove true
 
-let internal ownedMoveAssignsStorage =
-    System.Threading.AsyncLocal<Map<IRId, IRId> ref>()
-
-/// The admitted owned moves, `R -> T`: the assignment `T = R` (R a single-use
-/// fresh pool, T an owned dense pool no other name can hold) frees T's
-/// previous pool and hands T R's. Filled by `computeOwnedMoveAssigns`; read
-/// by computeScopeEscapes (R is spared from its scope's frees, T is not
-/// pinned) and by the two statement-position IRAssign emitters.
-let ownedMoveAssignsCell () : Map<IRId, IRId> ref =
-    let v = ownedMoveAssignsStorage.Value
-    if isNull (box v) then
-        let fresh = ref Map.empty
-        ownedMoveAssignsStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Facts.OwnedMoveAssigns` (CppEmission, CodeGenState.fs).
+let ownedMoveAssignsCell () : Map<IRId, IRId> ref = (emission ()).Facts.OwnedMoveAssigns
 
 /// The single decision point for an owned move: Some (T, R) when THIS
 /// assign is an admitted one. A copy-into-place assign never is (that
@@ -728,12 +690,6 @@ let ownedMoveAssign (target: IRExpr) (value: IRExpr) : (IRId * IRId) option =
         | Some t when t = tid -> Some (tid, rid)
         | _ -> None
     | _ -> None
-
-/// The statement text of an admitted owned move, `T = R` -> `deallocate(T);
-/// T = R` (no trailing `;`), given T's and R's emitted names. Installed per
-/// program by CodeGen (it reads the allocation frames, which live in
-/// CodeGenLoopNest, compiled after this file): `CodeGenLoopNest.renderOwnedMove`.
-let mutable ownedMoveRenderer : string -> string -> bool -> string = fun t r _ -> $"{t} = {r}"
 
 /// Is an owned-move target's type (as THIS emission sees it: a shape clone's
 /// own) of LITERAL extents only? Then every extents table of its pools is a
@@ -948,16 +904,8 @@ let captureForwardName (names: Map<IRId, string>) (c: CaptureInfo) : string =
 // in every function body plus module-level group_by bindings. HM
 // specialization preserves body let ids (only param VarIds are remapped), so
 // one fact set serves the original, the spec, and every lambda clone.
-let internal groupedCaptureFactsStorage =
-    System.Threading.AsyncLocal<Map<IRId, IRId> ref>()
-
-let groupedCaptureFactsCell () : Map<IRId, IRId> ref =
-    let v = groupedCaptureFactsStorage.Value
-    if isNull (box v) then
-        let fresh = ref Map.empty
-        groupedCaptureFactsStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Facts.GroupedCaptureFacts` (CppEmission, CodeGenState.fs).
+let groupedCaptureFactsCell () : Map<IRId, IRId> ref = (emission ()).Facts.GroupedCaptureFacts
 
 let groupedCaptureGkOf (c: CaptureInfo) : IRId option =
     Map.tryFind c.Id (groupedCaptureFactsCell ()).Value
@@ -1160,55 +1108,18 @@ let computeExtentsOnlyGroupBys (modul: IRModule) : Set<IRId> =
     // binding has no use to classify, not an unclassifiable one.)
     Set.ofSeq groupByIds - Set.ofSeq bad
 
-let internal extentsOnlyGroupBysStorage =
-    System.Threading.AsyncLocal<Set<IRId> ref>()
+/// The emission state's `Facts.ExtentsOnlyGroupBys` (CppEmission, CodeGenState.fs).
+let extentsOnlyGroupBysCell () : Set<IRId> ref = (emission ()).Facts.ExtentsOnlyGroupBys
 
-let extentsOnlyGroupBysCell () : Set<IRId> ref =
-    let v = extentsOnlyGroupBysStorage.Value
-    if isNull (box v) then
-        let fresh = ref Set.empty
-        extentsOnlyGroupBysStorage.Value <- fresh
-        fresh
-    else v
-
-/// GROUPED BINDINGS: binding id -> (emitted C++ name, grouping stem) for every
-/// binding whose value is a group_by result -- the group_by itself, and an
-/// alias of one (genVarAliasBinding). A grouped array's row LENGTHS live in
-/// the grouping (`<gk>__offsets`), not in the value (whose inner extent is the
-/// ragged placeholder 0), so the printer needs the grouping to print the rows;
-/// it reads this map because genPrintStatements runs after body generation
-/// and has no codegen context. Reset per assembly, like forcedDeferredIdsCell.
-let internal groupedBindingsStorage =
-    System.Threading.AsyncLocal<Map<IRId, string * string> ref>()
-
-let groupedBindingsCell () : Map<IRId, string * string> ref =
-    let v = groupedBindingsStorage.Value
-    if isNull (box v) then
-        let fresh = ref Map.empty
-        groupedBindingsStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Tables.GroupedBindings` (CppEmission, CodeGenState.fs).
+let groupedBindingsCell () : Map<IRId, string * string> ref = (emission ()).Tables.GroupedBindings
 
 let noteGroupedBinding (id: IRId) (cppName: string) (gkName: string) : unit =
     let cell = groupedBindingsCell ()
     cell.Value <- Map.add id (cppName, gkName) cell.Value
 
-/// G90 (group-rowmap v1): the per-group ROW MAPS the ragged peel emitted as a
-/// grouped value (C++ name -> the grouping's C++ name). tryRaggedPeel returns
-/// code only, so the binding sites that own the codegen context read this to
-/// register the result in ctx.GroupedArrays (and noteGroupedBinding) exactly as
-/// a group_by binding registers itself: a peel, a print, an ungroup of the map
-/// then resolve its row lengths through the SAME grouping. Reset per assembly.
-let internal groupRowMapsStorage =
-    System.Threading.AsyncLocal<Map<string, string> ref>()
-
-let groupRowMapsCell () : Map<string, string> ref =
-    let v = groupRowMapsStorage.Value
-    if isNull (box v) then
-        let fresh = ref Map.empty
-        groupRowMapsStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Tables.GroupRowMaps` (CppEmission, CodeGenState.fs).
+let groupRowMapsCell () : Map<string, string> ref = (emission ()).Tables.GroupRowMaps
 
 let noteGroupRowMap (cppName: string) (gkName: string) : unit =
     let cell = groupRowMapsCell ()
@@ -1257,34 +1168,11 @@ let tryGroupRowMap (cppName: string) : string option =
 // The consumer-local `__wrap_<id>` closures (genCallableWrapper) keep `[&]`
 // unconditionally: they are generated by a loop emitter, named by nothing but
 // that emitter, and dead before the statement that declared them ends.
-let internal reboundVarIdsStorage =
-    System.Threading.AsyncLocal<Set<IRId> ref>()
+/// The emission state's `Facts.ReboundVarIds` (CppEmission, CodeGenState.fs).
+let reboundVarIdsCell () : Set<IRId> ref = (emission ()).Facts.ReboundVarIds
 
-let reboundVarIdsCell () : Set<IRId> ref =
-    let v = reboundVarIdsStorage.Value
-    if isNull (box v) then
-        let fresh = ref Set.empty
-        reboundVarIdsStorage.Value <- fresh
-        fresh
-    else v
-
-/// The PARAMETER ids of the program's source functions (lifted kernel lambdas
-/// excluded: their parameters are cells of the operands they peel). Shape
-/// monomorphization copies one argument's literal extent onto another
-/// parameter, so a parameter's literal extent is not a statement about the
-/// runtime array (the co-iteration guards compare such operands at run time;
-/// prodsum's guard reads this set -- the wave-end review of G249). Installed
-/// by CodeGen's program entries beside reboundVarIds.
-let internal functionParamIdsStorage =
-    System.Threading.AsyncLocal<Set<IRId> ref>()
-
-let functionParamIdsCell () : Set<IRId> ref =
-    let v = functionParamIdsStorage.Value
-    if isNull (box v) then
-        let fresh = ref Set.empty
-        functionParamIdsStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Facts.FunctionParamIds` (CppEmission, CodeGenState.fs).
+let functionParamIdsCell () : Set<IRId> ref = (emission ()).Facts.FunctionParamIds
 
 let computeFunctionParamIds (modul: IRModule) : Set<IRId> =
     modul.Functions
@@ -1375,69 +1263,15 @@ let genCallableWrapper (names: Map<IRId, string>) (suffix: string) (callable: IR
         [$$"""auto {{wrapperName}} = [&]({{paramSig}}) { return {{safeName}}({{allArgs}}); };"""]
     (code, wrapperName)
 
-/// Whether a callee's return value is a pool the CALLER owns. `FreshPool` means
-/// every return hands back storage this call allocated; `NotFresh` means it may
-/// alias a parameter, a capture, or a view, so freeing it at the call site would
-/// free storage the callee's caller still uses. Absent from the facts map reads
-/// as `NotFresh` -- unproven means leaked, never freed.
-///
-/// Declared HERE, ahead of the loop emitters, rather than beside its classifier
-/// (`computeFreshReturnFacts`, further down): stage S3's array-valued kernel
-/// return frees the row the callee handed back, once per outer cell, and that
-/// free is only sound for a `FreshPool` callee. The classifier still lives with
-/// the rest of the deterministic-deallocation block; only the fact TYPE, its
-/// cell and the lookup moved up.
-type FreshReturn =
-    | NotFresh
-    | FreshPool
+/// The emission state's `Facts.FreshReturnFacts` (CppEmission, CodeGenState.fs).
+let freshReturnFactsCell () : Map<IRId, FreshReturn> ref = (emission ()).Facts.FreshReturnFacts
 
-/// Per-module fresh-return facts, installed by genModule / genModuleSplit after
-/// the callables table (freshReturnOf resolves through it). AsyncLocal for the
-/// same per-parallel-test-task isolation as exprWarningsCell.
-let internal freshReturnFactsStorage =
-    System.Threading.AsyncLocal<Map<IRId, FreshReturn> ref>()
-
-let freshReturnFactsCell () : Map<IRId, FreshReturn> ref =
-    let v = freshReturnFactsStorage.Value
-    if isNull (box v) then
-        let fresh = ref Map.empty
-        freshReturnFactsStorage.Value <- fresh
-        fresh
-    else v
-
-/// G283: a grouping's SOURCE ROW COUNT when it is a literal the emitter can
-/// trust (group_keys over a non-parameter array of literal extent, a
-/// structural `segments` / `files` grouping), by the grouping binding's id.
-/// group_by compares its values' extent with the grouping's `__nsrc` before
-/// the gather (BL8011); two equal literals fold that comparison away. Reset
-/// per assembly.
-let internal groupingStaticRowsStorage =
-    System.Threading.AsyncLocal<Map<IRId, int64> ref>()
-
-let groupingStaticRowsCell () : Map<IRId, int64> ref =
-    let v = groupingStaticRowsStorage.Value
-    if isNull (box v) then
-        let fresh = ref Map.empty
-        groupingStaticRowsStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Tables.GroupingStaticRows` (CppEmission, CodeGenState.fs).
+let groupingStaticRowsCell () : Map<IRId, int64> ref = (emission ()).Tables.GroupingStaticRows
 
 let noteGroupingStaticRows (id: IRId) (n: int64) : unit =
     let cell = groupingStaticRowsCell ()
     cell.Value <- Map.add id n cell.Value
-
-/// This file's per-program cells, reset by installing fresh refs in the
-/// current flow (CodeGenState.freshCell explains why a reset must never
-/// mutate the ref it finds). Called at every program-assembly entry.
-let resetExprSupportCells () : unit =
-    freshCell cudaDeviceDialectStorage false
-    freshCell copyInPlaceMutsStorage Map.empty
-    freshCell groupedCaptureFactsStorage Map.empty
-    freshCell extentsOnlyGroupBysStorage Set.empty
-    freshCell groupedBindingsStorage Map.empty
-    freshCell groupRowMapsStorage Map.empty
-    freshCell freshReturnFactsStorage Map.empty
-    freshCell groupingStaticRowsStorage Map.empty
 
 /// The fresh-return fact for whatever callable an expression in callee position
 /// resolves to (module function or synthetic). Unresolvable => NotFresh.
@@ -1880,22 +1714,8 @@ let flatTupleProjection (e: IRExpr) : (IRExpr * int * IRType) option =
 /// The walk itself is Blade.Optimize.exprMayWriteWith, shared with
 /// Lowering's join-leg refusal (gap G43); here it resolves callees through
 /// the codegen callable table.
-let internal programLetValuesStorage =
-    System.Threading.AsyncLocal<Map<IRId, IRExpr> ref>()
-
-/// Every let-bound value of the module being emitted (module bindings and the
-/// lets inside every function body; ids are unique per program), installed by
-/// each emitter's program entry (CodeGen.genModule*, EmitLlvm) so the write
-/// analysis can follow a NAMED deferred computation that a kernel or a fold
-/// operand reads to the kernels that run when it is read (gaps G41 / G43).
-/// Stored values (`|> compute`, calls) are never followed: only deferred forms.
-let programLetValuesCell () : Map<IRId, IRExpr> ref =
-    let v = programLetValuesStorage.Value
-    if isNull (box v) then
-        let fresh = ref Map.empty
-        programLetValuesStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Facts.ProgramLetValues` (CppEmission, CodeGenState.fs).
+let programLetValuesCell () : Map<IRId, IRExpr> ref = (emission ()).Facts.ProgramLetValues
 
 let computeProgramLetValues (modul: IRModule) : Map<IRId, IRExpr> =
     let acc = System.Collections.Generic.Dictionary<IRId, IRExpr>()
@@ -1906,38 +1726,11 @@ let computeProgramLetValues (modul: IRModule) : Map<IRId, IRExpr> =
     for f in modul.Functions do note f.Body
     acc |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq
 
-let internal programCallbackArgsStorage =
-    System.Threading.AsyncLocal<Map<IRId, IRExpr list> ref>()
+/// The emission state's `Facts.ProgramCallbackArgs` (CppEmission, CodeGenState.fs).
+let programCallbackArgsCell () : Map<IRId, IRExpr list> ref = (emission ()).Facts.ProgramCallbackArgs
 
-/// Every argument a call site of the module passes for a FUNCTION-VALUED
-/// parameter, keyed by that parameter's id (gap G41, Codex finding 20): a
-/// kernel that calls a callback is judged through what the callback can be.
-/// Installed beside programLetValuesCell (after the callables table).
-let programCallbackArgsCell () : Map<IRId, IRExpr list> ref =
-    let v = programCallbackArgsStorage.Value
-    if isNull (box v) then
-        let fresh = ref Map.empty
-        programCallbackArgsStorage.Value <- fresh
-        fresh
-    else v
-
-let internal programMutableArrayLetsStorage =
-    System.Threading.AsyncLocal<Set<IRId> ref>()
-
-/// The module's ASSIGNABLE array lets (IRModule.MutableArrayLets: every block
-/// array `let`, since a plain block let is assignable in its scope, and every
-/// `let mut`), installed beside programLetValuesCell by each emitter's program
-/// entry. A dense one initialized from an existing array DEEP-COPIES it in
-/// every lane (gap G46): genVarAliasBinding for a binding-level let, the
-/// expression emitter's kernel-body copy (CodeGenExpr.kernelLetCopy) for a let
-/// inside an IIFE kernel body -- the interpreter's IRLet arm copies both.
-let programMutableArrayLetsCell () : Set<IRId> ref =
-    let v = programMutableArrayLetsStorage.Value
-    if isNull (box v) then
-        let fresh = ref Set.empty
-        programMutableArrayLetsStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Facts.ProgramMutableArrayLets` (CppEmission, CodeGenState.fs).
+let programMutableArrayLetsCell () : Set<IRId> ref = (emission ()).Facts.ProgramMutableArrayLets
 
 /// The dense, plain-index array shapes whose assignable let deep-copies its
 /// initializer (the shapes genVarAliasBinding / the interpreter copy; a
@@ -2540,7 +2333,7 @@ type RowSlotsPolicy =
     | RowSlotsPrefer
 
 let foldRowSlotsPolicy () : RowSlotsPolicy =
-    match Blade.Toolchain.envSwitch "BLADE_FOLD_ROW_SLOTS" with
+    match Blade.Toolchain.envSwitch Blade.Knobs.foldRowSlots with
     | Blade.Toolchain.SwitchOff -> RowSlotsOff
     | Blade.Toolchain.SwitchOther t when t.ToLowerInvariant() = "prefer" -> RowSlotsPrefer
     | _ -> RowSlotsAdmit
@@ -2591,7 +2384,7 @@ let scatterVectorRows () : bool = tileTune "scatter_vrow" 1L <> 0L
 /// keeps the plain per-cell nest, for A/B. A FUNCTION, read per call, so a
 /// harness can pin it mid-process. It changes the emission, so the exe cache
 /// keys on it for free.
-let syrkTileEnabled () : bool = Blade.Toolchain.envFlag "BLADE_SYRK_TILE" true
+let syrkTileEnabled () : bool = Blade.Toolchain.envFlag Blade.Knobs.syrkTile true
 
 /// BLAS-ON PRECEDENCE (bench gap G28, 2026-10-19): with the BLAS gate on, a
 /// real f64 same-array `comm` row contraction or `gram(A, A)` node that the
@@ -2639,19 +2432,16 @@ type AntisymTileSchedule =
     | AntiOff
 
 let antisymTileSchedule () : AntisymTileSchedule =
-    match System.Environment.GetEnvironmentVariable "BLADE_ANTISYM_TILE" with
-    | null -> AntiSeq6x8
-    | v ->
-        match v.Trim().ToLowerInvariant() with
-        | "0" | "off" | "false" | "no" -> AntiOff
-        | "4x4" | "paired" -> AntiPaired4x4
-        | _ -> AntiSeq6x8
+    match Blade.Knobs.switch Blade.Knobs.antisymTile with
+    | Blade.Knobs.Parse.Off -> AntiOff
+    | Blade.Knobs.Parse.Other t when (match t.ToLowerInvariant() with "4x4" | "paired" -> true | _ -> false) -> AntiPaired4x4
+    | _ -> AntiSeq6x8
 
 /// BLADE_SIMPLEX_TILE: unset / `1` / `on` = the rank-3 simplex tile with the
 /// hoisted W = X(i) * X(j) panel (`LinAlgPatterns.Sym3`, driver
 /// blade_pgemm::dsym3_tri) is the emission of the same-array 3-way `comm`
 /// prodsum nest (default); `0` / `off` keeps the plain per-cell nest, for A/B.
-let simplexTileEnabled () : bool = Blade.Toolchain.envFlag "BLADE_SIMPLEX_TILE" true
+let simplexTileEnabled () : bool = Blade.Toolchain.envFlag Blade.Knobs.simplexTile true
 
 // ---- The explicit K-lane vector fold form (BLADE_FOLD_LANES; review M9/M14) --
 
@@ -2672,14 +2462,11 @@ type FoldLanesMode =
     | FoldLanesFixed of int
 
 let foldLanesMode () : FoldLanesMode =
-    match System.Environment.GetEnvironmentVariable "BLADE_FOLD_LANES" with
-    | null -> FoldLanesAuto
+    match Blade.Knobs.switch Blade.Knobs.foldLanes with
     | _ when Blade.Optimize.foldLanesSwitchedOff () -> FoldLanesOff
-    | v ->
-        match v.Trim().ToLowerInvariant() with
-        | "4" -> FoldLanesFixed 4
-        | "8" -> FoldLanesFixed 8
-        | _ -> FoldLanesAuto
+    | Blade.Knobs.Parse.Other "4" -> FoldLanesFixed 4
+    | Blade.Knobs.Parse.Other "8" -> FoldLanesFixed 8
+    | _ -> FoldLanesAuto
 
 /// The vector forms blade_fold_lanes.hpp spells, by the kernel's factor list
 /// (source order; a repeated array is a self-dot): `sum` (one stream),

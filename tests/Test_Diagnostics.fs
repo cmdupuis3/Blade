@@ -375,5 +375,159 @@ let runDiagnosticsCoreTests () : BlockResult =
         check "describeCrashExit: SIGSEGV (128 + 11) is named"
             (crashLine 139 |> Option.exists (fun s -> s.Contains "SIGSEGV")) ""
 
+    // -- the failure channel (K17, src/Failure.fs) ------------------------------
+    // Three kinds, one reader (Codes.kindOf), one carrier (BladeDiagnosticException,
+    // whose Message is the diagnostic's). An internal failure is BL9001 and is
+    // recorded in the stack guard's ledger, so a catch-all that swallows it cannot
+    // let a compile unit succeed; an environment failure (BL2011) is not recorded.
+    let internalD =
+        Codes.internalFailure { Component = "test"; Message = "m"; Subject = Some ("value", "[1, 2]"); Span = noSpan }
+    check "failure channel: an internal failure is BL9001, kind internal, names its component and invites a report"
+        (internalD.Code = "BL9001" && Codes.kindOf internalD = InternalFailure
+         && internalD.Message = "internal compiler error (test): m"
+         && internalD.Notes |> List.exists (fun (_, n) -> n.Contains "please report it")
+         && internalD.Notes |> List.exists (fun (_, n) -> n = "the offending value: [1, 2]"))
+        internalD.Message
+    let envD =
+        Codes.environmentFailure { Resource = ResourceStore ("zarr", "s.zarr"); Message = "chunk '0' is missing"; Span = noSpan }
+    check "failure channel: an environment failure is BL2011, kind environment, keeps its message and names the store"
+        (envD.Code = "BL2011" && Codes.isRegistered "BL2011" && Codes.kindOf envD = EnvironmentFailure
+         && envD.Message = "chunk '0' is missing"
+         && envD.Notes |> List.exists (fun (_, n) -> n.Contains "the zarr store 's.zarr'"))
+        envD.Message
+    check "failure channel: a user diagnostic is kind user; BL2008 (the load site) is kind environment"
+        (Codes.kindOf (mkError "BL3001" PhTypes noSpan "x") = UserFailure
+         && Codes.kindOf (mkError "BL2008" PhResolve noSpan "x") = EnvironmentFailure) ""
+    check "failure channel: the carrier's Message is the diagnostic's message (no F# record dump)"
+        ((BladeDiagnosticException envD).Message = "chunk '0' is missing") ""
+    let swallowed =
+        Blade.StackGuard.compileUnit
+            (fun () -> (try Blade.Failure.internalError "test" "swallowed" with _ -> ()); Ok ())
+            Error
+    check "failure channel: an internal failure swallowed by a catch-all inside a compile unit is the unit's failure"
+        (match swallowed with Error d -> d.Code = "BL9001" && d.Message.Contains "swallowed" | Ok () -> false)
+        (match swallowed with Error d -> d.Message | Ok () -> "the unit succeeded")
+    let abstained =
+        Blade.StackGuard.compileUnit
+            (fun () -> Blade.StackGuard.abstainOnInternal (fun () -> (Blade.Failure.internalError "test" "probe" : int)) (fun _ -> 7))
+            (fun _ -> -1)
+    check "failure channel: a listed abstention (abstainOnInternal) answers the internal failure it abstains on"
+        (abstained = 7) (string abstained)
+    let envSwallowed =
+        Blade.StackGuard.compileUnit
+            (fun () -> (try Blade.Failure.environment (ResourceFile "f.csv") "gone" with _ -> ()); Ok ())
+            Error
+    check "failure channel: an environment failure is not ledgered (a fallback may handle it)"
+        (envSwallowed = Ok ()) ""
+    let userEx = try Blade.Failure.unsupported "not yet" with ex -> ex
+    check "failure channel: mustSurface lets internal failures through and not environment or user ones; unsupported is BL7001"
+        (Blade.Failure.mustSurface (BladeDiagnosticException internalD)
+         && not (Blade.Failure.mustSurface (BladeDiagnosticException envD))
+         && not (Blade.Failure.mustSurface userEx)
+         && Blade.Failure.kindOfExn userEx = Some UserFailure
+         && (match userEx with BladeDiagnosticException d -> d.Code = "BL7001" | _ -> false)) ""
+    // The cache-key printer that replaced `%A` (MLElaborate / ElabShapes
+    // `fingerprint`): injective where `%A` truncated (a list past 100 elements)
+    // or could not tell strings apart.
+    let key = Blade.StableKey.text
+    check "failure channel: StableKey.text tells apart values percent-A conflated"
+        (key (box [ 1 .. 101 ]) <> key (box ([ 1 .. 100 ] @ [ 999 ]))
+         && key (box ("a, b", "c")) <> key (box ("a", "b, c"))
+         && key (box ()) = "()" && key (box (1, [ 2; 3 ])) = "(1, [2; 3])"
+         && key (box (Some 2L)) = "Some(2)" && key (box [| "x" |]) = "[\"x\"]")
+        (key (box (1, [ 2; 3 ])))
+
+    // -- the failure-channel ratchet (K17) ----------------------------------------
+    // A source scan of src: no bare `failwith` / `failwithf` / `invalidOp` /
+    // `invalidArg` / `nullArg` and no percent-A format (an F# debugging print,
+    // unstable and truncating) in code -- every failure goes through
+    // Blade.Failure (internal / environment / unsupported) and every message or
+    // key through a project printer. The table below is what wave 2 of K17 still
+    // has to convert (the pipeline core), plus CliSelfTests' test-failure details
+    // and Grad's debug dump behind its knob. It is EXACT: a file whose count
+    // changes fails until its row is lowered (or removed), so it only shrinks.
+    let failureChannelAllowance : (string * int * int) list =
+      [ "CliSelfTests.fs", 0, 73
+        "CodeGen.fs", 2, 0
+        "CodeGenBinding.fs", 6, 6
+        "CodeGenCuda.fs", 3, 1
+        "CodeGenExpr.fs", 3, 0
+        "CodeGenExprSupport.fs", 0, 2
+        "CodeGenFusion.fs", 0, 3
+        "CodeGenLoopNest.fs", 15, 1
+        "CodeGenPrivateSpool.fs", 1, 0
+        "CodeGenState.fs", 1, 1
+        "CodeGenTiles.fs", 0, 1
+        "EmitLlvm.fs", 3, 2
+        "Grad.fs", 0, 1
+        "GradFusion.fs", 0, 2
+        "Interp/ArrayOps.fs", 5, 3
+        "Interp/Core.fs", 1, 0
+        "Interp/Loops.fs", 3, 0
+        "Interp/Print.fs", 0, 1
+        "Interp/RandMirror.fs", 6, 0
+        "Interp/Run.fs", 3, 0
+        "IR.fs", 10, 3
+        "IRLoopStructure.fs", 2, 0
+        "IRMono.fs", 0, 2
+        "IRPrint.fs", 1, 2
+        "IRStorage.fs", 5, 0
+        "IRValidate.fs", 0, 1
+        "Lowering.fs", 1, 0
+        "OptimizeAssemblyDest.fs", 1, 0
+        "OptimizeEpilogueLegs.fs", 0, 1
+        "OptimizeRecompute.fs", 1, 0
+        "OptimizeSiblingFolds.fs", 0, 1
+        "OptimizeSiblingMaps.fs", 1, 0
+        "OptimizeTranspose.fs", 2, 0
+        "OrbitFold.fs", 1, 0
+        "StaticEval.fs", 0, 8
+        "TypeCheckInfer.fs", 4, 1
+        "TypeCheckInferRecArray.fs", 0, 1
+        "TypeCheckSupport.fs", 1, 2
+        "Zonk.fs", 2, 0 ]
+    let checkoutRoot =
+        [ Directory.GetCurrentDirectory(); AppContext.BaseDirectory ]
+        |> List.tryPick (fun start ->
+            let rec up (d: DirectoryInfo) =
+                if isNull d then None
+                elif File.Exists(Path.Combine(d.FullName, "src", "Failure.fs")) && File.Exists(Path.Combine(d.FullName, "Blade.fsproj")) then Some d.FullName
+                else up d.Parent
+            up (DirectoryInfo start))
+    let mutable skipped = 0
+    match checkoutRoot with
+    | None ->
+        skipped <- skipped + 1
+        resultLine Skip "failure channel: the src ratchet" "no checkout (src/Failure.fs beside Blade.fsproj) above the working directory or the binary"
+    | Some root ->
+        let srcDir = Path.Combine(root, "src")
+        let bareRaise = Text.RegularExpressions.Regex @"\b(failwith|failwithf|invalidOp|invalidArg|nullArg)\b"
+        let percentA = "%" + "A"
+        let counts =
+            Directory.GetFiles(srcDir, "*.fs", SearchOption.AllDirectories)
+            |> Array.sortWith (fun a b -> String.CompareOrdinal(a, b))
+            |> Array.map (fun p ->
+                let code = File.ReadAllLines p |> Array.filter (fun l -> not (l.TrimStart().StartsWith "//"))
+                Path.GetRelativePath(srcDir, p).Replace('\\', '/'),
+                (code |> Array.filter bareRaise.IsMatch).Length,
+                (code |> Array.filter (fun l -> l.Contains percentA)).Length)
+            |> Array.filter (fun (_, b, a) -> b + a > 0)
+            |> List.ofArray
+        let allowed = Map.ofList [ for (f, b, a) in failureChannelAllowance -> f, (b, a) ]
+        let problems =
+            [ for (f, b, a) in counts do
+                  match Map.tryFind f allowed with
+                  | None ->
+                      yield $"src/{f}: {b} bare raise line(s), {a} percent-A line(s) -- raise through Blade.Failure (internalError / environment / unsupported) and print with a project printer"
+                  | Some (ab, aa) when (b, a) <> (ab, aa) ->
+                      yield $"src/{f}: {b} bare raise line(s), {a} percent-A line(s), the table says {ab}, {aa} -- lower the row (it only shrinks)"
+                  | Some _ -> ()
+              for (f, _, _) in failureChannelAllowance do
+                  if not (counts |> List.exists (fun (g, _, _) -> g = f)) then
+                      yield $"src/{f}: clean -- remove its row from the table" ]
+        check "failure channel: src has no bare failwith / invalidOp / invalidArg and no percent-A beyond the shrinking table"
+            problems.IsEmpty
+            (if problems.IsEmpty then $"{counts.Length} file(s) still in the table" else String.concat "; " problems)
+
     printFooter "Diagnostics Core" [$"{passed} passed"; $"{failed} failure(s)"]
-    { Block = "Diagnostics Core"; Passed = passed; Failed = failed; Skipped = 0; FailedNames = failedNames }
+    { Block = "Diagnostics Core"; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = failedNames }

@@ -282,15 +282,17 @@ let private parseGroup (funcName: string) (args: string list) : Result<Group, st
 /// try/with since a speculative inference run may never crash on a malformed
 /// static, and its absence costs the message one sentence and no verdict.
 let private restrictHint (pg: string) (statics: StaticEnv) (specExpr: Expr) : string =
-    try
-        match evalExpr statics fuel specExpr
-              |> Result.bind (Blade.ML.Statics.specOfStatic "equiv signature spec") with
-        | Ok s ->
-            let grp = Blade.ML.PointSpec.pointGroup pg
-            let r = Blade.ML.PointSpec.restrictSpec grp (s |> List.map (fun e -> (e.L, e.Parity, e.Mult)))
-            $" That space restricts to PgIrrepsIdx<{pg}, {(pgSpecStr r)}>, which `ml.pg_restrict(\"{pg}\", SPEC)` names."
-        | Error _ -> ""
-    with _ -> ""
+    // LISTED ABSTENTION (K17, StackGuard.abstainOnInternal): the hint is one sentence of a refusal message -- abstaining drops the sentence, never the verdict.
+    Blade.StackGuard.abstainOnInternal (fun () ->
+        try
+            match evalExpr statics fuel specExpr
+                  |> Result.bind (Blade.ML.Statics.specOfStatic "equiv signature spec") with
+            | Ok s ->
+                let grp = Blade.ML.PointSpec.pointGroup pg
+                let r = Blade.ML.PointSpec.restrictSpec grp (s |> List.map (fun e -> (e.L, e.Parity, e.Mult)))
+                $" That space restricts to PgIrrepsIdx<{pg}, {(pgSpecStr r)}>, which `ml.pg_restrict(\"{pg}\", SPEC)` names."
+            | Error _ -> ""
+        with ex when not (Blade.StackGuard.isInternal ex) -> "") (fun _ -> "")
 
 /// The two signature-level refusals of the point-group arm (annotation
 /// position and alias-body position), stated once so they cannot drift
@@ -1259,47 +1261,51 @@ let judgeFunction (group: Group) (certs: Map<string, CertSig>) (statics: StaticE
             // Total by construction: any escape from the registry or the
             // decoders reads as "the engine has nothing to say" and
             // composition's verdict stands.
-            try
-                match Engine.polySig cert fd, Engine.pointActions gn cert with
-                | Some psig, Some actions ->
-                    match Blade.ML.PolyExtract.extract psig statics fd with
-                    | Error (Blade.ML.PolyExtract.OutsideFragment _) -> [ d ]
-                    | Error (Blade.ML.PolyExtract.CapBreach why) ->
-                        [ { d with Message = d.Message + EM.capNote fd.Name why } ]
-                    | Ok form ->
-                        match Blade.ML.PolyExtract.discharge form actions with
-                        | Ok () -> []
-                        | Error (Blade.ML.PolyExtract.DischargeCap why) ->
+            // LISTED ABSTENTION (K17, StackGuard.abstainOnInternal): the engine is a second opinion on composition's REJECTION -- abstaining keeps that rejection, so no program is accepted on it.
+            Blade.StackGuard.abstainOnInternal (fun () ->
+                try
+                    match Engine.polySig cert fd, Engine.pointActions gn cert with
+                    | Some psig, Some actions ->
+                        match Blade.ML.PolyExtract.extract psig statics fd with
+                        | Error (Blade.ML.PolyExtract.OutsideFragment _) -> [ d ]
+                        | Error (Blade.ML.PolyExtract.CapBreach why) ->
                             [ { d with Message = d.Message + EM.capNote fd.Name why } ]
-                        | Error (Blade.ML.PolyExtract.GeneratorCheck f) ->
-                            [ bl4008 fd.Body.Span (EM.failureMessage fd.Name gn f) ]
-                | _ -> [ d ]
-            with _ -> [ d ]
+                        | Ok form ->
+                            match Blade.ML.PolyExtract.discharge form actions with
+                            | Ok () -> []
+                            | Error (Blade.ML.PolyExtract.DischargeCap why) ->
+                                [ { d with Message = d.Message + EM.capNote fd.Name why } ]
+                            | Error (Blade.ML.PolyExtract.GeneratorCheck f) ->
+                                [ bl4008 fd.Body.Span (EM.failureMessage fd.Name gn f) ]
+                    | _ -> [ d ]
+                with ex when not (Blade.StackGuard.isInternal ex) -> [ d ]) (fun _ -> [ d ])
         | (d :: _), (O3 | SO3) ->
             // The SAME flow one discharger over, with ONE deliberate hole:
             // the post-accept float guard's `LieGuardFailure` is a
             // compiler-bug assert, not a decoder escape, so it is re-raised
             // rather than swallowed into "composition's verdict stands".
-            try
-                match Engine.polySig cert fd, Engine.o3Actions cert.Group cert with
-                | Some psig, Some (gens, inv) ->
-                    match Blade.ML.PolyExtract.extract psig statics fd with
-                    | Error (Blade.ML.PolyExtract.OutsideFragment _) -> [ d ]
-                    | Error (Blade.ML.PolyExtract.CapBreach why) ->
-                        [ { d with Message = d.Message + EM.capNote fd.Name why } ]
-                    | Ok form ->
-                        match Blade.ML.LieDischarge.discharge form gens inv with
-                        | Ok () -> []
-                        | Error (Blade.ML.LieDischarge.DischargeCap why) ->
+            // LISTED ABSTENTION (K17, StackGuard.abstainOnInternal): the engine is a second opinion on composition's REJECTION -- abstaining keeps that rejection, so no program is accepted on it.
+            Blade.StackGuard.abstainOnInternal (fun () ->
+                try
+                    match Engine.polySig cert fd, Engine.o3Actions cert.Group cert with
+                    | Some psig, Some (gens, inv) ->
+                        match Blade.ML.PolyExtract.extract psig statics fd with
+                        | Error (Blade.ML.PolyExtract.OutsideFragment _) -> [ d ]
+                        | Error (Blade.ML.PolyExtract.CapBreach why) ->
                             [ { d with Message = d.Message + EM.capNote fd.Name why } ]
-                        | Error (Blade.ML.LieDischarge.GeneratorCheck f) ->
-                            [ bl4008 fd.Body.Span (EM.lieFailureMessage fd.Name (groupStr cert.Group) f) ]
-                        | Error (Blade.ML.LieDischarge.ParityCheck f) ->
-                            [ bl4008 fd.Body.Span (EM.inversionFailureMessage fd.Name f) ]
-                | _ -> [ d ]
-            with
-            | Blade.ML.LieDischarge.LieGuardFailure _ -> reraise ()
-            | _ -> [ d ]
+                        | Ok form ->
+                            match Blade.ML.LieDischarge.discharge form gens inv with
+                            | Ok () -> []
+                            | Error (Blade.ML.LieDischarge.DischargeCap why) ->
+                                [ { d with Message = d.Message + EM.capNote fd.Name why } ]
+                            | Error (Blade.ML.LieDischarge.GeneratorCheck f) ->
+                                [ bl4008 fd.Body.Span (EM.lieFailureMessage fd.Name (groupStr cert.Group) f) ]
+                            | Error (Blade.ML.LieDischarge.ParityCheck f) ->
+                                [ bl4008 fd.Body.Span (EM.inversionFailureMessage fd.Name f) ]
+                    | _ -> [ d ]
+                with
+                | Blade.ML.LieDischarge.LieGuardFailure _ -> reraise ()
+                | ex when not (Blade.StackGuard.isInternal ex) -> [ d ]) (fun _ -> [ d ])
 
 /// TEST HOOK for the DIFFERENTIAL obligation. Production runs the engine
 /// only on composition's rejection path, so a body composition ACCEPTS is
@@ -1469,21 +1475,23 @@ let private tryCandidate (g: Group) (typeAliases: Map<string, TypeExpr>) (static
                          (globals: Map<string, InvShape>) (mlAliases: Set<string>)
                          (table: Map<string, CertSig>) (fd: FunctionDecl)
     : CertSig option =
-    try
-        match certSigOf g typeAliases statics fd with
-        | Error _ -> None
-        | Ok cs ->
-            // THE NON-VACUITY FILTER: a signature with nothing rep-typed
-            // proposes nothing. `equiv(G)` on a scalar helper is vacuously
-            // true and says nothing about any group action, so proposing it
-            // would be noise with a theorem's face on.
-            let isRep (st: RepStatus) = st.IsRep
-            if not ((cs.Params |> List.exists (snd >> isRep)) || isRep cs.Return) then None
-            else
-                match judgeFunction g (Map.add fd.Name cs table) statics globals mlAliases fd with
-                | [] -> Some cs
-                | _ :: _ -> None
-    with _ -> None
+    // LISTED ABSTENTION (K17, StackGuard.abstainOnInternal): a BL4011 proposal is advisory -- no proposal never changes what compiles, whatever the callee contradicted.
+    Blade.StackGuard.abstainOnInternal (fun () ->
+        try
+            match certSigOf g typeAliases statics fd with
+            | Error _ -> None
+            | Ok cs ->
+                // THE NON-VACUITY FILTER: a signature with nothing rep-typed
+                // proposes nothing. `equiv(G)` on a scalar helper is vacuously
+                // true and says nothing about any group action, so proposing it
+                // would be noise with a theorem's face on.
+                let isRep (st: RepStatus) = st.IsRep
+                if not ((cs.Params |> List.exists (snd >> isRep)) || isRep cs.Return) then None
+                else
+                    match judgeFunction g (Map.add fd.Name cs table) statics globals mlAliases fd with
+                    | [] -> Some cs
+                    | _ :: _ -> None
+        with ex when not (Blade.StackGuard.isInternal ex) -> None) (fun _ -> None)
 
 /// Run the shipped judgment speculatively over a module's declarations and
 /// return the BL4011 suggestions, in decl order. Never fails, never changes a

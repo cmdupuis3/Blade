@@ -6639,6 +6639,7 @@ let internal runFullSuiteWith (resolveTest: string list -> TestInvocation) opts 
          runIdeServeTests; runIdeEvalTests; runIdeCellsTests; runIdeReferencesTests
          (fun () -> Blade.Tests.KnobsTests.runKnobsSyncTests suiteClearedKnobs suitePinnedKnobs)
          Blade.Tests.IRTraversalTests.runIrTraversalFastTests
+         Blade.Tests.IRWalkerCensus.runIrWalkerCensusFastTests
          Blade.Tests.EmitterNameTests.runEmitterNameSyncTests
          Blade.Tests.RingProverTests.runRingProverTests
          runCorpusWiringTestsWith resolveTest] opts
@@ -6676,7 +6677,7 @@ let internal testKeyTable : TestKeyRow list =
                   tests.Length sample.Length Blade.Tests.Corpus.smokeStride
               let r = runTestCategoryFull "Smoke" tests "./generated_cpp_tests"
               if r.Failed = 0 then 0 else 1) }
-      { Keys = [ "ir-traversal"; "irtraversal" ]; Run = Blocks [ Blade.Tests.IRTraversalTests.runIrTraversalTests ] }
+      { Keys = [ "ir-traversal"; "irtraversal" ]; Run = Blocks [ Blade.Tests.IRTraversalTests.runIrTraversalTests; Blade.Tests.IRWalkerCensus.runIrWalkerCensusTests ] }
       { Keys = [ "emitter-names"; "emitternames" ]; Run = Blocks [ Blade.Tests.EmitterNameTests.runEmitterNameTests ] }
       { Keys = [ "stack-guard"; "stackguard" ]; Run = Blocks [ Blade.Tests.StackGuardTests.runStackGuardTests ] }
       { Keys = [ "ring-prover"; "ringprover" ]; Run = Blocks [ Blade.Tests.RingProverTests.runRingProverTests ] }
@@ -7052,6 +7053,7 @@ let internal resolveTestInvocation (rest: string list) : TestInvocation =
     // single word is the corpus-category fallback.
     | [ key ] when (testKeyRow key).IsSome -> Key (testKeyRow key).Value
     | "knobs" :: kargs -> Knobs kargs
+    | [ ("ir-traversal" | "irtraversal"); "--write" ] -> Key { Keys = [ "ir-traversal" ]; Run = Blocks [ Blade.Tests.IRWalkerCensus.runIrWalkerCensusWrite ] }
     | (("borrow-oracle" | "borrow-gen") as bkey) :: bargs -> Key { Keys = [ bkey ]; Run = Exits (fun () -> if bkey = "borrow-gen" then Blade.Tests.BorrowGen.dispatchBorrowGen bargs else Blade.Tests.BorrowOracle.dispatchBorrowOracle bargs) }
     // Only the pages whose repo-relative path contains `page`.
     | [ "docs"; page ] -> DocsPage page

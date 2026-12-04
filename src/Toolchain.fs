@@ -117,16 +117,16 @@ let private ofReading (r: Knobs.Parse.Reading) : Switch =
 let parseSwitch (value: string option) : Switch =
     ofReading (Knobs.Parse.switchOf value)
 
-/// The switch named `name`, read from the process environment PER CALL (never
-/// cached: harnesses pin these mid-process).
-let envSwitch (name: string) : Switch =
-    ofReading (Knobs.Parse.switch (Knobs.rawNamed name))
+/// The switch knob `k` (a registry entry), read from the process environment
+/// PER CALL (never cached: harnesses pin these mid-process).
+let envSwitch (k: Knobs.Knob) : Switch =
+    ofReading (Knobs.switch k)
 
 /// A boolean knob: on or off as spelled, else `defaultOn` -- an unset knob
 /// AND an unrecognized value both read as the default, so a typo never
 /// flips a default-off knob on (or a default-on pass off).
-let envFlag (name: string) (defaultOn: bool) : bool =
-    Knobs.Parse.flag (Knobs.rawNamed name) defaultOn
+let envFlag (k: Knobs.Knob) (defaultOn: bool) : bool =
+    Knobs.flag k defaultOn
 
 /// Does THIS BUILD keep the serial association of every fold
 /// (`BLADE_FP_REPRO=1|on`, or the compatibility spelling `BLADE_FP_REASSOC=0|off`)?

@@ -36,6 +36,7 @@ module Blade.OptimizeSort
 
 open Blade.Types
 open Blade.IR
+open Blade.OptimizeGates
 
 type SortFormPlan = {
     /// The key callable's id (the side-table key).
@@ -59,7 +60,7 @@ module SortFormTable =
 /// BLADE_SORT_FORM=0|off: every sort keeps the general form (a range operand
 /// materialized into a scratch source, the key evaluated per comparison).
 /// Unset = on. Read per call.
-let sortFormEnabled () = Blade.Toolchain.envFlag "BLADE_SORT_FORM" true
+let sortFormEnabled () = Blade.Toolchain.envFlag Blade.Knobs.sortForm true
 
 /// The single-slot plain dense rank-1 range: the only range with a storable
 /// iota (CodeGenExpr.materializeRangeForm's guard, the interpreter's twin).
@@ -222,7 +223,7 @@ let planSortForms (programFuncs: IRCallable list) (modul: IRModule) : unit =
 // ===========================================================================
 
 /// BLADE_SORT_TERMINAL=0|off keeps the sorted output stored. Unset = on.
-let sortTerminalEnabled () = Blade.Toolchain.envFlag "BLADE_SORT_TERMINAL" true
+let sortTerminalEnabled () = Blade.Toolchain.envFlag Blade.Knobs.sortTerminal true
 
 type SortTerminalPlan = {
     SortId: IRId
@@ -254,6 +255,14 @@ let recordSortTerminal (subject: string) (outcome: Blade.Effects.DecisionOutcome
           Span = declSpanOf subject; Subject = subject
           Outcome = outcome; Evidence = evidence }
 
+// ---- the sort terminal's admission, a named check (cleanup K9) ---------------
+
+/// The fold `fName` keeps the serial chain in this build (exact integer, repro, or unlicensed).
+let private soSerialChain (serial: bool) (fName: string) : Result<unit, string> =
+    if not serial then
+        Error $"the fold `{fName}` is LICENSED in this build (its stored form may take a reassociated tree, which the sorted chain does not reproduce); BLADE_FP_REPRO=1 or an unlicensed kernel keeps the serial chain"
+    else Ok ()
+
 let planSortTerminal (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (singleModule: bool) (modul: IRModule) : unit =
     let sorts = modul.Bindings |> List.filter (fun b -> match b.Value with IRSort _ -> true | _ -> false)
     if sorts.IsEmpty then () else
@@ -281,7 +290,7 @@ let planSortTerminal (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
         not vetoed && (c.IsCommutative || not c.CommGroups.IsEmpty || (builtinOp c).IsSome)
     let isFloat (t: IRType) = match stripUnits t with IRTScalar (ETFloat64 | ETFloat32) -> true | _ -> false
     let contractOff () =
-        System.String.Equals(System.Environment.GetEnvironmentVariable "BLADE_FP_CONTRACT", "off", System.StringComparison.OrdinalIgnoreCase)
+        Blade.Knobs.fpContractOff ()
     for sb in sorts do
         match sb.Value with
         | IRSort (operand, _) ->
@@ -345,11 +354,11 @@ let planSortTerminal (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
                                  match IRTotality.auditCallable resolve (fun _ -> None) deferred kc [] with
                                  | Error why -> Error $"the fold kernel of `{fb.Name}` is not proved total ({why})"
                                  | Ok () ->
-                                 if not (exactInt || Blade.Toolchain.fpReproEnabled () || not (licensed kc)) then
-                                     Error $"the fold `{fb.Name}` is LICENSED in this build (its stored form may take a reassociated tree, which the sorted chain does not reproduce); BLADE_FP_REPRO=1 or an unlicensed kernel keeps the serial chain"
-                                 elif anyFloat && not (contractOff ()) then
-                                     Error "the fold kernel holds floating arithmetic and BLADE_FP_CONTRACT is not off (g++ may contract it differently in the merge's context than in the stored fold's)"
-                                 else
+                                 match admission {
+                                           do! soSerialChain (exactInt || Blade.Toolchain.fpReproEnabled () || not (licensed kc)) fb.Name
+                                           do! require (not (anyFloat && not (contractOff ()))) "the fold kernel holds floating arithmetic and BLADE_FP_CONTRACT is not off (g++ may contract it differently in the merge's context than in the stored fold's)" } with
+                                 | Error why -> Error why
+                                 | Ok () ->
                                  let seedOk =
                                      match seed with
                                      | None when n >= 1L -> Ok "unseeded: the first sorted cell initializes the chain (n >= 1, a literal extent: no BL8003 moves)"

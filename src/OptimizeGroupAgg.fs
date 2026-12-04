@@ -92,7 +92,7 @@ type GroupAggMode =
     | GroupAggLicensed
 
 let groupAggMode () : GroupAggMode =
-    match Blade.Toolchain.envSwitch "BLADE_GROUP_AGG" with
+    match Blade.Toolchain.envSwitch Blade.Knobs.groupAgg with
     | Blade.Toolchain.SwitchOff -> GroupAggOff
     | Blade.Toolchain.SwitchOther v when v.Trim().ToLowerInvariant() = "licensed" -> GroupAggLicensed
     | _ -> GroupAggStrict
@@ -182,6 +182,75 @@ let groupAggRegimeText (r: GroupAggRegime) : string =
 /// Plan aggregate-only grouping over the module's function bodies. Records
 /// into `GroupAggTable` and the decision collector (`group-aggregate`); the
 /// IR is untouched.
+// ---- the group aggregate's admission, the named checks (cleanup K9) ---------
+// A check answers Ok or Error (the decline text: the first one is the
+// verdict); each group of checks is one `admission { }` block, in the order
+// the ladder it replaces tested them.
+
+/// The function holding the source parameter has a call site to audit.
+let private gaParamHasCallSite (none: bool) (what: string) (fName: string) : Result<unit, string> =
+    if none then Error $"the {what} is a parameter of `{fName}`, which has no call site v1 can audit" else Ok ()
+
+/// The function holding the source parameter is referenced by direct calls only.
+let private gaParamDirectCallsOnly (otherUse: bool) (what: string) (fName: string) : Result<unit, string> =
+    if otherUse then Error $"the {what} is a parameter of `{fName}`, which is referenced other than by direct calls (its arguments cannot be audited)" else Ok ()
+
+/// The peel `label` is no reynolds kernel.
+let private gaPeelNotReynolds (reynolds: bool) (label: string) : Result<unit, string> =
+    if reynolds then Error $"the peel `{label}` is a reynolds kernel" else Ok ()
+
+/// The peel `label` is no `where omp` peel.
+let private gaPeelNotOmp (omp: bool) (label: string) : Result<unit, string> =
+    if omp then Error $"the peel `{label}` is a `where omp` peel (its row loop is a licensed team; sql-group-by/033: v1 declines)" else Ok ()
+
+/// The peel `label` is no CUDA / MPI kernel.
+let private gaPeelNotDevice (device: bool) (label: string) : Result<unit, string> =
+    if device then Error $"the peel `{label}` is a CUDA / MPI kernel" else Ok ()
+
+/// The peel `label`'s kernel takes one parameter per operand.
+let private gaPeelArity (differs: bool) (label: string) : Result<unit, string> =
+    if differs then Error $"the peel `{label}`'s kernel arity differs from its operands" else Ok ()
+
+/// Every operand of the peel `label` is grouped by the same grouping.
+let private gaPeelSameGrouping (same: bool) (label: string) : Result<unit, string> =
+    if not same then Error $"the peel `{label}` co-iterates a grouped array with an operand that is not grouped by the same grouping" else Ok ()
+
+/// The peel `label` writes nothing.
+let private gaPeelNoWrite (writes: bool) (label: string) : Result<unit, string> =
+    if writes then Error $"the peel `{label}` may write (its kernel or an operand, through the shared write analysis)" else Ok ()
+
+/// The peel `label`'s kernel captures only values that dominate the grouping.
+let private gaPeelCapturesDominate (dominate: bool) (label: string) : Result<unit, string> =
+    if not dominate then
+        Error $"the peel `{label}`'s kernel captures a value bound after the grouping (a late seed or scalar: it cannot be read where the pass runs)"
+    else Ok ()
+
+/// The fold kernel of `label` is typed in the state's one scalar representation.
+let private gaFoldOneRepresentation (mixed: bool) (label: string) (state: string) (pShown: string) (rShown: string) (eShown: string) : Result<unit, string> =
+    if mixed then
+        Error $"the fold kernel of `{label}` is not typed in the state's one scalar representation ({state}): parameters ({pShown}) -> {rShown} over {eShown} elements (v1 requires state, parameters, result, element and seed to agree; a mixed-type fold keeps the CSR)"
+    else Ok ()
+
+/// The fold kernel of `label` writes nothing.
+let private gaFoldKernelNoWrite (writes: bool) (label: string) : Result<unit, string> =
+    if writes then Error $"the fold kernel of `{label}` may write" else Ok ()
+
+/// The fold kernel of `label` captures only values that dominate the grouping.
+let private gaFoldCapturesDominate (dominate: bool) (label: string) : Result<unit, string> =
+    if not dominate then Error $"the fold kernel of `{label}` captures a value bound after the grouping" else Ok ()
+
+/// The seed of `label` reads only values that dominate the grouping.
+let private gaSeedDominates (dominates: bool) (label: string) : Result<unit, string> =
+    if not dominates then Error $"the seed of `{label}` reads a value that does not dominate the grouping (a row read, a value bound after it)" else Ok ()
+
+/// The seed of `label` writes nothing.
+let private gaSeedNoWrite (writes: bool) (label: string) : Result<unit, string> =
+    if writes then Error $"the seed of `{label}` may write" else Ok ()
+
+/// The fold `label` folds a real element.
+let private gaFoldsRealElement (notReal: bool) (label: string) : Result<unit, string> =
+    if notReal then Error $"the fold `{label}` folds a non-real element" else Ok ()
+
 let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit =
     let mode = groupAggMode ()
     let funcs = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
@@ -401,9 +470,11 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
             let paramProof (what: string) (p: IRParam) : Result<string, string> =
                 let calls = callSites.Force()
                 let pos = f.Params |> List.findIndex (fun q -> q.VarId = p.VarId)
-                if calls.IsEmpty then Error $"the {what} is a parameter of `{f.SourceName}`, which has no call site v1 can audit"
-                elif countProgram f.Id <> calls.Length then Error $"the {what} is a parameter of `{f.SourceName}`, which is referenced other than by direct calls (its arguments cannot be audited)"
-                else
+                match admission {
+                          do! gaParamHasCallSite calls.IsEmpty what f.SourceName
+                          do! gaParamDirectCallsOnly (countProgram f.Id <> calls.Length) what f.SourceName } with
+                | Error why -> Error why
+                | Ok () ->
                 let argProof (args: IRExpr list) : Result<string, string> =
                     if pos < 0 || pos >= args.Length then Error "a call site with a different arity"
                     else
@@ -493,16 +564,16 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
                 | None -> Error "a peel kernel does not resolve to a callable"
                 | Some kc ->
                 let label = labelOf kc
-                if info.HasReynolds then Error $"the peel `{label}` is a reynolds kernel"
-                elif kc.IsOmpParallel then Error $"the peel `{label}` is a `where omp` peel (its row loop is a licensed team; sql-group-by/033: v1 declines)"
-                elif kc.IsCudaKernel || kc.IsMpiParallel then Error $"the peel `{label}` is a CUDA / MPI kernel"
-                elif kc.Params.Length <> info.Arrays.Length then Error $"the peel `{label}`'s kernel arity differs from its operands"
-                elif not (info.Arrays |> List.forall (function IRVar (a, _) -> gbIds.Contains a | _ -> false)) then
-                    Error $"the peel `{label}` co-iterates a grouped array with an operand that is not grouped by the same grouping"
-                elif wrote v then Error $"the peel `{label}` may write (its kernel or an operand, through the shared write analysis)"
-                elif not (kc.Captures |> List.forall (fun c -> dominates c.Id)) then
-                    Error $"the peel `{label}`'s kernel captures a value bound after the grouping (a late seed or scalar: it cannot be read where the pass runs)"
-                else
+                match admission {
+                          do! gaPeelNotReynolds info.HasReynolds label
+                          do! gaPeelNotOmp kc.IsOmpParallel label
+                          do! gaPeelNotDevice (kc.IsCudaKernel || kc.IsMpiParallel) label
+                          do! gaPeelArity (kc.Params.Length <> info.Arrays.Length) label
+                          do! gaPeelSameGrouping (info.Arrays |> List.forall (function IRVar (a, _) -> gbIds.Contains a | _ -> false)) label
+                          do! gaPeelNoWrite (wrote v) label
+                          do! gaPeelCapturesDominate (kc.Captures |> List.forall (fun c -> dominates c.Id)) label } with
+                | Error why -> Error why
+                | Ok () ->
                 let outElem =
                     match stripUnits info.OutputType with
                     | ArrayElem at when at.IndexTypes.Length = 1 -> scalarOf at.ElemType
@@ -532,12 +603,12 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
                          let pEl = fkc.Params |> List.map (fun p -> scalarOf p.Type)
                          let rEl = scalarOf fkc.RetType
                          let pShown = pEl |> List.map shown |> String.concat ", "
-                         if pEl <> [ Some oe; Some oe ] || rEl <> Some oe || se <> Some oe then
-                             Error $"the fold kernel of `{label}` is not typed in the state's one scalar representation ({elemName oe}): parameters ({pShown}) -> {shown rEl} over {shown se} elements (v1 requires state, parameters, result, element and seed to agree; a mixed-type fold keeps the CSR)"
-                         elif wrote fk then Error $"the fold kernel of `{label}` may write"
-                         elif not (fkc.Captures |> List.forall (fun c -> dominates c.Id)) then
-                             Error $"the fold kernel of `{label}` captures a value bound after the grouping"
-                         else
+                         match admission {
+                                   do! gaFoldOneRepresentation (pEl <> [ Some oe; Some oe ] || rEl <> Some oe || se <> Some oe) label (elemName oe) pShown (shown rEl) (shown se)
+                                   do! gaFoldKernelNoWrite (wrote fk) label
+                                   do! gaFoldCapturesDominate (fkc.Captures |> List.forall (fun c -> dominates c.Id)) label } with
+                         | Error why -> Error why
+                         | Ok () ->
                          match IRTotality.auditCallable resolve (fun _ -> None) isDeferredId fkc [] with
                          | Error why -> Error $"the fold kernel of `{label}` is not closed-total ({why})"
                          | Ok () ->
@@ -546,11 +617,12 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
                              if se <> Some oe then Error $"the unseeded fold `{label}` changes element type (its first value is copied as the state)"
                              else Ok ({ PeelId = pid; PeelLabel = label; Kind = GaUnseeded fk; Sources = [ src ]; Elem = oe; KernelFrame = kc.SourceName }, [ fkc ], [])
                          | Some s ->
-                             if not (refs s |> Set.forall dominates) then
-                                 Error $"the seed of `{label}` reads a value that does not dominate the grouping (a row read, a value bound after it)"
-                             elif wrote s then Error $"the seed of `{label}` may write"
-                             elif (match se with Some e -> not (IRTotality.isReal e) | None -> true) then Error $"the fold `{label}` folds a non-real element"
-                             else
+                             match admission {
+                                       do! gaSeedDominates (refs s |> Set.forall dominates) label
+                                       do! gaSeedNoWrite (wrote s) label
+                                       do! gaFoldsRealElement (match se with Some e -> not (IRTotality.isReal e) | None -> true) label } with
+                             | Error why -> Error why
+                             | Ok () ->
                              match IRTotality.walk resolve (fun _ -> None) isDeferredId Map.empty Map.empty Set.empty Set.empty Set.empty s with
                              | Error why -> Error $"the seed of `{label}` may fail ({why})"
                              | Ok _ ->

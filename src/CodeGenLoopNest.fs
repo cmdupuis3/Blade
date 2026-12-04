@@ -607,22 +607,8 @@ let genElementBindingStreamed (level: LoopIndexBinding) (elem: ElementBinding) (
     | _ ->
         raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendLimit Blade.Ast.noSpan ($"streamed variable '{spec.VarName}': virtual/compound binding shapes are not stream-eligible")))
 
-/// Fiber destination buffers already declared in the CURRENT program --
-/// a program with several nests over one streamed source must declare
-/// each `<v>_fb_p<pos>` buffer once and reuse it (sequential nests; same
-/// source => same length and element type). AsyncLocal like the symm-decl
-/// collector: parallel test tasks get their own cell; program assembly
-/// resets it.
-let internal streamBufDeclsStorage =
-    System.Threading.AsyncLocal<Set<string> ref>()
-
-let streamBufDeclsCell () : Set<string> ref =
-    let v = streamBufDeclsStorage.Value
-    if isNull (box v) then
-        let fresh = ref Set.empty
-        streamBufDeclsStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Tables.StreamBufDecls` (CppEmission, CodeGenState.fs).
+let streamBufDeclsCell () : Set<string> ref = (emission ()).Tables.StreamBufDecls
 
 /// Streamed inputs across a set of leaf nests: the streamed map restricted
 /// to their inputs, plus the per-argument fiber destination buffer
@@ -965,26 +951,16 @@ let compoundArrayNamesOf (bindings: LoopIndexBinding list) : Set<string> =
     |> List.choose (fun b -> match b.Extent with IRCompoundMask _ | IRSparseKeys _ -> Some b.ExtentArrayRef | _ -> None)
     |> Set.ofList
 
+/// The holder name of a fold's range operand, else the bare `__range<i>`.
+let reduceRangeName (i: int) (arr: IRExpr) : string =
+    match (emission ()).Handoffs.ReduceRangeHolders.TryGetValue arr with
+    | true, n -> n
+    | _ -> $"__range{i}"
+
 /// The C++ expression for a loop level's (un-subtracted) upper bound. Shared
 /// by genForLoopHeader (the `for` header renderer) and the MPI-dense slab
 /// prologue (which needs the OUTERMOST level's extent to compute per-rank
 /// [lo, hi) bounds) -- factored so the two can never drift.
-/// The C++ holders a fold over a deferred computation declared for its
-/// RUNTIME-extent anonymous range operands (`reduce(method_for(0..n) <@> k,
-/// op)`, `0..{ let .. ; bump(s) }` -- gap G201), by operand node (reference
-/// identity): the fold's array-name maps read the holder instead of a bare
-/// `__range<i>` nothing declared. Set by CodeGenBinding.genReduceComputeBinding
-/// for the extent of its own emission.
-let reduceRangeHolders =
-    new System.Threading.ThreadLocal<System.Collections.Generic.Dictionary<IRExpr, string>>(fun () ->
-        System.Collections.Generic.Dictionary<IRExpr, string>(HashIdentity.Reference))
-
-/// The holder name of a fold's range operand, else the bare `__range<i>`.
-let reduceRangeName (i: int) (arr: IRExpr) : string =
-    match reduceRangeHolders.Value.TryGetValue arr with
-    | true, n -> n
-    | _ -> $"__range{i}"
-
 let genLoopBoundExpr (compoundArrays: Set<string>) (binding: LoopIndexBinding) : string =
     match binding.Extent with
     | IRLit (IRLitInt n) -> string n
@@ -3567,43 +3543,10 @@ let tryGenFlatElementwiseNest
 // licenses -- and the record says so. A stash still open when its last
 // member's arm returns is flushed after it the same way.
 
-type internal SibStash =
-    { SName: string; SCodeGen: LoopNestCodeGen; SNames: Map<int, string>
-      SOperandTypes: IRArrayType list; SIndent: int }
-
-/// A STREAMED halo member's run loop (E1 / G106, kind SibHaloStream): its
-/// geometry key, its per-run body (slab bounds + kernel loop, scoped), its
-/// window name, and its ordinary render (the fallback flush).
-type internal SegStash =
-    { GName: string; GKey: string; GBody: string list; GWin: string; GNormal: unit -> string list }
-
-type internal SibEmission =
-    { Group: Blade.Optimize.SiblingMapGroup
-      mutable Committed: bool
-      mutable Stash: SibStash list
-      mutable SegStash: SegStash list
-      mutable Completed: bool }
-
-let internal siblingEmissionStorage =
-    System.Threading.AsyncLocal<System.Collections.Generic.Dictionary<int, SibEmission>>()
-let internal siblingEmissionCell () : System.Collections.Generic.Dictionary<int, SibEmission> =
-    let v = siblingEmissionStorage.Value
-    if isNull (box v) then
-        let fresh = System.Collections.Generic.Dictionary<int, SibEmission>()
-        siblingEmissionStorage.Value <- fresh
-        fresh
-    else v
-/// The member being emitted, keyed by its C++ output name (the apply emitter
-/// knows the name, not the let id): (group id, member position).
-let internal siblingPendingStorage =
-    System.Threading.AsyncLocal<System.Collections.Generic.Dictionary<string, int * int>>()
-let internal siblingPendingCell () : System.Collections.Generic.Dictionary<string, int * int> =
-    let v = siblingPendingStorage.Value
-    if isNull (box v) then
-        let fresh = System.Collections.Generic.Dictionary<string, int * int>()
-        siblingPendingStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Handoffs.SiblingEmission` (CppEmission, CodeGenState.fs).
+let internal siblingEmissionCell () : System.Collections.Generic.Dictionary<int, SibEmission> = (emission ()).Handoffs.SiblingEmission
+/// The emission state's `Handoffs.SiblingPending` (CppEmission, CodeGenState.fs).
+let internal siblingPendingCell () : System.Collections.Generic.Dictionary<string, int * int> = (emission ()).Handoffs.SiblingPending
 
 let internal siblingSubject (g: Blade.Optimize.SiblingMapGroup) = $"""{g.Region}: {String.concat ", " g.Names}"""
 
@@ -6278,47 +6221,6 @@ let hoistFreshPoolCallArgs (builder: IRBuilder) (e: IRExpr) : (IRId * IRExpr) li
         | _ -> ([], e)
     go e
 
-/// One tracked allocation, with everything needed to free it recorded at
-/// REGISTRATION time. TemplateArgs in particular is stored verbatim rather than
-/// recomputed at scope exit, so a later hoist cannot make the free's template
-/// arguments drift from the allocation's.
-type TrackedAlloc =
-    /// allocate<> / allocate_strict<> pool + pointer skeleton, freed by the
-    /// mirrored runtime routine. OwnedExtentsName is Some only where this site
-    /// itself did `new size_t[R]` (genApplyCombinator and the fused leaves);
-    /// static-constexpr and borrowed-alias extents are None.
-    | PoolAlloc of
-        ArrayName: string *
-        Routine: string *
-        TemplateArgs: string *
-        OwnedExtentsName: string option *
-        OwnerBindingId: IRId option
-    /// Streamed `_fb_p` fiber buffers: plain `delete[] <name>;`.
-    /// Registered by the streamedNestSetup call sites when a frame is live.
-    | RawAlloc of Name: string * OwnerBindingId: IRId option
-    /// An `Array<T,1> N = { new T[n], ext }` whose backing is a raw `new[]`
-    /// rather than an allocate<> pool (the mask / sort / unique / union /
-    /// intersect family): `delete[] N.data;`. The tracked NAME is the wrapper
-    /// `N`, not `N.data`, so the return-suppression token test in genFuncBody
-    /// still recognises `return N;`. OwnedExtentsName mirrors PoolAlloc's --
-    /// Some where the site did its own `new size_t[R]` -- and is deleted under
-    /// the SAME spare/free decision as the backing, which is the whole reason
-    /// it is a field here instead of a separate RawAlloc registration.
-    | RawArrayData of Name: string * OwnedExtentsName: string option * OwnerBindingId: IRId option
-    /// Ragged / compound teardown. Unlike PoolAlloc there is no template-argument
-    /// mirror to preserve: the ragged and compound layouts have no per-level span
-    /// formula, so the free is a fixed runtime call whose arguments are all NAMES
-    /// chosen at the emission site. Storing the fully rendered argument list
-    /// (rather than a wrapper name plus a convention) is what keeps a site that
-    /// shares its input's tables from being freed as though it owned them.
-    /// Name is the wrapper (for suppression/token tests); Routine is the
-    /// unqualified nested_array_utilities function; Args the complete call text.
-    | ShapedAlloc of
-        Name: string *
-        Routine: string *
-        Args: string *
-        OwnerBindingId: IRId option
-
 let internal trackedAllocName (t: TrackedAlloc) : string =
     match t with
     | PoolAlloc (n, _, _, _, _) -> n
@@ -6333,63 +6235,19 @@ let internal trackedAllocOwner (t: TrackedAlloc) : IRId option =
     | RawArrayData (_, _, o) -> o
     | ShapedAlloc (_, _, _, o) -> o
 
-type AllocScopeKind = SFunc | SLoop
+/// The emission state's `Tables.AllocScopeStack` (CppEmission, CodeGenState.fs).
+let allocScopeStackCell () : AllocScope list ref = (emission ()).Tables.AllocScopeStack
 
-/// One live scope's bookkeeping. Mutable because registration happens deep inside
-/// string-building code that cannot thread a return value back out; the frame is
-/// reached through the AsyncLocal stack instead.
-type AllocScope = {
-    Kind: AllocScopeKind
-    /// Newest FIRST (prepend). Plain iteration at pop time is therefore
-    /// registration-REVERSE order, which is what guarantees a result that borrows
-    /// an operand's `.extents` is freed before that operand.
-    mutable Allocs: TrackedAlloc list
-    mutable Escapes: Set<IRId>
-    mutable SuppressNames: Set<string>
-    mutable CurrentOwner: IRId option
-    /// Streamed fiber buffers (`_fb_p*`) DECLARED while this frame was live.
-    /// Their C++ names die with the frame's closing brace, so the pop (and the
-    /// exception-path truncate) retires them from streamBufDeclsCell -- a later
-    /// nest in a different scope must re-declare, not reference a dead name.
-    mutable StreamBufNames: Set<string>
-}
+/// The emission state's `Tables.MainAllocLedger` (CppEmission, CodeGenState.fs).
+let mainAllocLedgerCell () : Map<string, TrackedAlloc> ref = (emission ()).Tables.MainAllocLedger
 
-let internal allocScopeStackStorage =
-    System.Threading.AsyncLocal<AllocScope list ref>()
-
-let allocScopeStackCell () : AllocScope list ref =
-    let v = allocScopeStackStorage.Value
-    if isNull (box v) then
-        let fresh = ref []
-        allocScopeStackStorage.Value <- fresh
-        fresh
-    else v
-
-/// MAIN'S LEDGER (gap G92): main's top level registers nothing for freeing
-/// (module bindings live for the whole program), but an owned move at main must
-/// still know how its target's pool was allocated before freeing it. Every
-/// registration made with NO live frame is recorded here by name; it frees
-/// nothing and is read only by `renderOwnedMove`.
-let internal mainAllocLedgerStorage =
-    System.Threading.AsyncLocal<Map<string, TrackedAlloc> ref>()
-
-let mainAllocLedgerCell () : Map<string, TrackedAlloc> ref =
-    let v = mainAllocLedgerStorage.Value
-    if isNull (box v) then
-        let fresh = ref Map.empty
-        mainAllocLedgerStorage.Value <- fresh
-        fresh
-    else v
-
-/// Fresh refs, never a mutation of the one found (see CodeGenState.freshCell).
+/// Empty the allocation scope stack and main's ledger of THIS emission: the
+/// genModule* belt (a previous module that raised mid-emission must not leave a
+/// frame active for this one's bindings).
 let resetAllocScopeStack () : unit =
-    freshCell allocScopeStackStorage []
-    freshCell mainAllocLedgerStorage Map.empty
-
-/// This file's per-program cells; called at every program-assembly entry.
-let resetLoopNestCells () : unit =
-    freshCell streamBufDeclsStorage Set.empty
-    resetAllocScopeStack ()
+    let tables = (emission ()).Tables
+    tables.AllocScopeStack.Value <- []
+    tables.MainAllocLedger.Value <- Map.empty
 
 let currentAllocScope () : AllocScope option =
     match (allocScopeStackCell ()).Value with

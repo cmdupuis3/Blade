@@ -37,6 +37,7 @@ open Blade.IRLift
 /// tables and match patterns are not rewritten (none holds a projection of a
 /// deferred tuple a lane evaluates).
 let private rewriteWith (dv: DeferredView) (isMember: IRId -> bool) (value: IRExpr) : IRExpr =
+    // WALKER: spine -- follows nested structural projections `t[i][j]`; default delegates to IRLift.deferredTupleMembersOf (None = left as written); inherits that function's open gap (finding K10-F3)
     let rec membersOf (e: IRExpr) : IRExpr list option =
         match e with
         | IRTupleProj (b, k, false) ->

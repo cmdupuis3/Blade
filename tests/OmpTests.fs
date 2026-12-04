@@ -2509,10 +2509,15 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                  let split (cpp: string) =
                      let m = System.Text.RegularExpressions.Regex.Match(cpp, @"\n    (auto __wrap_\w+_s = |double s = )")
                      let at = if m.Success then m.Index else cpp.IndexOf anchor
-                     // the one head line the FOLD's route decides: the scatter
-                     // runtime's include (asserted per build below)
+                     // the two head lines the FOLD's route decides: the scatter
+                     // runtime's include and the fold-lane helper's (the row-slot
+                     // form calls `blade_fold::chunk_lo`); both asserted per
+                     // build below. The helper's include is per PROGRAM (G352):
+                     // while its cell was never reset, every build of a process
+                     // carried it and the heads compared equal by accident.
                      let scatterInclude = "#include \"blade_orbit_scatter.hpp\"\n"
-                     if at < 0 then None else Some (cpp.Substring(0, at).Replace(scatterInclude, ""), cpp.Substring(at))
+                     let lanesInclude = "#include \"blade_fold_lanes.hpp\"\n"
+                     if at < 0 then None else Some (cpp.Substring(0, at).Replace(scatterInclude, "").Replace(lanesInclude, ""), cpp.Substring(at))
                  match split dCpp, split oCpp, split pCpp with
                  | None, _, _ | _, None, _ | _, _, None -> Error "the fold's first line (`double s = `) is missing from a build"
                  | Some (dHead, dFold), Some (oHead, oFold), Some (pHead, pFold) ->
@@ -2522,6 +2527,10 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                      let inc = "#include \"blade_orbit_scatter.hpp\""
                      if not (dCpp.Contains inc && oCpp.Contains inc) || pCpp.Contains inc then
                          Error "the scatter runtime include must be in the default / slots=0 builds only"
+                     elif [ dCpp; oCpp; pCpp ] |> List.exists (fun c -> c.Contains "#include \"blade_fold_lanes.hpp\"" <> c.Contains "blade_fold::") then
+                         Error "the fold-lane helper's include must be in exactly the builds that call blade_fold::"
+                     elif not (pCpp.Contains "blade_fold::chunk_lo(") then
+                         Error "the prefer build's row-slot team does not chunk through blade_fold::chunk_lo"
                      elif not (dHead = oHead && dHead = pHead) then
                          Error "the producer C++ (everything before the fold, the scatter include aside) differs between default / slots=0 / prefer"
                      elif countOf census dHead <> 0 then

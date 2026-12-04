@@ -65,7 +65,7 @@ open Blade.OptimizeComputeElision
 /// materialized; the admission and the model still run and a recompute it
 /// would have chosen records `recompute` DECLINED ("disabled by
 /// BLADE_RECOMPUTE") with both costs. Unset = on. Read per call.
-let recomputeEnabled () = gateOn "BLADE_RECOMPUTE"
+let recomputeEnabled () = gateOn Blade.Knobs.recompute
 
 /// The widest fan-out the recompute family prices (PM05: fan-outs 2 / 4 / 8).
 /// Past it a computed intermediate keeps its pool, recorded.
@@ -78,6 +78,54 @@ let private recordRecompute (subject: string) (outcome: Blade.Effects.DecisionOu
 
 /// A recompute with map consumers, recorded once elementwise fusion has run.
 type RecomputePending = { RcSubject: string; RcProducer: ApplyInfo; RcEvidence: string list }
+
+// ---- recompute's admissions, the named checks (cleanup K9) ------------------
+// A check answers Ok or Error (the decline text: the first one is the
+// verdict); each admission runs its checks in order in one `admission { }`
+// block, in the order the ladder it replaces tested them. The capture and
+// assignment checks are compute elision's (ceNotCaptured, ceNotAssigned).
+
+/// No extent a type carries reads the let `xn`.
+let private rcNotReadByExtent (inExtent: bool) (xn: string) : Result<unit, string> =
+    if inExtent then Error $"`{xn}` is read by an extent expression a type carries" else Ok ()
+
+/// Every reference to `xn` is in the statements of its own block.
+let private rcReadOnlyInBlock (here: int) (total: int) (xn: string) : Result<unit, string> =
+    if here <> total then Error $"`{xn}` is also read outside the statements of its own block (a capture or a nested region)" else Ok ()
+
+/// At most maxRecomputeConsumers statements read `xn`.
+let private rcWithinConsumerCap (readers: int) (xn: string) : Result<unit, string> =
+    if readers > maxRecomputeConsumers then
+        Error $"`{xn}` is read by {readers} statements (the selection takes at most {maxRecomputeConsumers} consumers; more keep the pool)"
+    else Ok ()
+
+/// The producer kernel is proved total (the IRTotality audit).
+let private rcProducerTotal (resolve: IRExpr -> IRCallable option) (deferredW: IRId -> bool) (p: ApplyInfo) : Result<unit, string> =
+    match Blade.IRTotality.auditApply resolve (fun _ -> None) deferredW p with
+    | Error why -> Error $"the producer kernel is not proved total ({why})"
+    | Ok () -> Ok ()
+
+/// The cost model prices the producer as cheap: no heavy operation, at most
+/// cheapProducerOps operations per cell.
+let private rcProducerCheap (resolve: IRExpr -> IRCallable option) (stored: IRExpr -> string option) (p: ApplyInfo) : Result<unit, string> =
+    match Blade.CostModel.mapPerCell resolve stored p with
+    | Error why -> Error $"the model cannot price the producer ({why})"
+    | Ok pc when not pc.CellOps.Heavy.IsEmpty ->
+        let heavy = String.concat ", " pc.CellOps.Heavy
+        Error $"the producer is not cheap: {Blade.CostModel.opsText pc.CellOps} ({heavy}; a division or transcendental is never recomputed in v1)"
+    | Ok pc when pc.CellOps.Count > Blade.CostModel.cheapProducerOps ->
+        Error $"the producer is not cheap: {Blade.CostModel.opsText pc.CellOps} (cap {Blade.CostModel.cheapProducerOps} ops/cell)"
+    | Ok _ -> Ok ()
+
+/// A map consumer reads `xn`'s cell exactly once.
+let private rcConsumerReadsCellOnce (refsOf: IRId -> IRExpr -> int) (hk: IRCallable) (pos: int) (xn: string) : Result<unit, string> =
+    if refsOf hk.Params.[pos].VarId hk.Body <> 1 then
+        Error $"a consumer kernel reads `{xn}`'s cell {refsOf hk.Params.[pos].VarId hk.Body} times (exactly once is required)"
+    else Ok ()
+
+/// The cost model's selection recomputes (else the pool is materialized).
+let private rcModelRecomputes (recompute: bool) (reason: string) : Result<unit, string> =
+    if not recompute then Error ("materialized -- " + reason) else Ok ()
 
 let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IRModule * RecomputePending list =
     if modul.Functions |> List.exists _.IsCudaKernel then (modul, []) else
@@ -183,15 +231,15 @@ let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IR
                 let here = readers |> List.sumBy (fun (_, v) -> refsOf xid v)
                 // one reading statement is compute elision's domain: silent
                 if readers.Length < 2 then ()
-                elif Set.contains xid captured then decline $"`{xn}` is captured by a kernel or closure" []
-                elif assigned.Contains xid then decline $"`{xn}` is assigned" []
-                elif embeddedExtentExprs root |> List.sumBy (refsOf xid) > 0 then
-                    decline $"`{xn}` is read by an extent expression a type carries" []
-                elif here <> total then
-                    decline $"`{xn}` is also read outside the statements of its own block (a capture or a nested region)" []
-                elif readers.Length > maxRecomputeConsumers then
-                    decline $"`{xn}` is read by {readers.Length} statements (the selection takes at most {maxRecomputeConsumers} consumers; more keep the pool)" []
                 else
+                match admission {
+                          do! ceNotCaptured (Set.contains xid captured) xn
+                          do! ceNotAssigned (assigned.Contains xid) xn
+                          do! rcNotReadByExtent (embeddedExtentExprs root |> List.sumBy (refsOf xid) > 0) xn
+                          do! rcReadOnlyInBlock here total xn
+                          do! rcWithinConsumerCap readers.Length xn } with
+                | Error why -> decline why []
+                | Ok () ->
                 // ---- the consumers -----------------------------------------
                 let classify (sv: IRExpr) : Result<Choice<IRExpr * IRExpr option, ApplyInfo>, string> =
                     match sv with
@@ -214,32 +262,20 @@ let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IR
                     match resolve p.Kernel with
                     | None -> Some "the producer kernel does not resolve to a callable"
                     | Some pkc ->
-                        if not (tilePlainInfo p) then Some "the producer is not a plain dense map or co-iteration"
-                        elif not (tilePlainKernel pkc p.Arrays.Length) then Some "the producer kernel declares symmetry, a parallel strategy or arity polymorphism"
-                        elif p.Arrays |> List.exists (function IRVar (id, _) -> streamedIds.Contains id | _ -> false) then Some streamedOperandWhy
-                        elif not (p.Arrays |> List.forall (function IRVar (id, _) -> not (deferredIds.Contains id) | IRRange _ -> true | _ -> false)) then
-                            Some "an operand of the producer is not a stored name or a range"
-                        elif not (embeddedExtentExprs (IRApplyCombinator p) |> List.forall plainExtent) then
-                            Some "an extent of the producer is not a literal, a scalar name or an extent read"
-                        else
-                        match Blade.IRTotality.auditApply resolve (fun _ -> None) deferredW p with
-                        | Error why -> Some $"the producer kernel is not proved total ({why})"
-                        | Ok () ->
-                        if mayWrite (IRApplyCombinator p) then Some "the producer may write (a writing producer is evaluated once, at its definition: G45)"
-                        elif not (tilePureBody resolver Set.empty pkc.Body) then Some "the producer kernel is not repeatable"
-                        elif p.Arrays.Length > 1
-                             && (let exts = p.ArrayTypes |> List.map staticExtents
-                                 exts |> List.exists (List.exists Option.isNone) || (exts |> List.distinct |> List.length) > 1) then
-                            Some "a co-iteration producer over run-time or unequal extents"
-                        else
-                        match Blade.CostModel.mapPerCell resolve stored p with
-                        | Error why -> Some $"the model cannot price the producer ({why})"
-                        | Ok pc when not pc.CellOps.Heavy.IsEmpty ->
-                            let heavy = String.concat ", " pc.CellOps.Heavy
-                            Some $"the producer is not cheap: {Blade.CostModel.opsText pc.CellOps} ({heavy}; a division or transcendental is never recomputed in v1)"
-                        | Ok pc when pc.CellOps.Count > Blade.CostModel.cheapProducerOps ->
-                            Some $"the producer is not cheap: {Blade.CostModel.opsText pc.CellOps} (cap {Blade.CostModel.cheapProducerOps} ops/cell)"
-                        | Ok _ -> None
+                        admission {
+                            do! require (tilePlainInfo p) "the producer is not a plain dense map or co-iteration"
+                            do! require (tilePlainKernel pkc p.Arrays.Length) "the producer kernel declares symmetry, a parallel strategy or arity polymorphism"
+                            do! require (not (p.Arrays |> List.exists (function IRVar (id, _) -> streamedIds.Contains id | _ -> false))) streamedOperandWhy
+                            do! require (p.Arrays |> List.forall (function IRVar (id, _) -> not (deferredIds.Contains id) | IRRange _ -> true | _ -> false)) "an operand of the producer is not a stored name or a range"
+                            do! require (embeddedExtentExprs (IRApplyCombinator p) |> List.forall plainExtent) "an extent of the producer is not a literal, a scalar name or an extent read"
+                            do! rcProducerTotal resolve deferredW p
+                            do! require (not (mayWrite (IRApplyCombinator p))) "the producer may write (a writing producer is evaluated once, at its definition: G45)"
+                            do! require (tilePureBody resolver Set.empty pkc.Body) "the producer kernel is not repeatable"
+                            do! require (not (p.Arrays.Length > 1
+                                              && (let exts = p.ArrayTypes |> List.map staticExtents
+                                                  exts |> List.exists (List.exists Option.isNone) || (exts |> List.distinct |> List.length) > 1))) "a co-iteration producer over run-time or unequal extents"
+                            do! rcProducerCheap resolve stored p }
+                        |> declineOf
                 match producerProblem with
                 | Some why -> decline why []
                 | None ->
@@ -270,21 +306,20 @@ let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IR
                             let pos = h.Arrays |> List.findIndex (isX xid)
                             let problem =
                                 match tileKernelOf localCallables h with
-                                | _ when not (Blade.Toolchain.envFlag "BLADE_FUSION" true) ->
+                                | _ when not (Blade.Toolchain.envFlag Blade.Knobs.fusion true) ->
                                     Some "elementwise fusion, a map consumer's realization, is disabled (BLADE_FUSION)"
                                 | None -> Some "a consumer's kernel is not a resolvable callable"
                                 | Some hk ->
-                                    if not (tilePlainInfo h) then Some "a consumer is not a plain dense map or co-iteration"
-                                    elif not (tilePlainKernel hk h.Arrays.Length) then Some "a consumer kernel declares symmetry, a parallel strategy or arity polymorphism"
-                                    elif not (tilePureBody resolver Set.empty hk.Body) then Some "a consumer kernel is not repeatable"
-                                    elif refsOf hk.Params.[pos].VarId hk.Body <> 1 then Some $"a consumer kernel reads `{xn}`'s cell {refsOf hk.Params.[pos].VarId hk.Body} times (exactly once is required)"
-                                    // fusion splices a computed operand's own leaves too:
-                                    // count every leaf the fused nest would read (Codex)
-                                    elif (h.Arrays |> List.sumBy (fun a -> if isX xid a then 0 else fusedLeaves a)) + p.Arrays.Length > 8 then
-                                        Some "the fused nest's leaves (the consumer's other operands, expanded, plus the producer's) would exceed elementwise fusion's fan-in cap (8)"
-                                    elif h.SharedIndexTypes.IsEmpty && h.Arrays.Length + p.Arrays.Length - 1 > 1 && p.SharedIndexTypes.IsEmpty then
-                                        Some "a fused node would read as an outer product (no shared index records)"
-                                    else None
+                                    admission {
+                                        do! require (tilePlainInfo h) "a consumer is not a plain dense map or co-iteration"
+                                        do! require (tilePlainKernel hk h.Arrays.Length) "a consumer kernel declares symmetry, a parallel strategy or arity polymorphism"
+                                        do! require (tilePureBody resolver Set.empty hk.Body) "a consumer kernel is not repeatable"
+                                        do! rcConsumerReadsCellOnce refsOf hk pos xn
+                                        // fusion splices a computed operand's own leaves too:
+                                        // count every leaf the fused nest would read (Codex)
+                                        do! require (not ((h.Arrays |> List.sumBy (fun a -> if isX xid a then 0 else fusedLeaves a)) + p.Arrays.Length > 8)) "the fused nest's leaves (the consumer's other operands, expanded, plus the producer's) would exceed elementwise fusion's fan-in cap (8)"
+                                        do! require (not (h.SharedIndexTypes.IsEmpty && h.Arrays.Length + p.Arrays.Length - 1 > 1 && p.SharedIndexTypes.IsEmpty)) "a fused node would read as an outer product (no shared index records)" }
+                                    |> declineOf
                             match problem with
                             | Some why -> Error why
                             | None ->
@@ -310,10 +345,11 @@ let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IR
                         verdict.Selection
                         legality
                         verdict.CostLine ]
-                if not verdict.Recompute then
-                    decline ("materialized -- " + verdict.Reason) ev
-                elif not enabled then decline "disabled by BLADE_RECOMPUTE" ev
-                else
+                match admission {
+                          do! rcModelRecomputes verdict.Recompute verdict.Reason
+                          do! require enabled "disabled by BLADE_RECOMPUTE" } with
+                | Error why -> decline why ev
+                | Ok () ->
                     dropped.Add i |> ignore
                     for (at, v', _, _, _) in prepared do
                         match at with

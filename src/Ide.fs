@@ -2294,7 +2294,7 @@ let renderSurfaceWith (id: int option) (compilerVersion: string) : string =
     |> List.iteri (fun i (word, kw) ->
         if i > 0 then sb.Append ',' |> ignore
         sb.Append("{\"word\":\"").Append(jsonEscape word)
-          .Append("\",\"token\":\"").Append(sprintf "%A" kw).Append("\"}") |> ignore)
+          .Append("\",\"token\":\"").Append(Blade.StableKey.text (box kw)).Append("\"}") |> ignore)
     sb.Append "]," |> ignore
     // Declaration order, not the length-sorted `operators`: that ordering
     // exists for maximal munch and would read as churn in a snapshot diff.

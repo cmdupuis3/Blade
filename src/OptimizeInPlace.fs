@@ -13,7 +13,7 @@ open Blade.OptimizeTranspose
 
 /// BLADE_LU_COMPANION=0|off keeps the per-solve column-major rebuild
 /// (`declined -- disabled by BLADE_LU_COMPANION`). Unset = on. Read per call.
-let luCompanionEnabled () = gateOn "BLADE_LU_COMPANION"
+let luCompanionEnabled () = gateOn Blade.Knobs.luCompanion
 
 /// The admitted LU factors and solves (rule `lu-companion v1`). Read by
 /// CodeGenBinding.genLuBinding / genLuSolveBinding (main's top level only).
@@ -44,6 +44,20 @@ let private recordLuCompanion (subject: string) (outcome: Blade.Effects.Decision
         { Blade.Effects.Rule = "lu-companion"; Version = 1
           Span = declSpanOf subject; Subject = subject
           Outcome = outcome; Evidence = evidence }
+
+// ---- the companion's admission, the named checks (cleanup K9) ---------------
+
+/// A top-level solve reads the factor `fName`'s two halves.
+let private luHasTopLevelSolve (none: bool) (fName: string) : Result<unit, string> =
+    if none then
+        Error $"no top-level `m.lu_solve` / `m.lu_solve_t` binding reads `{fName}`'s two halves (a solve nested in a larger expression or in a function body keeps the per-solve copy)"
+    else Ok ()
+
+/// The factor is never written (the never-written closure's proof).
+let private luFactorNeverWritten (closure: Lazy<Set<IRId> -> Result<string, string>>) (fid: IRId) : Result<string, string> =
+    match closure.Force () (Set.singleton fid) with
+    | Error why -> Error $"the factor may be written, so the companion could go stale: {why}"
+    | Ok proof -> Ok proof
 
 /// Rule `lu-companion v1` (see the banner above).
 let planLuCompanion (lapackGateProbe: unit -> bool) (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) : unit =
@@ -89,12 +103,11 @@ let planLuCompanion (lapackGateProbe: unit -> bool) (programFuncs: IRCallable li
                 // is assignable; Codex review round 1 of wave 5 found the old
                 // refusal declined EVERY factor): the closure below refuses a
                 // factor that is actually assigned or written.
-                if solves.IsEmpty then Error $"no top-level `m.lu_solve` / `m.lu_solve_t` binding reads `{b.Name}`'s two halves (a solve nested in a larger expression or in a function body keeps the per-solve copy)"
-                elif not (lapackGateProbe ()) then Error "the LAPACK route is off (BLADE_BLAS / OPENBLAS_DIR): the native factor's solves already read the row-major factor in place, nothing to save"
-                else
-                    match closure.Force () (Set.singleton b.Id) with
-                    | Error why -> Error $"the factor may be written, so the companion could go stale: {why}"
-                    | Ok proof -> Ok [ $"never-written closure: {proof}"; "C++ lane, routed (LAPACK) arm, main top level; the LLVM lane refuses IRLu (recorded, C++ fallback); the interpreter runs the native twin" ]
+                admission {
+                    do! luHasTopLevelSolve solves.IsEmpty b.Name
+                    do! require (lapackGateProbe ()) "the LAPACK route is off (BLADE_BLAS / OPENBLAS_DIR): the native factor's solves already read the row-major factor in place, nothing to save"
+                    let! proof = luFactorNeverWritten closure b.Id
+                    return [ $"never-written closure: {proof}"; "C++ lane, routed (LAPACK) arm, main top level; the LLVM lane refuses IRLu (recorded, C++ fallback); the interpreter runs the native twin" ] }
             match decision with
             | Error why -> recordLuCompanion b.Name (Blade.Effects.Declined why) []
             | Ok ev when not enabled -> recordLuCompanion b.Name (Blade.Effects.Declined "disabled by BLADE_LU_COMPANION") (what :: ev)
@@ -125,7 +138,7 @@ let planLuCompanion (lapackGateProbe: unit -> bool) (programFuncs: IRCallable li
 /// hands the writer the source's own pool -- the flatten was a linear copy
 /// of exactly those cells in exactly that order -- instead of a new buffer
 /// and a copy. `0`/`off` = the copy. Read per call by the C++ emitter.
-let sinkAliasEnabled () = gateOn "BLADE_SINK_ALIAS"
+let sinkAliasEnabled () = gateOn Blade.Knobs.sinkAlias
 
 /// The decision record of provider-sink v1 (written by the C++ emitter).
 let recordProviderSink (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
@@ -135,7 +148,7 @@ let recordProviderSink (subject: string) (outcome: Blade.Effects.DecisionOutcome
           Outcome = outcome; Evidence = evidence }
 /// BLADE_GROUP_VIEW=0|off keeps the CSR pool copy and the ungroup copy;
 /// unset = on. Read per call.
-let groupViewEnabled () = gateOn "BLADE_GROUP_VIEW"
+let groupViewEnabled () = gateOn Blade.Knobs.groupView
 
 /// The plan's verdicts, read by the C++ emitter (genGroupByBinding,
 /// genUngroupBinding), which records the decision where it emits: a group_by
@@ -346,7 +359,7 @@ let planStructuralGroupView (programFuncs: IRCallable list) (foreignRefs: Set<IR
 // ===========================================================================
 
 /// BLADE_GROUP_ROWMAP=0|off keeps the ungroup copy; unset = on. Read per call.
-let groupRowMapEnabled () = gateOn "BLADE_GROUP_ROWMAP"
+let groupRowMapEnabled () = gateOn Blade.Knobs.groupRowmap
 
 /// The plan's verdicts, read by the C++ emitter (genUngroupBinding): an
 /// ungroup binding id -> (its row map's id, verdict); and, written by the
@@ -449,10 +462,12 @@ let planGroupRowMap (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (mo
         | IRSegmentsGrid _ -> Error "a tile grouping (segments(C0, C1)): a tile is a rectangular window of the row-major axes, not a run of one, so the map's pool is not the reassembled array's layout"
         | IRGroupKeys _ -> Error "a key grouping (group_keys): its rows are in the permuted order, so reassembly is a scatter (G90 v2)"
         | IRSegments (offsets, _) ->
-            if hasMpi then Error "an MPI build (slab-distributed storage is not audited)"
-            elif hasCuda then Error "the module holds a CUDA kernel (device copies are not audited)"
-            elif not (groupShaped h.Type) then Error "the map's result is not a grouped value (it does not keep the member axis)"
-            else
+            match admission {
+                      do! gvNotMpi hasMpi
+                      do! require (not hasCuda) "the module holds a CUDA kernel (device copies are not audited)"
+                      do! require (groupShaped h.Type) "the map's result is not a grouped value (it does not keep the member axis)" } with
+            | Error why -> Error why
+            | Ok () ->
             match plainRank1 u.Type, elemOf h.Type with
             | None, _ -> Error "the reassembled array is not a plain dense rank-1 array with a literal extent"
             | Some (ue, n), Some he when ue = he ->

@@ -11,7 +11,12 @@
 
   <ItemGroup>
     <!-- Single-source CG path enumerator shared with the compiler's static
-         model (Blade.fsproj compiles the same file). Zero opens; first. -->
+         model (Blade.fsproj compiles the same file). Zero opens. It reports a
+         contradiction through Blade.Failure and prints keys with
+         Blade.StableKey (K17): the oracle compiles a stand-in for the first
+         and the compiler's own file for the second, both ahead of it. -->
+    <Compile Include="CompilerStandIns.fs" />
+    <Compile Include="../../src/StableKey.fs"><Link>StableKey.fs</Link></Compile>
     <Compile Include="../../src/ml/compiler/MLSpec.fs"><Link>MLSpec.fs</Link></Compile>
     <Compile Include="MathUtils.fs" />
     <Compile Include="Irreps.fs" />

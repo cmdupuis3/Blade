@@ -142,7 +142,7 @@ let mutable private rootsMemo : (string * string * string list) option = None
 /// The stdlib roots that actually exist, in search order.
 let stdlibRoots () : string list =
     let envVal =
-        match Environment.GetEnvironmentVariable "BLADE_STDLIB" with
+        match Knobs.raw Knobs.stdlib with
         | null -> "" | v -> v
     let cwd = try Directory.GetCurrentDirectory() with _ -> ""
     match rootsMemo with

@@ -1,0 +1,22 @@
+// TEST: A Writing Map In A Block Passed As An Argument Runs Once
+// ============================================================================
+// K10 finding F5 (gap G45's rule): a named map whose kernel WRITES runs once,
+// completely, at its definition, in every scope. At module level the pass that
+// forces it walked only a binding's statement spine (lets, ifs, matches), so a
+// block standing in an EXPRESSION position -- here a call argument -- kept its
+// writing map deferred, and the C++ lane rejected its own code (BL9002); the
+// LLVM lane ran it once. The pass descends through every node now.
+// m = [1, 2, 3] is read by two folds: r = 6 + 6 = 12, and the kernel ran once
+// per cell, so the counter is 3 (6 would be once per read).
+// ============================================================================
+let mut cnt: Array<Float64 like Idx<1>> = [0.0]
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+function idg(v: Float64) -> Float64 = v
+let r = idg({
+    let m = method_for(xs) <@> lambda(x) -> { cnt(0) = cnt(0) + 1.0; x }
+    reduce(m, (+)) + reduce(m, (+))
+})
+let c = cnt(0)
+// EXPECT: r = 12.0
+// EXPECT: c = 3.0
+// EXPECT: cnt = [3.0]

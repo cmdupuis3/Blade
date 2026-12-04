@@ -356,6 +356,61 @@ let cellKernelCellTerm (ck: IRCallable) : CellTerm option =
 /// Plan the hot-row schedule over one module: function-body let chains and
 /// the top-level binding sequence alike. Records into `HotRowTable` and the
 /// decision collector (`hot-row-fold`); the IR is untouched.
+// ---- the hot-row and cell-epilogue admissions, the named checks (cleanup K9) --
+// A check answers Ok or Error (the decline text: the first one is the
+// verdict); each admission runs its checks in order in one `admission { }`
+// block, in the order the ladder it replaces tested them. A statement between
+// the producer and its fold is judged by the interval checks (`iName`); the
+// first two are shared with the compact-row plan (OptimizeCompactRows.fs).
+
+/// The statement `iName` between the producer and the fold is no inline lifetime boundary.
+let hrNotLifetimeBoundary (barrier: bool) (iName: string) : Result<unit, string> =
+    if barrier then Error $"`{iName}` is an inline lifetime boundary between the producer and the fold" else Ok ()
+
+/// The statement `iName` between the producer and the fold does not read the producer `pName`.
+let hrNotReadingProducer (reads: bool) (iName: string) (pName: string) : Result<unit, string> =
+    if reads then Error $"`{iName}` reads `{pName}` between the producer and the fold" else Ok ()
+
+/// The row kernel reads nothing bound between the producer and the fold.
+let private hrRowKernelBoundBefore (readsIt: bool) (iName: string) : Result<unit, string> =
+    if readsIt then Error $"the row kernel reads `{iName}`, which is bound between the producer and the fold (the row kernel would run before it exists)" else Ok ()
+
+/// The cell kernel reads nothing bound between the producer and the fold.
+let private hrCellKernelBoundBefore (readsIt: bool) (iName: string) : Result<unit, string> =
+    if readsIt then Error $"the cell kernel reads `{iName}`, which is bound between the producer and the fold (it would run before `{iName}` exists)" else Ok ()
+
+/// The statement `iName` references no binding the (row or cell) kernel captures.
+let private hrNotReferencingCapture (references: bool) (iName: string) (kernel: string) : Result<unit, string> =
+    if references then Error $"`{iName}` references a binding the {kernel} kernel captures" else Ok ()
+
+/// The statement `iName` between the producer and the fold is repeatable.
+let private hrRepeatableBetween (notRepeatable: bool) (iName: string) : Result<unit, string> =
+    if notRepeatable then Error $"`{iName}` is not repeatable (an assignment, display output, a provider write, or a call the module cannot judge -- its side-table payload included) between the producer and the fold" else Ok ()
+
+/// A row kernel that may fail cannot move ahead of the statement `iName`.
+let private hrRowKernelMovable (movable: bool) (iName: string) : Result<unit, string> =
+    if not movable then
+        Error $"the row kernel may fail (only `prodsum(row, row)` is proved non-failing) and `{iName}` sits between the producer and the fold: running the row kernel at the producer could move its failure ahead of `{iName}`'s"
+    else Ok ()
+
+/// The fold kernel: a resolved two-parameter callable without a cuda/mpi strategy.
+let private hrFoldKernel (funcs: Map<IRId, IRCallable>) (k: IRExpr) : Result<IRCallable, string> =
+    match resolveCallableIn funcs (fst (peelReynolds k)) with
+    | None -> Error "the fold kernel does not resolve to a callable"
+    | Some fk when fk.Params.Length <> 2 -> Error "the fold kernel is not a two-parameter callable"
+    | Some fk when fk.IsCudaKernel || fk.IsMpiParallel -> Error "the fold kernel carries a cuda/mpi strategy"
+    | Some fk -> Ok fk
+
+/// The row kernel reads the producer `pName` through its own row only.
+let private hrRowKernelOwnRow (beyond: bool) (pName: string) : Result<unit, string> =
+    if beyond then
+        Error $"the row kernel reads `{pName}` beyond its own row (a capture or a direct reference), so it cannot run before the whole array exists"
+    else Ok ()
+
+/// The cell kernel reads the producer `pName` through its own cell only.
+let private hrCellKernelOwnCell (beyond: bool) (pName: string) : Result<unit, string> =
+    if beyond then Error $"the cell kernel reads `{pName}` beyond its own cell (a capture or a direct reference)" else Ok ()
+
 let planHotRowFolds (builder: IRBuilder) (programFuncs: IRCallable list) (modul: IRModule) : unit =
     let funcs = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let facts = cseFactsOf funcs
@@ -456,43 +511,33 @@ let planHotRowFolds (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
                                 // free reference bound in between would be
                                 // read before its declaration (or a shadowed
                                 // outer name would be read instead).
-                                if lifetimeBarrier iVal then Some $"`{iName}` is an inline lifetime boundary between the producer and the fold"
-                                elif Set.contains iId captureIds || Set.contains iId kernelRefs then
-                                    Some $"the row kernel reads `{iName}`, which is bound between the producer and the fold (the row kernel would run before it exists)"
-                                elif Set.contains pId r then Some $"`{iName}` reads `{pName}` between the producer and the fold"
-                                elif not (Set.isEmpty (Set.intersect r captureIds)) then Some $"`{iName}` references a binding the row kernel captures"
-                                elif not (facts iVal).Repeatable || writes iVal || providerEffect iId then Some $"`{iName}` is not repeatable (an assignment, display output, a provider write, or a call the module cannot judge -- its side-table payload included) between the producer and the fold"
-                                elif not kernelMovable then
-                                    Some $"the row kernel may fail (only `prodsum(row, row)` is proved non-failing) and `{iName}` sits between the producer and the fold: running the row kernel at the producer could move its failure ahead of `{iName}`'s"
-                                else None)
-                        match resolveCallableIn funcs (fst (peelReynolds k)) with
-                        | None -> declined "the fold kernel does not resolve to a callable"
-                        | Some fk when fk.Params.Length <> 2 -> declined "the fold kernel is not a two-parameter callable"
-                        | Some fk when fk.IsCudaKernel || fk.IsMpiParallel -> declined "the fold kernel carries a cuda/mpi strategy"
-                        | Some fk ->
-                        if Set.contains pId captureIds || Set.contains pId kernelRefs then
-                            declined $"the row kernel reads `{pName}` beyond its own row (a capture or a direct reference), so it cannot run before the whole array exists"
-                        elif not (facts cinfo.Kernel).Repeatable || writes (IRApplyCombinator cinfo) then
-                            declined "the row kernel is not repeatable (an assignment, display output, or a call the module cannot judge), so running it behind each row could reorder an observable effect"
-                        // G41 (Codex findings 14, 17): the row kernel would run
-                        // between the producer's rows and AHEAD of the outer
-                        // combine's earlier applications, so a producer, an
-                        // outer fold kernel or a seed that WRITES (its write set
-                        // is not proved disjoint from what the row kernel reads)
-                        // could change what a row sees. Conservative, all five
-                        // parties through the shared predicate.
-                        elif (facts pinfo.Kernel).MayWrite || writes (IRApplyCombinator pinfo) then
-                            declined "the producer's kernel may write (an assignment or a mutating call): running the row kernel behind each produced row would move its reads across the producer's later writes"
-                        elif (facts k).MayWrite || writes k then
-                            declined "the outer fold kernel may write: the row values would be computed ahead of its earlier applications, moving the row kernel's reads across its writes"
-                        elif (facts seed).MayWrite || writes seed then
-                            declined "the fold's seed may write: the row values would be computed ahead of it"
-                        elif fk.IsOmpParallel && not (outerLicensed pinfo pk) then
-                            declined "the fold's `where omp` threads it over the rows today (Path B) while the producer's outer level carries no omp licence; behind a serial producer the row folds would lose their team"
-                        else
-                        match offending with
-                        | Some why -> declined why
-                        | None ->
+                                admission {
+                                    do! hrNotLifetimeBoundary (lifetimeBarrier iVal) iName
+                                    do! hrRowKernelBoundBefore (Set.contains iId captureIds || Set.contains iId kernelRefs) iName
+                                    do! hrNotReadingProducer (Set.contains pId r) iName pName
+                                    do! hrNotReferencingCapture (not (Set.isEmpty (Set.intersect r captureIds))) iName "row"
+                                    do! hrRepeatableBetween (not (facts iVal).Repeatable || writes iVal || providerEffect iId) iName
+                                    do! hrRowKernelMovable kernelMovable iName }
+                                |> declineOf)
+                        match admission {
+                                  let! fk = hrFoldKernel funcs k
+                                  do! hrRowKernelOwnRow (Set.contains pId captureIds || Set.contains pId kernelRefs) pName
+                                  do! require (not (not (facts cinfo.Kernel).Repeatable || writes (IRApplyCombinator cinfo))) "the row kernel is not repeatable (an assignment, display output, or a call the module cannot judge), so running it behind each row could reorder an observable effect"
+                                  // G41 (Codex findings 14, 17): the row kernel would run
+                                  // between the producer's rows and AHEAD of the outer
+                                  // combine's earlier applications, so a producer, an
+                                  // outer fold kernel or a seed that WRITES (its write set
+                                  // is not proved disjoint from what the row kernel reads)
+                                  // could change what a row sees. Conservative, all five
+                                  // parties through the shared predicate.
+                                  do! require (not ((facts pinfo.Kernel).MayWrite || writes (IRApplyCombinator pinfo))) "the producer's kernel may write (an assignment or a mutating call): running the row kernel behind each produced row would move its reads across the producer's later writes"
+                                  do! require (not ((facts k).MayWrite || writes k)) "the outer fold kernel may write: the row values would be computed ahead of its earlier applications, moving the row kernel's reads across its writes"
+                                  do! require (not ((facts seed).MayWrite || writes seed)) "the fold's seed may write: the row values would be computed ahead of it"
+                                  do! require (not (fk.IsOmpParallel && not (outerLicensed pinfo pk))) "the fold's `where omp` threads it over the rows today (Path B) while the producer's outer level carries no omp licence; behind a serial producer the row folds would lose their team"
+                                  do! noProblem offending
+                                  return fk } with
+                        | Error why -> declined why
+                        | Ok fk ->
                         // G265: a row kernel that MAY FAIL (not the movable
                         // self-prodsum, not closed-total: `prodsum(row, b)`
                         // checks its extents, BL8011) runs behind each produced
@@ -624,37 +669,33 @@ let planHotRowFolds (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
                 let r = refs iVal
                 // Dominance: the cell kernel runs at the producer, so nothing
                 // it reads may be bound in between.
-                if lifetimeBarrier iVal then Some $"`{iName}` is an inline lifetime boundary between the producer and the fold"
-                elif Set.contains iId captureIds || Set.contains iId (refs ck.Body) then
-                    Some $"the cell kernel reads `{iName}`, which is bound between the producer and the fold (it would run before `{iName}` exists)"
-                elif Set.contains pId r then Some $"`{iName}` reads `{pName}` between the producer and the fold"
-                elif not (Set.isEmpty (Set.intersect r captureIds)) then Some $"`{iName}` references a binding the cell kernel captures"
-                elif not (facts iVal).Repeatable || writes iVal || providerEffect iId then Some $"`{iName}` is not repeatable (an assignment, display output, a provider write, or a call the module cannot judge -- its side-table payload included) between the producer and the fold"
-                else None)
+                admission {
+                    do! hrNotLifetimeBoundary (lifetimeBarrier iVal) iName
+                    do! hrCellKernelBoundBefore (Set.contains iId captureIds || Set.contains iId (refs ck.Body)) iName
+                    do! hrNotReadingProducer (Set.contains pId r) iName pName
+                    do! hrNotReferencingCapture (not (Set.isEmpty (Set.intersect r captureIds))) iName "cell"
+                    do! hrRepeatableBetween (not (facts iVal).Repeatable || writes iVal || providerEffect iId) iName }
+                |> declineOf)
         let extentLit =
             match (List.head pAt.IndexTypes).Extent with
             | IRLit (IRLitInt n) when n > 0L -> Some n
             | _ -> None
-        if pk.IsCudaKernel || pk.IsMpiParallel then declined "the producer carries a cuda/mpi strategy"
-        elif pinfo.HasReynolds || cinfo.HasReynolds then declined "a Reynolds body (the producer's or the cell kernel's)"
-        elif extentLit.IsNone then declined "the producer's extent is not a literal (the flat producer path needs one)"
-        elif Set.contains pId captureIds || Set.contains pId (refs ck.Body) then
-            declined $"the cell kernel reads `{pName}` beyond its own cell (a capture or a direct reference)"
-        // G41: the fold is fed behind the producer's stores -- all five
-        // parties through the shared write predicate.
-        elif writes (IRApplyCombinator pinfo) then declined "the producer's kernel may write: its writes would interleave with the fold"
-        elif writes (IRApplyCombinator cinfo) then declined "the cell kernel may write"
-        elif writes k then declined "the fold kernel may write: its applications would interleave with the producer"
-        elif writes seed then declined "the fold's seed may write"
-        else
-        match resolveCallableIn funcs (fst (peelReynolds k)) with
-        | None -> declined "the fold kernel does not resolve to a callable"
-        | Some fk when fk.Params.Length <> 2 -> declined "the fold kernel is not a two-parameter callable"
-        | Some fk when fk.IsCudaKernel || fk.IsMpiParallel -> declined "the fold kernel carries a cuda/mpi strategy"
-        | Some fk ->
-        match offending with
-        | Some why -> declined why
-        | None ->
+        match admission {
+                  do! require (not (pk.IsCudaKernel || pk.IsMpiParallel)) "the producer carries a cuda/mpi strategy"
+                  do! require (not (pinfo.HasReynolds || cinfo.HasReynolds)) "a Reynolds body (the producer's or the cell kernel's)"
+                  do! require extentLit.IsSome "the producer's extent is not a literal (the flat producer path needs one)"
+                  do! hrCellKernelOwnCell (Set.contains pId captureIds || Set.contains pId (refs ck.Body)) pName
+                  // G41: the fold is fed behind the producer's stores -- all five
+                  // parties through the shared write predicate.
+                  do! require (not (writes (IRApplyCombinator pinfo))) "the producer's kernel may write: its writes would interleave with the fold"
+                  do! require (not (writes (IRApplyCombinator cinfo))) "the cell kernel may write"
+                  do! require (not (writes k)) "the fold kernel may write: its applications would interleave with the producer"
+                  do! require (not (writes seed)) "the fold's seed may write"
+                  let! fk = hrFoldKernel funcs k
+                  do! noProblem offending
+                  return fk } with
+        | Error why -> declined why
+        | Ok fk ->
         match cellKernelCellTerm ck with
         | None -> declined "the cell kernel is not `w * w` or `w` of its own cell (v1 recognizes those two cell terms; anything else may abort or read more than the cell)"
         | Some term ->

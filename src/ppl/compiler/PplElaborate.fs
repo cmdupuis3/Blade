@@ -36,6 +36,9 @@ module Blade.Ppl.Elaborate
 open Blade.Ast
 open Blade.StaticEval
 
+/// The failure channel (K17): this component contradicting itself is an internal failure (BL9001).
+let private internalError (message: string) : 'a = Blade.Failure.internalError "ppl elaborator" message
+
 // AST construction helpers (mirroring MLElaborate.fs / Grad.fs style)
 
 let private v (n: string) = syn (ExprVar n)
@@ -217,7 +220,7 @@ let private poolDecls (span: Span) (uniq: string) (center: bool) (rows: Expr lis
     let chain =
         match applied with
         | first :: rest -> rest |> List.fold (fun acc e -> syn (ExprBinOp (Elementwise, OpFusion, acc, e))) first
-        | [] -> failwith "poolDecls: empty multiset list"
+        | [] -> internalError "poolDecls: empty multiset list"
     let outPat =
         match sets with
         | [one] -> pvar (pName one)
@@ -2714,7 +2717,7 @@ let private aeDiv (a: Map<AxMono, float>[]) (b: Map<AxMono, float>[]) : Map<AxMo
     let (m0, c0) =
         match Map.toList b[0] with
         | [ one ] -> one
-        | _ -> failwith "ppl approx bridge: series division by a non-monomial head (compiler bug)"
+        | _ -> internalError "ppl approx bridge: series division by a non-monomial head (compiler bug)"
     let divMono (p: Map<AxMono, float>) : Map<AxMono, float> =
         p |> Map.toList |> List.map (fun ((z, ph, l), c) ->
             let (z0, p0, l0) = m0
@@ -2722,7 +2725,7 @@ let private aeDiv (a: Map<AxMono, float>[]) (b: Map<AxMono, float>[]) : Map<AxMo
             let p2 = ph - p0
             let l2 = List.map2 (-) l l0
             if z2 < 0 || p2 < 0 || List.exists (fun x -> x < 0) l2 then
-                failwith "ppl approx bridge: inexact monomial division in the Cornish-Fisher solve (compiler bug)"
+                internalError "ppl approx bridge: inexact monomial division in the Cornish-Fisher solve (compiler bug)"
             ((z2, p2, l2), c / c0))
         |> Map.ofList
     for i in 0 .. n do
@@ -2778,7 +2781,7 @@ let private axEdgeworthCoeffs (r: int) : (float * int list) list [] =
         aeCollapse series
         |> Map.toList
         |> List.map (fun ((z, p, lams), c) ->
-            if z <> 0 || p <> 0 then failwith "ppl approx bridge: Edgeworth coefficient escaped the lambda ring (compiler bug)"
+            if z <> 0 || p <> 0 then internalError "ppl approx bridge: Edgeworth coefficient escaped the lambda ring (compiler bug)"
             (c, lams)))
 
 /// The collapsed Cornish-Fisher correction U with x_p = mu + sd*(z + U),
@@ -2824,7 +2827,7 @@ let private axCornishFisherU (r: int) : Map<int, (float * int list) list> =
     aeCollapse u
     |> Map.toList
     |> List.fold (fun acc ((z, p, lams), coeff) ->
-        if p <> 0 then failwith "ppl approx bridge: phi(z) failed to cancel in the Cornish-Fisher series (compiler bug)"
+        if p <> 0 then internalError "ppl approx bridge: phi(z) failed to cancel in the Cornish-Fisher series (compiler bug)"
         let cur = defaultArg (Map.tryFind z acc) []
         Map.add z (cur @ [ (coeff, lams) ]) acc) Map.empty
 

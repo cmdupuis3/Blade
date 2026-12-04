@@ -118,7 +118,7 @@ type MemberHoistMode =
     | MemberHoistForce of rep: int
 
 let memberHoistMode () : MemberHoistMode =
-    match Blade.Toolchain.envSwitch "BLADE_MEMBER_HOIST" with
+    match Blade.Toolchain.envSwitch Blade.Knobs.memberHoist with
     | Blade.Toolchain.SwitchOff -> MemberHoistOff
     | Blade.Toolchain.SwitchOther v ->
         match v.Trim().ToLowerInvariant() with
@@ -168,6 +168,28 @@ let memberChooseRep (m: int64) (lo: int64) (hi: int64) (forced: int) : int =
 /// Plan membership hoisting over the module's top-level bindings. Records
 /// into `MemberHoistTable` and the decision collector (`member-hoist`); the
 /// IR is untouched.
+// ---- the membership hoist's admission, the named checks (cleanup K9) --------
+
+/// A binding `name` of the set's alias chain is not `let mut`.
+let private mhNotLetMut (isMut: bool) (name: string) : Result<unit, string> =
+    if isMut then Error $"`{name}` is `let mut`" else Ok ()
+
+/// A binding `name` of the set's alias chain is never assigned.
+let private mhNotAssigned (assigned: bool) (name: string) : Result<unit, string> =
+    if assigned then Error $"`{name}` is assigned somewhere in the program" else Ok ()
+
+/// A binding `name` of the set's alias chain is no provider write.
+let private mhNotProviderWrite (written: bool) (name: string) : Result<unit, string> =
+    if written then Error $"`{name}` is a provider write" else Ok ()
+
+/// The host `hName` holds no inline lifetime boundary.
+let private mhHostNoLifetimeBoundary (barrier: bool) (hName: string) : Result<unit, string> =
+    if barrier then Error $"the host `{hName}` contains an inline lifetime boundary" else Ok ()
+
+/// The host `hName` writes nothing.
+let private mhHostNoWrite (writes: bool) (hName: string) : Result<unit, string> =
+    if writes then Error $"the host `{hName}` may write (its source, a kernel, a seed or a statement of its payload -- all of which run after the build)" else Ok ()
+
 let planMembershipHoist (programFuncs: IRCallable list) (modul: IRModule) : unit =
     let mode = memberHoistMode ()
     let enabled = mode <> MemberHoistOff
@@ -416,10 +438,11 @@ let planMembershipHoist (programFuncs: IRCallable list) (modul: IRModule) : unit
                                 Error $"the set `{sb.Name}` is not proved stored at the build point: {why} (v1 hoists a STORED set; a proved-pure producer forced once at the host is v1.1)"
                             | Ok (how, chain) ->
                                 match chain |> List.tryPick (fun b ->
-                                        if modul.MutableArrayLets.Contains b.Id then Some (b, $"`{b.Name}` is `let mut`")
-                                        elif assignedAnywhere b.Id then Some (b, $"`{b.Name}` is assigned somewhere in the program")
-                                        elif modul.ProviderWrites.ContainsKey b.Id then Some (b, $"`{b.Name}` is a provider write")
-                                        else None) with
+                                        admission {
+                                            do! mhNotLetMut (modul.MutableArrayLets.Contains b.Id) b.Name
+                                            do! mhNotAssigned (assignedAnywhere b.Id) b.Name
+                                            do! mhNotProviderWrite (modul.ProviderWrites.ContainsKey b.Id) b.Name }
+                                        |> declineOf |> Option.map (fun why -> (b, why))) with
                                 | Some (b, why) when b.Id = sb.Id -> Error $"the set {why}"
                                 | Some (_, why) -> Error $"the set `{sb.Name}` may change: {why} (its alias chain)"
                                 | None -> Ok (sb, compound, chain, how)
@@ -459,11 +482,10 @@ let planMembershipHoist (programFuncs: IRCallable list) (modul: IRModule) : unit
                                 let seeds = folds |> List.filter (fun (_, s) -> s.IsSome) |> List.length
                                 Ok $"outer fold kernel(s): {folds.Length}, no write; seed(s): {seeds}, no write (both stay at their own sites, after the build)"
                     let hostParty =
-                        if bindingPayload modul host |> List.exists lifetimeBarrier then
-                            Error $"the host `{host.Name}` contains an inline lifetime boundary"
-                        elif bindingPayload modul host |> List.exists wrote then
-                            Error $"the host `{host.Name}` may write (its source, a kernel, a seed or a statement of its payload -- all of which run after the build)"
-                        else Ok $"host `{host.Name}` (its source, kernels, seeds and every statement of its payload, all evaluated after the build): no write"
+                        admission {
+                            do! mhHostNoLifetimeBoundary (bindingPayload modul host |> List.exists lifetimeBarrier) host.Name
+                            do! mhHostNoWrite (bindingPayload modul host |> List.exists wrote) host.Name
+                            return $"host `{host.Name}` (its source, kernels, seeds and every statement of its payload, all evaluated after the build): no write" }
                     let betweenParty = Ok $"between the build and `{host.Name}`: no binding (the build is `{host.Name}`'s first statement)"
                     let parallelParty =
                         // every parallel body of the host (a probing kernel,

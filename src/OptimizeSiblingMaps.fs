@@ -115,12 +115,18 @@ let recordSiblingMaps (subject: string) (outcome: Blade.Effects.DecisionOutcome)
 /// The planner (Lowering, after CSE, scratch pool reuse and every other
 /// side-table plan; before the early pool-release schedule, which reads the
 /// table's protected ids).
+// ---- the sibling maps' admission, a named check (cleanup K9) ----------------
+
+/// A streamed halo input is a Zarr read (the segment route v1 shares).
+let private smpZarrStream (provider: string) : Result<unit, string> =
+    if provider <> "zarr" then Error $"an input is a streamed '{provider}' read (v1 shares the Zarr segment route only)" else Ok ()
+
 let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (singleModule: bool) (modul: IRModule) : unit =
     if modul.Functions |> List.exists _.IsCudaKernel then () else
     let enabled = siblingMapsEnabled ()
     // revision reuse (BLADE_TILE_CACHE) plans tiled bindings at emission: v1
     // leaves every map its own loop under it
-    let tileCache = match System.Environment.GetEnvironmentVariable "BLADE_TILE_CACHE" with null | "" | "0" | "off" -> false | _ -> true
+    let tileCache = Blade.Knobs.tileCacheOn ()
     if tileCache then () else
     let own = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let funcs = programFuncs |> List.fold (fun m f -> if Map.containsKey f.Id m then m else Map.add f.Id f m) own
@@ -205,9 +211,9 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
                  let outExt = staticExtents outAt |> List.map Option.get
                  let cells = outExt |> List.fold (*) 1L
                  let kernelOk () =
-                     if not (kernelPlain k) then Error "the kernel declares symmetry, a device or MPI strategy, arity polymorphism or is static"
-                     elif writes (IRApplyCombinator info) then Error "the kernel may write (its writes would move with the loop)"
-                     else Ok ()
+                     admission {
+                         do! require (kernelPlain k) "the kernel declares symmetry, a device or MPI strategy, arity polymorphism or is static"
+                         do! require (not (writes (IRApplyCombinator info))) "the kernel may write (its writes would move with the loop)" }
                  match info.Arrays with
                  | [ IRRange ([ ix ], _) ] ->
                      // ---- kind H: a rank-1 single-slot dense halo walk ----------
@@ -230,11 +236,12 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
                                        | ArrayElem at -> denseLiteral at && staticExtents at = [ Some baseN ]
                                        | _ -> false)
                                   | _ -> false)
-                          if reads.IsEmpty then Some (Error "the halo kernel reads no stored array through its window")
-                          elif not (reads |> List.forall readOk) then
-                              Some (Error "a window read is not a literal in-reach offset of a stored rank-1 array over the halo's inner axis (the window certificate)")
-                          elif refsP <> reads.Length then Some (Error "the window variable is used outside its window reads")
-                          else
+                          match admission {
+                                    do! require (not reads.IsEmpty) "the halo kernel reads no stored array through its window"
+                                    do! require (reads |> List.forall readOk) "a window read is not a literal in-reach offset of a stored rank-1 array over the halo's inner axis (the window certificate)"
+                                    do! require (not (refsP <> reads.Length)) "the window variable is used outside its window reads" } with
+                          | Error why -> Some (Error why)
+                          | Ok () ->
                           // THE WINDOW CERTIFICATE: every array read is a declared
                           // in-reach offset of an array whose declared extent is
                           // the halo's inner extent -- checked at run time by the
@@ -271,14 +278,13 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
                               match Set.toList inputs with
                               | [ src ] ->
                                   let spec = modul.ProviderReads.[src]
-                                  if not spec.Streamed then Some (Error "an input is a provider read that is not streamed (`.read` has no pool to share in this plan)")
-                                  elif spec.Provider <> "zarr" then Some (Error $"an input is a streamed '{spec.Provider}' read (v1 shares the Zarr segment route only)")
-                                  elif spec.VarType.IndexTypes.Length <> 1 then Some (Error "an input is a streamed variable of rank >= 2 (v1 shares rank-1 run loops)")
-                                  elif spec.AllowMissing || spec.Window.IsSome || spec.MaskName.IsSome || spec.MaskType.IsSome then
-                                      Some (Error "an input is a masked, windowed or raw streamed read (off the uniform cursor route)")
-                                  elif not (siblingMapsStreamedEnabled ()) then
-                                      Some (Error "a streamed source: the shared segment run loop is disabled by BLADE_SIBLING_MAPS=nostream (the pre-wave-7 default: one run loop per binding)")
-                                  else Some (Ok (SibHaloStream (h.Inner, baseN, src), h.Start, m, inputs, ompOf k, k))
+                                  Some (admission {
+                                      do! require spec.Streamed "an input is a provider read that is not streamed (`.read` has no pool to share in this plan)"
+                                      do! smpZarrStream spec.Provider
+                                      do! require (not (spec.VarType.IndexTypes.Length <> 1)) "an input is a streamed variable of rank >= 2 (v1 shares rank-1 run loops)"
+                                      do! require (not (spec.AllowMissing || spec.Window.IsSome || spec.MaskName.IsSome || spec.MaskType.IsSome)) "an input is a masked, windowed or raw streamed read (off the uniform cursor route)"
+                                      do! require (siblingMapsStreamedEnabled ()) "a streamed source: the shared segment run loop is disabled by BLADE_SIBLING_MAPS=nostream (the pre-wave-7 default: one run loop per binding)"
+                                      return (SibHaloStream (h.Inner, baseN, src), h.Start, m, inputs, ompOf k, k) })
                               | _ -> Some (Error "the window reads go to a streamed source and another array (v1 shares one streamed source)")
                           else
                           Some (Ok (SibHalo (h.Inner, baseN), h.Start, m, inputs, ompOf k, k))
@@ -289,14 +295,13 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
                      elif info.Arrays.Length > 1 && not info.IsCoIteration then None
                      else
                      let opIds = arrays |> List.choose (function IRVar (aid, _) -> Some aid | _ -> None)
-                     if opIds.Length <> arrays.Length then Some (Error "an operand is not a stored array (a range, a computed map or a view)")
-                     elif opIds |> List.exists deferred.Contains then Some (Error "an operand is a deferred map (formalism 10.2: it has no storage to share)")
-                     elif not (info.ArrayTypes |> List.forall (fun at -> denseLiteral at && (staticExtents at |> List.map Option.get) = outExt)) then
-                         Some (Error "an operand's extents differ from the output's (the flat sweep needs one cell space)")
-                     elif k.Params.Length <> arrays.Length then Some (Error "the kernel's arity differs from its operands")
-                     elif ompOf k && outExt.Length > 1 then Some (Error "a threaded rank >= 2 map (v1 fuses a thread licence on rank 1 only: a partial licence keeps the nest)")
-                     else
-                     match kernelOk () with
+                     match admission {
+                               do! require (not (opIds.Length <> arrays.Length)) "an operand is not a stored array (a range, a computed map or a view)"
+                               do! require (not (opIds |> List.exists deferred.Contains)) "an operand is a deferred map (formalism 10.2: it has no storage to share)"
+                               do! require (info.ArrayTypes |> List.forall (fun at -> denseLiteral at && (staticExtents at |> List.map Option.get) = outExt)) "an operand's extents differ from the output's (the flat sweep needs one cell space)"
+                               do! require (not (k.Params.Length <> arrays.Length)) "the kernel's arity differs from its operands"
+                               do! require (not (ompOf k && outExt.Length > 1)) "a threaded rank >= 2 map (v1 fuses a thread licence on rank 1 only: a partial licence keeps the nest)"
+                               do! kernelOk () } with
                      | Error why -> Some (Error why)
                      | Ok () ->
                      match Blade.IRTotality.auditApply resolve (fun _ -> None) deferredW info with

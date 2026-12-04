@@ -369,10 +369,8 @@ let internal err (fname: string) (msg: string) : Result<'a, string> =
 /// harness (tests/AccessTests.fs) runs both and compares the outputs
 /// byte-for-byte. Read per call, never cached, so that toggle works.
 let internal haloGatherEnabled () : bool =
-    match Blade.Toolchain.envSwitch "BLADE_AD_HALO_GATHER" with
+    match Blade.Toolchain.envSwitch Blade.Knobs.adHaloGather with
     | Blade.Toolchain.SwitchOff -> false
-    // `no` predates the shared grammar and still means off here.
-    | Blade.Toolchain.SwitchOther t when t.ToLowerInvariant() = "no" -> false
     | _ -> true
 
 /// DESTINATION ACCUMULATION in one pass (PM38, round 4 wave 4 B4; rule
@@ -384,7 +382,7 @@ let internal haloGatherEnabled () : bool =
 /// incoming gradient first, so the value is unchanged; one pass instead of K.
 /// OFF: the K passes. Read per call; an optimizer gate (opt-diff compares).
 let internal adGatherFuseEnabled () : bool =
-    match Blade.Toolchain.envSwitch "BLADE_AD_GATHER_FUSE" with
+    match Blade.Toolchain.envSwitch Blade.Knobs.adGatherFuse with
     | Blade.Toolchain.SwitchOff -> false
     | _ -> true
 
@@ -405,7 +403,7 @@ type internal AdCheckpointMode =
     | AdCkEvery of int
 
 let internal adCheckpointMode () : AdCheckpointMode =
-    match Blade.Toolchain.envSwitch "BLADE_AD_CHECKPOINT" with
+    match Blade.Toolchain.envSwitch Blade.Knobs.adCheckpoint with
     | Blade.Toolchain.SwitchOff -> AdCkOff
     | Blade.Toolchain.SwitchOn -> AdCkAuto
     | Blade.Toolchain.SwitchUnset -> AdCkUnset
@@ -428,7 +426,7 @@ let internal adCheckpointMode () : AdCheckpointMode =
 /// an optimizer gate with the mirror `1` (opt-diff compares).
 type internal AdReplayPruneMode = ArpUnset | ArpOff | ArpOn
 let internal adReplayPruneMode () : AdReplayPruneMode =
-    match Blade.Toolchain.envSwitch "BLADE_AD_REPLAY_PRUNE" with
+    match Blade.Toolchain.envSwitch Blade.Knobs.adReplayPrune with
     | Blade.Toolchain.SwitchOn -> ArpOn
     | Blade.Toolchain.SwitchUnset -> ArpUnset
     | _ -> ArpOff

@@ -26,7 +26,7 @@ open Blade.TypedBuilder
 /// of R's keys, represented as its POSITION. True when `t` is such a value
 /// (`R` itself, resolved through the substitution).
 let rec intEnumValueType (env: TypeEnv) (t: IRType) : bool =
-    match IR.stripUnits (env.Subst.Resolve t) with
+    match IR.stripUnits (env.Shared.Subst.Resolve t) with
     | IntTaggedIndex tag -> (intEnumKeysOfTag env tag).IsSome
     | _ -> false
 
@@ -44,7 +44,7 @@ and observeEnumKeyTyped (env: TypeEnv) (t: TypedExpr) : TypedExpr =
 /// of R3: the deferred key map over a compound reached BL7004 in the back
 /// end, prodsum over one BL9002).
 and intEnumDenseArrayType (env: TypeEnv) (t: IRType) : bool =
-    match IR.stripUnits (env.Subst.Resolve t) with
+    match IR.stripUnits (env.Shared.Subst.Resolve t) with
     | ArrayElem at ->
         intEnumValueType env at.ElemType
         && at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
@@ -63,7 +63,7 @@ and intEnumDenseArrayType (env: TypeEnv) (t: IRType) : bool =
 /// dense run of cells, and prodsum over one is built (sql-group-by/071). The
 /// answer names the storage, for the message.
 and prodsumUnbuiltStorage (env: TypeEnv) (t: IRType) : string option =
-    match IR.stripUnits (env.Subst.Resolve t) with
+    match IR.stripUnits (env.Shared.Subst.Resolve t) with
     | ArrayElem at ->
         at.IndexTypes |> List.tryPick (fun ix ->
             match ix with
@@ -73,7 +73,7 @@ and prodsumUnbuiltStorage (env: TypeEnv) (t: IRType) : string option =
 
 /// ...and an ARRAY of them (any rank).
 and intEnumArrayType (env: TypeEnv) (t: IRType) : bool =
-    match IR.stripUnits (env.Subst.Resolve t) with
+    match IR.stripUnits (env.Shared.Subst.Resolve t) with
     | ArrayElem at -> intEnumValueType env at.ElemType
     | _ -> false
 
@@ -91,7 +91,7 @@ and enumKeyCastAst (e: Expr) : Expr =
 /// temporary; the operand is read where the fold reads it, as before).
 and enumKeyMapAst (env: TypeEnv) (e: Expr) : Expr =
     let sp = e.Span
-    let pn = $"__ekv{env.Builder.FreshId()}"
+    let pn = $"__ekv{env.Shared.Builder.FreshId()}"
     let p : LambdaParam = { Name = pn; Type = None; Default = None; NameSpan = noSpan }
     mkExpr sp (ExprBinOp (Elementwise, OpApply, mkExpr sp (ExprMethodFor [ e ]),
                           mkExpr sp (ExprLambda ([ p ], None, enumKeyCastAst (mkExpr sp (ExprVar pn))))))
@@ -114,7 +114,7 @@ and enumKeyMapAst (env: TypeEnv) (e: Expr) : Expr =
 /// unconstrained (the `*`-fold escape hatch); a kernel whose form the walk
 /// cannot read (named function, captured value) is left alone.
 and reduceKernelUnitCheck (env: TypeEnv) (tKernel: TypedExpr) (elemTy: IRType) : TypeResult<unit> =
-    match IR.getUnits (env.Subst.Resolve elemTy) with
+    match IR.getUnits (env.Shared.Subst.Resolve elemTy) with
     | Some eu when not (Map.isEmpty (unitNormalize eu).Dims) ->
         let kernelUnits =
             match (resolveTypedExpr env tKernel).Kind with
@@ -146,7 +146,7 @@ and reduceKernelUnitCheck (env: TypeEnv) (tKernel: TypedExpr) (elemTy: IRType) :
 /// RETYPED to the cast's width (a scalar keeps a cast node that converts
 /// nothing; an array literal is rebuilt at the width). None otherwise.
 and castOfLiteralOnly (env: TypeEnv) (span: Span) (target: ElemType) (tArg: TypedExpr) : TypedExpr option =
-    let subst = env.Subst
+    let subst = env.Shared.Subst
     let cls = litClassOf target
     let rec retypeElemDeep (t: IRType) =
         match subst.Resolve t with
@@ -203,17 +203,17 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
     // a Float64 exponent of an Int64 base -- is refused at the base).
     (if mode = Elementwise && op = OpCaret then
         let genVar (t: IRType) =
-            match env.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
-            | IRTInfer vid when env.Subst.IsPolymorphicId vid
-                                && (env.Subst.GetLiteralDefault vid).IsNone -> Some vid
+            match env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
+            | IRTInfer vid when env.Shared.Subst.IsPolymorphicId vid
+                                && (env.Shared.Subst.GetLiteralDefault vid).IsNone -> Some vid
             | _ -> None
         // A CONCRETE base beside a generic exponent (`2.0 ^ n`): typed
         // as the base, so the exponent must not promote it.
         let concreteElem (t: IRType) =
-            match IR.stripUnits (env.Subst.Resolve t) with
+            match IR.stripUnits (env.Shared.Subst.Resolve t) with
             | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 as et) -> Some et
             | ArrayElem arr ->
-                (match IR.stripUnits (env.Subst.Resolve arr.ElemType) with
+                (match IR.stripUnits (env.Shared.Subst.Resolve arr.ElemType) with
                  | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 as et) -> Some et
                  | _ -> None)
             | _ -> None
@@ -230,11 +230,11 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
             | OpAdd | OpSub | OpMul | OpDiv | OpMod -> true
             | _ -> false
         let genVar (t: IRType) =
-            match env.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
-            | IRTInfer vid when env.Subst.IsPolymorphicId vid
-                                && (env.Subst.GetLiteralDefault vid).IsNone
-                                && (env.Subst.GetArityConstraint vid).IsNone
-                                && (match env.Subst.GetRankLowerBound vid with
+            match env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
+            | IRTInfer vid when env.Shared.Subst.IsPolymorphicId vid
+                                && (env.Shared.Subst.GetLiteralDefault vid).IsNone
+                                && (env.Shared.Subst.GetArityConstraint vid).IsNone
+                                && (match env.Shared.Subst.GetRankLowerBound vid with
                                     | Some k -> k < 1
                                     | None -> true) -> Some vid
             | _ -> None
@@ -248,13 +248,13 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
                 when env.CurrentGenericObligations.IsSome && not env.InLambdaBody ->
              (match genVar tL.Type, genVar tR.Type with
               | Some a, Some b when a <> b
-                                   && (env.Subst.GetElemCast a).IsNone && (env.Subst.GetElemCast b).IsNone ->
-                  unify env.Subst (IRTInfer a) (IRTInfer b) |> ignore
+                                   && (env.Shared.Subst.GetElemCast a).IsNone && (env.Shared.Subst.GetElemCast b).IsNone ->
+                  unify env.Shared.Subst (IRTInfer a) (IRTInfer b) |> ignore
               | _ -> ())
          | _ -> ())
         if isArithOp then
             match genVar tL.Type, genVar tR.Type with
-            | Some a, Some b when a <> b -> unify env.Subst (IRTInfer a) (IRTInfer b) |> ignore
+            | Some a, Some b when a <> b -> unify env.Shared.Subst (IRTInfer a) (IRTInfer b) |> ignore
             | _ ->
             // Two generic variables the arm above cannot make one --
             // a caret `T^k` stands for its whole array, so `a + b`
@@ -271,13 +271,13 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
             let paramTop (vid: int) =
                 let sigTys =
                     env.CurrentSignature
-                    |> List.map (fun t -> env.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits)
+                    |> List.map (fun t -> env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits)
                 let paramTys = if sigTys.IsEmpty then [] else List.take (sigTys.Length - 1) sigTys
                 paramTys |> List.exists (fun t -> match t with IRTInfer r -> r = vid | _ -> false)
             let anyGenVar (t: IRType) =
-                match env.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
-                | IRTInfer vid when env.Subst.IsPolymorphicId vid
-                                    && (env.Subst.GetLiteralDefault vid).IsNone
+                match env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
+                | IRTInfer vid when env.Shared.Subst.IsPolymorphicId vid
+                                    && (env.Shared.Subst.GetLiteralDefault vid).IsNone
                                     && paramTop vid -> Some vid
                 | _ -> None
             match env.CurrentGenericObligations, anyGenVar tL.Type, anyGenVar tR.Type with
@@ -288,7 +288,7 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
                     | OpMod -> "%" | _ -> "^"
                 acc.Add(GOElemAgree (a, b, opName))
             | _ -> ())
-    // env.Builder: inferArithType mints fresh index-type ids for a
+    // env.Shared.Builder: inferArithType mints fresh index-type ids for a
     // synthesized outer-product result (same allocator deduceOutputType
     // uses for the method_for output type).
     //
@@ -299,9 +299,9 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
     // `T^1` parameters. (Elementwise keeps the node types: its
     // array-producing arms already read `lRes`/`rRes` above.)
     let lArith, rArith =
-        if mode = Outer then env.Subst.Resolve tL.Type, env.Subst.Resolve tR.Type
+        if mode = Outer then env.Shared.Subst.Resolve tL.Type, env.Shared.Subst.Resolve tR.Type
         else tL.Type, tR.Type
-    inferArithType env.Builder mode op lArith rArith (Some tR) |> Result.bind (fun resTy0 ->
+    inferArithType env.Shared.Builder mode op lArith rArith (Some tR) |> Result.bind (fun resTy0 ->
         // (A mixed-elem-type op was refused above -- BL3020, the
         // mixing rule -- so no implicit conversion reaches here.)
         // S1 SEAM 2 (docs/plan-kernel-body-materialization.md, M-B, the
@@ -366,18 +366,18 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
         let outerOpenResult =
             if mode <> Outer then None
             else
-                let leaf (t: IRType) = IR.stripUnits (env.Subst.Resolve t)
+                let leaf (t: IRType) = IR.stripUnits (env.Shared.Subst.Resolve t)
                 let openVar (t: IRType) =
                     match leaf t with IRTInfer v -> Some v | _ -> None
                 let polyOpen (t: IRType) =
                     match openVar t with
-                    | Some v -> env.Subst.IsPolymorphicId v
+                    | Some v -> env.Shared.Subst.IsPolymorphicId v
                     | None -> false
                 let arrayish (t: IRType) =
                     match leaf t with
                     | ArrayElem _ -> true
                     | IRTInfer v ->
-                        (match env.Subst.GetArityConstraint v, env.Subst.GetRankLowerBound v with
+                        (match env.Shared.Subst.GetArityConstraint v, env.Shared.Subst.GetRankLowerBound v with
                          | Some k, _ when k >= 1 -> true
                          | _, Some k when k >= 1 -> true
                          | _ -> false)
@@ -387,13 +387,13 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
                 // concrete head beside the call's open result).
                 let inPackBody =
                     env.CurrentSignature
-                    |> List.exists (fun t -> (env.Subst.Resolve t).IsIRTPoly)
+                    |> List.exists (fun t -> (env.Shared.Subst.Resolve t).IsIRTPoly)
                 if (openVar lArith).IsSome || (openVar rArith).IsSome then
                     if polyOpen lArith || polyOpen rArith || inPackBody then
-                        match env.Subst.Fresh() with
+                        match env.Shared.Subst.Fresh() with
                         | IRTInfer r as fresh ->
-                            env.Subst.MarkPolymorphic r
-                            if arrayish lArith || arrayish rArith then env.Subst.AddRankLowerBound(r, 1)
+                            env.Shared.Subst.MarkPolymorphic r
+                            if arrayish lArith || arrayish rArith then env.Shared.Subst.AddRankLowerBound(r, 1)
                             Some fresh
                         | t -> Some t
                     else None
@@ -413,15 +413,15 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
         // true (GOBroadcastElem, judged per instance); the mixing
         // rule's own GOPromotion refuses the integer instances.
         (if mode = Elementwise && not env.InLambdaBody then
-            match env.CurrentGenericObligations, binOpMixName op, IR.stripUnits (env.Subst.Resolve resTy) with
+            match env.CurrentGenericObligations, binOpMixName op, IR.stripUnits (env.Shared.Subst.Resolve resTy) with
             | Some acc, Some opName, IRTScalar result when op <> OpCaret && result <> ETBool ->
                 let elemVar (t: IRType) =
-                    match IR.stripUnits (env.Subst.Resolve t) with
-                    | IRTInfer v when env.Subst.IsPolymorphicId v && (env.Subst.GetElemCast v).IsNone
-                                      && (env.Subst.GetLiteralDefault v).IsNone -> Some v
+                    match IR.stripUnits (env.Shared.Subst.Resolve t) with
+                    | IRTInfer v when env.Shared.Subst.IsPolymorphicId v && (env.Shared.Subst.GetElemCast v).IsNone
+                                      && (env.Shared.Subst.GetLiteralDefault v).IsNone -> Some v
                     | _ -> None
                 let partner (t: IRType) =
-                    match IR.stripUnits (env.Subst.Resolve t) with
+                    match IR.stripUnits (env.Shared.Subst.Resolve t) with
                     | IRTScalar et when et <> ETBool && et <> ETString -> Some et
                     | _ -> None
                 (match elemVar tL.Type, partner tR.Type, elemVar tR.Type, partner tL.Type with
@@ -441,9 +441,9 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
         // no signature to aim at.
         let natural =
             match op with
-            | OpAdd | OpSub -> IR.getUnits (env.Subst.Resolve resTy)
+            | OpAdd | OpSub -> IR.getUnits (env.Shared.Subst.Resolve resTy)
             | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe ->
-                IR.getUnits (env.Subst.Resolve tL.Type)
+                IR.getUnits (env.Shared.Subst.Resolve tL.Type)
             | _ -> None
         // An enclosing annotation names the magnitude the result is
         // SUPPOSED to be, so aim the operands straight at it: one
@@ -467,7 +467,7 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
             // it; leaving resTy at the natural join would label an
             // hours value as days. Comparisons keep resTy (Bool).
             let resTy' =
-                match op, env.Subst.Resolve resTy with
+                match op, env.Shared.Subst.Resolve resTy with
                 | (OpAdd | OpSub), IRTUnitAnnotated (inner, _) -> IRTUnitAnnotated (inner, dst)
                 | _ -> resTy
             convertScaleTo env ctx dst tL |> Result.bind (fun tL' ->
@@ -493,7 +493,7 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
     let knownArrayVar (t: IRType) =
         match IR.stripUnits t with
         | IRTInfer vid ->
-            (match env.Subst.GetRankLowerBound vid, env.Subst.GetArityConstraint vid with
+            (match env.Shared.Subst.GetRankLowerBound vid, env.Shared.Subst.GetArityConstraint vid with
              | Some k, _ when k >= 1 -> true
              | _, Some k when k >= 1 -> true
              | _ -> false)
@@ -519,7 +519,7 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
     let caretRank (t: IRType) =
         match IR.stripUnits t with
         | IRTInfer vid ->
-            (match env.Subst.GetArityConstraint vid with
+            (match env.Shared.Subst.GetArityConstraint vid with
              | Some k when k >= 1 -> Some k
              | _ -> None)
         | _ -> None
@@ -540,7 +540,7 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
     let abstractBoolArray (k: int) =
         let axes =
             List.init k (fun _ ->
-                { Id = env.Builder.FreshId(); Rank = 1
+                { Id = env.Shared.Builder.FreshId(); Rank = 1
                   Extent = IRParam ("?", 0, IRTNat None)
                   Symmetry = SymNone; Tag = None; IxKind = IxKPlain
                   Kind = SDimension; Dependencies = [] })
@@ -575,31 +575,31 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
         else
             let sigTys =
                 env.CurrentSignature
-                |> List.map (fun t -> env.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits)
+                |> List.map (fun t -> env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits)
             let paramTys = if sigTys.IsEmpty then [] else List.take (sigTys.Length - 1) sigTys
             let isTop (vid: int) (t: IRType) = match t with IRTInfer r -> r = vid | _ -> false
             let paramTop (vid: int) =
                 List.exists (isTop vid) paramTys
                 && sigTys |> List.forall (fun t ->
-                    isTop vid t || not ((freeInferVars env.Subst t).Contains vid))
+                    isTop vid t || not ((freeInferVars env.Shared.Subst t).Contains vid))
             let openVar (t: IRType) =
-                match env.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
-                | IRTInfer vid when env.Subst.IsPolymorphicId vid
-                                    && (env.Subst.GetArityConstraint vid).IsNone
-                                    && not (env.Subst.IsScalarPinned vid)
-                                    && (match env.Subst.GetRankLowerBound vid with
+                match env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
+                | IRTInfer vid when env.Shared.Subst.IsPolymorphicId vid
+                                    && (env.Shared.Subst.GetArityConstraint vid).IsNone
+                                    && not (env.Shared.Subst.IsScalarPinned vid)
+                                    && (match env.Shared.Subst.GetRankLowerBound vid with
                                         | Some k -> k < 1
                                         | None -> true)
-                                    && (paramTop vid || (env.Subst.GetElemCast vid).IsSome) -> Some vid
+                                    && (paramTop vid || (env.Shared.Subst.GetElemCast vid).IsSome) -> Some vid
                 | _ -> None
             let scalarSide (t: IRType) =
-                match IR.stripUnits (env.Subst.Resolve t) with
+                match IR.stripUnits (env.Shared.Subst.Resolve t) with
                 | IRTScalar _ | IRTNat _ | IRTIdxTagged _ -> true
                 | _ -> false
             match openVar lRes, openVar rRes with
-            | Some a, Some b -> Some (env.Subst.ElemBoolVar(a, b, ETBool))
-            | Some a, None when scalarSide rRes -> Some (env.Subst.ElemBoolVar(a, a, ETBool))
-            | None, Some b when scalarSide lRes -> Some (env.Subst.ElemBoolVar(b, b, ETBool))
+            | Some a, Some b -> Some (env.Shared.Subst.ElemBoolVar(a, b, ETBool))
+            | Some a, None when scalarSide rRes -> Some (env.Shared.Subst.ElemBoolVar(a, a, ETBool))
+            | None, Some b when scalarSide lRes -> Some (env.Shared.Subst.ElemBoolVar(b, b, ETBool))
             | _ -> None
     match genericBool with
     | Some r -> r
@@ -669,28 +669,28 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
             let sigTop (vid: int) =
                 let sigTys =
                     env.CurrentSignature
-                    |> List.map (fun t -> env.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits)
+                    |> List.map (fun t -> env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits)
                 let paramTys =
                     if sigTys.IsEmpty then [] else List.take (sigTys.Length - 1) sigTys
                 let isTop t = match t with IRTInfer r -> r = vid | _ -> false
                 List.exists isTop paramTys
                 && sigTys |> List.forall (fun t ->
-                    isTop t || not ((freeInferVars env.Subst t).Contains vid))
+                    isTop t || not ((freeInferVars env.Shared.Subst t).Contains vid))
             let sigVar (literalPartner: bool) (t: IRType) =
-                match env.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
-                | IRTInfer vid when env.Subst.IsPolymorphicId vid
-                                    && (env.Subst.GetArityConstraint vid).IsNone
-                                    && (match env.Subst.GetRankLowerBound vid with
+                match env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
+                | IRTInfer vid when env.Shared.Subst.IsPolymorphicId vid
+                                    && (env.Shared.Subst.GetArityConstraint vid).IsNone
+                                    && (match env.Shared.Subst.GetRankLowerBound vid with
                                         | Some k -> k < 1
                                         | None -> true)
                                     // ...or an element cast of one
                                     // (`Float64(x) * 0.5`): the
                                     // same open shape, its element
                                     // the cast's target.
-                                    && (sigTop vid || (env.Subst.GetElemCast vid).IsSome || literalPartner) -> Some vid
+                                    && (sigTop vid || (env.Shared.Subst.GetElemCast vid).IsSome || literalPartner) -> Some vid
                 | _ -> None
             let realScalar (te: TypedExpr) =
-                match IR.stripUnits (env.Subst.Resolve te.Type) with
+                match IR.stripUnits (env.Shared.Subst.Resolve te.Type) with
                 // An integer partner too (`x + 1`): the result is
                 // `T` whatever the partner, and the mixing rule
                 // judges each instance (an integer literal beside
@@ -750,27 +750,27 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
         if (mode <> Elementwise && mode <> Outer) || not isArithOp then None
         else
             let openPlain (t: IRType) =
-                match env.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
-                | IRTInfer v when not (env.Subst.IsPolymorphicId v)
-                                  && (env.Subst.GetLiteralDefault v).IsNone
-                                  && (env.Subst.GetElemCast v).IsNone
-                                  && (env.Subst.GetElemHint v).IsNone
-                                  && not (env.Subst.IsIndexDefault v)
-                                  && (env.Subst.GetArityConstraint v).IsNone
-                                  && (env.Subst.GetRankLowerBound v).IsNone
+                match env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
+                | IRTInfer v when not (env.Shared.Subst.IsPolymorphicId v)
+                                  && (env.Shared.Subst.GetLiteralDefault v).IsNone
+                                  && (env.Shared.Subst.GetElemCast v).IsNone
+                                  && (env.Shared.Subst.GetElemHint v).IsNone
+                                  && not (env.Shared.Subst.IsIndexDefault v)
+                                  && (env.Shared.Subst.GetArityConstraint v).IsNone
+                                  && (env.Shared.Subst.GetRankLowerBound v).IsNone
                                   // a LET-BOUND lambda value's own
                                   // parameter (a kernel lambda's is
                                   // decided at its apply site, and a
                                   // generic body's by its instance)
-                                  && (env.LetLambdaParamVars |> Seq.exists (fun p ->
-                                        match env.Subst.Resolve (IRTInfer p) |> IR.stripUnits with
+                                  && (env.Shared.LetLambdaParamVars |> Seq.exists (fun p ->
+                                        match env.Shared.Subst.Resolve (IRTInfer p) |> IR.stripUnits with
                                         | IRTInfer r -> r = v
                                         | _ -> false)) -> Some v
                 | _ -> None
             // An integer or float literal (a COMPLEX literal makes
             // a real partner's result complex: not this rule).
             let literalOnly (te: TypedExpr) =
-                match literalOnlyElem env.Subst te with
+                match literalOnlyElem env.Shared.Subst te with
                 | Some le -> litClassOf le = 0 || litClassOf le = 1
                 | None -> false
             match openPlain tL.Type, literalOnly tR, openPlain tR.Type, literalOnly tL with
@@ -809,7 +809,7 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
         if isCmpOrLogical then
             match IR.stripUnits arrSide with
             | IRTInfer vid ->
-                (match env.Subst.GetRankLowerBound vid with
+                (match env.Shared.Subst.GetRankLowerBound vid with
                  | Some k when k >= 1 -> abstractBoolArray k
                  | _ -> resTy0)
             | _ -> resTy0
@@ -1021,7 +1021,7 @@ and unitRulesForArrayOp (context: string) (op: BinOp) (lu: UnitSig option) (ru: 
 /// clash at that seam can be caught, and letting it fall through would
 /// silently retype `Float<seconds>` as `Float<meters>`.
 and convertScaleTo (env: TypeEnv) (context: string) (dst: UnitSig) (t: TypedExpr) : TypeResult<TypedExpr> =
-    let resolved = env.Subst.Resolve t.Type
+    let resolved = env.Shared.Subst.Resolve t.Type
     match IR.getUnits resolved with
     // A BARE value carries no claim and adopts the target unit freely --
     // the literal ergonomics every existing program relies on.
@@ -1081,7 +1081,7 @@ and requireSameScale (context: string) (expected: UnitSig) (actual: UnitSig) : T
 /// has no signature to stamp (a dimensioned base either composes through
 /// unitPow or rejects; see unitRulesForCaret).
 and stampElemUnits env (resUnits: UnitSig option) (t: TypedExpr) : TypedExpr =
-    match env.Subst.Resolve t.Type with
+    match env.Shared.Subst.Resolve t.Type with
     | ArrayElem arr ->
         let bare = IR.stripUnits arr.ElemType
         let elem =
@@ -1189,9 +1189,9 @@ and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedE
             else Ok (Some (unitJoin ua ub))
         | Some u, None | None, Some u -> Ok (Some u)
         | None, None -> Ok None
-    let ofType (t: IRType) = IR.getUnits (env.Subst.Resolve t)
+    let ofType (t: IRType) = IR.getUnits (env.Shared.Subst.Resolve t)
     let elemOfType (t: IRType) =
-        match env.Subst.Resolve t with
+        match env.Shared.Subst.Resolve t with
         | ArrayElem at -> IR.getUnits at.ElemType
         | resolved -> IR.getUnits resolved
     // Walk a subtree only for its ERRORS (mismatched ops inside call args,
@@ -1275,7 +1275,7 @@ and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedE
             let equalities =
                 match f.Kind with
                 | TExprVar (n, _, _) ->
-                    (match calleeDeclId env f |> Option.map (fun fid -> env.FuncUnitEqualities.TryGetValue fid) |> Option.defaultValue (false, []) with
+                    (match calleeDeclId env f |> Option.map (fun fid -> env.Shared.FuncUnitEqualities.TryGetValue fid) |> Option.defaultValue (false, []) with
                      | true, eqs when not eqs.IsEmpty -> Some (n, eqs)
                      | _ -> None)
                 | _ -> None
@@ -1375,13 +1375,13 @@ and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedE
 and funcUnitTransform (env: TypeEnv) (funcId: IRId) (unannotatedReturn: bool) (parms: TypedParam list)
                       (retTy: IRType) (body: TypedExpr) : unit =
     let openElem (t: IRType) =
-        match env.Subst.Resolve t with
-        | ArrayElem at -> (env.Subst.Resolve at.ElemType).IsIRTInfer
+        match env.Shared.Subst.Resolve t with
+        | ArrayElem at -> (env.Shared.Subst.Resolve at.ElemType).IsIRTInfer
         | IRTInfer _ -> true
         | _ -> false
     let elemUnits (t: IRType) =
-        match env.Subst.Resolve t with
-        | ArrayElem at -> IR.getUnits (env.Subst.Resolve at.ElemType)
+        match env.Shared.Subst.Resolve t with
+        | ArrayElem at -> IR.getUnits (env.Shared.Subst.Resolve at.ElemType)
         | r -> IR.getUnits r
     // Probe whenever some parameter is generic: the return transform needs a
     // deduced return, but the EQUALITIES (FuncUnitEqualities) are demands on
@@ -1402,7 +1402,7 @@ and funcUnitTransform (env: TypeEnv) (funcId: IRId) (unannotatedReturn: bool) (p
             try kernelBodyUnits env bound body
             finally slot.Value <- saved
         if collected.Count > 0 then
-            env.FuncUnitEqualities.[funcId] <- List.ofSeq collected
+            env.Shared.FuncUnitEqualities.[funcId] <- List.ofSeq collected
         // The TRANSFORM is derived for a deduced return as before. A walk that
         // recorded equations still yields one (`hyp(a, b) = sqrt(a*a + b*b)`
         // returns unit(a)): the call judges the equations before the
@@ -1424,7 +1424,7 @@ and funcUnitTransform (env: TypeEnv) (funcId: IRId) (unannotatedReturn: bool) (p
                 { n with
                     Nominal = None
                     Dims = n.Dims |> Map.filter (fun k _ -> not (k.StartsWith "__unit_probe_")) }
-            env.FuncUnitTransform.[funcId] <- (exponents, residual)
+            env.Shared.FuncUnitTransform.[funcId] <- (exponents, residual)
         | _ -> ()
 
 /// ELEMENT-level sibling of `kernelBodyUnits`, for the array operands of a
@@ -1443,7 +1443,7 @@ and funcUnitTransform (env: TypeEnv) (funcId: IRId) (unannotatedReturn: bool) (p
 /// type. The walk dispatches on shape for exactly that reason.
 and nestedOperandElemUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedExpr) : TypeResult<UnitSig option> =
     let elemOfType (t: IRType) =
-        match env.Subst.Resolve t with
+        match env.Shared.Subst.Resolve t with
         | ArrayElem at -> IR.getUnits at.ElemType
         | resolved -> IR.getUnits resolved
     match e.Kind with

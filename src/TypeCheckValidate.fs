@@ -225,7 +225,7 @@ let internal importedStaticSeed (env: TypeEnv) (decls: Located<Decl> list) : Map
     // checked variable types retain the numeric widths; restore those widths
     // solely for reifying the expressions fed to the next module's evaluator.
     let rec atType ty value =
-        match IR.stripUnits (env.Subst.Resolve ty), value with
+        match IR.stripUnits (env.Shared.Subst.Resolve ty), value with
         | IRTScalar ETInt32, StaticEval.SVInt n -> StaticEval.SVInt32 (int32 n)
         | IRTScalar ETFloat32, StaticEval.SVFloat f -> StaticEval.SVFloat32 (float32 f)
         | IRTTuple ts, StaticEval.SVTuple vs when ts.Length = vs.Length ->
@@ -846,7 +846,7 @@ let internal declMutCaptureRoots (decl: TypedDecl) : (string option * TypedExpr)
 /// the two index rules the judgment would have applied -- a different tag,
 /// or a non-integer value, meeting an index parameter.
 let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : CompileError list =
-    let subst = env.Subst
+    let subst = env.Shared.Subst
     let mkErr (span: Span) (e: TypeError) : CompileError =
         { Error = e; Span = span; Context = []; Code = None }
     let judgeSubscripts (arr: TypedExpr) (arrTy: IRArrayType) (args: TypedExpr list) =
@@ -912,7 +912,7 @@ let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : Compi
                      // parameters, the way IR monomorphization will read it.
                      match calleeDeclId env f with
                      | Some fid ->
-                         (match env.FuncGenericObligations.TryGetValue fid with
+                         (match env.Shared.FuncGenericObligations.TryGetValue fid with
                           | true, obs ->
                               let rec learn (p: IRType) (a: IRType) (acc: Map<int, IRType>) =
                                   match IR.stripUnits (subst.Resolve p), IR.stripUnits (subst.Resolve a) with
@@ -940,15 +940,15 @@ let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : Compi
 /// open MONOMORPHIC variable while the argument is a concrete non-numeric value
 /// (see collectNumericMixErrors' backstop arm).
 let internal defaultedParamArgument (env: TypeEnv) (f: TypedExpr) (args: TypedExpr list) : (TypedExpr * string) option =
-    match IR.stripUnits (env.Subst.Resolve f.Type) with
+    match IR.stripUnits (env.Shared.Subst.Resolve f.Type) with
     | ArrayElem _ -> None
     | FuncElem (ps, _) ->
         let openParam (p: IRType) =
-            match IR.stripUnits (env.Subst.Resolve p) with
-            | IRTInfer v -> not (env.Subst.IsPolymorphicId v) && (env.Subst.GetLiteralDefault v).IsNone
+            match IR.stripUnits (env.Shared.Subst.Resolve p) with
+            | IRTInfer v -> not (env.Shared.Subst.IsPolymorphicId v) && (env.Shared.Subst.GetLiteralDefault v).IsNone
             | _ -> false
         let what (a: TypedExpr) =
-            match IR.stripUnits (env.Subst.Resolve a.Type) with
+            match IR.stripUnits (env.Shared.Subst.Resolve a.Type) with
             | IRTScalar ETBool -> Some "a Bool"
             | IRTScalar ETString -> Some "a String"
             | IRTIdxTagged _ -> Some "an index value"
@@ -1054,8 +1054,8 @@ let rec internal collectNumericMixErrors (env: TypeEnv) (expr: TypedExpr) : Comp
 /// a call already decided (F2's settleOpenProjections) never reaches here.
 let rec internal collectGenericProjectionErrors (env: TypeEnv) (expr: TypedExpr) : CompileError list =
     let genericObj (t: TypedExpr) =
-        match IR.stripUnits (env.Subst.Resolve t.Type) with
-        | IRTInfer v -> env.Subst.IsPolymorphicId v
+        match IR.stripUnits (env.Shared.Subst.Resolve t.Type) with
+        | IRTInfer v -> env.Shared.Subst.IsPolymorphicId v
         | _ -> false
     let here =
         let at = expr.Span
@@ -1086,7 +1086,7 @@ let rec internal collectGenericProjectionErrors (env: TypeEnv) (expr: TypedExpr)
 let rec internal collectValuelessZeros (env: TypeEnv) (expr: TypedExpr) : CompileError list =
     let rec sumPart (fuel: int) (t: IRType) : bool =
         fuel > 0
-        && (match IR.stripUnits (env.Subst.Resolve t) with
+        && (match IR.stripUnits (env.Shared.Subst.Resolve t) with
             | IRTNamed n ->
                 (match lookupTypeDef n env with
                  | Some (TDIVariant _) -> true
@@ -1098,7 +1098,7 @@ let rec internal collectValuelessZeros (env: TypeEnv) (expr: TypedExpr) : Compil
     let here =
         match expr.Kind with
         | TExprZero ->
-            let t = env.Subst.Resolve expr.Type
+            let t = env.Shared.Subst.Resolve expr.Type
             if sumPart 32 t then
                 match IR.zeroHasNoValueMessage (IR.stripUnits t) with
                 | Some msg -> [ { Error = BuiltinArgErr msg; Span = expr.Span; Context = []; Code = None } ]
@@ -1119,7 +1119,7 @@ let rec internal collectUnknownEnumKeys (env: TypeEnv) (expr: TypedExpr) : Compi
             | TExprLit (LitInt v) -> Some v
             | TNegIntLit v -> Some (-v)
             | _ -> None
-        match lit, IR.stripUnits (env.Subst.Resolve expr.Type) with
+        match lit, IR.stripUnits (env.Shared.Subst.Resolve expr.Type) with
         | Some v, IntTaggedIndex tag ->
             (match intEnumKeysOfTag env tag with
              | Some keys when not (List.contains v keys) ->
@@ -1132,7 +1132,7 @@ let rec internal collectUnknownEnumKeys (env: TypeEnv) (expr: TypedExpr) : Compi
         match expr.Kind with
         | TExprMatch (scr, cases) ->
             let keysOf (t: IRType) =
-                match IR.stripUnits (env.Subst.Resolve t) with
+                match IR.stripUnits (env.Shared.Subst.Resolve t) with
                 | IntTaggedIndex tag ->
                     intEnumKeysOfTag env tag |> Option.map (fun ks -> (tag, ks))
                 | _ -> None

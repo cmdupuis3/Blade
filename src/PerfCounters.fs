@@ -101,7 +101,7 @@ let noteIRNodes (n: int64) = add SlotIRNodes n
 /// flip the gate mid-process.
 let refresh () =
     enabled <-
-        Blade.Toolchain.envFlag "BLADE_PERF_COUNTERS" false
+        Blade.Toolchain.envFlag Blade.Knobs.perfCounters false
 
 let reset () =
     for i in 0 .. NSlots - 1 do

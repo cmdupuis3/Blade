@@ -556,18 +556,24 @@ let internal reportBackendRejection (firstError: string) (rawLog: string) (srcFi
     let rendered = Blade.Diagnostics.Render.render useColor None d
     if verbose then rendered + "\n" + rawLog else rendered
 
+/// Why `compileInto` failed: the failure text as printed, and whether it is a
+/// back-end rejection (BL9002, `reportBackendRejection`) whose build directory
+/// must outlive the command because the diagnostic names files in it. A typed
+/// flag (K17), where the text used to be searched for "BL9002".
+type private CompileFailure = { Text: string; KeepBuildDir: bool }
+
 /// Compile `filePath` inside `buildDir` (a private scratch directory): the
 /// generated source, the runtime headers, and the executable all land there.
 /// Returns the executable's path in `buildDir`, or the failure text (a
 /// BL9002 diagnostic when the back end rejected generated code, see
 /// backendRejection). Nothing outside `buildDir` is written or deleted.
-let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (buildDir: string) (verbose: bool) (strictPins: bool) : Result<string, string> =
+let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (buildDir: string) (verbose: bool) (strictPins: bool) : Result<string, CompileFailure> =
     // The generated source keeps the SOURCE's base name: it is spliced into
     // the emitted text (program name, timing lines), so a build directory
     // must not change what is emitted.
     let baseName = Path.GetFileNameWithoutExtension(filePath)
     match compileArtifactWith options filePath verbose strictPins with
-    | Error e -> Error e
+    | Error e -> Error { Text = e; KeepBuildDir = false }
     | Ok (LlvmArtifact ll) ->
         // The LLVM lane's whole back half: write the .ll where the .cpp would
         // have gone, deploy the C shim beside it (the link input), and let
@@ -578,7 +584,7 @@ let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (fi
         if verbose then
             eprintfn "[Emit] %s" llFile
         match Build.compileLlvmProgram llFile buildDir with
-        | Error e -> Error $"Compilation failed:\n{e}"
+        | Error e -> Error { Text = $"Compilation failed:\n{e}"; KeepBuildDir = false }
         | Ok exePath -> Ok exePath
     | Ok (CppArtifact (cppCode, _warnings)) ->
         // Infer backend from generated source: device kernels -> .cu + nvcc.
@@ -616,13 +622,10 @@ let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (fi
                 |> List.choose id
                 |> List.tryPick (fun f -> backendRejection e f |> Option.map (fun first -> (first, f)))
             match rejectedIn with
-            | Some (first, f) -> Error (reportBackendRejection first e f buildDir verbose)
-            | None -> Error $"Compilation failed:\n{e}"
+            | Some (first, f) -> Error { Text = reportBackendRejection first e f buildDir verbose; KeepBuildDir = true }
+            | None -> Error { Text = $"Compilation failed:\n{e}"; KeepBuildDir = false }
         | Ok exePath -> Ok exePath
 
-/// Whether a failure text is a BL9002 back-end rejection, whose build
-/// directory must outlive the command (the diagnostic points into it).
-let private isBackendRejection (failure: string) = failure.Contains "BL9002"
 
 /// Compile a .blade file to an executable. The build happens in a private
 /// scratch directory (compileInto); the executable is then placed at
@@ -659,13 +662,13 @@ let compileToExeWith (options: Blade.CodeGenState.ProgramEmissionOptions) (fileP
                 if verbose then
                     eprintfn "[Compile] %s" dest
                 Ok dest
-            with ex -> Error $"Failed to place the executable at {dest}: {ex.Message}"
+            with ex -> Error { Text = $"Failed to place the executable at {dest}: {ex.Message}"; KeepBuildDir = false }
     match result with
-    | Error e when isBackendRejection e -> ()
+    | Error f when f.KeepBuildDir -> ()
     | _ ->
         if verbose then eprintfn "[Build] kept %s" buildDir
         else removeBuildDir buildDir
-    result
+    result |> Result.mapError _.Text
 
 /// The default-options spelling (no private-spool grant): the REPL, the
 /// notebook / IDE render lanes and the test helpers come through here.
@@ -710,9 +713,9 @@ let runFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: stri
     try
         let runIt () =
             match compileInto options filePath buildDir verbose strictPins with
-            | Error e ->
-                if isBackendRejection e then keep <- true
-                reportFailure e
+            | Error f ->
+                if f.KeepBuildDir then keep <- true
+                reportFailure f.Text
             | Ok exePath ->
                 let ran =
                     match mpiRanks with

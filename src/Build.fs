@@ -96,9 +96,7 @@ let private marchFlag () =
 
 /// The `-ffp-contract=` fragment (leading space included).
 let private fpContractFlag () =
-    match Knobs.raw Knobs.fpContract with
-    | null | "" -> " -ffp-contract=fast"
-    | v -> $" -ffp-contract={v.Trim()}"
+    $" -ffp-contract={Knobs.fpContractMode ()}"
 
 /// Host-compiler optimization flags shared by every g++ invocation.
 /// Currently `-O3 -march=native -ffp-contract=fast -fno-math-errno -fwrapv` by
@@ -2106,7 +2104,7 @@ let mpiexecPath : Lazy<string option> =
             try
                 let v =
                     match scope with
-                    | Some s -> Environment.GetEnvironmentVariable(Knobs.msmpiBin.Name, s)
+                    | Some s -> Knobs.rawInScope Knobs.msmpiBin s
                     | None -> (match Toolchain.get Knobs.msmpiBin.Name with Some d -> d | None -> null)
                 match v with
                 | null | "" -> None

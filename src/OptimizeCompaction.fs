@@ -453,31 +453,25 @@ let fuseSelectedTerminalModule (builder: IRBuilder) (programFuncs: IRCallable li
                         match resolveCallableIn funcs fk with
                         | Some c -> mayBeLicensed c
                         | None -> true)
-                if not enabled then decline "disabled by BLADE_COMPACTION_FUSION (legacy mirrors keep their original storage)"
-                elif not (Blade.Toolchain.fpReproEnabled ()) && legsLicensed then
-                    decline "requires the reproducible serial fold graph (BLADE_FP_REPRO=1): the selected terminal is ONE guarded ascending chain per fold, while a licensed build folds the stored compound with its K-lane tree (blade_fold::sum<double, 8>) -- a different association; v1 does not trade the licensed tree for the pool it saves (gap G108 (3): the build-independent arm is unmeasured)"
-                elif selectedNames.IsEmpty || Blade.PrintSelection.mayName selectedNames k.Name || Blade.PrintSelection.mayName selectedNames y.Name then
-                    decline "the mask or selected array is printed (requires an explicit print selection excluding both)"
-                elif not (selectedNames |> Set.forall (fun n -> arr |> Array.exists (fun b -> b.Name = n))) then
-                    decline "the print selection is not confined to this module's known binding names"
-                elif foreignRefs.Contains kid || foreignRefs.Contains yid then decline "the mask or selected array is referenced by another module"
-                elif tupleHost && (ki + 1 <> yi || yi + 1 <> hi) then
-                    decline "the two-terminal tuple requires adjacent mask, compound and host (failure order)"
-                elif tupleHost && not tupleGeometryOk then decline "the two-terminal tuple has unsupported literal-axis or selected operand/type metadata"
-                elif not (denseFloat64 xt) || not selectedTypeOk
-                     || host.Type <> (if tupleHost then IRTTuple [ IRTScalar ETFloat64; IRTScalar ETFloat64 ] else IRTScalar ETFloat64) then
-                    decline "requires a plain stored rank-1 Float64 input and scalar Float64 terminal"
-                elif not (bindingSideOperands modul k.Id).IsEmpty || not (bindingSideOperands modul host.Id).IsEmpty
-                     || (bindingSideOperands modul y.Id).Length <> 2 then decline "an unsupported side-table payload survives"
-                elif tupleHost && ([ kid; yid; host.Id ] |> List.exists (fun id -> modul.ProviderReads.ContainsKey id || modul.ProviderWrites.ContainsKey id)) then
-                    decline "a tuple-region provider payload survives"
-                elif observer.IsSome then decline observer.Value
-                elif betweenWrites then decline "an intervening payload may write (source versions are not proved identical)"
-                elif tupleHost && ([ ki .. hi ] |> List.exists (fun i -> payloadLifetime arr.[i])) then
-                    decline "a tuple-region payload crosses a pool lifetime event"
-                elif legs |> List.exists (fun (_, seed) -> not (total [] seed) || typeOf seed <> IRTScalar ETFloat64) then
-                    decline "the explicit seed is not a closed pure/total Float64 scalar"
-                else
+                match admission {
+                          do! require enabled "disabled by BLADE_COMPACTION_FUSION (legacy mirrors keep their original storage)"
+                          do! require (not (not (Blade.Toolchain.fpReproEnabled ()) && legsLicensed)) "requires the reproducible serial fold graph (BLADE_FP_REPRO=1): the selected terminal is ONE guarded ascending chain per fold, while a licensed build folds the stored compound with its K-lane tree (blade_fold::sum<double, 8>) -- a different association; v1 does not trade the licensed tree for the pool it saves (gap G108 (3): the build-independent arm is unmeasured)"
+                          do! require (not (selectedNames.IsEmpty || Blade.PrintSelection.mayName selectedNames k.Name || Blade.PrintSelection.mayName selectedNames y.Name)) "the mask or selected array is printed (requires an explicit print selection excluding both)"
+                          do! require (selectedNames |> Set.forall (fun n -> arr |> Array.exists (fun b -> b.Name = n))) "the print selection is not confined to this module's known binding names"
+                          do! require (not (foreignRefs.Contains kid || foreignRefs.Contains yid)) "the mask or selected array is referenced by another module"
+                          do! require (not (tupleHost && (ki + 1 <> yi || yi + 1 <> hi))) "the two-terminal tuple requires adjacent mask, compound and host (failure order)"
+                          do! require (not (tupleHost && not tupleGeometryOk)) "the two-terminal tuple has unsupported literal-axis or selected operand/type metadata"
+                          do! require (not (not (denseFloat64 xt) || not selectedTypeOk
+                                            || host.Type <> (if tupleHost then IRTTuple [ IRTScalar ETFloat64; IRTScalar ETFloat64 ] else IRTScalar ETFloat64))) "requires a plain stored rank-1 Float64 input and scalar Float64 terminal"
+                          do! require (not (not (bindingSideOperands modul k.Id).IsEmpty || not (bindingSideOperands modul host.Id).IsEmpty
+                                            || (bindingSideOperands modul y.Id).Length <> 2)) "an unsupported side-table payload survives"
+                          do! require (not (tupleHost && ([ kid; yid; host.Id ] |> List.exists (fun id -> modul.ProviderReads.ContainsKey id || modul.ProviderWrites.ContainsKey id)))) "a tuple-region provider payload survives"
+                          do! noProblem observer
+                          do! require (not betweenWrites) "an intervening payload may write (source versions are not proved identical)"
+                          do! require (not (tupleHost && ([ ki .. hi ] |> List.exists (fun i -> payloadLifetime arr.[i])))) "a tuple-region payload crosses a pool lifetime event"
+                          do! require (not (legs |> List.exists (fun (_, seed) -> not (total [] seed) || typeOf seed <> IRTScalar ETFloat64))) "the explicit seed is not a closed pure/total Float64 scalar" } with
+                | Error why -> decline why
+                | Ok () ->
                 let folds = legs |> List.map (fun (fk, _) -> resolveCallableIn funcs fk)
                 match producerProof, resolveCallableIn funcs pk, folds with
                 | Error why, _, _ -> decline $"the input is not proved stored: {why}"
@@ -683,6 +677,101 @@ let private cfPositionsDemand (peelMap: IRExpr -> ApplyInfo option) (refs: IRExp
     | Some why -> Error why
     | None -> Ok (List.ofSeq uses)
 
+// ---- compaction fusion's interval checks (cleanup K9) -----------------------
+// A statement `bName` between the mask `kName` and its compound (or its last
+// companion); each interval is one `admission { }` block, in the order the
+// ladder it replaces tested them.
+
+/// The statement `bName` holds no inline lifetime boundary.
+let private cfNoLifetimeBoundary (barrier: bool) (bName: string) : Result<unit, string> =
+    if barrier then Error $"`{bName}` contains an inline lifetime boundary" else Ok ()
+
+/// The statement `bName` does not read the mask `kName`.
+let private cfNoMaskRead (reads: bool) (bName: string) (kName: string) : Result<unit, string> =
+    if reads then Error $"`{bName}` reads `{kName}` between the mask and the compound" else Ok ()
+
+/// The statement `bName`'s value writes nothing.
+let private cfNoWriteBetween (writes: bool) (bName: string) : Result<unit, string> =
+    if writes then Error $"`{bName}` may write (an assignment or a mutating call) between the mask and the compound" else Ok ()
+
+/// The statement `bName`'s payload cannot write the mask `kName`.
+let private cfNoMaskWrite (writesMask: bool) (bName: string) (kName: string) : Result<unit, string> =
+    if writesMask then Error $"`{bName}` may write `{kName}` (its side-table payload writes and reaches it) between the mask and the compound" else Ok ()
+
+/// The folded map is the self-product `y * y` of the compound `yName`'s own cells.
+let private cfSelfProductMap (square: bool) (yName: string) : Result<unit, string> =
+    if not square then
+        Error $"the folded map is not the self-product `{yName} * {yName}` of `{yName}`'s own cells (v1 fuses only it: no outer product, no co-iteration with another array, no capture)"
+    else Ok ()
+
+/// The host `hName` writes nothing between the map's materialization and the fold.
+let private cfHostNoWrite (writes: bool) (hName: string) (yName: string) : Result<unit, string> =
+    if writes then
+        Error $"`{hName}` may write (an assignment or a mutating call) between the map's materialization and the fold, so the map's snapshot could differ from `{yName}` at the fold"
+    else Ok ()
+
+/// T4c: the companion `yName` over the mask `kName` is a rank-1 compound.
+let private cfCompanionRank1 (rank1: bool) (yName: string) (kName: string) : Result<unit, string> =
+    if not rank1 then Error $"`{yName}` over `{kName}` has trailing dims or a rank-k index (T4c shares a rank-1 selection only)" else Ok ()
+
+/// T4c: the companion `yName` is never assigned.
+let private cfCompanionNotAssigned (assigned: bool) (yName: string) : Result<unit, string> =
+    if assigned then Error $"the companion `{yName}` is written (assigned) in the program" else Ok ()
+
+/// T4c: the companion's source `cName` is bound before the first companion `firstName`.
+let private cfSourceBoundBefore (after: bool) (cName: string) (yName: string) (firstName: string) : Result<unit, string> =
+    if after then Error $"the source `{cName}` of `{yName}` is bound after the first companion `{firstName}`, where the one joint pass runs (v1)" else Ok ()
+
+/// T4c: the companion's source `cName` is proved stored.
+let private cfSourceProvedStored (proof: Result<'a, string>) (cName: string) (yName: string) : Result<unit, string> =
+    match proof with
+    | Error why -> Error $"the source `{cName}` of `{yName}` is not proved stored: {why} (the joint pass reads every source's pool by name)"
+    | Ok _ -> Ok ()
+
+/// T4c: the companion `yName`'s element has a fixed cell width.
+let private cfCompanionCellWidth (none: bool) (yName: string) : Result<unit, string> =
+    if none then Error $"`{yName}`'s element has no fixed cell width" else Ok ()
+
+/// T4c: the mask `kName` is bound before its companions.
+let private cfMaskBoundBefore (after: bool) (kName: string) : Result<unit, string> =
+    if after then Error $"`{kName}` is not bound before its companions" else Ok ()
+
+/// T4c: the mask `kName` is never assigned.
+let private cfMaskNotAssigned (assigned: bool) (kName: string) : Result<unit, string> =
+    if assigned then Error $"`{kName}` is assigned" else Ok ()
+
+/// T4c: an intervening binding does not read the mask `kName` before the last companion.
+let private cfMaskUnreadBeforeLast (reads: bool) (kName: string) : Result<unit, string> =
+    if reads then Error $"reads `{kName}` between the mask and the last companion" else Ok ()
+
+/// T4c: the mask-site gather takes at most four companions.
+let private cfGatherCompanionCap (companions: int) : Result<unit, string> =
+    if companions > 4 then Error $"{companions} companions (the mask-site gather takes J <= 4)" else Ok ()
+
+/// The membership-probe certificate: the predicate body is certified (else the walk's first refusal).
+let private cfPredicateCertified (bodyOk: bool) (why: string option) : Result<unit, string> =
+    if not bodyOk then Error (defaultArg why "the predicate is not certified") else Ok ()
+
+/// The membership-probe certificate: the predicate of `kName` captures only certified sets.
+let private cfNoStrayCapture (stray: CaptureInfo option) (kName: string) : Result<unit, string> =
+    match stray with
+    | Some c -> Error $"`{kName}`'s predicate captures `{c.Name}`, which is not a certified set"
+    | None -> Ok ()
+
+/// An intervening binding does not read the mask `kName` (its text follows the binding's name).
+let private cfMaskUnread (reads: bool) (kName: string) : Result<unit, string> =
+    if reads then Error $"reads `{kName}`" else Ok ()
+
+/// The gather's source `xName` is an array (not streamed).
+let private cfSourceNotStreamed (streamed: bool) (xName: string) (yName: string) : Result<unit, string> =
+    if streamed then
+        Error $"the source `{xName}` is STREAMED (no array to gather from at the mask site; the gather is a sweep of the store at `{yName}`)"
+    else Ok ()
+
+/// The mask `kName` feeds one compound (a shared selection is T4c's).
+let private cfOneSharer (sharers: int) (kName: string) : Result<unit, string> =
+    if sharers > 1 then Error $"`{kName}` feeds {sharers} compounds (a selection shared across compounds is T4c: not taken here)" else Ok ()
+
 /// One compound's compaction-fusion plan (the body of planCompactionFusion's loop over the module's
 /// compounds; lifted, cleanup item 2): the loop's values arrive as parameters, the setup through the context.
 let private cfPlanCompound (ctx: CfContext) (yId: IRId) (denseExpr: IRExpr) (maskExpr: IRExpr) (groupDeclineOf: IRId -> string option) (sharedPlans: Map<IRId, CompactionPlan * string list>) : unit =
@@ -728,12 +817,12 @@ let private cfPlanCompound (ctx: CfContext) (yId: IRId) (denseExpr: IRExpr) (mas
                         // callables it names) declines.
                         let offending =
                             between |> List.tryPick (fun b ->
-                                if payloadLifetime b then Some $"`{b.Name}` contains an inline lifetime boundary"
-                                elif readsMask kId b then Some $"`{b.Name}` reads `{kb.Name}` between the mask and the compound"
-                                elif (facts b.Value).MayWrite || writes b.Value then Some $"`{b.Name}` may write (an assignment or a mutating call) between the mask and the compound"
-                                elif payloadWrites b && Set.contains kId (transitiveRefs b) then
-                                    Some $"`{b.Name}` may write `{kb.Name}` (its side-table payload writes and reaches it) between the mask and the compound"
-                                else None)
+                                admission {
+                                    do! cfNoLifetimeBoundary (payloadLifetime b) b.Name
+                                    do! cfNoMaskRead (readsMask kId b) b.Name kb.Name
+                                    do! cfNoWriteBetween ((facts b.Value).MayWrite || writes b.Value) b.Name
+                                    do! cfNoMaskWrite (payloadWrites b && Set.contains kId (transitiveRefs b)) b.Name kb.Name }
+                                |> declineOf)
                         // (IsMutable is no evidence either way: every
                         // non-static binding is assignable in its own
                         // scope; an actual assignment is.)
@@ -809,20 +898,20 @@ let private cfPlanCompound (ctx: CfContext) (yId: IRId) (denseExpr: IRExpr) (mas
                     match stripUnits at.ElemType with
                     | IRTScalar ETFloat64 -> true
                     | _ -> false
-                if init.IsSome then declined "a seeded fold (v1 fuses the unseeded `reduce(y * y, op)`)"
-                elif not (squareMap info yId) then declined $"the folded map is not the self-product `{yName} * {yName}` of `{yName}`'s own cells (v1 fuses only it: no outer product, no co-iteration with another array, no capture)"
-                elif not elemOk then declined "the compound's element is not Float64"
-                // The SNAPSHOT proof: the map materialized `y * y` at its
-                // let; the fold reads `y` itself at the reduce. Equal only
-                // if nothing writes between them -- and the map and the
-                // reduce both sit inside `hb`'s value, so no write in that
-                // value at all is the proof (a mutating call through a
-                // `mut` parameter or an alias writes without naming `y`).
-                elif payloadLifetime hb then
-                    declined $"`{hb.Name}` contains an inline lifetime boundary"
-                elif payloadWrites hb then
-                    declined $"`{hb.Name}` may write (an assignment or a mutating call) between the map's materialization and the fold, so the map's snapshot could differ from `{yName}` at the fold"
-                else
+                match admission {
+                          do! require init.IsNone "a seeded fold (v1 fuses the unseeded `reduce(y * y, op)`)"
+                          do! cfSelfProductMap (squareMap info yId) yName
+                          do! require elemOk "the compound's element is not Float64"
+                          // The SNAPSHOT proof: the map materialized `y * y` at its
+                          // let; the fold reads `y` itself at the reduce. Equal only
+                          // if nothing writes between them -- and the map and the
+                          // reduce both sit inside `hb`'s value, so no write in that
+                          // value at all is the proof (a mutating call through a
+                          // `mut` parameter or an alias writes without naming `y`).
+                          do! cfNoLifetimeBoundary (payloadLifetime hb) hb.Name
+                          do! cfHostNoWrite (payloadWrites hb) hb.Name yName } with
+                | Error why -> declined why
+                | Ok () ->
                 match fk with
                 | None -> declined "the fold kernel does not resolve to a callable"
                 | Some f when f.IsOmpParallel || f.IsCudaKernel || f.IsMpiParallel ->
@@ -939,11 +1028,12 @@ let private cfPlanCompound (ctx: CfContext) (yId: IRId) (denseExpr: IRExpr) (mas
                 // gather moves ahead of all of them.
                 let betweenParty =
                     let offends (b: IRBinding) =
-                        if payloadLifetime b then Some "contains an inline lifetime boundary"
-                        elif payloadWrites b then Some "may write (its value or side-table payload)"
-                        elif modul.ProviderWrites.ContainsKey b.Id then Some "is a provider write (an external effect)"
-                        elif readsMask plan.MaskId b then Some $"reads `{kb.Name}`"
-                        else None
+                        admission {
+                            do! require (not (payloadLifetime b)) "contains an inline lifetime boundary"
+                            do! require (not (payloadWrites b)) "may write (its value or side-table payload)"
+                            do! require (not (modul.ProviderWrites.ContainsKey b.Id)) "is a provider write (an external effect)"
+                            do! cfMaskUnread (readsMask plan.MaskId b) kb.Name }
+                        |> declineOf
                     match between |> List.tryPick (fun b -> offends b |> Option.map (fun why -> (b, why))) with
                     | Some (b, why) -> Error $"`{b.Name}` (between `{kb.Name}` and `{yName}`) {why}"
                     | None ->
@@ -955,16 +1045,13 @@ let private cfPlanCompound (ctx: CfContext) (yId: IRId) (denseExpr: IRExpr) (mas
                     + (parties |> List.map (function Ok s -> s | Error s -> "DECLINES: " + s) |> String.concat "; ")
                 let srcStreamed = streamedSrc.Contains plan.SourceId
                 let gatherWhy : Result<string, string> =
-                    if srcStreamed then
-                        Error $"the source `{xName}` is STREAMED (no array to gather from at the mask site; the gather is a sweep of the store at `{yName}`)"
-                    elif not gatherOn then
-                        Error "opt-in this round (BLADE_COMPACTION_FUSION=gather): T4a's own measured gain on maskagg, 0.18-0.36 ms, is under the round's 0.4 ms acceptance line"
-                    else
-                    match parties |> List.tryPick (function Error s -> Some s | Ok _ -> None) with
-                    | Some why -> Error why
-                    | None ->
-                    if sharers > 1 then Error $"`{kb.Name}` feeds {sharers} compounds (a selection shared across compounds is T4c: not taken here)"
-                    else
+                    match admission {
+                              do! cfSourceNotStreamed srcStreamed xName yName
+                              do! require gatherOn "opt-in this round (BLADE_COMPACTION_FUSION=gather): T4a's own measured gain on maskagg, 0.18-0.36 ms, is under the round's 0.4 ms acceptance line"
+                              do! noProblem (parties |> List.tryPick (function Error s -> Some s | Ok _ -> None))
+                              do! cfOneSharer sharers kb.Name } with
+                    | Error why -> Error why
+                    | Ok () ->
                     match perCell with
                     | None -> Error "the compound's element has no fixed cell width the cap can bound"
                     | Some pc ->
@@ -1064,20 +1151,23 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
             let memberWhy =
                 ms |> List.tryPick (fun (cid, ci) ->
                     let yb = arr.[ci]
-                    if not (rank1Compound yb) then Some $"`{yb.Name}` over `{kb.Name}` has trailing dims or a rank-k index (T4c shares a rank-1 selection only)"
-                    elif assignedAnywhere cid then Some $"the companion `{yb.Name}` is written (assigned) in the program"
-                    else
+                    match admission {
+                              do! cfCompanionRank1 (rank1Compound yb) yb.Name kb.Name
+                              do! cfCompanionNotAssigned (assignedAnywhere cid) yb.Name } with
+                    | Error why -> Some why
+                    | Ok () ->
                     match dense cid with
                     | IRVar (cj, _) ->
                         (match indexOf cj with
                          | None -> Some $"the dense operand of `{yb.Name}` is not a top-level binding the write analysis can see"
                          | Some cjI ->
                             let cb = arr.[cjI]
-                            if cjI >= firstI then Some $"the source `{cb.Name}` of `{yb.Name}` is bound after the first companion `{firstName}`, where the one joint pass runs (v1)"
-                            elif (match proveSource cb with Error _ -> true | Ok _ -> false) then
-                                (match proveSource cb with Error why -> Some $"the source `{cb.Name}` of `{yb.Name}` is not proved stored: {why} (the joint pass reads every source's pool by name)" | Ok _ -> None)
-                            elif (elemBytes (elemOf yb.Type)).IsNone then Some $"`{yb.Name}`'s element has no fixed cell width"
-                            else
+                            match admission {
+                                      do! cfSourceBoundBefore (cjI >= firstI) cb.Name yb.Name firstName
+                                      do! cfSourceProvedStored (proveSource cb) cb.Name yb.Name
+                                      do! cfCompanionCellWidth (elemBytes (elemOf yb.Type)).IsNone yb.Name } with
+                            | Error why -> Some why
+                            | Ok () ->
                             match plainAxisOf cb.Type, srcAxis with
                             // G283: equal extent EXPRESSIONS are equal
                             // evaluated shapes only when nothing they read
@@ -1102,9 +1192,11 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
             let sourceNames = sources |> List.map (fun s -> match indexOf s with Some i -> $"`{arr.[i].Name}`" | None -> "?") |> String.concat ", "
             let names = ms |> List.map (fun (_, ci) -> $"`{arr.[ci].Name}`") |> String.concat ", "
             let between = [ ki + 1 .. lastI ] |> List.filter (fun i -> not (memberIds.Contains arr.[i].Id)) |> List.map (fun i -> arr.[i])
-            if ki >= firstI then Error $"`{kb.Name}` is not bound before its companions"
-            elif assignedAnywhere kId then Error $"`{kb.Name}` is assigned"
-            else
+            match admission {
+                      do! cfMaskBoundBefore (ki >= firstI) kb.Name
+                      do! cfMaskNotAssigned (assignedAnywhere kId) kb.Name } with
+            | Error why -> Error why
+            | Ok () ->
             match memberWhy with
             | Some why -> Error why
             | None ->
@@ -1176,11 +1268,12 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
             let payloadOf = intervalPayloadOf modul
             let betweenParty =
                 let offends (b: IRBinding) =
-                    if payloadLifetime b then Some "contains an inline lifetime boundary"
-                    elif wrote (payloadOf b.Id b.Value) || payloadWrites b then Some "may write (its value or side-table payload)"
-                    elif intervalHasProviderEffect modul b.Id then Some "is a provider write (an external effect)"
-                    elif readsMask kId b then Some $"reads `{kb.Name}` between the mask and the last companion"
-                    else None
+                    admission {
+                        do! require (not (payloadLifetime b)) "contains an inline lifetime boundary"
+                        do! require (not (wrote (payloadOf b.Id b.Value) || payloadWrites b)) "may write (its value or side-table payload)"
+                        do! require (not (intervalHasProviderEffect modul b.Id)) "is a provider write (an external effect)"
+                        do! cfMaskUnreadBeforeLast (readsMask kId b) kb.Name }
+                    |> declineOf
                 match between |> List.tryPick (fun b -> offends b |> Option.map (fun why -> (b, why))) with
                 | Some (b, why) -> Error $"`{b.Name}` (between `{kb.Name}` and `{lastName}`) {why}"
                 | None ->
@@ -1212,9 +1305,11 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
             let capBytes = compactionSelCapBytes ()
             let capCells = match perCell with Some pc when pc > 0L -> capBytes / pc | _ -> 0L
             let gatherWhy : Result<string, string> =
-                if not gatherOn then Error "opt-in this round (BLADE_COMPACTION_FUSION=gather)"
-                elif ms.Length > 4 then Error $"{ms.Length} companions (the mask-site gather takes J <= 4)"
-                else
+                match admission {
+                          do! require gatherOn "opt-in this round (BLADE_COMPACTION_FUSION=gather)"
+                          do! cfGatherCompanionCap ms.Length } with
+                | Error why -> Error why
+                | Ok () ->
                 match sources |> List.tryFind (fun s -> match indexOf s with Some i -> i >= ki | None -> true) with
                 | Some s -> Error $"the source `{(match indexOf s with Some i -> arr.[i].Name | None -> string s)}` is bound after `{kb.Name}` (the mask pass cannot read it)"
                 | None ->
@@ -1466,15 +1561,13 @@ let planCompactionFusion (programFuncs: IRCallable list) (foreignRefs: Set<IRId>
         let bodyOk = ok pc.Body
         let certifiedIds = used |> Seq.map _.SetId |> Set.ofSeq
         let strayCapture = pc.Captures |> List.tryFind (fun c -> not (certifiedIds.Contains c.Id))
-        if not bodyOk then Error (defaultArg why "the predicate is not certified")
-        elif used.Count = 0 then Error "the predicate holds no certified `contains` probe"
-        else
-        match strayCapture with
-        | Some c -> Error $"`{kb.Name}`'s predicate captures `{c.Name}`, which is not a certified set"
-        | None ->
+        admission {
+            do! cfPredicateCertified bodyOk why
+            do! require (not (used.Count = 0)) "the predicate holds no certified `contains` probe"
+            do! cfNoStrayCapture strayCapture kb.Name
             let sets = used |> Seq.map (fun hp -> $"`{hp.SetName}`") |> String.concat ", "
             let proofs = used |> Seq.map (fun hp -> $"[{hp.SetName}: {hp.Admission}]") |> String.concat " "
-            Ok $"membership probe certified pure/total by member-hoist's admission: `{kb.Name}`'s predicate probes {sets} through the probe(s) membership hoisting admitted for `{kb.Name}` -- a structure built before it, or, for a literal set of at most 16 keys, the as-written scan (G185) -- (proof input, the T1 planner's own record: {proofs}); every target and every other operand is a pure, total scalar of the cell (no panic site); no capture but the certified set(s); `totalScalar` itself is not widened"
+            return $"membership probe certified pure/total by member-hoist's admission: `{kb.Name}`'s predicate probes {sets} through the probe(s) membership hoisting admitted for `{kb.Name}` -- a structure built before it, or, for a literal set of at most 16 keys, the as-written scan (G185) -- (proof input, the T1 planner's own record: {proofs}); every target and every other operand is a pure, total scalar of the cell (no panic site); no capture but the certified set(s); `totalScalar` itself is not widened" }
     // The mask predicate's admission: `totalScalar` (B4's), or -- in the T4c
     // modes only (the default and `gather`), so `b4` stays exactly the
     // round-2 form and `unshared` the pre-T4c v2 -- the certificate above.

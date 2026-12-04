@@ -52,17 +52,6 @@ open Blade.CodeGenFusion
 // optimizer's sibling-fold pass applies the SAME predicate before it builds a
 // join whose team this emitter would otherwise refuse (G7). The aliases keep
 // this file's spelling.
-/// G209: the holder DECLARATIONS a fold binding owes its operand stage (by the
-/// binding's id), each with its OPERAND POSITION and rendered in the context
-/// current at that position (an earlier operand forced privately is named by
-/// its temporary there -- Codex diff review): genReduceComputeBinding sets
-/// them, the unheld emitter places each before the forced operand of a higher
-/// position (the rest after the last, before the co-iteration guard and the
-/// seed: a range operand is an operand, the lead ruling of round 4 wave 10)
-/// and removes the entry when it has placed them.
-let internal reduceRangeHolderDecls =
-    new System.Threading.ThreadLocal<System.Collections.Generic.Dictionary<IRId, (int * IRExpr list * (CodeGenContext -> string list)) list>>(fun () ->
-        System.Collections.Generic.Dictionary<IRId, (int * IRExpr list * (CodeGenContext -> string list)) list>())
 
 let private rowSlotScalarElem = Blade.IRTotality.scalarElem
 let private rowSlotRangeIx = Blade.IRTotality.rangeIx
@@ -7252,10 +7241,10 @@ and private genReduceArrayFoldCode (ctx: CodeGenContext) (kernelExpr: IRExpr) (i
 /// the seed (reduce(A, k, s) evaluates its arguments left to right; G207) --
 /// lo then hi (`rangeBoundLines`), a negative extent an empty range. Every
 /// such operand of the leaf gets a holder (its extents and start), named
-/// through CodeGenLoopNest.reduceRangeHolders; a run-time start is read from
+/// through the emission state's Handoffs.ReduceRangeHolders; a run-time start is read from
 /// the holder (`.offset`), so a `let mut` start or a call is read ONCE, and an
 /// inner level of an outer product is not re-evaluated per outer cell. The
-/// declarations are placed by the unheld emitter (reduceRangeHolderDecls).
+/// declarations are placed by the unheld emitter (Handoffs.ReduceRangeHolderDecls).
 /// A join / fused tree over such a range is not built (G209 remainder).
 and genReduceComputeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (compExpr: IRExpr) (kernelExpr: IRExpr) (seedExpr: IRExpr) : string list * CodeGenContext =
     let rec valuesInScope (e: IRExpr) =
@@ -7265,7 +7254,7 @@ and genReduceComputeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder:
     let holderOf (i: int) (arr: IRExpr) =
         match arr with
         | IRRange (ixs, offset)
-            when not (reduceRangeHolders.Value.ContainsKey arr)
+            when not ((emission ()).Handoffs.ReduceRangeHolders.ContainsKey arr)
                  && not ixs.IsEmpty
                  && ixs |> List.forall (fun ix ->
                         ix.IxKind = IxKPlain && ix.Rank = 1
@@ -7359,21 +7348,21 @@ and genReduceComputeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder:
     | None -> genReduceComputeBindingUnheld ctx binding builder compExpr kernelExpr seedExpr
     | Some (compExpr, hs) ->
         let decls = hs |> List.map (fun (_, _, plan) -> plan)
-        for (a, n, _) in hs do reduceRangeHolders.Value.[a] <- n
-        reduceRangeHolderDecls.Value.[binding.Id] <- decls
+        for (a, n, _) in hs do (emission ()).Handoffs.ReduceRangeHolders.[a] <- n
+        (emission ()).Handoffs.ReduceRangeHolderDecls.[binding.Id] <- decls
         try
             let (code, ctx') = genReduceComputeBindingUnheld ctx binding builder compExpr kernelExpr seedExpr
             // the unheld emitter places the declarations at the operand stage
             // and consumes the entry; a route that did not (no operand stage
             // reached) is a recorded backend limit, never an undeclared name
-            if reduceRangeHolderDecls.Value.ContainsKey binding.Id then
+            if (emission ()).Handoffs.ReduceRangeHolderDecls.ContainsKey binding.Id then
                 raise (Blade.Diagnostics.BladeDiagnosticException
                         (Blade.Diagnostics.Codes.backendLimit Blade.Ast.noSpan
                             ($"the fold `{bindingCppName binding}` over a range with a run-time bound takes a route that does not evaluate the range at its operand stage (gap G209)")))
             (code, ctx')
         finally
-            reduceRangeHolderDecls.Value.Remove binding.Id |> ignore
-            for (a, _, _) in hs do reduceRangeHolders.Value.Remove a |> ignore
+            (emission ()).Handoffs.ReduceRangeHolderDecls.Remove binding.Id |> ignore
+            for (a, _, _) in hs do (emission ()).Handoffs.ReduceRangeHolders.Remove a |> ignore
 
 and genReduceComputeBindingUnheld (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (compExpr: IRExpr) (kernelExpr: IRExpr) (seedExpr: IRExpr) : string list * CodeGenContext =
     // HOISTED-OPERAND PRELUDE. The lift pass pulls a synthesized loop
@@ -7522,7 +7511,7 @@ and genReduceComputeBindingUnheld (ctx: CodeGenContext) (binding: IRBinding) (bu
     // in POSITION order with the forced operands (the interpreter's fold leg),
     // before the guard (which reads them) and the seed
     let holderPlan =
-        match reduceRangeHolderDecls.Value.TryGetValue binding.Id with
+        match (emission ()).Handoffs.ReduceRangeHolderDecls.TryGetValue binding.Id with
         | true, d -> d
         | _ -> []
     let holderEmitted = System.Collections.Generic.HashSet<int>()
@@ -7667,7 +7656,7 @@ and genReduceComputeBindingUnheld (ctx: CodeGenContext) (binding: IRBinding) (bu
     // G209: the fold's RANGE holders not placed between the forced operands
     // (after the last forced operand's position) -- before the guard (which
     // reads them) and the seed
-    reduceRangeHolderDecls.Value.Remove binding.Id |> ignore
+    (emission ()).Handoffs.ReduceRangeHolderDecls.Remove binding.Id |> ignore
     let forceLines = forceLines @ holderDecls @ guardLines @ seedForceLines
     if not deferredOperandIds.IsEmpty then
         let nm (id: IRId) = Map.tryFind id ctx.VarNames |> Option.defaultValue (string id)
@@ -8111,7 +8100,7 @@ and private reduceFoldCoIterationGuards (ctxForced: CodeGenContext) (compExpr: I
                     | _ -> $"arr{i}")
             let stored (pos: int) =
                 match List.tryItem pos info.Arrays with
-                | Some (IRRange _ as arr) -> reduceRangeHolders.Value.ContainsKey arr
+                | Some (IRRange _ as arr) -> (emission ()).Handoffs.ReduceRangeHolders.ContainsKey arr
                 | Some arr -> storedVar arr
                 | None -> false
             (info, buildLoopNestCodeGen info names "__g249" (IRBuilder()), stored))

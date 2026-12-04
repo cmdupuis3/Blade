@@ -69,7 +69,7 @@ let declaredTupleWidth (t: TypeExpr option) : int option =
 /// or a type still unresolved at this point is somebody else's judgement, and
 /// answering here would turn inference order into a diagnostic.
 let tupleDestructureArityError (env: TypeEnv) (pats: Pattern list) (valueTy: IRType) : TypeError option =
-    match env.Subst.Resolve valueTy with
+    match env.Shared.Subst.Resolve valueTy with
     | IRTTuple ts ->
         let flat = IR.flattenTupleLeaves (IRTTuple ts)
         if pats.Length = ts.Length || pats.Length = flat.Length then None

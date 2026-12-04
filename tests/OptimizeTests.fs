@@ -7029,7 +7029,7 @@ let private planGramSrc =
 /// (IR.declSpansCell) used to clear the ref IN PLACE. A child flow (Task.Run,
 /// a large-stack thread) shares its parent's ref, so a child lowering its own
 /// program wiped the parent's spans mid-codegen. The reset now installs a
-/// fresh ref (the freshCell pattern): the parent's table survives.
+/// fresh ref (as CodeGenState.beginEmission installs a fresh state): the parent's table survives.
 let private declSpanResetIsolated () =
     let name = "decl_span_reset_installs_fresh_ref"
     IR.resetDeclSpans ()
@@ -7054,8 +7054,8 @@ let private declSpanResetIsolated () =
 /// the parent had assembled a program first (as this does, on purpose), every
 /// parallel pipeline used to share one ref, and one pipeline's per-program
 /// reset cleared a flag another had just set -- a program losing its
-/// `#include "blade_packed_gemm.hpp"`. Resets now install fresh refs
-/// (CodeGenState.freshCell). Many assemblies race here, each on its own large
+/// `#include "blade_packed_gemm.hpp"`. An assembly now installs a fresh
+/// emission state (CodeGenState.beginEmission). Many assemblies race here, each on its own large
 /// stack like the corpus harness, alternating a program that needs the
 /// packed-gemm header with one that must not name it; every translation unit
 /// must carry the include exactly when it calls the kernel.
@@ -7086,6 +7086,41 @@ let private parallelEmissionIsolated () =
                 resultLine Fail name ($"{bad} translation unit(s) with a mismatched packed-gemm include, {lostKernel} with the wrong kernel choice")
                 false))
 
+/// THE FOLD-LANES INCLUDE IS PER PROGRAM (K round, lane k7, bug B1). The flag
+/// for `#include "blade_fold_lanes.hpp"` was the one include flag no assembly
+/// reset: once a program set it, every later program assembled in the same
+/// flow carried the include, and once a parent flow had touched the flag every
+/// child flow shared it. It now belongs to the per-assembly emission state
+/// (CodeGenState.newCppEmission). Two programs in one flow; then a parent that
+/// assembled first and two children on their own large stacks (the harness's
+/// shape): the plain program never names the header.
+let private foldLanesIncludePerProgram () =
+    let name = "fold_lanes_include_per_program"
+    let inc = "#include \"blade_fold_lanes.hpp\""
+    match lower "let a = Float64([1.0, 2.0, 3.0, 4.0, 5.0])\nlet s = prodsum(a, a)\n",
+          lower "let x = Float64([1.0, 2.0, 3.0])\nlet y = x + 1.0\n" with
+    | Error e, _ | _, Error e -> resultLine Fail name ($"lower: {e}"); false
+    | Ok folds, Ok plain ->
+        let names (ir: Blade.IR.IRProgram) (label: string) =
+            (fst (CodeGen.genSelfContainedProgramFromIR ir label)).Contains inc
+        // one flow: the fold program, then the plain one
+        let foldsNames = names folds "fl_folds"
+        let plainAfter = names plain "fl_plain_after"
+        // a parent that touched the flag, then two children
+        let childPlain =
+            Blade.Runtime.runOnLargeStack (fun () ->
+                names plain "fl_parent" |> ignore
+                Blade.Runtime.runOnLargeStack (fun () -> names folds "fl_child_folds") |> ignore
+                Blade.Runtime.runOnLargeStack (fun () -> names plain "fl_child_plain"))
+        if not foldsNames then
+            resultLine Fail name "the witness program no longer takes the K-lane fold form (it proves nothing)"
+            false
+        elif plainAfter || childPlain then
+            resultLine Fail name ($"a plain program names blade_fold_lanes.hpp: same flow {plainAfter}, child after a sibling {childPlain}")
+            false
+        else
+            resultLine Pass name "the fold-lanes include follows each program (same flow and child flows)"
+            true
 /// The explicit K-lane vector fold forms (review M9 / M14; BLADE_FOLD_LANES):
 /// a `prodsum` over two rank-1 operands, a self-dot, three operands; the
 /// deferred `reduce(method_for(zip(a, b)) <@> lambda(x, y) -> x * y, (+))`
@@ -14033,7 +14068,7 @@ let runOptimizeTests () =
         @ planCases ()
         @ coIterIdentityPins ()
         @ siblingCases ()
-        @ [ parallelEmissionIsolated (); declSpanResetIsolated () ]
+        @ [ parallelEmissionIsolated (); foldLanesIncludePerProgram (); declSpanResetIsolated () ]
         @ validatorPins ()
         @ Pm07Decompact.cases ()
         @ Pm07Decompact.sourceCases ()

@@ -98,6 +98,33 @@ let internal sfIdentitySeed (op: IRBinOp) (et: ElemType) : (IRExpr * string) opt
     | IRMul, ETInt32 -> Some (IRUnaryOp (IRCast (ETInt32, SrcLoc.Nowhere), IRLit (IRLitInt 1L)), "1")
     | _ -> None
 
+// ---- the sibling folds' admissions, the named checks (cleanup K9) -----------
+// A check answers Ok or Error (the decline text: the first one is the
+// verdict); each group of checks is one `admission { }` block, in the order
+// the ladder it replaces tested them.
+
+/// A member's verdict under its description: every decline reads `<desc>: <why>`.
+let private sfFor (desc: string) (verdict: Result<'a, string>) : Result<'a, string> =
+    verdict |> Result.mapError (fun why -> $"{desc}: {why}")
+
+/// An epilogue leg's fold kernel resolves.
+let private sfLegKernel (lk: IRCallable option) (leg: string) : Result<IRCallable, string> =
+    match lk with
+    | None -> Error $"leg {leg}'s kernel does not resolve"
+    | Some lc -> Ok lc
+
+/// A licensed epilogue leg rides only beside the lane-state form.
+let private sfLegLicensedBesideLanes (alone: bool) (leg: string) : Result<unit, string> =
+    if alone then Error $"leg {leg} is licensed but the epilogue keeps its ordered chain in this build (v1 feeds a licensed leg only beside the lane-state form)" else Ok ()
+
+/// A licensed epilogue leg takes the lane-state form (a floating builtin `+`, lanes on).
+let private sfLegLaneForm (noForm: bool) (leg: string) : Result<unit, string> =
+    if noForm then Error $"leg {leg} is licensed but takes no lane-state form (not a floating builtin `+`, or BLADE_FOLD_LANES=off)" else Ok ()
+
+/// An epilogue leg's accumulator type is its operand's element type.
+let private sfLegAccumulatorType (differs: bool) (leg: string) : Result<unit, string> =
+    if differs then Error $"leg {leg}'s accumulator type is not its operand's element type" else Ok ()
+
 /// THE seed of an UNSEEDED SELECT leg (gap G107 (1), round 4 wave 4): a fold
 /// kernel `lambda(a, b) -> if <a vs b> then a else b` whose comparison makes
 /// `a` the larger (`a > b`, `a >= b`, `b < a`, `b <= a`: a running maximum) or
@@ -222,6 +249,20 @@ let private sfWalk (isCall: IRExpr -> bool) (onFold: int -> IRExpr -> IRExpr) (o
         | IRIf (c, t, f) -> IRIf (go c, t, f)
         | _ -> e
     go e
+
+/// The threaded join's purity / totality audit of every leg's map kernel.
+let private sfJoinLegsPure (audit: string option) : Result<unit, string> =
+    match audit with
+    | Some why ->
+        Error $"a leg requests threads in this build but a leg's map kernel is outside the threaded join's purity/totality whitelist ({why}); the joined team would be refused, so the requesting leg keeps its own team"
+    | None -> Ok ()
+
+/// In a reordering build the legs of one traversal agree on the reorder licence.
+let private sfLegsAgreeOnLicence (disagree: bool) (legs: SfLeg list) : Result<unit, string> =
+    if disagree then
+        let nl = legs |> List.filter _.Licensed |> List.length
+        Error $"legs disagree on the reorder licence in a reordering build ({nl} licensed, {legs.Length - nl} unlicensed); one traversal has one order, so the join would serialize the licensed legs"
+    else Ok ()
 
 /// The setup of `shareSiblingFoldsModule` that one region reads: its parameters and every value its
 /// body binds before `sfProcessRegion`, built once per call of the pass (cleanup item 2). Field names
@@ -405,10 +446,12 @@ let private sfAdmit (ctx: SfContext) (tentative: SfUnit[]) (freeVarsOf: IRExpr -
         let desc =
             let ops = infos |> List.collect _.Arrays |> List.map showAtom |> List.distinct |> String.concat ", "
             if isJoin then $"a join of {leaves.Length} folds over {{{ops}}}" else $"reduce(<map over {ops}>, ..)"
-        if infos.Length <> leaves.Length then Error $"{desc}: a leaf is a named deferred map (one level of sharing only)"
-        elif ks.Length <> leaves.Length || ss.Length <> leaves.Length then Error $"{desc}: an unexpected join encoding"
-        elif not isJoin && epilogueReserved ui ord node then Error $"{desc}: left for the producer epilogue"
-        else
+        match sfFor desc (admission {
+                  do! require (not (infos.Length <> leaves.Length)) "a leaf is a named deferred map (one level of sharing only)"
+                  do! require (not (ks.Length <> leaves.Length || ss.Length <> leaves.Length)) "an unexpected join encoding"
+                  do! require (not (not isJoin && epilogueReserved ui ord node)) "left for the producer epilogue" }) with
+        | Error why -> Error why
+        | Ok () ->
         let pls = infos |> List.map plainLeaf
         if pls |> List.exists Option.isNone then
             if infos |> List.forall (fun i -> (plainLeafWith false i).IsSome) then
@@ -425,10 +468,11 @@ let private sfAdmit (ctx: SfContext) (tentative: SfUnit[]) (freeVarsOf: IRExpr -
         | Some why -> Error $"{desc}: {why}"
         | None ->
         let kcs = ks |> List.map kernelOf
-        if kcs |> List.exists (function Some c -> not (kernelTotal c 2) | None -> true) then
-            Error $"{desc}: a fold kernel may fail, has effects or does not resolve"
-        elif ss |> List.exists (sfTotal Set.empty >> not) then Error $"{desc}: a seed may fail or has effects"
-        else
+        match sfFor desc (admission {
+                  do! require (not (kcs |> List.exists (function Some c -> not (kernelTotal c 2) | None -> true))) "a fold kernel may fail, has effects or does not resolve"
+                  do! require (not (ss |> List.exists (sfTotal Set.empty >> not))) "a seed may fail or has effects" }) with
+        | Error why -> Error why
+        | Ok () ->
         // A join must be let-bound, its tuple only ever projected. A
         // PER-LEG join types as a FLAT tuple (structural index = leaf
         // index); a SHARED-fold tree types as NESTED PAIRS, where a
@@ -453,11 +497,10 @@ let private sfAdmit (ctx: SfContext) (tentative: SfUnit[]) (freeVarsOf: IRExpr -
                                 // (two leaves: the pair IS the flat tuple)
                                 if (not isFlat && leaves.Length > 2) || k >= leaves.Length then structural <- structural + 1
                             | _ -> ()) v.Value
-                    if all <> proj || capturedIds.Contains jid then
-                        Error $"{desc}: the join's tuple is used whole, not only projected"
-                    elif not perLeg && structural > 0 then
-                        Error $"{desc}: a shared-fold tree read by a structural (nested-pair) projection; v1 joins only flat leaf projections"
-                    else Ok (Some jid)
+                    sfFor desc (admission {
+                        do! require (not (all <> proj || capturedIds.Contains jid)) "the join's tuple is used whole, not only projected"
+                        do! require (not (not perLeg && structural > 0)) "a shared-fold tree read by a structural (nested-pair) projection; v1 joins only flat leaf projections"
+                        return Some jid })
                 | _ -> Error $"{desc}: an existing join that is not let-bound on its own"
         match joinId with
         | Error why -> Error why
@@ -622,9 +665,7 @@ let private sfPlanEpilogueLegs (ctx: SfContext) (tentative: SfUnit[]) (freeVarsO
                     let elemOf (t: IRType) = match stripUnits t with IRTScalar et -> Some et | ArrayElem at -> (match stripUnits at.ElemType with IRTScalar et -> Some et | _ -> None) | _ -> None
                     let realFloat (et: ElemType option) = (et = Some ETFloat64 || et = Some ETFloat32)
                     let lanesOff () =
-                        match System.Environment.GetEnvironmentVariable "BLADE_FOLD_LANES" with
-                        | null -> false
-                        | v -> List.contains (v.Trim().ToLowerInvariant()) [ "0"; "off"; "false"; "no" ]
+                        Blade.Knobs.switch Blade.Knobs.foldLanes = Blade.Knobs.Parse.Off
                     match fk with
                     | None -> Some "the producer's epilogue fold kernel does not resolve"
                     | Some fk ->
@@ -635,26 +676,28 @@ let private sfPlanEpilogueLegs (ctx: SfContext) (tentative: SfUnit[]) (freeVarsO
                     let b1Request = fk.IsOmpParallel || ck.IsOmpParallel
                     match b1Seed with
                     | IRLit _ when b1Op = Some IRAdd || b1Op = Some IRMul ->
-                        if cellElem <> b1Elem then Some "the producer's cell type differs from its epilogue fold's accumulator type (no lane fuses it)"
-                        elif b1Licensed && b1Op <> Some IRAdd then Some "the epilogue fold is licensed but not a builtin `+` (the C++ lane-state form takes `+` only)"
-                        elif b1Licensed && not (realFloat b1Elem) then Some "the epilogue fold is licensed over a non-floating element (no lane-state form)"
-                        elif b1Licensed && lanesOff () then Some "the epilogue fold is licensed and BLADE_FOLD_LANES=off (the C++ lane keeps its two-pass fold)"
-                        elif blasGateProbe () && not b1Request then Some "the BLAS gate is on and the epilogue fold carries no omp request (the C++ L1 dispatch may own it, in every build)"
-                        else
-                        specs |> List.tryPick (fun s ->
+                        // one leg's lane-state admission (its kernel, its licence, its accumulator)
+                        let legProblem (s: EpilogueLegSpec) =
                             let lk = kernelOf s.Kernel
                             let lElem = lk |> Option.bind (fun c -> elemOf c.RetType)
                             let opElem =
                                 pinfo.Arrays |> List.tryFindIndex (function IRVar (id, _) -> id = s.OperandId | _ -> false)
                                 |> Option.bind (fun pos -> List.tryItem pos pinfo.ArrayTypes)
                                 |> Option.bind (fun at -> match stripUnits at.ElemType with IRTScalar et -> Some et | _ -> None)
-                            match lk with
-                            | None -> Some $"leg {s.Name}'s kernel does not resolve"
-                            | Some lc ->
-                            if s.Licensed && not b1Licensed then Some $"leg {s.Name} is licensed but the epilogue keeps its ordered chain in this build (v1 feeds a licensed leg only beside the lane-state form)"
-                            elif s.Licensed && (builtinOp lc <> Some IRAdd || not (realFloat lElem) || lanesOff ()) then Some $"leg {s.Name} is licensed but takes no lane-state form (not a floating builtin `+`, or BLADE_FOLD_LANES=off)"
-                            elif lElem.IsNone || lElem <> opElem then Some $"leg {s.Name}'s accumulator type is not its operand's element type"
-                            else None)
+                            admission {
+                                let! lc = sfLegKernel lk s.Name
+                                do! sfLegLicensedBesideLanes (s.Licensed && not b1Licensed) s.Name
+                                do! sfLegLaneForm (s.Licensed && (builtinOp lc <> Some IRAdd || not (realFloat lElem) || lanesOff ())) s.Name
+                                do! sfLegAccumulatorType (lElem.IsNone || lElem <> opElem) s.Name }
+                            |> declineOf
+                        admission {
+                            do! require (not (cellElem <> b1Elem)) "the producer's cell type differs from its epilogue fold's accumulator type (no lane fuses it)"
+                            do! require (not (b1Licensed && b1Op <> Some IRAdd)) "the epilogue fold is licensed but not a builtin `+` (the C++ lane-state form takes `+` only)"
+                            do! require (not (b1Licensed && not (realFloat b1Elem))) "the epilogue fold is licensed over a non-floating element (no lane-state form)"
+                            do! require (not (b1Licensed && lanesOff ())) "the epilogue fold is licensed and BLADE_FOLD_LANES=off (the C++ lane keeps its two-pass fold)"
+                            do! require (not (blasGateProbe () && not b1Request)) "the BLAS gate is on and the epilogue fold carries no omp request (the C++ L1 dispatch may own it, in every build)"
+                            do! noProblem (specs |> List.tryPick legProblem) }
+                        |> declineOf
                     | IRLit _ -> Some "the producer's epilogue fold kernel is not a builtin `+` / `*` (both lanes' fused loops evaluate it ahead of the intervening bindings)"
                     | _ -> Some "the producer's epilogue fold seed is not a literal (both lanes' fused loops evaluate it ahead of the producer)"
                 match producerEpilogueLegAdmission legFacts region with
@@ -803,9 +846,10 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
           schedWritesTop = schedWritesTop; isOwnCall = isOwnCall; unrollSpine = unrollSpine;
           countFolds = countFolds; inlineJudge = inlineJudge; mint = mint } = ctx
     let lifetimeProblem =
-        if (Blade.Toolchain.ompCoverageModeCell ()).Value then Some "OpenMP coverage renderer"
-        elif origin |> Option.exists expressionRendered.Contains then Some "expression/kernel renderer"
-        else None
+        admission {
+            do! require (not (Blade.Toolchain.ompCoverageModeCell ()).Value) "OpenMP coverage renderer"
+            do! require (not (origin |> Option.exists expressionRendered.Contains)) "expression/kernel renderer" }
+        |> declineOf
     let (spineLets, final) = unrollSpine body
     let stmts = (spineLets |> List.map (fun (id, v) -> (Some id, v))) @ [ (None, final) ]
     // An inlined call's spine is placed BEFORE its whole statement, ahead
@@ -1000,9 +1044,6 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
         // tuple holding a deferred map (`let y = pack[0]`) is deferred,
         // and joining it would force its producer at the join (earlier
         // than its first reader: another failure first, and its print).
-        if deferred.Contains id || deferred.Contains (resolveAlias 64 id)
-           || classifiedDeferred id || classifiedDeferred (resolveAlias 64 id) then
-            Some "an operand is a deferred computation (one level of sharing only)"
         // round 4 wave 10 (lane a, A3, the fresh class-closure round of
         // `top`, Codex af3eedf4): a LOCAL alias of an IMPORTED binding
         // (`from Lib import d; let y = d`) resolves to an id this module's
@@ -1015,7 +1056,8 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
         // (d, d); let y = pair[0]`, the diff review's second spelling) --
         // to a root this module does not bind; a region parameter is a
         // root the region owns.
-        elif (// each binding is judged ONCE per operand (memo) and the whole
+        let foreignRooted () =
+              // each binding is judged ONCE per operand (memo) and the whole
               // walk has one work budget: shared tuple members made it
               // exponential (the diff review, round 5, Codex 00f0ebe8: eight
               // copies of an alias per tuple, ten levels deep)
@@ -1048,12 +1090,14 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
                           | None -> foreignDeferred x
                   memo.[x] <- r
                   r
-              (boundAt.ContainsKey id || ownBindingIds.Contains id) && reachesForeign 64 id) then
-            Some "an operand is (an alias of) a binding of another module the fail-closed deferred classifier cannot prove stored"
-        elif isStreamed id then Some "an operand is a streamed provider read (walked one block at a time by its own fold; not a stored, pure value)"
-        elif not (boundAt.ContainsKey id || regionParams.Contains id || ownBindingIds.Contains id) then
-            Some "an operand is bound outside this region and module (its provider metadata is not visible here)"
-        else None
+              (boundAt.ContainsKey id || ownBindingIds.Contains id) && reachesForeign 64 id
+        admission {
+            do! require (not (deferred.Contains id || deferred.Contains (resolveAlias 64 id)
+                              || classifiedDeferred id || classifiedDeferred (resolveAlias 64 id))) "an operand is a deferred computation (one level of sharing only)"
+            do! require (not (foreignRooted ())) "an operand is (an alias of) a binding of another module the fail-closed deferred classifier cannot prove stored"
+            do! require (not (isStreamed id)) "an operand is a streamed provider read (walked one block at a time by its own fold; not a stored, pure value)"
+            do! require (boundAt.ContainsKey id || regionParams.Contains id || ownBindingIds.Contains id) "an operand is bound outside this region and module (its provider metadata is not visible here)" }
+        |> declineOf
     let freeVarsOf (e: IRExpr) : Set<IRId> =
         let acc = System.Collections.Generic.HashSet<IRId>()
         let rec addExpr (x: IRExpr) = for id in collectVarRefsIR x do addId id
@@ -1186,29 +1230,20 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
         // that threads on its own today. On any failure the originals stay.
         let threadedJoinRefusal () : string option =
             let ops = legs |> List.map _.Op |> List.distinct
-            if not (Blade.Toolchain.joinThreadsEnabled ()) then
-                Some "a leg requests threads in this build and BLADE_JOIN_THREADS=0 keeps a reduction join serial; the leg keeps its own team"
-            elif not (legs |> List.forall _.Licensed) then
-                Some "a leg requests threads in this build but not every leg carries its own reorder licence; the threaded join (G7) needs every leg licensed, so the requesting leg keeps its own team"
-            elif not (ops = [ Some IRAdd ] || ops = [ Some IRMul ]) then
-                Some "a leg requests threads in this build but the legs do not all fold with ONE builtin `+` or `*`; the threaded join (G7) has no form for that, so the requesting leg keeps its own team"
-            else
-                match legs |> List.tryPick (fun l -> match l.Audit with Error why -> Some why | Ok () -> None) with
-                | Some why ->
-                    Some $"a leg requests threads in this build but a leg's map kernel is outside the threaded join's purity/totality whitelist ({why}); the joined team would be refused, so the requesting leg keeps its own team"
-                | None -> None
+            admission {
+                do! require (Blade.Toolchain.joinThreadsEnabled ()) "a leg requests threads in this build and BLADE_JOIN_THREADS=0 keeps a reduction join serial; the leg keeps its own team"
+                do! require (legs |> List.forall _.Licensed) "a leg requests threads in this build but not every leg carries its own reorder licence; the threaded join (G7) needs every leg licensed, so the requesting leg keeps its own team"
+                do! require (ops = [ Some IRAdd ] || ops = [ Some IRMul ]) "a leg requests threads in this build but the legs do not all fold with ONE builtin `+` or `*`; the threaded join (G7) has no form for that, so the requesting leg keeps its own team"
+                do! sfJoinLegsPure (legs |> List.tryPick (fun l -> match l.Audit with Error why -> Some why | Ok () -> None)) }
+            |> declineOf
         let threadRefusal =
             if threadsBuild && legs |> List.exists _.Threads then threadedJoinRefusal () else None
-        if threadRefusal.IsSome then
-            Error threadRefusal.Value
-        elif reorderingBuild && (legs |> List.exists _.Licensed) && (legs |> List.exists (fun l -> not l.Licensed))
-             && not (splitNote.ContainsKey g && licenceArm = "strict") then
-            let nl = legs |> List.filter _.Licensed |> List.length
-            Error $"legs disagree on the reorder licence in a reordering build ({nl} licensed, {legs.Length - nl} unlicensed); one traversal has one order, so the join would serialize the licensed legs"
-        elif reorderingBuild && (legs |> List.forall _.Licensed)
-             && (legs |> List.map _.Op |> List.distinct) |> (fun ops -> ops.Length <> 1 || ops.Head.IsNone) then
-            Error "the licensed legs fold with different or non-builtin operators; the joined C++ form takes one builtin operator for every leg"
-        else Ok ()
+        admission {
+            do! noProblem threadRefusal
+            do! sfLegsAgreeOnLicence (reorderingBuild && (legs |> List.exists _.Licensed) && (legs |> List.exists (fun l -> not l.Licensed))
+                                      && not (splitNote.ContainsKey g && licenceArm = "strict")) legs
+            do! require (not (reorderingBuild && (legs |> List.forall _.Licensed)
+                              && (legs |> List.map _.Op |> List.distinct) |> (fun ops -> ops.Length <> 1 || ops.Head.IsNone))) "the licensed legs fold with different or non-builtin operators; the joined C++ form takes one builtin operator for every leg" }
 
     // Distinct legs of a group (duplicates read one leg) and each member's
     // leg indexes.
@@ -1606,12 +1641,10 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
             writeMemo.[e] <- r
             r
     // Mirror of the rank-1 producer-epilogue switch (BLADE_CELL_EPILOGUE,
-    // the cell-epilogue item's gate): unset/anything else = on, 0/off/false/no
+    // the cell-epilogue item's gate): unset/anything else = on, 0/off/false
     // = off. Read per call.
     let cellEpilogueOn () =
-        match System.Environment.GetEnvironmentVariable "BLADE_CELL_EPILOGUE" with
-        | null -> true
-        | v -> not (List.contains (v.Trim().ToLowerInvariant()) [ "0"; "off"; "false"; "no" ])
+        Blade.Knobs.switch Blade.Knobs.cellEpilogue <> Blade.Knobs.Parse.Off
 
     // ---- the totality judge (closed, typed whitelist) ----------------------
     let isFloatish (t: IRType) = match t with AnyPrimElem (ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) -> true | _ -> false
@@ -1810,31 +1843,18 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
         | CallOfNamed (fid, _, args, retTy) ->
             let c = own.[fid]
             let disp = $"""{c.SourceName}({args |> List.map showAtom |> String.concat ", "})"""
-            let refused why = Error $"{disp} not inlined: {why}"
-            if c.IsRepro then refused "a `where repro` callee keeps its per-function veto"
-            elif c.IsStatic || c.IsArityPoly || hasTypeVarsInSignature c then refused "a static, arity-polymorphic or generic callee"
-            elif c.IsCudaKernel || c.IsMpiParallel || c.IsOmpParallel then refused "a callee with a parallel strategy"
-            elif not c.Captures.IsEmpty then refused "the callee captures"
-            elif c.Params.Length <> args.Length then refused "an argument-count mismatch"
-            elif args |> List.exists (function IRVar (_, t) -> isFunctionTyped t | IRLit _ -> false | _ -> true) then
-                refused "an argument is not a variable or a literal"
-            elif args |> List.exists (function IRVar (id, _) -> isStreamed id | _ -> false) then
-                refused "an argument is a streamed provider read (walked one block at a time; not a stored, pure value)"
-            elif bareElem c.RetType |> Option.isNone then refused "the callee does not return a bare scalar"
-            elif Set.contains c.Id (collectVarRefsIR c.Body) then refused "a recursive callee"
-            else
-            let mutable shapeOk = true
-            iterIRExpr (fun n ->
-                match n with
-                | IRParam _ | IRNth | IRArity _ | IRPolyIndex _ | IRPolyTail _ | IRAssign _ | IRForRange _ -> shapeOk <- false
-                | IRVar (id, _) ->
-                    (match Map.tryFind id funcs with
-                     | Some g when not g.Captures.IsEmpty -> shapeOk <- false
-                     | _ -> ())
-                | _ -> ()) c.Body
-            if not shapeOk then refused "the callee body names a capturing lambda, a pack form or an assignment"
-            else
-            let (lets0, r0) = unrollSpine c.Body
+            // the callee body's shape: no capturing lambda, pack form or assignment
+            let shapeOk () =
+                let mutable shapeOk = true
+                iterIRExpr (fun n ->
+                    match n with
+                    | IRParam _ | IRNth | IRArity _ | IRPolyIndex _ | IRPolyTail _ | IRAssign _ | IRForRange _ -> shapeOk <- false
+                    | IRVar (id, _) ->
+                        (match Map.tryFind id funcs with
+                         | Some g when not g.Captures.IsEmpty -> shapeOk <- false
+                         | _ -> ())
+                    | _ -> ()) c.Body
+                shapeOk
             let releaseSupported v =
                 match v with
                 | IRCompute (IRApplyCombinator info) ->
@@ -1842,26 +1862,37 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
                     | ArrayElem at -> (plainAxis at).IsSome && (bareElem at.ElemType).IsSome
                     | _ -> false
                 | _ -> true
-            if not ((lets0 |> List.forall (snd >> inlineValueOk)) && inlineValueOk r0) then
-                refused "the callee body is not a pure-total let spine of folds, maps and scalar arithmetic"
-            elif not (lets0 |> List.forall (snd >> releaseSupported)) then
-                refused "lifetime event not honoured by the common dense rank-one pool renderer"
-            else
-            let (ps', body') = freshenCallable builder c
-            let subst = List.zip ps' args |> List.map (fun (p, a) -> (p.VarId, a)) |> Map.ofList
-            let body'' =
-                mapIRExpr (fun n ->
-                    match n with
-                    | IRVar (id, _) when Map.containsKey id subst -> subst.[id]
-                    | _ -> n) body'
-            let (lets, r) = unrollSpine body''
-            let lets, atom =
-                match r with
-                | IRVar _ | IRLit _ -> lets, r
-                | _ ->
-                    let t = builder.FreshId()
-                    lets @ [ (t, r) ], IRVar (t, retTy)
-            Ok (lets, atom, disp)
+            admission {
+                do! require (not c.IsRepro) "a `where repro` callee keeps its per-function veto"
+                do! require (not (c.IsStatic || c.IsArityPoly || hasTypeVarsInSignature c)) "a static, arity-polymorphic or generic callee"
+                do! require (not (c.IsCudaKernel || c.IsMpiParallel || c.IsOmpParallel)) "a callee with a parallel strategy"
+                do! require c.Captures.IsEmpty "the callee captures"
+                do! require (not (c.Params.Length <> args.Length)) "an argument-count mismatch"
+                do! require (not (args |> List.exists (function IRVar (_, t) -> isFunctionTyped t | IRLit _ -> false | _ -> true))) "an argument is not a variable or a literal"
+                do! require (not (args |> List.exists (function IRVar (id, _) -> isStreamed id | _ -> false))) "an argument is a streamed provider read (walked one block at a time; not a stored, pure value)"
+                do! require (not (bareElem c.RetType |> Option.isNone)) "the callee does not return a bare scalar"
+                do! require (not (Set.contains c.Id (collectVarRefsIR c.Body))) "a recursive callee"
+                do! require (shapeOk ()) "the callee body names a capturing lambda, a pack form or an assignment"
+                let (lets0, r0) = unrollSpine c.Body
+                do! require ((lets0 |> List.forall (snd >> inlineValueOk)) && inlineValueOk r0) "the callee body is not a pure-total let spine of folds, maps and scalar arithmetic"
+                do! require (lets0 |> List.forall (snd >> releaseSupported)) "lifetime event not honoured by the common dense rank-one pool renderer"
+                let (ps', body') = freshenCallable builder c
+                let subst = List.zip ps' args |> List.map (fun (p, a) -> (p.VarId, a)) |> Map.ofList
+                let body'' =
+                    mapIRExpr (fun n ->
+                        match n with
+                        | IRVar (id, _) when Map.containsKey id subst -> subst.[id]
+                        | _ -> n) body'
+                let (lets, r) = unrollSpine body''
+                let lets, atom =
+                    match r with
+                    | IRVar _ | IRLit _ -> lets, r
+                    | _ ->
+                        let t = builder.FreshId()
+                        lets @ [ (t, r) ], IRVar (t, retTy)
+                return (lets, atom, disp) }
+            // every decline reads `<call> not inlined: <why>`
+            |> Result.mapError (fun why -> $"{disp} not inlined: {why}")
         | _ -> Error "not a call"
 
     let minted = ResizeArray<IRCallable * IRId option>()

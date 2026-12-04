@@ -66,8 +66,8 @@ let rec recArrayLower (ie: InferEntries) (env: TypeEnv) (annot: TypeExpr) (annot
                || Blade.GradCommon.isTernaryMathIntrinsic name
                || (castTargetOf name).IsSome then None
             else Some $"`{name}` is neither a scalar intrinsic nor a declared function"
-        | Some info when env.DeclaredFuncIds.Contains info.VarId ->
-            (match env.FuncEffects.TryGetValue info.VarId with
+        | Some info when env.Shared.DeclaredFuncIds.Contains info.VarId ->
+            (match env.Shared.FuncEffects.TryGetValue info.VarId with
              | true, eff when Blade.Effects.isRepeatable eff -> None
              | true, eff -> Some $"`{name}` {Blade.Effects.describe eff}"
              | _ -> Some $"`{name}` has no effect summary")
@@ -110,7 +110,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
         | TyArray (elemT, _) -> synAt (ExprTyped (lit, elemT))
         | _ -> lit
     let zeroElem () =
-        match env.Subst.Resolve at.ElemType with
+        match env.Shared.Subst.Resolve at.ElemType with
         | IRTScalar ETFloat64 | IRTScalar ETFloat32 -> Ok (ascribeElem (synAt (ExprLit (LitFloat 0.0))))
         | IRTScalar ETInt64 | IRTScalar ETInt32 -> Ok (ascribeElem (synAt (ExprLit (LitInt 0L))))
         | IRTScalar ETComplex128 | IRTScalar ETComplex64 ->
@@ -609,7 +609,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
             | Some stopId, Some grdB ->
                 // A guard is a predicate: it must be Bool, not merely
                 // truthy (mirrors the match-arm guard rule).
-                unify env.Subst grdB.Type (IRTScalar ETBool)
+                unify env.Shared.Subst grdB.Type (IRTScalar ETBool)
                 |> Result.mapError (fun _ ->
                     RecArrayFormErr $"recursive array '{def.Name}': a `while` guard must be Bool -- the condition after `while` is a predicate (comparisons and boolean operators), not a value")
                 |> Result.bind (fun () ->

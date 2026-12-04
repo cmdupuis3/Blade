@@ -101,9 +101,7 @@ let markFloat (s: string) : string =
 /// blade_fmt_f32 append the same text. Read per call (an env gate is a
 /// function, never a cached value); unset / `0` / `off` / `false` = plain text.
 let printBitsRequested () : bool =
-    match Environment.GetEnvironmentVariable "BLADE_PRINT_BITS" with
-    | null | "" -> false
-    | e -> not (e = "0" || e = "off" || e = "OFF" || e = "false")
+    Blade.Knobs.printBitsOn ()
 
 /// Layout of the shortest-digit rendering: "%.17g" conventions (fixed notation
 /// for decimal exponents in [-4, 17), scientific otherwise) applied to a digit

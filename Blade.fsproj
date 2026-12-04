@@ -95,6 +95,12 @@
          and the coded diagnostic (BL7006) it raises instead of a dead process.
          Needs only Ast.Span and Diagnostics, so the parser can call it. -->
     <Compile Include="src/StackGuard.fs" />
+    <!-- The failure channel (K17): one raising function per kind of failure (user, internal,
+         environment), all over Diagnostics.BladeDiagnosticException; an internal failure is
+         recorded in the stack guard's ledger, so a catch-all cannot swallow it. -->
+    <Compile Include="src/Failure.fs" />
+    <!-- The stable, injective printer of a structural cache key (K17), in place of `%A`. -->
+    <Compile Include="src/StableKey.fs" />
     <Compile Include="src/Types.fs" />
     <!-- Effect summaries + the optimization decision record (plan-fortran-
          killer-2.md section 3, P0): needs only Ast.Span, read by IR.fs
@@ -789,6 +795,9 @@
          (and run, when it pins values) through the corpus pipeline (Runner). -->
     <Compile Include="tests/DocTests.fs" />
     <Compile Include="tests/KnobsTests.fs" />
+    <!-- the K10 walker census (part of `blade test ir-traversal`): reads src/
+         from the repository root DocTests finds, so it follows DocTests. -->
+    <Compile Include="tests/IRWalkerCensus.fs" />
     <Compile Include="tests/EmitterNameTests.fs" />
     <!-- `blade test stack-guard` (TAILCALLS-OFF): BL7006 in every guarded phase
          and driver entry, BL8017 for a program's own runaway recursion. -->

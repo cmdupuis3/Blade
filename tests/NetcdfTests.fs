@@ -1459,7 +1459,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
     /// (SKIP); Some (Error e) = ncgen ran and failed (FAIL: the CDL is ours).
     let tryNcgen (cdl: string) (outNc: string) : Result<unit, string> option =
         let candidates =
-            [ match Environment.GetEnvironmentVariable "NETCDF_DIR" with
+            [ match Blade.Knobs.raw Blade.Knobs.netcdfDir with
               | null | "" -> ()
               | d -> yield Path.Combine(d, "bin", "ncgen.exe")
               yield "ncgen" ]

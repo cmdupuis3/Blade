@@ -376,7 +376,7 @@ let runCellEpilogueTests () : BlockResult =
             let llFile = Path.Combine(work, stem + ".ll")
             File.WriteAllText(llFile, ll)
             match Build.compileLlvmProgram llFile work with
-            | Error e when e.StartsWith "Skipped:" -> skip name e
+            | Error e when Blade.Build.isSkipError e -> skip name e
             | Error e -> fail name ("llvm compile: " + (if e.Length > 300 then e.Substring(0, 300) else e))
             | Ok llExe ->
             match emitCpp p (stem + "_cpp") with

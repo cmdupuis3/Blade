@@ -65,6 +65,9 @@
 /// switching conventions.
 module Blade.ML.PermSpec
 
+/// The failure channel (K17): the partition lattice contradicting its own counts is an internal failure.
+let private internalError (message: string) : 'a = Blade.Failure.internalError "ml permutation spec" message
+
 /// The static cap on m = K + L. Bell(6) = 203 partitions; the certificate is
 /// O(203^2 * 6) and the emitted weight buffer 203 slots.
 [<Literal>]
@@ -80,7 +83,7 @@ let blockCount (rgs: int[]) : int =
 /// and S(a, b) = 0 for b > a. int64 is overkill at m <= 6, just overflow safety.
 let stirling2 (m: int) (j: int) : int64 =
     if m < 0 || j < 0 then
-        failwith $"internal: stirling2 with a negative argument (m = {m}, j = {j})"
+        internalError $"stirling2 with a negative argument (m = {m}, j = {j})"
     elif j > m then 0L
     else
         let mutable prev : int64[] = Array.zeroCreate (j + 1)
@@ -98,8 +101,8 @@ let stirling2 (m: int) (j: int) : int64 =
 /// 1) -- the convention behind `permBiasDim(0, N) = 1`: an L = 0 output is
 /// the invariant readout, with exactly one Sn-linear form, not zero.
 let partitionCount (m: int) (n: int) : int64 =
-    if m < 0 then failwith $"internal: partitionCount with negative m ({m})"
-    if n < 0 then failwith $"internal: partitionCount with negative block bound ({n})"
+    if m < 0 then internalError $"partitionCount with negative m ({m})"
+    if n < 0 then internalError $"partitionCount with negative block bound ({n})"
     let mutable acc = 0L
     for j in 0 .. min n m do
         acc <- acc + stirling2 m j
@@ -112,7 +115,7 @@ let partitionCount (m: int) (n: int) : int64 =
 /// the header (`coarsens g_a g_b` = B_{g_b} evaluated at witness RGS(g_a)).
 let coarsens (gCoarse: int[]) (gFine: int[]) : bool =
     if gCoarse.Length <> gFine.Length then
-        failwith $"internal: coarsens on partitions of different sizes ({gCoarse.Length} vs {gFine.Length})"
+        internalError $"coarsens on partitions of different sizes ({gCoarse.Length} vs {gFine.Length})"
     let m = gFine.Length
     let mutable ok = true
     for i in 0 .. m - 1 do
@@ -153,19 +156,17 @@ let private certify (m: int) (maxBlocks: int) (parts: int[] list) : unit =
     let got = int64 (List.length parts)
     let want = partitionCount m maxBlocks
     if got <> want then
-        failwith $"internal: the RGS odometer enumerated {got} partitions of [{m}] with <= {maxBlocks} blocks, but the Stirling recurrence says {want}"
+        internalError $"the RGS odometer enumerated {got} partitions of [{m}] with <= {maxBlocks} blocks, but the Stirling recurrence says {want}"
     // (2) the witness-evaluation matrix W.[a].[b] = coarsens g_a g_b is
     //     unitriangular over the emitted order: unit diagonal, and nothing
     //     below it (a basis function is 1 at a LATER witness only).
     let arr = List.toArray parts
     for a in 0 .. arr.Length - 1 do
         if not (coarsens arr[a] arr[a]) then
-            failwithf "internal: the coarsening order is not reflexive at partition %d (%A) of [%d]"
-                a arr[a] m
+            internalError $"the coarsening order is not reflexive at partition {a} ({Blade.StableKey.text (box arr[a])}) of [{m}]"
         for b in 0 .. a - 1 do
             if coarsens arr[a] arr[b] then
-                failwithf "internal: the witness-evaluation matrix of [%d] is NOT unitriangular -- partition %d (%A) is coarser than the EARLIER partition %d (%A), so the emission order is not a linear extension of refinement (the rgs_lex_extends_refinement keystone; see the order-convention block in MLPermSpec.fs)"
-                    m a arr[a] b arr[b]
+                internalError $"the witness-evaluation matrix of [{m}] is NOT unitriangular -- partition {a} ({Blade.StableKey.text (box arr[a])}) is coarser than the EARLIER partition {b} ({Blade.StableKey.text (box arr[b])}), so the emission order is not a linear extension of refinement (the rgs_lex_extends_refinement keystone; see the order-convention block in MLPermSpec.fs)"
 
 /// The weight basis of the Sn index-action surface: every partition of the
 /// m positions into at most `maxBlocks` blocks, in canonical emission
@@ -176,11 +177,11 @@ let private certify (m: int) (maxBlocks: int) (parts: int[] list) : unit =
 /// holds verbatim there too), but the surface refuses it anyway, see
 /// `checkPermSizing`.
 let permPartitions (m: int) (maxBlocks: int) : int[] list =
-    if m < 0 then failwith $"internal: permPartitions with negative position count ({m})"
+    if m < 0 then internalError $"permPartitions with negative position count ({m})"
     if m > maxPositions then
-        failwith $"internal: permPartitions with {m} positions -- the S_n surface is capped at K + L <= {maxPositions} (retired transforms-as-types plan section 3.6)"
+        internalError $"permPartitions with {m} positions -- the S_n surface is capped at K + L <= {maxPositions} (retired transforms-as-types plan section 3.6)"
     if maxBlocks < 0 then
-        failwith $"internal: permPartitions with negative block bound ({maxBlocks})"
+        internalError $"permPartitions with negative block bound ({maxBlocks})"
     let parts =
         rgsOdometer m
         |> List.filter (fun rgs -> blockCount rgs <= maxBlocks)

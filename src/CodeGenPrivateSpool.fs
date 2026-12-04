@@ -95,7 +95,7 @@ let parseKnob (raw: string) : Result<PrivateSpoolPolicy option, string> =
 
 /// The CLI's grant, read per call (never cached).
 let knobPolicy () : Result<PrivateSpoolPolicy option, string> =
-    parseKnob (Environment.GetEnvironmentVariable "BLADE_PRIVATE_SPOOL")
+    parseKnob (Blade.Knobs.raw Blade.Knobs.privateSpool)
 
 /// The selection's candidate lines, shared by the retain decline and the
 /// spool record: retain (the resident two-pass form), replay (never proved
@@ -108,7 +108,7 @@ let selectionEvidence (p: Plan) (chunk: int64) : string list =
 
 let fpSupported () =
     fpReproEnabled ()
-    && String.Equals(Environment.GetEnvironmentVariable "BLADE_FP_CONTRACT", "off", StringComparison.OrdinalIgnoreCase)
+    && Blade.Knobs.fpContractOff ()
 
 let checkEmissionOrder (ctx: CodeGenContext) (bindings: IRBinding list) =
     match ctx.PrivateSpoolRegion with

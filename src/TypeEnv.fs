@@ -302,7 +302,7 @@ type GenericObligation =
 /// `Written` says the application is a node of the program (false for one
 /// re-recorded on a caller's variable at a call): once its head is known to
 /// be an ARRAY, the node is replaced by the subscript dischargeArrowApp typed
-/// (TypeEnv.ArrowSubscripts), so it is guarded and lowered as the subscript
+/// (SharedTables.ArrowSubscripts), so it is guarded and lowered as the subscript
 /// it is.
 type ArrowApplication = {
     Head: TypedExpr
@@ -348,7 +348,7 @@ type ArrowObligation = {
 }
 
 /// One co-iteration a function body performs over its own PARAMETERS
-/// (`TypeEnv.FuncCoIterObligations`): every operand it walks as one index
+/// (`SharedTables.FuncCoIterObligations`): every operand it walks as one index
 /// space must agree, and the call site -- or the kernel application, for a
 /// body used as a `<@>` kernel -- is the first place the parameters' side of
 /// that is known.
@@ -363,16 +363,15 @@ type CoIterObligation = {
     BodyHeads: IRIndexType list
 }
 
-/// Type checking environment
+/// Type checking environment. Every field of this record is a VALUE: a `{ env with ... }` copy changes it
+/// for a sub-term (scoped) or for the declarations after it (threaded), and no other copy sees the change.
+/// Everything a copy must not fork lives in `Shared` (SharedTables, one per program, built by `emptyEnv`).
 type TypeEnv = {
     Variables: Map<string, VarInfo>
     TypeDefs: Map<string, TypeDefInfo>
     /// Variant tag -> (parentTypeName, payloadType option)
     VariantTags: Map<string, string * IRType option>
-    Subst: Subst
-    Builder: IRBuilder
     OuterScope: Map<string, VarInfo>
-    InPolyContext: bool
     /// True while a LAMBDA body is being type-inferred. Unit checks that fire
     /// at scalar position read it to DEFER premature rejections: an unresolved
     /// kernel param contributes "no units" to the first-pass walk, so an
@@ -413,7 +412,6 @@ type TypeEnv = {
     /// block-local `let mut a` shadowing a `mut` parameter `a` is its own
     /// binding and keeps its rebind semantics.
     MutArrayParams: Set<IRId>
-    CurrentCommGroups: int list list
     /// Interface name -> InterfaceDecl
     Interfaces: Map<string, InterfaceDecl>
     /// (typeName, methodName) -> (mangledFuncVarId, funcType)
@@ -466,25 +464,6 @@ type TypeEnv = {
     /// Segmentations registered by `type A = Chunked<I, spec>`, by alias
     /// (docs/plans/structural/07). Read by `segments(A)`.
     Segmentations: Map<string, Segmentation>
-    /// The OUTER slot ids of `group_by(_, segments(A))` results, by the
-    /// alias they came from: how `ungroup(G)` finds the axis to restore
-    /// when G's outer slot carries one of these ids (inferGroupBy mints the
-    /// slot fresh, so the id is the only handle that survives).
-    SegmentedOuters: System.Collections.Generic.Dictionary<IRId, string>
-    /// The grouping a `group_by` result's OUTER slot came from (its bare
-    /// group_keys name), by that slot's id: what Zonk's group-read guard
-    /// (G1) reads the group count, each group's length and the key type off.
-    GroupOuters: System.Collections.Generic.Dictionary<IRId, TypedExpr>
-    /// G90 (group-rowmap v1): the OUTER slot of a length-preserving per-group
-    /// row map over a group_by result, by its id -> the operand's outer slot id
-    /// (deduceOutputType refreshes ids, so this is the handle `ungroup` and the
-    /// read guards follow; SegmentedOuters / GroupOuters are copied alongside).
-    GroupRowMapOuters: System.Collections.Generic.Dictionary<IRId, IRId>
-    /// The `Chunked` aliases named by a value binding's ANNOTATION, per slot
-    /// (None for a slot that is not a Chunked alias), by binding name: what
-    /// `segments(a)` over a VALUE reads. An array whose slots are all
-    /// `Chunked` already says its tiling; the aliases need not be repeated.
-    SlotAliases: System.Collections.Generic.Dictionary<string, string option list>
     /// Names declared `static struct` (the static-eligibility fence).
     /// Registration validates fields against StaticValue shapes and records
     /// the name on success, so later static structs can nest earlier ones.
@@ -497,19 +476,56 @@ type TypeEnv = {
     /// enumeration route (StructIdxFence / StructIdxSpec) can be asked from
     /// the checker and the lowerer through `staticEnvOf`.
     StructStatics: Map<string, StaticEval.StructStaticInfo>
-    /// Non-fatal diagnostics accumulated during type-checking. A mutable
-    /// ResizeArray so `{ env with ... }` updates share one collector across
-    /// scopes. Surfaced only via `typeCheck`'s Ok return; skipped on the error path.
-    Warnings: ResizeArray<string>
-    /// Dist value provenance: varId -> source set (underlying array names for
-    /// module-level dists, `func.param` tokens for Dist params). Consumed by
-    /// Dist +/- dispatch and where-clause discharge. Shared by reference, like Warnings.
-    Provenance: System.Collections.Generic.Dictionary<IRId, Set<string>>
+    /// Mutually constrained alias groups: groupId -> group info.
+    MutualGroups: Map<string, MutualGroupInfo>
+    /// Member alias name -> owning groupId, for annotation scanning.
+    MutualMembers: Map<string, string>
+    /// The program's modules, for the never-written proof's "no other module
+    /// names it" condition (set by TypeCheck.checkProgram; empty = unknown,
+    /// which refuses).
+    ProgramModules: ModuleDecl list
+    /// The accumulator the function declaration being checked collects its
+    /// generic casts into (None outside a declaration body). A scoped field
+    /// holding a mutable collector: a declaration (and a nested function, its
+    /// own list) installs a FRESH one by a copy, on purpose.
+    CurrentGenericObligations: ResizeArray<GenericObligation> option
+    /// True while the VALUE of a `let` whose explicit DENSE array ascription
+    /// the ordinary elaboration did not meet is re-checked (plan 2.3, the
+    /// declared-signature rule): every operand identity minted at the value's
+    /// own level is fresh, so no identity group forms, and no call there is
+    /// sharing-specialized -- the value is elaborated dense, as declared.
+    /// Cleared on entering a callable body (enterCallableBody): a kernel's own
+    /// applications are not that boundary.
+    DenseAscription: bool
+    /// The declaration being checked: its (declared or fresh) parameter and
+    /// return types; [] outside a declaration body. The call judgment links a
+    /// callee's instantiated copy only to variables REACHABLE from these (the
+    /// declaration's own signature, as far as it has been resolved) -- not to
+    /// a lambda annotation's `T^k` minted in the body, nor to another
+    /// declaration's variable leaked through an unlinked call.
+    CurrentSignature: IRType list
+    /// The program's shared tables: ONE object per program (SharedTables), never replaced by a copy.
+    Shared: SharedTables
+}
+/// THE PROGRAM'S SHARED TABLES (`TypeEnv.Shared`): one object per program, built by `emptyEnv`, so
+/// a write through `env.Shared.X` is seen by every copy of the environment. Every member is created
+/// here, once; no copy can replace one. The members come in six groups:
+///   A. Inference state: the substitution and the id builder every judgment writes.
+///   B. Per-function facts, keyed by the declaration's BINDER ID, written when a declaration is checked.
+///   C. Array instances and sharing instances of declarations.
+///   D. Open-variable obligations, settled when their variables are decided and before zonk.
+///   E. Binding and array-identity facts.
+///   F. Program outputs.
+and SharedTables() =
+    // ---- A. Inference state: the substitution and the id builder every judgment writes. ----
+    member val Subst : Subst = Subst() with get
+    member val Builder : IRBuilder = IRBuilder() with get
+    // ---- B. Per-function facts, keyed by the declaration's BINDER ID, written when a declaration is checked. ----
     /// Custom where-clause conjuncts per function: the declaration's BINDER ID
     /// -> (paramNames, conjuncts). Populated by checkFunctionDecl; consulted at
     /// call sites for discharge, through the name the call site resolves
     /// (`lookupVar`), so a shadowing local of the same name is not judged by it.
-    FuncConstraints: System.Collections.Generic.Dictionary<IRId, string list * (string * string list) list>
+    member val FuncConstraints : System.Collections.Generic.Dictionary<IRId, string list * (string * string list) list> = System.Collections.Generic.Dictionary<IRId, string list * (string * string list) list>() with get
     /// Parameter metadata for callables with DEFAULT parameter values:
     /// callee BINDER ID -> (paramName, surface type annotation, surface default)
     /// per param, in declaration order. Populated by checkFunctionDecl and by
@@ -518,7 +534,7 @@ type TypeEnv = {
     /// default at the call site). Keyed by the binder id the call head
     /// resolves to (a nested or block-local `f` shadowing a defaults-carrying
     /// global `f` is not filled from it). Shared by reference.
-    FuncDefaults: System.Collections.Generic.Dictionary<IRId, (string * TypeExpr option * Expr option) list>
+    member val FuncDefaults : System.Collections.Generic.Dictionary<IRId, (string * TypeExpr option * Expr option) list> = System.Collections.Generic.Dictionary<IRId, (string * TypeExpr option * Expr option) list>() with get
     /// The BINDING IDENTITY of every free name a default expression reads
     /// from its declaration scope: callee binder id -> (free name -> VarId at the
     /// declaration). A default is spliced into the CALL SITE as surface
@@ -527,22 +543,12 @@ type TypeEnv = {
     /// f()` used to read g's parameter. The splice compares each free name's
     /// call-site binding against the identity recorded here and refuses on
     /// disagreement (BL3012). Keyed exactly like FuncDefaults. Shared by reference.
-    FuncDefaultCaptures: System.Collections.Generic.Dictionary<IRId, Map<string, IRId>>
-    /// Mutually constrained alias groups: groupId -> group info.
-    MutualGroups: Map<string, MutualGroupInfo>
-    /// Member alias name -> owning groupId, for annotation scanning.
-    MutualMembers: Map<string, string>
+    member val FuncDefaultCaptures : System.Collections.Generic.Dictionary<IRId, Map<string, IRId>> = System.Collections.Generic.Dictionary<IRId, Map<string, IRId>>() with get
     /// Functions whose return type introduces a mutual group (`-> (P1, P2)`):
     /// function BINDER ID -> groupId (keyed by declaration, not name: two modules'
     /// same-named functions, or a local value shadowing the function, must not
     /// share an entry). Joint check emitted at return; callers don't re-check. Shared by reference.
-    MutualReturnFuncs: System.Collections.Generic.Dictionary<IRId, string>
-    /// The C++ GLOBAL type names every provider load of the program synthesizes
-    /// (its dims/vars structs, CSV column enum, store-axis aliases): (name,
-    /// kind, binding, module, load span). They are not module-qualified, so the
-    /// program check refuses two origins of one name (TypeCheck
-    /// providerTypeClashErrors). Shared by reference across modules.
-    ProviderEmittedTypes: ResizeArray<string * string * string * string * Span>
+    member val MutualReturnFuncs : System.Collections.Generic.Dictionary<IRId, string> = System.Collections.Generic.Dictionary<IRId, string>() with get
     /// Callee BINDER ID -> the 0-based positions of its `mut` parameters. A `mut`
     /// parameter grants the callee WRITE access to the caller's array, so the
     /// caller has to have write access to grant: formalism 2.7 lists only
@@ -554,7 +560,7 @@ type TypeEnv = {
     /// nested non-`mut` `function f` borrow a global `mut f`'s positions (a
     /// false BL4005), and two modules' same-named functions judge each other.
     /// Shared by reference.
-    MutParamPositions: System.Collections.Generic.Dictionary<IRId, int list>
+    member val MutParamPositions : System.Collections.Generic.Dictionary<IRId, int list> = System.Collections.Generic.Dictionary<IRId, int list>() with get
     /// Function BINDER ID -> the bindings declared OUTSIDE it that its body
     /// reads or writes BY NAME, directly or through a callee (name, binder id).
     /// Read by the call-site no-alias check (N16): passing such a binding to a
@@ -562,7 +568,7 @@ type TypeEnv = {
     /// through the parameter show through the direct reads mid-call.
     /// Populated beside FuncOuterWrites (TypeCheckSupport.outerReadsOfBody).
     /// Shared by reference.
-    FuncOuterReads: System.Collections.Generic.Dictionary<IRId, (string * IRId) list>
+    member val FuncOuterReads : System.Collections.Generic.Dictionary<IRId, (string * IRId) list> = System.Collections.Generic.Dictionary<IRId, (string * IRId) list>() with get
     /// Callee BINDER ID -> the co-iterations its body performs over its own
     /// PARAMETERS: each entry names the parameter positions walked plus the
     /// literal leading extents and leading index records of that
@@ -587,22 +593,7 @@ type TypeEnv = {
     /// is rejected (BL2001).
     ///
     /// Keyed by binder id like MutParamPositions. Shared by reference.
-    FuncCoIterObligations: System.Collections.Generic.Dictionary<IRId, CoIterObligation list>
-    /// G265 (d): a `compound(dense, mask)` index record's Id -> its MASK
-    /// PROVENANCE token (the mask binding's VarId when the mask is a named
-    /// value, a fresh token for an inline mask). A compound's index is its
-    /// mask's present cells, so two compounds co-iterate only over ONE mask
-    /// binding (index provenance, as `Nat<LatIdx>` vs `Nat<LonIdx>`: the lead
-    /// ruling of round 4 wave 10). The record is copied verbatim by aliases and
-    /// by maps that keep the index, so its Id names the compound everywhere.
-    /// Shared by reference.
-    CompoundMaskTokens: System.Collections.Generic.Dictionary<IRId, IRId>
-    /// The binder ids of the MODULE-LEVEL variable lets (checkDecl), the only
-    /// binders the stored-alias never-written proof judges: a mask alias is
-    /// resolved to its root for CompoundMaskTokens only between two of these
-    /// (a block-local alias may be reassigned unseen -- wave-end review F3).
-    /// Shared by reference.
-    ModuleLetBinders: System.Collections.Generic.HashSet<IRId>
+    member val FuncCoIterObligations : System.Collections.Generic.Dictionary<IRId, CoIterObligation list> = System.Collections.Generic.Dictionary<IRId, CoIterObligation list>() with get
     /// Callee BINDER ID -> how its return's UNIT is built from its arguments':
     /// `(exponents, residual)` means the result measures
     /// `residual * PROD_i (unit of argument i) ^ exponents[i]`.
@@ -621,7 +612,7 @@ type TypeEnv = {
     /// `unitStampedReturn` at the call site. Absent = no claim, which is the
     /// pre-existing silence; a body the unit walk cannot read is never entered.
     /// Keyed by binder id like MutParamPositions. Shared by reference.
-    FuncUnitTransform: System.Collections.Generic.Dictionary<IRId, int list * UnitSig>
+    member val FuncUnitTransform : System.Collections.Generic.Dictionary<IRId, int list * UnitSig> = System.Collections.Generic.Dictionary<IRId, int list * UnitSig>() with get
     /// The unit EQUALITIES a generic body imposes among its arguments,
     /// recorded by the same probe as FuncUnitTransform: `x + y`, `x > y`,
     /// branches that must agree, `exp(x / y)` -- each an equation between two
@@ -630,30 +621,30 @@ type TypeEnv = {
     /// with the arguments' units, both sides must agree (BL3006), which is
     /// what `add(meters, seconds)` through `x: T^0, y: T^0` never did.
     /// Keyed by binder id like MutParamPositions. Shared by reference.
-    FuncUnitEqualities: System.Collections.Generic.Dictionary<IRId, (UnitSig * UnitSig) list>
+    member val FuncUnitEqualities : System.Collections.Generic.Dictionary<IRId, (UnitSig * UnitSig) list> = System.Collections.Generic.Dictionary<IRId, (UnitSig * UnitSig) list>() with get
     /// Named functions' `where comm(...)` groups (by param index): funcName ->
     /// int list list. Populated by checkFunctionDecl; must survive
     /// eta-expansion (etaExpandFunctionKernel) onto the loop-kernel wrapper, or
     /// `object_for(f)` on a `where comm` function silently produces DENSE output. Shared by reference.
-    FuncCommGroups: System.Collections.Generic.Dictionary<IRId, int list list>
+    member val FuncCommGroups : System.Collections.Generic.Dictionary<IRId, int list list> = System.Collections.Generic.Dictionary<IRId, int list list>() with get
     /// Named functions' `where anticomm(...)` groups (by param index):
     /// funcName -> int list list. Signed twin of FuncCommGroups, same seam: if
     /// not re-attached to the synthesized kernel, `object_for(f) <@> (A, A)`
     /// silently falls back to dense. Shared by reference.
-    FuncAntisymGroups: System.Collections.Generic.Dictionary<IRId, int list list>
+    member val FuncAntisymGroups : System.Collections.Generic.Dictionary<IRId, int list list> = System.Collections.Generic.Dictionary<IRId, int list list>() with get
     /// Stage-3 deduction, early tier: per-function parameter NAMES plus
     /// ADJACENT-pair swap parities (n params -> n-1 entries), from
     /// checkFunctionDecl for fixed-arity functions. buildApplyInfo consults it
     /// so an eta-expanded `object_for(f)` gets f's deduced symmetry and real
     /// param names, without reanalyzing. Shared by reference.
-    FuncDeducedPairs: System.Collections.Generic.Dictionary<IRId, string list * Blade.Deduce.Parity list>
+    member val FuncDeducedPairs : System.Collections.Generic.Dictionary<IRId, string list * Blade.Deduce.Parity list> = System.Collections.Generic.Dictionary<IRId, string list * Blade.Deduce.Parity list>() with get
     /// Stage-3 interprocedural sign-linearity: per-function, per-param sign
     /// parities in decl order (checkFunctionDecl, fixed-arity only). SOdd
     /// means `f(.., -x, ..) = -f(..)`; the call rule uses it to propagate
     /// PNeg on e.g. `mymean(x - y)`, where callee-and-args-invariant alone
     /// gives only PBottom. Keyed by BINDER ID (`FuncId`), not name (a
     /// shadowing local can't borrow the law); DECL ORDER resolution (self/forward -> SUnknown) needs no fixpoint. Shared by reference.
-    FuncSignParities: System.Collections.Generic.Dictionary<IRId, Blade.Deduce.SignParity list>
+    member val FuncSignParities : System.Collections.Generic.Dictionary<IRId, Blade.Deduce.SignParity list> = System.Collections.Generic.Dictionary<IRId, Blade.Deduce.SignParity list>() with get
     /// Binder IDs of every NAMED function declaration (`function f`, static or
     /// not, including the static pre-pass registration and any imported
     /// module's functions -- the set is shared by reference across the whole
@@ -669,7 +660,7 @@ type TypeEnv = {
     ///
     /// Keyed by BINDER ID, not name, so a local that SHADOWS a function name
     /// still captures (its VarId is a different binder).
-    DeclaredFuncIds: System.Collections.Generic.HashSet<IRId>
+    member val DeclaredFuncIds : System.Collections.Generic.HashSet<IRId> = System.Collections.Generic.HashSet<IRId>() with get
     /// Function BINDER ID -> the half-open range [lo, hi) of inference-variable
     /// ids its declaration minted (signature and body), bracketed with
     /// `Subst.NextId` by checkFunctionDecl; `hi` is Int32.MaxValue while the
@@ -678,7 +669,7 @@ type TypeEnv = {
     /// declaration's own, the ones HM would quantify -- and never a variable
     /// the function shares with its environment. Keyed by id like
     /// DeclaredFuncIds. Shared by reference.
-    FuncSigVarRange: System.Collections.Generic.Dictionary<IRId, int * int>
+    member val FuncSigVarRange : System.Collections.Generic.Dictionary<IRId, int * int> = System.Collections.Generic.Dictionary<IRId, int * int>() with get
     /// Function BINDER ID -> the conservative effect summary of its typed
     /// body (Blade.Effects.EffectSummary; TypeCheckSupport.effectsOfBody).
     /// Populated by checkFunctionDecl after the body is checked, so a body
@@ -688,7 +679,7 @@ type TypeEnv = {
     /// inferRecArray's freeze-recognition callee test. Keyed by id like
     /// DeclaredFuncIds: a shadowing local never borrows a summary. Shared
     /// by reference.
-    FuncEffects: System.Collections.Generic.Dictionary<IRId, Blade.Effects.EffectSummary>
+    member val FuncEffects : System.Collections.Generic.Dictionary<IRId, Blade.Effects.EffectSummary> = System.Collections.Generic.Dictionary<IRId, Blade.Effects.EffectSummary>() with get
     /// Function BINDER ID -> the bindings declared OUTSIDE the function that
     /// its body writes, directly or through a callee (name, binder id):
     /// a module-level or captured `let mut` assigned whole or through an
@@ -699,50 +690,18 @@ type TypeEnv = {
     /// cell at once (#17). Writes to the function's own locals and through its
     /// `mut` parameters are not listed (a call's arguments are checked at the
     /// call). Shared by reference.
-    FuncOuterWrites: System.Collections.Generic.Dictionary<IRId, (string * IRId) list>
-    /// TOP-LEVEL PURE DEFERRED ALIAS CLASSES (formalism 10.2, 8.3;
-    /// docs/plans/plan-identity-transpose-compute.md 2.1): binder id of every
-    /// MEMBER -- the root, a module-level `let g = <map>` whose evaluation is
-    /// repeatable (Effects: no write, output, external read or unknown
-    /// callee), and each module-level `let g2 = g` (chains included) -- to
-    /// (root name, root binder id, module qualifier). Read by
-    /// TypeCheckInfer.loopOperandIdentity, which gives a member operand its
-    /// root's identity so identity groups see ONE array. Populated by
-    /// checkDecl only (never in a block or a callable body: those aliases are
-    /// forcing copies). Shared by reference.
-    DeferredAliasRoots: System.Collections.Generic.Dictionary<IRId, string * IRId * string option>
-    /// TOP-LEVEL STORED ALIAS CLASSES (plan-identity-transpose-compute 2.1,
-    /// the second step): binder id of every member -- a ROOT, a module-level
-    /// `let A = <stored>` (an array literal, a `|> compute`, a call of a
-    /// function this module declares) of a plain or compact array type, and
-    /// each module-level `let B = A` (chains included) whose names nothing in
-    /// the program can write (StoredAliasNeverWritten) -- to (root name, root
-    /// binder id, module qualifier). Read with DeferredAliasRoots by
-    /// TypeCheckSupport.loopOperandIdentity / aliasRootOf. Populated by
-    /// checkDecl only. Shared by reference.
-    StoredAliasRoots: System.Collections.Generic.Dictionary<IRId, string * IRId * string option>
-    /// THE MODULE'S NEVER-WRITTEN PROOF for stored aliases, installed per
-    /// module by TypeCheck.checkModule BEFORE its first declaration is checked
-    /// (identity is decided at typecheck, the writes may come later in the
-    /// source): (root name, the root's value is a call, member names) ->
-    /// Ok evidence | Error first failed condition. The default refuses
-    /// (fail closed). Shared by reference (one cell for the program).
-    StoredAliasNeverWritten: (string -> bool -> string list -> Result<string, string>) ref
-    /// The program's modules, for the never-written proof's "no other module
-    /// names it" condition (set by TypeCheck.checkProgram; empty = unknown,
-    /// which refuses).
-    ProgramModules: ModuleDecl list
+    member val FuncOuterWrites : System.Collections.Generic.Dictionary<IRId, (string * IRId) list> = System.Collections.Generic.Dictionary<IRId, (string * IRId) list>() with get
     /// Function BINDER ID -> (parameter ids, typed body) of a PURE (Effects
     /// repeatable), NON-RECURSIVE, fixed-arity user function or module-level
     /// let-bound lambda: the bodies the comm/anticomm witness may evaluate
     /// through when a kernel calls one (D12, Deduce.checkSwapLaw).
     /// Shared by reference.
-    FuncWitnessBodies: System.Collections.Generic.Dictionary<IRId, IRId list * TypedExpr>
+    member val FuncWitnessBodies : System.Collections.Generic.Dictionary<IRId, IRId list * TypedExpr> = System.Collections.Generic.Dictionary<IRId, IRId list * TypedExpr>() with get
     /// Function BINDER ID -> (name, pack parameter id, pack parameter name,
     /// every parameter id, typed body) of a PURE function with ONE `Poly`
     /// pack parameter: the pack bodies the claim witness unrolls when a pack
     /// function calls another with its pack (`comoment(a) = mean(comoment_prod(a))`).
-    FuncPackBodies: System.Collections.Generic.Dictionary<IRId, string * IRId * string * IRId list * TypedExpr>
+    member val FuncPackBodies : System.Collections.Generic.Dictionary<IRId, string * IRId * string * IRId list * TypedExpr> = System.Collections.Generic.Dictionary<IRId, string * IRId * string * IRId list * TypedExpr>() with get
     /// Function BINDER ID -> the GENERIC CASTS its body performs: casts whose
     /// operand is one of the declaration's own signature variables
     /// (`Float64(reduce(row, (+)))` over `row: T^1`), as (operand var id, cast
@@ -751,55 +710,11 @@ type TypeEnv = {
     /// instantiation (TypeCheckSupport.genericObligationClash) and again after IR
     /// monomorphization (IRValidate). Keyed by id like FuncSigVarRange.
     /// Shared by reference.
-    FuncGenericObligations: System.Collections.Generic.Dictionary<IRId, GenericObligation list>
-    /// The accumulator the function declaration being checked collects its
-    /// generic casts into (None outside a declaration body).
-    CurrentGenericObligations: ResizeArray<GenericObligation> option
-    /// THE NUMBERS-ONLY RULE's DEFERRED DEMANDS (R10): an arithmetic operand (or a
-    /// negation's, a math intrinsic's) whose type was a plain open variable when the
-    /// operator was typed -- a lambda's unannotated parameter -- by variable id:
-    /// the operator (and whether a String instance would be concatenation). A call
-    /// that hands that parameter an enclosing generic declaration's own variable
-    /// moves the demand onto it (GONumericOperand), judged at each of its calls.
-    OpenNumericDemands: System.Collections.Generic.Dictionary<int, string * bool>
-    /// A block `let`'s bound value BY BINDER ID (R10): an alias chain is followed
-    /// by the ids its TExprVar nodes record, so a later binding that shadows a
-    /// name does not hide (or replace) what an alias denotes.
-    BinderValues: System.Collections.Generic.Dictionary<IRId, TypedExpr>
-    /// Open parameters of a one-value callee (an alias, a section, a lambda
-    /// applied where written) a NUMERIC argument met without binding them
-    /// (R10): a later Bool / String / struct argument is refused there instead
-    /// of binding the parameter and changing what the earlier call computed.
-    NumericMetOpenParams: System.Collections.Generic.Dictionary<int, Blade.Ast.Span>
-    /// An OPEN argument that met a one-value callee's OPEN parameter (R10): the
-    /// (parameter, argument, argument span) link, settled once the argument is
-    /// decided (TypeCheckSupport.settleOpenArgLinks). A NON-number binds the
-    /// parameter (or is refused there); a number leaves the parameter exactly
-    /// as it was -- the link is dropped, so no numeric value changes.
-    OpenArgLinks: ResizeArray<int * int * Blade.Ast.Span>
-    /// G275 (2): the parameter variables of LET-BOUND lambda values (a lambda
-    /// that is the whole value of a `let`), whose open parameters a later
-    /// call or kernel use decides. A literal operand beside one of them takes
-    /// its width as the operator's RESULT (TypeCheckInfer.inferBinOpCore).
-    /// `PendingLetLambda` is set by the let seam just before its value is
-    /// inferred and consumed by the lambda judgment that types it.
-    LetLambdaParamVars: System.Collections.Generic.HashSet<int>
-    PendingLetLambda: bool ref
-    /// G275: the fresh variables of a generic declaration's VALUE use
-    /// (TypeCheckSupport.instantiateGenericValueUse): they belong to that one
-    /// use, so a FIXED numeric argument of a call through it decides them
-    /// (`(lambda(f, x) -> f(x))(idg, Int64(7))` is idg at Int64), instead of
-    /// a Float64 default the argument would be converted into.
-    GenericUseCopyVars: System.Collections.Generic.HashSet<int>
-    /// ARROW APPLICATIONS (ArrowApplication) whose head is still open, in the
-    /// order they were typed. Discharged when the head meets what is passed
-    /// to it (a call's argument), at the end of the declaration whose body
-    /// typed them, and -- whatever is left -- before zonk. Shared by reference.
-    PendingArrowApps: ResizeArray<ArrowApplication>
+    member val FuncGenericObligations : System.Collections.Generic.Dictionary<IRId, GenericObligation list> = System.Collections.Generic.Dictionary<IRId, GenericObligation list>() with get
     /// Function BINDER ID -> its ARROW PARAMETERS' applications
     /// (ArrowObligation), judged and typed per call. Keyed by id like
     /// FuncSigVarRange. Shared by reference.
-    FuncArrowObligations: System.Collections.Generic.Dictionary<IRId, ArrowObligation list>
+    member val FuncArrowObligations : System.Collections.Generic.Dictionary<IRId, ArrowObligation list> = System.Collections.Generic.Dictionary<IRId, ArrowObligation list>() with get
     /// Function BINDER ID -> the positions of its ARRAY parameters whose
     /// UNNAMED axes (a `T^k` or `Float64^k` caret's, an anonymous `Idx<n>`)
     /// the body subscripts at a computed position -- directly, or by handing
@@ -810,29 +725,76 @@ type TypeEnv = {
     /// checked with the parameter typed as that array, so the read is a
     /// subscript into the named axis: proven, or guarded (BL8006). Keyed by
     /// id like FuncSigVarRange. Shared by reference.
-    FuncAxisSubscriptParams: System.Collections.Generic.Dictionary<IRId, Set<int>>
+    member val FuncAxisSubscriptParams : System.Collections.Generic.Dictionary<IRId, Set<int>> = System.Collections.Generic.Dictionary<IRId, Set<int>>() with get
     /// Function BINDER ID -> the parameters declared at a SYMBOLIC rank
     /// (`x: T^k`) whose rank the body's routing decided (a `reduce` over an
     /// unshaped operand synthesizes rank 1). A call handing such a parameter
     /// an array of ANOTHER rank is the call of an ARRAY INSTANCE (ArrowVariant)
     /// checked with the parameter typed as that array, so the body routes by
     /// the argument's concrete rank. Shared by reference.
-    FuncRankGenericParams: System.Collections.Generic.Dictionary<IRId, Map<int, int>>
+    member val FuncRankGenericParams : System.Collections.Generic.Dictionary<IRId, Map<int, int>> = System.Collections.Generic.Dictionary<IRId, Map<int, int>>() with get
+    /// CERTIFIED half of the typed equivariance lattice (FuncRepSpec below is
+    /// the speculative half): per-function rep signatures for functions
+    /// carrying an `__ml_equiv` conjunct (a source `where ml.equiv(G)` pin, or
+    /// an elaborator stamp -- read uniformly). Recorded at checkFunctionDecl
+    /// from ZONKED types; keyed by BINDER ID (shadowing reason, as
+    /// FuncSignParities). DeduceRep trusts this as an AXIOM -- pins aren't validated at typecheck. Shared by reference.
+    member val FuncRepSigs : System.Collections.Generic.Dictionary<IRId, Blade.DeduceRep.RepSigT> = System.Collections.Generic.Dictionary<IRId, Blade.DeduceRep.RepSigT>() with get
+    /// SPECULATIVE half: summaries DEDUCED this pass, their dependency
+    /// closures, and decl order, per candidate group. Analysis only -- never
+    /// exported; only source-written pins license checking. Single-pass,
+    /// no fixpoint: a forward/self call resolves to nothing (declines silently, correctly). Shared by reference.
+    member val FuncRepSpec : Blade.DeduceRep.RepSpecTable = Blade.DeduceRep.RepSpecTable() with get
+    /// Stage-3 late tier: PACK symmetry for arity-polymorphic (Poly) kernels
+    /// -- funcName -> (packParamName, parity). PInv means invariant under
+    /// every permutation at every arity, established by the AC-fold template
+    /// (Deduce.deducePackFold) or compositionally (Deduce.packParityOf,
+    /// resolving callees via this table in decl order). Packs never claim
+    /// PNeg (no signed exchange law) -- fuels suggestions only, never errors. Shared by reference.
+    member val PackDeducedComm : System.Collections.Generic.Dictionary<IRId, string * Blade.Deduce.Parity> = System.Collections.Generic.Dictionary<IRId, string * Blade.Deduce.Parity>() with get
+    /// Named functions' `where` parallel strategies (`omp`/`cuda`/`mpi`) with
+    /// param NAMES: funcName -> (paramNames, strategies). Consulted so the
+    /// clause survives onto a synthesized loop-kernel wrapper -- without it,
+    /// `object_for(f)` on a `where omp(...)` function silently emitted a
+    /// SERIAL nest (`Parallel = []` reached lowering). Names matter because
+    /// `extractParallelism` resolves `omp(a: n)` by NAME, but wrapper params are renamed (`__k<uid>_<i>`); surfacing remaps by position. Shared by reference.
+    member val FuncParallel : System.Collections.Generic.Dictionary<IRId, string list * ParallelStrategy list> = System.Collections.Generic.Dictionary<IRId, string list * ParallelStrategy list>() with get
+    /// Named 2-param functions whose BODY is a bare builtin commutative +
+    /// associative op over the two params (`a + b`, `a * b`, `a && b`,
+    /// `a || b`, either order): funcName -> true. Populated by
+    /// checkFunctionDecl; consulted only by the fold-kernel omp licence check
+    /// (`reduce(xs, f)` where `f` carries `where omp`) -- a side channel since
+    /// BODY lives nowhere else in TypeEnv. Codegen re-derives the same predicate from IRCallable (CodeGen.foldKernelBuiltinOp); the two must agree.
+    member val FuncFoldBuiltin : System.Collections.Generic.Dictionary<IRId, bool> = System.Collections.Generic.Dictionary<IRId, bool>() with get
+    /// WIDTH SCHEMA side channel (docs/plan-tuples-vs-arg-packs.md 6c, Design
+    /// C): parameters DECLARED `Tuple<N>`, keyed by the parameter's binder
+    /// VarId -> N. A parameter list is a width schema over the pack's flat leaf
+    /// sequence -- unannotated = 1, `Tuple<k>` = k -- and the matcher must read
+    /// the WRITTEN annotation, never the inferred type (ruling 1: tuple-ness is
+    /// always written). The lowered type `IRTTuple [v1..vk]` cannot be trusted
+    /// for this: an unannotated param unifies INTO a tuple as soon as the pack
+    /// binds it, so reading widths off the resolved type would make pack widths
+    /// inference-dependent -- the exact cliff 5.1 rules out. Populated at
+    /// inferLambda / checkFunctionDecl from `TyTupleWidth`; read by
+    /// buildApplyInfo's schema matcher and by the direct-call arg pairing.
+    /// Shared by reference.
+    member val DeclaredTupleWidths : System.Collections.Generic.Dictionary<IRId, int> = System.Collections.Generic.Dictionary<IRId, int>() with get
+    // ---- C. Array instances and sharing instances of declarations. ----
     /// Function BINDER ID (of a declaration with ArrowObligations, or with
     /// FuncAxisSubscriptParams) -> what its
     /// array instances are checked from: the SOURCE declaration, the
     /// environment it was checked in (its own name bound), the parameter types
     /// already fixed (an array instance's own instances keep its arrays), and
     /// the ORIGIN binder (the original declaration). Shared by reference.
-    ArrowDeclSources: System.Collections.Generic.Dictionary<IRId, FunctionDecl * TypeEnv * Map<int, IRType> * IRId>
+    member val ArrowDeclSources : System.Collections.Generic.Dictionary<IRId, FunctionDecl * TypeEnv * Map<int, IRType> * IRId> = System.Collections.Generic.Dictionary<IRId, FunctionDecl * TypeEnv * Map<int, IRType> * IRId>() with get
     /// The array instances made so far (ArrowVariant), keyed by origin and the
     /// parameter types fixed. Registered before the instance's body is checked,
     /// so its recursive calls reach it. Shared by reference.
-    ArrowVariants: System.Collections.Generic.Dictionary<string, ArrowVariant>
+    member val ArrowVariants : System.Collections.Generic.Dictionary<string, ArrowVariant> = System.Collections.Generic.Dictionary<string, ArrowVariant>() with get
     /// The checked array-instance declarations not yet placed in a module, with
     /// their origin binder (TypeCheck.checkModule places each after its
     /// origin). Shared by reference.
-    ArrowVariantDecls: ResizeArray<IRId * TypedDecl>
+    member val ArrowVariantDecls : ResizeArray<IRId * TypedDecl> = ResizeArray<IRId * TypedDecl>() with get
     /// IDENTITY-SENSITIVE declarations (docs/plans/plan-identity-transpose-compute.md
     /// 2.2; formalism 8.3 "Sharing-partition instances"), by binder id: one
     /// whose body holds a comm / anticomm application, a `gram`, or a
@@ -849,100 +811,151 @@ type TypeEnv = {
     /// condition is set. Recorded by TypeCheckSupport.noteSharingRelevance
     /// for generic declarations only (never for an instance). Shared by
     /// reference.
-    SharingDeclSources: System.Collections.Generic.Dictionary<IRId, FunctionDecl * TypeEnv * int list * string option>
+    member val SharingDeclSources : System.Collections.Generic.Dictionary<IRId, FunctionDecl * TypeEnv * int list * string option> = System.Collections.Generic.Dictionary<IRId, FunctionDecl * TypeEnv * int list * string option>() with get
     /// The sharing instances made so far, keyed by origin binder and the
     /// normalized partition of the relevant positions. Registered before the
     /// instance's body is checked. The checked declarations go to
     /// ArrowVariantDecls, placed after their origin like array instances.
     /// Shared by reference.
-    SharingVariants: System.Collections.Generic.Dictionary<string, ArrowVariant>
-    /// Inside a SHARING INSTANCE: the binder id of each relevant parameter ->
-    /// its identity, `AIDAlias (AIDParameter (instance, class), name)` -- the
+    member val SharingVariants : System.Collections.Generic.Dictionary<string, ArrowVariant> = System.Collections.Generic.Dictionary<string, ArrowVariant>() with get
+    /// PROGRAM-WIDE, keyed by binder id (each sharing instance's parameters
+    /// are binders of their own): for a SHARING INSTANCE, the binder id of
+    /// each relevant parameter -> its identity, `AIDAlias (AIDParameter (instance, class), name)` -- the
     /// parameters of one partition class share it, so the identity groups of
     /// formalism 8.3 see the one array the call passed. Read by
     /// TypeCheckSupport.loopOperandIdentity. Shared by reference.
-    SharingParamIdentities: System.Collections.Generic.Dictionary<IRId, ArrayIdentity>
-    /// True while the VALUE of a `let` whose explicit DENSE array ascription
-    /// the ordinary elaboration did not meet is re-checked (plan 2.3, the
-    /// declared-signature rule): every operand identity minted at the value's
-    /// own level is fresh, so no identity group forms, and no call there is
-    /// sharing-specialized -- the value is elaborated dense, as declared.
-    /// Cleared on entering a callable body (enterCallableBody): a kernel's own
-    /// applications are not that boundary.
-    DenseAscription: bool
+    member val SharingParamIdentities : System.Collections.Generic.Dictionary<IRId, ArrayIdentity> = System.Collections.Generic.Dictionary<IRId, ArrayIdentity>() with get
+    // ---- D. Open-variable obligations, settled when their variables are decided and before zonk. ----
+    /// THE NUMBERS-ONLY RULE's DEFERRED DEMANDS (R10): an arithmetic operand (or a
+    /// negation's, a math intrinsic's) whose type was a plain open variable when the
+    /// operator was typed -- a lambda's unannotated parameter -- by variable id:
+    /// the operator (and whether a String instance would be concatenation). A call
+    /// that hands that parameter an enclosing generic declaration's own variable
+    /// moves the demand onto it (GONumericOperand), judged at each of its calls.
+    member val OpenNumericDemands : System.Collections.Generic.Dictionary<int, string * bool> = System.Collections.Generic.Dictionary<int, string * bool>() with get
+    /// Open parameters of a one-value callee (an alias, a section, a lambda
+    /// applied where written) a NUMERIC argument met without binding them
+    /// (R10): a later Bool / String / struct argument is refused there instead
+    /// of binding the parameter and changing what the earlier call computed.
+    member val NumericMetOpenParams : System.Collections.Generic.Dictionary<int, Blade.Ast.Span> = System.Collections.Generic.Dictionary<int, Blade.Ast.Span>() with get
+    /// An OPEN argument that met a one-value callee's OPEN parameter (R10): the
+    /// (parameter, argument, argument span) link, settled once the argument is
+    /// decided (TypeCheckSupport.settleOpenArgLinks). A NON-number binds the
+    /// parameter (or is refused there); a number leaves the parameter exactly
+    /// as it was -- the link is dropped, so no numeric value changes.
+    member val OpenArgLinks : ResizeArray<int * int * Blade.Ast.Span> = ResizeArray<int * int * Blade.Ast.Span>() with get
+    /// G275 (2): the parameter variables of LET-BOUND lambda values (a lambda
+    /// that is the whole value of a `let`), whose open parameters a later
+    /// call or kernel use decides. A literal operand beside one of them takes
+    /// its width as the operator's RESULT (TypeCheckInfer.inferBinOpCore).
+    /// `PendingLetLambda` is set by the let seam just before its value is
+    /// inferred and consumed by the lambda judgment that types it.
+    member val LetLambdaParamVars : System.Collections.Generic.HashSet<int> = System.Collections.Generic.HashSet<int>() with get
+    member val PendingLetLambda : bool ref = ref false with get
+    /// G275: the fresh variables of a generic declaration's VALUE use
+    /// (TypeCheckSupport.instantiateGenericValueUse): they belong to that one
+    /// use, so a FIXED numeric argument of a call through it decides them
+    /// (`(lambda(f, x) -> f(x))(idg, Int64(7))` is idg at Int64), instead of
+    /// a Float64 default the argument would be converted into.
+    member val GenericUseCopyVars : System.Collections.Generic.HashSet<int> = System.Collections.Generic.HashSet<int>() with get
+    /// ARROW APPLICATIONS (ArrowApplication) whose head is still open, in the
+    /// order they were typed. Discharged when the head meets what is passed
+    /// to it (a call's argument), at the end of the declaration whose body
+    /// typed them, and -- whatever is left -- before zonk. Shared by reference.
+    member val PendingArrowApps : ResizeArray<ArrowApplication> = ResizeArray<ArrowApplication>() with get
     /// Typed CALLS to be REPLACED before zonk (keyed by the node, by
     /// reference): a call that handed an arrow parameter a value open when it
     /// was judged, and an array since, by the call of the declaration's array
     /// instance (TypeCheckSupport.retargetArrowCalls). Consumed by Zonk
     /// (SubscriptGuardCtx.Retargets), so the replacement is what the guards
     /// see. Shared by reference.
-    ArrowRetargets: System.Collections.Generic.Dictionary<TypedExpr, TypedExpr>
+    member val ArrowRetargets : System.Collections.Generic.Dictionary<TypedExpr, TypedExpr> = System.Collections.Generic.Dictionary<TypedExpr, TypedExpr>(HashIdentity.Reference) with get
     /// ARGUMENTS still OPEN when their call was judged against a CONCRETE
     /// parameter (by reference): a lambda's parameter passed on
     /// (`lambda(x) -> g(x)` with `g(i: Int64)`), which the judgment cannot
     /// bind -- the kernel's row decides it, and may bring `Nat<I>` or a
     /// Float64. Their calls are judged again once the arguments are known
     /// (TypeCheckSupport.retargetArrowCalls). Shared by reference.
-    OpenCallArgs: System.Collections.Generic.HashSet<TypedExpr>
+    member val OpenCallArgs : System.Collections.Generic.HashSet<TypedExpr> = System.Collections.Generic.HashSet<TypedExpr>(HashIdentity.Reference) with get
     /// ARROW APPLICATIONS whose head turned out an ARRAY, keyed by their HEAD
     /// node (by reference -- each written application has its own; the
     /// application node itself may be rebuilt around it after typing): the
     /// subscript dischargeArrowApp typed, which Zonk puts in the
     /// application's place (SubscriptGuardCtx.Subscripts). Shared by reference.
-    ArrowSubscripts: System.Collections.Generic.Dictionary<TypedExpr, TypedExpr>
-    /// The declaration being checked: its (declared or fresh) parameter and
-    /// return types; [] outside a declaration body. The call judgment links a
-    /// callee's instantiated copy only to variables REACHABLE from these (the
-    /// declaration's own signature, as far as it has been resolved) -- not to
-    /// a lambda annotation's `T^k` minted in the body, nor to another
-    /// declaration's variable leaked through an unlinked call.
-    CurrentSignature: IRType list
-    /// CERTIFIED half of the typed equivariance lattice (FuncRepSpec below is
-    /// the speculative half): per-function rep signatures for functions
-    /// carrying an `__ml_equiv` conjunct (a source `where ml.equiv(G)` pin, or
-    /// an elaborator stamp -- read uniformly). Recorded at checkFunctionDecl
-    /// from ZONKED types; keyed by BINDER ID (shadowing reason, as
-    /// FuncSignParities). DeduceRep trusts this as an AXIOM -- pins aren't validated at typecheck. Shared by reference.
-    FuncRepSigs: System.Collections.Generic.Dictionary<IRId, Blade.DeduceRep.RepSigT>
-    /// SPECULATIVE half: summaries DEDUCED this pass, their dependency
-    /// closures, and decl order, per candidate group. Analysis only -- never
-    /// exported; only source-written pins license checking. Single-pass,
-    /// no fixpoint: a forward/self call resolves to nothing (declines silently, correctly). Shared by reference.
-    FuncRepSpec: Blade.DeduceRep.RepSpecTable
-    /// Stage-3 late tier: PACK symmetry for arity-polymorphic (Poly) kernels
-    /// -- funcName -> (packParamName, parity). PInv means invariant under
-    /// every permutation at every arity, established by the AC-fold template
-    /// (Deduce.deducePackFold) or compositionally (Deduce.packParityOf,
-    /// resolving callees via this table in decl order). Packs never claim
-    /// PNeg (no signed exchange law) -- fuels suggestions only, never errors. Shared by reference.
-    PackDeducedComm: System.Collections.Generic.Dictionary<IRId, string * Blade.Deduce.Parity>
-    /// Named functions' `where` parallel strategies (`omp`/`cuda`/`mpi`) with
-    /// param NAMES: funcName -> (paramNames, strategies). Consulted so the
-    /// clause survives onto a synthesized loop-kernel wrapper -- without it,
-    /// `object_for(f)` on a `where omp(...)` function silently emitted a
-    /// SERIAL nest (`Parallel = []` reached lowering). Names matter because
-    /// `extractParallelism` resolves `omp(a: n)` by NAME, but wrapper params are renamed (`__k<uid>_<i>`); surfacing remaps by position. Shared by reference.
-    FuncParallel: System.Collections.Generic.Dictionary<IRId, string list * ParallelStrategy list>
-    /// Named 2-param functions whose BODY is a bare builtin commutative +
-    /// associative op over the two params (`a + b`, `a * b`, `a && b`,
-    /// `a || b`, either order): funcName -> true. Populated by
-    /// checkFunctionDecl; consulted only by the fold-kernel omp licence check
-    /// (`reduce(xs, f)` where `f` carries `where omp`) -- a side channel since
-    /// BODY lives nowhere else in TypeEnv. Codegen re-derives the same predicate from IRCallable (CodeGen.foldKernelBuiltinOp); the two must agree.
-    FuncFoldBuiltin: System.Collections.Generic.Dictionary<IRId, bool>
-    /// WIDTH SCHEMA side channel (docs/plan-tuples-vs-arg-packs.md 6c, Design
-    /// C): parameters DECLARED `Tuple<N>`, keyed by the parameter's binder
-    /// VarId -> N. A parameter list is a width schema over the pack's flat leaf
-    /// sequence -- unannotated = 1, `Tuple<k>` = k -- and the matcher must read
-    /// the WRITTEN annotation, never the inferred type (ruling 1: tuple-ness is
-    /// always written). The lowered type `IRTTuple [v1..vk]` cannot be trusted
-    /// for this: an unannotated param unifies INTO a tuple as soon as the pack
-    /// binds it, so reading widths off the resolved type would make pack widths
-    /// inference-dependent -- the exact cliff 5.1 rules out. Populated at
-    /// inferLambda / checkFunctionDecl from `TyTupleWidth`; read by
-    /// buildApplyInfo's schema matcher and by the direct-call arg pairing.
+    member val ArrowSubscripts : System.Collections.Generic.Dictionary<TypedExpr, TypedExpr> = System.Collections.Generic.Dictionary<TypedExpr, TypedExpr>(HashIdentity.Reference) with get
+    // ---- E. Binding and array-identity facts. ----
+    /// PROGRAM-WIDE, keyed by binder id (a block's binders are unique in the
+    /// program, so entries of different blocks never meet): a block `let`'s
+    /// bound value BY BINDER ID (R10): an alias chain is followed
+    /// by the ids its TExprVar nodes record, so a later binding that shadows a
+    /// name does not hide (or replace) what an alias denotes.
+    member val BinderValues : System.Collections.Generic.Dictionary<IRId, TypedExpr> = System.Collections.Generic.Dictionary<IRId, TypedExpr>() with get
+    /// Dist value provenance: varId -> source set (underlying array names for
+    /// module-level dists, `func.param` tokens for Dist params). Consumed by
+    /// Dist +/- dispatch and where-clause discharge. Shared by reference, like Warnings.
+    member val Provenance : System.Collections.Generic.Dictionary<IRId, Set<string>> = System.Collections.Generic.Dictionary<IRId, Set<string>>() with get
+    /// G265 (d): a `compound(dense, mask)` index record's Id -> its MASK
+    /// PROVENANCE token (the mask binding's VarId when the mask is a named
+    /// value, a fresh token for an inline mask). A compound's index is its
+    /// mask's present cells, so two compounds co-iterate only over ONE mask
+    /// binding (index provenance, as `Nat<LatIdx>` vs `Nat<LonIdx>`: the lead
+    /// ruling of round 4 wave 10). The record is copied verbatim by aliases and
+    /// by maps that keep the index, so its Id names the compound everywhere.
     /// Shared by reference.
-    DeclaredTupleWidths: System.Collections.Generic.Dictionary<IRId, int>
+    member val CompoundMaskTokens : System.Collections.Generic.Dictionary<IRId, IRId> = System.Collections.Generic.Dictionary<IRId, IRId>() with get
+    /// The binder ids of the MODULE-LEVEL variable lets (checkDecl), the only
+    /// binders the stored-alias never-written proof judges: a mask alias is
+    /// resolved to its root for CompoundMaskTokens only between two of these
+    /// (a block-local alias may be reassigned unseen -- wave-end review F3).
+    /// Shared by reference.
+    member val ModuleLetBinders : System.Collections.Generic.HashSet<IRId> = System.Collections.Generic.HashSet<IRId>() with get
+    /// TOP-LEVEL PURE DEFERRED ALIAS CLASSES (formalism 10.2, 8.3;
+    /// docs/plans/plan-identity-transpose-compute.md 2.1): binder id of every
+    /// MEMBER -- the root, a module-level `let g = <map>` whose evaluation is
+    /// repeatable (Effects: no write, output, external read or unknown
+    /// callee), and each module-level `let g2 = g` (chains included) -- to
+    /// (root name, root binder id, module qualifier). Read by
+    /// TypeCheckInfer.loopOperandIdentity, which gives a member operand its
+    /// root's identity so identity groups see ONE array. Populated by
+    /// checkDecl only (never in a block or a callable body: those aliases are
+    /// forcing copies). Shared by reference.
+    member val DeferredAliasRoots : System.Collections.Generic.Dictionary<IRId, string * IRId * string option> = System.Collections.Generic.Dictionary<IRId, string * IRId * string option>() with get
+    /// TOP-LEVEL STORED ALIAS CLASSES (plan-identity-transpose-compute 2.1,
+    /// the second step): binder id of every member -- a ROOT, a module-level
+    /// `let A = <stored>` (an array literal, a `|> compute`, a call of a
+    /// function this module declares) of a plain or compact array type, and
+    /// each module-level `let B = A` (chains included) whose names nothing in
+    /// the program can write (StoredAliasNeverWritten) -- to (root name, root
+    /// binder id, module qualifier). Read with DeferredAliasRoots by
+    /// TypeCheckSupport.loopOperandIdentity / aliasRootOf. Populated by
+    /// checkDecl only. Shared by reference.
+    member val StoredAliasRoots : System.Collections.Generic.Dictionary<IRId, string * IRId * string option> = System.Collections.Generic.Dictionary<IRId, string * IRId * string option>() with get
+    /// THE MODULE'S NEVER-WRITTEN PROOF for stored aliases, installed per
+    /// module by TypeCheck.checkModule BEFORE its first declaration is checked
+    /// (identity is decided at typecheck, the writes may come later in the
+    /// source): (root name, the root's value is a call, member names) ->
+    /// Ok evidence | Error first failed condition. The default refuses
+    /// (fail closed). Shared by reference (one cell for the program).
+    member val StoredAliasNeverWritten : (string -> bool -> string list -> Result<string, string>) ref = ref (fun _ _ _ -> Error "the module's never-written proof was not installed (fail closed)") with get
+    /// The OUTER slot ids of `group_by(_, segments(A))` results, by the
+    /// alias they came from: how `ungroup(G)` finds the axis to restore
+    /// when G's outer slot carries one of these ids (inferGroupBy mints the
+    /// slot fresh, so the id is the only handle that survives).
+    member val SegmentedOuters : System.Collections.Generic.Dictionary<IRId, string> = System.Collections.Generic.Dictionary<IRId, string>() with get
+    /// The grouping a `group_by` result's OUTER slot came from (its bare
+    /// group_keys name), by that slot's id: what Zonk's group-read guard
+    /// (G1) reads the group count, each group's length and the key type off.
+    member val GroupOuters : System.Collections.Generic.Dictionary<IRId, TypedExpr> = System.Collections.Generic.Dictionary<IRId, TypedExpr>() with get
+    /// G90 (group-rowmap v1): the OUTER slot of a length-preserving per-group
+    /// row map over a group_by result, by its id -> the operand's outer slot id
+    /// (deduceOutputType refreshes ids, so this is the handle `ungroup` and the
+    /// read guards follow; SegmentedOuters / GroupOuters are copied alongside).
+    member val GroupRowMapOuters : System.Collections.Generic.Dictionary<IRId, IRId> = System.Collections.Generic.Dictionary<IRId, IRId>() with get
+    /// The `Chunked` aliases named by a value binding's ANNOTATION, per slot
+    /// (None for a slot that is not a Chunked alias), by binding name: what
+    /// `segments(a)` over a VALUE reads. An array whose slots are all
+    /// `Chunked` already says its tiling; the aliases need not be repeated.
+    member val SlotAliases : System.Collections.Generic.Dictionary<string, string option list> = System.Collections.Generic.Dictionary<string, string option list>() with get
     /// REDUCTION-JOIN leg lists (docs/plan-reduction-joins.md, Form 2): the
     /// SURFACE elements of an array literal bound to a name,
     /// `let ps = [prodsum(a, b), reduce(c, (+))]`. `reduce(ps, (<&!>))` reads
@@ -954,27 +967,47 @@ type TypeEnv = {
     /// justification: it is a SURFACE side channel, and the join re-validates
     /// what it finds against the resolved binding (an array literal of the
     /// same width) before using it. Shared by reference.
-    JoinLegLists: System.Collections.Generic.Dictionary<string, Expr list>
-}
+    member val JoinLegLists : System.Collections.Generic.Dictionary<string, Expr list> = System.Collections.Generic.Dictionary<string, Expr list>() with get
+    /// The BODIES (by reference) of lambdas that a nested `function` declaration
+    /// desugared to (parseNestedFunction), registered by inferBlock just before
+    /// the binding is inferred. inferLambdaFull reads it to give their
+    /// UNANNOTATED parameters the meaning a top-level declaration's have: an
+    /// anonymous generic `x: T` (formalism 4.3), not an inference variable the
+    /// first call pins. A plain block `let f = lambda` is not registered (D5).
+    member val NestedFunctionBodies : System.Collections.Generic.HashSet<Expr> = System.Collections.Generic.HashSet<Expr>(HashIdentity.Reference) with get
+    /// A `let rec`'s STEP ORDINAL (`n` in `| prefix :: n -> ..`) runs over the
+    /// recursion's leading axis, so it is that axis's index value `Nat<I>` when
+    /// the axis is a NAMED index type -- exactly the iteration index a
+    /// `method_for(range<I>)` kernel receives (formalism 7.5). The desugar (and
+    /// the AD pipeline's own, GradExpand) ascribes the loop's lower bound with
+    /// the axis -- `(0 : Step)..5` -- and inferForIn binds the loop variable at
+    /// that index type and records its id in `RecStepVars`, whose arithmetic
+    /// (`n - 1`, `(n + 1) % 5`) is a POSITION that keeps the tag, as a kernel
+    /// parameter's does (inferBinOp). Untagged, `f(n)` into the axis warned
+    /// BL4003 on correct code.
+    member val RecStepVars : System.Collections.Generic.Dictionary<IRId, string> = System.Collections.Generic.Dictionary<IRId, string>() with get
+    // ---- F. Program outputs. ----
+    /// Non-fatal diagnostics accumulated during type-checking. A mutable
+    /// ResizeArray so `{ env with ... }` updates share one collector across
+    /// scopes. Surfaced only via `typeCheck`'s Ok return; skipped on the error path.
+    member val Warnings : ResizeArray<string> = ResizeArray<string>() with get
+    /// The C++ GLOBAL type names every provider load of the program synthesizes
+    /// (its dims/vars structs, CSV column enum, store-axis aliases): (name,
+    /// kind, binding, module, load span). They are not module-qualified, so the
+    /// program check refuses two origins of one name (TypeCheck
+    /// providerTypeClashErrors). Shared by reference across modules.
+    member val ProviderEmittedTypes : ResizeArray<string * string * string * string * Span> = ResizeArray<string * string * string * string * Span>() with get
 
 let emptyEnv () = {
     Variables = Map.empty
     TypeDefs = Map.empty
     Segmentations = Map.empty
-    SegmentedOuters = System.Collections.Generic.Dictionary<IRId, string>()
-    GroupOuters = System.Collections.Generic.Dictionary<IRId, TypedExpr>()
-    GroupRowMapOuters = System.Collections.Generic.Dictionary<IRId, IRId>()
-    SlotAliases = System.Collections.Generic.Dictionary<string, string option list>()
     VariantTags = Map.empty
-    Subst = Subst()
-    Builder = IRBuilder()
     OuterScope = Map.empty
-    InPolyContext = false
     InLambdaBody = false
     InCallableBody = false
     InParallelBody = false
     MutArrayParams = Set.empty
-    CurrentCommGroups = []
     Interfaces = Map.empty
     ImplMethods = Map.empty
     Units = Map.empty
@@ -993,70 +1026,16 @@ let emptyEnv () = {
     SurfaceAliases = Map.empty
     StaticStructs = Set.empty
     StructStatics = Map.empty
-    Warnings = ResizeArray<string>()
-    Provenance = System.Collections.Generic.Dictionary<IRId, Set<string>>()
-    FuncConstraints = System.Collections.Generic.Dictionary<IRId, string list * (string * string list) list>()
-    FuncDefaults = System.Collections.Generic.Dictionary<IRId, (string * TypeExpr option * Expr option) list>()
-    FuncDefaultCaptures = System.Collections.Generic.Dictionary<IRId, Map<string, IRId>>()
     MutualGroups = Map.empty
     MutualMembers = Map.empty
-    MutualReturnFuncs = System.Collections.Generic.Dictionary<IRId, string>()
-    ProviderEmittedTypes = ResizeArray<string * string * string * string * Span>()
-    MutParamPositions = System.Collections.Generic.Dictionary<IRId, int list>()
-    FuncOuterReads = System.Collections.Generic.Dictionary<IRId, (string * IRId) list>()
-    FuncCoIterObligations = System.Collections.Generic.Dictionary<IRId, CoIterObligation list>()
-    CompoundMaskTokens = System.Collections.Generic.Dictionary<IRId, IRId>()
-    ModuleLetBinders = System.Collections.Generic.HashSet<IRId>()
-    FuncUnitTransform = System.Collections.Generic.Dictionary<IRId, int list * UnitSig>()
-    FuncUnitEqualities = System.Collections.Generic.Dictionary<IRId, (UnitSig * UnitSig) list>()
-    FuncCommGroups = System.Collections.Generic.Dictionary<IRId, int list list>()
-    FuncAntisymGroups = System.Collections.Generic.Dictionary<IRId, int list list>()
-    FuncDeducedPairs = System.Collections.Generic.Dictionary<IRId, string list * Blade.Deduce.Parity list>()
-    FuncSignParities = System.Collections.Generic.Dictionary<IRId, Blade.Deduce.SignParity list>()
-    DeclaredFuncIds = System.Collections.Generic.HashSet<IRId>()
-    FuncSigVarRange = System.Collections.Generic.Dictionary<IRId, int * int>()
-    FuncEffects = System.Collections.Generic.Dictionary<IRId, Blade.Effects.EffectSummary>()
-    FuncOuterWrites = System.Collections.Generic.Dictionary<IRId, (string * IRId) list>()
-    DeferredAliasRoots = System.Collections.Generic.Dictionary<IRId, string * IRId * string option>()
-    StoredAliasRoots = System.Collections.Generic.Dictionary<IRId, string * IRId * string option>()
-    StoredAliasNeverWritten = ref (fun _ _ _ -> Error "the module's never-written proof was not installed (fail closed)")
     ProgramModules = []
-    FuncWitnessBodies = System.Collections.Generic.Dictionary<IRId, IRId list * TypedExpr>()
-    FuncPackBodies = System.Collections.Generic.Dictionary<IRId, string * IRId * string * IRId list * TypedExpr>()
-    FuncGenericObligations = System.Collections.Generic.Dictionary<IRId, GenericObligation list>()
     CurrentGenericObligations = None
-    OpenNumericDemands = System.Collections.Generic.Dictionary<int, string * bool>()
-    BinderValues = System.Collections.Generic.Dictionary<IRId, TypedExpr>()
-    NumericMetOpenParams = System.Collections.Generic.Dictionary<int, Blade.Ast.Span>()
-    OpenArgLinks = ResizeArray<int * int * Blade.Ast.Span>()
-    LetLambdaParamVars = System.Collections.Generic.HashSet<int>()
-    PendingLetLambda = ref false
-    GenericUseCopyVars = System.Collections.Generic.HashSet<int>()
-    PendingArrowApps = ResizeArray<ArrowApplication>()
-    FuncArrowObligations = System.Collections.Generic.Dictionary<IRId, ArrowObligation list>()
-    FuncAxisSubscriptParams = System.Collections.Generic.Dictionary<IRId, Set<int>>()
-    FuncRankGenericParams = System.Collections.Generic.Dictionary<IRId, Map<int, int>>()
-    ArrowDeclSources =System.Collections.Generic.Dictionary<IRId, FunctionDecl * TypeEnv * Map<int, IRType> * IRId>()
-    ArrowVariants = System.Collections.Generic.Dictionary<string, ArrowVariant>()
-    ArrowVariantDecls = ResizeArray<IRId * TypedDecl>()
-    SharingDeclSources = System.Collections.Generic.Dictionary<IRId, FunctionDecl * TypeEnv * int list * string option>()
-    SharingVariants = System.Collections.Generic.Dictionary<string, ArrowVariant>()
-    SharingParamIdentities = System.Collections.Generic.Dictionary<IRId, ArrayIdentity>()
     DenseAscription = false
-    ArrowRetargets = System.Collections.Generic.Dictionary<TypedExpr, TypedExpr>(HashIdentity.Reference)
-    OpenCallArgs = System.Collections.Generic.HashSet<TypedExpr>(HashIdentity.Reference)
-    ArrowSubscripts = System.Collections.Generic.Dictionary<TypedExpr, TypedExpr>(HashIdentity.Reference)
     CurrentSignature = []
-    FuncRepSigs = System.Collections.Generic.Dictionary<IRId, Blade.DeduceRep.RepSigT>()
-    FuncRepSpec = Blade.DeduceRep.RepSpecTable()
-    PackDeducedComm = System.Collections.Generic.Dictionary<IRId, string * Blade.Deduce.Parity>()
-    FuncParallel = System.Collections.Generic.Dictionary<IRId, string list * ParallelStrategy list>()
-    FuncFoldBuiltin = System.Collections.Generic.Dictionary<IRId, bool>()
-    DeclaredTupleWidths = System.Collections.Generic.Dictionary<IRId, int>()
-    JoinLegLists = System.Collections.Generic.Dictionary<string, Expr list>()
+    Shared = SharedTables()
 }
 
-/// Structured twin of `TypeEnv.Warnings`: every warning as a coded, spanned
+/// Structured twin of `SharedTables.Warnings`: every warning as a coded, spanned
 /// `Diagnostic`. One of an AsyncLocal side-channel family (also
 /// TypeCheck.PinSuggestions / IdePartial / ML.Equiv.CertSuggestions) that
 /// surfaces a fact without widening `typeCheck`'s Ok-only `string list`
@@ -1145,7 +1124,7 @@ module FoldOperandApplies =
 /// functional env updates, so call sites thread nothing through. Pass the
 /// tightest span in scope; `noSpan` renders header-only.
 let emitWarning (env: TypeEnv) (code: string) (span: Span) (msg: string) : unit =
-    env.Warnings.Add(msg)
+    env.Shared.Warnings.Add(msg)
     WarningLog.add
         (Blade.Diagnostics.mkWarning code (Blade.Diagnostics.Codes.phaseOfCode code) span msg)
 

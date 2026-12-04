@@ -7,41 +7,41 @@ open Blade.Ast
 open Blade.IR
 open Blade.IRMono
 
-/// A default-ON pass gate: `0` / `off` / `false` disable it, anything else
-/// (or unset) leaves it on. Read per call.
-let internal gateOn (var: string) = Blade.Toolchain.envFlag var true
+/// A default-ON pass gate (its registry entry): `0` / `off` / `false` disable
+/// it, anything else (or unset) leaves it on. Read per call.
+let internal gateOn (k: Blade.Knobs.Knob) = Blade.Toolchain.envFlag k true
 
 /// BLADE_FREEZE_IDIOM=0|off disables freeze-idiom recognition (the A/B
 /// escape hatch, read per call like every other gate).
-let freezeIdiomEnabled () = gateOn "BLADE_FREEZE_IDIOM"
+let freezeIdiomEnabled () = gateOn Blade.Knobs.freezeIdiom
 
 /// BLADE_CSE=0|off disables let-level CSE (`cseModule`): the analysis still
 /// runs, and a body it would have rewritten records `cse` DECLINED ("disabled
 /// by BLADE_CSE") with the pairs it would have merged, so `blade plan` shows
 /// the A/B.
-let cseEnabled () = gateOn "BLADE_CSE"
+let cseEnabled () = gateOn Blade.Knobs.cse
 
 /// BLADE_POOL_REUSE=0|off disables scratch reuse across barriers
 /// (`planPoolReuse`): nothing is written to Types.PoolReuseTable, and a body
 /// the plan would have applied to records `pool-reuse` DECLINED ("disabled
 /// by BLADE_POOL_REUSE") with the pairs as evidence.
-let poolReuseEnabled () = gateOn "BLADE_POOL_REUSE"
+let poolReuseEnabled () = gateOn Blade.Knobs.poolReuse
 
 /// A05: exact ordinary-function scratch lifetime, independent of donation.
 /// Read per lowering; the off arm keeps the original scope-exit cleanup.
-let earlyPoolReleaseEnabled () = gateOn "BLADE_POOL_EARLY_RELEASE"
+let earlyPoolReleaseEnabled () = gateOn Blade.Knobs.poolEarlyRelease
 
 /// BLADE_HOIST=0|off disables kernel-invariant hoisting
 /// (`hoistKernelInvariantsModule`): the analysis still runs, and a kernel it
 /// would have rewritten records `invariant-hoist` DECLINED ("disabled by
 /// BLADE_HOIST") with the values it would have moved out of the nest.
-let hoistEnabled () = gateOn "BLADE_HOIST"
+let hoistEnabled () = gateOn Blade.Knobs.hoist
 
 /// BLADE_HOT_ROW=0|off disables hot-row fold scheduling (`planHotRowFolds`):
 /// the analysis still runs, and a producer/row-fold pair it would have
 /// scheduled records `hot-row-fold` DECLINED ("disabled by BLADE_HOT_ROW");
 /// nothing reaches the side table, so both emitters keep the two-pass form.
-let hotRowEnabled () = gateOn "BLADE_HOT_ROW"
+let hotRowEnabled () = gateOn Blade.Knobs.hotRow
 
 /// BLADE_CELL_EPILOGUE (round-2 cell epilogues, plan rule `cell-epilogue`):
 /// a scalar consumer fold runs INSIDE its producer's cell loop instead of
@@ -61,13 +61,10 @@ type CellEpilogueMode =
     | CellEpilogueLanes
 
 let cellEpilogueMode () : CellEpilogueMode =
-    match System.Environment.GetEnvironmentVariable "BLADE_CELL_EPILOGUE" with
-    | null -> CellEpilogueOn
-    | v ->
-        match v.Trim().ToLowerInvariant() with
-        | "0" | "off" | "false" | "no" -> CellEpilogueOff
-        | "lanes" -> CellEpilogueLanes
-        | _ -> CellEpilogueOn
+    match Blade.Knobs.switch Blade.Knobs.cellEpilogue with
+    | Blade.Knobs.Parse.Off -> CellEpilogueOff
+    | Blade.Knobs.Parse.Other t when t.ToLowerInvariant() = "lanes" -> CellEpilogueLanes
+    | _ -> CellEpilogueOn
 
 let cellEpilogueEnabled () = cellEpilogueMode () <> CellEpilogueOff
 /// BLADE_COMPACTION_FUSION (`planCompactionFusion`), five values:
@@ -104,7 +101,7 @@ type CompactionFusionMode =
     | CompactionFusionUnshared
 
 let compactionFusionMode () : CompactionFusionMode =
-    match Blade.Toolchain.envSwitch "BLADE_COMPACTION_FUSION" with
+    match Blade.Toolchain.envSwitch Blade.Knobs.compactionFusion with
     | Blade.Toolchain.SwitchOff -> CompactionFusionOff
     | Blade.Toolchain.SwitchOther v when v.ToLowerInvariant() = "b4" -> CompactionFusionB4
     | Blade.Toolchain.SwitchOther v when v.ToLowerInvariant() = "gather" -> CompactionFusionGather
@@ -129,20 +126,19 @@ let compactionSelCapBytes () : int64 =
 /// would have scheduled records `compact-row-classes` DECLINED ("disabled by
 /// BLADE_COMPACT_ROW_CLASSES"); nothing reaches the side table, so both
 /// emitters keep the producer nest plus the separate orbit-class pass.
-let compactRowClassesEnabled () = gateOn "BLADE_COMPACT_ROW_CLASSES"
+let compactRowClassesEnabled () = gateOn Blade.Knobs.compactRowClasses
 /// BLADE_SIBLING_FOLDS=0|off disables sibling-fold traversal sharing
 /// (`shareSiblingFoldsModule`): the analysis still runs, and a group it would
 /// have joined records `sibling-folds` DECLINED ("disabled by
 /// BLADE_SIBLING_FOLDS") with what it would have joined.
-let siblingFoldsEnabled () = gateOn "BLADE_SIBLING_FOLDS"
+let siblingFoldsEnabled () = gateOn Blade.Knobs.siblingFolds
 /// The MIXED-LICENCE arm of the sibling-fold pass (gap G107 (2), round 4
 /// wave 4), read per call: unset / on / anything else = `split` (licensed and
 /// strict legs each share their own traversal); `strict` = the opt-in mirror
 /// (`optimizerGateMirrors`) joining every leg in ONE strict traversal.
 let siblingFoldsLicenceArm () : string =
-    match System.Environment.GetEnvironmentVariable "BLADE_SIBLING_FOLDS" with
-    | null -> "split"
-    | v when v.Trim().ToLowerInvariant() = "strict" -> "strict"
+    match Blade.Knobs.word Blade.Knobs.siblingFolds with
+    | Some "strict" -> "strict"
     | _ -> "split"
 /// The OPT-IN top-level region of the sibling-fold pass (gap G107 (3)):
 /// `BLADE_SIBLING_FOLDS=top` (an `optimizerGateMirrors` arm). Not the default:
@@ -151,15 +147,13 @@ let siblingFoldsLicenceArm () : string =
 /// form -- a visible licensed change the corpus pins (sibling-folds/003) and
 /// an unmeasured cost against the dot class.
 let siblingFoldsTopEnabled () : bool =
-    match System.Environment.GetEnvironmentVariable "BLADE_SIBLING_FOLDS" with
-    | null -> false
-    | v -> v.Trim().ToLowerInvariant() = "top"
+    Blade.Knobs.word Blade.Knobs.siblingFolds = Some "top"
 /// BLADE_REC_STEP_OMP=0|off keeps a `where omp` request on a `let rec` step's
 /// FINAL map out of slice-write fusion (wave 3, E-G5): the requesting map
 /// then runs as its own per-step team and the row is copied, exactly as
 /// before; the pass records `rec-step-parallel` DECLINED ("disabled by
 /// BLADE_REC_STEP_OMP") for the step it would have admitted. Unset = on.
-let recStepOmpEnabled () = gateOn "BLADE_REC_STEP_OMP"
+let recStepOmpEnabled () = gateOn Blade.Knobs.recStepOmp
 /// BLADE_EPILOGUE_LEGS=0|off keeps a producer's INPUT legs (round 3 A7c, gap
 /// G69: sibling folds over the operands of a rank-1 `|> compute` producer
 /// whose cell epilogue B1 places) out of the producer's fused loop: the
@@ -167,7 +161,7 @@ let recStepOmpEnabled () = gateOn "BLADE_REC_STEP_OMP"
 /// inlined for them. The admission still runs and records `epilogue-legs`
 /// DECLINED ("disabled by BLADE_EPILOGUE_LEGS") with its five-party matrix.
 /// Unset = on.
-let epilogueLegsEnabled () = gateOn "BLADE_EPILOGUE_LEGS"
+let epilogueLegsEnabled () = gateOn Blade.Knobs.epilogueLegs
 /// The KEPT ONE-LEVEL INLINE (a plan whose producer sits in a callee the legs'
 /// statement calls, saxpy's `kernel(x, y)`) is OPT-IN: only an EXPLICIT
 /// `BLADE_EPILOGUE_LEGS=1` (`1` / `on` / `true`) retains it. Its lifetime audit is
@@ -177,7 +171,7 @@ let epilogueLegsEnabled () = gateOn "BLADE_EPILOGUE_LEGS"
 /// already in the region and declines the inline-needing ones. Per call.
 /// The decline text of an inline-needing plan in the default build.
 let epilogueInlineOptInDecline = "the kept one-level inline is opt-in (BLADE_EPILOGUE_LEGS=1): its lifetime audit is INCOMPLETE (G69: a fold kernel named by a non-owned unit is not audited); the legs stay in their joined pass and the call stays"
-let epilogueLegsInlineOptIn () = Blade.Toolchain.envSwitch "BLADE_EPILOGUE_LEGS" = Blade.Toolchain.SwitchOn
+let epilogueLegsInlineOptIn () = Blade.Toolchain.envSwitch Blade.Knobs.epilogueLegs = Blade.Toolchain.SwitchOn
 /// BLADE_HASH_JOIN=0|off keeps an inline equijoin compound
 /// (`compound(products_map, mask(equal_keys_map, identity))`, round 3 W3-2,
 /// item T2, `planEquiJoin`) in the as-written six passes over all N x M pairs
@@ -185,7 +179,7 @@ let epilogueLegsInlineOptIn () = Blade.Toolchain.envSwitch "BLADE_EPILOGUE_LEGS"
 /// rank-2 index, the payload pool, the scatter). The admission still runs and
 /// records `hash-join` DECLINED ("disabled by BLADE_HASH_JOIN") with its
 /// five-party matrix. Unset = on.
-let hashJoinEnabled () = gateOn "BLADE_HASH_JOIN"
+let hashJoinEnabled () = gateOn Blade.Knobs.hashJoin
 /// BLADE_JOIN_REPORT=1|on: COMPILE-TIME instrumentation of the hash join (not
 /// an optimizer gate -- no value, schedule or store changes): the C++ lane
 /// EMITS a `[join] ...` build report (stderr) after each join's counting
@@ -195,7 +189,7 @@ let hashJoinEnabled () = gateOn "BLADE_HASH_JOIN"
 /// `blade plan` names the setting in the `hash-join` record; the suite clears
 /// it. BLADE_MEMBER_VERBOSE stays the membership builds' RUN-TIME switch and
 /// has no effect on the join.
-let joinReportEnabled () = Blade.Toolchain.envFlag "BLADE_JOIN_REPORT" false
+let joinReportEnabled () = Blade.Toolchain.envFlag Blade.Knobs.joinReport false
 /// BLADE_JOIN_SELECTION=1|on: the hash join census also certifies a
 /// SELECTION over J (round 4 wave 4 lane H, H1 / ST15): `mask(J, p)` bound
 /// whole to a top-level name and `compound(J, keep)` / `compound(J, mask(J, p))`
@@ -205,62 +199,60 @@ let joinReportEnabled () = Blade.Toolchain.envFlag "BLADE_JOIN_REPORT" false
 /// block-local mask, declined since). 0 / off = a mask over J demands the
 /// tuple table (the as-written passes, the old default). Read per call; an
 /// optimizer gate (opt-diff compares off vs on).
-let joinSelectionEnabled () = Blade.Toolchain.envFlag "BLADE_JOIN_SELECTION" true
+let joinSelectionEnabled () = Blade.Toolchain.envFlag Blade.Knobs.joinSelection true
 /// BLADE_COMPUTE_ELIDE=0|off keeps every function- and block-body `|> compute`
 /// stored (`elideSingleConsumerComputesModule`): the admission still runs and
 /// a compute it would have elided records `compute-elision` DECLINED
 /// ("disabled by BLADE_COMPUTE_ELIDE"). Unset = on.
-let computeElideEnabled () = gateOn "BLADE_COMPUTE_ELIDE"
+let computeElideEnabled () = gateOn Blade.Knobs.computeElide
 /// BLADE_GATHER_ELIDE=0|off keeps a GATHER producer (`method_for(idx) <@>
 /// lambda(i) -> A(i) |> compute`, one checked subscript) stored before its
 /// fold (round 4 wave 3, PM28, `compute-elision`'s gather-terminal arm,
 /// `gatherTerminalCertificate`): the certificate still runs and records
 /// DECLINED ("disabled by BLADE_GATHER_ELIDE"). Unset = on (it also needs
 /// BLADE_COMPUTE_ELIDE).
-let gatherElideEnabled () = gateOn "BLADE_GATHER_ELIDE"
+let gatherElideEnabled () = gateOn Blade.Knobs.gatherElide
 /// BLADE_FOLD_MAP_ELIDE=0|off keeps the FOLD-OF-MAP consumer out of compute
 /// elision (round 4 wave 2, PM12, rule `fold-map-elision`): a `|> compute` read
 /// only by the operand map of one fold (`reduce(c * c, (+)) / n`) stays stored and
 /// records compute elision's previous decline, byte for byte. Unset = on (it also
 /// needs BLADE_COMPUTE_ELIDE and BLADE_FUSION, its realization).
-let foldMapElideEnabled () = gateOn "BLADE_FOLD_MAP_ELIDE"
+let foldMapElideEnabled () = gateOn Blade.Knobs.foldMapElide
 /// BLADE_SIBLING_MAPS=0|off keeps every stored map its own traversal (round 4
 /// wave 2, PM04, rule `sibling-maps`; `planSiblingMaps`): the admission still
 /// runs and a group it would have fused records DECLINED ("disabled by
 /// BLADE_SIBLING_MAPS"). Unset = on.
-let siblingMapsEnabled () = gateOn "BLADE_SIBLING_MAPS"
+let siblingMapsEnabled () = gateOn Blade.Knobs.siblingMaps
 /// The SibHaloStream kind (round 4 wave 4, E1 / G106): one segment run loop
 /// for halo stencils over one streamed Zarr variable. DEFAULT ON since round 4
 /// wave 7 (lane c: a fresh class-closure round under R0 found no member;
 /// measured on PM37's two FIRs). `BLADE_SIBLING_MAPS=nostream` = the old
 /// default (resident groups only; a knob mirror); `streamed` reads as on.
 let siblingMapsStreamedEnabled () =
-    match System.Environment.GetEnvironmentVariable "BLADE_SIBLING_MAPS" with
-    | null -> true
-    | v -> v.Trim().ToLowerInvariant() <> "nostream"
+    Blade.Knobs.word Blade.Knobs.siblingMaps <> Some "nostream"
 /// BLADE_CALL_ELIDE=0|off keeps every call as a call (`elideCallsModule`, the
 /// P4 entry): the admission still runs and a call it would have jointly
 /// lowered records `call-elision` DECLINED ("disabled by BLADE_CALL_ELIDE").
 /// Unset = on.
-let callElideEnabled () = gateOn "BLADE_CALL_ELIDE"
+let callElideEnabled () = gateOn Blade.Knobs.callElide
 /// BLADE_REC_WINDOW=0|off keeps every block-level `let rec` at its full
 /// history (TypeCheckInfer.recArrayWindowDecision, the PM33/PM34 ring): the
 /// decision records `rec-window` DECLINED ("disabled by BLADE_REC_WINDOW").
 /// Read by the TYPECHECKER (the desugar site), per call. Unset = on.
-let recWindowEnabled () = gateOn "BLADE_REC_WINDOW"
+let recWindowEnabled () = gateOn Blade.Knobs.recWindow
 
 /// BLADE_REC_REPLAY=0|off keeps every MODULE-level `let rec` at its full
 /// history (rec-window's module arm, the PM33/PM34 ring with PRINT REPLAY,
 /// round 4 wave 4 B1): the typechecker adds no `__replay_<x>` sweep and no
 /// snapshot bindings, recording `rec-window` DECLINED ("disabled by
 /// BLADE_REC_REPLAY"). Block and function bodies keep BLADE_REC_WINDOW alone.
-let recReplayEnabled () = gateOn "BLADE_REC_REPLAY"
+let recReplayEnabled () = gateOn Blade.Knobs.recReplay
 /// BLADE_FOLD_STATE=0|off keeps the leading-axis fold's per-step state
 /// (`let nxt = kernel(acc, G(j)) |> compute; acc = nxt`, a fresh slice every
 /// step) instead of the in-place pointwise update (round 4 wave 2, PM14;
 /// rule `fold-state-in-place`, an arm of `fuseSliceWritesModule`, so it is
 /// also off under BLADE_FUSION=0). Unset = on.
-let foldStateEnabled () = gateOn "BLADE_FOLD_STATE"
+let foldStateEnabled () = gateOn Blade.Knobs.foldState
 /// BLADE_REC_FOLD rings a recursion whose trajectory is consumed only by
 /// folds and moves those folds into the sweep (`windowRecFoldsModule`, round
 /// 4 wave 2, PM35; rule `rec-fold-ring`). DEFAULT ON since round 4 wave 6
@@ -268,15 +260,13 @@ let foldStateEnabled () = gateOn "BLADE_FOLD_STATE"
 /// member; the naming class is closed by the reflected constructor table).
 /// `0` / `off` = the full history: the admission still runs and records
 /// what it WOULD do, `declined -- disabled by BLADE_REC_FOLD`.
-let recFoldRingEnabled () = gateOn "BLADE_REC_FOLD"
+let recFoldRingEnabled () = gateOn Blade.Knobs.recFold
 let recFoldOptInDecline = "disabled by BLADE_REC_FOLD"
-/// `BLADE_FOLD_LANES=0|off|false|no`: the fold-lane forms are off. The ONE
+/// `BLADE_FOLD_LANES=0|off|false`: the fold-lane forms are off. The ONE
 /// parse both the C++ emitters (CodeGenExprSupport.foldLanesMode) and the
 /// optimizer's ring planner read (a threaded step's row partials need them).
 let foldLanesSwitchedOff () =
-    match System.Environment.GetEnvironmentVariable "BLADE_FOLD_LANES" with
-    | null -> false
-    | v -> (match v.Trim().ToLowerInvariant() with "0" | "off" | "false" | "no" -> true | _ -> false)
+    Blade.Knobs.switch Blade.Knobs.foldLanes = Blade.Knobs.Parse.Off
 
 /// Every gate of this layer (charter rule 3), in one place: the optimizer
 /// differential (`blade test opt-diff`, tests/OptDiff.fs) turns ALL of them
@@ -339,3 +329,19 @@ let admission = AdmissionBuilder()
 /// decline text.
 let inline require (cond: bool) (reason: string) : Result<unit, string> =
     if cond then Ok () else Error reason
+
+/// A problem finder's answer as an admission step: `None` (no problem) is
+/// `Ok ()`, `Some why` declines with `why` unchanged. For a check that is a
+/// search (`List.tryPick`) or a computed text.
+let inline noProblem (problem: string option) : Result<unit, string> =
+    match problem with
+    | None -> Ok ()
+    | Some why -> Error why
+
+/// An admission's verdict in the problem-finder form a plan reads (`Some why`
+/// when it declines, `None` when it admits): for the ladders that answered
+/// `string option` before they were blocks.
+let inline declineOf (verdict: Result<unit, string>) : string option =
+    match verdict with
+    | Ok () -> None
+    | Error why -> Some why

@@ -167,7 +167,7 @@ let private factFmf = "fmf"
 /// ignored rather than fatal: this is a bisection knob, and a typo that
 /// silently disabled everything would make a bisection lie.
 let factEnabled (cls: string) : bool =
-    match System.Environment.GetEnvironmentVariable "BLADE_LLVM_FACTS" with
+    match Blade.Knobs.raw Blade.Knobs.llvmFacts with
     | null | "" -> true
     | v ->
         let toks =
@@ -197,13 +197,7 @@ let factEnabled (cls: string) : bool =
 /// end produced; the per-instruction `contract` flag is the whole mechanism.
 let private contractLicensed () : bool =
     if not (factEnabled factFmf) then false
-    else
-        match System.Environment.GetEnvironmentVariable "BLADE_FP_CONTRACT" with
-        | null -> true
-        | v ->
-            match v.Trim().ToLowerInvariant() with
-            | "" | "fast" | "on" | "1" -> true
-            | _ -> false
+    else Blade.Knobs.fpContracting ()
 
 // The TILE CORE (bench/notes/microkernel-sketches-review.md (removed 2026-10-24; in git history at cf2028cc) item M6): the
 // packed-triangle SYRK tile of the C++ lane, reached from this lane through a
@@ -988,16 +982,10 @@ and private GkVal =
       /// count state); None for the ordinary CSR (whose Perm is real).
       Agg: (string * string list) option }
 
-and private Ctx =
+/// The module text being built: lives for the whole emission.
+and private CtxOut =
     { /// Module-scope constants (string literals for print labels and panics).
       Globals: ResizeArray<string>
-      /// Open pool-tracking scopes, innermost last (a function body, or one
-      /// IRForRange trip). While any scope is open, `allocPool` records each
-      /// pool into the innermost one, and the scope's exit frees what was
-      /// recorded -- the arena model's repair for allocations in REPEATED
-      /// contexts (section 0.7/0.8 of the plan). Empty at module scope, where
-      /// a pool is allocated once per program and the arena is already sound.
-      PoolScopes: ResizeArray<PoolScope>
       /// True once any `blade_free` was emitted: the module-tail attribute
       /// groups drop their `nofree` claim, which stops being true the moment
       /// one scope frees.
@@ -1010,35 +998,26 @@ and private Ctx =
       Externs: SortedSet<string>
       /// Finished function definitions, in emission order.
       Funcs: ResizeArray<string list>
-      /// Every callable the module offers, including let-alias entries.
+      /// Registers and labels are numbered from one process-wide counter, so
+      /// no two labels can collide even across function boundaries.
+      mutable Counter: int
+      /// Attribute groups actually referenced, so the module's tail lists the
+      /// ones it uses and no others.
+      UsedAttrGroups: SortedSet<int> }
+
+/// What the program offers, what main has published, and the module-wide side
+/// tables: lives for the whole emission.
+and private CtxModule =
+    { /// Every callable the module offers, including let-alias entries.
       Callables: Map<IRId, IRCallable>
       /// Callable id -> LLVM symbol, populated at FIRST REFERENCE so a
       /// self-recursive body can call the symbol it is still inside of.
       Emitted: Dictionary<IRId, string>
       Pending: Queue<IRCallable>
-      /// Registers and labels are numbered from one process-wide counter, so
-      /// no two labels can collide even across function boundaries.
-      mutable Counter: int
-      /// Per-function: IR variable id -> (alloca register, type).
-      mutable Slots: Dictionary<IRId, string * Sc>
-      /// Per-function: IR variable id -> array value. Separate from `Slots`
-      /// because an array binding has no single scalar register: it is a
-      /// pointer plus a shape, or a closure.
-      mutable ArrSlots: Dictionary<IRId, ArrVal>
-      /// Per-function: parameter NAME -> slot, for the `IRParam` spelling of a
-      /// parameter reference (function bodies use `IRVar` of the param's
-      /// VarId, kernel-shaped bodies use `IRParam`; both reach the same slot).
-      mutable NameSlots: Dictionary<string, string * Sc>
-      mutable NameArrSlots: Dictionary<string, ArrVal>
       /// Loop-object bindings (`let L = method_for(A, B)`). They hold no
       /// storage and print nothing; the table exists so a reference to one
       /// can be diagnosed as a loop object instead of an unbound variable.
       LoopObjs: HashSet<IRId>
-      /// Emitted group_keys bindings, by binding id (see GkVal).
-      GroupKeys: Dictionary<IRId, GkVal>
-      /// Bindings whose value is a flat tuple of scalars (fusion-join folds,
-      /// tuple-returning kernels). `IRTupleProj` reads these.
-      mutable TupleSlots: Dictionary<IRId, ValKind list>
       /// Deferred bindings a consumer MATERIALIZED under their own name.
       /// Mirrors `CodeGen.forcedDeferredIdsCell`: such a binding is a real
       /// array by program end and therefore prints, while one that stayed
@@ -1056,9 +1035,6 @@ and private Ctx =
       /// closure (by reference): what a fold over it hands domainFoldOrder, the
       /// order decision the C++ lane and `blade plan` share.
       DomainMapBodies: Dictionary<obj, IRExpr>
-      /// Callables currently being inlined (capturing callees), so a
-      /// recursive one refuses instead of expanding forever.
-      Inlining: HashSet<IRId>
       /// Callable id -> the module bindings it can read, transitively
       /// (computeModuleReads). Consulted at a call site -- everything the
       /// callee reads must already be published -- and at a function's entry,
@@ -1077,44 +1053,12 @@ and private Ctx =
       /// own name and never prints); main's calls admit that only while the
       /// binding is still unforced there.
       mutable DeferredModule: Dictionary<IRId, int>
-      /// The PRIVATE producer descriptors of the current function body (gap
-      /// G235 (b)): a private force stores the map for its READING STATEMENT
-      /// only -- the C++ lane re-forces a module map per reading statement
-      /// (genFuncBodyScoped) -- so each spine statement of the body restores
-      /// these producers (positionalStatement) and a later read re-evaluates
-      /// the current inputs.
-      PrivateDescriptors: Dictionary<IRId, ArrVal>
-      /// True while emitting an out-of-line function body (false in main).
-      mutable InFunction: bool
-      /// > 0 while an INLINED named function body is emitted in main (a
-      /// tuple-returning or capturing callee, withCalleeDecl): the C++ lane
-      /// CALLS that function, so a module deferred map its body forces is
-      /// forced privately per call and never prints (G75) -- not a main
-      /// force (gap G238)
-      mutable InlinedCallee: int
-      /// `c.Body` index where the current TOP-LEVEL statement of main began,
-      /// or -1 anywhere else. Forcing a deferred module binding is hoisted to
-      /// this point (see materializeExpr).
-      mutable StmtStart: int
-      /// main's array bindings as they stood when the current top-level
-      /// statement began. A forced binding is hoisted only if it is still
-      /// that same instance: one rebound earlier in this statement holds
-      /// registers the hoisted code would precede.
-      mutable StmtSlots: Dictionary<IRId, ArrVal>
-      /// The parameters of the kernel APPLICATIONS currently being emitted
-      /// (with multiplicity): a loop inside an application must not treat the
-      /// application's own live parameter as a dead one (gap G204).
-      LiveParams: Dictionary<IRId, int>
       /// The exact binding transitions a HOISTED force made (the forced id
       /// and every sharer it upgraded -> the pool value): the hoisted code
       /// runs ahead of the statement, so such a transition dominates and is
       /// unconditional -- the only rebinding a loop body or an if arm may
       /// make of a binding that existed before it (gap G204).
       HoistTransitions: Dictionary<IRId, ResizeArray<ArrVal>>
-      /// Bindings whose force was hoisted in the current statement: their
-      /// upgraded slots live in the hoisted prefix, so a later hoist may read
-      /// them.
-      HoistedIds: HashSet<IRId>
       /// VIEW PROVENANCE (gap G204): a row-view GEP register -> the pool
       /// register it points into (`rowView`). The kernel scope's escape test
       /// follows it to the root pool; a register absent here is its own root
@@ -1134,29 +1078,85 @@ and private Ctx =
       /// ArrVal each held at the build), in build order (ProducerOrder).
       ProducerDeps: Dictionary<IRId, IRExpr * (IRId * ArrVal) list>
       ProducerOrder: ResizeArray<IRId>
+      /// What the front end proved about this module, computed before the
+      /// first instruction (see the fact-layer note above).
+      Facts: ModuleFacts
+      /// ArrVal -> its tile-core candidacy, by REFERENCE (ConditionalWeakTable
+      /// keys on object identity and never keeps an ArrVal alive).
+      SyrkCandidates: System.Runtime.CompilerServices.ConditionalWeakTable<ArrVal, SyrkCandidate>
+      /// The antisym / simplex tile core's candidacies, attached the same way.
+      RowTileCandidates: System.Runtime.CompilerServices.ConditionalWeakTable<ArrVal, RowTileCandidate>
+      /// Sibling maps (Optimize.planSiblingMaps): per group, (committed, the stashed
+      /// members' (first centre, producer, pool), completed) for this emission.
+      Siblings: Dictionary<int, bool * (int64 * ArrVal * string) list * bool> }
+
+/// ONE function body's (or main's) emission state: replaced at every body (newFnFrame).
+and private FnFrame =
+    { /// Per-function: IR variable id -> (alloca register, type).
+      mutable Slots: Dictionary<IRId, string * Sc>
+      /// Per-function: IR variable id -> array value. Separate from `Slots`
+      /// because an array binding has no single scalar register: it is a
+      /// pointer plus a shape, or a closure.
+      mutable ArrSlots: Dictionary<IRId, ArrVal>
+      /// Per-function: parameter NAME -> slot, for the `IRParam` spelling of a
+      /// parameter reference (function bodies use `IRVar` of the param's
+      /// VarId, kernel-shaped bodies use `IRParam`; both reach the same slot).
+      mutable NameSlots: Dictionary<string, string * Sc>
+      mutable NameArrSlots: Dictionary<string, ArrVal>
+      /// Emitted group_keys bindings, by binding id (see GkVal).
+      GroupKeys: Dictionary<IRId, GkVal>
+      /// Bindings whose value is a flat tuple of scalars (fusion-join folds,
+      /// tuple-returning kernels). `IRTupleProj` reads these.
+      mutable TupleSlots: Dictionary<IRId, ValKind list>
+      /// The PRIVATE producer descriptors of the current function body (gap
+      /// G235 (b)): a private force stores the map for its READING STATEMENT
+      /// only -- the C++ lane re-forces a module map per reading statement
+      /// (genFuncBodyScoped) -- so each spine statement of the body restores
+      /// these producers (positionalStatement) and a later read re-evaluates
+      /// the current inputs.
+      PrivateDescriptors: Dictionary<IRId, ArrVal>
+      /// True while emitting an out-of-line function body (false in main).
+      mutable InFunction: bool
+      /// ENTRY-BLOCK allocas, spliced ahead of the body at assembly time. An
+      /// `alloca` inside a loop body would allocate once PER ITERATION (stack
+      /// is reclaimed at function return, not at block exit), so a nest over
+      /// a real extent would run the stack out; hoisting also keeps every
+      /// slot in the entry block, which is where mem2reg promotes them.
+      mutable Allocas: ResizeArray<string>
+      mutable Body: ResizeArray<string>
+      /// The span of the declaration being emitted -- the top-level binding
+      /// main is binding, or the function whose body is open. A runtime GUARD
+      /// panic with no expression span of its own (non-exhaustive match,
+      /// group-key range, empty reduce) is located here, exactly as the C++
+      /// lane's `CodeGenState.declPanicArgs` locates its twin, so the two
+      /// lanes print the same `  --> file:line`.
+      mutable DeclSpan: Blade.Ast.Span
+      /// The NAME of that declaration (the binding or function), the subject
+      /// of this lane's own `blade plan` records (the syrk tile, M6).
+      mutable DeclName: string }
+
+/// The statement being emitted (main's current top-level statement, or a body's
+/// positional statement): reset per statement by the code that starts one.
+and private CtxStatement =
+    { /// `c.Body` index where the current TOP-LEVEL statement of main began,
+      /// or -1 anywhere else. Forcing a deferred module binding is hoisted to
+      /// this point (see materializeExpr).
+      mutable StmtStart: int
+      /// main's array bindings as they stood when the current top-level
+      /// statement began. A forced binding is hoisted only if it is still
+      /// that same instance: one rebound earlier in this statement holds
+      /// registers the hoisted code would precede.
+      mutable StmtSlots: Dictionary<IRId, ArrVal>
+      /// Bindings whose force was hoisted in the current statement: their
+      /// upgraded slots live in the hoisted prefix, so a later hoist may read
+      /// them.
+      HoistedIds: HashSet<IRId>
       /// Set when a slot was re-pointed INLINE in the current statement (a
       /// whole-array rebind, a producer rebuilt after an inline force): a
       /// later force that can then not hoist is REFUSED rather than placed
       /// where its pool may not dominate its readers (gap G199, Codex
       /// round 3). Reset at every top-level statement.
       InlineRepointed: HashSet<IRId>
-      /// The EARLIER private operands of the fold being emitted (gap G243,
-      /// forcePrivateOperandInputs): a later private operand that reads one of
-      /// them reads its private value -- the C++ lane's `<fold>__in<id>`
-      /// temporary -- so the children walk never marks it forced under its
-      /// own name (it stays deferred and does not print).
-      PrivateOperandSkip: HashSet<IRId>
-      /// Set while a DEFERRED value is bound (its producer built, nothing
-      /// evaluated) or a stale producer is rebuilt: applyToArr then does not
-      /// force the captures of the map it builds (gap G199). Everywhere else
-      /// an apply being built is being EVALUATED, and evaluating a map forces
-      /// its deferred inputs and kernel captures first (the C++ lane's
-      /// genComputeBinding / deferredCaptureIds).
-      mutable BuildingDeferred: bool
-      /// refreshProducers is running: a force a rebuild reaches (a row
-      /// operand materialized by applyToArr) does not re-enter it; the
-      /// running fixpoint picks up whatever that force re-pointed.
-      mutable RefreshBusy: bool
       /// The SPINE of the current statement, by reference: main's top-level
       /// statement value, or a function's body, then every `let` of a chain,
       /// each let's value, every element of a sequence and the tail --
@@ -1200,21 +1200,59 @@ and private Ctx =
       /// (no whole-chain pre-pass), so its forces start at the tuple, after
       /// the chain's lets (tuples/043).
       mutable TupleTail: obj
+      /// MEMBERSHIP HOISTING (Optimize.planMembershipHoist): set binding id
+      /// -> the entry-block slot of the search structure `emitMain` built
+      /// for the host statement being emitted. Live ONLY while that host's
+      /// statement is emitted in main (removed at its free), so a probe
+      /// anywhere else -- another statement, an out-of-line function --
+      /// takes the linear scan.
+      MemberTables: Dictionary<IRId, string> }
+
+/// Dynamically scoped emission state: pushed and popped, or set and restored,
+/// around a sub-emission.
+and private CtxScope =
+    { /// Open pool-tracking scopes, innermost last (a function body, or one
+      /// IRForRange trip). While any scope is open, `allocPool` records each
+      /// pool into the innermost one, and the scope's exit frees what was
+      /// recorded -- the arena model's repair for allocations in REPEATED
+      /// contexts (section 0.7/0.8 of the plan). Empty at module scope, where
+      /// a pool is allocated once per program and the arena is already sound.
+      PoolScopes: ResizeArray<PoolScope>
+      /// Callables currently being inlined (capturing callees), so a
+      /// recursive one refuses instead of expanding forever.
+      Inlining: HashSet<IRId>
+      /// > 0 while an INLINED named function body is emitted in main (a
+      /// tuple-returning or capturing callee, withCalleeDecl): the C++ lane
+      /// CALLS that function, so a module deferred map its body forces is
+      /// forced privately per call and never prints (G75) -- not a main
+      /// force (gap G238)
+      mutable InlinedCallee: int
+      /// The parameters of the kernel APPLICATIONS currently being emitted
+      /// (with multiplicity): a loop inside an application must not treat the
+      /// application's own live parameter as a dead one (gap G204).
+      LiveParams: Dictionary<IRId, int>
+      /// The EARLIER private operands of the fold being emitted (gap G243,
+      /// forcePrivateOperandInputs): a later private operand that reads one of
+      /// them reads its private value -- the C++ lane's `<fold>__in<id>`
+      /// temporary -- so the children walk never marks it forced under its
+      /// own name (it stays deferred and does not print).
+      PrivateOperandSkip: HashSet<IRId>
+      /// Set while a DEFERRED value is bound (its producer built, nothing
+      /// evaluated) or a stale producer is rebuilt: applyToArr then does not
+      /// force the captures of the map it builds (gap G199). Everywhere else
+      /// an apply being built is being EVALUATED, and evaluating a map forces
+      /// its deferred inputs and kernel captures first (the C++ lane's
+      /// genComputeBinding / deferredCaptureIds).
+      mutable BuildingDeferred: bool
+      /// refreshProducers is running: a force a rebuild reaches (a row
+      /// operand materialized by applyToArr) does not re-enter it; the
+      /// running fixpoint picks up whatever that force re-pointed.
+      mutable RefreshBusy: bool
       /// Open IRForRange loops, innermost on top: the exit label an IRBreakIf
       /// branches to (minted by the FIRST break, "" until then), and the
       /// PoolScopes depth BEFORE the loop's trip scope (the scopes a break
       /// must free).
       BreakTargets: Stack<string ref * int>
-      /// ENTRY-BLOCK allocas, spliced ahead of the body at assembly time. An
-      /// `alloca` inside a loop body would allocate once PER ITERATION (stack
-      /// is reclaimed at function return, not at block exit), so a nest over
-      /// a real extent would run the stack out; hoisting also keeps every
-      /// slot in the entry block, which is where mem2reg promotes them.
-      mutable Allocas: ResizeArray<string>
-      mutable Body: ResizeArray<string>
-      /// What the front end proved about this module, computed before the
-      /// first instruction (see the fact-layer note above).
-      Facts: ModuleFacts
       /// Open ONLY while emitting a licensed fold's combine. Float arithmetic
       /// born inside this scope carries `reassoc nsz`; everything else stays
       /// order-preserving. Scoped rather than global because the same kernel
@@ -1230,27 +1268,17 @@ and private Ctx =
       /// iteration's index registers, and the cell value evaluated ONCE at
       /// the top of that iteration; `readCell` answers a read of the same
       /// closure at the same registers from here. Empty everywhere else.
-      mutable CellShares: (obj * string list * Val) list
-      /// The span of the declaration being emitted -- the top-level binding
-      /// main is binding, or the function whose body is open. A runtime GUARD
-      /// panic with no expression span of its own (non-exhaustive match,
-      /// group-key range, empty reduce) is located here, exactly as the C++
-      /// lane's `CodeGenState.declPanicArgs` locates its twin, so the two
-      /// lanes print the same `  --> file:line`.
-      mutable DeclSpan: Blade.Ast.Span
-      /// The NAME of that declaration (the binding or function), the subject
-      /// of this lane's own `blade plan` records (the syrk tile, M6).
-      mutable DeclName: string
-      /// Attribute groups actually referenced, so the module's tail lists the
-      /// ones it uses and no others.
-      UsedAttrGroups: SortedSet<int>
-      /// MEMBERSHIP HOISTING (Optimize.planMembershipHoist): set binding id
-      /// -> the entry-block slot of the search structure `emitMain` built
-      /// for the host statement being emitted. Live ONLY while that host's
-      /// statement is emitted in main (removed at its free), so a probe
-      /// anywhere else -- another statement, an out-of-line function --
-      /// takes the linear scan.
-      MemberTables: Dictionary<IRId, string> }
+      mutable CellShares: (obj * string list * Val) list }
+
+/// THE EMITTER'S STATE, by lifetime (the five records above). newCtx is its one
+/// construction; `Fn` is replaced per function body (newFnFrame), the rest live
+/// for the module.
+and private Ctx =
+    { Out: CtxOut
+      Mod: CtxModule
+      mutable Fn: FnFrame
+      Stmt: CtxStatement
+      Scope: CtxScope }
 
 /// A deferred value the TILE CORE may materialize (M6): a same-array `comm`
 /// row contraction `method_for(X, X) <@> lambda(a, b) where comm(a, b) ->
@@ -1259,7 +1287,7 @@ and private Ctx =
 /// to the EXACT ArrVal `applyToArr` returned (reference identity, below), so
 /// any view, re-shape or re-wrap of it -- a `{ a with ... }` copy is a new
 /// object -- loses the attachment and takes the ordinary nest.
-type private SyrkCandidate =
+and private SyrkCandidate =
     { /// The contracted operand X (dense p x k, Float64), as emitted once.
       Operand: ArrVal
       P: int64
@@ -1267,16 +1295,11 @@ type private SyrkCandidate =
       /// The kernel's scalar tail, applied to the finished sums.
       Scale: Blade.LinAlgPatterns.NestScale option }
 
-/// ArrVal -> its tile-core candidacy, by REFERENCE (ConditionalWeakTable
-/// keys on object identity and never keeps an ArrVal alive).
-let private syrkCandidates =
-    System.Runtime.CompilerServices.ConditionalWeakTable<ArrVal, SyrkCandidate>()
-
 /// A deferred value the antisym or simplex TILE CORE may materialize (M7 /
 /// M8): the C++ lane's `LinAlgPatterns.(|RowContraction|_|)` matched this
 /// nest's shared loop description (the same matcher, so the lanes cannot
 /// disagree about the shape). Attached by reference identity, as above.
-type private RowTileCandidate =
+and private RowTileCandidate =
     { /// The one input array: Z (p x c x n) for the pair, X (p x n) for the simplex.
       Operand: ArrVal
       Shape: Blade.LinAlgPatterns.RowContractionShape
@@ -1287,86 +1310,96 @@ type private RowTileCandidate =
       N: int64
       Scale: Blade.LinAlgPatterns.NestScale option }
 
-let private rowTileCandidates =
-    System.Runtime.CompilerServices.ConditionalWeakTable<ArrVal, RowTileCandidate>()
-
-let private newCtx (callables: Map<IRId, IRCallable>) (facts: ModuleFacts) =
-    { Globals = ResizeArray()
-      PoolScopes = ResizeArray()
-      AnyFrees = false
-      StringPool = Dictionary()
-      CoordTables = Dictionary()
-      Externs = SortedSet(StringComparer.Ordinal)
-      Funcs = ResizeArray()
-      Callables = callables
-      Emitted = Dictionary()
-      Pending = Queue()
-      Counter = 0
-      Facts = facts
-      FoldFmf = false
-      FoldOperandWrites = false
-      CellShares = []
-      DeclSpan = Blade.Ast.noSpan
-      DeclName = ""
-      UsedAttrGroups = SortedSet()
+/// A fresh function-body frame: main's (`inFunction` false) or an out-of-line
+/// function's. Replaces the per-body resets emitMain and emitFunctionBody made
+/// field by field.
+let private newFnFrame (inFunction: bool) : FnFrame =
+    { Body = ResizeArray()
+      Allocas = ResizeArray()
       Slots = Dictionary()
       ArrSlots = Dictionary()
       NameSlots = Dictionary()
       NameArrSlots = Dictionary()
-      LoopObjs = HashSet()
-      GroupKeys = Dictionary()
       TupleSlots = Dictionary()
-      Forced = HashSet()
-      BindingValues = Map.empty
-      DeferredLetValues = Dictionary()
-      DomainMapBodies = Dictionary(HashIdentity.Reference)
-      Inlining = HashSet()
-      ModuleReads = Dictionary()
-      PublishWanted = HashSet()
-      Published = Dictionary()
-      ModuleNames = Map.empty
-      DeferredModule = Dictionary()
-      PrivateDescriptors = Dictionary()
-      InFunction = false
-      InlinedCallee = 0
-      StmtStart = -1
-      StmtSlots = Dictionary()
-      LiveParams = Dictionary()
-      HoistTransitions = Dictionary()
-      HoistedIds = HashSet()
-      ViewBase = Dictionary()
-      ProducerDeps = Dictionary()
-      ProducerOrder = ResizeArray()
-      RefreshBusy = false
-      InlineRepointed = HashSet()
-      PrivateOperandSkip = HashSet()
-      BuildingDeferred = false
-      Spine = HashSet(HashIdentity.Reference)
-      SpineCallArgs = HashSet(HashIdentity.Reference)
-      SpineNode = null
-      SpinePositional = false
-      StmtPositionalReads = HashSet()
-      StmtForceOrder = []
-      TupleRoots = HashSet(HashIdentity.Reference)
-      TupleTail = null
-      BreakTargets = Stack()
-      Allocas = ResizeArray()
-      Body = ResizeArray()
-      MemberTables = Dictionary() }
+      GroupKeys = Dictionary()
+      InFunction = inFunction
+      DeclSpan = Blade.Ast.noSpan
+      DeclName = ""
+      PrivateDescriptors = Dictionary() }
 
-let private nextN (c: Ctx) = c.Counter <- c.Counter + 1; c.Counter
+let private newCtx (callables: Map<IRId, IRCallable>) (facts: ModuleFacts) =
+    { Out =
+          { Globals = ResizeArray()
+            AnyFrees = false
+            StringPool = Dictionary()
+            CoordTables = Dictionary()
+            Externs = SortedSet(StringComparer.Ordinal)
+            Funcs = ResizeArray()
+            Counter = 0
+            UsedAttrGroups = SortedSet() }
+      Mod =
+          { Callables = callables
+            Emitted = Dictionary()
+            Pending = Queue()
+            Facts = facts
+            LoopObjs = HashSet()
+            Forced = HashSet()
+            BindingValues = Map.empty
+            DeferredLetValues = Dictionary()
+            DomainMapBodies = Dictionary(HashIdentity.Reference)
+            ModuleReads = Dictionary()
+            PublishWanted = HashSet()
+            Published = Dictionary()
+            ModuleNames = Map.empty
+            DeferredModule = Dictionary()
+            HoistTransitions = Dictionary()
+            ViewBase = Dictionary()
+            ProducerDeps = Dictionary()
+            ProducerOrder = ResizeArray()
+            SyrkCandidates = System.Runtime.CompilerServices.ConditionalWeakTable()
+            RowTileCandidates = System.Runtime.CompilerServices.ConditionalWeakTable()
+            Siblings = Dictionary() }
+      Fn = newFnFrame false
+      Stmt =
+          { StmtStart = -1
+            StmtSlots = Dictionary()
+            HoistedIds = HashSet()
+            InlineRepointed = HashSet()
+            Spine = HashSet(HashIdentity.Reference)
+            SpineCallArgs = HashSet(HashIdentity.Reference)
+            SpineNode = null
+            SpinePositional = false
+            StmtPositionalReads = HashSet()
+            StmtForceOrder = []
+            TupleRoots = HashSet(HashIdentity.Reference)
+            TupleTail = null
+            MemberTables = Dictionary() }
+      Scope =
+          { PoolScopes = ResizeArray()
+            FoldFmf = false
+            FoldOperandWrites = false
+            CellShares = []
+            Inlining = HashSet()
+            InlinedCallee = 0
+            LiveParams = Dictionary()
+            RefreshBusy = false
+            PrivateOperandSkip = HashSet()
+            BuildingDeferred = false
+            BreakTargets = Stack() } }
+
+let private nextN (c: Ctx) = c.Out.Counter <- c.Out.Counter + 1; c.Out.Counter
 let private freshReg (c: Ctx) = sprintf "%%r%d" (nextN c)
 let private freshLbl (c: Ctx) (tag: string) = $"{tag}{nextN c}"
-let private ln (c: Ctx) (s: string) = c.Body.Add("  " + s)
-let private lbl (c: Ctx) (l: string) = c.Body.Add(l + ":")
-let private need (c: Ctx) (decl: string) = c.Externs.Add decl |> ignore
+let private ln (c: Ctx) (s: string) = c.Fn.Body.Add("  " + s)
+let private lbl (c: Ctx) (l: string) = c.Fn.Body.Add(l + ":")
+let private need (c: Ctx) (decl: string) = c.Out.Externs.Add decl |> ignore
 
 /// Claim an attribute group and render its `#N` reference (empty when function
 /// attributes are switched off).
 let private attrRef (c: Ctx) (g: int) : string =
     if not (factEnabled factFnAttrs) then ""
     else
-        c.UsedAttrGroups.Add g |> ignore
+        c.Out.UsedAttrGroups.Add g |> ignore
         $" #{g}"
 
 /// The uniform parameter decoration (` noundef`), or nothing when parameter
@@ -1399,7 +1432,7 @@ let private fmfFor (c: Ctx) (ty: Sc) : string =
     if not (isFloatSc ty) || not (factEnabled factFmf) then ""
     else
         let parts =
-            [ if c.FoldFmf then
+            [ if c.Scope.FoldFmf then
                   yield "reassoc"
                   yield "nsz"
               if contractLicensed () then yield "contract" ]
@@ -1414,7 +1447,7 @@ let private fmfFor (c: Ctx) (ty: Sc) : string =
 /// drift that is really a policy split.
 let private foldFmfLicensed (c: Ctx) (cl: IRCallable) : bool =
     Blade.CodeGenState.fpReassocEnabled () && Blade.CodeGenExprSupport.foldReorderLicensed cl
-    && not c.FoldOperandWrites
+    && not c.Scope.FoldOperandWrites
 
 /// May FMF DECORATE the kernel application? Only when that application IS the
 /// combining instruction -- a recognized builtin op, where `applyKernel` emits
@@ -1435,9 +1468,9 @@ let private foldFmfDecorable (c: Ctx) (cl: IRCallable) : bool =
 let private withFoldFmf (c: Ctx) (licensed: bool) (f: unit -> 'a) : 'a =
     if not licensed then f ()
     else
-        let saved = c.FoldFmf
-        c.FoldFmf <- true
-        try f () finally c.FoldFmf <- saved
+        let saved = c.Scope.FoldFmf
+        c.Scope.FoldFmf <- true
+        try f () finally c.Scope.FoldFmf <- saved
 
 // ---------------------------------------------------------------------------
 // The shim's C ABI
@@ -1551,7 +1584,7 @@ let private needShim (c: Ctx) (name: string) : unit =
 /// here; see `Ctx.Allocas` for why none may be emitted in place.
 let private allocaOf (c: Ctx) (llType: string) : string =
     let reg = freshReg c
-    c.Allocas.Add($"  {reg} = alloca {llType}")
+    c.Fn.Allocas.Add($"  {reg} = alloca {llType}")
     reg
 
 // ---------------------------------------------------------------------------
@@ -1562,12 +1595,12 @@ let private allocaOf (c: Ctx) (llType: string) : string =
 /// hands out while this scope is innermost gets a tracking slot; the matching
 /// `popPoolScope` frees what the slots still hold.
 let private pushPoolScopeKind (c: Ctx) (isKernel: bool) : unit =
-    c.PoolScopes.Add { At = c.Body.Count
-                       Pools = ResizeArray()
-                       InlineId = None
-                       KnownIds = HashSet(c.ArrSlots.Keys)
-                       IsKernel = isKernel
-                       OwnedIds = HashSet() }
+    c.Scope.PoolScopes.Add { At = c.Fn.Body.Count
+                             Pools = ResizeArray()
+                             InlineId = None
+                             KnownIds = HashSet(c.Fn.ArrSlots.Keys)
+                             IsKernel = isKernel
+                             OwnedIds = HashSet() }
 
 let private pushPoolScope (c: Ctx) : unit = pushPoolScopeKind c false
 
@@ -1593,7 +1626,7 @@ let private viewRoot (c: Ctx) (reg: string) : string =
     let mutable r = reg
     let mutable go = true
     while go do
-        match c.ViewBase.TryGetValue r with
+        match c.Mod.ViewBase.TryGetValue r with
         | true, b -> r <- b
         | _ -> go <- false
     r
@@ -1606,9 +1639,9 @@ let private keepPool (c: Ctx) (id: IRId) (poolReg: string) : unit =
     // YOUNGER than the owner are touched -- a hand-off only ever LENGTHENS a
     // pool's lifetime, never moves an older scope's pool into a younger one.
     let ownerIdx =
-        c.PoolScopes.FindLastIndex(fun s -> not (s.KnownIds.Contains id) || s.OwnedIds.Contains id)
-    let owner = if ownerIdx >= 0 then Some c.PoolScopes.[ownerIdx] else None
-    for scope in List.ofSeq (Seq.skip (ownerIdx + 1) c.PoolScopes) do
+        c.Scope.PoolScopes.FindLastIndex(fun s -> not (s.KnownIds.Contains id) || s.OwnedIds.Contains id)
+    let owner = if ownerIdx >= 0 then Some c.Scope.PoolScopes.[ownerIdx] else None
+    for scope in List.ofSeq (Seq.skip (ownerIdx + 1) c.Scope.PoolScopes) do
         if scope.KnownIds.Contains id then
             for (p, slot) in List.ofSeq scope.Pools do
                 if p = poolReg then
@@ -1627,15 +1660,15 @@ let private keepPool (c: Ctx) (id: IRId) (poolReg: string) : unit =
 let private positionalStatement (c: Ctx) : unit =
     // a function body's private module maps are forced per READING STATEMENT
     // (G235 (b), the C++ re-force): a new statement reads the producers again
-    if c.InFunction then
-        for KeyValue (id, desc) in List.ofSeq c.PrivateDescriptors do
-            match c.ArrSlots.TryGetValue id with
-            | true, now when not (obj.ReferenceEquals(now, desc)) -> c.ArrSlots.[id] <- desc
+    if c.Fn.InFunction then
+        for KeyValue (id, desc) in List.ofSeq c.Fn.PrivateDescriptors do
+            match c.Fn.ArrSlots.TryGetValue id with
+            | true, now when not (obj.ReferenceEquals(now, desc)) -> c.Fn.ArrSlots.[id] <- desc
             | _ -> ()
-    c.StmtStart <- c.Body.Count
-    c.StmtSlots <- Dictionary(c.ArrSlots)
-    c.HoistedIds.Clear()
-    c.SpineNode <- null
+    c.Stmt.StmtStart <- c.Fn.Body.Count
+    c.Stmt.StmtSlots <- Dictionary(c.Fn.ArrSlots)
+    c.Stmt.HoistedIds.Clear()
+    c.Stmt.SpineNode <- null
 
 /// The C++ lane's collectDeferredPositionalReads (CodeGenFusion.fs), the SAME
 /// WALK SHAPE line for line, over this lane's deferred state: the bases of
@@ -1712,16 +1745,16 @@ let private collectPositionalReadsLl (isDeferred: IRId -> bool) (isWrapper: IREx
 /// and only the statement's ROOT call takes the ordered path (the C++ lane's
 /// genOrderedCallBinding, a binding whose root is the call).
 let private setSpine (c: Ctx) (root: IRExpr option) (inFunction: bool) : unit =
-    c.SpineNode <- null
-    c.SpinePositional <- inFunction
-    c.Spine <- HashSet(HashIdentity.Reference)
-    c.SpineCallArgs <- HashSet(HashIdentity.Reference)
+    c.Stmt.SpineNode <- null
+    c.Stmt.SpinePositional <- inFunction
+    c.Stmt.Spine <- HashSet(HashIdentity.Reference)
+    c.Stmt.SpineCallArgs <- HashSet(HashIdentity.Reference)
     let addCall (e: IRExpr) =
         match e with
-        | IRApp (_, args, _) -> c.SpineCallArgs.Add(box args) |> ignore
+        | IRApp (_, args, _) -> c.Stmt.SpineCallArgs.Add(box args) |> ignore
         | _ -> ()
     let addNode (e: IRExpr) =
-        c.Spine.Add(box e) |> ignore
+        c.Stmt.Spine.Add(box e) |> ignore
         if inFunction then addCall e
     let rec go (e: IRExpr) =
         addNode e
@@ -1729,10 +1762,10 @@ let private setSpine (c: Ctx) (root: IRExpr option) (inFunction: bool) : unit =
         | IRLet (_, v, body) -> addNode v; go body
         | IRSequence xs -> xs |> List.iter go
         | _ -> ()
-    c.StmtPositionalReads <- HashSet()
-    c.StmtForceOrder <- []
-    c.TupleRoots <- HashSet(HashIdentity.Reference)
-    c.TupleTail <- null
+    c.Stmt.StmtPositionalReads <- HashSet()
+    c.Stmt.StmtForceOrder <- []
+    c.Stmt.TupleRoots <- HashSet(HashIdentity.Reference)
+    c.Stmt.TupleTail <- null
     match root with
     | Some r ->
         go r
@@ -1742,14 +1775,14 @@ let private setSpine (c: Ctx) (root: IRExpr option) (inFunction: bool) : unit =
             // chain ending in a TUPLE pre-passes its lets' values only, the
             // tuple's reads are its own; any other statement, the whole value)
             let isDeferred (id: IRId) =
-                match c.ArrSlots.TryGetValue id with
+                match c.Fn.ArrSlots.TryGetValue id with
                 | true, { Src = APool _ } -> false
                 | true, _ -> true
                 | _ -> false
             let rec isWrapper (e: IRExpr) =
                 match e with
                 | IRVar (id, _) when isDeferred id ->
-                    (match Map.tryFind id c.BindingValues with
+                    (match Map.tryFind id c.Mod.BindingValues with
                      | Some (IRChoice _ | IRFallback _) -> true
                      | Some (IRVar _ as inner) -> isWrapper inner
                      | _ -> false)
@@ -1766,16 +1799,16 @@ let private setSpine (c: Ctx) (root: IRExpr option) (inFunction: bool) : unit =
                      | _ -> collectPositionalReadsLl isDeferred isWrapper r)
                 | _ -> collectPositionalReadsLl isDeferred isWrapper r
             let seen = HashSet<IRId>()
-            c.StmtForceOrder <-
+            c.Stmt.StmtForceOrder <-
                 order |> List.filter (fun x -> match x with IRVar (id, _) -> seen.Add id | _ -> false)
-            for x in c.StmtForceOrder do
-                match x with IRVar (id, _) -> c.StmtPositionalReads.Add id |> ignore | _ -> ()
+            for x in c.Stmt.StmtForceOrder do
+                match x with IRVar (id, _) -> c.Stmt.StmtPositionalReads.Add id |> ignore | _ -> ()
             let rec tail (e: IRExpr) = match e with IRLet (_, _, body) -> tail body | e -> e
-            (match r with IRTuple _ -> c.TupleRoots.Add(box r) |> ignore | _ -> ())
+            (match r with IRTuple _ -> c.Stmt.TupleRoots.Add(box r) |> ignore | _ -> ())
             (match r, tail r with
              | IRLet _, (IRTuple _ as t) ->
-                 c.TupleRoots.Add(box t) |> ignore
-                 c.TupleTail <- box t
+                 c.Stmt.TupleRoots.Add(box t) |> ignore
+                 c.Stmt.TupleTail <- box t
              | _ -> ())
     | None -> ()
 
@@ -1785,9 +1818,9 @@ let private setSpine (c: Ctx) (root: IRExpr option) (inFunction: bool) : unit =
 /// anything there) -- records it as Ctx.SpineNode and, on a function body's
 /// spine, starts a positional statement at it.
 let private spineStatement (c: Ctx) (e: IRExpr) : bool =
-    if c.Spine.Count > 0 && c.StmtStart >= 0 && c.Spine.Remove(box e) then
-        if c.SpinePositional then positionalStatement c
-        c.SpineNode <- box e
+    if c.Stmt.Spine.Count > 0 && c.Stmt.StmtStart >= 0 && c.Stmt.Spine.Remove(box e) then
+        if c.Stmt.SpinePositional then positionalStatement c
+        c.Stmt.SpineNode <- box e
         true
     else false
 
@@ -1798,11 +1831,11 @@ let private spineStatement (c: Ctx) (e: IRExpr) : bool =
 let private isBareDeferredCallArg (c: Ctx) (a: IRExpr) : bool =
     match a with
     | IRVar (id, ty) when (match Blade.IR.stripUnits ty with ArrayElem _ -> true | _ -> false) ->
-        (match c.ArrSlots.TryGetValue id with
+        (match c.Fn.ArrSlots.TryGetValue id with
          | true, { Src = APool _ } -> false
          | true, _ -> true
          | _ ->
-             match Map.tryFind id c.BindingValues with
+             match Map.tryFind id c.Mod.BindingValues with
              | Some v -> not (match v with IRCompute _ | IRArrayLit _ -> true | _ -> false)
              | None -> false)
     | _ -> false
@@ -1845,28 +1878,28 @@ let private bareComputeHazard (c: Ctx) (args: IRExpr list) : bool =
 /// slot); emitMain asks it too, at the statement's start, for main's root.
 let private callArgsNeedOrder (c: Ctx) (args: IRExpr list) : bool =
     bareComputeHazard c args
-    || (not c.InFunction
+    || (not c.Fn.InFunction
         && (let deferredId (id: IRId) =
-                match c.ArrSlots.TryGetValue id with
+                match c.Fn.ArrSlots.TryGetValue id with
                 | true, { Src = APool _ } -> false
                 | true, _ -> true
                 | _ -> false
             let deferredTuple (id: IRId) =
-                match c.TupleSlots.TryGetValue id with
+                match c.Fn.TupleSlots.TryGetValue id with
                 | true, parts ->
                     not parts.IsEmpty && parts |> List.forall (function VArray { Src = (AVirt _ | AVirtFlat _) } -> true | _ -> false)
                 | _ -> false
             let rec isWrapper (e: IRExpr) =
                 match e with
                 | IRVar (id, _) when deferredId id ->
-                    (match Map.tryFind id c.BindingValues with
+                    (match Map.tryFind id c.Mod.BindingValues with
                      | Some (IRChoice _ | IRFallback _) -> true
                      | Some (IRVar _ as inner) -> isWrapper inner
                      | _ -> false)
                 | _ -> false
             let dv : Blade.IRLift.DeferredView =
                 { IsDeferred = (fun id -> deferredId id || deferredTuple id)
-                  ValueOf = (fun id -> Map.tryFind id c.BindingValues)
+                  ValueOf = (fun id -> Map.tryFind id c.Mod.BindingValues)
                   TypeOfExpr = typeOf }
             let cppOrders =
                 args |> List.exists (function IRCompute _ -> true | _ -> false)
@@ -1883,15 +1916,15 @@ let private callArgsNeedOrder (c: Ctx) (args: IRExpr list) : bool =
 /// resets are inserted where the scope opened. Without `emitFrees` the
 /// records are simply dropped -- today's arena.
 let private popPoolScope (c: Ctx) (keepReg: string option) (emitFrees: bool) : unit =
-    let scope = c.PoolScopes.[c.PoolScopes.Count - 1]
-    c.PoolScopes.RemoveAt(c.PoolScopes.Count - 1)
+    let scope = c.Scope.PoolScopes.[c.Scope.PoolScopes.Count - 1]
+    c.Scope.PoolScopes.RemoveAt(c.Scope.PoolScopes.Count - 1)
     let freed = scope.Pools |> Seq.filter (fun (p, _) -> Some p <> keepReg) |> Seq.toList
     if emitFrees && not (List.isEmpty freed) then
-        c.AnyFrees <- true
+        c.Out.AnyFrees <- true
         needShim c "blade_free"
         let resets =
             freed |> List.map (fun (_, slot) -> $"  store ptr null, ptr {slot}")
-        c.Body.InsertRange(scope.At, resets)
+        c.Fn.Body.InsertRange(scope.At, resets)
         for (_, slot) in freed do
             let p = freshReg c
             ln c ($"{p} = load ptr, ptr {slot}")
@@ -1918,11 +1951,11 @@ let private zeroOf = function
 /// Intern a string as a private constant and return its symbol. `ptr` is the
 /// symbol itself under opaque pointers -- no getelementptr needed.
 let private stringGlobal (c: Ctx) (s: string) : string =
-    match c.StringPool.TryGetValue s with
+    match c.Out.StringPool.TryGetValue s with
     | true, g -> g
     | _ ->
         let bytes = Encoding.UTF8.GetBytes s
-        let name = $"@.blade.str.{c.StringPool.Count}"
+        let name = $"@.blade.str.{c.Out.StringPool.Count}"
         let sb = StringBuilder()
         for b in bytes do
             // `\` and `"` would end the token; anything outside printable
@@ -1930,8 +1963,8 @@ let private stringGlobal (c: Ctx) (s: string) : string =
             if b >= 0x20uy && b < 0x7Fuy && b <> 0x22uy && b <> 0x5Cuy then sb.Append(char b) |> ignore
             else sb.AppendFormat("\\{0:X2}", b) |> ignore
         sb.Append("\\00") |> ignore
-        c.Globals.Add($"{name} = private unnamed_addr constant [{bytes.Length + 1} x i8] c\"{(sb.ToString())}\"")
-        c.StringPool.[s] <- name
+        c.Out.Globals.Add($"{name} = private unnamed_addr constant [{bytes.Length + 1} x i8] c\"{(sb.ToString())}\"")
+        c.Out.StringPool.[s] <- name
         name
 
 // ---------------------------------------------------------------------------
@@ -1961,7 +1994,7 @@ let private framePushMark = ";__BLADE_FRAME_PUSH__ "
 let private framePopMark = ";__BLADE_FRAME_POP__"
 
 /// Open a frame named `name` (an IRCallable.SourceName) at the body position.
-let private framePush (c: Ctx) (name: string) = c.Body.Add(framePushMark + name)
+let private framePush (c: Ctx) (name: string) = c.Fn.Body.Add(framePushMark + name)
 
 /// The name a NO-FRAME push carries: resolveFrames never emits it (nor its
 /// pop). Not a Blade name (it starts with a NUL).
@@ -1977,7 +2010,7 @@ let private framePushFor (c: Ctx) (cl: IRCallable) =
 /// Close the innermost open frame. Every push is matched by exactly one pop
 /// on the body's fall-through path; a panic leaves through `exit` and never
 /// pops.
-let private framePop (c: Ctx) = c.Body.Add framePopMark
+let private framePop (c: Ctx) = c.Fn.Body.Add framePopMark
 
 /// LLVM identifiers take [A-Za-z0-9_$.-]; Blade names are already tame but a
 /// module-qualified or generated name is not guaranteed to be.
@@ -2215,20 +2248,20 @@ let private raggedArrShape (t: IRType) : (Sc * int64) option =
 /// of the statement, unconditionally) and a callable parameter that is not
 /// live in an enclosing application (dead once its application ends).
 let private withStableArrays<'T> (c: Ctx) (what: string) (body: unit -> 'T) : 'T =
-    let before = [ for KeyValue (id, a) in c.ArrSlots -> (id, a) ]
-    let liveAtEntry = HashSet<IRId>(c.LiveParams.Keys)
+    let before = [ for KeyValue (id, a) in c.Fn.ArrSlots -> (id, a) ]
+    let liveAtEntry = HashSet<IRId>(c.Scope.LiveParams.Keys)
     let r = body ()
     for (id, a) in before do
-        match c.ArrSlots.TryGetValue id with
+        match c.Fn.ArrSlots.TryGetValue id with
         | true, now when obj.ReferenceEquals(now, a) -> ()
         | true, now ->
             let hoisted =
-                match c.HoistTransitions.TryGetValue id with
+                match c.Mod.HoistTransitions.TryGetValue id with
                 | true, vs -> vs |> Seq.exists (fun v -> obj.ReferenceEquals(v, now))
                 | _ -> false
             let deadParam =
                 not (liveAtEntry.Contains id)
-                && (c.Callables.Values |> Seq.exists (fun cl -> cl.Params |> List.exists (fun p -> p.VarId = id)))
+                && (c.Mod.Callables.Values |> Seq.exists (fun cl -> cl.Params |> List.exists (fun p -> p.VarId = id)))
             if not (hoisted || deadParam) then
                 refuse ($"an array binding (ir id {id}) rebound inside {what} -- the register born there would not dominate the code after it, and a path that does not run the rebinding must leave the binding as it was (gap G204)")
         | _ -> ()
@@ -2329,7 +2362,7 @@ let private tryLitI64 (s: string) : int64 option =
 let private raggedTableGlobal (c: Ctx) (offsets: int64[]) : string =
     let name = $"@.blade.roff.{nextN c}"
     let body = offsets |> Array.map (sprintf "i64 %d") |> String.concat ", "
-    c.Globals.Add($"{name} = private unnamed_addr constant [{offsets.Length} x i64] [{body}], align 64")
+    c.Out.Globals.Add($"{name} = private unnamed_addr constant [{offsets.Length} x i64] [{body}], align 64")
     name
 
 /// offsets[i] as an operand: folded to a literal when the table and the index
@@ -2654,7 +2687,7 @@ let private gepCell (c: Ctx) (elem: Sc) (basePtr: string) (off: string) : string
 /// G204: the kernel scope follows a view to the pool it points into).
 let private viewOf (c: Ctx) (elem: Sc) (basePtr: string) (off: string) : string =
     let v = gepCell c elem basePtr off
-    c.ViewBase.[v] <- basePtr
+    c.Mod.ViewBase.[v] <- basePtr
     v
 
 let private loadCell (c: Ctx) (elem: Sc) (ptr: string) : Val =
@@ -2674,18 +2707,6 @@ let private storeCell (c: Ctx) (elem: Sc) (ptr: string) (v: Val) : unit =
         ln c ($"{w} = zext i1 {v.Reg} to i8")
         ln c ($"store i8 {w}, ptr {ptr}")
     | _ -> ln c ($"store {(poolTy elem)} {v.Reg}, ptr {ptr}")
-
-/// Sibling maps (Optimize.planSiblingMaps): per group, (committed, the stashed
-/// members' (first centre, producer, pool), completed) for this emission.
-let private siblingLlvmStorage =
-    System.Threading.AsyncLocal<System.Collections.Generic.Dictionary<int, bool * (int64 * ArrVal * string) list * bool>>()
-let private siblingLlvmCell () : System.Collections.Generic.Dictionary<int, bool * (int64 * ArrVal * string) list * bool> =
-    let v = siblingLlvmStorage.Value
-    if isNull (box v) then
-        let fresh = System.Collections.Generic.Dictionary<int, bool * (int64 * ArrVal * string) list * bool>()
-        siblingLlvmStorage.Value <- fresh
-        fresh
-    else v
 
 /// An UNINITIALIZED pool of `n` cells -- `n` an OPERAND, so a runtime-sized
 /// ragged pool and a literal-sized dense one are the same call.
@@ -2709,10 +2730,10 @@ let private allocPool (c: Ctx) (elem: Sc) (n: string) : string =
     // Inside a tracking scope (a function body, an IRForRange trip), record
     // the pool so the scope's exit can free it -- through a slot, so a pool
     // allocated on one branch frees without a dominance argument.
-    if c.PoolScopes.Count > 0 then
+    if c.Scope.PoolScopes.Count > 0 then
         let slot = allocaOf c "ptr"
         ln c ($"store ptr {p}, ptr {slot}")
-        c.PoolScopes.[c.PoolScopes.Count - 1].Pools.Add(p, slot)
+        c.Scope.PoolScopes.[c.Scope.PoolScopes.Count - 1].Pools.Add(p, slot)
     p
 
 /// Read one cell, at STORAGE coordinates. A pool read is a GEP + load; a
@@ -2725,7 +2746,7 @@ let private readCell (c: Ctx) (a: ArrVal) (idxs: Val list) : Val =
         // A join's shared leaf, already evaluated at the top of this
         // iteration (PM13): the same closure at the same index registers.
         let shared =
-            match c.CellShares with
+            match c.Scope.CellShares with
             | [] -> None
             | shares ->
                 let regs = idxs |> List.map _.Reg
@@ -2774,15 +2795,15 @@ let private coordTabulable (g: Grp) : bool =
 /// module. `constant`: LLVM knows nothing writes it.
 let private coordTableGlobal (c: Ctx) (strict: bool) (n: int64) (r: int) (k: int) : string =
     let key = $"{strict}:{n}:{r}:{k}"
-    match c.CoordTables.TryGetValue key with
+    match c.Out.CoordTables.TryGetValue key with
     | true, g -> g
     | _ ->
-        let name = $"@.blade.ctab.{c.CoordTables.Count}"
+        let name = $"@.blade.ctab.{c.Out.CoordTables.Count}"
         let body =
             [| for x in 0L .. n - 1L -> "i64 " + string (Blade.SimplexBlocksCore.coordTerm strict n r k x) |]
             |> String.concat ", "
-        c.Globals.Add($"{name} = private unnamed_addr constant [{n} x i64] [{body}], align 64")
-        c.CoordTables.[key] <- name
+        c.Out.Globals.Add($"{name} = private unnamed_addr constant [{n} x i64] [{body}], align 64")
+        c.Out.CoordTables.[key] <- name
         name
 
 /// A compact group's pool offset from its SORTED absolute coordinates:
@@ -3095,7 +3116,7 @@ type private BrickKnob =
     | BrickFixed of int64
 
 let private brickKnob () : BrickKnob =
-    match System.Environment.GetEnvironmentVariable "BLADE_LLVM_BRICKS" with
+    match Blade.Knobs.raw Blade.Knobs.llvmBricks with
     | null | "" -> BrickAuto
     | v ->
         match v.Trim().ToLowerInvariant() with
@@ -3339,15 +3360,15 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
         { Reg = ""; Ty = ScVoid }
 
     | IRVar (id, _) ->
-        (match c.Slots.TryGetValue id with
+        (match c.Fn.Slots.TryGetValue id with
          | true, (slot, sc) -> loadSlot c slot sc
          | _ ->
-             if c.Callables.ContainsKey id then
-                 refuse ($"function '{(c.Callables.[id]).Name}' used as a value -- the llvm lane emits direct calls only")
+             if c.Mod.Callables.ContainsKey id then
+                 refuse ($"function '{(c.Mod.Callables.[id]).Name}' used as a value -- the llvm lane emits direct calls only")
              else refuse ($"reference to an unbound variable (ir id {id})"))
 
     | IRParam (name, _, _) ->
-        (match c.NameSlots.TryGetValue name with
+        (match c.Fn.NameSlots.TryGetValue name with
          | true, (slot, sc) -> loadSlot c slot sc
          | _ -> refuse ($"reference to parameter '{name}' outside a function body"))
 
@@ -3397,13 +3418,13 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
 
     | IRBeginPoolScope _ -> refuse "an inline pool scope must be let-bound"
     | IRReleasePools (IRVar (sid, _), pools, call) ->
-        if c.PoolScopes.Count = 0 || c.PoolScopes.[c.PoolScopes.Count - 1].InlineId <> Some sid then
+        if c.Scope.PoolScopes.Count = 0 || c.Scope.PoolScopes.[c.Scope.PoolScopes.Count - 1].InlineId <> Some sid then
             refuse "an unmatched inline pool release"
-        let scope = c.PoolScopes.[c.PoolScopes.Count - 1]
+        let scope = c.Scope.PoolScopes.[c.Scope.PoolScopes.Count - 1]
         for pool in pools do
             match pool with
             | IRVar (pid, _) ->
-                match c.ArrSlots.TryGetValue pid with
+                match c.Fn.ArrSlots.TryGetValue pid with
                 | true, { Src = APool p } when scope.Pools |> Seq.exists (fun (q, _) -> p = q) -> ()
                 | _ -> refuse "an inline release does not own its named pool"
             | _ -> refuse "an inline release pool is not a binding reference"
@@ -3450,13 +3471,13 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
                   { Reg = ""; Ty = ScVoid }
               | _ -> refuse "an element write into a computed (non-stored) array")
          | IRVar (id, _) ->
-             (match c.Slots.TryGetValue id with
+             (match c.Fn.Slots.TryGetValue id with
               | true, (slot, sc) ->
                   let v = coerce c sc (emitExpr c value)
                   ln c ($"store {(llTy sc)} {v.Reg}, ptr {slot}")
                   { Reg = ""; Ty = ScVoid }
               | _ ->
-                  if c.ArrSlots.ContainsKey id then
+                  if c.Fn.ArrSlots.ContainsKey id then
                       // Whole-array rebinding: the slot re-points, which is
                       // what the C++ lane's wrapper assignment does too. The
                       // rebound target may predate an open tracking scope, in
@@ -3467,18 +3488,18 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
                       // rebind only the function's copy, so it refuses. In
                       // main the new pool is republished (materialized first:
                       // a function reads it through a bare pointer).
-                      let published = c.PublishWanted.Contains id
-                      if published && c.InFunction then
+                      let published = c.Mod.PublishWanted.Contains id
+                      if published && c.Fn.InFunction then
                           refuse "a function rebinding a whole module-level array"
                       let a = if published then materialize c (emitArr c value) else emitArr c value
                       bindArray c id "" a
-                      c.DeferredLetValues.Remove id |> ignore
+                      c.Mod.DeferredLetValues.Remove id |> ignore
                       (match a.Src with
-                       | APool p when c.PoolScopes |> Seq.exists (fun s -> s.KnownIds.Contains id) ->
+                       | APool p when c.Scope.PoolScopes |> Seq.exists (fun s -> s.KnownIds.Contains id) ->
                            keepPool c id p
                        | _ -> ())
                       if published then publishBinding c id
-                      c.HoistedIds.Remove id |> ignore
+                      c.Stmt.HoistedIds.Remove id |> ignore
                       refreshProducers c false
                       { Reg = ""; Ty = ScVoid }
                   else refuse "assignment to a variable with no storage in this scope")
@@ -3506,9 +3527,9 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
     // so reaching one here is a lane error, refused rather than emitted.
     | IRReplayRow _ -> refuse "a print-replay row outside its (skipped) replay binding"
     | IRBreakIf cond ->
-        if c.BreakTargets.Count = 0 then
+        if c.Scope.BreakTargets.Count = 0 then
             refuse "a `while` guard outside the recursive array's loop"
-        let (lExit, depth) = c.BreakTargets.Peek()
+        let (lExit, depth) = c.Scope.BreakTargets.Peek()
         if lExit.Value = "" then lExit.Value <- freshLbl c "range.exit"
         let cv = emitExpr c cond
         if cv.Ty <> ScBool then refuse "a `while` guard whose condition is not a Bool"
@@ -3516,9 +3537,9 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
         let lCont = freshLbl c "range.cont"
         ln c (renderBr { Cond = cv.Reg; IfTrue = lBreak; IfFalse = lCont })
         lbl c lBreak
-        for k in c.PoolScopes.Count - 1 .. -1 .. depth do
-            for (_, slot) in c.PoolScopes.[k].Pools do
-                c.AnyFrees <- true
+        for k in c.Scope.PoolScopes.Count - 1 .. -1 .. depth do
+            for (_, slot) in c.Scope.PoolScopes.[k].Pools do
+                c.Out.AnyFrees <- true
                 needShim c "blade_free"
                 let p = freshReg c
                 ln c ($"{p} = load ptr, ptr {slot}")
@@ -3697,8 +3718,8 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
     | IRContains (arrExpr, valueExpr) ->
         let live =
             match arrExpr with
-            | IRVar (sid, _) when not c.InFunction ->
-                (match c.MemberTables.TryGetValue sid with
+            | IRVar (sid, _) when not c.Fn.InFunction ->
+                (match c.Stmt.MemberTables.TryGetValue sid with
                  | true, slot -> Some slot
                  | _ -> None)
             | _ -> None
@@ -3836,7 +3857,7 @@ and private emitForRange (c: Ctx) (vid: IRId) (lo: IRExpr) (hi: IRExpr) (body: I
     (match Blade.Optimize.RecStepTable.tryStep vid with
      | Some entry when Blade.Effects.Decisions.active () ->
         Blade.Effects.Decisions.record
-            { Rule = "rec-step-parallel"; Version = 1; Span = c.DeclSpan
+            { Rule = "rec-step-parallel"; Version = 1; Span = c.Fn.DeclSpan
               Subject = entry.Subject
               Outcome = Blade.Effects.Declined $"llvm lane: the LLVM lane has no thread-level form; the `where omp` request of `{entry.KernelName}` (the step's final map) runs the recursion's steps serially"
               Evidence = [ "the sequential time loop" ] }
@@ -3853,7 +3874,7 @@ and private emitForRange (c: Ctx) (vid: IRId) (lo: IRExpr) (hi: IRExpr) (body: I
         let declined (entry: Blade.Optimize.CellFoldEntry) (why: string) =
             if Blade.Effects.Decisions.active () then
                 Blade.Effects.Decisions.record
-                    { Rule = "cell-epilogue"; Version = 1; Span = c.DeclSpan
+                    { Rule = "cell-epilogue"; Version = 1; Span = c.Fn.DeclSpan
                       Subject = entry.Subject; Outcome = Blade.Effects.Declined ("llvm lane: " + why)
                       Evidence = [ "the row's prodsum runs on the finished row after the step" ] }
             None
@@ -3881,7 +3902,7 @@ and private emitForRange (c: Ctx) (vid: IRId) (lo: IRExpr) (hi: IRExpr) (body: I
     // minted and emitted only when a break uses it, so an unguarded `let rec`
     // keeps its exact emission (register numbering included).
     let lExit = ref ""
-    c.BreakTargets.Push((lExit, c.PoolScopes.Count))
+    c.Scope.BreakTargets.Push((lExit, c.Scope.PoolScopes.Count))
     let trip (k: string) =
         ln c ($"store i64 {(i64Add c loV.Reg k)}, ptr {slot}")
         // Each trip is a tracking scope: a step's materializations (a rank-2
@@ -3905,13 +3926,13 @@ and private emitForRange (c: Ctx) (vid: IRId) (lo: IRExpr) (hi: IRExpr) (body: I
          | None -> ())
         popPoolScope c None true
     try emitCountedLoopTo c trips trip
-    finally c.BreakTargets.Pop() |> ignore
+    finally c.Scope.BreakTargets.Pop() |> ignore
     (match cellChain with
      | Some (entry, acc, _) ->
         entry.EmittedLlvm.Value <- Some acc
         if Blade.Effects.Decisions.active () then
             Blade.Effects.Decisions.record
-                { Rule = "cell-epilogue"; Version = 1; Span = c.DeclSpan
+                { Rule = "cell-epilogue"; Version = 1; Span = c.Fn.DeclSpan
                   Subject = entry.Subject
                   Outcome = Blade.Effects.Applied
                   Evidence = [ "llvm lane: row chain interleave: the step's prodsum(row, row) chain advances on each cell right behind its store, same ops and flags as the prodsum; the fold let loads the chain" ] }
@@ -3942,7 +3963,7 @@ and private emitForRange (c: Ctx) (vid: IRId) (lo: IRExpr) (hi: IRExpr) (body: I
 /// values are placeholders.
 and private forceLoopBodyProducers (c: Ctx) (body: IRExpr) : unit =
     let deferred =
-        [ for KeyValue (id, a) in c.ArrSlots do
+        [ for KeyValue (id, a) in c.Fn.ArrSlots do
             match a.Src with
             | APool _ -> ()
             | AVirt _ | AVirtFlat _ -> yield (id, IRLit IRLitUnit) ]
@@ -3950,13 +3971,13 @@ and private forceLoopBodyProducers (c: Ctx) (body: IRExpr) : unit =
     if not (Map.isEmpty deferred) then
         let probe = { Blade.CodeGenState.emptyContext () with DeferredComputations = deferred }
         for id in Blade.CodeGenFusion.collectDeferredPositionalReads probe body do
-            match c.ArrSlots.TryGetValue id, Map.tryFind id c.BindingValues with
+            match c.Fn.ArrSlots.TryGetValue id, Map.tryFind id c.Mod.BindingValues with
             // A MODULE binding goes through materializeExpr, so in main it
             // hoists like every other forced module binding -- an inline
             // upgrade here would sit after a later hoist that reads it.
             | (true, _), Some v -> materializeExpr c (IRVar (id, typeOf v)) |> ignore
             | (true, a), None ->
-                c.ArrSlots.[id] <- materialize c a
+                c.Fn.ArrSlots.[id] <- materialize c a
                 markForced c id
             | _ -> ()
 
@@ -3980,11 +4001,11 @@ and private forceLoopBodyProducers (c: Ctx) (body: IRExpr) : unit =
 /// discards the whole module, so the instructions already written are never
 /// seen.
 and private arrSlotSnapshot (c: Ctx) : (IRId * ArrVal) list =
-    [ for KeyValue (id, a) in c.ArrSlots -> (id, a) ]
+    [ for KeyValue (id, a) in c.Fn.ArrSlots -> (id, a) ]
 
 and private requireArrSlotsStable (c: Ctx) (before: (IRId * ArrVal) list) : unit =
     for (id, a) in before do
-        match c.ArrSlots.TryGetValue id with
+        match c.Fn.ArrSlots.TryGetValue id with
         | true, now when obj.ReferenceEquals(now, a) -> ()
         | _ ->
             refuse ($"an array binding (ir id {id}) rebound inside a for-range loop -- its storage would not outlive the loop body")
@@ -4131,7 +4152,7 @@ and private faultLocArgs (c: Ctx) (loc: SrcLoc) : (Sc * string) list =
 /// A runtime GUARD panic's location: the declaration being emitted
 /// (`Ctx.DeclSpan`), the twin of the C++ lane's `declPanicArgs`.
 and private declLocArgs (c: Ctx) : (Sc * string) list =
-    faultLocArgs c (SrcLoc c.DeclSpan)
+    faultLocArgs c (SrcLoc c.Fn.DeclSpan)
 
 /// Emit an INLINED NAMED FUNCTION's body (a tuple-returning call, a capturing
 /// callee) as the declaration being emitted: the C++ lane CALLS that
@@ -4152,21 +4173,21 @@ and private withCalleeDecl<'T> (c: Ctx) (cl: IRCallable) (body: unit -> 'T) : 'T
     // its ENCLOSING declaration -- so the helper keeps the one at its call,
     // the nest's (gap G151).
     if cl.HoistFrame.IsSome then body () else
-    let savedSpan = c.DeclSpan
-    let savedName = c.DeclName
-    c.DeclSpan <-
+    let savedSpan = c.Fn.DeclSpan
+    let savedName = c.Fn.DeclName
+    c.Fn.DeclSpan <-
         (let s = Blade.IR.declSpanOf cl.Name
          if s.StartLine > 0 then s else Blade.IR.declSpanOf cl.SourceName)
-    c.DeclName <- (if String.IsNullOrEmpty cl.SourceName then cl.Name else cl.SourceName)
+    c.Fn.DeclName <- (if String.IsNullOrEmpty cl.SourceName then cl.Name else cl.SourceName)
     // only a NAMED function call is private (G75); a capturing LAMBDA keeps
     // its capture semantics -- a named snapshot (Codex round 3)
     let named = not (cl.Name.StartsWith "__lambda")
-    if named then c.InlinedCallee <- c.InlinedCallee + 1
+    if named then c.Scope.InlinedCallee <- c.Scope.InlinedCallee + 1
     try body ()
     finally
-        if named then c.InlinedCallee <- c.InlinedCallee - 1
-        c.DeclSpan <- savedSpan
-        c.DeclName <- savedName
+        if named then c.Scope.InlinedCallee <- c.Scope.InlinedCallee - 1
+        c.Fn.DeclSpan <- savedSpan
+        c.Fn.DeclName <- savedName
 
 and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLoc) : Val =
     match op with
@@ -4507,9 +4528,9 @@ and private emitMatch (c: Ctx) (whole: IRExpr) (scrutinee: IRExpr) (cases: IRMat
                 | IRPatVar vid, MLeaf sv ->
                     let slotV = allocaOf c (llTy sv.Ty)
                     ln c ($"store {(llTy sv.Ty)} {sv.Reg}, ptr {slotV}")
-                    c.Slots.[vid] <- (slotV, sv.Ty)
+                    c.Fn.Slots.[vid] <- (slotV, sv.Ty)
                 | IRPatVar vid, MNode _ ->
-                    c.TupleSlots.[vid] <- leaves t |> List.map VScalar
+                    c.Fn.TupleSlots.[vid] <- leaves t |> List.map VScalar
                 | IRPatLit lit, MLeaf sv ->
                     let lv = coerce c sv.Ty (emitExpr c (IRLit lit))
                     if sv.Ty = ScStr then refuse "a String literal pattern"
@@ -4559,7 +4580,7 @@ and private emitCall (c: Ctx) (func: IRExpr) (args: IRExpr list) : Val =
     let callable =
         match func with
         | IRVar (id, _) ->
-            (match Map.tryFind id c.Callables with
+            (match Map.tryFind id c.Mod.Callables with
              | Some cl -> cl
              | None -> refuse "a call to a function the module does not define (indirect or higher-order)")
         | _ -> refuse "an indirect / higher-order call"
@@ -4592,7 +4613,7 @@ and private emitCall (c: Ctx) (func: IRExpr) (args: IRExpr list) : Val =
     // statement pre-pass leaves such a root call's arguments to this path
     // (emitMain); off it, bareComputeHazard refuses.
     let ordered =
-        if c.SpineCallArgs.Contains(box args) then callArgsNeedOrder c args
+        if c.Stmt.SpineCallArgs.Contains(box args) then callArgsNeedOrder c args
         elif bareComputeHazard c args then
             refuse ($"a call to '{callable.SourceName}' whose bare deferred array argument would be evaluated out of argument order (the ordered argument path needs the call to be a statement's whole value; the nested mixed call is OPEN in the C++ lane too -- gaps G57 / G79)")
         else false
@@ -4601,7 +4622,7 @@ and private emitCall (c: Ctx) (func: IRExpr) (args: IRExpr list) : Val =
     let bareDeferred = args |> List.map (fun a -> ordered && isBareDeferredCallArg c a)
     // On the spine, argument k runs as its own positional statement.
     let atArgument () =
-        if ordered && c.StmtStart >= 0 then positionalStatement c
+        if ordered && c.Stmt.StmtStart >= 0 then positionalStatement c
     let afterArguments () = atArgument ()
     // An `omp` clause is a LICENCE to parallelize, not a demand: emitting the
     // serial body answers the same values. (Licensed reassociation is a
@@ -4612,7 +4633,7 @@ and private emitCall (c: Ctx) (func: IRExpr) (args: IRExpr list) : Val =
     // caller's own slot tables. Recursion would not terminate that way, so a
     // re-entered inline refuses rather than looping.
     if not (List.isEmpty callable.Captures) then
-        if not (c.Inlining.Add callable.Id) then
+        if not (c.Scope.Inlining.Add callable.Id) then
             refuse ($"a recursive call to '{callable.SourceName}', which captures enclosing bindings")
         try
             let kargs =
@@ -4640,18 +4661,18 @@ and private emitCall (c: Ctx) (func: IRExpr) (args: IRExpr list) : Val =
             // the arguments are the caller's; the BODY is located at the
             // function's own declaration (gap G76, withCalleeDecl)
             withCalleeDecl c callable (fun () -> applyKernel c callable kargs)
-        finally c.Inlining.Remove callable.Id |> ignore
+        finally c.Scope.Inlining.Remove callable.Id |> ignore
     else
     if List.length callable.Params <> List.length args then
         refuse ($"a partial application of '{callable.SourceName}' ({(List.length args)} of {(List.length callable.Params)} arguments)")
     // Everything the callee can read from module scope must already sit in
     // its global. From main this is also the INITIALIZATION-ORDER proof: a
     // binding not yet bound has not been published either.
-    (match c.ModuleReads.TryGetValue callable.Id with
+    (match c.Mod.ModuleReads.TryGetValue callable.Id with
      | true, reads ->
          for rid in reads do
-             if not (c.Published.ContainsKey rid) then
-                 let nm = defaultArg (Map.tryFind rid c.ModuleNames) (string rid)
+             if not (c.Mod.Published.ContainsKey rid) then
+                 let nm = defaultArg (Map.tryFind rid c.Mod.ModuleNames) (string rid)
                  // A DEFERRED MODULE MAP the callee evaluates privately (gap
                  // G75; its inputs are reads of their own, checked here too).
                  // From main, also AFTER main forced it (borrow round, lane x,
@@ -4664,7 +4685,7 @@ and private emitCall (c: Ctx) (func: IRExpr) (args: IRExpr list) : Val =
                  // force did not (the same inputs), and the print is main's
                  // force's. The C++ lane's function body evaluates it
                  // privately the same way (G75).
-                 if c.DeferredModule.ContainsKey rid then ()
+                 if c.Mod.DeferredModule.ContainsKey rid then ()
                  else
                  refuse ($"'{callable.SourceName}' reads the module binding '{nm}', which is not a stored scalar or statically shaped array at this call")
      | _ -> ())
@@ -4716,10 +4737,10 @@ and private emitCall (c: Ctx) (func: IRExpr) (args: IRExpr list) : Val =
         // function called per cell (or per `let rec` step) leaked its result
         // once per call. NotFresh stays untracked: unproven is leaked, never
         // freed.
-        if c.PoolScopes.Count > 0 && c.Facts.FreshReturns.Contains callable.Id then
+        if c.Scope.PoolScopes.Count > 0 && c.Mod.Facts.FreshReturns.Contains callable.Id then
             let slot = allocaOf c "ptr"
             ln c ($"store ptr {dest}, ptr {slot}")
-            c.PoolScopes.[c.PoolScopes.Count - 1].Pools.Add(dest, slot)
+            c.Scope.PoolScopes.[c.Scope.PoolScopes.Count - 1].Pools.Add(dest, slot)
         { Reg = dest; Ty = ScStr }
     | None ->
     let retTy = requireScalar ($"the return type of '{callable.SourceName}'") callable.RetType
@@ -4735,12 +4756,12 @@ and private emitCall (c: Ctx) (func: IRExpr) (args: IRExpr list) : Val =
 /// BEFORE the body is emitted, which is exactly what makes self-recursion work
 /// and what makes a re-entrant reference cheap.
 and private ensureFunction (c: Ctx) (cl: IRCallable) : string =
-    match c.Emitted.TryGetValue cl.Id with
+    match c.Mod.Emitted.TryGetValue cl.Id with
     | true, sym -> sym
     | _ ->
         let sym = $"@bl_{(sanitizeSym cl.Name)}_{cl.Id}"
-        c.Emitted.[cl.Id] <- sym
-        c.Pending.Enqueue cl
+        c.Mod.Emitted.[cl.Id] <- sym
+        c.Mod.Pending.Enqueue cl
         sym
 
 // ---------------------------------------------------------------------------
@@ -4751,21 +4772,21 @@ and private ensureFunction (c: Ctx) (cl: IRCallable) : string =
 /// kernel parameter legal inside a loop: the slot is allocated once in the
 /// entry block and rewritten each iteration.
 and private ensureSlot (c: Ctx) (varId: IRId) (ty: Sc) : string =
-    match c.Slots.TryGetValue varId with
+    match c.Fn.Slots.TryGetValue varId with
     | true, (slot, existing) when existing = ty -> slot
     | _ ->
         let slot = allocaOf c (llTy ty)
-        c.Slots.[varId] <- (slot, ty)
+        c.Fn.Slots.[varId] <- (slot, ty)
         slot
 
 and private bindScalar (c: Ctx) (varId: IRId) (name: string) (v: Val) : unit =
     let slot = ensureSlot c varId v.Ty
     ln c ($"store {(llTy v.Ty)} {v.Reg}, ptr {slot}")
-    if name <> "" then c.NameSlots.[name] <- (slot, v.Ty)
+    if name <> "" then c.Fn.NameSlots.[name] <- (slot, v.Ty)
 
 and private bindArray (c: Ctx) (varId: IRId) (name: string) (a: ArrVal) : unit =
-    c.ArrSlots.[varId] <- a
-    if name <> "" then c.NameArrSlots.[name] <- a
+    c.Fn.ArrSlots.[varId] <- a
+    if name <> "" then c.Fn.NameArrSlots.[name] <- a
 
 /// Emit one group_keys binding: the CSR build (counts, exclusive prefix sum,
 /// scatter) in pure `.ll`, mirroring genGroupKeysBinding's static regimes
@@ -5032,7 +5053,7 @@ and private emitGroupKeysBinding (c: Ctx) (id: IRId) (keys: IRExpr list) (gkTy: 
          needShim c "blade_gkmap_fini_llvm"
          ln c ($"call void @blade_gkmap_fini_llvm(ptr {slot})")
      | None -> ())
-    c.GroupKeys.[id] <- { NGroups = ngOp; Offsets = offs; Perm = perm; NSrc = nsrc; Agg = None }
+    c.Fn.GroupKeys.[id] <- { NGroups = ngOp; Offsets = offs; Perm = perm; NSrc = nsrc; Agg = None }
 
 /// The AGGREGATE-ONLY grouping's one pass (Blade.Optimize.planGroupAggregate,
 /// gap G71; the C++ lane's genGroupAggKeysBinding twin): per row in source
@@ -5199,7 +5220,7 @@ and private emitGroupAggPass (c: Ctx) (id: IRId) (plan: Blade.Optimize.GroupAggP
         needShim c "blade_gkmap_fini_llvm"
         ln c ($"call void @blade_gkmap_fini_llvm(ptr {slot})")
         let offs = prefixOffsets ng counts
-        c.GroupKeys.[id] <- { NGroups = ng; Offsets = offs; Perm = "null"; NSrc = nsrc; Agg = Some (counts, pools) }
+        c.Fn.GroupKeys.[id] <- { NGroups = ng; Offsets = offs; Perm = "null"; NSrc = nsrc; Agg = Some (counts, pools) }
         true
     | Blade.Optimize.GroupAggRegime.GaPositional _ | Blade.Optimize.GroupAggRegime.GaEnum _ ->
         let (ngroups, bucket, dropNeg) : int64 * (string -> string) * bool =
@@ -5256,7 +5277,7 @@ and private emitGroupAggPass (c: Ctx) (id: IRId) (plan: Blade.Optimize.GroupAggP
                 ifThen ok body
             else body ())
         let offs = prefixOffsets ngOp counts
-        c.GroupKeys.[id] <- { NGroups = ngOp; Offsets = offs; Perm = "null"; NSrc = nsrc; Agg = Some (counts, pools) }
+        c.Fn.GroupKeys.[id] <- { NGroups = ngOp; Offsets = offs; Perm = "null"; NSrc = nsrc; Agg = Some (counts, pools) }
         true
 
 /// A grouped array of an aggregate-only grouping whose one pass this lane
@@ -5290,7 +5311,7 @@ and private tryBindGroupAggPeel (c: Ctx) (id: IRId) : bool =
     | _ -> false
 
 and private bindGroupAggPeelIn (c: Ctx) (id: IRId) (plan: Blade.Optimize.GroupAggPlan) (j: int) : bool =
-        (match c.GroupKeys.TryGetValue plan.GkId with
+        (match c.Fn.GroupKeys.TryGetValue plan.GkId with
          | true, ({ Agg = Some (counts, pools) } as gk) ->
              let st = plan.States.[j]
              let ty = if st.Elem = ETInt64 then ScI64 else ScF64
@@ -5332,7 +5353,7 @@ and private bindGroupAggPeelIn (c: Ctx) (id: IRId) (plan: Blade.Optimize.GroupAg
 and private gkOf (c: Ctx) (grouping: IRExpr) : GkVal =
     match grouping with
     | IRVar (gkid, _) ->
-        (match c.GroupKeys.TryGetValue gkid with
+        (match c.Fn.GroupKeys.TryGetValue gkid with
          | true, gk -> gk
          | _ -> refuse "a grouping read before its group_keys binding was emitted")
     | _ -> refuse "a grouping that is not a bound group_keys name"
@@ -5394,7 +5415,7 @@ and private bindNamed (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (value
     | IRBeginPoolScope call ->
         ln c ($"; A01: begin inline pool scope: {call}")
         pushPoolScope c
-        c.PoolScopes.[c.PoolScopes.Count - 1].InlineId <- Some id
+        c.Scope.PoolScopes.[c.Scope.PoolScopes.Count - 1].InlineId <- Some id
     | IRReleasePools _ -> emitExpr c value |> ignore
     | IRGroupKeys keys ->
         // A module-scope grouping carries its regime on the binding record;
@@ -5447,7 +5468,7 @@ and private bindNamed (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (value
                              | _ -> false)
                         | _ -> false) -> ()
     | IRReduceCompute (_, k, seed) when (match Blade.Optimize.HotRowTable.tryConsumer id with
-                                         | Some plan -> c.ArrSlots.ContainsKey plan.RowSumId
+                                         | Some plan -> c.Fn.ArrSlots.ContainsKey plan.RowSumId
                                          | None -> false) ->
         let plan = (Blade.Optimize.HotRowTable.tryConsumer id).Value
         emitHotRowConsumer c id name declTy plan k seed
@@ -5455,11 +5476,11 @@ and private bindNamed (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (value
     // this binding's cells into the published accumulator.
     | IRReduceCompute _ when (match Blade.Optimize.HotRowTable.tryConsumer id with
                               | Some plan -> (match plan.Form with Blade.Optimize.HotRowForm.ChunkFold -> true | _ -> false)
-                                             && c.Slots.ContainsKey plan.RowSumId
+                                             && c.Fn.Slots.ContainsKey plan.RowSumId
                               | None -> false) ->
         let plan = (Blade.Optimize.HotRowTable.tryConsumer id).Value
-        let (slot, ty) = c.Slots.[plan.RowSumId]
-        c.Slots.Remove plan.RowSumId |> ignore
+        let (slot, ty) = c.Fn.Slots.[plan.RowSumId]
+        c.Fn.Slots.Remove plan.RowSumId |> ignore
         let v = loadSlot c slot ty
         let target = match scalarTyOf declTy with Some t when t <> ScVoid -> t | _ -> v.Ty
         bindScalar c id name (coerce c target v)
@@ -5468,15 +5489,15 @@ and private bindNamed (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (value
     // statement (a producer that did not carry them published none, and the
     // join falls through to its ordinary pass).
     | IRReduceCompute _ when (match Blade.Optimize.EpilogueLegTable.tryJoin id with
-                              | Some lp -> lp.Legs |> List.forall (fun l -> c.Slots.ContainsKey l.SlotId)
+                              | Some lp -> lp.Legs |> List.forall (fun l -> c.Fn.Slots.ContainsKey l.SlotId)
                               | None -> false) ->
         let lp = (Blade.Optimize.EpilogueLegTable.tryJoin id).Value
         let vs =
             lp.Legs |> List.map (fun l ->
-                let (slot, ty) = c.Slots.[l.SlotId]
-                c.Slots.Remove l.SlotId |> ignore
+                let (slot, ty) = c.Fn.Slots.[l.SlotId]
+                c.Fn.Slots.Remove l.SlotId |> ignore
                 VScalar (loadSlot c slot ty))
-        c.TupleSlots.[id] <- vs
+        c.Fn.TupleSlots.[id] <- vs
     | IRReduceCompute _ when (match Blade.Optimize.EpilogueLegTable.tryJoin id with
                               | Some lp -> not lp.DecidedLlvm.Value
                               | None -> false) ->
@@ -5484,7 +5505,7 @@ and private bindNamed (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (value
         lp.DecidedLlvm.Value <- true
         if Blade.Effects.Decisions.active () then
             Blade.Effects.Decisions.record
-                { Rule = "epilogue-legs"; Version = 1; Span = c.DeclSpan; Subject = lp.Subject
+                { Rule = "epilogue-legs"; Version = 1; Span = c.Fn.DeclSpan; Subject = lp.Subject
                   Outcome = Blade.Effects.Declined "llvm lane: the producer's fused loop did not carry the legs (its cell epilogue was not taken in this lane)"
                   Evidence = [ "the legs keep their joined pass" ] @ (match lp.InlinedCall with Some call -> [ $"{call} stays inlined (planned for these legs under the OPT-IN BLADE_EPILOGUE_LEGS=1 arm, whose lifetime audit is incomplete, G69); its IR lifetime region still closes the inline allocation scope at its IRReleasePools event when the fused form declines" ] | None -> []) }
         bindNamed c id name declTy value
@@ -5513,13 +5534,13 @@ and private bindNamed (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (value
         | IRTuple es -> not es.IsEmpty && es |> List.forall deferredFormOf
         | _ -> false
     let deferredForm = deferredFormOf value
-    let savedBuilding = c.BuildingDeferred
+    let savedBuilding = c.Scope.BuildingDeferred
     // every deferred-form binding, module or local: building its producer
     // evaluates nothing (Codex round 9: a block-local map its block never
     // reads must not force its captures); a LOCAL one forces its
     // prerequisites where it is consumed (consumePrereqs)
-    if deferredForm then c.BuildingDeferred <- true
-    let classified = try classifyValue c value finally c.BuildingDeferred <- savedBuilding
+    if deferredForm then c.Scope.BuildingDeferred <- true
+    let classified = try classifyValue c value finally c.Scope.BuildingDeferred <- savedBuilding
     match classified with
     | VArray a ->
         let stored =
@@ -5528,7 +5549,7 @@ and private bindNamed (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (value
             // `transpose-normal-form v1`): neither name is ever written, so
             // the binding shares the source's pool. Main only, as the C++
             // lane's main top level (the shared pool outlives every reader).
-            | IRVar _, APool _ when not c.InFunction && Blade.Optimize.AliasElideTable.contains id -> a
+            | IRVar _, APool _ when not c.Fn.InFunction && Blade.Optimize.AliasElideTable.contains id -> a
             // Only a RENAME copies. A sub-view binding (`let row = M(0)`) is a
             // VIEW in the C++ lane too -- copying it would break writes made
             // through a `mut` array's peeled row.
@@ -5554,10 +5575,10 @@ and private bindNamed (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (value
                 // failing statement). Off the spine (a block inside a branch
                 // or a loop body) the hoist would land earlier: refused, fail
                 // closed. A local source is forced in place.
-                let preForced = not c.SpinePositional && c.StmtPositionalReads.Contains src
-                if c.BindingValues.ContainsKey src
-                   && not ((preForced || obj.ReferenceEquals(c.SpineNode, value)) && forceHoistable c src) then
-                    let nm = defaultArg (Map.tryFind src c.ModuleNames) (string src)
+                let preForced = not c.Stmt.SpinePositional && c.Stmt.StmtPositionalReads.Contains src
+                if c.Mod.BindingValues.ContainsKey src
+                   && not ((preForced || obj.ReferenceEquals(c.Stmt.SpineNode, value)) && forceHoistable c src) then
+                    let nm = defaultArg (Map.tryFind src c.Mod.ModuleNames) (string src)
                     refuse ($"a block-local alias of the deferred module binding '{nm}' off its statement's spine (a block inside a branch or a loop body): its force could not be placed at the alias")
                 // The ALIAS SITE is the one place in main whose force point
                 // is the node itself (the C++ lane forces at the alias): a
@@ -5571,8 +5592,8 @@ and private bindNamed (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (value
                 // 1): materializeExpr's ordinary hoist does exactly that, so
                 // no alias-site point is opened.
                 let saved =
-                    if c.BindingValues.ContainsKey src && not c.SpinePositional && not preForced then
-                        let s = (c.StmtStart, c.StmtSlots, HashSet<IRId>(c.HoistedIds))
+                    if c.Mod.BindingValues.ContainsKey src && not c.Stmt.SpinePositional && not preForced then
+                        let s = (c.Stmt.StmtStart, c.Stmt.StmtSlots, HashSet<IRId>(c.Stmt.HoistedIds))
                         positionalStatement c
                         Some s
                     else None
@@ -5581,10 +5602,10 @@ and private bindNamed (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (value
                     finally
                         match saved with
                         | Some (st, slots, hoisted) ->
-                            c.StmtStart <- st
-                            c.StmtSlots <- slots
-                            c.HoistedIds.Clear()
-                            c.HoistedIds.UnionWith hoisted
+                            c.Stmt.StmtStart <- st
+                            c.Stmt.StmtSlots <- slots
+                            c.Stmt.HoistedIds.Clear()
+                            c.Stmt.HoistedIds.UnionWith hoisted
                         | None -> ()
                 (match forced.Src with
                  | APool _ -> copyArr c forced
@@ -5593,15 +5614,15 @@ and private bindNamed (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (value
         bindArray c id name stored
         (match stored.Src with
          | AVirt _ | AVirtFlat _ ->
-             c.DeferredLetValues.[id] <- value
+             c.Mod.DeferredLetValues.[id] <- value
              recordProducerDeps c id value
-         | _ -> c.DeferredLetValues.Remove id |> ignore)
-    | VTuple vs -> c.TupleSlots.[id] <- vs
+         | _ -> c.Mod.DeferredLetValues.Remove id |> ignore)
+    | VTuple vs -> c.Fn.TupleSlots.[id] <- vs
     | VScalar v ->
         if v.Ty <> ScVoid then
             let target = match scalarTyOf declTy with Some t when t <> ScVoid -> t | _ -> v.Ty
             bindScalar c id name (coerce c target v)
-    | VOpaque -> c.LoopObjs.Add id |> ignore
+    | VOpaque -> c.Mod.LoopObjs.Add id |> ignore
 
 /// SIBLING MAPS (round 4 wave 2, PM04; Blade.Optimize.planSiblingMaps), the
 /// LLVM realization: an earlier member's binding allocates its pool and binds
@@ -5628,7 +5649,7 @@ and private tryBindSiblingMember (c: Ctx) (id: IRId) (name: string) (ainfo: Appl
     match Blade.Optimize.SiblingMapTable.tryMember id with
     | None -> false
     | Some (g, j) ->
-    let cell = siblingLlvmCell ()
+    let cell = c.Mod.Siblings
     let subject = $"""{g.Region}: {String.concat ", " g.Names}"""
     let record outcome ev =
         if Blade.Effects.Decisions.active () then Blade.Optimize.recordSiblingMaps subject outcome ev
@@ -5702,26 +5723,26 @@ and private tryBindSiblingMember (c: Ctx) (id: IRId) (name: string) (ainfo: Appl
 /// runtime-extent shape carries operands a bare pointer cannot. Those stay
 /// unpublished, and a call that needs them refuses (emitCall).
 and private publishBinding (c: Ctx) (id: IRId) : unit =
-    if c.PublishWanted.Contains id then
+    if c.Mod.PublishWanted.Contains id then
         let sym = $"@bl_mod_{id}"
-        match c.Slots.TryGetValue id with
+        match c.Fn.Slots.TryGetValue id with
         | true, (slot, sc) when sc <> ScVoid ->
-            if not (c.Published.ContainsKey id) then
-                c.Globals.Add($"{sym} = internal global {(llTy sc)} zeroinitializer")
+            if not (c.Mod.Published.ContainsKey id) then
+                c.Out.Globals.Add($"{sym} = internal global {(llTy sc)} zeroinitializer")
             if slot <> sym then
                 let v = loadSlot c slot sc
                 ln c ($"store {(llTy sc)} {v.Reg}, ptr {sym}")
-                c.Slots.[id] <- (sym, sc)
-            c.Published.[id] <- PubScalar (sym, sc)
+                c.Fn.Slots.[id] <- (sym, sc)
+            c.Mod.Published.[id] <- PubScalar (sym, sc)
         | _ ->
-            match c.ArrSlots.TryGetValue id with
+            match c.Fn.ArrSlots.TryGetValue id with
             | true, ({ Src = APool p } as a)
                 when a.Groups |> List.forall (function GDense _ | GSym _ | GAnti _ -> true | _ -> false) ->
-                if not (c.Published.ContainsKey id) then
-                    c.Globals.Add($"{sym} = internal global ptr null")
+                if not (c.Mod.Published.ContainsKey id) then
+                    c.Out.Globals.Add($"{sym} = internal global ptr null")
                 ln c ($"store ptr {p}, ptr {sym}")
-                c.Published.[id] <- PubArray (sym, a.Elem, a.Groups)
-            | _ -> c.Published.Remove id |> ignore
+                c.Mod.Published.[id] <- PubArray (sym, a.Elem, a.Groups)
+            | _ -> c.Mod.Published.Remove id |> ignore
 
 and private bindLet (c: Ctx) (id: IRId) (value: IRExpr) : unit =
     bindNamed c id "" (typeOf value) value
@@ -5738,14 +5759,14 @@ and private bindLet (c: Ctx) (id: IRId) (value: IRExpr) : unit =
 /// producer, or a shape other than the rank-2 group.
 and private tryBindCompactRowProducer (c: Ctx) (id: IRId) (name: string) (plan: Blade.Optimize.CompactRowPlan) (pinfo: ApplyInfo) : bool =
     plan.EmittedLlvm.Value <- None
-    let srcName i = match Map.tryFind i c.ModuleNames with Some n -> n | None -> $"__v{i}"
+    let srcName i = match Map.tryFind i c.Mod.ModuleNames with Some n -> n | None -> $"__v{i}"
     match Blade.OrbitFold.recognise (fun e -> e) resolveCallable srcName plan.ConsumerComp plan.ConsumerKernel plan.ConsumerSeed with
     | Blade.OrbitFold.Orbit p when p.SourceId = id && p.Rank = 2 && not (Blade.Optimize.CompactRowTable.bodyMayFail p.Body)
                                    && Blade.Optimize.CompactRowTable.bodyDominated plan Blade.OrbitFold.readVarId p.Body ->
         (match scalarTyOf (IRTScalar p.AccTy) with
          | Some accTy when accTy = ScF64 || accTy = ScI64 ->
              let a = applyToArr c pinfo
-             let tiled = (match syrkCandidates.TryGetValue a with | true, _ -> true | _ -> false) || (match rowTileCandidates.TryGetValue a with | true, _ -> true | _ -> false)
+             let tiled = (match c.Mod.SyrkCandidates.TryGetValue a with | true, _ -> true | _ -> false) || (match c.Mod.RowTileCandidates.TryGetValue a with | true, _ -> true | _ -> false)
              (match a.Src, soleSimplexR a.Groups with
               | (AVirt _ | AVirtFlat _), Some (2, n, strict) when not tiled && n = p.Extent && strict = p.Strict ->
                   let fold = (List.last p.Levels).Fold
@@ -5757,12 +5778,12 @@ and private tryBindCompactRowProducer (c: Ctx) (id: IRId) (name: string) (plan: 
                       let slot = allocaOf c (llTy v.Ty)
                       ln c ($"store {(llTy v.Ty)} {v.Reg}, ptr {slot}")
                       let rv = Blade.OrbitFold.readVarId
-                      let saved = match c.Slots.TryGetValue rv with | true, s -> Some s | _ -> None
-                      c.Slots.[rv] <- (slot, v.Ty)
+                      let saved = match c.Fn.Slots.TryGetValue rv with | true, s -> Some s | _ -> None
+                      c.Fn.Slots.[rv] <- (slot, v.Ty)
                       let res = coerce c accTy (emitExpr c body)
                       (match saved with
-                       | Some s -> c.Slots.[rv] <- s
-                       | None -> c.Slots.Remove rv |> ignore)
+                       | Some s -> c.Fn.Slots.[rv] <- s
+                       | None -> c.Fn.Slots.Remove rv |> ignore)
                       res
                   let zero = coerce c accTy (emitExpr c (if isFloatSc accTy then IRLit (IRLitFloat 0.0) else IRLit (IRLitInt 0L)))
                   let s = if strict then 1L else 0L
@@ -5802,7 +5823,7 @@ and private tryBindCompactRowProducer (c: Ctx) (id: IRId) (name: string) (plan: 
 /// partials summed in ASCENDING ROW ORDER from zero (no licence flags), then
 /// the orbit plan's addition-only combine and outer seed (orbitCombineLlvm).
 and private compactRowConsumer (c: Ctx) (plan: Blade.Optimize.CompactRowPlan) : Val option =
-    let srcName i = match Map.tryFind i c.ModuleNames with Some n -> n | None -> $"__v{i}"
+    let srcName i = match Map.tryFind i c.Mod.ModuleNames with Some n -> n | None -> $"__v{i}"
     match Blade.OrbitFold.recognise (fun e -> e) resolveCallable srcName plan.ConsumerComp plan.ConsumerKernel plan.ConsumerSeed, plan.EmittedLlvm.Value with
     | Blade.OrbitFold.Orbit p, Some parts when p.SourceId = plan.ProducerId && parts.Length = p.AccCount ->
         (match scalarTyOf (IRTScalar p.AccTy), scalarTyOf (IRTScalar p.ElemTy) with
@@ -6001,7 +6022,7 @@ and private tryBindCountedMask (c: Ctx) (id: IRId) (name: string) (plan: Blade.O
                              let av =
                                  if Some src = maskSrc then Some a
                                  else
-                                     match c.ArrSlots.TryGetValue src with
+                                     match c.Fn.ArrSlots.TryGetValue src with
                                      | true, v when (match v.Src with APool _ -> true | _ -> false) && v.Groups = a.Groups -> Some v
                                      | _ -> None
                              (cid, elem, av))
@@ -6167,7 +6188,7 @@ and private tryBindHotRowProducer (c: Ctx) (id: IRId) (name: string) (plan: Blad
     let record (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
         if Blade.Effects.Decisions.active () then
             Blade.Effects.Decisions.record
-                { Rule = "hot-row-fold"; Version = 1; Span = c.DeclSpan
+                { Rule = "hot-row-fold"; Version = 1; Span = c.Fn.DeclSpan
                   Subject = plan.ConsumerName
                   Outcome = outcome; Evidence = evidence }
     let a = applyToArr c pinfo
@@ -6193,7 +6214,7 @@ and private tryBindHotRowProducer (c: Ctx) (id: IRId) (name: string) (plan: Blad
         let cepRecord (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
             if Blade.Effects.Decisions.active () then
                 Blade.Effects.Decisions.record
-                    { Rule = "cell-epilogue"; Version = 1; Span = c.DeclSpan
+                    { Rule = "cell-epilogue"; Version = 1; Span = c.Fn.DeclSpan
                       Subject = plan.ConsumerName; Outcome = outcome; Evidence = evidence }
         let cellChain =
             match plan.CellChain with
@@ -6239,14 +6260,14 @@ and private tryBindHotRowProducer (c: Ctx) (id: IRId) (name: string) (plan: Blad
         if cellChain then
             cepRecord Blade.Effects.Applied
                 [ $"llvm lane: row chain interleave: each row's prodsum(row, row) chain advances on each cell of `{plan.ProducerName}` right behind its store (same ops, same flags, same +0)" ]
-        c.ArrSlots.[plan.RowSumId] <- { Elem = accTy; Groups = [ GDense rows ]; Src = APool rsPtr; RowOpBytes = 0L }
+        c.Fn.ArrSlots.[plan.RowSumId] <- { Elem = accTy; Groups = [ GDense rows ]; Src = APool rsPtr; RowOpBytes = 0L }
         true
     | _ ->
         record (Blade.Effects.Declined "the llvm lane keeps the two-pass form: the producer is not a dense rank >= 2 pool it fills row by row")
             [ $"row fold of `{plan.ProducerName}`" ]
         if plan.CellChain.IsSome && Blade.Effects.Decisions.active () then
             Blade.Effects.Decisions.record
-                { Rule = "cell-epilogue"; Version = 1; Span = c.DeclSpan
+                { Rule = "cell-epilogue"; Version = 1; Span = c.Fn.DeclSpan
                   Subject = plan.ConsumerName
                   Outcome = Blade.Effects.Declined "llvm lane: the hot-row schedule itself was not taken (the producer is not a dense rank >= 2 pool it fills row by row)"
                   Evidence = [ $"the hot-row fold of `{plan.ProducerName}` runs its row kernel on each finished row" ] }
@@ -6272,7 +6293,7 @@ and private tryBindFlatEpilogueProducer (c: Ctx) (id: IRId) (name: string) (plan
     let record (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
         if Blade.Effects.Decisions.active () then
             Blade.Effects.Decisions.record
-                { Rule = "cell-epilogue"; Version = 1; Span = c.DeclSpan
+                { Rule = "cell-epilogue"; Version = 1; Span = c.Fn.DeclSpan
                   Subject = plan.ConsumerName
                   Outcome = outcome; Evidence = evidence }
     let declined (why: string) =
@@ -6319,7 +6340,7 @@ and private tryBindFlatEpilogueProducer (c: Ctx) (id: IRId) (name: string) (plan
                         lp.DecidedLlvm.Value <- true
                         if Blade.Effects.Decisions.active () then
                             Blade.Effects.Decisions.record
-                                { Rule = "epilogue-legs"; Version = 1; Span = c.DeclSpan; Subject = lp.Subject
+                                { Rule = "epilogue-legs"; Version = 1; Span = c.Fn.DeclSpan; Subject = lp.Subject
                                   Outcome = Blade.Effects.Declined "llvm lane: a leg's fold kernel or operand does not resolve"
                                   Evidence = [ "the legs keep their joined pass" ] }
                         None
@@ -6354,11 +6375,11 @@ and private tryBindFlatEpilogueProducer (c: Ctx) (id: IRId) (name: string) (plan
                         withFoldFmf c llic (fun () ->
                             coerce c lty (applyKernel c lcl [ KScalar lcur; KScalar lcell ]))
                     ln c ($"store {(llTy lty)} {lnext.Reg}, ptr {lslot}"))
-            c.Slots.[plan.RowSumId] <- (slot, ty)
+            c.Fn.Slots.[plan.RowSumId] <- (slot, ty)
             (match legPlan with
              | Some (lp, _) ->
                 for (l, _, _, lslot, lty, _) in legState do
-                    c.Slots.[l.SlotId] <- (lslot, lty)
+                    c.Fn.Slots.[l.SlotId] <- (lslot, lty)
                 lp.DecidedLlvm.Value <- true
                 let forms =
                     legState |> List.map (fun (l, _, _, _, _, llic) ->
@@ -6367,7 +6388,7 @@ and private tryBindFlatEpilogueProducer (c: Ctx) (id: IRId) (name: string) (plan
                 let legNames = lp.Legs |> List.map _.Name |> String.concat ", "
                 if Blade.Effects.Decisions.active () then
                     Blade.Effects.Decisions.record
-                        { Rule = "epilogue-legs"; Version = 1; Span = c.DeclSpan; Subject = lp.Subject
+                        { Rule = "epilogue-legs"; Version = 1; Span = c.Fn.DeclSpan; Subject = lp.Subject
                           Outcome = Blade.Effects.Applied
                           Evidence = [ $"llvm lane: legs {legNames} folded inside `{lp.ProducerName}`'s one fused loop; the joined pass over the operands is gone" ] @ forms }
              | None -> ())
@@ -6384,7 +6405,7 @@ and private tryBindFlatEpilogueProducer (c: Ctx) (id: IRId) (name: string) (plan
 /// fold flags on the kernel application only), now over stored values.
 and private emitHotRowConsumer (c: Ctx) (id: IRId) (name: string) (declTy: IRType)
                                (plan: Blade.Optimize.HotRowPlan) (kernelExpr: IRExpr) (seedExpr: IRExpr) : unit =
-    let a = c.ArrSlots.[plan.RowSumId]
+    let a = c.Fn.ArrSlots.[plan.RowSumId]
     let cl =
         match resolveCallable kernelExpr with
         | Some cl when cl.Params.Length = 2 -> cl
@@ -6430,7 +6451,7 @@ and private classifyValue (c: Ctx) (e: IRExpr) : ValKind =
     // `let f = lambda(x, y) -> ...`: the lambda already lifted to a module
     // function and the binding is an ALIAS for it (IRPrint's alias table is
     // what every kernel slot resolves through). Nothing to emit.
-    | IRVar (id, _) when c.Callables.ContainsKey id && not (c.ArrSlots.ContainsKey id) && not (c.Slots.ContainsKey id) -> VOpaque
+    | IRVar (id, _) when c.Mod.Callables.ContainsKey id && not (c.Fn.ArrSlots.ContainsKey id) && not (c.Fn.Slots.ContainsKey id) -> VOpaque
     | IRReduceCompute (comp, k, i) ->
         (match emitReduceCompute c comp k i with
          | [ v ] -> VScalar v
@@ -6467,15 +6488,15 @@ and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
     spineStatement c e |> ignore
     match e with
     | IRVar (id, _) ->
-        (match c.ArrSlots.TryGetValue id with
+        (match c.Fn.ArrSlots.TryGetValue id with
          | true, a -> a
          | _ ->
-             if c.LoopObjs.Contains id then
+             if c.Mod.LoopObjs.Contains id then
                  refuse "a loop object (method_for/object_for) used where an array is required"
              else refuse ($"reference to an unbound array (ir id {id})"))
 
     | IRParam (name, _, _) ->
-        (match c.NameArrSlots.TryGetValue name with
+        (match c.Fn.NameArrSlots.TryGetValue name with
          | true, a -> a
          | _ -> refuse ($"reference to array parameter '{name}' outside a function body"))
 
@@ -6536,7 +6557,7 @@ and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
         let rec resolve (seen: Set<IRId>) (expr: IRExpr) =
             match expr with
             | IRVar (id, _) when not (Set.contains id seen) ->
-                (match Map.tryFind id c.BindingValues with
+                (match Map.tryFind id c.Mod.BindingValues with
                  | Some value -> resolve (Set.add id seen) value
                  | None -> expr)
             | _ -> expr
@@ -6579,7 +6600,7 @@ and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
         // (through deferred ALIASES, let alias = delayed: Codex diff review
         // 03cfa2dd round 2)
         let rec isDeferredFrom (seen: Set<IRId>) (id: IRId) =
-            match Map.tryFind id c.BindingValues with
+            match Map.tryFind id c.Mod.BindingValues with
             | Some v when not (seen.Contains id) ->
                 let rec strip (e: IRExpr) = match e with IRCompute x -> strip x | e -> e
                 (match v with
@@ -6598,7 +6619,7 @@ and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
             let total =
                 match resolveCallable o1.Kernel with
                 | Some cl1 ->
-                    (match Blade.IRTotality.auditCallable resolveCallable (fun id -> Map.tryFind id c.BindingValues) isDeferredBinding cl1 [] with
+                    (match Blade.IRTotality.auditCallable resolveCallable (fun id -> Map.tryFind id c.Mod.BindingValues) isDeferredBinding cl1 [] with
                      | Ok () -> true
                      | Error _ -> false)
                 | None -> false
@@ -7128,15 +7149,15 @@ and private materialize (c: Ctx) (a: ArrVal) : ArrVal =
 /// The kernel's scalar tail (`prodsum(a, b) / d`, `* s`) is applied by the
 /// core to the FINISHED triangle, the post-pass the C++ lane applies.
 and private trySyrkTileCore (c: Ctx) (a: ArrVal) : ArrVal option =
-    match syrkCandidates.TryGetValue a with
+    match c.Mod.SyrkCandidates.TryGetValue a with
     | true, cand ->
         let p, k = cand.P, cand.K
         let kc = Blade.CodeGenExprSupport.syrkTileKc k
         let record (rule: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
             if Blade.Effects.Decisions.active () then
                 Blade.Effects.Decisions.record
-                    { Rule = rule; Version = 1; Span = c.DeclSpan
-                      Subject = (if c.DeclName = "" then "main" else c.DeclName)
+                    { Rule = rule; Version = 1; Span = c.Fn.DeclSpan
+                      Subject = (if c.Fn.DeclName = "" then "main" else c.Fn.DeclName)
                       Outcome = outcome; Evidence = evidence }
         let decline (why: string) =
             record "microkernel" (Blade.Effects.Declined why)
@@ -7146,7 +7167,7 @@ and private trySyrkTileCore (c: Ctx) (a: ArrVal) : ArrVal option =
             decline "BLADE_SYRK_TILE=0/off: the brick nest with a per-cell dot (A/B knob)"
         elif not (Blade.CodeGenExprSupport.packedTriWorth p k) then
             decline "below the syrk-tile crossover (p >= 16, k >= 4): the per-cell nest wins"
-        elif c.Callables |> Map.exists (fun _ cl -> cl.IsRepro) then
+        elif c.Mod.Callables |> Map.exists (fun _ cl -> cl.IsRepro) then
             decline "a `where repro` function in the module (the tile object follows the build's contraction mode, not a function's)"
         else
         // The scale, evaluated ONCE, here -- the kernel would evaluate the
@@ -7218,14 +7239,14 @@ and private trySyrkTileCore (c: Ctx) (a: ArrVal) : ArrVal option =
 /// under BLADE_FP_CONTRACT=off and the one-fma-per-step chains under the
 /// default -- the C++ lane's tile bits in both modes (`blade test llvm tiles`).
 and private tryRowTileCore (c: Ctx) (a: ArrVal) : ArrVal option =
-    match rowTileCandidates.TryGetValue a with
+    match c.Mod.RowTileCandidates.TryGetValue a with
     | true, cand ->
         let p, n = cand.P, cand.N
         let record (rule: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
             if Blade.Effects.Decisions.active () then
                 Blade.Effects.Decisions.record
-                    { Rule = rule; Version = 1; Span = c.DeclSpan
-                      Subject = (if c.DeclName = "" then "main" else c.DeclName)
+                    { Rule = rule; Version = 1; Span = c.Fn.DeclSpan
+                      Subject = (if c.Fn.DeclName = "" then "main" else c.Fn.DeclName)
                       Outcome = outcome; Evidence = evidence }
         let tileName, shapeEv =
             match cand.Shape with
@@ -7235,7 +7256,7 @@ and private tryRowTileCore (c: Ctx) (a: ArrVal) : ArrVal option =
         let decline (why: string) =
             record "microkernel" (Blade.Effects.Declined why) [ tileName; shapeEv ]
             None
-        let reproFn = c.Callables |> Map.exists (fun _ cl -> cl.IsRepro)
+        let reproFn = c.Mod.Callables |> Map.exists (fun _ cl -> cl.IsRepro)
         let reproWhy =
             "a `where repro` function in the module (the tile object follows the build's contraction mode, not a function's)"
         // The scale, evaluated ONCE, here -- the kernel would evaluate the
@@ -7355,13 +7376,13 @@ and private tryRowTileCore (c: Ctx) (a: ArrVal) : ArrVal option =
 and private consumeArrOperand (c: Ctx) (e: IRExpr) : ArrVal =
     consumePrereqs c e
     match e with
-    | IRVar (id, _) when not (c.Facts.ReadOnce.Contains id) -> materializeExpr c e
+    | IRVar (id, _) when not (c.Mod.Facts.ReadOnce.Contains id) -> materializeExpr c e
     // A PARTIAL reader retains the in-place consumption only when nothing
     // can tell: a producer that cannot fail (no unread cell's failure to
     // move) -- otherwise the whole map is stored at the statement. (Where
     // the program assigns, also only where the map does not print:
     // soleReadModuleOperand.)
-    | IRVar (id, _) when c.BindingValues.ContainsKey id ->
+    | IRVar (id, _) when c.Mod.BindingValues.ContainsKey id ->
         soleReadModuleOperand c id e (producerCannotFail c id)
     | _ -> emitArr c e
 
@@ -7371,10 +7392,10 @@ and private consumeArrOperand (c: Ctx) (e: IRExpr) : ArrVal =
 /// the C++ lane's genComputeBinding of that let). Module bindings take
 /// materializeExpr / soleReadModuleOperand.
 and private consumePrereqs (c: Ctx) (e: IRExpr) : unit =
-    if not c.InFunction then
+    if not c.Fn.InFunction then
         match e with
-        | IRVar (id, _) when not (c.BindingValues.ContainsKey id) ->
-            (match c.DeferredLetValues.TryGetValue id with
+        | IRVar (id, _) when not (c.Mod.BindingValues.ContainsKey id) ->
+            (match c.Mod.DeferredLetValues.TryGetValue id with
              | true, v -> markNamedInWith c false (Some id) v
              | _ -> ())
         | _ -> ()
@@ -7389,12 +7410,12 @@ and private consumePrereqs (c: Ctx) (e: IRExpr) : unit =
 /// may fail).
 and private tupleNeedsMemberOrderLl (c: Ctx) (elems: IRExpr list) : bool =
     let isProducer (id: IRId) =
-        match c.ArrSlots.TryGetValue id with
+        match c.Fn.ArrSlots.TryGetValue id with
         | true, { Src = APool _ } -> false
         | true, _ -> true
         | _ -> false
     let isDeferredTuple (id: IRId) =
-        match c.TupleSlots.TryGetValue id with
+        match c.Fn.TupleSlots.TryGetValue id with
         | true, parts ->
             not parts.IsEmpty && parts |> List.forall (function VArray { Src = (AVirt _ | AVirtFlat _) } -> true | _ -> false)
         | _ -> false
@@ -7427,7 +7448,7 @@ and private tupleNeedsMemberOrderLl (c: Ctx) (elems: IRExpr list) : bool =
     // it is block-local)
     let dv : Blade.IRLift.DeferredView =
         { IsDeferred = (fun id -> isProducer id || isDeferredTuple id)
-          ValueOf = (fun id -> Map.tryFind id c.BindingValues)
+          ValueOf = (fun id -> Map.tryFind id c.Mod.BindingValues)
           TypeOfExpr = typeOf }
     let structural (x: IRExpr) =
         Blade.IRLift.memberNeedsOrderOf dv x
@@ -7445,8 +7466,8 @@ and private tupleNeedsMemberOrderLl (c: Ctx) (elems: IRExpr list) : bool =
 and private consumeArrOperandAllTotal (c: Ctx) (e: IRExpr) : ArrVal =
     consumePrereqs c e
     match e with
-    | IRVar (id, _) when not (c.Facts.ReadOnce.Contains id) -> materializeExpr c e
-    | IRVar (id, _) when c.BindingValues.ContainsKey id -> soleReadModuleOperand c id e true
+    | IRVar (id, _) when not (c.Mod.Facts.ReadOnce.Contains id) -> materializeExpr c e
+    | IRVar (id, _) when c.Mod.BindingValues.ContainsKey id -> soleReadModuleOperand c id e true
     | _ -> emitArr c e
 
 /// consumeArrOperand for a consumer that reads every cell, cannot fail
@@ -7457,8 +7478,8 @@ and private consumeArrOperandAllTotal (c: Ctx) (e: IRExpr) : ArrVal =
 and private consumeArrOperandAnyOrderTotal (c: Ctx) (e: IRExpr) : ArrVal =
     consumePrereqs c e
     match e with
-    | IRVar (id, _) when not (c.Facts.ReadOnce.Contains id) -> materializeExpr c e
-    | IRVar (id, _) when c.BindingValues.ContainsKey id ->
+    | IRVar (id, _) when not (c.Mod.Facts.ReadOnce.Contains id) -> materializeExpr c e
+    | IRVar (id, _) when c.Mod.BindingValues.ContainsKey id ->
         soleReadModuleOperand c id e (producerCannotFail c id)
     | _ -> emitArr c e
 
@@ -7472,16 +7493,16 @@ and private consumeArrOperandAnyOrderTotal (c: Ctx) (e: IRExpr) : ArrVal =
 and private producerCannotFail (c: Ctx) (id: IRId) : bool =
     let isDeferred (vid: IRId) =
         vid <> id
-        && (match c.ArrSlots.TryGetValue vid with
+        && (match c.Fn.ArrSlots.TryGetValue vid with
             | true, { Src = APool _ } -> false
             | true, _ -> true
             | _ -> false)
     let inputStored (a: IRExpr) =
         match a with
-        | IRVar (vid, _) -> (match c.ArrSlots.TryGetValue vid with | true, { Src = APool _ } -> true | _ -> false)
+        | IRVar (vid, _) -> (match c.Fn.ArrSlots.TryGetValue vid with | true, { Src = APool _ } -> true | _ -> false)
         | IRRange _ -> true
         | _ -> false
-    match Map.tryFind id c.BindingValues with
+    match Map.tryFind id c.Mod.BindingValues with
     | Some (IRApplyCombinator info) ->
         info.Arrays |> List.forall inputStored
         && (Blade.IRTotality.auditApply resolveCallable (fun _ -> None) isDeferred info |> Result.isOk)
@@ -7526,9 +7547,9 @@ and private producerCannotFail (c: Ctx) (id: IRId) : bool =
 ///   C++ lane stores it. The certificate's old "no assignment anywhere" half
 ///   (ModuleFacts.AnyAssignment) stored it in every assigning program.
 and private soleReadModuleOperand (c: Ctx) (id: IRId) (e: IRExpr) (retainFused: bool) : ArrVal =
-    match c.ArrSlots.TryGetValue id with
+    match c.Fn.ArrSlots.TryGetValue id with
     | true, { Src = APool _ } -> emitArr c e
-    | _ when retainFused && not c.Facts.AnyAssignment ->
+    | _ when retainFused && not c.Mod.Facts.AnyAssignment ->
         markForced c id
         emitArr c e
     | _ when retainFused && not (printedAtEnd c id) ->
@@ -7546,7 +7567,7 @@ and private soleReadModuleOperand (c: Ctx) (id: IRId) (e: IRExpr) (retainFused: 
 /// binding whose name this context does not know (a function body's slot
 /// tables) counts as printed, so it is stored.
 and private printedAtEnd (c: Ctx) (id: IRId) : bool =
-    match Map.tryFind id c.ModuleNames with
+    match Map.tryFind id c.Mod.ModuleNames with
     | None -> true
     | Some nm ->
         match Blade.CodeGenState.printSelection () with
@@ -7560,11 +7581,11 @@ and private printedAtEnd (c: Ctx) (id: IRId) : bool =
 /// hand later reads a register that does not dominate them -- refused, fail
 /// closed (the program runs in the C++ lane).
 and private refusePrivateUnhoistable (c: Ctx) (id: IRId) : unit =
-    if c.InFunction && c.DeferredModule.ContainsKey id then
-        match c.ArrSlots.TryGetValue id with
+    if c.Fn.InFunction && c.Mod.DeferredModule.ContainsKey id then
+        match c.Fn.ArrSlots.TryGetValue id with
         | true, { Src = APool _ } -> ()
         | _ ->
-            let nm = defaultArg (Map.tryFind id c.ModuleNames) (string id)
+            let nm = defaultArg (Map.tryFind id c.Mod.ModuleNames) (string id)
             refuse ($"a function body forcing the deferred module binding '{nm}' inside one of its loop scopes (its private evaluation is stored at the body's statement only)")
 
 /// Can forcing module binding `id` be hoisted to the start of the current
@@ -7572,13 +7593,13 @@ and private refusePrivateUnhoistable (c: Ctx) (id: IRId) : unit =
 /// function body (its frame's scope the only one open)? (materializeExpr's
 /// hoist, below, says why each condition is needed.)
 and private forceHoistable (c: Ctx) (id: IRId) : bool =
-    c.StmtStart >= 0
-    && (c.PoolScopes |> Seq.filter (fun s -> not s.IsKernel) |> Seq.length) = (if c.InFunction then 1 else 0)
-    && c.BindingValues.ContainsKey id
-    && c.StmtSlots.ContainsKey id
-    && c.StmtSlots |> Seq.forall (fun kv ->
-           match c.ArrSlots.TryGetValue kv.Key with
-           | true, now -> obj.ReferenceEquals(now, kv.Value) || c.HoistedIds.Contains kv.Key
+    c.Stmt.StmtStart >= 0
+    && (c.Scope.PoolScopes |> Seq.filter (fun s -> not s.IsKernel) |> Seq.length) = (if c.Fn.InFunction then 1 else 0)
+    && c.Mod.BindingValues.ContainsKey id
+    && c.Stmt.StmtSlots.ContainsKey id
+    && c.Stmt.StmtSlots |> Seq.forall (fun kv ->
+           match c.Fn.ArrSlots.TryGetValue kv.Key with
+           | true, now -> obj.ReferenceEquals(now, kv.Value) || c.Stmt.HoistedIds.Contains kv.Key
            | _ -> true)
 
 and private materializeExpr (c: Ctx) (e: IRExpr) : ArrVal =
@@ -7587,11 +7608,11 @@ and private materializeExpr (c: Ctx) (e: IRExpr) : ArrVal =
     // evaluated PRIVATELY, per call (G75: the C++ lane calls the function):
     // no hoist, no slot upgrade (a later call re-reads the current inputs),
     // no print; its captures are still evaluated first
-    | IRVar (id, _) when c.InlinedCallee > 0 && not c.InFunction && c.BindingValues.ContainsKey id
-                         && (match c.ArrSlots.TryGetValue id with
+    | IRVar (id, _) when c.Scope.InlinedCallee > 0 && not c.Fn.InFunction && c.Mod.BindingValues.ContainsKey id
+                         && (match c.Fn.ArrSlots.TryGetValue id with
                              | true, { Src = (AVirt _ | AVirtFlat _) } -> true
                              | _ -> false) ->
-        markNamedInWith c false (Some id) c.BindingValues.[id]
+        markNamedInWith c false (Some id) c.Mod.BindingValues.[id]
         materialize c (emitArr c e)
     | _ ->
     // The producer object this name held BEFORE the force: a deferred alias
@@ -7605,7 +7626,7 @@ and private materializeExpr (c: Ctx) (e: IRExpr) : ArrVal =
     let before =
         match e with
         | IRVar (id, _) ->
-            (match c.ArrSlots.TryGetValue id with
+            (match c.Fn.ArrSlots.TryGetValue id with
              | true, old -> (match old.Src with APool _ -> None | _ -> Some old)
              | _ -> None)
         | _ -> None
@@ -7622,7 +7643,7 @@ and private materializeExpr (c: Ctx) (e: IRExpr) : ArrVal =
         // below would hand later statements a register that does not
         // dominate them (corpus loops/129). The producer closes only over
         // registers of EARLIER statements, so the hoisted code is well
-        // formed; with no tracking scope open nothing else indexes `c.Body`.
+        // formed; with no tracking scope open nothing else indexes `c.Fn.Body`.
         // A force NESTED inside the hoist (the producer's kernel reads
         // another deferred module binding) hoists in turn, to the start of
         // the hoisted block -- ahead of this producer's code, which is the
@@ -7640,40 +7661,40 @@ and private materializeExpr (c: Ctx) (e: IRExpr) : ArrVal =
         // Bindings born in the statement do not count: a module binding's
         // producer cannot name them.
         | IRVar (id, _) when forceHoistable c id ->
-            let outer = c.Body
-            let at = c.StmtStart
+            let outer = c.Fn.Body
+            let at = c.Stmt.StmtStart
             // KERNEL scopes (G184) are open inside the statement, past `at`:
             // the hoisted code runs before them, so they are detached while it
             // is emitted (its pools belong to the statement's own scope, as
             // before) and their body positions move with the insertion.
-            let kernelScopes = c.PoolScopes |> Seq.filter _.IsKernel |> List.ofSeq
-            c.PoolScopes.RemoveAll(fun s -> s.IsKernel) |> ignore
-            c.Body <- ResizeArray()
-            c.StmtStart <- 0
+            let kernelScopes = c.Scope.PoolScopes |> Seq.filter _.IsKernel |> List.ofSeq
+            c.Scope.PoolScopes.RemoveAll(fun s -> s.IsKernel) |> ignore
+            c.Fn.Body <- ResizeArray()
+            c.Stmt.StmtStart <- 0
             try
                 // G199: the inputs first (persistForced), ahead of this block;
                 // in EVERY program -- the kernel captures it reaches are
                 // evaluated here (forceCapture), whatever the snapshot rule
-                if not c.InFunction then markForcedChildren c id
+                if not c.Fn.InFunction then markForcedChildren c id
                 // a function body's PRIVATE map: its deferred module inputs
                 // and captures first, privately (gap G235 (b))
-                elif c.DeferredModule.ContainsKey id then forcePrivatePrereqs c id
+                elif c.Mod.DeferredModule.ContainsKey id then forcePrivatePrereqs c id
                 materialize c (emitArr c e)
             finally
-                let hoisted = c.Body
-                c.Body <- outer
-                c.Body.InsertRange(at, hoisted)
-                c.StmtStart <- at + hoisted.Count
-                c.HoistedIds.Add id |> ignore
+                let hoisted = c.Fn.Body
+                c.Fn.Body <- outer
+                c.Fn.Body.InsertRange(at, hoisted)
+                c.Stmt.StmtStart <- at + hoisted.Count
+                c.Stmt.HoistedIds.Add id |> ignore
                 for s in kernelScopes do
                     s.At <- s.At + hoisted.Count
-                    c.PoolScopes.Add s
+                    c.Scope.PoolScopes.Add s
         | IRVar (id, _) ->
             refusePrivateUnhoistable c id
-            if c.InlineRepointed.Contains id && not c.InFunction && c.BindingValues.ContainsKey id then
-                let nm = defaultArg (Map.tryFind id c.ModuleNames) (string id)
+            if c.Stmt.InlineRepointed.Contains id && not c.Fn.InFunction && c.Mod.BindingValues.ContainsKey id then
+                let nm = defaultArg (Map.tryFind id c.Mod.ModuleNames) (string id)
                 refuse ($"a force of the deferred module binding '{nm}' that cannot be hoisted after a slot was re-pointed inline in the same statement (its pool may not dominate its readers; gap G199)")
-            if not c.InFunction && c.BindingValues.ContainsKey id then markForcedChildren c id
+            if not c.Fn.InFunction && c.Mod.BindingValues.ContainsKey id then markForcedChildren c id
             // a LOCAL deferred let stored here (a block-local alias `let q =
             // p` stores p): its prerequisites -- the captures its kernels
             // reach -- are forced first (gap G216)
@@ -7681,36 +7702,36 @@ and private materializeExpr (c: Ctx) (e: IRExpr) : ArrVal =
             materialize c (emitArr c e)
         | _ -> materialize c (emitArr c e)
     (match e with
-     | IRVar (id, _) when c.ArrSlots.ContainsKey id ->
-         c.ArrSlots.[id] <- a
+     | IRVar (id, _) when c.Fn.ArrSlots.ContainsKey id ->
+         c.Fn.ArrSlots.[id] <- a
          markForced c id
          let sharers =
              match before with
              | Some old ->
                  let sharers =
-                     [ for KeyValue (k, v) in c.ArrSlots do
+                     [ for KeyValue (k, v) in c.Fn.ArrSlots do
                          if k <> id && obj.ReferenceEquals(v, old) then yield k ]
                  for k in sharers do
-                     c.ArrSlots.[k] <- a
-                     if c.BindingValues.ContainsKey k then markForced c k
+                     c.Fn.ArrSlots.[k] <- a
+                     if c.Mod.BindingValues.ContainsKey k then markForced c k
                  let named =
-                     [ for KeyValue (n, v) in c.NameArrSlots do
+                     [ for KeyValue (n, v) in c.Fn.NameArrSlots do
                          if obj.ReferenceEquals(v, old) then yield n ]
-                 for n in named do c.NameArrSlots.[n] <- a
+                 for n in named do c.Fn.NameArrSlots.[n] <- a
                  // G199: a wholly deferred tuple holding this value as a member
                  // holds the same cells from the forcing event on
                  replaceInTuples c old a
                  // only a force that RE-POINTED the slot can stale a producer
-                 refreshProducers c (c.HoistedIds.Contains id)
+                 refreshProducers c (c.Stmt.HoistedIds.Contains id)
                  sharers
              | None -> []
          // G204: a HOISTED upgrade is an exact, unconditional transition of
          // the forced id and of every sharer (withStableArrays admits it)
          if hoisting then
              for k in id :: sharers do
-                 match c.HoistTransitions.TryGetValue k with
+                 match c.Mod.HoistTransitions.TryGetValue k with
                  | true, vs -> vs.Add a
-                 | _ -> c.HoistTransitions.[k] <- ResizeArray [ a ]
+                 | _ -> c.Mod.HoistTransitions.[k] <- ResizeArray [ a ]
          // The upgraded binding may OUTLIVE an open tracking scope: it
          // escapes any scope it predates (its later reads happen after that
          // scope's exit frees). A binding born inside the scope dies with it,
@@ -7720,7 +7741,7 @@ and private materializeExpr (c: Ctx) (e: IRExpr) : ArrVal =
          (match a.Src with
           | APool p ->
               for k in id :: sharers do
-                  if c.PoolScopes |> Seq.exists (fun s -> s.KnownIds.Contains k) then
+                  if c.Scope.PoolScopes |> Seq.exists (fun s -> s.KnownIds.Contains k) then
                       keepPool c k p
           | _ -> ())
      | _ -> ())
@@ -7757,22 +7778,22 @@ and private materializeExpr (c: Ctx) (e: IRExpr) : ArrVal =
 /// held at the build. Only when the program assigns anything, and only in
 /// main (a function body runs on its own slot tables).
 and private recordProducerDeps (c: Ctx) (id: IRId) (value: IRExpr) : unit =
-    if c.Facts.AnyAssignment && not c.InFunction then
+    if c.Mod.Facts.AnyAssignment && not c.Fn.InFunction then
         let deps = ResizeArray<IRId * ArrVal>()
         let seen = HashSet<IRId>()
         iterIRExpr
             (fun n ->
                 match n with
                 | IRVar (v, _) when v <> id && seen.Add v ->
-                    (match c.ArrSlots.TryGetValue v with
+                    (match c.Fn.ArrSlots.TryGetValue v with
                      | true, a -> deps.Add((v, a))
                      | _ -> ())
                 | _ -> ())
             value
         if deps.Count > 0 then
-            if not (c.ProducerDeps.ContainsKey id) then c.ProducerOrder.Add id
-            c.ProducerDeps.[id] <- (value, List.ofSeq deps)
-        else c.ProducerDeps.Remove id |> ignore
+            if not (c.Mod.ProducerDeps.ContainsKey id) then c.Mod.ProducerOrder.Add id
+            c.Mod.ProducerDeps.[id] <- (value, List.ofSeq deps)
+        else c.Mod.ProducerDeps.Remove id |> ignore
 
 /// A COPY of a deferred module map -- `g |> compute`, a member of a tuple
 /// value (formalism 10.2: `(g, 1.0)` evaluates g as `g |> compute` would) --
@@ -7787,10 +7808,10 @@ and private forceCopyInputs (c: Ctx) (e: IRExpr) : unit =
     // In a FUNCTION body a copy of a deferred MODULE map evaluates its
     // prerequisites privately (gap G235 (b)); an inline map copied there is
     // evaluated by applyToArr, which forces its captures itself.
-    if c.InFunction then
+    if c.Fn.InFunction then
         match e with
-        | IRVar (id, _) when c.DeferredModule.ContainsKey id && c.BindingValues.ContainsKey id ->
-            (match c.ArrSlots.TryGetValue id with
+        | IRVar (id, _) when c.Mod.DeferredModule.ContainsKey id && c.Mod.BindingValues.ContainsKey id ->
+            (match c.Fn.ArrSlots.TryGetValue id with
              | true, { Src = (AVirt _ | AVirtFlat _) } -> forcePrivatePrereqs c id
              | _ -> ())
         | IRChoice (l, r) | IRFallback (l, r) ->
@@ -7799,8 +7820,8 @@ and private forceCopyInputs (c: Ctx) (e: IRExpr) : unit =
         | _ -> ()
     else
         match e with
-        | IRVar (id, _) when c.BindingValues.ContainsKey id ->
-            (match c.ArrSlots.TryGetValue id with
+        | IRVar (id, _) when c.Mod.BindingValues.ContainsKey id ->
+            (match c.Fn.ArrSlots.TryGetValue id with
              | true, ({ Src = (AVirt _ | AVirtFlat _) } as slot) ->
                  // a copy of a top-level ALIAS of a deferred map (`let g2 = g`,
                  // chains too: one value, gap G60) is a copy of the map ITSELF
@@ -7811,9 +7832,9 @@ and private forceCopyInputs (c: Ctx) (e: IRExpr) : unit =
                  // program that assigns, its snapshot was hoisted to the
                  // statement's start, ahead of earlier members / arguments.
                  let rec root (seen: Set<IRId>) (x: IRId) =
-                     match Map.tryFind x c.BindingValues with
-                     | Some (IRVar (src, _)) when not (seen.Contains src) && c.BindingValues.ContainsKey src
-                                                  && (match c.ArrSlots.TryGetValue src with
+                     match Map.tryFind x c.Mod.BindingValues with
+                     | Some (IRVar (src, _)) when not (seen.Contains src) && c.Mod.BindingValues.ContainsKey src
+                                                  && (match c.Fn.ArrSlots.TryGetValue src with
                                                       | true, s -> obj.ReferenceEquals(s, slot)
                                                       | _ -> false) ->
                          root (seen.Add x) src
@@ -7823,9 +7844,9 @@ and private forceCopyInputs (c: Ctx) (e: IRExpr) : unit =
                  // a named deferred TUPLE (or an alias of one) copied as a
                  // member: each member is copied, so each member prerequisites
                  // (Codex round 8)
-                 if c.TupleSlots.ContainsKey id then
+                 if c.Fn.TupleSlots.ContainsKey id then
                      let rec membersOf (seen: Set<IRId>) (tid: IRId) =
-                         match Map.tryFind tid c.BindingValues with
+                         match Map.tryFind tid c.Mod.BindingValues with
                          | Some (IRVar (t2, _)) when not (seen.Contains t2) -> membersOf (seen.Add t2) t2
                          | Some (IRTuple es) -> es
                          | _ -> []
@@ -7848,11 +7869,11 @@ and private forceCopyInputs (c: Ctx) (e: IRExpr) : unit =
 /// same deferred value, as an alias slot is) becomes `fresh`.
 and private replaceInTuples (c: Ctx) (old: ArrVal) (fresh: ArrVal) : unit =
     let keys =
-        [ for KeyValue (k, parts) in c.TupleSlots do
+        [ for KeyValue (k, parts) in c.Fn.TupleSlots do
             if parts |> List.exists (function VArray v -> obj.ReferenceEquals(v, old) | _ -> false) then yield k ]
     for k in keys do
-        c.TupleSlots.[k] <-
-            c.TupleSlots.[k] |> List.map (function
+        c.Fn.TupleSlots.[k] <-
+            c.Fn.TupleSlots.[k] |> List.map (function
                 | VArray v when obj.ReferenceEquals(v, old) -> VArray fresh
                 | p -> p)
 
@@ -7867,36 +7888,36 @@ and private replaceInTuples (c: Ctx) (old: ArrVal) (fresh: ArrVal) : unit =
 /// its readers. Every slot, named slot and tuple part sharing the old
 /// producer (an alias class) takes the rebuilt one.
 and private refreshProducers (c: Ctx) (hoisted: bool) : unit =
-    if c.ProducerOrder.Count > 0 && not c.InFunction && not c.RefreshBusy then
-      c.RefreshBusy <- true
+    if c.Mod.ProducerOrder.Count > 0 && not c.Fn.InFunction && not c.Scope.RefreshBusy then
+      c.Scope.RefreshBusy <- true
       try
         let mutable changed = true
         while changed do
             changed <- false
-            for id in List.ofSeq c.ProducerOrder do
-                match c.ProducerDeps.TryGetValue id, c.ArrSlots.TryGetValue id with
+            for id in List.ofSeq c.Mod.ProducerOrder do
+                match c.Mod.ProducerDeps.TryGetValue id, c.Fn.ArrSlots.TryGetValue id with
                 | (true, (value, deps)), (true, cur) when (match cur.Src with AVirt _ | AVirtFlat _ -> true | _ -> false) ->
                     let stale =
                         deps |> List.exists (fun (d, old) ->
-                            match c.ArrSlots.TryGetValue d with
+                            match c.Fn.ArrSlots.TryGetValue d with
                             | true, now -> not (obj.ReferenceEquals(now, old))
                             | _ -> false)
                     if stale then
-                        let before = c.Body.Count
-                        let savedB = c.BuildingDeferred
-                        c.BuildingDeferred <- true
-                        let fresh = try emitArr c value finally c.BuildingDeferred <- savedB
-                        if c.Body.Count <> before then
-                            let nm = defaultArg (Map.tryFind id c.ModuleNames) (string id)
+                        let before = c.Fn.Body.Count
+                        let savedB = c.Scope.BuildingDeferred
+                        c.Scope.BuildingDeferred <- true
+                        let fresh = try emitArr c value finally c.Scope.BuildingDeferred <- savedB
+                        if c.Fn.Body.Count <> before then
+                            let nm = defaultArg (Map.tryFind id c.Mod.ModuleNames) (string id)
                             refuse ($"a deferred value '{nm}' whose operand was forced or rebound after it was bound, and whose rebuild over the current operand would emit code (gap G199)")
                         let sharers =
-                            [ for KeyValue (k, v) in c.ArrSlots do
+                            [ for KeyValue (k, v) in c.Fn.ArrSlots do
                                 if obj.ReferenceEquals(v, cur) then yield k ]
-                        for k in sharers do c.ArrSlots.[k] <- fresh
+                        for k in sharers do c.Fn.ArrSlots.[k] <- fresh
                         let named =
-                            [ for KeyValue (n, v) in c.NameArrSlots do
+                            [ for KeyValue (n, v) in c.Fn.NameArrSlots do
                                 if obj.ReferenceEquals(v, cur) then yield n ]
-                        for n in named do c.NameArrSlots.[n] <- fresh
+                        for n in named do c.Fn.NameArrSlots.[n] <- fresh
                         replaceInTuples c cur fresh
                         recordProducerDeps c id value
                         // HOIST PROVENANCE: a producer rebuilt after a force
@@ -7907,24 +7928,24 @@ and private refreshProducers (c: Ctx) (hoisted: bool) : unit =
                         // baseline). After an inline force or rebind it may
                         // not: the slot change then blocks later hoists.
                         if hoisted then
-                            for k in sharers do c.HoistedIds.Add k |> ignore
+                            for k in sharers do c.Stmt.HoistedIds.Add k |> ignore
                         else
-                            for k in sharers do c.HoistedIds.Remove k |> ignore
-                            if c.StmtStart >= 0 then
-                                for k in sharers do c.InlineRepointed.Add k |> ignore
+                            for k in sharers do c.Stmt.HoistedIds.Remove k |> ignore
+                            if c.Stmt.StmtStart >= 0 then
+                                for k in sharers do c.Stmt.InlineRepointed.Add k |> ignore
                         changed <- true
                 | _ -> ()
-      finally c.RefreshBusy <- false
+      finally c.Scope.RefreshBusy <- false
 
 and private markForced (c: Ctx) (id: IRId) : unit =
     // inside an INLINED callee body the force is the call's own, private
     // (G75, gap G238): no print, no snapshot; its captures are still
     // evaluated (the capture-only walk)
-    if c.InlinedCallee > 0 && not c.InFunction then
-        match Map.tryFind id c.BindingValues with
+    if c.Scope.InlinedCallee > 0 && not c.Fn.InFunction then
+        match Map.tryFind id c.Mod.BindingValues with
         | Some v -> markNamedInWith c false (Some id) v
         | None -> ()
-    elif c.Forced.Add id then
+    elif c.Mod.Forced.Add id then
         markForcedChildren c id
         persistForced c id
 
@@ -7933,8 +7954,8 @@ and private markForced (c: Ctx) (id: IRId) : unit =
 /// but no snapshot of its own -- it is used only where the print selection
 /// excludes the binding, so nothing reads it after this consumption.
 and private markForcedUnstored (c: Ctx) (id: IRId) : unit =
-    if c.InlinedCallee > 0 && not c.InFunction then markForced c id
-    elif c.Forced.Add id then markForcedChildren c id
+    if c.Scope.InlinedCallee > 0 && not c.Fn.InFunction then markForced c id
+    elif c.Mod.Forced.Add id then markForcedChildren c id
 
 /// THE FORCED SNAPSHOT (gap G199, formalism 10.2): a deferred module binding
 /// forced under its own name holds the cells of its FIRST forcing event --
@@ -7965,15 +7986,15 @@ and private forceCapture (c: Ctx) (id: IRId) : unit =
     // inside an INLINED named callee the capture is EVALUATED privately
     // (the C++ call evaluates it per call; gap G238, Codex round 3: marking
     // alone evaluated nothing, so an extents-only capture lost its failure)
-    if c.InlinedCallee > 0 && not c.InFunction && c.BindingValues.ContainsKey id
-       && (match c.ArrSlots.TryGetValue id with
+    if c.Scope.InlinedCallee > 0 && not c.Fn.InFunction && c.Mod.BindingValues.ContainsKey id
+       && (match c.Fn.ArrSlots.TryGetValue id with
            | true, { Src = (AVirt _ | AVirtFlat _) } -> true
            | _ -> false) then
-        materializeExpr c (IRVar (id, typeOf c.BindingValues.[id])) |> ignore
-    elif not c.InFunction && c.InlinedCallee = 0 && c.BindingValues.ContainsKey id then
-        match c.ArrSlots.TryGetValue id with
+        materializeExpr c (IRVar (id, typeOf c.Mod.BindingValues.[id])) |> ignore
+    elif not c.Fn.InFunction && c.Scope.InlinedCallee = 0 && c.Mod.BindingValues.ContainsKey id then
+        match c.Fn.ArrSlots.TryGetValue id with
         | true, { Src = (AVirt _ | AVirtFlat _) } when forceHoistable c id ->
-            materializeExpr c (IRVar (id, typeOf c.BindingValues.[id])) |> ignore
+            materializeExpr c (IRVar (id, typeOf c.Mod.BindingValues.[id])) |> ignore
         | _ -> markForced c id
     // G235 (b): inside a FUNCTION body a capture of a deferred MODULE map is
     // EVALUATED where its kernel is formed -- privately, per call (G75: the
@@ -7983,18 +8004,18 @@ and private forceCapture (c: Ctx) (id: IRId) : unit =
     // A capture read only through a static extent used to evaluate nothing,
     // so its failure (BL8013) disappeared. Where the private pool cannot be
     // stored (a loop scope of the body) the program is refused (C++ lane).
-    elif c.InFunction && not c.BuildingDeferred && c.DeferredModule.ContainsKey id
-         && c.BindingValues.ContainsKey id
-         && (match c.ArrSlots.TryGetValue id with
+    elif c.Fn.InFunction && not c.Scope.BuildingDeferred && c.Mod.DeferredModule.ContainsKey id
+         && c.Mod.BindingValues.ContainsKey id
+         && (match c.Fn.ArrSlots.TryGetValue id with
              | true, { Src = (AVirt _ | AVirtFlat _) } -> true
              | _ -> false) then
         forcePrivatePrereqs c id
         if forceHoistable c id then
-            materializeExpr c (IRVar (id, typeOf c.BindingValues.[id])) |> ignore
+            materializeExpr c (IRVar (id, typeOf c.Mod.BindingValues.[id])) |> ignore
         else refusePrivateUnhoistable c id
     // any other capture in a function body: stored at its let (S2) or a
     // parameter -- nothing to force, nothing to print
-    elif c.InFunction then ()
+    elif c.Fn.InFunction then ()
     else markForced c id
 
 /// The private prerequisites of a deferred MODULE map a function body is about
@@ -8003,11 +8024,11 @@ and private forceCapture (c: Ctx) (id: IRId) : unit =
 /// function arm) -- inputs before captures, as the C++ lane forces them.
 and private forcePrivatePrereqs (c: Ctx) (id: IRId) : unit =
     let privateMap (x: IRId) =
-        x <> id && c.DeferredModule.ContainsKey x && c.BindingValues.ContainsKey x
-        && (match c.ArrSlots.TryGetValue x with
+        x <> id && c.Mod.DeferredModule.ContainsKey x && c.Mod.BindingValues.ContainsKey x
+        && (match c.Fn.ArrSlots.TryGetValue x with
             | true, { Src = (AVirt _ | AVirtFlat _) } -> true
             | _ -> false)
-    match Map.tryFind id c.BindingValues with
+    match Map.tryFind id c.Mod.BindingValues with
     | Some (IRApplyCombinator info) ->
         for a in info.Arrays do
             match a with
@@ -8022,15 +8043,15 @@ and private forcePrivatePrereqs (c: Ctx) (id: IRId) : unit =
     | _ -> ()
 
 and private persistForced (c: Ctx) (id: IRId) : unit =
-    if c.Facts.AnyAssignment && not c.InFunction then
-        match c.ArrSlots.TryGetValue id, Map.tryFind id c.BindingValues with
+    if c.Mod.Facts.AnyAssignment && not c.Fn.InFunction then
+        match c.Fn.ArrSlots.TryGetValue id, Map.tryFind id c.Mod.BindingValues with
         | (true, a), Some v when (match a.Src with APool _ -> false | _ -> true) && forceHoistable c id ->
             materializeExpr c (IRVar (id, typeOf v)) |> ignore
         // the force cannot be placed after an INLINE re-point of the
         // statement (Codex round 4: an extents-only capture after a rebind):
         // refused rather than left a producer read after a later write
-        | (true, a), Some _ when (match a.Src with APool _ -> false | _ -> true) && c.InlineRepointed.Contains id ->
-            let nm = defaultArg (Map.tryFind id c.ModuleNames) (string id)
+        | (true, a), Some _ when (match a.Src with APool _ -> false | _ -> true) && c.Stmt.InlineRepointed.Contains id ->
+            let nm = defaultArg (Map.tryFind id c.Mod.ModuleNames) (string id)
             refuse ($"a forced snapshot of the deferred module binding '{nm}' that cannot be hoisted after a slot was re-pointed inline in the same statement (gap G199)")
         | _ -> ()
 
@@ -8041,7 +8062,7 @@ and private persistForced (c: Ctx) (id: IRId) : unit =
 /// (materializeExpr), so the inputs are evaluated first, the C++ lane's
 /// order (forceDeferredArrayInput forces a map's inputs ahead of its nest).
 and private markForcedChildren (c: Ctx) (id: IRId) : unit =
-    match Map.tryFind id c.BindingValues with
+    match Map.tryFind id c.Mod.BindingValues with
     | None -> ()
     | Some v -> markNamedIn c (Some id) v
 
@@ -8068,7 +8089,7 @@ and private markNamedInWith (c: Ctx) (markInputs: bool) (self: IRId option) (v: 
     // G243: an earlier private operand of the fold being emitted is READ
     // privately as an INPUT (never marked or forced under its own name as
     // one); a CAPTURE of it still forces it under its own name (G214)
-    let notPrivateInput (x: IRId) = not (c.PrivateOperandSkip.Contains x)
+    let notPrivateInput (x: IRId) = not (c.Scope.PrivateOperandSkip.Contains x)
     let visited = HashSet<IRId>()
     let rec walk (e: IRExpr) =
         match e with
@@ -8098,12 +8119,12 @@ and private markNamedInWith (c: Ctx) (markInputs: bool) (self: IRId option) (v: 
             // after it. Without assignments nothing is persisted and the
             // choice stays lazy (pre-existing, G236).
             (match e, l with
-             | (IRChoice _ | IRFallback _), IRVar (oid, _) when c.Facts.AnyAssignment && not c.InFunction && c.InlinedCallee = 0
-                                             && c.BindingValues.ContainsKey oid ->
-                 (match c.ArrSlots.TryGetValue oid with
+             | (IRChoice _ | IRFallback _), IRVar (oid, _) when c.Mod.Facts.AnyAssignment && not c.Fn.InFunction && c.Scope.InlinedCallee = 0
+                                             && c.Mod.BindingValues.ContainsKey oid ->
+                 (match c.Fn.ArrSlots.TryGetValue oid with
                   | true, ({ Src = (AVirt _ | AVirtFlat _) } as a) ->
                       materialize c a |> ignore
-                      if c.StmtStart >= 0 then c.StmtStart <- max c.StmtStart c.Body.Count
+                      if c.Stmt.StmtStart >= 0 then c.Stmt.StmtStart <- max c.Stmt.StmtStart c.Fn.Body.Count
                   | _ -> ())
              | _ -> ())
             forceCopyInputs c r
@@ -8118,15 +8139,15 @@ and private markNamedInWith (c: Ctx) (markInputs: bool) (self: IRId option) (v: 
                 match resolveKernel info.Kernel with
                 | Some rk ->
                     rk.Callable.Captures |> List.exists (fun cap ->
-                        notSelf cap.Id && c.BindingValues.ContainsKey cap.Id
-                        && (match c.ArrSlots.TryGetValue cap.Id with
+                        notSelf cap.Id && c.Mod.BindingValues.ContainsKey cap.Id
+                        && (match c.Fn.ArrSlots.TryGetValue cap.Id with
                             | true, { Src = (AVirt _ | AVirtFlat _) } -> true
                             | _ -> false))
                 | None -> false
-            if capturesForced && not c.InFunction then
+            if capturesForced && not c.Fn.InFunction then
                 for a in info.Arrays do
                     match a with
-                    | IRVar (aid, _) when notSelf aid && notPrivateInput aid && c.BindingValues.ContainsKey aid -> forceCapture c aid
+                    | IRVar (aid, _) when notSelf aid && notPrivateInput aid && c.Mod.BindingValues.ContainsKey aid -> forceCapture c aid
                     | _ -> ()
             List.iter walk info.Arrays
             walk info.Loop
@@ -8137,14 +8158,14 @@ and private markNamedInWith (c: Ctx) (markInputs: bool) (self: IRId option) (v: 
         | ExprShape (children, _) ->
             children |> List.iter walk
             match e with
-            | IRVar (src, _) when markInputs && notSelf src && notPrivateInput src && c.ArrSlots.ContainsKey src -> markForced c src
-            | IRVar (src, _) when not markInputs && notSelf src && c.ArrSlots.ContainsKey src && visited.Add src ->
-                (match c.ArrSlots.TryGetValue src, Map.tryFind src c.BindingValues with
+            | IRVar (src, _) when markInputs && notSelf src && notPrivateInput src && c.Fn.ArrSlots.ContainsKey src -> markForced c src
+            | IRVar (src, _) when not markInputs && notSelf src && c.Fn.ArrSlots.ContainsKey src && visited.Add src ->
+                (match c.Fn.ArrSlots.TryGetValue src, Map.tryFind src c.Mod.BindingValues with
                  | (true, { Src = (AVirt _ | AVirtFlat _) }), Some sv -> walk sv
                  // a LOCAL deferred let reached through a local alias
                  // (`let q = p`; gap G216): its value is in DeferredLetValues
                  | (true, { Src = (AVirt _ | AVirtFlat _) }), None ->
-                     (match c.DeferredLetValues.TryGetValue src with
+                     (match c.Mod.DeferredLetValues.TryGetValue src with
                       | true, sv -> walk sv
                       | _ -> ())
                  | _ -> ())
@@ -8153,11 +8174,11 @@ and private markNamedInWith (c: Ctx) (markInputs: bool) (self: IRId option) (v: 
             // under its own name before the nest; gap G199): marked here
             // even when every read of it in the body folds to a constant
             // (`extents(d)` of a static extent) and so forces nothing.
-            | IRVar (fid, _) when c.Callables.ContainsKey fid ->
+            | IRVar (fid, _) when c.Mod.Callables.ContainsKey fid ->
                 (match resolveCallable e with
                  | Some cl ->
                      for cap in cl.Captures do
-                         if notSelf cap.Id && c.ArrSlots.ContainsKey cap.Id then forceCapture c cap.Id
+                         if notSelf cap.Id && c.Fn.ArrSlots.ContainsKey cap.Id then forceCapture c cap.Id
                  | None -> ())
             | _ -> ()
     walk v
@@ -8213,13 +8234,13 @@ and private withKernelScope<'T> (c: Ctx) (retType: IRType) (owned: IRParam list)
     // the application's parameters are LIVE while its body is emitted (a
     // loop inside it must not treat them as dead: emitCountedLoopTo)
     for p in owned do
-        c.LiveParams.[p.VarId] <- (match c.LiveParams.TryGetValue p.VarId with | true, n -> n + 1 | _ -> 1)
+        c.Scope.LiveParams.[p.VarId] <- (match c.Scope.LiveParams.TryGetValue p.VarId with | true, n -> n + 1 | _ -> 1)
     try withKernelScopeCore c retType owned body
     finally
         for p in owned do
-            match c.LiveParams.TryGetValue p.VarId with
-            | true, n when n > 1 -> c.LiveParams.[p.VarId] <- n - 1
-            | _ -> c.LiveParams.Remove p.VarId |> ignore
+            match c.Scope.LiveParams.TryGetValue p.VarId with
+            | true, n when n > 1 -> c.Scope.LiveParams.[p.VarId] <- n - 1
+            | _ -> c.Scope.LiveParams.Remove p.VarId |> ignore
 
 and private withKernelScopeCore<'T> (c: Ctx) (retType: IRType) (owned: IRParam list) (body: unit -> 'T) : 'T =
     let rec plain (t: IRType) =
@@ -8228,22 +8249,22 @@ and private withKernelScopeCore<'T> (c: Ctx) (retType: IRType) (owned: IRParam l
         | _ -> (match scalarTyOf t with Some s -> s <> ScVoid && s <> ScStr | None -> false)
     if not (plain retType) then body ()
     else
-    let arrBefore = Dictionary(c.ArrSlots)
-    let namesBefore = Dictionary(c.NameArrSlots)
-    let tuplesBefore = Dictionary(c.TupleSlots)
+    let arrBefore = Dictionary(c.Fn.ArrSlots)
+    let namesBefore = Dictionary(c.Fn.NameArrSlots)
+    let tuplesBefore = Dictionary(c.Fn.TupleSlots)
     pushPoolScopeKind c true
-    let opened = c.PoolScopes.[c.PoolScopes.Count - 1]
+    let opened = c.Scope.PoolScopes.[c.Scope.PoolScopes.Count - 1]
     // APPLICATION-OWNED PARAMETERS (gap G204): a parameter of this application
     // bound to an UNSTORED value that no other binding shares (a row view of
     // a deferred producer) is the application's -- its materialization in the
     // body is freed at the cleanup. A stored or shared argument keeps today's
     // rule (its owner is the scope its storage or sharer was born in).
     for p in owned do
-        match c.ArrSlots.TryGetValue p.VarId with
+        match c.Fn.ArrSlots.TryGetValue p.VarId with
         | true, v ->
             let stored = (match v.Src with APool _ -> true | _ -> false)
             let shared =
-                c.ArrSlots |> Seq.exists (fun kv -> kv.Key <> p.VarId && obj.ReferenceEquals(kv.Value, v))
+                c.Fn.ArrSlots |> Seq.exists (fun kv -> kv.Key <> p.VarId && obj.ReferenceEquals(kv.Value, v))
             if not stored && not shared then opened.OwnedIds.Add p.VarId |> ignore
         | _ -> ()
     let v =
@@ -8251,16 +8272,16 @@ and private withKernelScopeCore<'T> (c: Ctx) (retType: IRType) (owned: IRParam l
         with _ ->
             // a refusal unwinds: drop the scope (and anything left above it)
             // without emitting, so a caller that recovers sees the old stack
-            let k = c.PoolScopes.FindLastIndex(fun x -> obj.ReferenceEquals(x, opened))
-            if k >= 0 then c.PoolScopes.RemoveRange(k, c.PoolScopes.Count - k)
+            let k = c.Scope.PoolScopes.FindLastIndex(fun x -> obj.ReferenceEquals(x, opened))
+            if k >= 0 then c.Scope.PoolScopes.RemoveRange(k, c.Scope.PoolScopes.Count - k)
             reraise ()
-    if c.PoolScopes.Count = 0 || not (obj.ReferenceEquals(c.PoolScopes.[c.PoolScopes.Count - 1], opened)) then
+    if c.Scope.PoolScopes.Count = 0 || not (obj.ReferenceEquals(c.Scope.PoolScopes.[c.Scope.PoolScopes.Count - 1], opened)) then
         refuse "a kernel body left a pool scope open"
     // a hoisted force's value (its binding and every alias the force
     // upgraded hold it) was allocated before the statement: not an escape
     let hoistedVals =
-        [ for id in c.HoistedIds do
-            match c.ArrSlots.TryGetValue id with
+        [ for id in c.Stmt.HoistedIds do
+            match c.Fn.ArrSlots.TryGetValue id with
             | true, a -> yield a
             | _ -> () ]
     let rec holdsArray (k: ValKind) =
@@ -8274,7 +8295,7 @@ and private withKernelScopeCore<'T> (c: Ctx) (retType: IRType) (owned: IRParam l
     // dead once that application ends -- never an escape
     let paramIds = lazy (
         let h = HashSet<IRId>()
-        for KeyValue (_, cl) in c.Callables do
+        for KeyValue (_, cl) in c.Mod.Callables do
             for p in cl.Params do h.Add p.VarId |> ignore
         h)
     // a rebinding to storage that existed before the application (`out = a`,
@@ -8296,7 +8317,7 @@ and private withKernelScopeCore<'T> (c: Ctx) (retType: IRType) (owned: IRParam l
     for h in hoistedVals do addRoots (VArray h)
     let escapedIds =
         [ for kv in arrBefore do
-            match c.ArrSlots.TryGetValue kv.Key with
+            match c.Fn.ArrSlots.TryGetValue kv.Key with
             | true, now ->
                 if not (obj.ReferenceEquals(now, kv.Value))
                    && not (hoistedVals |> List.exists (fun h -> obj.ReferenceEquals(h, now)))
@@ -8306,7 +8327,7 @@ and private withKernelScopeCore<'T> (c: Ctx) (retType: IRType) (owned: IRParam l
         // a tuple binding rebound to one holding an array (a scalar-only
         // tuple -- a fold's tuple parameters -- holds no storage)
         @ [ for kv in tuplesBefore do
-              match c.TupleSlots.TryGetValue kv.Key with
+              match c.Fn.TupleSlots.TryGetValue kv.Key with
               | true, now -> if not (obj.ReferenceEquals(now, kv.Value)) && (now |> List.exists holdsArray) then yield kv.Key
               | _ -> yield kv.Key ]
     let escaped = not escapedIds.IsEmpty
@@ -8316,21 +8337,21 @@ and private withKernelScopeCore<'T> (c: Ctx) (retType: IRType) (owned: IRParam l
         if opened.Pools.Count > 0 then
             let names =
                 escapedIds |> List.truncate 3
-                |> List.map (fun id -> defaultArg (Map.tryFind id c.ModuleNames) (string id))
+                |> List.map (fun id -> defaultArg (Map.tryFind id c.Mod.ModuleNames) (string id))
                 |> String.concat ", "
             ln c ($"; G204: kernel application pools kept -- {names} may retain them (an escape or unproved provenance)")
-        c.PoolScopes.RemoveAt(c.PoolScopes.Count - 1)
-        if c.PoolScopes.Count > 0 then
-            c.PoolScopes.[c.PoolScopes.Count - 1].Pools.AddRange opened.Pools
+        c.Scope.PoolScopes.RemoveAt(c.Scope.PoolScopes.Count - 1)
+        if c.Scope.PoolScopes.Count > 0 then
+            c.Scope.PoolScopes.[c.Scope.PoolScopes.Count - 1].Pools.AddRange opened.Pools
     else
         if opened.Pools.Count > 0 then ln c "; G184: kernel application cleanup"
         popPoolScope c None true
-        for k in List.ofSeq c.ArrSlots.Keys do
-            if not (arrBefore.ContainsKey k) then c.ArrSlots.Remove k |> ignore
-        for k in List.ofSeq c.TupleSlots.Keys do
-            if not (tuplesBefore.ContainsKey k) then c.TupleSlots.Remove k |> ignore
-        c.NameArrSlots.Clear()
-        for kv in namesBefore do c.NameArrSlots.[kv.Key] <- kv.Value
+        for k in List.ofSeq c.Fn.ArrSlots.Keys do
+            if not (arrBefore.ContainsKey k) then c.Fn.ArrSlots.Remove k |> ignore
+        for k in List.ofSeq c.Fn.TupleSlots.Keys do
+            if not (tuplesBefore.ContainsKey k) then c.Fn.TupleSlots.Remove k |> ignore
+        c.Fn.NameArrSlots.Clear()
+        for kv in namesBefore do c.Fn.NameArrSlots.[kv.Key] <- kv.Value
     v
 
 /// Inline a kernel at a call site: bind its parameters, emit its body. Kernels
@@ -8390,11 +8411,11 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
     // module maps, are forced first -- in every program
     // In a FUNCTION body the same, privately per call (forceCapture's
     // function arm, gap G235 (b)): only deferred MODULE maps are forced there.
-    if not c.BuildingDeferred then
+    if not c.Scope.BuildingDeferred then
         let deferredModule (id: IRId) =
-            c.BindingValues.ContainsKey id
-            && (not c.InFunction || c.DeferredModule.ContainsKey id)
-            && (match c.ArrSlots.TryGetValue id with
+            c.Mod.BindingValues.ContainsKey id
+            && (not c.Fn.InFunction || c.Mod.DeferredModule.ContainsKey id)
+            && (match c.Fn.ArrSlots.TryGetValue id with
                 | true, { Src = (AVirt _ | AVirtFlat _) } -> true
                 | _ -> false)
         let caps = rk.Callable.Captures |> List.filter (fun cap -> deferredModule cap.Id)
@@ -8410,7 +8431,7 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
             for a in info.Arrays do
                 match a with
                 | IRVar (aid, _) when deferredModule aid ->
-                    if c.InFunction then forcePrivatePrereqs c aid else markForcedChildren c aid
+                    if c.Fn.InFunction then forcePrivatePrereqs c aid else markForcedChildren c aid
                 | _ -> ()
     // A CLOSED-FORM DOMAIN range (`range<R>` over a static struct with linear
     // conjuncts) is a producer over the GDomain group: the kernel at the
@@ -8432,7 +8453,7 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
                 | t -> requireScalar "a domain map's result" t
         // The cell code of a closed-form domain: in Int64 -> Float64 split scope.
         let produce = fun c2 xs -> Blade.CodeGenExprSupport.withI64SplitScope true (fun () -> coerce c2 elem (applyKernel c2 cl (xs |> List.map KScalar)))
-        c.DomainMapBodies.[box produce] <- cl.Body
+        c.Mod.DomainMapBodies.[box produce] <- cl.Body
         { Elem = elem; Groups = [ GDomain plan ]; RowOpBytes = 0L; Src = AVirt produce }
     // Every OTHER tabulated range -- a table-enumerated static struct (its
     // conjuncts are not linear, so there is no affine nest) or a SparseIdx key
@@ -8628,16 +8649,16 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
     // unproved -- a producer this lane cannot see (a function-local deferred
     // let), a Reynolds kernel, a deferred operand of the producer -- is forced.
     let isDeferredId (id: IRId) =
-        match c.ArrSlots.TryGetValue id with
+        match c.Fn.ArrSlots.TryGetValue id with
         | true, v -> (match v.Src with AVirt _ | AVirtFlat _ -> true | _ -> false)
         | _ -> false
-    let consumerWrites = lazy (Blade.CodeGenExprSupport.exprMayWriteIn c.BindingValues (IRApplyCombinator info))
+    let consumerWrites = lazy (Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues (IRApplyCombinator info))
     let deferredValue (id: IRId) =
         if not (isDeferredId id) then None
         else
-            match Map.tryFind id c.BindingValues with
+            match Map.tryFind id c.Mod.BindingValues with
             | Some v -> Some v
-            | None -> (match c.DeferredLetValues.TryGetValue id with | true, v -> Some v | _ -> None)
+            | None -> (match c.Mod.DeferredLetValues.TryGetValue id with | true, v -> Some v | _ -> None)
     let streamRow (a: IRExpr) =
         let producer =
             match a with
@@ -8653,7 +8674,7 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
             let dOf (id: IRId) = deferredValue id
             List.forall storedOperand p.Arrays
             && (match Blade.IRTotality.auditApply res dOf isDeferredId p with Ok () -> true | Error _ -> false)
-            && not (Blade.CodeGenExprSupport.exprMayWriteIn c.BindingValues (IRApplyCombinator p))
+            && not (Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues (IRApplyCombinator p))
             && not consumerWrites.Value
         | _ -> false
     let operands =
@@ -8949,10 +8970,10 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
                 acc) }
     |> fun (produced: ArrVal) ->
         (match syrkCandidate with
-         | Some cand -> syrkCandidates.AddOrUpdate(produced, cand)
+         | Some cand -> c.Mod.SyrkCandidates.AddOrUpdate(produced, cand)
          | None -> ())
         (match rowTileCandidate with
-         | Some cand -> rowTileCandidates.AddOrUpdate(produced, cand)
+         | Some cand -> c.Mod.RowTileCandidates.AddOrUpdate(produced, cand)
          | None -> ())
         produced
 
@@ -9105,9 +9126,9 @@ and private emitReduce (c: Ctx) (arrExpr: IRExpr) (kernelExpr: IRExpr) (initExpr
             match resolveKernel k with
             | Some rk ->
                 for cap in rk.Callable.Captures do
-                    if c.BindingValues.ContainsKey cap.Id
-                       && (not c.InFunction || c.DeferredModule.ContainsKey cap.Id) then
-                        match c.ArrSlots.TryGetValue cap.Id with
+                    if c.Mod.BindingValues.ContainsKey cap.Id
+                       && (not c.Fn.InFunction || c.Mod.DeferredModule.ContainsKey cap.Id) then
+                        match c.Fn.ArrSlots.TryGetValue cap.Id with
                         | true, { Src = (AVirt _ | AVirtFlat _) } -> forceCapture c cap.Id
                         | _ -> ()
             | None -> ()
@@ -9116,10 +9137,10 @@ and private emitReduce (c: Ctx) (arrExpr: IRExpr) (kernelExpr: IRExpr) (initExpr
     // (a choice / guard over a writing map, a named deferred map read inside
     // an inlined kernel) runs inside this fold, so its writes keep the fold's
     // serial association here exactly as in emitReduceCompute.
-    let saved = c.FoldOperandWrites
-    c.FoldOperandWrites <- saved || Blade.CodeGenExprSupport.exprMayWriteIn c.BindingValues arrExpr
+    let saved = c.Scope.FoldOperandWrites
+    c.Scope.FoldOperandWrites <- saved || Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues arrExpr
     try emitReduceCore c arrExpr kernelExpr initExpr
-    finally c.FoldOperandWrites <- saved
+    finally c.Scope.FoldOperandWrites <- saved
 
 and private emitReduceCore (c: Ctx) (arrExpr: IRExpr) (kernelExpr: IRExpr) (initExpr: IRExpr option) : Val =
     // The operand is CONSUMED, not forced. `readCell` runs a producer
@@ -9144,12 +9165,12 @@ and private emitReduceCore (c: Ctx) (arrExpr: IRExpr) (kernelExpr: IRExpr) (init
     match arrExpr, initExpr with
     | IRVar (mid, _), None when (match Blade.Optimize.CompactionTable.tryFoldMap mid with
                                  | Some p ->
-                                     (match c.ArrSlots.TryGetValue p.CompoundId with
+                                     (match c.Fn.ArrSlots.TryGetValue p.CompoundId with
                                       | true, { Src = APool _; Elem = ScF64; Groups = [ GCompact _ ] } -> true
                                       | _ -> false)
                                  | None -> false) ->
         let p = (Blade.Optimize.CompactionTable.tryFoldMap mid).Value
-        let y = c.ArrSlots.[p.CompoundId]
+        let y = c.Fn.ArrSlots.[p.CompoundId]
         let len = soleExtentOp y
         let isEmpty = freshReg c
         ln c ($"{isEmpty} = icmp eq i64 {len}, 0")
@@ -9200,7 +9221,7 @@ and private emitReduceCore (c: Ctx) (arrExpr: IRExpr) (kernelExpr: IRExpr) (init
         // whose only reader is this fold -- has nobody to share with, so it
         // is consumed like the anonymous case (`ModuleFacts.ReadOnce`).
         //
-        | IRVar (id, _) when not (c.Facts.ReadOnce.Contains id) -> materializeExpr c arrExpr
+        | IRVar (id, _) when not (c.Mod.Facts.ReadOnce.Contains id) -> materializeExpr c arrExpr
         // A SOLE-READ MODULE BINDING: consume it, but still mark it forced.
         // The two things `materializeExpr` bundles come apart here. Storage
         // is not wanted -- this fold may be emitted inside a loop nest, and
@@ -9215,7 +9236,7 @@ and private emitReduceCore (c: Ctx) (arrExpr: IRExpr) (kernelExpr: IRExpr) (init
         // Where the force can be hoisted to the statement's start it is
         // stored there instead (gap G60 (b), soleReadModuleOperand), so the
         // print reads the first-forcing cells.
-        | IRVar (id, _) when c.BindingValues.ContainsKey id ->
+        | IRVar (id, _) when c.Mod.BindingValues.ContainsKey id ->
             // the retention certificate: a total fold kernel and seed
             // (IRTotality's closed whitelist); where the program assigns,
             // soleReadModuleOperand also stores a printed operand
@@ -9227,7 +9248,7 @@ and private emitReduceCore (c: Ctx) (arrExpr: IRExpr) (kernelExpr: IRExpr) (init
             let consumerTotal () =
                 let noDeferred (_: IRId) : IRExpr option = None
                 let isDeferred (vid: IRId) =
-                    match c.ArrSlots.TryGetValue vid with
+                    match c.Fn.ArrSlots.TryGetValue vid with
                     | true, { Src = APool _ } -> false
                     | true, _ -> true
                     | _ -> false
@@ -9277,7 +9298,7 @@ and private emitReduceCore (c: Ctx) (arrExpr: IRExpr) (kernelExpr: IRExpr) (init
         let diagonal =
             match a.Src with
             | AVirt produce when seeded && licensed ->
-                let body = match c.DomainMapBodies.TryGetValue (box produce) with | true, b -> Some b | _ -> None
+                let body = match c.Mod.DomainMapBodies.TryGetValue (box produce) with | true, b -> Some b | _ -> None
                 (match Blade.CodeGenExprSupport.domainFoldOrder (Some cl) body plan with
                  | Blade.CodeGenExprSupport.DomainDiagonalOrder dg -> Some dg
                  | Blade.CodeGenExprSupport.DomainLexOrder _ -> None)
@@ -9502,7 +9523,7 @@ and private emitCompactFold (c: Ctx) (a: ArrVal) (cl: IRCallable) (accTy: Sc) (i
 /// the compact operand answers flat reads in this lane (a pool, or a
 /// cell-congruent producer); anything else falls back to the logical walk.
 and private tryOrbitFold (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExpr) (initExpr: IRExpr) : Val option =
-    let name id = match Map.tryFind id c.ModuleNames with Some n -> n | None -> $"__v{id}"
+    let name id = match Map.tryFind id c.Mod.ModuleNames with Some n -> n | None -> $"__v{id}"
     match Blade.OrbitFold.recognise id resolveCallable name compExpr kernelExpr initExpr with
     | Blade.OrbitFold.Orbit p ->
         match scalarTyOf (IRTScalar p.AccTy), scalarTyOf (IRTScalar p.ElemTy) with
@@ -9513,8 +9534,8 @@ and private tryOrbitFold (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExpr) (initE
         // evaluations, not just reassociate them. Declined BEFORE anything is
         // emitted; the logical walk keeps the normal forcing / read policy.
         | Some accTy, Some _ when (accTy = ScF64 || accTy = ScI64)
-                                  && (c.FoldOperandWrites
-                                      || Blade.CodeGenExprSupport.exprMayWriteIn c.BindingValues p.SourceExpr) -> None
+                                  && (c.Scope.FoldOperandWrites
+                                      || Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues p.SourceExpr) -> None
         | Some accTy, Some _ when accTy = ScF64 || accTy = ScI64 ->
             let a = emitArr c p.SourceExpr
             (match soleSimplexR a.Groups with
@@ -9528,7 +9549,7 @@ and private tryOrbitFold (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExpr) (initE
                  // pure deferred map over a symmetric array, read only by a
                  // nested kernel's fold, was left off this lane's print list).
                  (match p.SourceExpr with
-                  | IRVar (sid, _) when c.BindingValues.ContainsKey sid -> markForced c sid
+                  | IRVar (sid, _) when c.Mod.BindingValues.ContainsKey sid -> markForced c sid
                   | _ -> ())
                  Some (emitOrbitFold c p a accTy)
              | _ -> None)
@@ -9548,22 +9569,22 @@ and private emitOrbitFold (c: Ctx) (p: Blade.OrbitFold.OrbitPlan) (a: ArrVal) (a
         let slot = allocaOf c (llTy v.Ty)
         ln c ($"store {(llTy v.Ty)} {v.Reg}, ptr {slot}")
         let rv = Blade.OrbitFold.readVarId
-        let saved = match c.Slots.TryGetValue rv with | true, s -> Some s | _ -> None
-        c.Slots.[rv] <- (slot, v.Ty)
+        let saved = match c.Fn.Slots.TryGetValue rv with | true, s -> Some s | _ -> None
+        c.Fn.Slots.[rv] <- (slot, v.Ty)
         let res = coerce c accTy (emitExpr c body)
         (match saved with
-         | Some s -> c.Slots.[rv] <- s
-         | None -> c.Slots.Remove rv |> ignore)
+         | Some s -> c.Fn.Slots.[rv] <- s
+         | None -> c.Fn.Slots.Remove rv |> ignore)
         res
     // `x + y` through the fold's own builtin `+`: inside the class loops with
     // the fold licence's flags (`reassoc nsz`, so the vectorizer may lane the
     // class sum), in the combine WITHOUT them (an addition tree LLVM must not
     // re-associate into a product it could then contract).
     let add (inLoop: bool) (x: Val) (y: Val) : Val =
-        let saved = c.FoldFmf
-        c.FoldFmf <- inLoop && licensed
+        let saved = c.Scope.FoldFmf
+        c.Scope.FoldFmf <- inLoop && licensed
         try coerce c accTy (applyKernel c fold [ KScalar x; KScalar y ])
-        finally c.FoldFmf <- saved
+        finally c.Scope.FoldFmf <- saved
     let zeroAcc = coerce c accTy (emitExpr c (if isFloatSc accTy then IRLit (IRLitFloat 0.0) else IRLit (IRLitInt 0L)))
     let accs = [ for _ in 1 .. p.AccCount -> allocaOf c (llTy accTy) ]
     for s in accs do ln c ($"store {(llTy accTy)} {zeroAcc.Reg}, ptr {s}")
@@ -9618,18 +9639,18 @@ and private orbitCombineLlvm (c: Ctx) (p: Blade.OrbitFold.OrbitPlan) (elem: Sc) 
         let slot = allocaOf c (llTy v.Ty)
         ln c ($"store {(llTy v.Ty)} {v.Reg}, ptr {slot}")
         let rv = Blade.OrbitFold.readVarId
-        let saved = match c.Slots.TryGetValue rv with | true, s -> Some s | _ -> None
-        c.Slots.[rv] <- (slot, v.Ty)
+        let saved = match c.Fn.Slots.TryGetValue rv with | true, s -> Some s | _ -> None
+        c.Fn.Slots.[rv] <- (slot, v.Ty)
         let res = coerce c accTy (emitExpr c body)
         (match saved with
-         | Some s -> c.Slots.[rv] <- s
-         | None -> c.Slots.Remove rv |> ignore)
+         | Some s -> c.Fn.Slots.[rv] <- s
+         | None -> c.Fn.Slots.Remove rv |> ignore)
         res
     let add (x: Val) (y: Val) : Val =
-        let saved = c.FoldFmf
-        c.FoldFmf <- false
+        let saved = c.Scope.FoldFmf
+        c.Scope.FoldFmf <- false
         try coerce c accTy (applyKernel c fold [ KScalar x; KScalar y ])
-        finally c.FoldFmf <- saved
+        finally c.Scope.FoldFmf <- saved
     let rec combine (e: Blade.OrbitFold.Combine) : Val =
         match e with
         | Blade.OrbitFold.CAcc k -> accVals.[k]
@@ -9664,15 +9685,15 @@ and private orbitCombineLlvm (c: Ctx) (p: Blade.OrbitFold.OrbitPlan) (elem: Sc) 
 /// or a seed reads is bound here. This lane has no threads, so a G35-shaped
 /// request still takes the scatter here (the plan translation says so).
 and private tryOrbitScatter (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExpr) (initExpr: IRExpr) : Val option =
-    let name id = match Map.tryFind id c.ModuleNames with Some n -> n | None -> $"__v{id}"
+    let name id = match Map.tryFind id c.Mod.ModuleNames with Some n -> n | None -> $"__v{id}"
     // This lane's OWN record of the decision (the plan's LLVM half: CliCommands
     // puts it in place of the C++ lane's scatter record, so the plan reports
     // what THIS emitter did, including its refusals).
     let record (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
         if Blade.Effects.Decisions.active () then
             Blade.Effects.Decisions.record
-                { Rule = "fold-form"; Version = 1; Span = c.DeclSpan
-                  Subject = (if c.DeclName = "" then "main" else c.DeclName)
+                { Rule = "fold-form"; Version = 1; Span = c.Fn.DeclSpan
+                  Subject = (if c.Fn.DeclName = "" then "main" else c.Fn.DeclName)
                   Outcome = outcome; Evidence = evidence @ [ Blade.OrbitFold.llvmScatterRecordTag ] }
     let decline (why: string) =
         record (Blade.Effects.Declined $"ordered orbit scatter not taken: {why}")
@@ -9683,10 +9704,10 @@ and private tryOrbitScatter (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExpr) (in
         let s = sp.Shape
         match scalarTyOf (IRTScalar s.AccTy), scalarTyOf (IRTScalar s.ElemTy) with
         | Some accTy, Some elemTy when (accTy = ScF64 || accTy = ScI64) && (elemTy = ScF64 || elemTy = ScI64) ->
-            if not (sp.FreeIds |> Set.forall (fun v -> c.Slots.ContainsKey v)) then
+            if not (sp.FreeIds |> Set.forall (fun v -> c.Fn.Slots.ContainsKey v)) then
                 decline "a free scalar of the cell function, a fold kernel or a seed is not a scalar slot at the fold (LLVM lane)"
             else
-            match c.ArrSlots.TryGetValue s.SourceId with
+            match c.Fn.ArrSlots.TryGetValue s.SourceId with
             // A STORED pool only (v1): a flat-addressable PRODUCER (AVirtFlat)
             // would be EXECUTED by the scatter's reads -- a map planStrict never
             // audited, in the grouped order -- and would skip the ordinary
@@ -9713,18 +9734,18 @@ and private emitOrbitScatter (c: Ctx) (sp: Blade.OrbitFold.StrictPlan) (a: ArrVa
     // Every arithmetic instruction below is born WITHOUT `reassoc nsz`: no
     // chain is reassociated (lanes are distinct chains); `contract` follows
     // the build as everywhere (`fmfFor`).
-    let savedFmf = c.FoldFmf
-    c.FoldFmf <- false
+    let savedFmf = c.Scope.FoldFmf
+    c.Scope.FoldFmf <- false
     let evalF (body: IRExpr) (v: Val) : Val =
         let slot = allocaOf c (llTy v.Ty)
         ln c ($"store {(llTy v.Ty)} {v.Reg}, ptr {slot}")
         let rv = Blade.OrbitFold.readVarId
-        let saved = match c.Slots.TryGetValue rv with | true, sl -> Some sl | _ -> None
-        c.Slots.[rv] <- (slot, v.Ty)
+        let saved = match c.Fn.Slots.TryGetValue rv with | true, sl -> Some sl | _ -> None
+        c.Fn.Slots.[rv] <- (slot, v.Ty)
         let res = coerce c accTy (emitExpr c body)
         (match saved with
-         | Some sl -> c.Slots.[rv] <- sl
-         | None -> c.Slots.Remove rv |> ignore)
+         | Some sl -> c.Fn.Slots.[rv] <- sl
+         | None -> c.Fn.Slots.Remove rv |> ignore)
         res
     let kern (k: int) (x: Val) (y: Val) : Val =
         coerce c accTy (applyKernel c s.Levels.[k].Fold [ KScalar x; KScalar y ])
@@ -9739,7 +9760,7 @@ and private emitOrbitScatter (c: Ctx) (sp: Blade.OrbitFold.StrictPlan) (a: ArrVa
         p
     let free (p: string) =
         needShim c "blade_free"
-        c.AnyFrees <- true
+        c.Out.AnyFrees <- true
         ln c ($"call void @blade_free(ptr {p})")
     let ifThen (cond: string) (body: unit -> unit) =
         let lT = freshLbl c "sc.then"
@@ -9939,7 +9960,7 @@ and private emitOrbitScatter (c: Ctx) (sp: Blade.OrbitFold.StrictPlan) (a: ArrVa
             ln c ($"store i64 {next}, ptr {sliceSlot}"))
         rows (Some h) midSeed 1
         free h
-    c.FoldFmf <- savedFmf
+    c.Scope.FoldFmf <- savedFmf
     loadSlot c outSlot accTy
 
 /// THE ROW ORBIT ACTION in this lane (round 3, D-P2 / gap G73; Blade.OrbitFold's
@@ -9953,12 +9974,12 @@ and private emitOrbitScatter (c: Ctx) (sp: Blade.OrbitFold.StrictPlan) (a: ArrVa
 /// the fold is serial here as everywhere in this lane (recorded). False --
 /// nothing emitted -- when it is not taken (a recognised action records why).
 and private tryBindOrbitAction (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (info: ApplyInfo) : bool =
-    let srcName i = match Map.tryFind i c.ModuleNames with Some n -> n | None -> $"__v{i}"
+    let srcName i = match Map.tryFind i c.Mod.ModuleNames with Some n -> n | None -> $"__v{i}"
     let record (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
         if Blade.Effects.Decisions.active () then
             Blade.Effects.Decisions.record
-                { Rule = "fold-form"; Version = 1; Span = c.DeclSpan
-                  Subject = (if name <> "" then name elif c.DeclName = "" then "main" else c.DeclName)
+                { Rule = "fold-form"; Version = 1; Span = c.Fn.DeclSpan
+                  Subject = (if name <> "" then name elif c.Fn.DeclName = "" then "main" else c.Fn.DeclName)
                   Outcome = outcome; Evidence = evidence @ [ Blade.OrbitFold.llvmScatterRecordTag ] }
     let decline (why: string) =
         record (Blade.OrbitFold.actionDeclineOutcome why) [ Blade.OrbitFold.actionDeclinedForm; why ]
@@ -9984,22 +10005,22 @@ and private tryBindOrbitAction (c: Ctx) (id: IRId) (name: string) (declTy: IRTyp
             decline "another schedule (a hot-row fold, a cell epilogue, compact row classes or producer-input legs) owns this producer"
         elif s.Weights |> List.exists (fun w -> match scalarTyOf (IRTScalar w.ElemTy) with Some t -> t <> ScF64 && t <> ScI64 | None -> true) then
             decline "a weight's element type is not Float64 / Int64 (LLVM lane)"
-        elif not (p.FreeIds |> Set.forall (fun v -> c.Slots.ContainsKey v)) then
+        elif not (p.FreeIds |> Set.forall (fun v -> c.Fn.Slots.ContainsKey v)) then
             decline "a free scalar of the cell term, the fold kernel or the seed is not a scalar slot at the action (LLVM lane)"
         else
-        match c.ArrSlots.TryGetValue s.SourceId with
+        match c.Fn.ArrSlots.TryGetValue s.SourceId with
         | true, pool ->
             (match pool.Src, soleSimplexR pool.Groups with
              | APool _, Some (2, pn, false) when pn = n ->
                  let weights =
                      s.Weights |> List.map (fun w ->
-                         match c.ArrSlots.TryGetValue w.ArrayId with
+                         match c.Fn.ArrSlots.TryGetValue w.ArrayId with
                          | true, ({ Src = APool _ } as wa) when wa.Groups = [ GDense n ] -> Some (w, wa)
                          | _ -> None)
                  if weights |> List.exists Option.isNone then
                      decline "a weight is not a stored dense rank-1 pool in scope (LLVM lane: a deferred weight would run its producer inside the action)"
                  else
-                 match Blade.OrbitFold.orbitActionAdmissible c.BindingValues id p with
+                 match Blade.OrbitFold.orbitActionAdmissible c.Mod.BindingValues id p with
                  | Error why -> decline why
                  | Ok matrix ->
                  let reqs = Blade.OrbitFold.actionThreadRequests p
@@ -10033,8 +10054,8 @@ and private emitOrbitAction (c: Ctx) (p: Blade.OrbitFold.ActionPlan) (pool: ArrV
     let blk = p.ColBlock
     let ety = poolTy accTy
     ln c ($"; {(Blade.OrbitFold.actionForm p)} (strict: no licence consumed)")
-    let savedFmf = c.FoldFmf
-    c.FoldFmf <- false
+    let savedFmf = c.Scope.FoldFmf
+    c.Scope.FoldFmf <- false
     // f(x, own, partner): the term with the cell value and each weight's own /
     // partner value bound to the plan's sentinels
     let evalF (x: Val) (own: string) (partner: string) : Val =
@@ -10042,8 +10063,8 @@ and private emitOrbitAction (c: Ctx) (p: Blade.OrbitFold.ActionPlan) (pool: ArrV
         let bindSlot (vid: IRId) (v: Val) =
             let slot = allocaOf c (llTy v.Ty)
             ln c ($"store {(llTy v.Ty)} {v.Reg}, ptr {slot}")
-            let saved = match c.Slots.TryGetValue vid with | true, sl -> Some sl | _ -> None
-            c.Slots.[vid] <- (slot, v.Ty)
+            let saved = match c.Fn.Slots.TryGetValue vid with | true, sl -> Some sl | _ -> None
+            c.Fn.Slots.[vid] <- (slot, v.Ty)
             binds.Add((vid, saved))
         bindSlot Blade.OrbitFold.readVarId x
         for (w, wa) in weights do
@@ -10052,8 +10073,8 @@ and private emitOrbitAction (c: Ctx) (p: Blade.OrbitFold.ActionPlan) (pool: ArrV
         let res = coerce c accTy (emitExpr c s.Body)
         for (vid, saved) in binds do
             match saved with
-            | Some sl -> c.Slots.[vid] <- sl
-            | None -> c.Slots.Remove vid |> ignore
+            | Some sl -> c.Fn.Slots.[vid] <- sl
+            | None -> c.Fn.Slots.Remove vid |> ignore
         res
     let kk (x: Val) (y: Val) : Val = coerce c accTy (applyKernel c s.Level.Fold [ KScalar x; KScalar y ])
     let gep (basePtr: string) (off: string) = gepCell c accTy basePtr off
@@ -10173,7 +10194,7 @@ and private emitOrbitAction (c: Ctx) (p: Blade.OrbitFold.ActionPlan) (pool: ArrV
             let x = read (i64Add c row jj)
             st out i0 (kk (ld out i0) (evalF x i0 j))
             st out j (kk (ld out j) (evalF x j i0))))
-    c.FoldFmf <- savedFmf
+    c.Scope.FoldFmf <- savedFmf
 
 /// `reduce(<deferred computation>, op, init)` -- the FUSED terminal. One nest,
 /// no materialized array, and one accumulator PER FUSION LEAF: an `<&!>` tree
@@ -10182,10 +10203,10 @@ and private emitOrbitAction (c: Ctx) (p: Blade.OrbitFold.ActionPlan) (pool: ArrV
 and private emitReduceCompute (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExpr) (initExpr: IRExpr) : Val list =
     // G41: a fold over a deferred computation whose kernels WRITE keeps its
     // serial chain in this lane too (no fold FMF), as the C++ lane does.
-    let saved = c.FoldOperandWrites
-    c.FoldOperandWrites <- saved || Blade.CodeGenExprSupport.exprMayWriteIn c.BindingValues compExpr
+    let saved = c.Scope.FoldOperandWrites
+    c.Scope.FoldOperandWrites <- saved || Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues compExpr
     try emitReduceComputeCore c compExpr kernelExpr initExpr
-    finally c.FoldOperandWrites <- saved
+    finally c.Scope.FoldOperandWrites <- saved
 
 /// THE PRIVATE OPERANDS OF A FOLD (gap G199): the C++ lane, folding over a
 /// deferred computation (genReduceComputeBinding, `deferredOperandIds`),
@@ -10204,11 +10225,11 @@ and private forcePrivateOperandInputs (c: Ctx) (compExpr: IRExpr) (kernelExpr: I
         match kernelExpr, initExpr with
         | IRTuple ks, IRTuple ss -> ks.Length = ss.Length && ks.Length >= 2
         | _ -> false
-    if not c.InFunction then
+    if not c.Fn.InFunction then
         let deferredValue (id: IRId) =
-            match c.ArrSlots.TryGetValue id with
+            match c.Fn.ArrSlots.TryGetValue id with
             | true, { Src = APool _ } -> None
-            | true, _ -> Map.tryFind id c.BindingValues
+            | true, _ -> Map.tryFind id c.Mod.BindingValues
             | _ -> None
         let rec resolve (e: IRExpr) =
             match e with
@@ -10245,7 +10266,7 @@ and private forcePrivateOperandInputs (c: Ctx) (compExpr: IRExpr) (kernelExpr: I
                 | Some (ProjOfNamed (t, _, k, _)) when not (seen.Contains t) ->
                     // the tuple parent through its own aliases (`let u = t`)
                     let rec tupleOf (seenT: Set<IRId>) (tid: IRId) =
-                        match Map.tryFind tid c.BindingValues with
+                        match Map.tryFind tid c.Mod.BindingValues with
                         | Some (IRVar (t2, _)) when not (seenT.Contains t2) -> tupleOf (seenT.Add t2) t2
                         | v -> v
                     (match tupleOf (Set.singleton t) t with
@@ -10309,7 +10330,7 @@ and private forcePrivateOperandInputs (c: Ctx) (compExpr: IRExpr) (kernelExpr: I
             match resolveKernel k with
             | Some rk ->
                 for cap in rk.Callable.Captures do
-                    if c.BindingValues.ContainsKey cap.Id
+                    if c.Mod.BindingValues.ContainsKey cap.Id
                        && (keptSpineRoot || namedLeaf cap.Id compExpr || not (onSpine cap.Id compExpr))
                        && isMapCapture (Set.singleton cap.Id) cap.Id then
                         forceCapture c cap.Id
@@ -10331,7 +10352,7 @@ and private forcePrivateOperandInputs (c: Ctx) (compExpr: IRExpr) (kernelExpr: I
         // evaluated is unobservable: it stays fused into the fold (no pool;
         // memfree/060, 065 keep their per-application row pools).
         let isDeferredId (x: IRId) =
-            match c.ArrSlots.TryGetValue x with
+            match c.Fn.ArrSlots.TryGetValue x with
             | true, { Src = APool _ } -> false
             | true, _ -> true
             | _ -> false
@@ -10341,14 +10362,14 @@ and private forcePrivateOperandInputs (c: Ctx) (compExpr: IRExpr) (kernelExpr: I
         // (Codex diff review round 2: `reduce(p, (+), change(d))`)
         let seedsWrite =
             // the consuming leaf maps too (FoldOperandWrites, Codex round 4)
-            c.FoldOperandWrites
-            || Blade.CodeGenExprSupport.exprMayWriteIn c.BindingValues initExpr
-            || Blade.CodeGenExprSupport.exprMayWriteIn c.BindingValues kernelExpr
+            c.Scope.FoldOperandWrites
+            || Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues initExpr
+            || Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues kernelExpr
         let provedTotal (id: IRId) =
             not seedsWrite &&
-            match Map.tryFind id c.BindingValues with
+            match Map.tryFind id c.Mod.BindingValues with
             | Some (IRApplyCombinator info) ->
-                Blade.IRTotality.auditApply resolveCallable (fun x -> Map.tryFind x c.BindingValues) isDeferredId info = Ok ()
+                Blade.IRTotality.auditApply resolveCallable (fun x -> Map.tryFind x c.Mod.BindingValues) isDeferredId info = Ok ()
             | _ -> false
         // The private pool is evaluated HERE, at the fold's own evaluation
         // point (never hoisted: a hoist would cross earlier statements of a
@@ -10364,7 +10385,7 @@ and private forcePrivateOperandInputs (c: Ctx) (compExpr: IRExpr) (kernelExpr: I
         // skip set until the fold is emitted)
         let pooled =
             operandIds |> List.choose (fun id ->
-                let start = c.StmtStart
+                let start = c.Stmt.StmtStart
                 // G266: a private operand that is an ALIAS of a deferred map
                 // (`let a = e`) is evaluated as its root map's private copy --
                 // the root's INPUTS are walked (forced under their names, as
@@ -10375,19 +10396,19 @@ and private forcePrivateOperandInputs (c: Ctx) (compExpr: IRExpr) (kernelExpr: I
                      // (only the operand itself is skipped -- below: a LATER
                      // operand reading an intermediate alias or the root by
                      // name forces it there, as in C++; Codex diff review)
-                     (match Map.tryFind root c.BindingValues with
+                     (match Map.tryFind root c.Mod.BindingValues with
                       | Some rv -> markNamedIn c (Some root) rv
                       | None -> ())
                  | None -> markForcedChildren c id)
-                c.PrivateOperandSkip.Add id |> ignore
-                if inlineBefore && c.StmtStart <> start then
+                c.Scope.PrivateOperandSkip.Add id |> ignore
+                if inlineBefore && c.Stmt.StmtStart <> start then
                     refuse "a fold whose later private operand forces a capture that hoists ahead of an earlier private operand evaluated in place (the C++ lane forces them operand by operand; gap G207)"
-                match c.ArrSlots.TryGetValue id with
+                match c.Fn.ArrSlots.TryGetValue id with
                 | true, ({ Src = (AVirt _ | AVirtFlat _) } as a) when not (provedTotal id) ->
                     inlineBefore <- true
                     Some (id, a, materialize c a)
                 | _ -> None)
-        for (id, _, p) in pooled do c.ArrSlots.[id] <- p
+        for (id, _, p) in pooled do c.Fn.ArrSlots.[id] <- p
         pooled |> List.map (fun (id, a, _) -> (id, a))
     else
         // G235 (b): a FUNCTION body forces the deferred MODULE maps the leaf
@@ -10395,13 +10416,13 @@ and private forcePrivateOperandInputs (c: Ctx) (compExpr: IRExpr) (kernelExpr: I
         // traversal (forceCapture's function arm) -- leaf kernels then fold
         // kernels, the C++ order; nothing is persisted or printed
         let privateMap (x: IRId) =
-            c.DeferredModule.ContainsKey x && c.BindingValues.ContainsKey x
-            && (match c.ArrSlots.TryGetValue x with
+            c.Mod.DeferredModule.ContainsKey x && c.Mod.BindingValues.ContainsKey x
+            && (match c.Fn.ArrSlots.TryGetValue x with
                 | true, { Src = (AVirt _ | AVirtFlat _) } -> true
                 | _ -> false)
         let rec leaves (e: IRExpr) =
             match e with
-            | IRVar (id, _) when privateMap id -> leaves c.BindingValues.[id]
+            | IRVar (id, _) when privateMap id -> leaves c.Mod.BindingValues.[id]
             | IRFusion (l, r) -> leaves l @ leaves r
             | other -> [ other ]
         let leafKernels =
@@ -10488,8 +10509,8 @@ and private tryTupleStateFold (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExpr) (
             let cell = bodyParts mapK |> scalarsOf "map kernel's cell"
             let state = slots |> List.map (fun (ty, slot) -> loadSlot c slot ty)
             let pa, pb = fold.Params.[0], fold.Params.[1]
-            c.TupleSlots.[pa.VarId] <- state |> List.map VScalar
-            c.TupleSlots.[pb.VarId] <- cell |> List.map VScalar
+            c.Fn.TupleSlots.[pa.VarId] <- state |> List.map VScalar
+            c.Fn.TupleSlots.[pb.VarId] <- cell |> List.map VScalar
             let next = withFoldFmf c false (fun () -> bodyParts fold) |> scalarsOf "fold kernel's result"
             List.iter2 (fun (ty, slot) (v: Val) -> storeSlot c (Some slot) ty (coerce c ty v)) slots next)
         Some (slots |> List.map (fun (ty, slot) -> loadSlot c slot ty))
@@ -10499,11 +10520,11 @@ and private emitReduceComputeCore (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExp
     // G243: the fold's private operands are skipped as INPUTS by every
     // children walk until the fold is emitted (forcePrivateOperandInputs adds
     // them); the set is restored after this fold
-    let skipBefore = Set.ofSeq c.PrivateOperandSkip
+    let skipBefore = Set.ofSeq c.Scope.PrivateOperandSkip
     try emitReduceComputeCoreInner c compExpr kernelExpr initExpr
     finally
-        c.PrivateOperandSkip.Clear()
-        for id in skipBefore do c.PrivateOperandSkip.Add id |> ignore
+        c.Scope.PrivateOperandSkip.Clear()
+        for id in skipBefore do c.Scope.PrivateOperandSkip.Add id |> ignore
 
 and private emitReduceComputeCoreInner (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExpr) (initExpr: IRExpr) : Val list =
     let saved = forcePrivateOperandInputs c compExpr kernelExpr initExpr
@@ -10516,7 +10537,7 @@ and private emitReduceComputeCoreInner (c: Ctx) (compExpr: IRExpr) (kernelExpr: 
         let rec resolveLeaf (seen: Set<IRId>) (e: IRExpr) =
             match e with
             | IRVar (id, _) when not (seen.Contains id) ->
-                (match c.ArrSlots.TryGetValue id, Map.tryFind id c.BindingValues with
+                (match c.Fn.ArrSlots.TryGetValue id, Map.tryFind id c.Mod.BindingValues with
                  | (true, { Src = (AVirt _ | AVirtFlat _) }), Some v -> resolveLeaf (seen.Add id) v
                  | _ -> None)
             | IRApplyCombinator info when info.Arrays |> List.exists (function IRVar (a, _) -> priv.Contains a | _ -> false) -> Some e
@@ -10527,7 +10548,7 @@ and private emitReduceComputeCoreInner (c: Ctx) (compExpr: IRExpr) (kernelExpr: 
             | _ -> defaultArg (resolveLeaf Set.empty e) e
         try emitReduceComputeBody c (rebuild compExpr) kernelExpr initExpr
         finally
-            for (id, a) in saved do c.ArrSlots.[id] <- a
+            for (id, a) in saved do c.Fn.ArrSlots.[id] <- a
 
 and private emitReduceComputeBody (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExpr) (initExpr: IRExpr) : Val list =
     match tryTupleStateFold c compExpr kernelExpr initExpr with
@@ -10542,19 +10563,19 @@ and private emitReduceComputeBody (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExp
     // THE ROW ORBIT ACTION's walk form (round 3, D-P2): a walk folding weighted
     // rows is recognised and declined in v1 (this lane's own record).
     (if Blade.Effects.Decisions.active () then
-        let name id = match Map.tryFind id c.ModuleNames with Some n -> n | None -> $"__v{id}"
+        let name id = match Map.tryFind id c.Mod.ModuleNames with Some n -> n | None -> $"__v{id}"
         match Blade.OrbitFold.recogniseActionWalk (fun e -> e) resolveCallable name compExpr kernelExpr initExpr with
         | Some why ->
             Blade.Effects.Decisions.record
-                { Rule = "fold-form"; Version = 1; Span = c.DeclSpan
-                  Subject = (if c.DeclName = "" then "main" else c.DeclName)
+                { Rule = "fold-form"; Version = 1; Span = c.Fn.DeclSpan
+                  Subject = (if c.Fn.DeclName = "" then "main" else c.Fn.DeclName)
                   Outcome = Blade.OrbitFold.actionDeclineOutcome why
                   Evidence = [ Blade.OrbitFold.actionDeclinedForm; why; Blade.OrbitFold.llvmScatterRecordTag ] }
         | None -> ())
     let rec leaves e =
         match e with
         | IRFusion (l, r) -> leaves l @ leaves r
-        | IRVar (id, _) when c.ArrSlots.ContainsKey id -> [ e ]
+        | IRVar (id, _) when c.Fn.ArrSlots.ContainsKey id -> [ e ]
         | other -> [ other ]
     let legs = leaves compExpr
     // G244: a JOIN SHARE that itself reads a deferred map -- by the C++ share
@@ -10565,13 +10586,13 @@ and private emitReduceComputeBody (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExp
     (match kernelExpr with
      | IRTuple ks when ks.Length >= 2 ->
          let deferredApplyOf (id: IRId) =
-             match c.ArrSlots.TryGetValue id with
+             match c.Fn.ArrSlots.TryGetValue id with
              | true, { Src = (AVirt _ | AVirtFlat _) } ->
-                 (match Map.tryFind id c.BindingValues with
+                 (match Map.tryFind id c.Mod.BindingValues with
                   | Some (IRApplyCombinator di) -> Some di
                   | Some _ -> None
                   | None ->
-                      match c.DeferredLetValues.TryGetValue id with
+                      match c.Mod.DeferredLetValues.TryGetValue id with
                       | true, IRApplyCombinator di -> Some di
                       | _ -> None)
              | _ -> None
@@ -10666,7 +10687,7 @@ and private emitReduceComputeBody (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExp
         | Some plan, [ (a, cl, _, _, licensed) ] when licensed && kernels.Length = 1 ->
             (match a.Src with
              | AVirt produce ->
-                 let body = match c.DomainMapBodies.TryGetValue (box produce) with | true, b -> Some b | _ -> None
+                 let body = match c.Mod.DomainMapBodies.TryGetValue (box produce) with | true, b -> Some b | _ -> None
                  (match Blade.CodeGenExprSupport.domainFoldOrder (Some cl) body plan with
                   | Blade.CodeGenExprSupport.DomainDiagonalOrder dg -> Some dg
                   | Blade.CodeGenExprSupport.DomainLexOrder _ -> None)
@@ -10717,7 +10738,7 @@ and private emitReduceComputeBody (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExp
             let deferredArr (e: IRExpr) =
                 match e with
                 | IRVar (id, _) ->
-                    (match c.ArrSlots.TryGetValue id with
+                    (match c.Fn.ArrSlots.TryGetValue id with
                      | true, a when (match a.Src with AVirt _ -> true | _ -> false) && a.Groups = shape -> Some (id, a)
                      | _ -> None)
                 | _ -> None
@@ -10740,14 +10761,14 @@ and private emitReduceComputeBody (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExp
             |> List.distinctBy fst
             |> List.map snd
     emitNest c (axisExtents shape) (fun idxs ->
-        let saved = c.CellShares
+        let saved = c.Scope.CellShares
         let key = idxs |> List.map _.Reg
         try
             for a in shares do
                 match a.Src with
                 | AVirt f ->
                     let v = f c idxs
-                    c.CellShares <- (box f, key, v) :: c.CellShares
+                    c.Scope.CellShares <- (box f, key, v) :: c.Scope.CellShares
                 | _ -> ()
             for (a, cl, ty, slot, licensed) in plans do
                 let cur = loadSlot c slot ty
@@ -10756,7 +10777,7 @@ and private emitReduceComputeBody (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExp
                     withFoldFmf c licensed (fun () ->
                         coerce c ty (applyKernel c cl [ KScalar cur; KScalar cell ]))
                 ln c ($"store {(llTy ty)} {next.Reg}, ptr {slot}")
-        finally c.CellShares <- saved)
+        finally c.Scope.CellShares <- saved)
     plans |> List.map (fun (_, _, ty, slot, _) -> loadSlot c slot ty)
 
 /// Flatten a pack expression into its components. `<&>` (independent) and
@@ -10779,10 +10800,10 @@ and private emitTupleParts (c: Ctx) (e: IRExpr) : ValKind list =
             match x with
             | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ -> true
             | IRVar (id, _) ->
-                (match c.ArrSlots.TryGetValue id with
+                (match c.Fn.ArrSlots.TryGetValue id with
                  | true, { Src = (AVirt _ | AVirtFlat _) } -> true
                  | _ ->
-                     match c.TupleSlots.TryGetValue id with
+                     match c.Fn.TupleSlots.TryGetValue id with
                      | true, parts ->
                          not parts.IsEmpty
                          && parts |> List.forall (function
@@ -10811,9 +10832,9 @@ and private emitTupleParts (c: Ctx) (e: IRExpr) : ValKind list =
             // (tupleNeedsMemberOrder: a structural member, or at least two
             // leaves that may fail).
             let memberPoints =
-                if c.SpinePositional then onSpine
-                else c.TupleRoots.Contains(box e) && tupleNeedsMemberOrderLl c elems
-            if not c.SpinePositional && obj.ReferenceEquals(c.TupleTail, e) && c.StmtStart >= 0 then
+                if c.Stmt.SpinePositional then onSpine
+                else c.Stmt.TupleRoots.Contains(box e) && tupleNeedsMemberOrderLl c elems
+            if not c.Stmt.SpinePositional && obj.ReferenceEquals(c.Stmt.TupleTail, e) && c.Stmt.StmtStart >= 0 then
                 positionalStatement c
             elems |> List.collect (fun x ->
                 if memberPoints then positionalStatement c
@@ -10824,11 +10845,11 @@ and private emitTupleParts (c: Ctx) (e: IRExpr) : ValKind list =
                 // tuples expanded (Codex round 10), aligned with its flat parts
                 let tupleMembers =
                     match x with
-                    | IRVar (tid, _) when c.TupleSlots.ContainsKey tid && not c.InFunction ->
+                    | IRVar (tid, _) when c.Fn.TupleSlots.ContainsKey tid && not c.Fn.InFunction ->
                         let rec leavesOf (seen: Set<IRId>) (e: IRExpr) : IRExpr list option =
                             match e with
-                            | IRVar (t, _) when c.TupleSlots.ContainsKey t && not (seen.Contains t) ->
-                                (match Map.tryFind t c.BindingValues with
+                            | IRVar (t, _) when c.Fn.TupleSlots.ContainsKey t && not (seen.Contains t) ->
+                                (match Map.tryFind t c.Mod.BindingValues with
                                  | Some (IRVar _ as inner) -> leavesOf (seen.Add t) inner
                                  | Some (IRTuple es) ->
                                      let subs = es |> List.map (leavesOf (seen.Add t))
@@ -10856,7 +10877,7 @@ and private emitTupleParts (c: Ctx) (e: IRExpr) : ValKind list =
                     parts |> List.map forcePart
                 | None ->
                     (match x with
-                     | IRVar (tid, _) when c.TupleSlots.ContainsKey tid -> ()
+                     | IRVar (tid, _) when c.Fn.TupleSlots.ContainsKey tid -> ()
                      | _ -> forceCopyInputs c x)
                     parts |> List.map forcePart)
     // A tuple-valued `if` (gap G59): the condition, then ONLY the taken arm's
@@ -10928,7 +10949,7 @@ and private emitTupleParts (c: Ctx) (e: IRExpr) : ValKind list =
         if List.length shapes > 1 then
             refuse "a mandatory fusion (<&!>) whose legs iterate different extents"
         parts
-    | IRVar (id, _) when c.TupleSlots.ContainsKey id -> c.TupleSlots.[id]
+    | IRVar (id, _) when c.Fn.TupleSlots.ContainsKey id -> c.Fn.TupleSlots.[id]
     | IRReduceCompute (comp, k, i) -> emitReduceCompute c comp k i |> List.map VScalar
     // `|> compute` on a pack forces EVERY leg. The fused spelling differs from
     // the independent one only in how many traversals the C++ lane runs, not
@@ -10940,12 +10961,12 @@ and private emitTupleParts (c: Ctx) (e: IRExpr) : ValKind list =
         // set (floor round F9, gap G284: `q` over a deferred `dd` printed dd in
         // the other lanes only)
         (match inner with
-         | IRParallel _ | IRFusion _ when not c.InFunction ->
+         | IRParallel _ | IRFusion _ when not c.Fn.InFunction ->
              let rec leafIds (e: IRExpr) =
                  match e with
                  | IRParallel (l, r, _) | IRFusion (l, r) -> leafIds l @ leafIds r
                  | IRVar (id, _) ->
-                     (match Map.tryFind id c.BindingValues with
+                     (match Map.tryFind id c.Mod.BindingValues with
                       | Some (IRParallel _ | IRFusion _ as t) -> leafIds t
                       | Some (IRApplyCombinator _ | IRComposeApply _) -> [ id ]
                       | _ -> [])
@@ -10969,14 +10990,14 @@ and private emitTupleParts (c: Ctx) (e: IRExpr) : ValKind list =
     // fall through to classifyValue: their ordinary call ABI owns scoped
     // cleanup and escaping array results, even when the call is a tuple leaf.
     | CallOfNamed (fid, _, args, retType)
-        when c.Callables.ContainsKey fid && (match stripUnits retType with IRTTuple _ -> true | _ -> false) ->
-        let cl = c.Callables.[fid]
+        when c.Mod.Callables.ContainsKey fid && (match stripUnits retType with IRTTuple _ -> true | _ -> false) ->
+        let cl = c.Mod.Callables.[fid]
         if cl.IsArityPoly then refuse ($"a call to the arity-polymorphic function '{cl.SourceName}'")
         if cl.IsCudaKernel || cl.IsMpiParallel then
             refuse ($"a call to '{cl.SourceName}', which carries a cuda/mpi strategy")
         if List.length cl.Params <> List.length args then
             refuse ($"a partial application of '{cl.SourceName}' ({(List.length args)} of {(List.length cl.Params)} arguments)")
-        if not (c.Inlining.Add cl.Id) then
+        if not (c.Scope.Inlining.Add cl.Id) then
             refuse ($"a recursive call to '{cl.SourceName}', which returns a tuple (inlined in this lane)")
         try
             let kargs =
@@ -10997,7 +11018,7 @@ and private emitTupleParts (c: Ctx) (e: IRExpr) : ValKind list =
                 let parts = withKernelScope c cl.RetType cl.Params (fun () -> emitTupleParts c cl.Body)
                 framePop c
                 parts)
-        finally c.Inlining.Remove cl.Id |> ignore
+        finally c.Scope.Inlining.Remove cl.Id |> ignore
     // TERMINATION: the base case must NOT hand a pack-typed node back to
     // `classifyValue`, whose `IRTTuple` arm calls straight back here -- that
     // pair loops forever on any pack shape without an arm above (a
@@ -11059,7 +11080,7 @@ let private returnPoolDestination (c: Ctx) (cl: IRCallable) (lets: Map<IRId, IRE
     let mutable blocked : string option = None
     let require ok why = if not ok && blocked.IsNone then blocked <- Some why
     require (not (containsPoolLifetimeEvent cl.Body)) "inline lifetime region remains excluded"
-    require (cl.Captures.IsEmpty && not (c.Facts.SelfRecursive.Contains cl.Id) &&
+    require (cl.Captures.IsEmpty && not (c.Mod.Facts.SelfRecursive.Contains cl.Id) &&
              not cl.IsOmpParallel && not cl.IsCudaKernel && not cl.IsMpiParallel)
             "the callable is not an ordinary capture-free nonrecursive serial function"
     let mutable letPlan = false
@@ -11074,10 +11095,10 @@ let private returnPoolDestination (c: Ctx) (cl: IRCallable) (lets: Map<IRId, IRE
     let n = plainShape cl.RetType
     require n.IsSome "the return is not static plain rank-one Float64 storage"
     require ((donorValue |> Option.bind (typeOf >> plainShape)) = n && n.IsSome) "the donor type/extent does not match the return"
-    let scope = if c.PoolScopes.Count = 1 then Some c.PoolScopes.[0] else None
+    let scope = if c.Scope.PoolScopes.Count = 1 then Some c.Scope.PoolScopes.[0] else None
     require (scope |> Option.exists (fun s -> s.InlineId.IsNone && not (s.KnownIds.Contains donor)))
             "the donor has no exact current ordinary function scope"
-    let donorArray = match c.ArrSlots.TryGetValue donor with true, a -> Some a | _ -> None
+    let donorArray = match c.Fn.ArrSlots.TryGetValue donor with true, a -> Some a | _ -> None
     let donorPtr = donorArray |> Option.bind (fun a -> match a.Src with APool p -> Some p | _ -> None)
     require donorPtr.IsSome "the donor is not a completed stored backing"
     let ownedSlot =
@@ -11098,7 +11119,7 @@ let private returnPoolDestination (c: Ctx) (cl: IRCallable) (lets: Map<IRId, IRE
         match info.Arrays with
         | [IRVar (input, inputType)] ->
             require (plainShape inputType = n && n.IsSome) "the input type/extent does not match the return"
-            match c.ArrSlots.TryGetValue input with
+            match c.Fn.ArrSlots.TryGetValue input with
             | true, a ->
                 require (matchesShape a) "the input backing layout does not match the return"
                 match a.Src with
@@ -11111,11 +11132,11 @@ let private returnPoolDestination (c: Ctx) (cl: IRCallable) (lets: Map<IRId, IRE
             | _ -> require false "the input has no completed array slot"
         | _ -> require false "the return map does not have one named stored operand"
         match info.Kernel with
-        | IRVar (kid, _) when c.Callables.ContainsKey kid ->
-            let k = c.Callables.[kid]
+        | IRVar (kid, _) when c.Mod.Callables.ContainsKey kid ->
+            let k = c.Mod.Callables.[kid]
             let snapshot (cap: CaptureInfo) =
                 cap.Type = IRTScalar ETFloat64 &&
-                (match c.Slots.TryGetValue cap.Id with true, (_, ScF64) -> true | _ -> false) &&
+                (match c.Fn.Slots.TryGetValue cap.Id with true, (_, ScF64) -> true | _ -> false) &&
                 ((Map.tryFind cap.Id lets |> Option.exists (fun v -> typeOf v = IRTScalar ETFloat64)) ||
                  (cl.Params |> List.exists (fun p -> p.VarId = cap.Id && p.Type = IRTScalar ETFloat64)))
             let vars = (k.Params |> List.map (_.VarId)) @ (k.Captures |> List.map (_.Id)) |> Set.ofList
@@ -11142,23 +11163,23 @@ let private returnPoolDestination (c: Ctx) (cl: IRCallable) (lets: Map<IRId, IRE
 type private SameCellReturn = Blade.SameCellReturn.Certificate
 
 let private sameCellReturnCertificate (c: Ctx) (cl: IRCallable) : Result<SameCellReturn, string> =
-    Blade.SameCellReturn.certify c.Callables (fun id -> c.Facts.SelfRecursive.Contains id) cl
+    Blade.SameCellReturn.certify c.Mod.Callables (fun id -> c.Mod.Facts.SelfRecursive.Contains id) cl
 
 /// Read-only realization check. No forcing, allocation, slot mutation or early
 /// free happens speculatively; fallback evaluates the original tail once.
 let private sameCellReturnBacking (c: Ctx) (proof: SameCellReturn) : Result<string * string, string> =
-    if c.PoolScopes.Count <> 1 then Error "no exact ordinary function scope"
+    if c.Scope.PoolScopes.Count <> 1 then Error "no exact ordinary function scope"
     else
-        let scope = c.PoolScopes.[0]
-        match c.ArrSlots.TryGetValue proof.Donor, List.ofSeq scope.Pools with
+        let scope = c.Scope.PoolScopes.[0]
+        match c.Fn.ArrSlots.TryGetValue proof.Donor, List.ofSeq scope.Pools with
         | (true, a), [(ptr, slot)] when scope.InlineId.IsNone && not (scope.KnownIds.Contains proof.Donor) &&
                                        a.Elem = ScF64 && a.Groups = [GDense proof.Extent] && a.RowOpBytes = 0L &&
                                        (match a.Src with APool p -> p = ptr | _ -> false) ->
             let tracking =
-                c.Body |> Seq.map _.Trim()
+                c.Fn.Body |> Seq.map _.Trim()
                 |> Seq.filter (fun line -> line.StartsWith "store ptr " && line.EndsWith (", ptr " + slot)) |> List.ofSeq
-            let alias = c.ArrSlots |> Seq.exists (fun kv -> kv.Key <> proof.Donor && (match kv.Value.Src with APool p -> p = ptr | _ -> false))
-            let complete = proof.Snapshots |> Set.forall (fun id -> match c.Slots.TryGetValue id with true, (_, ScF64) -> true | _ -> false)
+            let alias = c.Fn.ArrSlots |> Seq.exists (fun kv -> kv.Key <> proof.Donor && (match kv.Value.Src with APool p -> p = ptr | _ -> false))
+            let complete = proof.Snapshots |> Set.forall (fun id -> match c.Fn.Slots.TryGetValue id with true, (_, ScF64) -> true | _ -> false)
             if alias || tracking <> [$"store ptr {ptr}, ptr {slot}"] then Error "donor ownership/slot was aliased, escaped or released"
             elif not complete then Error "scalar snapshot is not completed in this frame"
             else Ok (ptr, slot)
@@ -11168,38 +11189,31 @@ let private sameCellReturnBacking (c: Ctx) (proof: SameCellReturn) : Result<stri
 /// (Blade has no separate compilation), so nothing needs to be externally
 /// visible and every definition stays available for inlining and DCE.
 let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string list =
-    c.Body <- ResizeArray()
-    c.Allocas <- ResizeArray()
-    c.Slots <- Dictionary()
-    c.ArrSlots <- Dictionary()
-    c.NameSlots <- Dictionary()
-    c.NameArrSlots <- Dictionary()
-    // These two hold main's REGISTERS too; a function must not see them.
-    c.TupleSlots <- Dictionary()
-    c.GroupKeys.Clear()
-    c.InFunction <- true
-    c.StmtStart <- -1
+    // A fresh frame: the slot tables, the tuple slots and group keys (which hold
+    // main's REGISTERS too; a function must not see them), an empty body.
+    c.Fn <- newFnFrame true
+    c.Stmt.StmtStart <- -1
     setSpine c None false
     // Guard panics in this body are located at the function's declaration
     // (CodeGenState.emittedDeclSpan: its own span, else its source's).
-    c.DeclSpan <-
+    c.Fn.DeclSpan <-
         (let s = Blade.IR.declSpanOf cl.Name
          if s.StartLine > 0 then s else Blade.IR.declSpanOf cl.SourceName)
-    c.DeclName <- (if String.IsNullOrEmpty cl.SourceName then cl.Name else cl.SourceName)
+    c.Fn.DeclName <- (if String.IsNullOrEmpty cl.SourceName then cl.Name else cl.SourceName)
     if not (List.isEmpty cl.Captures) then
         refuse ($"the function '{cl.Name}', which captures enclosing bindings")
     // The module bindings this body can read, rebound to their globals: a
     // scalar's slot IS its global, an array's pool pointer is loaded once in
     // the entry block (every caller proved it published; see emitCall).
-    (match c.ModuleReads.TryGetValue cl.Id with
+    (match c.Mod.ModuleReads.TryGetValue cl.Id with
      | true, reads ->
          for rid in reads do
-             match c.Published.TryGetValue rid with
-             | true, PubScalar (sym, sc) -> c.Slots.[rid] <- (sym, sc)
+             match c.Mod.Published.TryGetValue rid with
+             | true, PubScalar (sym, sc) -> c.Fn.Slots.[rid] <- (sym, sc)
              | true, PubArray (sym, elem, groups) ->
                  let r = freshReg c
-                 c.Allocas.Add($"  {r} = load ptr, ptr {sym}")
-                 c.ArrSlots.[rid] <- { Elem = elem; Groups = groups; Src = APool r; RowOpBytes = 0L }
+                 c.Fn.Allocas.Add($"  {r} = load ptr, ptr {sym}")
+                 c.Fn.ArrSlots.[rid] <- { Elem = elem; Groups = groups; Src = APool r; RowOpBytes = 0L }
              | _ -> ()
      | _ -> ())
     if (raggedArrShape cl.RetType).IsSome then
@@ -11229,7 +11243,7 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
     // that claim would be false.
     let arrayParamAttrs =
         if not (factEnabled factParamAttrs) then ""
-        elif c.Facts.ArraysReadOnly then " noundef readonly"
+        elif c.Mod.Facts.ArraysReadOnly then " noundef readonly"
         else " noundef"
     let signature =
         ps
@@ -11245,26 +11259,26 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
     // always fresh.
     let fnAttrs =
         attrRef c
-            (if c.Facts.SelfRecursive.Contains cl.Id then grpFnRecursive
-             elif c.Facts.AnyRecursion then grpFnNoRecurse
+            (if c.Mod.Facts.SelfRecursive.Contains cl.Id then grpFnRecursive
+             elif c.Mod.Facts.AnyRecursion then grpFnNoRecurse
              else grpFnTerminating)
     for (i, p, k) in ps do
         match k with
         | PScalar sc ->
             let slot = allocaOf c (llTy sc)
             ln c (sprintf "store %s %%a%d, ptr %s" (llTy sc) i slot)
-            c.Slots.[p.VarId] <- (slot, sc)
-            c.NameSlots.[p.Name] <- (slot, sc)
+            c.Fn.Slots.[p.VarId] <- (slot, sc)
+            c.Fn.NameSlots.[p.Name] <- (slot, sc)
         | PArray (elem, groups) ->
             let a = { Elem = elem; Groups = groups; Src = APool (sprintf "%%a%d" i); RowOpBytes = 0L }
-            c.ArrSlots.[p.VarId] <- a
-            c.NameArrSlots.[p.Name] <- a
+            c.Fn.ArrSlots.[p.VarId] <- a
+            c.Fn.NameArrSlots.[p.Name] <- a
         | PRagged (elem, rows) ->
             let a = { Elem = elem
                       Groups = [ GRagged (string rows, RtDynamic (sprintf "%%a%dr" i)) ]
                       Src = APool (sprintf "%%a%d" i); RowOpBytes = 0L }
-            c.ArrSlots.[p.VarId] <- a
-            c.NameArrSlots.[p.Name] <- a
+            c.Fn.ArrSlots.[p.VarId] <- a
+            c.Fn.NameArrSlots.[p.Name] <- a
     // A function body is a tracking scope: its temporaries die at `ret`, and
     // a function cannot capture (refused above), so nothing but the returned
     // pool can outlive the frame. The per-cell call was the arena model's
@@ -11281,40 +11295,40 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
     // Never stored under the module name, never printed (main's prints are
     // already emitted, and a function body's force registers nothing there);
     // emitCall admitted every root call only while main had not forced it.
-    (match c.ModuleReads.TryGetValue cl.Id with
+    (match c.Mod.ModuleReads.TryGetValue cl.Id with
      | true, reads ->
          let privateMaps =
              reads
-             |> Seq.filter (fun rid -> c.DeferredModule.ContainsKey rid && not (c.Published.ContainsKey rid))
-             |> Seq.sortBy (fun rid -> c.DeferredModule.[rid])
+             |> Seq.filter (fun rid -> c.Mod.DeferredModule.ContainsKey rid && not (c.Mod.Published.ContainsKey rid))
+             |> Seq.sortBy (fun rid -> c.Mod.DeferredModule.[rid])
              |> List.ofSeq
          // installing the producer DESCRIPTORS evaluates nothing (G235 (b):
          // a capture of one is forced where a body statement consumes it)
-         let savedBuilding = c.BuildingDeferred
-         c.BuildingDeferred <- true
-         c.PrivateDescriptors.Clear()
+         let savedBuilding = c.Scope.BuildingDeferred
+         c.Scope.BuildingDeferred <- true
+         c.Fn.PrivateDescriptors.Clear()
          try
            for rid in privateMaps do
-             match Map.tryFind rid c.BindingValues with
+             match Map.tryFind rid c.Mod.BindingValues with
              | Some v ->
                  (match classifyValue c v with
                   | VArray a ->
                       bindArray c rid "" a
-                      c.PrivateDescriptors.[rid] <- (match c.ArrSlots.TryGetValue rid with
-                                                     | true, s -> s
-                                                     | _ -> a)
-                  | _ -> refuse ($"'{cl.Name}' reads the deferred module binding '{defaultArg (Map.tryFind rid c.ModuleNames) (string rid)}', whose value is not an array producer in a function body"))
+                      c.Fn.PrivateDescriptors.[rid] <- (match c.Fn.ArrSlots.TryGetValue rid with
+                                                        | true, s -> s
+                                                        | _ -> a)
+                  | _ -> refuse ($"'{cl.Name}' reads the deferred module binding '{defaultArg (Map.tryFind rid c.Mod.ModuleNames) (string rid)}', whose value is not an array producer in a function body"))
              | None -> ()
-         finally c.BuildingDeferred <- savedBuilding
+         finally c.Scope.BuildingDeferred <- savedBuilding
      | _ -> ())
     // The body's statements form a SPINE (Ctx.Spine), each a positional
     // statement: a force of a private map is stored at the start of the
     // statement that first forces it, with the frame's lifetime (the frame's
     // scope the only one open -- forceHoistable), after every effect an
     // earlier statement of the body emitted.
-    c.StmtStart <- c.Body.Count
-    c.StmtSlots <- Dictionary(c.ArrSlots)
-    c.HoistedIds.Clear()
+    c.Stmt.StmtStart <- c.Fn.Body.Count
+    c.Stmt.StmtSlots <- Dictionary(c.Fn.ArrSlots)
+    c.Stmt.HoistedIds.Clear()
     setSpine c (Some cl.Body) true
     match arrayShapeOf cl.RetType with
     | Some (elem, groups) ->
@@ -11326,7 +11340,7 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
             | None ->
                 let record outcome evidence =
                     Blade.Effects.Decisions.record
-                        { Rule = "same-cell-return-llvm"; Version = 1; Span = c.DeclSpan; Subject = cl.SourceName
+                        { Rule = "same-cell-return-llvm"; Version = 1; Span = c.Fn.DeclSpan; Subject = cl.SourceName
                           Outcome = outcome; Evidence = ($"function v{cl.Id}; LLVM-only certificate (no generic return donor)" :: evidence) }
                 match sameCellReturnCertificate c cl with
                 | Error why ->
@@ -11358,7 +11372,7 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
             | Some donor ->
                 let record outcome evidence =
                     Blade.Effects.Decisions.record
-                        { Rule = "pool-reuse-llvm"; Version = 1; Span = c.DeclSpan; Subject = cl.SourceName
+                        { Rule = "pool-reuse-llvm"; Version = 1; Span = c.Fn.DeclSpan; Subject = cl.SourceName
                           Outcome = outcome; Evidence = ($"function v{cl.Id}, return donor v{donor}" :: evidence) }
                 let rec emitReturn lets tail =
                     match tail with
@@ -11395,7 +11409,7 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
              // need an escape argument this emitter does not have, so the
              // scope drops its records and keeps today's arena behavior.
              let tracked =
-                 c.PoolScopes.[c.PoolScopes.Count - 1].Pools
+                 c.Scope.PoolScopes.[c.Scope.PoolScopes.Count - 1].Pools
                  |> Seq.exists (fun (q, _) -> q = p)
              let isParam =
                  p.StartsWith "%a" && p.Length > 2 && p.[2..] |> Seq.forall System.Char.IsDigit
@@ -11407,8 +11421,8 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
          | _ -> refuse "an unmaterialized array return")
         [ yield $$"""define internal ptr {{sym}}({{signature}}){{fnAttrs}} {"""
           yield "entry:"
-          yield! c.Allocas
-          yield! c.Body
+          yield! c.Fn.Allocas
+          yield! c.Fn.Body
           yield "}" ]
     | None ->
     let retTy = requireScalar ($"the return type of '{cl.Name}'") cl.RetType
@@ -11424,8 +11438,8 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
         ln c ($"ret {(llTy retTy)} {result.Reg}")
     [ yield $$"""define internal {{(llTy retTy)}} {{sym}}({{signature}}){{fnAttrs}} {"""
       yield "entry:"
-      yield! c.Allocas
-      yield! c.Body
+      yield! c.Fn.Allocas
+      yield! c.Fn.Body
       yield "}" ]
 
 /// Merge every module into one, exactly as `genSelfContainedProgramFromIR`
@@ -11746,9 +11760,9 @@ let private emitPrints (c: Ctx) (bindings: IRBinding list) : unit =
     // top-level aliases are ONE value, so once any member was forced every
     // member prints (an alias's slot is its source's producer, or the pool a
     // force upgraded it to -- the same cells: writes through them are refused).
-    let forcedOwn = HashSet<IRId>(c.Forced)
+    let forcedOwn = HashSet<IRId>(c.Mod.Forced)
     Blade.IRLift.deferredAliasClasses bindings (Blade.IRLift.computeDeferredIds bindings)
-    |> Map.iter (fun m cls -> if cls |> List.exists forcedOwn.Contains then c.Forced.Add m |> ignore)
+    |> Map.iter (fun m cls -> if cls |> List.exists forcedOwn.Contains then c.Mod.Forced.Add m |> ignore)
     // The TYPES genPrintStatements has an arm for. A loop object, a function
     // alias, a tuple pack and a `Computation<T>` wrapper all fall off the end
     // of its match and print nothing -- `let x = pure(42)` echoes no line.
@@ -11772,13 +11786,13 @@ let private emitPrints (c: Ctx) (bindings: IRBinding list) : unit =
         | Some names -> Set.contains b.Name names
         | None -> not (Blade.CodeGen.isInternalBindingName b.Name)
     let printsHere (b: IRBinding) =
-        (not (deferred.Contains b.Id) || c.Forced.Contains b.Id)
+        (not (deferred.Contains b.Id) || c.Mod.Forced.Contains b.Id)
         && printableValue b.Value && printableType b.Type
-        && (match c.Slots.TryGetValue b.Id with
+        && (match c.Fn.Slots.TryGetValue b.Id with
             | true, (_, sc) -> sc <> ScVoid
             | _ ->
-                c.ArrSlots.ContainsKey b.Id
-                || (match c.TupleSlots.TryGetValue b.Id with
+                c.Fn.ArrSlots.ContainsKey b.Id
+                || (match c.Fn.TupleSlots.TryGetValue b.Id with
                     // A struct component reaches the print below, which
                     // refuses it (the C++ lane prints it).
                     | true, _ -> not (Blade.CodeGen.isDestructureCarrier b)
@@ -11810,19 +11824,19 @@ let private emitPrints (c: Ctx) (bindings: IRBinding list) : unit =
         if visible && display then
             let label = Blade.CodeGen.printLabelOf b.Name
             let suffix = Blade.CodeGen.printUnitSuffixOf b.Type
-            match c.Slots.TryGetValue b.Id with
+            match c.Fn.Slots.TryGetValue b.Id with
             | true, (slot, sc) when sc <> ScVoid ->
                 let v = loadSlot c slot sc
                 outStr c label
                 outVal c v
                 outStr c (suffix + "\n")
             | _ ->
-                match c.ArrSlots.TryGetValue b.Id with
+                match c.Fn.ArrSlots.TryGetValue b.Id with
                 | true, a ->
                     if not (a.Groups |> List.exists (function GDomain _ -> true | _ -> false)) then
                         emitArrayPrintFramed c (label + "[") ("]" + suffix + "\n") a
                 | _ ->
-                    match c.TupleSlots.TryGetValue b.Id with
+                    match c.Fn.TupleSlots.TryGetValue b.Id with
                     | true, parts when not (Blade.CodeGen.isDestructureCarrier b) ->
                         match Blade.CodeGen.aggregatePrintOfIn true [] b.Type with
                         | Some ap -> emitTuplePrintLabelled c label ap parts
@@ -11832,7 +11846,7 @@ let private emitPrints (c: Ctx) (bindings: IRBinding list) : unit =
                         | None -> ()
                     | _ -> ()
         elif visible then
-            match c.Slots.TryGetValue b.Id with
+            match c.Fn.Slots.TryGetValue b.Id with
             | true, (slot, sc) when sc <> ScVoid ->
                 let v = loadSlot c slot sc
                 let label = stringGlobal c b.Name
@@ -11858,10 +11872,10 @@ let private emitPrints (c: Ctx) (bindings: IRBinding list) : unit =
                     ln c ($"call void @blade_print_bool(ptr {label}, i32 {w})")
                 | ScVoid -> ()
             | _ ->
-                match c.ArrSlots.TryGetValue b.Id with
+                match c.Fn.ArrSlots.TryGetValue b.Id with
                 | true, a -> emitArrayPrint c b.Name a
                 | _ ->
-                    match c.TupleSlots.TryGetValue b.Id with
+                    match c.Fn.TupleSlots.TryGetValue b.Id with
                     | true, parts when not (Blade.CodeGen.isDestructureCarrier b) ->
                         match Blade.CodeGen.aggregatePrintOf [] b.Type with
                         | Some ap -> emitTuplePrint c b.Name ap parts
@@ -12028,7 +12042,7 @@ let private emitSharedCompanion (c: Ctx) (b: IRBinding) (elem: Sc) (n: string) (
     if not (fst (System.Int64.TryParse n)) then
         if Blade.Effects.Decisions.active () then
             Blade.Effects.Decisions.record
-                { Rule = "compaction-fusion"; Version = 2; Span = c.DeclSpan; Subject = b.Name
+                { Rule = "compaction-fusion"; Version = 2; Span = c.Fn.DeclSpan; Subject = b.Name
                   Outcome = Blade.Effects.Declined "llvm lane: the shared selection over a run-time extent is not built in this lane (unverified: no supported program reaches it); each companion keeps its own count / fill / gather passes"
                   Evidence = [ "fail closed: the C++ lane builds the run-time arm (the guarded joint pass)" ] }
         false
@@ -12047,7 +12061,7 @@ let private emitSharedCompanion (c: Ctx) (b: IRBinding) (elem: Sc) (n: string) (
             let pool =
                 if cid = b.Id then Some srcPool
                 else
-                    match c.ArrSlots.TryGetValue src with
+                    match c.Fn.ArrSlots.TryGetValue src with
                     | true, v ->
                         (match v.Src, el with
                          | APool ptr, Some e when v.Elem = e && shapeOk v -> Some ptr
@@ -12149,7 +12163,7 @@ let private emitCompoundInit (c: Ctx) (b: IRBinding) (denseExpr: IRExpr) (maskEx
          let why = "llvm lane: the hash equijoin is not built in this lane (v1.1)"
          if Blade.Effects.Decisions.active () then
              Blade.Effects.Decisions.record
-                 { Rule = "hash-join"; Version = 1; Span = c.DeclSpan; Subject = b.Name
+                 { Rule = "hash-join"; Version = 1; Span = c.Fn.DeclSpan; Subject = b.Name
                    Outcome = Blade.Effects.Declined why
                    Evidence = [ "the rank-2 compound (the C++ lane's) is refused here; the C++ fallback emits the stable CSR and the left-major / right-minor probe" ] }
          refuse ($"a rank-2 compound-index initializer ({why}; the hashed index is the C++ lane's)")
@@ -12265,15 +12279,15 @@ let private emitCompoundInit (c: Ctx) (b: IRBinding) (denseExpr: IRExpr) (maskEx
 /// application's arguments count as its operands.
 let private forceComputeOperandsAtTop (c: Ctx) (value: IRExpr) : unit =
     let isDeferredModule (id: IRId) =
-        c.BindingValues.ContainsKey id
-        && (match c.ArrSlots.TryGetValue id with
+        c.Mod.BindingValues.ContainsKey id
+        && (match c.Fn.ArrSlots.TryGetValue id with
             | true, { Src = (AVirt _ | AVirtFlat _) } -> true
             | _ -> false)
     let rec resolve (seen: Set<IRId>) (e: IRExpr) : IRExpr list =
         match e with
         | IRCompute inner | IRFunctorMap (_, inner) -> resolve seen inner
         | IRVar (id, _) when isDeferredModule id && not (Set.contains id seen) ->
-            resolve (Set.add id seen) c.BindingValues.[id]
+            resolve (Set.add id seen) c.Mod.BindingValues.[id]
         | IRApplyCombinator info -> info.Arrays
         | IRApp (IRObjectFor _, args, _) ->
             args |> List.collect (function IRTuple es -> es | a -> [ a ])
@@ -12287,15 +12301,10 @@ let private forceComputeOperandsAtTop (c: Ctx) (value: IRExpr) : unit =
     | _ -> ()
 
 let private emitMain (c: Ctx) (m: IRModule) (programName: string) : string list =
-    c.Body <- ResizeArray()
-    c.Allocas <- ResizeArray()
-    c.Slots <- Dictionary()
-    c.ArrSlots <- Dictionary()
-    c.NameSlots <- Dictionary()
-    c.NameArrSlots <- Dictionary()
+    c.Fn <- newFnFrame false
     needShim c "blade_now"
     needShim c "blade_print_completed"
-    c.BindingValues <- (m.Bindings |> List.map (fun b -> (b.Id, b.Value)) |> Map.ofList)
+    c.Mod.BindingValues <- (m.Bindings |> List.map (fun b -> (b.Id, b.Value)) |> Map.ofList)
     let t0 = freshReg c
     ln c (renderCall { Dest = Some t0; RetTy = ScF64; Callee = "@blade_now"; Args = [] })
     for b in m.Bindings do
@@ -12314,7 +12323,7 @@ let private emitMain (c: Ctx) (m: IRModule) (programName: string) : string list 
                 // here, before the host; anything else builds nothing (the probes
                 // scan as written) and says so in the plan record.
                 let pool =
-                    match c.ArrSlots.TryGetValue p.SetId with
+                    match c.Fn.ArrSlots.TryGetValue p.SetId with
                     | true, a when a.Elem = ScI64 ->
                         match a.Src, a.Groups with
                         | APool ptr, [ GDense n ] -> Ok (ptr, string n)
@@ -12329,13 +12338,13 @@ let private emitMain (c: Ctx) (m: IRModule) (programName: string) : string list 
                     let slot = allocaOf c "[128 x i8], align 8"
                     needShim c "blade_member_init_i64"
                     needShim c "blade_member_note_llvm"
-                    c.AnyFrees <- true
+                    c.Out.AnyFrees <- true
                     ln c ($"; member-hoist v1: `{p.HostName}`'s probes of `{p.SetName}` read ONE search structure built here (blade_member.h through the shim)")
                     ln c ($"call void @blade_member_init_i64(ptr {slot}, ptr {ptr}, i64 {mCells}, i64 {p.Forced})")
                     let hostG = stringGlobal c p.HostName
                     let setG = stringGlobal c p.SetName
                     ln c ($"call void @blade_member_note_llvm(ptr {slot}, ptr {hostG}, ptr {setG})")
-                    c.MemberTables.[p.SetId] <- slot
+                    c.Stmt.MemberTables.[p.SetId] <- slot
                     built.Add((p.SetId, slot))
                 | Error why ->
                     if Blade.Effects.Decisions.active () then
@@ -12344,13 +12353,13 @@ let private emitMain (c: Ctx) (m: IRModule) (programName: string) : string list 
                               Subject = p.HostName
                               Outcome = Blade.Effects.Declined $"llvm lane: the planned build over `{p.SetName}` is not emitted -- {why}; the probes scan as written"
                               Evidence = [ "fail closed: no structure without the set's stored pool at the build point" ] }
-            c.StmtStart <- c.Body.Count
-            c.StmtSlots <- Dictionary(c.ArrSlots)
-            c.HoistedIds.Clear()
-            c.InlineRepointed.Clear()
+            c.Stmt.StmtStart <- c.Fn.Body.Count
+            c.Stmt.StmtSlots <- Dictionary(c.Fn.ArrSlots)
+            c.Stmt.HoistedIds.Clear()
+            c.Stmt.InlineRepointed.Clear()
             setSpine c (Some b.Value) false
-            c.DeclSpan <- Blade.IR.declSpanOf b.Name
-            c.DeclName <- b.Name
+            c.Fn.DeclSpan <- Blade.IR.declSpanOf b.Name
+            c.Fn.DeclName <- b.Name
             // A BLOCK statement (a let chain) forces the C++ lane's pre-pass set
             // UP FRONT, in its order, before any block effect or alias upgrade
             // (genLetChainBinding's forceDeferredPositionalReads; review
@@ -12384,15 +12393,15 @@ let private emitMain (c: Ctx) (m: IRModule) (programName: string) : string list 
             // reads g after f ran.
             let orderedRoot =
                 match b.Value with
-                | CallOfNamed (fid, _, args, _) when c.Callables.ContainsKey fid -> callArgsNeedOrder c args
+                | CallOfNamed (fid, _, args, _) when c.Mod.Callables.ContainsKey fid -> callArgsNeedOrder c args
                 | IRTuple elems -> tupleNeedsMemberOrderLl c elems
                 | _ -> false
             (match b.Value with
-             | _ when not orderedRoot && (match b.Value with IRLet _ -> true | _ -> c.Facts.AnyAssignment) ->
-                 for x in c.StmtForceOrder do
+             | _ when not orderedRoot && (match b.Value with IRLet _ -> true | _ -> c.Mod.Facts.AnyAssignment) ->
+                 for x in c.Stmt.StmtForceOrder do
                      match x with
-                     | IRVar (id, _) when c.BindingValues.ContainsKey id ->
-                         (match c.ArrSlots.TryGetValue id with
+                     | IRVar (id, _) when c.Mod.BindingValues.ContainsKey id ->
+                         (match c.Fn.ArrSlots.TryGetValue id with
                           | true, { Src = (AVirt _ | AVirtFlat _) } -> materializeExpr c x |> ignore
                           | _ -> ())
                      | _ -> ()
@@ -12406,8 +12415,8 @@ let private emitMain (c: Ctx) (m: IRModule) (programName: string) : string list 
             for (sid, slot) in built do
                 needShim c "blade_member_fini_i64"
                 ln c ($"call void @blade_member_fini_i64(ptr {slot})")
-                c.MemberTables.Remove sid |> ignore)
-    c.StmtStart <- -1
+                c.Stmt.MemberTables.Remove sid |> ignore)
+    c.Stmt.StmtStart <- -1
     setSpine c None false
     let t1 = freshReg c
     ln c (renderCall { Dest = Some t1; RetTy = ScF64; Callee = "@blade_now"; Args = [] })
@@ -12421,11 +12430,11 @@ let private emitMain (c: Ctx) (m: IRModule) (programName: string) : string list 
     // `main` is the one EXTERNAL definition (everything else is `internal`),
     // and nothing calls it, so `norecurse` holds unconditionally; termination
     // is the module-wide question every other function faces.
-    let mainAttrs = attrRef c (if c.Facts.AnyRecursion then grpFnNoRecurse else grpFnTerminating)
+    let mainAttrs = attrRef c (if c.Mod.Facts.AnyRecursion then grpFnNoRecurse else grpFnTerminating)
     [ yield $$"""define i32 @main(){{mainAttrs}} {"""
       yield "entry:"
-      yield! c.Allocas
-      yield! c.Body
+      yield! c.Fn.Allocas
+      yield! c.Fn.Body
       yield "}" ]
 
 /// Resolve every frame marker in the emitted bodies (`main` and each
@@ -12511,8 +12520,8 @@ let private resolveFrames (c: Ctx) (bodies: string list list) : string list list
                         yield $"  store i32 {d1}, ptr @blade_frame_depth"
                 else yield l ])
     if anyFrame then
-        c.Globals.Add "@blade_frame_depth = external global i32"
-        c.Globals.Add "@blade_frame_stack = external global [65 x ptr]"
+        c.Out.Globals.Add "@blade_frame_depth = external global i32"
+        c.Out.Globals.Add "@blade_frame_stack = external global [65 x ptr]"
     resolved
 
 // ---------------------------------------------------------------------------
@@ -12557,6 +12566,10 @@ let ompRequestedKernels (program: IRProgram) : string list =
 let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgram) : Result<string, string> =
     // A fresh BL7005 channel per program (the warnings of THIS lane's emission).
     Blade.Diagnostics.EmitterWarnings.reset ()
+    // A fresh C++ emission state for THIS program (CodeGenState.beginEmission): the lane installs that lane's
+    // write facts and split set below and calls its helpers; the state found may be a parent flow's, shared with
+    // every sibling, so it is replaced, never written into.
+    Blade.CodeGenState.beginEmission ()
     try
         match program.Modules with
         | [] -> Error "an empty program"
@@ -12585,7 +12598,7 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
             let prevCtx = Blade.IR.setCallablesContext callables
             // G41 / G43: the write analysis follows named deferred values
             // through this module's lets (installed per program, like the C++
-            // lane's genModule).
+            // lane's genModule), into the fresh emission state installed above.
             (Blade.CodeGenExprSupport.programLetValuesCell ()).Value <- Blade.CodeGenExprSupport.computeProgramLetValues m
             (Blade.CodeGenExprSupport.programCallbackArgsCell ()).Value <- Blade.CodeGenExprSupport.computeProgramCallbackArgs m
             // G46: which lets deep-copy (the write facts' CopiedLet)
@@ -12597,7 +12610,7 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
             // Diagnostics escape hatch, off unless asked: the day the reduce
             // fusion landed was spent guessing at IR shapes this dump would
             // have shown in one look. stderr only; emission is unaffected.
-            if System.Environment.GetEnvironmentVariable "BLADE_LLVM_DUMP_IR" = "1" then
+            if Blade.Knobs.raw Blade.Knobs.llvmDumpIr = "1" then
                 let names = Blade.IRPrint.indexNameMap m
                 for KeyValue (cid, cl) in callables do
                     eprintfn "[llvm ir-dump] callable %d (%s):" cid cl.Name
@@ -12609,22 +12622,22 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
             // (CodeGenExprSupport, "WHERE `Float64(x)`"), read per body below.
             Blade.CodeGenExprSupport.setI64SplitReach (Blade.CodeGenExprSupport.i64SplitReachOf m)
             let (moduleReads, publishWanted, deferredMaps) = computeModuleReads m callables
-            c.ModuleReads <- moduleReads
-            c.PublishWanted <- publishWanted
-            c.DeferredModule <- deferredMaps
-            c.ModuleNames <- m.Bindings |> List.map (fun b -> (b.Id, b.Name)) |> Map.ofList
+            c.Mod.ModuleReads <- moduleReads
+            c.Mod.PublishWanted <- publishWanted
+            c.Mod.DeferredModule <- deferredMaps
+            c.Mod.ModuleNames <- m.Bindings |> List.map (fun b -> (b.Id, b.Name)) |> Map.ofList
             // main FIRST: it discovers which functions are actually reachable,
             // and the worklist below emits only those. An unreachable helper
             // (a static function already folded away, say) never has to be
             // supported, which is the difference between refusing a program
             // and refusing a declaration nothing calls.
             let mainLines = Blade.CodeGenExprSupport.withI64SplitScope false (fun () -> emitMain c m programName)
-            while c.Pending.Count > 0 do
-                let cl = c.Pending.Dequeue()
-                let sym = c.Emitted.[cl.Id]
-                c.Funcs.Add(Blade.CodeGenExprSupport.withI64SplitScope (Blade.CodeGenExprSupport.i64SplitReaches cl.Id) (fun () -> StackGuard.at (let s = Blade.IR.declSpanOf cl.Name in if s.StartLine > 0 then s else Blade.IR.declSpanOf cl.SourceName) (fun () -> emitFunctionBody c cl sym)))
+            while c.Mod.Pending.Count > 0 do
+                let cl = c.Mod.Pending.Dequeue()
+                let sym = c.Mod.Emitted.[cl.Id]
+                c.Out.Funcs.Add(Blade.CodeGenExprSupport.withI64SplitScope (Blade.CodeGenExprSupport.i64SplitReaches cl.Id) (fun () -> StackGuard.at (let s = Blade.IR.declSpanOf cl.Name in if s.StartLine > 0 then s else Blade.IR.declSpanOf cl.SourceName) (fun () -> emitFunctionBody c cl sym)))
             let mainLines, funcs =
-                match resolveFrames c (mainLines :: List.ofSeq c.Funcs) with
+                match resolveFrames c (mainLines :: List.ofSeq c.Out.Funcs) with
                 | m :: fs -> m, fs
                 | [] -> mainLines, []
             let sb = StringBuilder()
@@ -12640,9 +12653,9 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
             for k in ompRequestedKernels program do
                 put $"; {(ompCensusPhrase ())} ({k})"
             put ""
-            for g in c.Globals do put g
-            if c.Globals.Count > 0 then put ""
-            for d in c.Externs do put d
+            for g in c.Out.Globals do put g
+            if c.Out.Globals.Count > 0 then put ""
+            for d in c.Out.Externs do put d
             put ""
             for f in funcs do
                 for line in f do put line
@@ -12650,15 +12663,15 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
             for line in mainLines do put line
             // Attribute groups last, as clang writes them, and only the ones
             // something referenced.
-            if c.UsedAttrGroups.Count > 0 then
+            if c.Out.UsedAttrGroups.Count > 0 then
                 put ""
                 // Any declared shim symbol that can panic (shimPanicSymbols: the
                 // panic path and the arithmetic-contract helpers).
                 let anyPanics =
-                    c.Externs |> Seq.exists (fun d ->
+                    c.Out.Externs |> Seq.exists (fun d ->
                         shimPanicSymbols |> Set.exists (fun sym -> d.Contains("@" + sym + "(")))
-                for g in c.UsedAttrGroups do
-                    put ($$"""attributes #{{g}} = { {{(attrGroupText c.AnyFrees anyPanics g)}} }""")
+                for g in c.Out.UsedAttrGroups do
+                    put ($$"""attributes #{{g}} = { {{(attrGroupText c.Out.AnyFrees anyPanics g)}} }""")
             Ok (sb.ToString())
             finally Blade.IR.restoreAnalysisContext prevCtx
     // A refused program emitted nothing: its BL7005 warnings are discarded

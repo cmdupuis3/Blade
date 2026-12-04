@@ -331,6 +331,7 @@ let ppUnaryOp = function
     | IRCast (et, _) -> castNameOf et  // prints like the source spelling: Float32(x)
 
 /// Pretty print IR expressions with optional name mapping for variables
+// WALKER: evaluator -- the human-readable IR text (debug dumps, plan evidence, messages); default "<expr>" elides an unlisted node, safe only because the text is read by people: it must never be a key or an identity (finding K10-F2)
 let rec ppIRExprWithNames (names: Map<int, string>) indent (expr: IRExpr) =
     let pp = ppIRExprWithNames names 0
     let ind = String.replicate indent "  "
@@ -475,6 +476,7 @@ let ppIRExpr indent expr = ppIRExprWithNames Map.empty indent expr
 /// StaticEval.fs already provides a full evaluator over the surface AST; the
 /// use cases here (extents() inspection, reduce()'s non-emptiness check)
 /// only need arithmetic over int literals.
+// WALKER: evaluator -- literal integer arithmetic; default None = "not a compile-time integer", callers keep the run-time extent path or decline a static proof (see observation on EmitLlvm.applyToArr)
 let rec tryEvalIntIR (expr: IRExpr) : int64 option =
     match expr with
     | IRLit (IRLitInt n) -> Some n

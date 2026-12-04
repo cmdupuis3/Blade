@@ -399,6 +399,7 @@ let joinDeferrableIdsMany (exprs: IRExpr list) : Set<IRId> =
             (match e with
              | IRVar (id, _) -> bump allRefs id
              | IRReduceCompute (comp, IRTuple ks, IRTuple ss) when ks.Length = ss.Length && ks.Length >= 2 ->
+                // WALKER: spine -- leaves of an IRFusion tree; default [other] = "a leaf", safe because joinDeferrableIdsMany counts a join ref only for an apply/var leaf, so an unlisted leaf leaves its id forced by S2
                 let rec leavesOf x =
                     match x with
                     | IRFusion (l, r) -> leavesOf l @ leavesOf r
@@ -454,7 +455,15 @@ let isArrayWrapperValue (v: IRExpr) : bool =
          | _ -> false)
     | _ -> false
 
+// Every let of the body, wherever it stands: the statement spine, and a block
+// in an EXPRESSION position too -- a call argument, an operand, a fold seed, a
+// condition (K10 finding F11: the walk stopped at those; IRLift floats most
+// such blocks onto the spine before S2's second run, but not a fold seed's,
+// so a writing map there ran once per read in the interpreter). A node none of
+// whose children changes is kept as it is.
 let rec forceBareCombinatorLetsExcept (skip: Set<IRId>) (expr: IRExpr) : IRExpr =
+    // TAILCALLS-OFF: grows with the depth of the IR expression; guarded by StackGuard (no span in IR: the driver reports the declaration).
+    StackGuard.check "IR traversal" Blade.Ast.noSpan
     match expr with
     | IRLet (id, value, body) ->
         let value' =
@@ -463,12 +472,14 @@ let rec forceBareCombinatorLetsExcept (skip: Set<IRId>) (expr: IRExpr) : IRExpr 
             | IRApplyCombinator _ | IRComposeApply _ -> IRCompute value
             | v when isArrayWrapperValue v && not (Set.contains id skip) -> IRCompute v
             | _ -> forceBareCombinatorLetsExcept skip value
-        IRLet (id, value', forceBareCombinatorLetsExcept skip body)
-    | IRIf (c, t, e) -> IRIf (c, forceBareCombinatorLetsExcept skip t, forceBareCombinatorLetsExcept skip e)
-    | IRForRange (vid, lo, hi, body) -> IRForRange (vid, lo, hi, forceBareCombinatorLetsExcept skip body)
-    | IRMatch (scrut, cases) ->
-        IRMatch (scrut, cases |> List.map (fun c -> { c with Body = forceBareCombinatorLetsExcept skip c.Body }))
-    | _ -> expr
+        let body' = forceBareCombinatorLetsExcept skip body
+        if obj.ReferenceEquals(value', value) && obj.ReferenceEquals(body', body) then expr
+        else IRLet (id, value', body')
+    | ExprShape ([], _) -> expr
+    | ExprShape (children, rebuild) ->
+        let children' = children |> List.map (forceBareCombinatorLetsExcept skip)
+        if List.forall2 (fun (a: IRExpr) b -> obj.ReferenceEquals(a, b)) children children' then expr
+        else rebuild children'
 
 /// S2's second exemption: a body-local map over a CLOSED-FORM DOMAIN
 /// (`range<R>` over a static struct with linear conjuncts) that nothing reads.
@@ -654,6 +665,7 @@ let private lowerIsI32Partner (t: TypedExpr) =
         | IRTScalar ETInt32 -> true
         | ArrayElem a -> (match stripUnits a.ElemType with IRTScalar ETInt32 -> true | _ -> false)
         | _ -> false)
+// WALKER: rule -- strips the Int32 cast around an int literal under negation; default e = "keep the cast", safe because lowerTypedExpr calls it only on a literal operand and the cast is the as-written form
 let rec private lowerUnwrapI32Literal (e: IRExpr) =
     match e with
     | IRUnaryOp (IRCast (ETInt32, _), (IRLit (IRLitInt _) as lit)) -> lit
@@ -3147,18 +3159,27 @@ let private forceEffectfulModuleLets (programFuncs: IRCallable list) (m: IRModul
         match v with
         | IRApplyCombinator _ | IRComposeApply _ -> true
         | v -> isArrayWrapperValue v
-    // the statement spine of a top-level block, as S2 walks a body
+    // every block of a binding's value, wherever it stands: the statement
+    // spine as S2 walks a body, and a block in an EXPRESSION position too (a
+    // call argument, an operand, a fold seed -- K10 finding F5: the walk
+    // stopped at those, the writing map stayed deferred, BL9002 in C++). A
+    // node none of whose children changes is kept as it is.
     let rec spine (e: IRExpr) : IRExpr =
+        // TAILCALLS-OFF: grows with the depth of the IR expression; guarded by StackGuard (no span in IR: the driver reports the declaration).
+        StackGuard.check "IR traversal" Blade.Ast.noSpan
         match e with
         | IRLet (id, value, body) ->
             let value' =
                 if isBareMap value && not (exempt.Contains id) && writes value then IRCompute value
                 else spine value
-            IRLet (id, value', spine body)
-        | IRIf (c, t, f) -> IRIf (c, spine t, spine f)
-        | IRForRange (vid, lo, hi, body) -> IRForRange (vid, lo, hi, spine body)
-        | IRMatch (scrut, cases) -> IRMatch (scrut, cases |> List.map (fun c -> { c with Body = spine c.Body }))
-        | _ -> e
+            let body' = spine body
+            if obj.ReferenceEquals(value', value) && obj.ReferenceEquals(body', body) then e
+            else IRLet (id, value', body')
+        | ExprShape ([], _) -> e
+        | ExprShape (children, rebuild) ->
+            let children' = children |> List.map spine
+            if List.forall2 (fun (a: IRExpr) b -> obj.ReferenceEquals(a, b)) children children' then e
+            else rebuild children'
     let bindings =
         m.Bindings |> List.map (fun b ->
             if isBareMap b.Value then
@@ -3194,6 +3215,7 @@ let private programWriteContext (modules: IRModule list) =
             | Optimize.CompactionRoot.RootSideOperand (_, _, e) -> noteLets e
             | _ -> ()
     let mutableLets = modules |> List.fold (fun acc m -> Set.union acc m.MutableArrayLets) Set.empty
+    // WALKER: spine -- follows let aliases of a name; default e = "end of the chain", safe because resolve then answers None and the WriteFacts count an unresolved callee as a write (UnknownIsWrite = true, programWriteContext)
     let rec chaseAlias (seen: Set<IRId>) (e: IRExpr) : IRExpr =
         match e with
         | IRVar (id, _) when not (funcs.ContainsKey id) && not (seen.Contains id) ->
@@ -3271,6 +3293,7 @@ let reproFoldUsesProgram (irModules: IRModule list) (builder: IRBuilder) : IRMod
             | true, g when not (seen.Contains g) && not (funcs.ContainsKey id) -> chase (seen.Add id) g
             | _ -> id
         chase Set.empty
+    // WALKER: spine -- points a binary callable kernel (through aliases) at its repro twin; default k = "not a named callable", safe because every emitter licence resolves only an IRVar kernel (IR.resolveCallable), so the fold stays serial
     let rec variantOf (k: IRExpr) : IRExpr =
         match k with
         | IRTuple ks -> IRTuple (ks |> List.map variantOf)
@@ -3427,6 +3450,7 @@ let deferredExtentSourceOf (values: System.Collections.Generic.Dictionary<IRId, 
             && (x.IndexTypes |> List.sumBy _.Rank) = (y.IndexTypes |> List.sumBy _.Rank)
             && x.IndexTypes |> List.forall (fun ix -> ix.Symmetry = SymNone)
         | _ -> false
+    // WALKER: whitelist -- the stored operand of a deferred elementwise map; default None = "no stored source", safe because resolveDeferredExtentsModule then keeps `extents(d)` (the force) unchanged
     let rec source (seen: Set<IRId>) (e: IRExpr) : IRExpr option =
         match e with
         | IRVar (id, _) when deferred.Contains id && not (seen.Contains id) ->
@@ -3512,6 +3536,7 @@ let resolveUnseededSeedsModule (programFuncs: IRCallable list) (modul: IRModule)
     let mayWrite = Optimize.scheduleMayWriteWithCallbacksIn programFuncs folded
     let repro = Blade.Toolchain.fpReproEnabled ()
     // `foldKernelReproVetoed`'s two shapes, over this module's callables
+    // WALKER: whitelist -- mirrors foldKernelReproVetoed (CodeGenExprSupport.foldKernelReproVetoed); default false = "not a repro-vetoed callable", the same answer the emitter gives for any kernel resolveCallable cannot resolve
     let rec kernelRepro (k: IRExpr) =
         match k with
         | IRTuple ks -> ks |> List.exists kernelRepro
@@ -3583,6 +3608,7 @@ let private refuseWritingJoinLegs (modules: IRModule list) : unit =
     // must be PROVED free of observable writes, not merely not seen writing.
     let writes (e: IRExpr) = Optimize.exprMayWriteWith facts e
     // The joint computation, through let aliases of a named tree.
+    // WALKER: spine -- follows let aliases of a named join tree; default e = "the computation itself", safe because refuseWritingJoinLegs splits it with leavesOf and judges every leaf with exprMayWriteWith (unknown = write)
     let rec resolveComp (seen: Set<IRId>) (e: IRExpr) : IRExpr =
         match e with
         | IRVar (id, _) when not (seen.Contains id) ->
@@ -3590,6 +3616,7 @@ let private refuseWritingJoinLegs (modules: IRModule list) : unit =
              | true, ((IRVar _ | IRFusion _ | IRParallel _) as v) -> resolveComp (seen.Add id) v
              | _ -> e)
         | _ -> e
+    // WALKER: spine -- leaves of a fusion/parallel tree; default [other] = "a leaf", safe because refuseWritingJoinLegs judges each leaf whole with Optimize.exprMayWriteWith (UnknownIsWrite)
     let rec leavesOf (e: IRExpr) : IRExpr list =
         match e with
         | IRFusion (l, r) | IRParallel (l, r, _) -> leavesOf l @ leavesOf r
@@ -3822,6 +3849,7 @@ let rec private acCellOf (t: IRType) : IRType option =
 // Float32 cells: a located cast the user never wrote).
 let private acUserCast (_et: ElemType) (loc: SrcLoc) (_x: IRExpr) =
     not (isNull loc) && Blade.Ast.UserCasts.isUserCast loc.Span
+// WALKER: whitelist -- literal trees with no user cast; default false = "a fixed value", safe because acClashArg, acJudgeFold and the struct arm of acJudgeKernelSlots then apply the stricter numeric judgment
 let rec private acIsLiteral (e: IRExpr) =
     match e with
     | IRLit _ -> true
@@ -3836,6 +3864,7 @@ let rec private acIsLiteral (e: IRExpr) =
 // (`Int64(4294967296)`) is a fixed-width VALUE, which the narrowing proof
 // judges (G275); the compiler's own width casts around a literal (`1` at
 // Int32 inside `(46341 ^ (1 + 1)) / 2`) keep the tree a literal.
+// WALKER: whitelist -- literal trees with no user cast; default false = "not a literal", safe because acClashArg and acJudgeCall then refuse an Int64 -> Int32 narrowing unless fitsInt32 proves it
 let rec private acIsPlainLiteral (e: IRExpr) =
     match e with
     | IRLit _ -> true
@@ -3922,6 +3951,7 @@ let rec private acClash (numeric: bool) (a: ValueClass) (p: ValueClass) : (bool 
 // literal is no float, a real literal no complex) except at an
 // elaborator-synthesized (`__`) callee, whose calls are its contract.
 let private acClassOf (e: ElemType) = if acIsInt e then 0 elif acIsFloat e then 1 elif acIsComplex e then 2 else -1
+// WALKER: whitelist -- per-component argument judgment; default = acClash true (the full numeric judgment), the strictest answer; only tuples, literals and integer statics get the lenient arms
 let rec private acClashArg (constIntIds: Set<IRId>) (proven: IRExpr -> bool) (literalClass: bool) (arg: IRExpr) (a: ValueClass) (p: ValueClass)
                  : (bool * ValueClass * ValueClass) option =
     // (an Int64 component reaching an Int32 one through a NAMED or computed
@@ -4007,6 +4037,7 @@ let private acInt32Hi = bigint System.Int32.MaxValue
 let private acFitsInt32 (ac: ArgConv) (facts: Lazy<System.Collections.Generic.Dictionary<IRId, (bigint * bigint) option>
                             * System.Collections.Generic.Dictionary<IRId, IRExpr option>>) (arg: IRExpr) : bool =
     let bounds, lets = facts.Value
+    // WALKER: whitelist -- static Int64 range of literals, bounded loop vars, lets and +/- literal; default None = "unproven", safe because acFitsInt32 is then false and acJudgeCall refuses BL3020
     let rec rangeOf (fuel: int) (e: IRExpr) : (bigint * bigint) option =
         if fuel <= 0 then None
         else
@@ -4113,6 +4144,7 @@ let private acCodeOf (lossyNum: bool) = if lossyNum then "BL3020" else "BL3001"
 // by a call, projected from a tuple, chosen by an `if`). An operator
 // SECTION is lifted over Float64 parameters whatever it folds: its
 // operands are the checker's fold / operator judgment, not this one.
+// WALKER: evaluator -- a kernel's signature by definition, composition, else its own type (total over IR nodes); default None = "not a function type", where acJudgeSlot / acJudgeFold have no slot to judge
 let rec private acKernelSig (rb: ArgConvBody) (k: IRExpr) : (string list * IRType list * IRType * IRExpr option * string) option =
     match acCalleeOf rb.Ac rb.LetValues k with
     | Some c when acIsSection c -> None
@@ -4222,6 +4254,7 @@ let private acDeferredValue (rb: ArgConvBody) (id: IRId) : IRExpr option =
 // extractInlinableKernel (a map's kernel, through named deferred stages;
 // a functor-wrapped stage's inner kernel, composed BEFORE the wrapper,
 // so the value goes to that kernel first).
+// WALKER: whitelist -- mirrors extractInlinableKernel (CodeGenBinding.extractInlinableKernel, Loops.extractInlinableKernel); default None = "no inlinable stage kernel", the same shapes neither lane inlines
 let rec private acStageKernel (rb: ArgConvBody) (fuel: int) (e: IRExpr) =
     match e with
     | IRApplyCombinator info -> Some info.Kernel
@@ -4358,6 +4391,7 @@ let private acJudgeKernelSlots (rb: ArgConvBody) (n: IRExpr) =
     // shared kernel. A shared kernel over several leaves folds the TUPLE
     // of their values, which the checker types as one tuple state.
     | IRReduceCompute (comp, kernel, init) ->
+        // WALKER: spine -- fusion/compute leaves of a fused fold; default [e] = "a leaf", safe because IRReduceCompute holds only apply/fusion/kept-spine-var comps (as lowerTypedReduce builds them) and a leaf is typed via acTyOf
         let rec leaves (e: IRExpr) =
             match e with
             | IRFusion (l, r) -> leaves l @ leaves r
@@ -4444,6 +4478,7 @@ let private acJudgeKernelSlots (rb: ArgConvBody) (n: IRExpr) =
              | ArrayElem oa when info.KernelOutputRank = 0 ->
                  (match acClash true (cls ret) (cls oa.ElemType) with
                   | Some (lossyNum, r, t) ->
+                      // WALKER: spine -- locates a kernel's tail call for a diagnostic; default Nowhere = "no located tail", safe because acJudgeKernelSlots falls back to acFirstLoc then the declaration (location only)
                       let rec tailLoc (e: IRExpr) =
                           match e with
                           | IRAppAt (_, _, _, l) when not (isNull l) && l.Span.StartLine > 0 -> l
@@ -4745,6 +4780,7 @@ let private mutParamPositionsOf
                  | _ -> [])
             | l -> l
         viaOrigin Set.empty c.Id
+    // WALKER: spine -- mut positions an eta-wrapper lambda forwards; default [] = "not an eta wrapper", safe because a user lambda declares no mut param and passing its read-only param to one is refused (BL4005)
     and etaPositions (c: IRCallable) : int list =
         let rec peel (e: IRExpr) = match e with IRLet (_, _, b) -> peel b | IRCompute x -> peel x | e -> e
         match peel c.Body with
@@ -5019,6 +5055,7 @@ let private maIsMutCallable (ma: MutArgRule) (e: IRExpr) =
     | Some c -> not (List.isEmpty (maPositionsOf ma c))
     | None -> false
 // a composition value, through let / binding aliases
+// WALKER: spine -- a composition value through let/binding aliases; default None = "not a composition", safe because maScanValueUses refuses a mut-stage composition anywhere but bound or applied (scanV)
 let rec private maCompositionOf (ma: MutArgRule) (seen: Set<IRId>) (e: IRExpr) : IRExpr option =
     match e with
     | IRComposeObj _ | IRObjectFor _ -> Some e
@@ -5030,6 +5067,7 @@ let rec private maCompositionOf (ma: MutArgRule) (seen: Set<IRId>) (e: IRExpr) :
              | Some b -> maCompositionOf ma (seen.Add id) b.Value
              | None -> None)
     | _ -> None
+// WALKER: spine -- stage kernels of an object_for composition; default [] for an aliased stage, safe because scanComp -> scanV refuses that stage as a value (scanV via maCompositionOf) before maJudgeCalls relies on it
 let rec private maStagesOf (e: IRExpr) : IRExpr list =
     match e with
     | IRComposeObj (l, r) -> maStagesOf l @ maStagesOf r
@@ -5345,6 +5383,7 @@ let private writeRulesDeferredBinders (allBindings: IRBinding list) (allFuncs: I
                     | _ -> false
                 // a block-valued initializer is judged by its let chain's
                 // RESULT (computeDeferredIds' and the C++ emitter's reading)
+                // WALKER: spine -- a block initializer's let-chain result; default v = "the value itself", the classification computeDeferredIds and the C++ emitter use for a let's value
                 let rec norm (v: IRExpr) =
                     match v with
                     | IRLet _ -> norm (snd (IRLift.peelLetChain v))
@@ -5536,6 +5575,7 @@ let rec private swParamCandidatesFrom (w: StorageWalk) (seen: Set<IRId * int>) (
                     // a name whose alias chain passes a REBOUND binder
                     // (`let h = fresh; h = ident; f(h)`) may hold any value
                     // it was assigned: unknown (Codex review of R12)
+                    // WALKER: spine -- whether a name's alias chain passes a rebound binder; default false for a non-name, safe because w.Resolve follows only the same IRVar chain and swParamOfHead otherwise answers None (unknown)
                     let rec rebound (seen: Set<IRId>) (x: IRExpr) =
                         match x with
                         | IRVar (id, _) when not (seen.Contains id) ->
@@ -6139,6 +6179,7 @@ let private wjJudgedStorage (wj: WriteJudgment) (owner: IRCallable option) (node
     match state with
     | None -> normal ()
     | Some s ->
+        // WALKER: spine -- root name of a write target for the reaching-definitions refinement; default None = "no root", safe because wjJudgedStorage then uses swStorageOfCapture (the flow-insensitive superset)
         let rec peel (x: IRExpr) (path: (int * bool) list) =
             match x with
             | IRIndex (a, _, _) | IRCurry (a, _, _) | IRSlice (a, _, _, _) | IRFieldAccess (a, _) -> peel a []
@@ -6222,6 +6263,7 @@ let private wjMarkKernelOperands (wj: WriteJudgment) (span: Blade.Ast.Span) (own
     elif anyWritten then
         arrays |> List.iter (wjMarkWith wj false span owner n)
 // a composition value through let / binding aliases, and its stage kernels
+// WALKER: spine -- a composition through let aliases; default None = "not a composition", safe because a mut-stage composition elsewhere is refused (scanV) and borrowWalk falls back to borrowKernelsOf
 let rec private wjCompositionOfLocal (wj: WriteJudgment) (seen: Set<IRId>) (e: IRExpr) : IRExpr option =
     match e with
     | IRComposeObj _ | IRObjectFor _ -> Some e
@@ -6230,6 +6272,7 @@ let rec private wjCompositionOfLocal (wj: WriteJudgment) (seen: Set<IRId>) (e: I
          | true, v -> wjCompositionOfLocal wj (seen.Add id) v
          | _ -> None)
     | _ -> None
+// WALKER: spine -- stage kernels of an object_for composition; default [] for an aliased stage, safe because the mut-argument rule refuses composing a bound mut loop object (scanComp -> scanV)
 let rec private writeRulesStagesOfLocal (e: IRExpr) : IRExpr list =
     match e with
     | IRComposeObj (l, r) -> writeRulesStagesOfLocal l @ writeRulesStagesOfLocal r
@@ -6836,6 +6879,7 @@ and private borrowWalkTarget (ctx: BorrowCtx) (owner: IRCallable option) (span: 
     | other -> walk s other
 // An uncomputed value at its binding evaluates nothing -- except the lets of
 // a block-valued initializer, which run there (genLetChainBinding).
+// WALKER: evaluator -- an uncomputed value runs only its block-initializer lets at binding; default s = "evaluates nothing here", safe because writing maps were forced at their let (G45 forceEffectfulModuleLets, S2) and reads are charged at uses
 and private borrowWalkDeferredValue (ctx: BorrowCtx) (owner: IRCallable option) (span: Blade.Ast.Span) (s: BorrowState) (v: IRExpr) : BorrowState =
     match v with
     | IRLet (id, x, b) ->
@@ -7179,6 +7223,7 @@ let rec private ifRuleComputationOf (ctx: IfRuleCtx) (seen: Set<IRId>) (id: IRId
 // (`m`, `m |> compute`, an inline map under compute) is admitted when its
 // own computation reads no deferred binding.
 let private ifRuleBadRead (ctx: IfRuleCtx) (e0: IRExpr) : IRId option =
+    // WALKER: whitelist -- the first deferred binder an if arm forces; default = ifRuleReadsOf over the whole subtree (collectVarRefsIR + captures), the broadest answer, so the if rule refuses (BL6002)
     let rec badRead (e: IRExpr) : IRId option =
         match e with
         | IRIf (c, t, f) ->
@@ -7827,7 +7872,7 @@ let private refuseDeferredWritesAndUnorderedIfs (splices: SpliceTable) (modules:
         { Funcs = funcs; Lets = lets; Deferred = deferred; View = dv; BindingById = bindingById; AliasClasses = aliasClasses }
     refuseUnorderedIfValues ifCtx modules allFuncs funcSpan
     part "if values"
-    if Blade.Toolchain.envFlag "BLADE_PHASE_TIMING" false then
+    if Blade.Toolchain.envFlag Blade.Knobs.phaseTiming false then
         eprintfn "[phase] write rules: %s" (parts |> Seq.map (fun (n, ms) -> sprintf "%s %d ms" n ms) |> String.concat ", ")
     // R12's protected-parameter refusal comes LAST, so a program every other
     // rule of this pass already refuses keeps that rule's diagnostic
@@ -7847,7 +7892,7 @@ let private refuseDeferredWritesAndUnorderedIfs (splices: SpliceTable) (modules:
     let jit0 = System.Runtime.JitInfo.GetCompilationTime(false)
     let jitN0 = System.Runtime.JitInfo.GetCompiledMethodCount(false)
     let borrowHits = judgeBorrows borrowPart splices printing wj modules allFuncs bodySpans deferred
-    if Blade.Toolchain.envFlag "BLADE_PHASE_TIMING" false then
+    if Blade.Toolchain.envFlag Blade.Knobs.phaseTiming false then
         let jit = System.Runtime.JitInfo.GetCompilationTime(false) - jit0
         let jitN = System.Runtime.JitInfo.GetCompiledMethodCount(false) - jitN0
         eprintfn "[phase] borrow: %s (of which JIT %d ms, %d methods)" (borrowParts |> Seq.map (fun (n, ms) -> sprintf "%s %d ms" n ms) |> String.concat ", ") (int jit.TotalMilliseconds) jitN
@@ -8138,6 +8183,7 @@ let splitDeferredBodyReadsModule (builder: IRBuilder) (allModules: IRModule list
             iterIRExpr (fun n ->
                 match n with
                 | IRAssign (t, _) ->
+                    // WALKER: spine -- the binder an assignment target writes; default () = "no binder root", safe because snapVar only snapshots SCALAR locals, which are assigned only whole (the IRVar arm)
                     let rec root (x: IRExpr) =
                         match x with
                         | IRVar (id, _) -> assigned.Add id |> ignore
@@ -8171,6 +8217,7 @@ let splitDeferredBodyReadsModule (builder: IRBuilder) (allModules: IRModule list
                 let found = ref false
                 iterIRExpr (fun n -> match n with IRVar (id, ty) when snapVar id ty -> found.Value <- true | _ -> ()) e
                 found.Value
+            // WALKER: whitelist -- ANF of a statement spine in interpreter order; default: a read in an unlisted node raises BodyReadsCannotSplit, so topStmt keeps the statement byte-identical (do-not-touch)
             let rec spine (root: bool) (e: IRExpr) : IRExpr =
                 match e with
                 | IRLit _ | IRParam _ -> e
@@ -8247,6 +8294,7 @@ let splitDeferredBodyReadsModule (builder: IRBuilder) (allModules: IRModule list
                     spine root b
                 | IRAssign (target, value) ->
                     let value' = spine false value
+                    // WALKER: whitelist -- admits var / inert-index assignment targets; default false = "not admitted", safe because splitDeferredBodyReadsModule's spine raises BodyReadsCannotSplit and topStmt leaves the statement unchanged
                     let rec lvalueOk (t: IRExpr) =
                         match t with
                         | IRVar _ -> true
@@ -8309,6 +8357,7 @@ let splitDeferredBodyReadsModule (builder: IRBuilder) (allModules: IRModule list
             else
                 try normStmt v
                 with BodyReadsCannotSplit -> ([], v)
+        // WALKER: spine -- a callable body's let chain; default topStmt e = "the tail statement", safe because topStmt rewrites only an admissible statement and otherwise returns it unchanged
         let rec rewriteBody (e: IRExpr) : IRExpr =
             match e with
             | IRLet (id, v, rest) ->
@@ -8553,7 +8602,7 @@ let lowerTypedProgram (program: TypedProgram) (rawProgram: Program option) (buil
     refuseForeignKernelCaptures irModules
     let swRules = System.Diagnostics.Stopwatch.StartNew()
     refuseDeferredWritesAndUnorderedIfs env.Splices irModules
-    if Blade.Toolchain.envFlag "BLADE_PHASE_TIMING" false then
+    if Blade.Toolchain.envFlag Blade.Knobs.phaseTiming false then
         eprintfn "[phase] lower: through the write rules: %d ms (the rules alone: %d ms)" swLower.ElapsedMilliseconds swRules.ElapsedMilliseconds
 
     // Every struct the program declares, for `zero` at a struct type
@@ -8954,7 +9003,7 @@ let lower (source: string) : Result<IRProgram, string> =
 /// multi-file and already-parsed entry points so they cannot drift.
 /// Env-gated phase timing (`BLADE_PHASE_TIMING=1`): one `[phase] <name>: <ms>`
 /// line per pipeline phase on stderr. See docs/plan-compile-speed.md Stage 0.
-let phaseTimingEnabled () = Blade.Toolchain.envFlag "BLADE_PHASE_TIMING" false
+let phaseTimingEnabled () = Blade.Toolchain.envFlag Blade.Knobs.phaseTiming false
 
 let phaseMark (sw: System.Diagnostics.Stopwatch) (name: string) : unit =
     if phaseTimingEnabled () then

@@ -80,12 +80,12 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
         else
             arrayTypes |> List.exists (fun at -> pred at.ElemType)
     let rec complexElemT (t: IRType) =
-        match IR.stripUnits (env.Subst.Resolve t) with
+        match IR.stripUnits (env.Shared.Subst.Resolve t) with
         | IRTScalar (ETComplex64 | ETComplex128) -> true
         | ArrayElem arr -> complexElemT arr.ElemType
         | _ -> false
     let rec intElemT (t: IRType) =
-        match IR.stripUnits (env.Subst.Resolve t) with
+        match IR.stripUnits (env.Shared.Subst.Resolve t) with
         | IRTIdxTagged (inner, _) -> intElemT inner
         | IRTScalar (ETInt32 | ETInt64) -> true
         | ArrayElem arr -> intElemT arr.ElemType
@@ -105,7 +105,7 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
                     (mk: string * string * string -> TypeError) (p: int, q: int)
                     : Result<string * string, TypeError> =
         let resolver (cid: IRId) =
-            match env.FuncSignParities.TryGetValue cid with
+            match env.Shared.FuncSignParities.TryGetValue cid with
             | true, sp -> Some sp
             | _ -> None
         let rankOf (id: IRId) =
@@ -115,7 +115,7 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
             | Blade.Deduce.SampleUnsupported _ -> None
         let scalarParams =
             ps |> List.filter (fun x ->
-                match IR.stripUnits (env.Subst.Resolve x.Type) with
+                match IR.stripUnits (env.Shared.Subst.Resolve x.Type) with
                 | IRTScalar _ | IRTIdxTagged _ -> true
                 // An OPEN parameter the evaluator samples as a scalar: the case split
                 // admits it only as a direct operand of a comparison that is an `if`
@@ -131,7 +131,7 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
                 if Blade.Deduce.tablesPairLaw resolver ps.[p].VarId ps.[q].VarId body = provedLaw then Some Blade.Deduce.ProofMirror
                 else Some Blade.Deduce.ProofRing
             else
-                Blade.Deduce.provePair (witnessInlineFn env) (witnessArrayKey env) env.Subst.Resolve resolver rankOf scalarParams
+                Blade.Deduce.provePair (witnessInlineFn env) (witnessArrayKey env) env.Shared.Subst.Resolve resolver rankOf scalarParams
                     ps.[p].VarId ps.[q].VarId negate body
         // Complexity is judged per pair (an operand slot of the pair, or any
         // operand when rows and params are not 1:1); integer semantics likewise.
@@ -153,7 +153,7 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
         let outcome =
             if isComplex || (not recordable && proof.IsSome && not negate) then None
             else
-                Some (Blade.Deduce.checkSwapLaw (witnessInlineFn env) (witnessArrayKey env) shapeOf env.Subst.Resolve
+                Some (Blade.Deduce.checkSwapLaw (witnessInlineFn env) (witnessArrayKey env) shapeOf env.Shared.Subst.Resolve
                           a.VarId b.VarId (others |> List.map (_.VarId)) negate false isInt body)
         match ClaimVerdicts.decide proof negate (Blade.Deduce.isDivisionFreePolynomial body) outcome with
         | Ok vr -> Ok vr
@@ -222,7 +222,7 @@ type ApplyKernelShape =
 /// for anything that is not a tuple. This is the only thing the matcher reads
 /// off a node: its spine width, never its depth.
 let rec tupleNodeWidth (env: TypeEnv) (e: TypedExpr) : int option =
-    match env.Subst.Resolve e.Type with
+    match env.Shared.Subst.Resolve e.Type with
     | IRTTuple ts when ts.Length >= 2 -> Some ts.Length
     | _ -> None
 
@@ -290,18 +290,18 @@ and packSpine (env: TypeEnv) (operands: TypedExpr list) : TypedExpr list =
 /// scalar, and every lane printed the array as one (a heap pointer). A
 /// wrapper over a map the pipeline fusion composes never reached here.
 and functorMapOutputType (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : IRType =
-    (match env.Subst.Resolve tF.Type, env.Subst.Resolve tC.Type with
+    (match env.Shared.Subst.Resolve tF.Type, env.Shared.Subst.Resolve tC.Type with
      | FuncElem ([ p ], _), ArrayElem arr ->
-         (match env.Subst.Resolve p with
-          | IRTInfer _ -> unify env.Subst p arr.ElemType |> ignore
+         (match env.Shared.Subst.Resolve p with
+          | IRTInfer _ -> unify env.Shared.Subst p arr.ElemType |> ignore
           | _ -> ())
      | _ -> ())
     // (F2: the wrapper's field reads / tuple projections of its now-known
     // parameter take their types before its return is read)
     settleOpenProjections env tF
-    match env.Subst.Resolve tF.Type, env.Subst.Resolve tC.Type with
+    match env.Shared.Subst.Resolve tF.Type, env.Shared.Subst.Resolve tC.Type with
     | FuncElem (_, retTy), ArrayElem arr ->
-        match env.Subst.Resolve retTy with
+        match env.Shared.Subst.Resolve retTy with
         | IRTScalar et ->
             // Array with updated element type. Wrap et as IRTScalar
             // since arr.ElemType is IRType post-B2.
@@ -313,7 +313,7 @@ and functorMapOutputType (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : IRType
 
 and functorMapInheritError (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr)
                            : TypeError option =
-    match env.Subst.Resolve tC.Type with
+    match env.Shared.Subst.Resolve tC.Type with
     // SymWreath joins the filter: a wreath class whose mirror negates (any '-'
     // level) needs the same certificate, and leaving it out would let an inner
     // '-' level inherit through a `<$>` map uncertified.
@@ -323,7 +323,7 @@ and functorMapInheritError (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr)
                 && (ix.Symmetry = SymAntisymmetric || ix.Symmetry = SymHermitian
                     || ix.Symmetry = SymWreath)) ->
         let signResolver (calleeId: IRId) =
-            match env.FuncSignParities.TryGetValue calleeId with
+            match env.Shared.FuncSignParities.TryGetValue calleeId with
             | true, ps -> Some ps
             | _ -> None
         // An f that surfaces as neither a lambda nor a summarized top-level
@@ -341,7 +341,7 @@ and functorMapInheritError (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr)
                 // resolveTypedExpr can never surface it as a lambda; read its
                 // recorded interprocedural sign summary instead. There is no
                 // conjugation side-channel, so a Hermitian input refuses here.
-                ((match env.FuncSignParities.TryGetValue id with
+                ((match env.Shared.FuncSignParities.TryGetValue id with
                   | true, ps -> ps
                   | _ -> []), [], name)
             | _ -> ([], [], "the mapped element")
@@ -380,10 +380,10 @@ and operandElemHint (env: TypeEnv) (e: Expr) : ElemType option =
             (match lookupVar v env with
              | Some vi ->
                  let elemOf (t: IRType) =
-                     match IR.stripUnits (env.Subst.Resolve t) with
+                     match IR.stripUnits (env.Shared.Subst.Resolve t) with
                      | IRTScalar et when litClassOf et >= 0 -> Some (Some et)
                      | _ -> None
-                 (match IR.stripUnits (env.Subst.Resolve vi.Type) with
+                 (match IR.stripUnits (env.Shared.Subst.Resolve vi.Type) with
                   | ArrayElem at -> elemOf at.ElemType
                   | t -> elemOf t)
              | None -> None)
@@ -412,7 +412,7 @@ and operandElemHint (env: TypeEnv) (e: Expr) : ElemType option =
 /// implicit `(+)` seed of a fused fold is then a typed TExprZero, not a
 /// literal of the Float64 default.
 and isOpenElemType (env: TypeEnv) (t: IRType) : bool =
-    match env.Subst.Resolve t with
+    match env.Shared.Subst.Resolve t with
     | IRTInfer _ | IRTUnitAnnotated (IRTInfer _, _) -> true
     | _ -> false
 
@@ -446,7 +446,7 @@ and inferApplyMethodForZero (env: TypeEnv) (mfInfo: TypedMethodForInfo) (tLeft: 
     // Create one parameter per array (all rank-0 element types)
     let nArrays = mfInfo.Arrays.Length
     let params_ = List.init nArrays (fun i ->
-        let pid = env.Builder.FreshId()
+        let pid = env.Shared.Builder.FreshId()
         { Name = $"__z{i}"; Type = paramTy; Index = i; VarId = pid; Default = None; NameSpan = noSpan })
     let lambdaInfo : TypedLambdaInfo = {
         Params = params_
@@ -505,7 +505,7 @@ and buildApplyInfo (env: TypeEnv)
         if not (arrays |> List.exists (fun a -> (tupleNodeWidth env a).IsSome)) then Ok None
         else
             let widthOf (p: TypedParam) =
-                match env.DeclaredTupleWidths.TryGetValue p.VarId with
+                match env.Shared.DeclaredTupleWidths.TryGetValue p.VarId with
                 | true, w -> w
                 | _ -> 1
             // A SYNTHESIZED parameter (`__`-prefixed: the eta wrappers built for
@@ -573,7 +573,7 @@ and buildApplyInfo (env: TypeEnv)
                         expanded |> List.map (fun (ta: TypedExpr) ->
                             match ta.Kind with
                             | TExprVar (name, vid, _) -> loopOperandIdentity env name vid
-                            | _ -> AIDLiteral (env.Builder.FreshId()))
+                            | _ -> AIDLiteral (env.Shared.Builder.FreshId()))
                     let ats =
                         expanded |> List.map (fun (ta: TypedExpr) ->
                             match ta.Type with
@@ -617,7 +617,7 @@ and buildApplyInfo (env: TypeEnv)
         // params, not three. With every width 1 this is `expectedRows`
         // exactly, so the ordinary case is unchanged.
         let widthOf (p: TypedParam) =
-            match env.DeclaredTupleWidths.TryGetValue p.VarId with
+            match env.Shared.DeclaredTupleWidths.TryGetValue p.VarId with
             | true, w -> w
             | _ -> 1
         let satisfiedPrefix =
@@ -670,7 +670,7 @@ and buildApplyInfo (env: TypeEnv)
     let declaredParamCount = lambdaInfo.Params.Length
     let declaredParamWidths =
         lambdaInfo.Params |> List.map (fun p ->
-            match env.DeclaredTupleWidths.TryGetValue p.VarId with
+            match env.Shared.DeclaredTupleWidths.TryGetValue p.VarId with
             | true, w -> w
             | _ -> 1)
     let declaredTotalWidth = List.sum declaredParamWidths
@@ -707,7 +707,7 @@ and buildApplyInfo (env: TypeEnv)
     let lambdaInfo =
         if declaredTotalWidth = declaredParamCount then lambdaInfo
         else
-            let uid = env.Builder.FreshId()
+            let uid = env.Shared.Builder.FreshId()
             let mutable nextIdx = 0
             let mutable wraps : (TypedParam * TypedParam list) list = []
             let newParams =
@@ -718,15 +718,15 @@ and buildApplyInfo (env: TypeEnv)
                         [p']
                     else
                         let elemTys =
-                            match env.Subst.Resolve p.Type with
+                            match env.Shared.Subst.Resolve p.Type with
                             | IRTTuple ts when ts.Length = w -> ts
-                            | _ -> List.init w (fun _ -> env.Subst.Fresh())
+                            | _ -> List.init w (fun _ -> env.Shared.Subst.Fresh())
                         let subs =
                             elemTys |> List.map (fun ty ->
                                 let sp : TypedParam =
                                     { Name = $"__tp{uid}_{p.Name}_{nextIdx}"
                                       Type = ty; Index = nextIdx
-                                      VarId = env.Builder.FreshId()
+                                      VarId = env.Shared.Builder.FreshId()
                                       Default = None; NameSpan = p.NameSpan }
                                 nextIdx <- nextIdx + 1
                                 sp)
@@ -842,7 +842,7 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
                                     match arg.Kind with
                                     | TExprVar (_, aid, _) -> aid = p.VarId
                                     | _ -> false) args lambdaInfo.Params ->
-                    (match env.FuncDeducedPairs.TryGetValue fnId with
+                    (match env.Shared.FuncDeducedPairs.TryGetValue fnId with
                      | true, (names, ps) when ps.Length = lambdaInfo.Params.Length - 1 ->
                          Some (names, ps)
                      | _ ->
@@ -851,7 +851,7 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
                          // every arity specializes to full pairwise symmetry
                          // at this one. Suggestion names the LAMBDA's own
                          // params -- that is where this spelling pins.
-                         (match env.PackDeducedComm.TryGetValue fnId with
+                         (match env.Shared.PackDeducedComm.TryGetValue fnId with
                           | true, (_, Blade.Deduce.PInv) ->
                               Some (lambdaInfo.Params |> List.map (_.Name),
                                     List.replicate (lambdaInfo.Params.Length - 1) Blade.Deduce.PInv)
@@ -864,7 +864,7 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
                 // kernel calling an already-summarized helper (`lambda(x, y) ->
                 // mymean(x - y)`) gets the callee's per-parameter sign law.
                 let signResolver (calleeId: IRId) =
-                    match env.FuncSignParities.TryGetValue calleeId with
+                    match env.Shared.FuncSignParities.TryGetValue calleeId with
                     | true, ps -> Some ps
                     | _ -> None
                 (lambdaInfo.Params |> List.map (_.Name),
@@ -912,7 +912,7 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
                         @ renderGroups "anticomm" lambdaInfo.AntisymGroups
             KRanks = lambdaInfo.Params |> List.map (fun p ->
                 let rank =
-                    match env.Subst.Resolve p.Type with
+                    match env.Shared.Subst.Resolve p.Type with
                     | ArrayElem arr -> arr.IndexTypes.Length
                     | _ -> 0
                 (p.Name, rank)) }
@@ -934,7 +934,7 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
     // unresolved element stays trusted, the same shape as PBottom's escape hatch.
     let pairElemIsComplex (i: int) =
         let rec complexElem (t: IRType) =
-            match IR.stripUnits (env.Subst.Resolve t) with
+            match IR.stripUnits (env.Shared.Subst.Resolve t) with
             | IRTScalar (ETComplex64 | ETComplex128) -> true
             | ArrayElem arr -> complexElem arr.ElemType
             | _ -> false
@@ -948,7 +948,7 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
             arrayTypes |> List.exists (fun at -> complexElem at.ElemType)
     let pairElemIsInt (i: int) =
         let rec intElem (t: IRType) =
-            match IR.stripUnits (env.Subst.Resolve t) with
+            match IR.stripUnits (env.Shared.Subst.Resolve t) with
             | IRTIdxTagged (inner, _) -> intElem inner
             | IRTScalar (ETInt32 | ETInt64) -> true
             | ArrayElem arr -> intElem arr.ElemType
@@ -1198,7 +1198,7 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
                             match arg.Kind with
                             | TExprVar (_, aid, _) -> aid = p.VarId
                             | _ -> false) args lambdaInfo.Params ->
-            match env.FuncParallel.TryGetValue fnId with
+            match env.Shared.FuncParallel.TryGetValue fnId with
             | true, (_, strategies) when not (List.isEmpty strategies) ->
                 // Two different situations share this shape, and only one of
                 // them is a compiler bug. A SYNTHESIZED eta wrapper's params
@@ -1270,7 +1270,7 @@ and buildApplyKernelShape (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups:
                 | ArrayElem at -> at
                 | _ -> { ElemType = elemT; IndexTypes = sharedIndexTypes; IsVirtual = true; Identity = None }
             (arrays @ [vExpr],
-             identities @ [AIDLiteral (env.Builder.FreshId())],
+             identities @ [AIDLiteral (env.Shared.Builder.FreshId())],
              arrayTypes @ [vAt],
              sDimsPerArray @ [idxParamCount])
         else (arrays, identities, arrayTypes, sDimsPerArray)
@@ -1296,7 +1296,7 @@ and buildApplyKernelShape (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups:
     // subsequent perRowType unification pin the param to the correct
     // Array<T, N> type rather than collapsing to the scalar element.
     let resolvedParamTypes =
-        lambdaInfo.Params |> List.map (fun p -> env.Subst.Resolve p.Type)
+        lambdaInfo.Params |> List.map (fun p -> env.Shared.Subst.Resolve p.Type)
     // Param rank: if the param's resolved type is an array, read its
     // rank directly. If the param is still IRTInfer -- meaning the body
     // didn't structurally constrain the param's shape (e.g.
@@ -1372,14 +1372,14 @@ and buildApplyKernelShape (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups:
         // a concrete array -- read the rank off its arity constraint. `mean(row: T^1)`
         // is the same: a bare `T^1` param is an arity-1 var, not `Array<..>`.
         let rankOfTy t =
-            match env.Subst.Resolve t with
+            match env.Shared.Subst.Resolve t with
             | ArrayElem arr -> Some arr.IndexTypes.Length
             | IRTInfer id ->
-                match env.Subst.GetArityConstraint id with
+                match env.Shared.Subst.GetArityConstraint id with
                 | Some k when k > 0 -> Some k
                 | _ -> None
             | _ -> None
-        match env.Subst.Resolve pty with
+        match env.Shared.Subst.Resolve pty with
         | IRTPoly (baseTy, _) -> rankOfTy baseTy
         | other -> rankOfTy other
     let paramRankFromFuncArg (pname: string) (body: TypedExpr) : int option =
@@ -1389,7 +1389,7 @@ and buildApplyKernelShape (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups:
         let rec walk (e: TypedExpr) =
             (match e.Kind with
              | TExprApp (f, args) ->
-                 match env.Subst.Resolve f.Type with
+                 match env.Shared.Subst.Resolve f.Type with
                  | FuncElem (paramTys, _) ->
                      args |> List.iteri (fun i a ->
                          if found.IsNone && isParamVar a then
@@ -1445,7 +1445,7 @@ and buildApplyKernelShape (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups:
                 // and the param silently binds one ELEMENT. The annotation is a
                 // declaration of the row, not a hint -- honour it directly.
                 let annotatedRank =
-                    match env.Subst.GetArityConstraint id with
+                    match env.Shared.Subst.GetArityConstraint id with
                     | Some k when k > 0 -> Some k
                     | _ -> None
                 let pname =
@@ -1470,7 +1470,7 @@ and buildApplyKernelShape (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups:
                     match annotatedRank with
                     | Some k when structural = 0 && raggedInnerCount = 0
                                   && k < arrTy.IndexTypes.Length
-                                  && (match IR.stripUnits (env.Subst.Resolve arrTy.ElemType) with
+                                  && (match IR.stripUnits (env.Shared.Subst.Resolve arrTy.ElemType) with
                                       | IRTScalar _ -> true
                                       | _ -> false) -> k
                     | _ -> structural
@@ -1522,7 +1522,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
     // If the kernel returns an array, its index types become T-dimensions
     // in the output. If it returns a scalar, there are no T-dimensions.
     let (kernelTDims, kernelOutputRank) =
-        let resolved = env.Subst.Resolve(lambdaInfo.ReturnType)
+        let resolved = env.Shared.Subst.Resolve(lambdaInfo.ReturnType)
         match resolved with
         | ArrayElem arr ->
             // COMPILER-MINTED EXTENTS ARE NOT OUTPUT EXTENTS. A row kernel's
@@ -1567,7 +1567,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
             let placeholderFibers : Map<string, IRIndexType> =
                 lambdaInfo.Params
                 |> List.mapi (fun i p ->
-                    match IR.stripUnits (env.Subst.Resolve p.Type) with
+                    match IR.stripUnits (env.Shared.Subst.Resolve p.Type) with
                     | ArrayElem pArr when i < arrayTypes.Length && i < kernelInputRanks.Length ->
                         let irank = kernelInputRanks.[i]
                         let at = arrayTypes.[i]
@@ -1611,7 +1611,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
             // `__method_for_inferred_n_k` (BL9002). A captured array's own
             // type names its extent outright -- read it when it is a literal.
             let capturedAxis (e: TypedExpr) (axis: int) : IRIndexType option =
-                match IR.stripUnits (env.Subst.Resolve e.Type) with
+                match IR.stripUnits (env.Shared.Subst.Resolve e.Type) with
                 | ArrayElem a when axis < a.IndexTypes.Length ->
                     let ix = a.IndexTypes.[axis]
                     (match ix.Extent with
@@ -1628,9 +1628,9 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                 | TExprBlock (_, Some fe) -> spineFiber fe axis (depth + 1)
                 | TExprLet (_, _, _, b) -> spineFiber b axis (depth + 1)
                 | TExprApp (f, args) ->
-                    (match env.Subst.Resolve f.Type with
+                    (match env.Shared.Subst.Resolve f.Type with
                      | FuncElem (paramTys, retTy) ->
-                         (match IR.stripUnits (env.Subst.Resolve retTy) with
+                         (match IR.stripUnits (env.Shared.Subst.Resolve retTy) with
                           | ArrayElem rArr when axis < rArr.IndexTypes.Length ->
                               let rec_ = rArr.IndexTypes.[axis]
                               if not (isMintedPlaceholder rec_.Extent) then None
@@ -1638,7 +1638,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                                   paramTys
                                   |> List.mapi (fun pi pt -> (pi, pt))
                                   |> List.tryPick (fun (pi, pt) ->
-                                      match IR.stripUnits (env.Subst.Resolve pt) with
+                                      match IR.stripUnits (env.Shared.Subst.Resolve pt) with
                                       | ArrayElem pArr when pi < args.Length ->
                                           pArr.IndexTypes
                                           |> List.tryFindIndex (fun ix -> ix.Extent = rec_.Extent)
@@ -1698,7 +1698,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                     resolvedParamTypes
                     |> List.mapi (fun i pt -> (i, pt))
                     |> List.tryPick (fun (i, pt) ->
-                        match IR.stripUnits (env.Subst.Resolve pt) with
+                        match IR.stripUnits (env.Shared.Subst.Resolve pt) with
                         | IRTInfer pid when pid = id
                                             && i < kernelInputRanks.Length
                                             && kernelInputRanks.[i] >= 1 ->
@@ -1708,7 +1708,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
             let abstractRank =
                 match IR.stripUnits resolved with
                 | IRTInfer id ->
-                    match env.Subst.GetArityConstraint id with
+                    match env.Shared.Subst.GetArityConstraint id with
                     | Some k when k >= 1 -> Some k
                     | _ -> returnIsParam |> Option.map fst
                 | _ -> None
@@ -1789,7 +1789,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
         if isReynolds || lambdaInfo.Params.Length < 2 then []
         else
             let signResolver (calleeId: IRId) =
-                match env.FuncSignParities.TryGetValue calleeId with
+                match env.Shared.FuncSignParities.TryGetValue calleeId with
                 | true, ps -> Some ps
                 | _ -> None
             Blade.Deduce.deduceSignParities signResolver lambdaInfo.Params lambdaInfo.Body
@@ -1941,9 +1941,9 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
         | None -> None
         | Some expandedRows ->
             let sigOf (t: IRType) =
-                match env.Subst.Resolve t with
+                match env.Shared.Subst.Resolve t with
                 | ArrayElem at ->
-                    let e = env.Subst.Resolve at.ElemType
+                    let e = env.Shared.Subst.Resolve at.ElemType
                     (IR.getUnits e, not e.IsIRTInfer)
                 | IRTInfer _ -> (None, false)
                 | resolved -> (IR.getUnits resolved, true)
@@ -1989,7 +1989,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
             List.zip resolvedParamTypes expandedRows
             |> List.mapi (fun i pair -> (i, pair))
             |> List.tryPick (fun (i, (paramTy, row)) ->
-                match env.Subst.Resolve paramTy, env.Subst.Resolve row with
+                match env.Shared.Subst.Resolve paramTy, env.Shared.Subst.Resolve row with
                 | ArrayElem pa, ArrayElem ra when pa.IndexTypes.Length = ra.IndexTypes.Length ->
                     List.zip pa.IndexTypes ra.IndexTypes
                     |> List.mapi (fun d pair -> (d, pair))
@@ -2029,14 +2029,14 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
             // that pair (every pairing it accepts keeps its binding), and only
             // the tag is dropped: a float or a bool row is still refused.
             let indexMeetsIntParam (paramTy: IRType) (row: IRType) =
-                match env.Subst.Resolve paramTy, env.Subst.Resolve row with
+                match env.Shared.Subst.Resolve paramTy, env.Shared.Subst.Resolve row with
                 | IRTScalar (ETInt64 | ETInt32),
                   (IRTNat _ | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), _)) -> true
                 | _ -> false
             (List.zip resolvedParamTypes rows)
             |> List.fold (fun acc (paramTy, row) ->
                 acc |> Result.bind (fun () ->
-                    match unify env.Subst paramTy row with
+                    match unify env.Shared.Subst paramTy row with
                     | Error _ when indexMeetsIntParam paramTy row -> Ok ()
                     | r -> r))
                 (Ok ())
@@ -2134,7 +2134,7 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
     let rec findBadComplexAccessor (e: TypedExpr) : string option =
         match e.Kind with
         | TExprUnaryOp ((OpReal | OpImag | OpArg) as op, operand)
-                when (match env.Subst.Resolve operand.Type with ArrayElem _ -> true | _ -> false) ->
+                when (match env.Shared.Subst.Resolve operand.Type with ArrayElem _ -> true | _ -> false) ->
             Some (match op with OpReal -> "real" | OpImag -> "imag" | _ -> "arg")
         | _ -> typedExprChildren e |> List.tryPick findBadComplexAccessor
     // (3) A REAL-ONLY math intrinsic whose operand unified to COMPLEX.
@@ -2160,7 +2160,7 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
     //     pass rechecks this body (see the NESTED-APPLY DEFERRAL below).
     let rec findBadComplexIntrinsic (e: TypedExpr) : string option =
         let isComplexOperand (o: TypedExpr) =
-            match IR.stripUnits (env.Subst.Resolve o.Type) with
+            match IR.stripUnits (env.Shared.Subst.Resolve o.Type) with
             | IRTScalar (ETComplex64 | ETComplex128) -> true
             | _ -> false
         match e.Kind with
@@ -2181,7 +2181,7 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
     //     is final regardless of when the types resolved.
     let rec findBadDeferredCast (e: TypedExpr) : TypeError option =
         let srcElem (o: TypedExpr) =
-            match IR.stripUnits (env.Subst.Resolve o.Type) with
+            match IR.stripUnits (env.Shared.Subst.Resolve o.Type) with
             | IRTScalar et -> Some et
             | _ -> None
         let bad =
@@ -2264,7 +2264,7 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
         match e.Kind with
         | TExprApp ({ Kind = TExprVar (_, vid, _) } as f, args)
                 when paramIds.Contains vid && not (List.isEmpty args) ->
-            (match nonCallableHead env.Subst f with
+            (match nonCallableHead env.Shared.Subst f with
              | Some t -> Some (InvalidApplication t)
              | None -> args |> List.tryPick appliedParam)
         | _ -> typedExprChildren e |> List.tryPick appliedParam
@@ -2280,7 +2280,7 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
     let windowParams =
         lambdaInfo.Params
         |> List.filter (fun p ->
-            match IR.stripUnits (env.Subst.Resolve p.Type) with
+            match IR.stripUnits (env.Shared.Subst.Resolve p.Type) with
             | IRTIdxTagged (_, IRefNamed t) -> t.StartsWith haloWinTagPrefix
             | _ -> false)
         |> List.map (_.VarId)
@@ -2289,18 +2289,18 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
         let here =
             match e.Kind with
             | TExprApp (f, args) ->
-                (match IR.stripUnits (env.Subst.Resolve f.Type) with
+                (match IR.stripUnits (env.Shared.Subst.Resolve f.Type) with
                  | FuncElem (slots, _) ->
                      let n = min slots.Length args.Length
                      List.zip (List.truncate n args) (List.truncate n slots)
                      |> List.tryPick (fun (a, s) ->
                          match a.Kind with
                          | TExprVar (_, vid, _) when windowParams.Contains vid ->
-                             (match IR.stripUnits (env.Subst.Resolve s) with
+                             (match IR.stripUnits (env.Shared.Subst.Resolve s) with
                               | IRTInfer sid ->
                                   let applied =
-                                      env.PendingArrowApps.Exists(fun app ->
-                                          match IR.stripUnits (env.Subst.Resolve app.Head.Type) with
+                                      env.Shared.PendingArrowApps.Exists(fun app ->
+                                          match IR.stripUnits (env.Shared.Subst.Resolve app.Head.Type) with
                                           | IRTInfer h -> h = sid
                                           | _ -> false)
                                   if applied then Some a else None
@@ -2331,15 +2331,15 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
         let here =
             match e.Kind with
             | TExprApp (f, args) ->
-                (match IR.stripUnits (env.Subst.Resolve f.Type) with
-                 | FuncElem (slots, _) when not (slots |> List.exists (fun s -> (env.Subst.Resolve s).IsIRTPoly)) ->
+                (match IR.stripUnits (env.Shared.Subst.Resolve f.Type) with
+                 | FuncElem (slots, _) when not (slots |> List.exists (fun s -> (env.Shared.Subst.Resolve s).IsIRTPoly)) ->
                      let n = min slots.Length args.Length
                      List.zip (List.truncate n args) (List.truncate n slots)
                      |> List.indexed
                      |> List.tryPick (fun (i, (a, s)) ->
                          match a.Kind with
                          | TExprVar (_, vid, _) when kernelParamIds.Contains vid ->
-                             (match IR.stripUnits (env.Subst.Resolve a.Type), IR.stripUnits (env.Subst.Resolve s) with
+                             (match IR.stripUnits (env.Shared.Subst.Resolve a.Type), IR.stripUnits (env.Shared.Subst.Resolve s) with
                               | (IRTIdxTagged (_, IRefNamed an) as aTy), (IRTIdxTagged (_, IRefNamed sn) as sTy)
                                   when an <> sn && not (an.StartsWith "__") && not (sn.StartsWith "__") ->
                                   let desc = match f.Kind with TExprVar (nm, _, _) -> $"'{nm}'" | _ -> "this function"
@@ -2465,7 +2465,7 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
             let haloReadOfArg (arg: TypedExpr) : (string * int option) option =
                 match arg.Kind with
                 | TExprApp (f, offArgs) ->
-                    (match env.Subst.Resolve f.Type with
+                    (match env.Shared.Subst.Resolve f.Type with
                      | IRTIdxTagged (_, IRefNamed t) when t.StartsWith haloWinTagPrefix ->
                          let lit =
                              match offArgs with
@@ -2480,7 +2480,7 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                     match arr.Kind with
                     | TExprVar (n, _, _) -> n
                     | _ -> "<array>"
-                match env.Subst.Resolve arr.Type with
+                match env.Shared.Subst.Resolve arr.Type with
                 | ArrayElem at when args.Length <= at.IndexTypes.Length ->
                     args
                     |> List.mapi (fun d a -> (d, a))
@@ -2530,7 +2530,7 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                 let self =
                     match e.Kind with
                     | TExprIndex (arr, args, _) -> checkSite arr args
-                    | TExprApp (f, args) when (match env.Subst.Resolve f.Type with ArrayElem _ -> true | _ -> false) ->
+                    | TExprApp (f, args) when (match env.Shared.Subst.Resolve f.Type with ArrayElem _ -> true | _ -> false) ->
                         checkSite f args
                     | _ -> None
                 match self with
@@ -2656,7 +2656,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
     let intMathWidened = ref false
     let restampedBody =
         let elemOfType (ty: IRType) : ElemType option =
-            match IR.stripUnits (env.Subst.Resolve ty) with
+            match IR.stripUnits (env.Shared.Subst.Resolve ty) with
             | IRTScalar et -> Some et
             | _ -> None
         let isComplexElem = function ETComplex64 | ETComplex128 -> true | _ -> false
@@ -2850,7 +2850,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
     //     resolved complex the same way: `abs(w) * abs(w)`).
     let adoptBodyElem (r: IRType) =
         let isRealStamp (t: TypedExpr) =
-            match IR.stripUnits (env.Subst.Resolve t.Type) with
+            match IR.stripUnits (env.Shared.Subst.Resolve t.Type) with
             | IRTScalar (ETFloat32 | ETFloat64 | ETInt32 | ETInt64) -> true
             | _ -> false
         // One of the four complex -> real intrinsics over a complex
@@ -2859,7 +2859,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         let rec complexToReal (t: TypedExpr) =
             match t.Kind with
             | TExprUnaryOp ((OpMath "abs" | OpReal | OpImag | OpArg), operand) ->
-                (match IR.stripUnits (env.Subst.Resolve operand.Type) with
+                (match IR.stripUnits (env.Shared.Subst.Resolve operand.Type) with
                  | IRTScalar (ETComplex64 | ETComplex128) -> true
                  | _ -> false)
             | TExprBinOp (_, (OpAdd | OpSub | OpMul | OpDiv | OpCaret), l, rr) ->
@@ -2880,7 +2880,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         | IRTScalar (ETInt32 | ETInt64), (IRTScalar (ETFloat32 | ETFloat64) as rt) when intMathWidened.Value -> rt
         | _ -> r
     let outputElemType =
-        let resolved = adoptBodyElem (env.Subst.Resolve(lambdaInfo.ReturnType))
+        let resolved = adoptBodyElem (env.Shared.Subst.Resolve(lambdaInfo.ReturnType))
         match resolved with
         | IRTScalar _ as t -> restampScalar t                  // stamp walk-computed units
         | ArrayElem arr -> arr.ElemType                         // already IRType
@@ -2900,7 +2900,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         // why an integer grid used to decimate to floating-point JSON.
         // Only MARKED vars are kept: an ordinary unconstrained var is
         // monomorphic by construction and still takes the fallback.
-        | IRTInfer vid when env.Subst.IsPolymorphicId vid -> resolved
+        | IRTInfer vid when env.Shared.Subst.IsPolymorphicId vid -> resolved
         | _ ->
             // Fall back to common element type of input arrays when the
             // return type is unresolved (IRTInfer) or has no
@@ -2914,7 +2914,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
     // consumed-dim filter in deduceOutputType must NOT drop ragged/dep
     // inner dims -- they propagate through the elementwise map.
     let kernelConsumesInner = kernelInputRanks |> List.exists (fun r -> r > 0)
-    let outputType = deduceOutputType gridArrayTypes identities iterGroups antisymStorageGroups (computeSDimsPerArray gridArrayTypes) kernelTDims outputElemType isReynolds isReynoldsAntisym kernelConsumesInner kernelSignParities env.Builder
+    let outputType = deduceOutputType gridArrayTypes identities iterGroups antisymStorageGroups (computeSDimsPerArray gridArrayTypes) kernelTDims outputElemType isReynolds isReynoldsAntisym kernelConsumesInner kernelSignParities env.Shared.Builder
 
     // Compact-class inheritance (stage 3, unary seam): deduceOutputType's
     // rank-0 elementwise arm hands the input group's compact class to
@@ -2966,7 +2966,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         if List.isEmpty inheritedClaims then None
         else
             let signResolver (calleeId: IRId) =
-                match env.FuncSignParities.TryGetValue calleeId with
+                match env.Shared.FuncSignParities.TryGetValue calleeId with
                 | true, ps -> Some ps
                 | _ -> None
             let signParities =
@@ -3059,7 +3059,7 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
         { lambdaInfo with
             Params =
                 lambdaInfo.Params |> List.map (fun p ->
-                    { p with Type = env.Subst.Resolve p.Type })
+                    { p with Type = env.Shared.Subst.Resolve p.Type })
             // Record the seam's sign summary so Lowering stamps it onto
             // the lifted IRCallable -- codegen's and the interpreter's
             // deduceWreathTie calls then judge from these same values.
@@ -3068,7 +3068,7 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
             // too: with a stale Float64 stamp the lifted C++ function
             // would declare a double return around a std::complex body.
             Body = restampedBody
-            ReturnType = adoptBodyElem (env.Subst.Resolve lambdaInfo.ReturnType) }
+            ReturnType = adoptBodyElem (env.Shared.Subst.Resolve lambdaInfo.ReturnType) }
 
     // Store the kernel with resolved types in the typed AST. Lowering
     // walks this typed lambda and emits a lifted IRCallable referenced
@@ -3113,7 +3113,7 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
         if isCoIter then
             let outputTDims =
                 kernelTDims
-                |> List.map (fun idx -> { idx with Kind = TDimension; Id = env.Builder.FreshId() })
+                |> List.map (fun idx -> { idx with Kind = TDimension; Id = env.Shared.Builder.FreshId() })
             mkArrayArrow (coIterSharedRecords @ outputTDims) outputElemType None
         else outputType
     // G67: a kernel returning a COMPACT array makes every output cell a
@@ -3180,7 +3180,7 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
             match resolvedLambdaInfo.Body.Kind with
             | TExprApp ({ Kind = TExprVar _ } as f, args)
                 when synthesizedWrapper
-                     && (match env.Subst.Resolve f.Type with
+                     && (match env.Shared.Subst.Resolve f.Type with
                          | FuncElem (pts, _) -> pts.Length = paramIds.Length
                          | _ -> false)
                      && args.Length = paramIds.Length
@@ -3243,14 +3243,14 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
             // numeric cast, arithmetic or unary op of scalars; a captured name
             // or any other node whose resolved type is a concrete scalar.
             let concreteScalar (t: IRType) =
-                match IR.stripUnits (env.Subst.Resolve t) with
+                match IR.stripUnits (env.Shared.Subst.Resolve t) with
                 | IRTScalar _ | IRTIdxTagged _ | IRTNat _ -> true
                 | _ -> false
             let rankOne (a: TypedExpr) =
                 match a.Kind with
                 | TExprVar (_, vid, _) when vid = pid -> true
                 | _ ->
-                    match IR.stripUnits (env.Subst.Resolve a.Type) with
+                    match IR.stripUnits (env.Shared.Subst.Resolve a.Type) with
                     | ArrayElem at -> at.IndexTypes.Length = 1
                     | _ -> false
             let rec holdsScalarExpr (e: TypedExpr) : bool =
@@ -3284,7 +3284,7 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
                     && info.Arrays |> List.forall rowExpr
                     && info.KernelInputRanks |> List.forall ((=) 0)
                     && info.KernelOutputRank = 0
-                    && (match IR.stripUnits (env.Subst.Resolve e.Type) with
+                    && (match IR.stripUnits (env.Shared.Subst.Resolve e.Type) with
                         | ArrayElem a -> a.IndexTypes.Length = 1
                         | _ -> false)
                 // `lambda(r) -> r * 2.0 |> compute`: the pipe binds INTO the
@@ -3310,12 +3310,12 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
                 Some (IndexSpaceErr "a per-group row map over a group_by result must return a row exactly as long as its group (G90, group-rowmap v1): its kernel takes one ELEMENT, or takes the ROW and returns an elementwise expression of that row and scalars, after scalar lets (`lambda(r) -> r - reduce(r, (+)) / Float64(extents(r))`). This kernel's result keeps the group-member axis without that proof (an `if` choosing a row, a row of a captured grouped array, a call or a nested map returning a row); reduce the row to a scalar, or map the values before grouping")
             else
                 let srcOuter = at.IndexTypes.Head.Id
-                env.GroupRowMapOuters.[outOuter.Id] <- srcOuter
-                (match env.SegmentedOuters.TryGetValue srcOuter with
-                 | true, a -> env.SegmentedOuters.[outOuter.Id] <- a
+                env.Shared.GroupRowMapOuters.[outOuter.Id] <- srcOuter
+                (match env.Shared.SegmentedOuters.TryGetValue srcOuter with
+                 | true, a -> env.Shared.SegmentedOuters.[outOuter.Id] <- a
                  | _ -> ())
-                (match env.GroupOuters.TryGetValue srcOuter with
-                 | true, gk -> env.GroupOuters.[outOuter.Id] <- gk
+                (match env.Shared.GroupOuters.TryGetValue srcOuter with
+                 | true, gk -> env.Shared.GroupOuters.[outOuter.Id] <- gk
                  | _ -> ())
                 None
         | _ -> None

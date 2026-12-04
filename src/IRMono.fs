@@ -192,6 +192,7 @@ let private arrayBinOpResultType (op: IRBinOp) (lt: IRType) (rt: IRType) : IRTyp
 /// node-carried, through `|> compute` and a `let`), plus a nested raw binop --
 /// which that bottom-up rewrite will already have turned into a typed
 /// combinator by the time it reaches the enclosing one.
+// WALKER: whitelist -- types a raw elementwise binop through compute/let/carried leaves; default None = "type unknown", safe because hmArgType -> collectHMCallSites / collectHMCallSiteReturnBindings then learn nothing from that arg (no spec; BL6001 at validation)
 let rec private rawBinOpOperandType (e: IRExpr) : IRType option =
     match e with
     | IRCompute inner -> rawBinOpOperandType inner
@@ -684,6 +685,7 @@ let rec private learnFromInnerCallsAt (memo: System.Collections.Generic.Dictiona
         // purpose: exprTypeIfKnown's HM call-site argument rule declines array
         // reconstruction (tests/Test_Shape.fs), and these answers are only
         // used to name a body-only variable, never to type an argument.
+        // WALKER: evaluator -- array-instance types of cast/math/binop/outer/let built over a body; default exprTypeIfKnown e = the canonical node typing, safe because learnFrom then binds only concrete, not-yet-bound vars, None learns nothing
         let rec bodyTypeIfKnown (e: IRExpr) : IRType option =
             match e with
             | IRUnaryOp (IRCast (et, _), x) ->
@@ -2048,6 +2050,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
     // rebuilt WHOLE at Float32 from its doubles -- not just a bare leaf -- so
     // a Float32 instance computes the constant in Float32, as the explicit
     // Float32 spelling does.
+    // WALKER: whitelist -- admits int-literal-only trees (lit, neg, + - * / % ^); default false = "not a literal tree", safe because misfitAt / narrowLit / floatTree then neither narrow nor refuse, the literal keeps its width
     let rec intLiteralTree (e: IRExpr) =
         match e with
         | IRLit (IRLitInt _) -> true
@@ -2055,6 +2058,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
         | IRBinOp (IRElementwise, (IRAdd | IRSub | IRMul | IRDiv | IRMod | IRCaret), l, r, _) ->
             intLiteralTree l && intLiteralTree r
         | _ -> false
+    // WALKER: whitelist -- rebuilds a float-literal-only tree at Float32; default None = "not narrowable", safe because adapt then leaves the tree at its written width (admitted set equals floatTree's, misfit checked first)
     let rec narrowLit (e: IRExpr) : IRExpr option =
         match e with
         | IRLit (IRLitFloat v) -> Some (IRLit (IRLitFloat32 (float32 v)))
@@ -2072,6 +2076,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
     // Integer trees need the same per-instance treatment. Cast EACH leaf,
     // so Int32 overflow happens before a later division, not at the result.
     // Existing casts are barriers: this only retypes width-flexible literals.
+    // WALKER: whitelist -- casts each fitting int leaf of a literal-only tree to Int32; default None = "not narrowable", safe because adapt then leaves the tree wide; Some only when every leaf fits
     let rec narrowInt (e: IRExpr) : IRExpr option =
         let at32 x = IRUnaryOp (IRCast (ETInt32, SrcLoc.Nowhere), x)
         match e with
@@ -2095,6 +2100,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
     // Every narrowing this pass would attempt instead REFUSES such a tree
     // (BL3020, LiteralDefaults.misfitMessage): the first leaf that does not
     // fit, a negated literal judged whole (`-2147483648` fits Int32).
+    // WALKER: whitelist -- finds the first int leaf that does not fit Int32; default None, safe because misfitAt runs it only on trees intLiteralTree admitted, whose every node is a listed arm
     let rec intMisfit (e: IRExpr) : string option =
         match e with
         | IRLit (IRLitInt n) when not (LiteralDefaults.intFits ETInt32 n) -> Some (LiteralDefaults.intText n)
@@ -2103,6 +2109,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
         | IRUnaryOp (IRNeg, x) -> intMisfit x
         | IRBinOp (IRElementwise, _, l, r, _) -> intMisfit l |> Option.orElseWith (fun () -> intMisfit r)
         | _ -> None
+    // WALKER: whitelist -- admits float-literal-only trees (lit, neg/math, + - * / math2, ^ int); default false = "not a literal tree", safe because adapt / misfitAt then neither refuse nor narrow (narrowLit admits the same set)
     let rec floatTree (e: IRExpr) =
         match e with
         | IRLit (IRLitFloat _) -> true
@@ -2110,6 +2117,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
         | IRBinOp (IRElementwise, (IRAdd | IRSub | IRMul | IRDiv | IRMath2 _), l, r, _) -> floatTree l && floatTree r
         | IRBinOp (IRElementwise, IRCaret, l, r, _) -> floatTree l && (floatTree r || intLiteralTree r)
         | _ -> false
+    // WALKER: whitelist -- finds the first float leaf that misfits Float32; default None, safe because adapt and misfitAt run it only on trees floatTree admitted, every node of which is a listed arm
     let rec floatMisfit (e: IRExpr) : string option =
         match e with
         | IRLit (IRLitFloat v) when not (LiteralDefaults.floatFits ETFloat32 v) -> Some (LiteralDefaults.floatText v)
@@ -2164,6 +2172,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
                 | _ -> None
             // (G275: the marker may sit anywhere in a literal-only tree --
             // `v * (1e-400 + 1.0)` -- and is judged by its own spelling there.)
+            // WALKER: whitelist -- finds a degenerate-literal marker in a literal tree; default None, safe because degenerateAt runs it only when literalOnly admitted the tree, and literalOnly admits exactly find's arms
             let rec find (e: IRExpr) : string option =
                 match marker e with
                 | Some t -> Some t
@@ -2176,6 +2185,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
                 | _ -> None
             // only inside a LITERAL-ONLY tree (a non-literal leaf is the
             // partner of its own operator, judged there)
+            // WALKER: whitelist -- admits literal-only trees incl. the degenerate marker; default false = "has a non-literal leaf", safe because degenerateAt then defers to the leaf's own operator (adapt visits every binop) and narrowLit does not narrow such a tree
             let rec literalOnly (e: IRExpr) =
                 match e with
                 | IRLit (IRLitFloat _ | IRLitInt _) -> true
@@ -2465,6 +2475,7 @@ let private abShownAs (ab: ArrayBinOps) (what: string) (lam: IRCallable) : IRCal
 // binop -- whose inner rewrite already produced `IRCompute(IRApplyCombinator)`
 // (an array-typed, but not CarriedType-tagged, node) -- is still recognized
 // as an array operand by the enclosing binop (`A[0] + A[1] + A[2]`).
+// WALKER: spine -- follows compute/let to the yielded operand type (carried, else a scalar exprTypeIfKnown); default None = "not a known operand", safe because abRewrite / abIsArrayBinOpTrigger then leave the op raw (g++ BL9002, never a wrong rewrite)
 let rec private abOperandType e =
     match e with
     | IRCompute inner -> abOperandType inner
@@ -2885,6 +2896,7 @@ let private abOuterProductMap (ab: ArrayBinOps) op (l: IRExpr) (r: IRExpr) (loc:
           IsCoIteration = false }
     let combined = IRCompute (IRApplyCombinator applyInfo)
     List.foldBack (fun (id, v) acc -> IRLet (id, v, acc)) prelude combined
+// WALKER: rule -- one-node lift of an instance-array binop/outer/unary/objectfor cell op; default e = "not this rule's node", safe because lowerArrayBinOpsModule applies it bottom-up over every node via mapIRExpr
 let rec private abRewrite (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
     match e with
     | IRApp (IRObjectFor o, [IRTuple [l; r]], _)
@@ -3045,7 +3057,7 @@ let lowerArrayBinOpsModule (modul: IRModule) (builder: IRBuilder) (programFuncs:
 // materialized-operand shape `lowerArrayBinOpsModule` produces for pack
 // elements) are deliberately out of scope for v1: fusing those needs a
 // use-count census; the direct nest is where the user-facing chains live.
-let private fusionEnabled () = Blade.Toolchain.envFlag "BLADE_FUSION" true
+let private fusionEnabled () = Blade.Toolchain.envFlag Blade.Knobs.fusion true
 
 // The fusion pass's admission predicates, LIFTED so a second consumer can
 // ask the same questions without a copy: the tile planner (CodeGenTiles,
@@ -3830,6 +3842,7 @@ let private psRewrite (ps: PackSpec) (e: IRExpr) =
     // it resolves like a literal index (and a fold past the pack's end
     // reaches the past-end refusal below, as a literal one does).
     | IRPolyIndex (IRVar (id, t), idxE) when Map.containsKey id ps.AliasInfo ->
+        // WALKER: whitelist -- folds a constant int index expr (lit, neg, + - * / %); default None = "not constant", safe because psRewrite then keeps the dynamic read, which psRefuseDynamicSubscripts refuses
         let rec constInt (x: IRExpr) : int64 option =
             match x with
             | IRLit (IRLitInt n) -> Some n
@@ -3949,6 +3962,7 @@ let private psLoopVarCaptured (funcMap: Map<IRId, IRFuncDef>) (vid: IRId) (body:
                 d.Captures |> List.exists (fun cap -> own.Contains cap.Id) || reach d.Body
             | _ -> false)
     reach body
+// WALKER: spine -- follows the let chain to literal-bound IRForRange nodes; default expr = "not unrolled here", safe because the loop stays a valid loop and any pack read left dynamic is refused by psRefuseDynamicSubscripts
 let rec private psUnrollForRanges (ps: PackSpec) (rewrite: IRExpr -> IRExpr) expr =
     match expr with
     | IRLet (id, IRForRange (vid, IRLit (IRLitInt lo), IRLit (IRLitInt hi), body), rest)
@@ -4013,6 +4027,7 @@ let rec private psCallableOfSeen (ps: PackSpec) (letCallables: System.Collection
 // ones, every local alias chain of one (`let a =
 // args; let b = a`) and every local TUPLE holding
 // one (`let t = (args, x)`; gap G206)
+// WALKER: spine -- admits a pack id or a tuple holding one; default false = "not a recognized holder", safe because psAliasesIn / psPassesIn refusals are backed by the collectVarRefsIR checks of psUnrollFormerCopies and psTryUnrollFormer and BL6001 dangling-VarId validation
 let rec private psHoldsPack (known: Set<IRId>) (x: IRExpr) =
     match x with
     | IRVar (id, _) -> known.Contains id
@@ -4442,6 +4457,7 @@ let private psRefuseInlineFormers (ps: PackSpec) (expr: IRExpr) =
                  let seen = System.Collections.Generic.HashSet<IRId>()
                  // the pack as a VALUE (a pack id, or a tuple with
                  // such a member): what a local value may not hold
+                 // WALKER: spine -- admits a pack id or a tuple holding one as a local value; default false, safe because psRefuseInlineFormers' touches still sees dynamic reads/arity in the value, and a missed holder ends at the BL6001 dangling-VarId refusal
                  let rec isPack (v: IRExpr) =
                      match v with
                      | IRVar (id, _) -> packIdsAll.Contains id
@@ -4514,6 +4530,7 @@ let private psRefuseDynamicSubscripts (ps: PackSpec) (newBody: IRExpr) =
 // `| 0 -> zero`), the specialization genuinely returns T^0, not the
 // declared array shape, and the enclosing op broadcasts it. We only
 // ever narrow a declared array to the body's scalar, never widen.
+// WALKER: spine -- follows the let chain to a scalar tail (carried, or a scalar-proved cast); default None = "not a scalar base", safe because specializeFunction then keeps the declared return type (narrow only, never widen)
 let rec private psFinalScalarType e =
     match e with
     | IRLet (_, _, body) -> psFinalScalarType body
@@ -4824,6 +4841,7 @@ let monomorphizeModule (modul: IRModule) (builder: IRBuilder) : IRModule =
     // at arity zero, so HM cannot specialize its width from arguments.
     // Keep that expression inside the recursive caller until its element
     // width is known. Fixed values, casts, calls and captures are barriers.
+    // WALKER: whitelist -- admits literal-only scalar trees; default false = "not literal-only", safe because rewriteCallSiteWith then keeps the call to the spec instead of inlining its body
     let rec literalOnlyBase e =
         match e with
         | IRLit (IRLitInt _ | IRLitFloat _) -> true
@@ -5024,7 +5042,7 @@ let monomorphizeModule (modul: IRModule) (builder: IRBuilder) : IRModule =
 /// keep minting signatures -- so `0`, a negative value and anything above 64
 /// all clamp to 64 rather than opening the door to unbounded code growth.
 let internal shapeSpecCap () =
-    match System.Environment.GetEnvironmentVariable("BLADE_SHAPE_SPEC_CAP") with
+    match Blade.Knobs.raw Blade.Knobs.shapeSpecCap with
     | null | "" -> 4
     | s ->
         match System.Int32.TryParse s with
@@ -5035,7 +5053,7 @@ let internal shapeSpecCap () =
 /// `BLADE_DEBUG_SHAPE_SPEC=1` prints the per-module specialize/cap/decline
 /// census. Orchestration/diagnostic aid only; silent by default.
 let internal shapeSpecDebug () =
-    match System.Environment.GetEnvironmentVariable("BLADE_DEBUG_SHAPE_SPEC") with
+    match Blade.Knobs.raw Blade.Knobs.debugShapeSpec with
     | null | "" | "0" -> false
     | _ -> true
 
@@ -5058,6 +5076,7 @@ let internal (|ShapeLiteralExtent|_|) (e: IRExpr) =
 /// extent. Everything else -- compound masks, sparse key sources, ragged
 /// lookups, `extents(A)` reads, opaque extents -- is a RUNTIME value that
 /// happens to sit in an Extent slot and must be left alone.
+// WALKER: whitelist -- bakes a symbolic placeholder through + - * / unary / orbit class; default e = "runtime extent, left alone", safe because codegen (CodeGenExprSupport.literalOrRuntimeExtent) then reads the runtime .extents[]
 let rec internal shapeRewriteExtent (subst: Map<string, int64>) (e: IRExpr) : IRExpr =
     match e with
     | IRParam (name, _, _) when subst.ContainsKey name -> IRLit (IRLitInt subst.[name])

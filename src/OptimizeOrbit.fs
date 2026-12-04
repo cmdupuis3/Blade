@@ -59,6 +59,18 @@ module OrbitPullTable =
 /// `let (checksum, input_checksum) = { let x ..; let t ..; let ss .. }`).
 /// Records facts only (no IR change, no decision record: the emitter records
 /// the outcome); no gate of its own (the emitter's BLADE_ORBIT_PULL decides).
+// ---- the orbit pull's interval checks (cleanup K9) --------------------------
+
+/// The statement `iName` between the pool and the fold is no inline lifetime boundary.
+let private obNotLifetimeBoundary (barrier: bool) (iName: string) : Result<unit, string> =
+    if barrier then Error $"`{iName}` is an inline lifetime boundary between the pool and the fold" else Ok ()
+
+/// The statement `iName` writes nothing between the pool `poolName` and the fold.
+let private obNoWriteBeforeFold (writes: bool) (iName: string) (poolName: string) : Result<unit, string> =
+    if writes then
+        Error $"`{iName}` may write between `{poolName}`'s materialization and the fold (an assignment, a mutating call or a provider write -- its side-table payload included)"
+    else Ok ()
+
 let planOrbitPull (programFuncs: IRCallable list) (modul: IRModule) : unit =
     let funcs = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let facts = cseFactsOf funcs
@@ -100,18 +112,18 @@ let planOrbitPull (programFuncs: IRCallable list) (modul: IRModule) : unit =
              | _ -> None)
         | _ -> None
     let walkWhy (comp: IRExpr) (k: IRExpr) (seed: IRExpr) =
-        if mayWrite comp then Some "the walk (consumer: every level's map kernel, an inner level's fold kernel or seed, the cell function) may write (shared transitive write analysis)"
-        elif mayWrite k then Some "the outer fold kernel may write (shared transitive write analysis)"
-        elif mayWrite seed then Some "the outer seed may write (shared transitive write analysis)"
-        else None
+        admission {
+            do! require (not (mayWrite comp)) "the walk (consumer: every level's map kernel, an inner level's fold kernel or seed, the cell function) may write (shared transitive write analysis)"
+            do! require (not (mayWrite k)) "the outer fold kernel may write (shared transitive write analysis)"
+            do! require (not (mayWrite seed)) "the outer seed may write (shared transitive write analysis)" }
+        |> declineOf
     let interveningWhy (poolName: string) (items: (IRId * string * IRExpr) list) =
         items |> List.tryPick (fun (iId, iName, iVal0) ->
             let iVal = payloadOf iId iVal0
-            if lifetimeBarrier iVal then
-                Some $"`{iName}` is an inline lifetime boundary between the pool and the fold"
-            elif mayWrite iVal || providerEffect iId then
-                Some $"`{iName}` may write between `{poolName}`'s materialization and the fold (an assignment, a mutating call or a provider write -- its side-table payload included)"
-            else None)
+            admission {
+                do! obNotLifetimeBoundary (lifetimeBarrier iVal) iName
+                do! obNoWriteBeforeFold (mayWrite iVal || providerEffect iId) iName poolName }
+            |> declineOf)
     let matrix (poolName: string) (producer: string) (between: int) =
         [ "five-party audit (planner: Optimize.scheduleMayWriteIn over the module + cseFactsOf, intervening payloads by intervalPayloadOf): "
           + $"producer = `{poolName}` {producer}; "
@@ -278,11 +290,11 @@ let planOrbitActions (programFuncs: IRCallable list) (modul: IRModule) : unit =
                            (match cl.Body with
                             | IRReduceCompute (comp, k, seed) ->
                                 let consumer =
-                                    if mayWrite b.Value || mayWrite comp then
-                                        Some "the consumer (the action's map kernel or its cell term) may write (shared transitive write analysis)"
-                                    elif mayWrite k then Some "the inner fold kernel may write (shared transitive write analysis)"
-                                    elif mayWrite seed then Some "the inner fold seed may write (shared transitive write analysis)"
-                                    else None
+                                    admission {
+                                        do! require (not (mayWrite b.Value || mayWrite comp)) "the consumer (the action's map kernel or its cell term) may write (shared transitive write analysis)"
+                                        do! require (not (mayWrite k)) "the inner fold kernel may write (shared transitive write analysis)"
+                                        do! require (not (mayWrite seed)) "the inner fold seed may write (shared transitive write analysis)" }
+                                    |> declineOf
                                 let reads = readsOf b.Value
                                 let audits =
                                     [ for si in 0 .. ci - 1 do

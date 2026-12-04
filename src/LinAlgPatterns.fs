@@ -65,7 +65,7 @@ type BlasFlavor =
 /// BLADE_BLAS_FLAVOR: "openblas" (default when unset) | "mkl" | anything
 /// else -> generic.
 let blasFlavor () : BlasFlavor =
-    match Toolchain.get "BLADE_BLAS_FLAVOR" with
+    match Toolchain.get Knobs.blasFlavor.Name with
     | None -> FlavorOpenBlas
     | Some v ->
         match v.Trim().ToLowerInvariant() with
@@ -117,7 +117,7 @@ type BlasPreferenceDecision =
 
 let blasPreference () : BlasPreferenceDecision =
     let (raw, source) =
-        match Toolchain.getWithOrigin "BLADE_BLAS_PREFER" with
+        match Toolchain.getWithOrigin Knobs.blasPrefer.Name with
         | Some (v, Toolchain.FromEnv) -> (Some v, "env BLADE_BLAS_PREFER")
         | Some (v, Toolchain.FromFile) -> (Some v, "blade.toolchain.json")
         | None -> (None, "default")
@@ -150,12 +150,12 @@ let describeBlasPreference (d: BlasPreferenceDecision) : string =
 /// (a test's use-guard, a hand-run) silently ineffective. Every consultation
 /// re-reads.
 let resolveBlasTier () : BlasTier =
-    let gate = Toolchain.parseSwitch (Toolchain.get "BLADE_BLAS")
+    let gate = Toolchain.parseSwitch (Toolchain.get Knobs.blas.Name)
     match gate with
     | Toolchain.SwitchOff -> TierOff
     | _ ->
-        if (Toolchain.get "BLADE_BLAS_LINK").IsSome then TierExplicit
-        elif (Toolchain.get "OPENBLAS_DIR").IsSome then TierOpenBlasDir
+        if (Toolchain.get Knobs.blasLink.Name).IsSome then TierExplicit
+        elif (Toolchain.get Knobs.openblasDir.Name).IsSome then TierOpenBlasDir
         elif gate = Toolchain.SwitchOn then TierSystem
         else TierOff
 
@@ -190,7 +190,7 @@ let reproScopeDepth () : int ref =
     else v
 let reproScopeActive () = (reproScopeDepth ()).Value > 0
 /// A fresh per-flow depth (never a mutation of an inherited ref): called at
-/// every program-assembly entry, beside CodeGenState.resetProgramStateCells.
+/// every program-assembly entry, beside CodeGenState.beginEmission.
 let resetReproScope () = reproScopeStorage.Value <- ref 0
 
 let blasAvailable () : bool =
@@ -214,7 +214,7 @@ let lapackAvailable () : bool =
     if reproScopeActive () then false else
     match resolveBlasTier () with
     | TierOff -> false
-    | TierExplicit -> (Toolchain.get "BLADE_LAPACK_LINK").IsSome
+    | TierExplicit -> (Toolchain.get Knobs.lapackLink.Name).IsSome
     | TierOpenBlasDir | TierSystem -> true
 
 /// The compile-half / link-half flag strings for a g++ line that must reach
@@ -255,19 +255,19 @@ let blasBuildFlags (wantsBlas: bool) (wantsLapack: bool) : string * string =
     | TierOff -> ("", "")  // gate/sniff mismatch upstream; emit nothing rather than guess
     | TierExplicit ->
         let includeFlags =
-            splitPaths (Toolchain.get "BLADE_BLAS_INCLUDE")
-            @ (if wantsLapack then splitPaths (Toolchain.get "BLADE_LAPACK_INCLUDE") else [])
+            splitPaths (Toolchain.get Knobs.blasInclude.Name)
+            @ (if wantsLapack then splitPaths (Toolchain.get Knobs.lapackInclude.Name) else [])
             |> List.distinct
             |> List.map (sprintf " -I\"%s\"")
             |> String.concat ""
         let verbatim key =
             match Toolchain.get key with Some l -> " " + l.Trim() | None -> ""
         let linkFlags =
-            verbatim "BLADE_BLAS_LINK"
-            + (if wantsLapack then verbatim "BLADE_LAPACK_LINK" else "")
+            verbatim Knobs.blasLink.Name
+            + (if wantsLapack then verbatim Knobs.lapackLink.Name else "")
         (defines + includeFlags, linkFlags)
     | TierOpenBlasDir ->
-        let dir = Toolchain.get "OPENBLAS_DIR" |> Option.defaultValue ""
+        let dir = Toolchain.get Knobs.openblasDir.Name |> Option.defaultValue ""
         let incFlag = sprintf " -I\"%s\"" (System.IO.Path.Combine(dir, "include"))
         let linkFlags =
             match Platforms.findSharedLib dir "openblas" with
@@ -298,7 +298,7 @@ let blasBuildFlags (wantsBlas: bool) (wantsLapack: bool) : string * string =
 /// CONTRACTIONS. A program can want either without the other.
 let cublasAvailable () : bool =
     not (reproScopeActive ())
-    && Toolchain.envFlag "BLADE_CUBLAS" false
+    && Toolchain.envFlag Blade.Knobs.cublas false
 
 // Backend mode
 
@@ -1697,6 +1697,7 @@ type RowContraction = {
 /// A component subscript `a(c)` on a peeled fiber with a LITERAL c (the
 /// stacked-inputs spelling `a((0 : Comp))`), answered as (fiber var, c).
 let private componentPeel (e: IRExpr) : (IRId * int64) option =
+    // WALKER: whitelist -- admits an int literal through casts as a component index; default None = "not a literal component", safe because componentPeel then answers None and the row-contraction pattern declines
     let rec lit (x: IRExpr) =
         match x with
         | IRLit (IRLitInt v) -> Some v

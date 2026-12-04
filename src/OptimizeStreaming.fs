@@ -46,7 +46,7 @@ open Blade.OptimizeInPlace
 /// rounds is not a member under R0 (docs/formalism.md 2.4: BL8005 is an
 /// environment outcome), and a fresh class-closure round under R0 found none
 /// (G198). BLADE_STREAM_GROUP_FOLD=0|off keeps the CSR pool. Read per call.
-let streamGroupFoldEnabled () = gateOn "BLADE_STREAM_GROUP_FOLD"
+let streamGroupFoldEnabled () = gateOn Blade.Knobs.streamGroupFold
 
 /// group binding id -> (its one peel's binding id, the largest run's length,
 /// the plan evidence); the emitters' handshake: the group site sets
@@ -69,6 +69,31 @@ let recordStreamGroupFold (subject: string) (outcome: Blade.Effects.DecisionOutc
         { Blade.Effects.Rule = "stream-group-fold"; Version = 1
           Span = declSpanOf subject; Subject = subject
           Outcome = outcome; Evidence = evidence }
+
+// ---- the stream group fold's admission, the named checks (cleanup K9) -------
+// A check answers Ok or Error (the decline text: the first one is the
+// verdict); each group of checks is one `admission { }` block, in the order
+// the ladder it replaces tested them.
+
+/// An intervening statement is proved total (its text follows the statement's name).
+let private sgStatementTotal (resolve: IRExpr -> IRCallable option) (deferred: IRId -> bool) (b: IRBinding) : Result<unit, string> =
+    match IRTotality.walk resolve (fun _ -> None) deferred Map.empty Map.empty Set.empty Set.empty Set.empty b.Value with
+    | Error why -> Error $"is not proved total ({why})"
+    | Ok _ -> Ok ()
+
+/// No type carries a reference to the grouped value `gName`.
+let private sgNoTypeReference (typeRefs: int) (gName: string) : Result<unit, string> =
+    if typeRefs > 0 then Error $"a type carries a reference to `{gName}` (a range bound or an extent that renders it by name)" else Ok ()
+
+/// Eager row peels read the grouped value `gName`.
+let private sgHasRowPeels (none: bool) (gName: string) : Result<unit, string> =
+    if none then Error $"what reads `{gName}` is not an eager row peel `reduce({gName}, k[, seed])` (a deferred map keeps the pool)" else Ok ()
+
+/// Each eager row peel reads the grouped value `gName` once, and nothing else reads it.
+let private sgReadOncePerPeel (total: int) (peels: int) (gName: string) : Result<unit, string> =
+    if total <> peels then
+        Error $"`{gName}` is read {total} time(s), not once by each of its {peels} eager row peel(s) (a second reader, a capture, a row read or an escape keeps the pool)"
+    else Ok ()
 
 let planStreamGroupFold (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (singleModule: bool) (modul: IRModule) : unit =
     let streamed = streamedProviderIds modul
@@ -143,16 +168,15 @@ let planStreamGroupFold (programFuncs: IRCallable list) (foreignRefs: Set<IRId>)
                  | None -> false)
             | _ -> false
         let ps = bindingPayload modul b
-        if modul.ProviderReads.ContainsKey b.Id then Some "is a provider read (a read binding can exit at its site)"
-        elif modul.ProviderWrites.ContainsKey b.Id || intervalHasProviderEffect modul b.Id then Some "is a provider write or carries a provider effect"
-        elif ps.Length <> 1 then Some "runs side-table operands at its site"
-        elif not (List.isEmpty (embeddedExtentExprs b.Value)) && (embeddedExtentExprs b.Value |> List.exists (fun x -> match x with IRLit _ -> false | _ -> true)) then Some "carries a computed extent in a type"
-        elif (facts b.Value).MayWrite || writes b.Value || lifetimeBarrier b.Value then Some "may write or holds a lifetime boundary"
-        elif not (allocFreeScalar okVar b.Value) then Some "is not an allocation-free closed scalar (non-string literals, earlier real / Bool module values, arithmetic, comparisons, logic, `if`; no call)"
-        else
-        match IRTotality.walk resolve (fun _ -> None) deferred Map.empty Map.empty Set.empty Set.empty Set.empty b.Value with
-        | Error why -> Some $"is not proved total ({why})"
-        | Ok _ -> None
+        admission {
+            do! require (not (modul.ProviderReads.ContainsKey b.Id)) "is a provider read (a read binding can exit at its site)"
+            do! require (not (modul.ProviderWrites.ContainsKey b.Id || intervalHasProviderEffect modul b.Id)) "is a provider write or carries a provider effect"
+            do! require (not (ps.Length <> 1)) "runs side-table operands at its site"
+            do! require (not (not (List.isEmpty (embeddedExtentExprs b.Value)) && (embeddedExtentExprs b.Value |> List.exists (fun x -> match x with IRLit _ -> false | _ -> true)))) "carries a computed extent in a type"
+            do! require (not ((facts b.Value).MayWrite || writes b.Value || lifetimeBarrier b.Value)) "may write or holds a lifetime boundary"
+            do! require (allocFreeScalar okVar b.Value) "is not an allocation-free closed scalar (non-string literals, earlier real / Bool module values, arithmetic, comparisons, logic, `if`; no call)"
+            do! sgStatementTotal resolve deferred b }
+        |> declineOf
     for gi in 0 .. arr.Length - 1 do
         let gb = arr.[gi]
         match gb.Value with
@@ -193,11 +217,12 @@ let planStreamGroupFold (programFuncs: IRCallable list) (foreignRefs: Set<IRId>)
                     + (modul.Functions |> List.sumBy (fun f ->
                         refsOf gb.Id (IRSequence (embeddedExtentExprs f.Body))
                         + refsOf gb.Id (IRSequence (irTypeExtentExprs f.RetType @ (f.Params |> List.collect (fun p -> irTypeExtentExprs p.Type))))))
-                if typeRefs > 0 then Error $"a type carries a reference to `{gb.Name}` (a range bound or an extent that renders it by name)"
-                elif peels.IsEmpty then Error $"what reads `{gb.Name}` is not an eager row peel `reduce({gb.Name}, k[, seed])` (a deferred map keeps the pool)"
-                elif total <> peels.Length then
-                    Error $"`{gb.Name}` is read {total} time(s), not once by each of its {peels.Length} eager row peel(s) (a second reader, a capture, a row read or an escape keeps the pool)"
-                else
+                match admission {
+                          do! sgNoTypeReference typeRefs gb.Name
+                          do! sgHasRowPeels peels.IsEmpty gb.Name
+                          do! sgReadOncePerPeel total peels.Length gb.Name } with
+                | Error why -> Error why
+                | Ok () ->
                 match peels |> List.tryPick (fun (rb, info) -> match peelShape rb info with Error why -> Some why | Ok _ -> None) with
                 | Some why -> Error why
                 | None ->
@@ -257,10 +282,10 @@ let planStreamGroupFold (programFuncs: IRCallable list) (foreignRefs: Set<IRId>)
 /// BLADE_STREAM_FOLD_FUSE (D4 / G145 item 2): DEFAULT ON since round 4 wave 6
 /// (a fresh class-closure round under R0 found no member, G195); `0` / `off`
 /// stages the map through its segment route. Read per call.
-let streamFoldFuseEnabled () = gateOn "BLADE_STREAM_FOLD_FUSE"
+let streamFoldFuseEnabled () = gateOn Blade.Knobs.streamFoldFuse
 
 /// BLADE_STREAM_MASK_REPLAY=0|off keeps the stored mask; unset = on.
-let streamMaskReplayEnabled () = gateOn "BLADE_STREAM_MASK_REPLAY"
+let streamMaskReplayEnabled () = gateOn Blade.Knobs.streamMaskReplay
 
 /// The replay plan (keyed by the mask AND the compound) and the emitters'
 /// handshake: the mask site publishes `Replayed = Some (count, predicate)`
@@ -285,6 +310,19 @@ let recordStreamMaskReplay (subject: string) (outcome: Blade.Effects.DecisionOut
         { Blade.Effects.Rule = "stream-mask-replay"; Version = 1
           Span = declSpanOf subject; Subject = subject
           Outcome = outcome; Evidence = evidence }
+
+// ---- the stream mask replay's admission, the named checks (cleanup K9) ------
+
+/// The compound `yName` is the only reader of the mask `kName`.
+let private smNoOtherReader (others: (string * int) list) (kName: string) (yName: string) : Result<unit, string> =
+    if not others.IsEmpty then
+        let (who, n) = others.Head
+        Error $"`{kName}` has another reader than `{yName}`: {who} names it {n} time(s) (the stored mask stays)"
+    else Ok ()
+
+/// The compound `yName` names the mask `kName` once, as its mask.
+let private smMaskOperandOnce (maskOperand: int) (kName: string) (yName: string) : Result<unit, string> =
+    if maskOperand <> 1 then Error $"`{kName}` is named {maskOperand} time(s) by `{yName}`'s operands, not once as its mask" else Ok ()
 
 let planStreamMaskReplay (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (singleModule: bool) (modul: IRModule) : unit =
     let streamed = streamedProviderIds modul
@@ -333,11 +371,11 @@ let planStreamMaskReplay (programFuncs: IRCallable list) (foreignRefs: Set<IRId>
                     let found = referenceCensus allCallables modul kb.Id kb.Name
                     let others = found |> List.filter (fun (who, _) -> who <> $"`{yb.Name}` (a compound() operand)" && who <> $"the type of `{yb.Name}`")
                     let maskOperand = found |> List.filter (fun (who, _) -> who = $"`{yb.Name}` (a compound() operand)") |> List.sumBy snd
-                    if not others.IsEmpty then
-                        let (who, n) = others.Head
-                        Error $"`{kb.Name}` has another reader than `{yb.Name}`: {who} names it {n} time(s) (the stored mask stays)"
-                    elif maskOperand <> 1 then Error $"`{kb.Name}` is named {maskOperand} time(s) by `{yb.Name}`'s operands, not once as its mask"
-                    else
+                    match admission {
+                              do! smNoOtherReader others kb.Name yb.Name
+                              do! smMaskOperandOnce maskOperand kb.Name yb.Name } with
+                    | Error why -> Error why
+                    | Ok () ->
                     match resolve pred with
                     | None -> Error "the predicate does not resolve to a callable"
                     | Some pc ->
@@ -436,7 +474,7 @@ let planStreamMaskReplay (programFuncs: IRCallable list) (foreignRefs: Set<IRId>
 // ===========================================================================
 
 /// BLADE_KEYED_PROJECTION=0|off keeps the resident read; unset = on.
-let keyedProjectionEnabled () = gateOn "BLADE_KEYED_PROJECTION"
+let keyedProjectionEnabled () = gateOn Blade.Knobs.keyedProjection
 
 /// read binding id -> the demanded flat cells and the plan evidence; the
 /// emitter publishes the cell names (`Cells`) when it took the sweep, which
@@ -460,6 +498,38 @@ let recordKeyedProjection (subject: string) (outcome: Blade.Effects.DecisionOutc
         { Blade.Effects.Rule = "keyed-cell-projection"; Version = 1
           Span = declSpanOf subject; Subject = subject
           Outcome = outcome; Evidence = evidence }
+
+// ---- the keyed cell projection's admission, the named checks (cleanup K9) ---
+
+/// No other module names the read `name`.
+let private kpNotForeign (foreign: bool) (name: string) : Result<unit, string> =
+    if foreign then Error $"another module names `{name}`" else Ok ()
+
+/// The read `name` is never assigned.
+let private kpNotAssigned (assigned: bool) (name: string) : Result<unit, string> =
+    if assigned then Error $"`{name}` is assigned" else Ok ()
+
+/// No function body or capture reads `name`.
+let private kpNotInFunctions (inFunctions: bool) (name: string) : Result<unit, string> =
+    if inFunctions then Error $"a function body or capture reads `{name}` (v1 projects module-level keyed reads only)" else Ok ()
+
+/// `name` is no provider write's source.
+let private kpNotWritten (written: bool) (name: string) : Result<unit, string> =
+    if written then Error $"`{name}` is a provider write's source (the writer reads every cell)" else Ok ()
+
+/// No type carries a reference to `name`.
+let private kpNoTypeReference (typeRefs: int) (name: string) : Result<unit, string> =
+    if typeRefs > 0 then Error $"a type carries a reference to `{name}` (a range bound or an extent renders it by name)" else Ok ()
+
+/// Every use of `name` is a keyed read at an integer literal.
+let private kpKeyedOnly (nonKeyed: int) (name: string) : Result<unit, string> =
+    if nonKeyed > 0 then
+        Error $"`{name}` has {nonKeyed} use(s) that are not a keyed read at an integer literal (an alias, a call argument, `extents`, a fold, a non-literal subscript keep the resident read)"
+    else Ok ()
+
+/// Something reads `name` by a keyed literal.
+let private kpSomeKeyedRead (none: bool) (name: string) : Result<unit, string> =
+    if none then Error $"nothing reads `{name}` by a keyed literal" else Ok ()
 
 let planKeyedCellProjection (foreignRefs: Set<IRId>) (singleModule: bool) (modul: IRModule) : unit =
     let printSelection =
@@ -516,14 +586,16 @@ let planKeyedCellProjection (foreignRefs: Set<IRId>) (singleModule: bool) (modul
                 | Some sel when Blade.PrintSelection.mayName sel b.Name -> Error $"`{b.Name}` is printed (the print selection names it)"
                 | Some _ when not singleModule -> Error "a multi-module program (v1 plans a single module)"
                 | Some _ ->
-                if foreignRefs.Contains b.Id then Error $"another module names `{b.Name}`"
-                elif assigned then Error $"`{b.Name}` is assigned"
-                elif inFunctions then Error $"a function body or capture reads `{b.Name}` (v1 projects module-level keyed reads only)"
-                elif written then Error $"`{b.Name}` is a provider write's source (the writer reads every cell)"
-                elif typeRefs > 0 then Error $"a type carries a reference to `{b.Name}` (a range bound or an extent renders it by name)"
-                elif nonKeyed > 0 then Error $"`{b.Name}` has {nonKeyed} use(s) that are not a keyed read at an integer literal (an alias, a call argument, `extents`, a fold, a non-literal subscript keep the resident read)"
-                elif cells.IsEmpty then Error $"nothing reads `{b.Name}` by a keyed literal"
-                else
+                match admission {
+                          do! kpNotForeign (foreignRefs.Contains b.Id) b.Name
+                          do! kpNotAssigned assigned b.Name
+                          do! kpNotInFunctions inFunctions b.Name
+                          do! kpNotWritten written b.Name
+                          do! kpNoTypeReference typeRefs b.Name
+                          do! kpKeyedOnly nonKeyed b.Name
+                          do! kpSomeKeyedRead cells.IsEmpty b.Name } with
+                | Error why -> Error why
+                | Ok () ->
                 match n with
                 | None -> Error "the extent is not static"
                 | Some n when cells |> List.exists (fun k -> k < 0L || k >= n) -> Error "a literal subscript is outside [0, N) (the read keeps its bounds check)"
@@ -570,7 +642,7 @@ let planKeyedCellProjection (foreignRefs: Set<IRId>) (singleModule: bool) (modul
 /// chunk is fetched once per evaluation instead of once per window it
 /// touches. `0`/`off` = a fetch per window per chunk. Read per call by the
 /// C++ emitter (CodeGenCuda's segment run loop), which records the decision.
-let haloCacheEnabled () = gateOn "BLADE_HALO_CACHE"
+let haloCacheEnabled () = gateOn Blade.Knobs.haloCache
 /// The ELEMENTWISE segment route of the halo chunk cache (round 4 wave 4, E6 /
 /// ST03; DEFAULT ON since round 4 wave 6, a fresh class-closure round under R0
 /// found no member): the cache also takes the elementwise segment route (a zip
@@ -579,9 +651,7 @@ let haloCacheEnabled () = gateOn "BLADE_HALO_CACHE"
 /// `off` = no cache at all.
 let haloCacheElementwiseEnabled () =
     haloCacheEnabled ()
-    && (match System.Environment.GetEnvironmentVariable "BLADE_HALO_CACHE" with
-        | null -> true
-        | v -> v.Trim().ToLowerInvariant() <> "stencil")
+    && Blade.Knobs.word Blade.Knobs.haloCache <> Some "stencil"
 
 type SinkStreamMode =
     | SinkStreamOff
@@ -591,7 +661,7 @@ type SinkStreamMode =
 /// BLADE_SINK_STREAM: unset/`1`/`on` = the cost-gated stream, `always` =
 /// stream every admitted shape, `0`/`off` = the whole-buffer write. Per call.
 let sinkStreamMode () : SinkStreamMode =
-    match Blade.Toolchain.envSwitch "BLADE_SINK_STREAM" with
+    match Blade.Toolchain.envSwitch Blade.Knobs.sinkStream with
     | Blade.Toolchain.SwitchOff -> SinkStreamOff
     | Blade.Toolchain.SwitchOther v when v.Trim().ToLowerInvariant() = "always" -> SinkStreamAlways
     | _ -> SinkStreamCost
@@ -648,6 +718,22 @@ let recordSinkStream (subject: string) (outcome: Blade.Effects.DecisionOutcome) 
 /// Plan the streamed sinks. Every module binding that is the source of a
 /// provider write gets a verdict (declines recorded here; an admitted plan is
 /// recorded by the C++ emitter, which knows whether it streamed).
+// ---- the provider sink stream's admission, the named checks (cleanup K9) ----
+// planProviderSinkStream's verdict runs its groups of checks in order, each an
+// `admission { }` block, in the order the ladders it replaces tested them.
+
+/// The provider has a streamed writer (v1: Zarr).
+let private ssZarrWriter (provider: string) : Result<unit, string> =
+    if provider <> "zarr" then Error $"provider '{provider}' has no streamed writer (v1: Zarr only; NetCDF / CSV keep the whole-buffer write)" else Ok ()
+
+/// One provider write stores the source `yName`.
+let private ssOneWriter (sourceRefs: int) (yName: string) : Result<unit, string> =
+    if sourceRefs <> 1 then Error $"`{yName}` is written by {sourceRefs} provider writes" else Ok ()
+
+/// No other module references the source `yName`.
+let private ssNotForeign (foreign: bool) (yName: string) : Result<unit, string> =
+    if foreign then Error $"`{yName}` is referenced by another module" else Ok ()
+
 let planProviderSinkStream (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (singleModule: bool) (modul: IRModule) : unit =
     if modul.ProviderWrites.IsEmpty then () else
     let arr = List.toArray modul.Bindings
@@ -670,9 +756,7 @@ let planProviderSinkStream (programFuncs: IRCallable list) (foreignRefs: Set<IRI
     let printSelection =
         Blade.PrintSelection.names ()
     let tileCacheOn =
-        match Blade.Toolchain.envSwitch "BLADE_TILE_CACHE" with
-        | Blade.Toolchain.SwitchUnset | Blade.Toolchain.SwitchOff -> false
-        | _ -> true
+        Blade.Knobs.tileCacheOn ()
     let rank1Lit (t: IRType) : (ElemType * int64) option =
         match stripUnits t with
         | ArrayElem at when not at.IsVirtual ->
@@ -713,13 +797,15 @@ let planProviderSinkStream (programFuncs: IRCallable list) (foreignRefs: Set<IRI
                     match y.Value with
                     | IRCompute (IRApplyCombinator h) | IRApplyCombinator h -> Some h
                     | _ -> None
-                if w.Provider <> "zarr" then fail $"provider '{w.Provider}' has no streamed writer (v1: Zarr only; NetCDF / CSV keep the whole-buffer write)"
-                elif not singleModule then fail "a multi-module program (the print selection and the census are single-module)"
-                elif hasMpi then fail "an MPI build (the write is rank 0's, the producer every rank's)"
-                elif hasCuda then fail "the module holds a CUDA kernel"
-                elif tileCacheOn then fail "revision reuse (BLADE_TILE_CACHE) plans tiled bindings at emission"
-                elif wi <= yi then fail "the write is not after its source"
-                else
+                match admission {
+                          do! ssZarrWriter w.Provider
+                          do! require singleModule "a multi-module program (the print selection and the census are single-module)"
+                          do! require (not hasMpi) "an MPI build (the write is rank 0's, the producer every rank's)"
+                          do! require (not hasCuda) "the module holds a CUDA kernel"
+                          do! require (not tileCacheOn) "revision reuse (BLADE_TILE_CACHE) plans tiled bindings at emission"
+                          do! require (not (wi <= yi)) "the write is not after its source" } with
+                | Error why -> fail why
+                | Ok () ->
                 match h with
                 | None -> fail $"`{y.Name}` is not a map or co-iteration (`method_for(..) <@> f`, computed or deferred)"
                 | Some h ->
@@ -728,9 +814,11 @@ let planProviderSinkStream (programFuncs: IRCallable list) (foreignRefs: Set<IRI
                 | Some (et, _) when not (writable et) -> fail $"`{y.Name}`'s element is not Float64, Float32, Int64 or Int32"
                 | Some (_, n) when n < 1L -> fail $"`{y.Name}` is empty"
                 | Some (et, n) ->
-                if h.HasReynolds then fail "the kernel is a Reynolds symmetrization"
-                elif h.KernelOutputRank <> 0 || h.KernelInputRanks |> List.exists (fun r -> r <> 0) then fail "the kernel does not map one cell of each operand to one cell"
-                else
+                match admission {
+                          do! require (not h.HasReynolds) "the kernel is a Reynolds symmetrization"
+                          do! require (not (h.KernelOutputRank <> 0 || h.KernelInputRanks |> List.exists (fun r -> r <> 0))) "the kernel does not map one cell of each operand to one cell" } with
+                | Error why -> fail why
+                | Ok () ->
                 let operandProof =
                     h.Arrays |> List.tryPick (fun a ->
                         match a with
@@ -752,12 +840,13 @@ let planProviderSinkStream (programFuncs: IRCallable list) (foreignRefs: Set<IRI
                 | None -> fail "the kernel does not resolve to a callable"
                 | Some c ->
                 let scalarOf (t: IRType) = IRTotality.scalarElem (stripUnits t)
-                if c.Params.Length <> h.Arrays.Length then fail "the kernel's parameters are not one per operand"
-                elif c.Params |> List.exists (fun p -> (scalarOf p.Type).IsNone) then fail "a kernel parameter is not a scalar"
-                elif scalarOf c.RetType <> Some et then fail "the kernel's result is not the array's scalar element"
-                elif c.IsOmpParallel || not c.Parallelism.IsEmpty || c.IsCudaKernel || c.IsMpiParallel then
-                    fail "the kernel requests a parallel strategy (v1's stream is serial)"
-                else
+                match admission {
+                          do! require (not (c.Params.Length <> h.Arrays.Length)) "the kernel's parameters are not one per operand"
+                          do! require (not (c.Params |> List.exists (fun p -> (scalarOf p.Type).IsNone))) "a kernel parameter is not a scalar"
+                          do! require (not (scalarOf c.RetType <> Some et)) "the kernel's result is not the array's scalar element"
+                          do! require (not (c.IsOmpParallel || not c.Parallelism.IsEmpty || c.IsCudaKernel || c.IsMpiParallel)) "the kernel requests a parallel strategy (v1's stream is serial)" } with
+                | Error why -> fail why
+                | Ok () ->
                 let captureProof =
                     c.Captures |> List.tryPick (fun cap ->
                         match Map.tryFind cap.Id byId, Map.tryFind cap.Id indexOf with
@@ -793,9 +882,11 @@ let planProviderSinkStream (programFuncs: IRCallable list) (foreignRefs: Set<IRI
                         | RootType (where, t) when where <> $"`{y.Name}`" && typeDemand t -> Some $"the type of {where}"
                         | RootNameRef (where, nm) when nm = y.Name -> Some where
                         | _ -> None)
-                if sourceRefs <> 1 then fail $"`{y.Name}` is written by {sourceRefs} provider writes"
-                elif foreignRefs.Contains yid then fail $"`{y.Name}` is referenced by another module"
-                else
+                match admission {
+                          do! ssOneWriter sourceRefs y.Name
+                          do! ssNotForeign (foreignRefs.Contains yid) y.Name } with
+                | Error why -> fail why
+                | Ok () ->
                 match observer with
                 | Some why -> fail $"`{y.Name}` has another observer: {why}"
                 | None ->

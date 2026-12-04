@@ -15,7 +15,7 @@ open Blade.OptimizeComputeElision
 /// (round 4 wave 3, PM29, rule `decompact-row-fold`,
 /// `decompactRowFoldModule`): the admission still runs and records DECLINED
 /// ("disabled by BLADE_DECOMPACT_FOLD"). Unset = on.
-let decompactFoldEnabled () = gateOn "BLADE_DECOMPACT_FOLD"
+let decompactFoldEnabled () = gateOn Blade.Knobs.decompactFold
 
 /// The FUNCTION-BODY arm (gap G123, round 4 wave 5; body lets G167, wave 6)
 /// is DEFAULT ON since round 4 wave 7 (lane c: the fourth class-closure round
@@ -24,9 +24,7 @@ let decompactFoldEnabled () = gateOn "BLADE_DECOMPACT_FOLD"
 /// calls at n = 1201). `BLADE_DECOMPACT_FOLD=top` = the old default (the
 /// top-level arms only; a knob mirror); `body` reads as on. Read per call.
 let decompactFoldBodyEnabled () =
-    match System.Environment.GetEnvironmentVariable "BLADE_DECOMPACT_FOLD" with
-    | null -> true
-    | v -> v.Trim().ToLowerInvariant() <> "top"
+    Blade.Knobs.word Blade.Knobs.decompactFold <> Some "top"
 
 /// The statement a decompaction row fold / mat-vec is judged at (gap G123,
 /// round 4 wave 5: a module binding, or a function body's let / return):
@@ -63,6 +61,35 @@ type DecompactHost =
 /// over a literal extent >= 1). Strict builds: bitwise (the action and the
 /// walk feed each row chain its source order; the dense row fold is the same
 /// ascending chain). Licensed builds may take another licensed form.
+// ---- the decompact folds' admissions, the named checks (cleanup K9) ---------
+// A check answers Ok or Error (the decline text: the first one is the
+// verdict); each group of checks is one `admission { }` block, in the order
+// the ladder it replaces tested them.
+
+/// The fold kernel is proved total (the pool walk's global order is then unobservable).
+let private dcFoldKernelTotal (resolve: IRExpr -> IRCallable option) (deferredW: IRId -> bool) (fold: IRCallable) : Result<unit, string> =
+    match IRTotality.auditCallable resolve (fun _ -> None) deferredW fold [] with
+    | Error why -> Error $"the fold kernel is not proved total ({why}): the pool walk may visit the cells in another global order"
+    | Ok () -> Ok ()
+
+/// The parameter `pName` is a stored array.
+let private dcStoredParameter (isVirtual: bool) (pName: string) : Result<unit, string> =
+    if isVirtual then Error $"`{pName}` is not a stored array parameter" else Ok ()
+
+/// The function `region` is reached only by direct calls (its array arguments arrive stored).
+let private dcDirectCallsOnly (direct: bool) (region: string) : Result<unit, string> =
+    if not direct then
+        Error $"`{region}` captures a value, is a lambda, returns a tuple or is referenced other than by a direct call (a parameter is proved stored only on the ordinary call ABI; the LLVM lane inlines a capturing or tuple-returning callee over a possibly deferred argument)"
+    else Ok ()
+
+/// The body let `name` is never assigned.
+let private dcBodyLetNotAssigned (assigned: bool) (name: string) : Result<unit, string> =
+    if assigned then Error $"the body let `{name}` is assigned in the program" else Ok ()
+
+/// Nothing between the body let `name` and the host writes.
+let private dcNoWriteBeforeHost (writes: bool) (name: string) : Result<unit, string> =
+    if writes then Error $"a statement between the body let `{name}` and the host may write (scheduleMayWriteIn: the pool is read in place at the host)" else Ok ()
+
 let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul: IRModule) : IRModule =
     let funcs = (programFuncs @ modul.Functions) |> List.map (fun f -> f.Id, f) |> Map.ofList
     let resolve = resolveCallableIn funcs
@@ -119,17 +146,15 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
             let gix = at.IndexTypes.Head
             let oix = outAt.IndexTypes.Head
             let vix = vat.IndexTypes.Head
-            if gix.Rank <> 2 then unchanged "v1 reads a rank-2 compact group only"
-            elif not (gix.Symmetry = SymSymmetric || gix.Symmetry = SymAntisymmetric) then
-                unchanged "a real SymIdx / AntisymIdx pool only (a Hermitian, wreath or plain group keeps the decompaction)"
-            elif d <> 0 && d <> 1 then unchanged "the decompacted dimension is not one of the group's two"
-            elif not (oix.Rank = 1 && oix.Symmetry = SymNone && oix.IxKind = IxKPlain && IRTotality.evalInt oix.Extent = IRTotality.evalInt gix.Extent) then
-                unchanged "the result's axis is not the group's plain axis"
-            elif not (vix.Rank = 1 && vix.Symmetry = SymNone && vix.IxKind = IxKPlain && IRTotality.evalInt vix.Extent = IRTotality.evalInt gix.Extent) then
-                unchanged "the vector is not a plain rank-1 Float64 array over the group's extent"
-            elif not h.SideFree then
-                unchanged "the host has an additional execution payload"
-            else
+            match admission {
+                      do! require (not (gix.Rank <> 2)) "v1 reads a rank-2 compact group only"
+                      do! require (gix.Symmetry = SymSymmetric || gix.Symmetry = SymAntisymmetric) "a real SymIdx / AntisymIdx pool only (a Hermitian, wreath or plain group keeps the decompaction)"
+                      do! require (not (d <> 0 && d <> 1)) "the decompacted dimension is not one of the group's two"
+                      do! require (oix.Rank = 1 && oix.Symmetry = SymNone && oix.IxKind = IxKPlain && IRTotality.evalInt oix.Extent = IRTotality.evalInt gix.Extent) "the result's axis is not the group's plain axis"
+                      do! require (vix.Rank = 1 && vix.Symmetry = SymNone && vix.IxKind = IxKPlain && IRTotality.evalInt vix.Extent = IRTotality.evalInt gix.Extent) "the vector is not a plain rank-1 Float64 array over the group's extent"
+                      do! require h.SideFree "the host has an additional execution payload" } with
+            | Error why -> unchanged why
+            | Ok () ->
             match IRTotality.evalInt gix.Extent with
             | Some n when n >= 1L ->
                 (match h.Locate sid, h.Locate vid with
@@ -273,15 +298,14 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
                                                   && outAt.ElemType = scalar64 && outAt.IndexTypes.Length = 1 ->
                 let gix = at.IndexTypes.Head
                 let oix = outAt.IndexTypes.Head
-                if gix.Rank <> 2 then unchanged "v1 reads a rank-2 compact group only (a rank >= 3 decompaction keeps a compact remainder)"
-                elif not (gix.Symmetry = SymSymmetric || gix.Symmetry = SymAntisymmetric) then
-                    unchanged "v1 reads a real SymIdx / AntisymIdx pool only (a Hermitian, wreath or plain group keeps the decompaction)"
-                elif d <> 0 && d <> 1 then unchanged "the decompacted dimension is not one of the group's two"
-                elif not (oix.Rank = 1 && oix.Symmetry = SymNone && oix.IxKind = IxKPlain && IRTotality.evalInt oix.Extent = IRTotality.evalInt gix.Extent) then
-                    unchanged "the row result's axis is not the group's plain axis"
-                elif not h.SideFree then
-                    unchanged "the host has an additional execution payload"
-                else
+                match admission {
+                          do! require (not (gix.Rank <> 2)) "v1 reads a rank-2 compact group only (a rank >= 3 decompaction keeps a compact remainder)"
+                          do! require (gix.Symmetry = SymSymmetric || gix.Symmetry = SymAntisymmetric) "v1 reads a real SymIdx / AntisymIdx pool only (a Hermitian, wreath or plain group keeps the decompaction)"
+                          do! require (not (d <> 0 && d <> 1)) "the decompacted dimension is not one of the group's two"
+                          do! require (oix.Rank = 1 && oix.Symmetry = SymNone && oix.IxKind = IxKPlain && IRTotality.evalInt oix.Extent = IRTotality.evalInt gix.Extent) "the row result's axis is not the group's plain axis"
+                          do! require h.SideFree "the host has an additional execution payload" } with
+                | Error why -> unchanged why
+                | Ok () ->
                 match IRTotality.evalInt gix.Extent with
                 | Some n when n >= 1L ->
                     (match h.Locate sid with
@@ -292,26 +316,21 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
                         match resolve kExpr with
                         | None -> unchanged "the fold kernel does not resolve to a callable"
                         | Some fold ->
-                        if fold.Params.Length <> 2 || fold.RetType <> scalar64 || (fold.Params |> List.exists (fun p -> p.Type <> scalar64)) then
-                            unchanged "the fold kernel is not a two-parameter Float64 callable"
-                        elif fold.IsOmpParallel || not fold.Parallelism.IsEmpty || fold.IsCudaKernel || fold.IsMpiParallel || fold.IsStatic then
-                            unchanged "the fold kernel requests a parallel strategy or is static (v1 keeps its route)"
-                        elif writes fold.Body || (init |> Option.exists writes) then
-                            unchanged "the fold kernel or seed may write (the decompaction is a snapshot taken before the fold reads it)"
-                        // the minted row callable embeds the kernel reference
-                        // and the seed verbatim and captures only the pool: a
-                        // kernel named through a binding, a capturing kernel or
-                        // a seed naming a value would be a reference without a
-                        // capture (fail closed, as PM25's literal-seed rule)
-                        elif (match kExpr with IRVar (kid, _) -> kid <> fold.Id | _ -> true) || not fold.Captures.IsEmpty then
-                            unchanged "the fold kernel is not a capture-free callable named directly (v1 embeds only such a kernel in the minted row walk)"
-                        elif (match init with
-                              | None | Some (IRLit (IRLitFloat _)) | Some (IRUnaryOp (IRNeg, IRLit (IRLitFloat _))) -> false
-                              | Some _ -> true) then
-                            unchanged "the seed is not a Float64 literal (v1 embeds only a literal seed in the minted row walk)"
-                        else
-                        match IRTotality.auditCallable resolve (fun _ -> None) deferredW fold [] with
-                        | Error why -> unchanged $"the fold kernel is not proved total ({why}): the pool walk may visit the cells in another global order"
+                        match admission {
+                                  do! require (not (fold.Params.Length <> 2 || fold.RetType <> scalar64 || (fold.Params |> List.exists (fun p -> p.Type <> scalar64)))) "the fold kernel is not a two-parameter Float64 callable"
+                                  do! require (not (fold.IsOmpParallel || not fold.Parallelism.IsEmpty || fold.IsCudaKernel || fold.IsMpiParallel || fold.IsStatic)) "the fold kernel requests a parallel strategy or is static (v1 keeps its route)"
+                                  do! require (not (writes fold.Body || (init |> Option.exists writes))) "the fold kernel or seed may write (the decompaction is a snapshot taken before the fold reads it)"
+                                  // the minted row callable embeds the kernel reference
+                                  // and the seed verbatim and captures only the pool: a
+                                  // kernel named through a binding, a capturing kernel or
+                                  // a seed naming a value would be a reference without a
+                                  // capture (fail closed, as PM25's literal-seed rule)
+                                  do! require (not ((match kExpr with IRVar (kid, _) -> kid <> fold.Id | _ -> true) || not fold.Captures.IsEmpty)) "the fold kernel is not a capture-free callable named directly (v1 embeds only such a kernel in the minted row walk)"
+                                  do! require (not (match init with
+                                                    | None | Some (IRLit (IRLitFloat _)) | Some (IRUnaryOp (IRNeg, IRLit (IRLitFloat _))) -> false
+                                                    | Some _ -> true)) "the seed is not a Float64 literal (v1 embeds only a literal seed in the minted row walk)"
+                                  do! dcFoldKernelTotal resolve deferredW fold } with
+                        | Error why -> unchanged why
                         | Ok () ->
                         let rowType = mkArrayLike { ElemType = scalar64; IndexTypes = [ oix ]; IsVirtual = false; Identity = None }
                         let seedR =
@@ -457,10 +476,11 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
             | Some p ->
                 let isVirtual = match stripUnits p.Type with ArrayElem at -> at.IsVirtual | _ -> true
                 Some (p.Name, false, fun () ->
-                    if isVirtual then Error $"`{p.Name}` is not a stored array parameter"
-                    elif not direct then Error $"`{region}` captures a value, is a lambda, returns a tuple or is referenced other than by a direct call (a parameter is proved stored only on the ordinary call ABI; the LLVM lane inlines a capturing or tuple-returning callee over a possibly deferred argument)"
-                    elif not (decompactFoldBodyEnabled ()) then Error bodyOptIn
-                    else Ok $"a parameter of `{region}`, a capture-free function reached only by direct calls (an array argument arrives stored)")
+                    admission {
+                        do! dcStoredParameter isVirtual p.Name
+                        do! dcDirectCallsOnly direct region
+                        do! require (decompactFoldBodyEnabled ()) bodyOptIn
+                        return $"a parameter of `{region}`, a capture-free function reached only by direct calls (an array argument arrives stored)" })
             | None -> None
         // G167 (round 4 wave 6): a pool / vector bound by a BODY LET of the
         // host's own spine, before the host. `earlier` = the spine lets
@@ -486,9 +506,9 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
                     let v = snd earlier.[li]
                     let interval = (earlier |> List.skip (li + 1) |> List.map snd) @ [ hostValue ]
                     let intervalProof () =
-                        if assignedAnywhere.Contains id then Error $"the body let `{name}` is assigned in the program"
-                        elif interval |> List.exists writes then Error $"a statement between the body let `{name}` and the host may write (scheduleMayWriteIn: the pool is read in place at the host)"
-                        else Ok ()
+                        admission {
+                            do! dcBodyLetNotAssigned (assignedAnywhere.Contains id) name
+                            do! dcNoWriteBeforeHost (interval |> List.exists writes) name }
                     match v with
                     | IRVar (aid, _) when not (seen.Contains aid) ->
                         (match go (seen.Add id) aid with

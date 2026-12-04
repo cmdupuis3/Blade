@@ -2422,89 +2422,6 @@ let splitReynoldsPost (body: IRExpr) : IRExpr * IRCallable option =
         | _ -> (body, None)
     | _ -> (body, None)
 
-/// The value a wrapper stage hands back: a callable's return type, or for an
-/// `@>>` stage's extracted kernel `IRCompose (k, f)` (f after k), f's.
-let rec functorWrapperRetType (w: IRExpr) : IRType option =
-    match w with
-    | IRCompose (_, f) -> functorWrapperRetType f
-    | _ -> resolveCallable w |> Option.map _.RetType
-
-/// Beta-reduce one wrapper over `body`: a one-parameter callable's body with
-/// its parameter replaced by `body`; anything else (an unresolved reference,
-/// an `IRCompose`) is applied as a call.
-let betaReduceFunctorWrapper (wrapper: IRExpr) (body: IRExpr) : IRExpr =
-    match resolveCallable wrapper with
-    | Some c when c.Params.Length = 1 ->
-        let paramId = c.Params.[0].VarId
-        let rec subst (expr: IRExpr) =
-            match expr with
-            | IRVar (id, _) when id = paramId -> body
-            | IRVar _ | IRLit _ | IRParam _ -> expr
-            | IRBinOp (m, op, l, r, loc) -> IRBinOp (m, op, subst l, subst r, loc)
-            | IRUnaryOp (op, e) -> IRUnaryOp (op, subst e)
-            | IRIf (c2, t, e) -> IRIf (subst c2, subst t, subst e)
-            | IRApp (f, args, rt) -> IRApp (subst f, args |> List.map subst, rt)
-            | IRIndex (a, idxs, ty) -> IRIndex (subst a, idxs |> List.map subst, ty)
-            | IRTuple es -> IRTuple (es |> List.map subst)
-            | IRComplex (re, im) -> IRComplex (subst re, subst im)
-            | IRFma (a, b, c3) -> IRFma (subst a, subst b, subst c3)
-            | IRRandAt (k, args, w) -> IRRandAt (k, List.map subst args, w |> Option.map (fun (x, n) -> (subst x, n)))
-            | IRTupleProj (e, i, flat) -> IRTupleProj (subst e, i, flat)
-            | IRFieldAccess (e, f) -> IRFieldAccess (subst e, f)
-            | IRLet (id, v, b) -> IRLet (id, subst v, subst b)
-            | _ -> expr  // For complex nodes, leave as-is
-        subst c.Body
-    | _ ->
-        let retTy = functorWrapperRetType wrapper |> Option.defaultValue (IRTScalar ETFloat64)
-        IRApp (wrapper, [body], retTy)
-
-/// Compose a wrapper stack (innermost first) into a map's kernel and its
-/// output type -- the ONE composition both lanes run (CodeGenBinding's and
-/// the interpreter's applyFunctorWrappers). Each per-use-site composition is
-/// a fresh synthetic callable (`freshId` mints its ids). Over a Reynolds
-/// kernel of two or more parameters the stack becomes the post-sum stage of
-/// an envelope (above); a unary Reynolds kernel is the kernel itself (one
-/// permutation), so the stack composes into it as into any map.
-let composeFunctorWrappers (freshId: unit -> IRId) (kernel: IRExpr) (outputType: IRType)
-                           (wrappers: IRExpr list) : IRExpr * IRType =
-    if List.isEmpty wrappers then (kernel, outputType)
-    else
-    let wrapBody (body: IRExpr) = wrappers |> List.fold (fun b w -> betaReduceFunctorWrapper w b) body
-    let (_, desc) = peelReynolds kernel
-    let composed =
-        mapKernelInner (fun (c: IRCallable) ->
-            if desc.HasReynolds && c.Params.Length >= 2 then
-                let sumId = freshId ()
-                let sumParam : IRParam = { Name = "__reynolds_sum"; Type = c.RetType; Index = 0; VarId = sumId }
-                let post =
-                    { c with Id = freshId ()
-                             Params = [ sumParam ]
-                             Body = wrapBody (IRVar (sumId, c.RetType))
-                             RetType = (List.last wrappers |> functorWrapperRetType |> Option.defaultValue c.RetType)
-                             IsCommutative = false
-                             CommGroups = []
-                             AntisymGroups = [] }
-                let postRef = registerReynoldsPost post
-                registerSyntheticCallable { c with Id = freshId (); Body = IRFunctorMap (postRef, c.Body) }
-            else
-                registerSyntheticCallable { c with Id = freshId (); Body = wrapBody c.Body }) kernel
-    // The cells are what the OUTERMOST stage returns (the wrappers are
-    // innermost first). An array keeps its shape: a stage whose return type
-    // is not a scalar here (an open one) leaves the element type as typed.
-    let cellTy = List.last wrappers |> functorWrapperRetType
-    let rec isCell (t: IRType) =
-        match t with
-        | IRTScalar _ -> true
-        | Tagged inner -> isCell inner
-        | _ -> false
-    let outTy =
-        match outputType, cellTy with
-        | ArrayElem arr, Some t when isCell t -> mkArrayLike { arr with ElemType = t }
-        | ArrayElem _, _ -> outputType
-        | _, Some t -> t
-        | _, None -> outputType
-    (composed, outTy)
-
 
 
 // Canonical expression traversal -- ExprShape (audit section 3.2)
@@ -2813,6 +2730,78 @@ let rec rewriteTopDown (f: IRExpr -> IRExpr voption) (expr: IRExpr) : IRExpr =
         | ExprShape ([], _) -> expr
         | ExprShape (children, rebuild) -> rebuild (children |> List.map (rewriteTopDown f))
 
+/// The value a wrapper stage hands back: a callable's return type, or for an
+/// `@>>` stage's extracted kernel `IRCompose (k, f)` (f after k), f's.
+// WALKER: spine -- follows an `@>>` IRCompose to its last stage; default resolveCallable w RetType = that stage's own return (None if unresolved), safe because callers (composeFunctorWrappers, CodeGenBinding.arrayOf, CodeGenBinding.zeroType) fall back to the kernel's type
+let rec functorWrapperRetType (w: IRExpr) : IRType option =
+    match w with
+    | IRCompose (_, f) -> functorWrapperRetType f
+    | _ -> resolveCallable w |> Option.map _.RetType
+
+/// Beta-reduce one wrapper over `body`: a one-parameter callable's body with
+/// its parameter replaced by `body`; anything else (an unresolved reference,
+/// an `IRCompose`) is applied as a call.
+let betaReduceFunctorWrapper (wrapper: IRExpr) (body: IRExpr) : IRExpr =
+    match resolveCallable wrapper with
+    | Some c when c.Params.Length = 1 ->
+        let paramId = c.Params.[0].VarId
+        // Every occurrence of the parameter, under ANY node (K10 finding F1: a
+        // hand-written walker that stopped at a match, a fold, a sequence, ...
+        // left the parameter unbound there -- BL9002 in the C++ lane).
+        c.Body |> rewriteTopDown (function
+            | IRVar (id, _) when id = paramId -> ValueSome body
+            | _ -> ValueNone)
+    | _ ->
+        let retTy = functorWrapperRetType wrapper |> Option.defaultValue (IRTScalar ETFloat64)
+        IRApp (wrapper, [body], retTy)
+
+/// Compose a wrapper stack (innermost first) into a map's kernel and its
+/// output type -- the ONE composition both lanes run (CodeGenBinding's and
+/// the interpreter's applyFunctorWrappers). Each per-use-site composition is
+/// a fresh synthetic callable (`freshId` mints its ids). Over a Reynolds
+/// kernel of two or more parameters the stack becomes the post-sum stage of
+/// an envelope (above); a unary Reynolds kernel is the kernel itself (one
+/// permutation), so the stack composes into it as into any map.
+let composeFunctorWrappers (freshId: unit -> IRId) (kernel: IRExpr) (outputType: IRType)
+                           (wrappers: IRExpr list) : IRExpr * IRType =
+    if List.isEmpty wrappers then (kernel, outputType)
+    else
+    let wrapBody (body: IRExpr) = wrappers |> List.fold (fun b w -> betaReduceFunctorWrapper w b) body
+    let (_, desc) = peelReynolds kernel
+    let composed =
+        mapKernelInner (fun (c: IRCallable) ->
+            if desc.HasReynolds && c.Params.Length >= 2 then
+                let sumId = freshId ()
+                let sumParam : IRParam = { Name = "__reynolds_sum"; Type = c.RetType; Index = 0; VarId = sumId }
+                let post =
+                    { c with Id = freshId ()
+                             Params = [ sumParam ]
+                             Body = wrapBody (IRVar (sumId, c.RetType))
+                             RetType = (List.last wrappers |> functorWrapperRetType |> Option.defaultValue c.RetType)
+                             IsCommutative = false
+                             CommGroups = []
+                             AntisymGroups = [] }
+                let postRef = registerReynoldsPost post
+                registerSyntheticCallable { c with Id = freshId (); Body = IRFunctorMap (postRef, c.Body) }
+            else
+                registerSyntheticCallable { c with Id = freshId (); Body = wrapBody c.Body }) kernel
+    // The cells are what the OUTERMOST stage returns (the wrappers are
+    // innermost first). An array keeps its shape: a stage whose return type
+    // is not a scalar here (an open one) leaves the element type as typed.
+    let cellTy = List.last wrappers |> functorWrapperRetType
+    let rec isCell (t: IRType) =
+        match t with
+        | IRTScalar _ -> true
+        | Tagged inner -> isCell inner
+        | _ -> false
+    let outTy =
+        match outputType, cellTy with
+        | ArrayElem arr, Some t when isCell t -> mkArrayLike { arr with ElemType = t }
+        | ArrayElem _, _ -> outputType
+        | _, Some t -> t
+        | _, None -> outputType
+    (composed, outTy)
+
 /// Does `e` subscript an array with two or more indices anywhere? The guard a
 /// band fold's diagonal walk (Types.domainDiagonal) takes: along a diagonal a
 /// rank-1 read `x(i)` / `x(j)` stays unit-stride, a matrix read `A(i, j)`
@@ -2965,6 +2954,7 @@ let irNodeMayAbort (e: IRExpr) : bool =
 /// Everything else -- a block, a call, a subscript, an `if`, a tuple -- is bound
 /// once and the accumulators copy it. The two compiled lanes ask this one
 /// predicate, so a pure atom emits as it always did in both.
+// WALKER: whitelist -- admits literal/name/param and unary/binary scalar arithmetic over them; default false = "not repeatable", safe because CodeGenBinding.genReduceComputeFusedTree / EmitLlvm.emitReduceComputeBody then bind the seed once and copy it
 let rec fusedSeedRepeatable (e: IRExpr) : bool =
     match e with
     | IRLit _ | IRVar _ | IRParam _ -> true
@@ -2976,6 +2966,7 @@ let rec fusedSeedRepeatable (e: IRExpr) : bool =
 /// encoding (a tuple kernel beside a tuple seed), seen through the let chain
 /// IRLift wraps around the pack when a leg seed is a block. None when the seed
 /// is not a pack.
+// WALKER: spine -- follows IRLift's let chain to the join's seed IRTuple; default None = "not a join pack", safe because CodeGenBinding.tryReduceJoinEncoding takes no join route (shared-fold core refuses a tuple kernel, BL7004) and CodeGenBinding.planReduceStreamedLeaf's staging needs a resolved 2-param kernel
 let rec joinSeedsOf (e: IRExpr) : IRExpr list option =
     match e with
     | IRTuple ss -> Some ss
@@ -3308,7 +3299,7 @@ let declSpansCell () : Map<string, Blade.Ast.Span> ref =
 /// Start a program's table: install a FRESH ref for this flow, never clear
 /// the one found (#65). A child flow (Task.Run, a large-stack thread) copies
 /// the parent's REFERENCE, so mutating it in place would wipe a sibling
-/// pipeline's spans mid-codegen; the CodeGenState.freshCell pattern.
+/// pipeline's spans mid-codegen; CodeGenState.beginEmission does the same.
 let resetDeclSpans () : unit =
     declSpansStorage.Value <- ref Map.empty
 
@@ -4055,6 +4046,7 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
             // types flat, and every projection is `get<i>`.
             IRTTuple (seeds |> List.map typeOf)
         | _ ->
+            // WALKER: evaluator -- types a fused-fold terminal's IRFusion tree as nested pairs; default typeOf seed = "one leaf's accumulator", correct because a non-join comp is a fusion tree or one leaf (a kept spine name is one leaf only, TypeCheckInferReduce.tryInferReduceComputeLeaves)
             let rec shape e =
                 match e with
                 | IRFusion (l, r) -> IRTTuple [shape l; shape r]
@@ -4176,6 +4168,7 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
 /// rule to it instead of restating it -- a second hand-maintained peel rule is
 /// exactly the silent-divergence hazard the canonical-typing section exists to
 /// prevent.
+// WALKER: whitelist -- answers only node-carried types and fixed functions of known children; default None = "type not carried", safe because IRMono HM sites then use the callee's declared vars, OptimizeHoist.valueType falls back to typeOf, Lowering.identityOf keeps the base, IRMono.adapt does not narrow
 let rec exprTypeIfKnown (expr: IRExpr) : IRType option =
     match expr with
     | CarriedType ty -> Some ty

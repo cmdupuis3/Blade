@@ -40,7 +40,7 @@ open Blade.CodeGenState
 /// path -> that directory; anything else -> off. Read per call, like every
 /// other env gate.
 let tileCacheEnabled () : bool =
-    match Blade.Toolchain.envSwitch "BLADE_TILE_CACHE" with
+    match Blade.Toolchain.envSwitch Blade.Knobs.tileCache with
     | Blade.Toolchain.SwitchOn -> true
     | Blade.Toolchain.SwitchOther t -> IO.Path.IsPathRooted t
     | _ -> false
@@ -107,7 +107,7 @@ let planTiles (modul: IRModule) : Map<string, TilePlan> * Map<IRId, TilePlan> =
     let functionRefs = modul.Functions |> List.fold (fun acc f -> Set.union acc (referencedIds f.Body)) Set.empty
     let claimed = Collections.Generic.HashSet<IRId>()
     let plans = Collections.Generic.List<TilePlan>()
-    let verbose = Blade.Toolchain.envFlag "BLADE_TILE_CACHE_VERBOSE" false
+    let verbose = Blade.Toolchain.envFlag Blade.Knobs.tileCacheVerbose false
     let decline (b: IRBinding) (why: string) =
         recordCodegenDecision "tile-cache" b.Name (Blade.Effects.Declined why) []
         if verbose then eprintfn "[tiles] plan %s: declined -- %s" b.Name why

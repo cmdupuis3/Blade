@@ -38,6 +38,9 @@ open Blade.Ast
 open Blade.StaticEval
 open Blade.ML.Spec
 
+/// The failure channel (K17): the elaborator contradicting its own counting layer is an internal failure.
+let private internalError (message: string) : 'a = Blade.Failure.internalError "ml elaborator" message
+
 // Elaboration errors
 
 /// Elaboration failure: a message plus the BLxxxx code it surfaces under.
@@ -584,8 +587,7 @@ let private derivePolyDecl (name: string) (s: Spec) (k: int) (sOut: Spec) : Resu
     if occProblem.IsSome then
         Error (err5000 $"internal: derive_poly occurrence order drift -- {occProblem.Value}")
     elif wDim <> polyWeightDim s k sOut then
-        Error (err5000 (sprintf "internal: derive_poly enumerated %d weight slots label by label but poly_weight_dim says %d (spec %A, K %d, out %A)"
-                            wDim (polyWeightDim s k sOut) s k sOut))
+        internalError $"derive_poly enumerated {wDim} weight slots label by label but poly_weight_dim says {polyWeightDim s k sOut} (spec {specText s}, K {k}, out {specText sOut})"
     else
     let stmts = ResizeArray<Stmt> ()
     let mutable ctr = 0
@@ -922,7 +924,7 @@ let private derivePgLinearDecl (name: string) (grp: Blade.ML.PointSpec.PointGrou
             let basis = Blade.ML.PointSpec.endBasis ir
             let e = List.length basis
             if not (Blade.ML.PointSpec.matEq (List.head basis) (Blade.ML.PointSpec.matId d)) then
-                failwith $"internal: the End-basis of {grp.Name}::{label} does not lead with the identity -- the e = 1 emission path assumes it"
+                internalError $"the End-basis of {grp.Name}::{label} does not lead with the identity -- the e = 1 emission path assumes it"
             let thisOff = wOff
             wOff <- wOff + mOut * mIn * e
             // The weight index of scalar `k` of cell (mo, mi): cells in
@@ -967,7 +969,7 @@ let private derivePgLinearDecl (name: string) (grp: Blade.ML.PointSpec.PointGrou
                                if jv = 1 then yield sAccum outAt (mul (v "wj") (xAt k))
                                elif jv = -1 then yield sAccum outAt (mul (v "wjn") (xAt k))
                                elif jv <> 0 then
-                                   failwith $"internal: the baked J of {grp.Name}::{label} has entry {jv} at ({c}, {k}) -- the emitted two-term form bakes J SPARSE and handles only {{0, +-1}} (the shipped roster's matrix-rationality boundary)" ]) ] ])
+                                   internalError $"the baked J of {grp.Name}::{label} has entry {jv} at ({c}, {k}) -- the emitted two-term form bakes J SPARSE and handles only {{0, +-1}} (the shipped roster's matrix-rationality boundary)" ]) ] ])
     let wDim = wOff
     // The count is the theorem because the basis is emitted: the number of
     // weight slots the kernel actually reads, checked against the number the
@@ -1299,7 +1301,7 @@ type private ElabState = {
 }
 
 let private fingerprint (op: string) (parts: obj) : string =
-    sprintf "%s|%A" op parts
+    op + "|" + Blade.StableKey.text parts
 
 /// Resolve a static-argument expression: must be a plain variable naming a
 /// `let static` binding (or an inline int literal for lmax).

@@ -340,7 +340,7 @@ type TypeError =
     /// call. That is the whole hole -- `addup(q6, p3)` on a body that zips its
     /// two parameters typechecked clean and walked q's 6 cells over p's 3-cell
     /// allocation, in both lanes. The obligation rides
-    /// `TypeEnv.FuncCoIterObligations`, derived from the callee's body.
+    /// `SharedTables.FuncCoIterObligations`, derived from the callee's body.
     /// `posA`/`posB` are 1-based ARGUMENT positions in this call.
     | CoIterArgExtentMismatch of callee: string * posA: int * posB: int * extA: int64 * extB: int64
     /// BL3016 (the one-sided twin of CoIterArgExtentMismatch): a callee's body
@@ -403,7 +403,7 @@ type TypeError =
     /// has a parameter or local of the same spelling, the default silently
     /// read that instead of the declaration-site binding (`function f(x =
     /// k)` from `function g(k) = f()` returned g's argument). The splice
-    /// compares binding identities (TypeEnv.FuncDefaultCaptures) and refuses.
+    /// compares binding identities (SharedTables.FuncDefaultCaptures) and refuses.
     | DefaultParamShadowed of func: string * param: string * name: string
     // Factory quantity slots
     /// BL3013 (declaration): two DEFAULTED params of one function carry the
@@ -878,7 +878,7 @@ type Subst() =
     /// The id the next `Fresh()` will mint. Ids are monotonic, so a pair of
     /// reads brackets exactly the variables minted in between -- which is how
     /// a `function` declaration's own signature variables are told apart from
-    /// variables it shares with its environment (TypeEnv.FuncSigVarRange).
+    /// variables it shares with its environment (SharedTables.FuncSigVarRange).
     member _.NextId = nextId
 
     member _.Bind(id, ty) =

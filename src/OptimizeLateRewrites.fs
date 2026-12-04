@@ -14,7 +14,7 @@ open Blade.OptimizeComputeElision
 /// BLADE_BLOCK_FLOAT=0|off keeps a let whose value is a scalar-prelude
 /// block ending in a computed map as written (rule `block-float v1`, round 4
 /// wave 4 B6). Unset = on.
-let blockFloatEnabled () = gateOn "BLADE_BLOCK_FLOAT"
+let blockFloatEnabled () = gateOn Blade.Knobs.blockFloat
 
 /// BLOCK FLOATING (PM47, round 4 wave 4 B6; rule `block-float v1`). In a
 /// function / lambda body, `let u = { let a1 = s1; ..; check; M |> compute }`
@@ -81,9 +81,60 @@ let floatComputedBlocksModule (modul: IRModule) : IRModule =
 //     (`elidedFoldSeed`: an unseeded fold only over a literal extent >= 1).
 // A chain deeper than two levels declines (p3's own operands must be stored).
 let deferredChainEnabled () : bool =
-    match System.Environment.GetEnvironmentVariable "BLADE_COMPUTE_ELIDE" with
-    | null -> false
-    | v -> v.Trim().ToLowerInvariant() = "chain"
+    Blade.Knobs.word Blade.Knobs.computeElide = Some "chain"
+// ---- the deferred chain's admission, the named checks (cleanup K9) ----------
+// A check answers Ok or Error (the decline text: the first one is the
+// verdict); each group of checks is one `admission { }` block, in the order
+// the ladder it replaces tested them.
+
+/// A map's kernel is proved total (the IRTotality audit).
+let private lrKernelTotal (resolve: IRExpr -> IRCallable option) (deferredW: IRId -> bool) (info: ApplyInfo) : Result<unit, string> =
+    match Blade.IRTotality.auditApply resolve (fun _ -> None) deferredW info with
+    | Error why -> Error $"its kernel is not proved total ({why})"
+    | Ok () -> Ok ()
+
+/// The folded map `qName` is a map or a co-iteration, not an outer product.
+let private lrNotOuterProduct (outer: bool) (qName: string) : Result<unit, string> =
+    if outer then Error $"`{qName}` is an outer product (v1 splices into a map or a co-iteration only)" else Ok ()
+
+/// The deferred producer `pName` is named only inside the chain.
+let private lrProducerNamedInChainOnly (inChain: bool) (pName: string) : Result<unit, string> =
+    if not inChain then
+        Error $"`{pName}` is named outside the chain (another binding, a function body or a capture could force it earlier, and a forced deferred value is a snapshot)"
+    else Ok ()
+
+/// The folded map's own deferred binding `qName` is named only inside the chain.
+let private lrFoldedNamedInChainOnly (outside: bool) (qName: string) : Result<unit, string> =
+    if outside then Error $"`{qName}` is named outside the chain (another binding, a function body or a capture could force it earlier)" else Ok ()
+
+/// Every operand of `pName` is a stored array or a range.
+let private lrOperandsStoredOrRanges (other: bool) (pName: string) : Result<unit, string> =
+    if other then Error $"an operand of `{pName}` is not a stored array or a range (a deeper chain declines)" else Ok ()
+
+/// Every range operand of `pName` has literal extents and offset.
+let private lrRangesLiteral (runTime: bool) (pName: string) : Result<unit, string> =
+    if runTime then Error $"a range operand of `{pName}` has a run-time extent or offset (its descriptor is built where `{pName}` is forced)" else Ok ()
+
+/// Every array operand of `pName` is proved stored by this module.
+let private lrOperandsProvedStored (unproved: bool) (pName: string) : Result<unit, string> =
+    if unproved then
+        Error $"an operand of `{pName}` is not proved stored by this module (an imported value, or one storedArrayProof does not prove: its cells may be a deferred computation forced elsewhere)"
+    else Ok ()
+
+/// `pName` is read at one operand position of `qName`.
+let private lrReadAtOnePosition (several: bool) (pName: string) (qName: string) : Result<unit, string> =
+    if several then Error $"`{pName}` is read at more than one operand position of `{qName}`" else Ok ()
+
+/// `qName`'s kernel reads `pName`'s cell once or twice.
+let private lrCellReadOnceOrTwice (occ: int) (pName: string) (qName: string) : Result<unit, string> =
+    if occ < 1 || occ > 2 then
+        Error $"`{qName}`'s kernel reads `{pName}`'s cell {occ} times (once or twice is required: fusion binds a twice-read operand once per cell)"
+    else Ok ()
+
+/// No kernel or seed reads `pName` again.
+let private lrNotReadAgain (again: bool) (pName: string) : Result<unit, string> =
+    if again then Error $"`{pName}` is read again by a kernel or the seed" else Ok ()
+
 let spliceDeferredFoldChainsModule (programFuncs: IRCallable list) (modul: IRModule) : IRModule =
     // a module holding a CUDA kernel is skipped (v1), but each candidate chain
     // RECORDS that decline (round 4 wave 9, lane A, A4: the class-closure round
@@ -123,17 +174,15 @@ let spliceDeferredFoldChainsModule (programFuncs: IRCallable list) (modul: IRMod
         match tileKernelOf localCallables info with
         | None -> Some "its kernel does not resolve to a callable"
         | Some kc ->
-            if not (tilePlainInfo info) then Some "it is not a plain dense map or co-iteration"
-            elif not (tilePlainKernel kc info.Arrays.Length) then Some "its kernel declares symmetry, a parallel strategy or arity polymorphism"
-            elif not (tilePureBody resolver Set.empty kc.Body) then Some "its kernel is not repeatable"
-            elif info.Arrays.Length > 1
-                 && (let exts = info.ArrayTypes |> List.map staticExts
-                     exts |> List.exists (List.exists Option.isNone) || (exts |> List.distinct |> List.length) > 1) then
-                Some "it co-iterates over run-time or unequal extents (its agreement check would move)"
-            else
-                match Blade.IRTotality.auditApply resolve (fun _ -> None) deferredW info with
-                | Error why -> Some $"its kernel is not proved total ({why})"
-                | Ok () -> None
+            admission {
+                do! require (tilePlainInfo info) "it is not a plain dense map or co-iteration"
+                do! require (tilePlainKernel kc info.Arrays.Length) "its kernel declares symmetry, a parallel strategy or arity polymorphism"
+                do! require (tilePureBody resolver Set.empty kc.Body) "its kernel is not repeatable"
+                do! require (not (info.Arrays.Length > 1
+                                  && (let exts = info.ArrayTypes |> List.map staticExts
+                                      exts |> List.exists (List.exists Option.isNone) || (exts |> List.distinct |> List.length) > 1))) "it co-iterates over run-time or unequal extents (its agreement check would move)"
+                do! lrKernelTotal resolve deferredW info }
+            |> declineOf
     // WHO NAMES A DEFERRED BINDING (Codex review of the C2 diff, finding 1): a
     // deferred value is evaluated where it is read only until a read FORCES it
     // -- the interpreter then memoizes it and the C++ lane reads its pool -- so
@@ -211,19 +260,15 @@ let spliceDeferredFoldChainsModule (programFuncs: IRCallable list) (modul: IRMod
             recordComputeElision subj (Blade.Effects.Declined $"deferred chain to fold: {why}") []
             v
         let chainIds = Set.ofList ([ p; hostId ] @ (qId |> Option.toList))
-        if hasCuda then
-            decline "the module holds a CUDA kernel (v1 leaves every deferred chain of such a module as written)"
-        elif not (Blade.Toolchain.envFlag "BLADE_FUSION" true) then
-            decline "elementwise fusion, the rewrite's realization, is disabled (BLADE_FUSION)"
-        elif qinfo.Arrays.Length > 1 && not qinfo.IsCoIteration then
-            decline $"`{qName}` is an outer product (v1 splices into a map or a co-iteration only)"
-        elif qinfo.Arrays.Length - 1 + pinfo.Arrays.Length > 8 then
-            decline "the fused operand count would exceed elementwise fusion's fan-in cap (8)"
-        elif not (namedOnlyBy p (chainIds |> Set.remove p)) then
-            decline $"`{pName}` is named outside the chain (another binding, a function body or a capture could force it earlier, and a forced deferred value is a snapshot)"
-        elif (match qId with Some q -> not (namedOnlyBy q (Set.ofList [ hostId; q ])) | None -> false) then
-            decline $"`{qName}` is named outside the chain (another binding, a function body or a capture could force it earlier)"
-        else
+        match admission {
+                  do! require (not hasCuda) "the module holds a CUDA kernel (v1 leaves every deferred chain of such a module as written)"
+                  do! require (Blade.Toolchain.envFlag Blade.Knobs.fusion true) "elementwise fusion, the rewrite's realization, is disabled (BLADE_FUSION)"
+                  do! lrNotOuterProduct (qinfo.Arrays.Length > 1 && not qinfo.IsCoIteration) qName
+                  do! require (not (qinfo.Arrays.Length - 1 + pinfo.Arrays.Length > 8)) "the fused operand count would exceed elementwise fusion's fan-in cap (8)"
+                  do! lrProducerNamedInChainOnly (namedOnlyBy p (chainIds |> Set.remove p)) pName
+                  do! lrFoldedNamedInChainOnly (match qId with Some q -> not (namedOnlyBy q (Set.ofList [ hostId; q ])) | None -> false) qName } with
+        | Error why -> decline why
+        | Ok () ->
         let fk = resolve k
         match plainOver qinfo with
         | Some why -> decline $"`{qName}`: {why}"
@@ -231,45 +276,43 @@ let spliceDeferredFoldChainsModule (programFuncs: IRCallable list) (modul: IRMod
         match plainOver pinfo with
         | Some why -> decline $"`{pName}`: {why}"
         | None ->
-        if pinfo.Arrays |> List.exists (function IRVar (id, _) -> Set.contains id deferredIds | IRRange _ -> false | _ -> true) then
-            decline $"an operand of `{pName}` is not a stored array or a range (a deeper chain declines)"
-        // Round 4 wave 7 (lane B, the B3 class-closure round, Codex): a RANGE
-        // operand of RUN-TIME extent (`method_for(0..n) <@> ..` with n a
-        // variable) has its descriptor built where p is forced; the fused
-        // nest read an undeclared `__range0` (invalid C++). Only a range of
-        // literal extents and offset is admitted.
-        elif pinfo.Arrays |> List.exists (function
-                                             | IRRange (ixs, off) ->
-                                                 (ixs |> List.exists (fun ix -> match ix.Extent with IRLit (IRLitInt _) -> false | _ -> true))
-                                                 || (match off with None | Some (IRLit (IRLitInt _)) -> false | Some _ -> true)
-                                             | _ -> false) then
-            decline $"a range operand of `{pName}` has a run-time extent or offset (its descriptor is built where `{pName}` is forced)"
-        // Round 4 wave 6 (the class-closure round): POSITIVE storage evidence
-        // for every array operand of p -- a binding of THIS module proved
-        // stored at its own site through its alias chain (storedArrayProof).
-        // An IMPORTED operand (`method_for(H.d)`, H.d a deferred map of
-        // another module) is absent from this module's deferred census and
-        // was taken as stored: a hidden third level, forced privately inside
-        // the nest instead of persistently at the fold (a later write to its
-        // input then changed a later read, its print and a BL8013).
-        elif pinfo.Arrays |> List.exists (function
-                                             | IRVar (id, _) ->
-                                                 (match modul.Bindings |> List.tryFind (fun b -> b.Id = id) with
-                                                  | Some b -> Result.isError (storedArrayProof modul b)
-                                                  | None -> true)
-                                             | _ -> false) then
-            decline $"an operand of `{pName}` is not proved stored by this module (an imported value, or one storedArrayProof does not prove: its cells may be a deferred computation forced elsewhere)"
-        else
+        match admission {
+                  do! lrOperandsStoredOrRanges (pinfo.Arrays |> List.exists (function IRVar (id, _) -> Set.contains id deferredIds | IRRange _ -> false | _ -> true)) pName
+                  // Round 4 wave 7 (lane B, the B3 class-closure round, Codex): a RANGE
+                  // operand of RUN-TIME extent (`method_for(0..n) <@> ..` with n a
+                  // variable) has its descriptor built where p is forced; the fused
+                  // nest read an undeclared `__range0` (invalid C++). Only a range of
+                  // literal extents and offset is admitted.
+                  do! lrRangesLiteral (pinfo.Arrays |> List.exists (function
+                                                                       | IRRange (ixs, off) ->
+                                                                           (ixs |> List.exists (fun ix -> match ix.Extent with IRLit (IRLitInt _) -> false | _ -> true))
+                                                                           || (match off with None | Some (IRLit (IRLitInt _)) -> false | Some _ -> true)
+                                                                       | _ -> false)) pName
+                  // Round 4 wave 6 (the class-closure round): POSITIVE storage evidence
+                  // for every array operand of p -- a binding of THIS module proved
+                  // stored at its own site through its alias chain (storedArrayProof).
+                  // An IMPORTED operand (`method_for(H.d)`, H.d a deferred map of
+                  // another module) is absent from this module's deferred census and
+                  // was taken as stored: a hidden third level, forced privately inside
+                  // the nest instead of persistently at the fold (a later write to its
+                  // input then changed a later read, its print and a BL8013).
+                  do! lrOperandsProvedStored (pinfo.Arrays |> List.exists (function
+                                                                              | IRVar (id, _) ->
+                                                                                  (match modul.Bindings |> List.tryFind (fun b -> b.Id = id) with
+                                                                                   | Some b -> Result.isError (storedArrayProof modul b)
+                                                                                   | None -> true)
+                                                                              | _ -> false)) pName } with
+        | Error why -> decline why
+        | Ok () ->
         let pos = qinfo.Arrays |> List.findIndex (function IRVar (id, _) -> id = p | _ -> false)
         let qk = (tileKernelOf localCallables qinfo).Value
         let occ = refsOf qk.Params.[pos].VarId qk.Body
-        if (qinfo.Arrays |> List.filter (function IRVar (id, _) -> id = p | _ -> false)).Length <> 1 then
-            decline $"`{pName}` is read at more than one operand position of `{qName}`"
-        elif occ < 1 || occ > 2 then
-            decline $"`{qName}`'s kernel reads `{pName}`'s cell {occ} times (once or twice is required: fusion binds a twice-read operand once per cell)"
-        elif refsOf p qinfo.Kernel > 0 || refsOf p k > 0 || (init |> Option.exists (fun s -> refsOf p s > 0)) then
-            decline $"`{pName}` is read again by a kernel or the seed"
-        else
+        match admission {
+                  do! lrReadAtOnePosition ((qinfo.Arrays |> List.filter (function IRVar (id, _) -> id = p | _ -> false)).Length <> 1) pName qName
+                  do! lrCellReadOnceOrTwice occ pName qName
+                  do! lrNotReadAgain (refsOf p qinfo.Kernel > 0 || refsOf p k > 0 || (init |> Option.exists (fun s -> refsOf p s > 0))) pName } with
+        | Error why -> decline why
+        | Ok () ->
         match fk with
         | None -> decline "the fold kernel does not resolve to a callable"
         | Some fkc ->
@@ -346,12 +389,18 @@ let spliceDeferredFoldChainsModule (programFuncs: IRCallable list) (modul: IRMod
 
 /// BLADE_JOIN_PRODUCER=0|off keeps p stored (round 4 wave 4, E2 / ST04; the
 /// decision still records `declined -- disabled by BLADE_JOIN_PRODUCER`).
-let joinProducerEnabled () = gateOn "BLADE_JOIN_PRODUCER"
+let joinProducerEnabled () = gateOn Blade.Knobs.joinProducer
 
 let recordJoinProducer (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
     Blade.Effects.Decisions.record
         { Blade.Effects.Rule = "join-producer"; Version = 1; Span = Blade.Ast.noSpan
           Subject = subject; Outcome = outcome; Evidence = evidence }
+
+// ---- the join producer's admission, a named check (cleanup K9) --------------
+
+/// One join statement reads the producer.
+let private lrOneJoin (joins: int) : Result<unit, string> =
+    if joins > 1 then Error $"{joins} join statements read it (each would evaluate the producer: one synchronized region only)" else Ok ()
 
 let elideJoinProducersModule (programFuncs: IRCallable list) (modul: IRModule) : IRModule =
     if modul.Functions |> List.exists _.IsCudaKernel then modul else
@@ -485,32 +534,30 @@ let elideJoinProducersModule (programFuncs: IRCallable list) (modul: IRModule) :
                     let k = resolve info.Kernel
                     let inputIds = info.Arrays |> List.choose (function IRVar (a, _) -> Some a | _ -> None)
                     let extentUses = extentExprs.Force () |> List.sumBy (countRefs p)
-                    if joins.Length > 1 then
-                        decline $"{joins.Length} join statements read it (each would evaluate the producer: one synchronized region only)"
-                    elif total <> r || capturedIds.Contains p || extentUses > 0 then
-                        decline "a consumer is not a synchronized fold leg of the join (a whole-array, keyed or later read, a capture, an extent a type carries -- an unbounded-lag branch keeps the stored strategy)"
-                    elif legs < 0 then decline "a join leg reads it through a non-pointwise or non-plain slot (the share leaf repoints plain rank-1 cells only)"
-                    elif legs < 2 then decline "one join leg reads it (a single consumer is compute elision's)"
-                    elif literalRank1.IsNone then decline "the producer is not a plain dense rank-1 map of literal extent >= 1 (v1)"
-                    elif info.HasReynolds || info.KernelOutputRank <> 0 || not info.KernelTDims.IsEmpty then
-                        decline "the producer's kernel is a Reynolds / rank-raising / tdim kernel"
-                    elif inputIds.Length <> info.Arrays.Length then decline "a producer operand is not a named stored array (a range, a view or a computed map)"
-                    elif inputIds |> List.exists isDeferred then decline "a producer operand is a deferred map (one level of sharing only)"
-                    elif inputIds |> List.exists streamed then decline "a producer operand is a streamed provider read"
-                    // Codex review E2-1: the share leaf repoints every consumer slot at the
-                    // producer's FIRST operand, so every operand must supply the producer's one
-                    // pointwise axis (a whole-array argument would leave a leg with no level)
-                    elif not (tilePlainInfo info && (info.Arrays.Length = 1 || info.IsCoIteration)
-                              && info.Arrays.Length = info.ArrayTypes.Length
-                              && info.KernelInputRanks |> List.forall (fun r -> r = 0)
-                              && info.ArrayTypes |> List.forall (fun at ->
-                                    not at.IsVirtual
-                                    && (match at.IndexTypes with
-                                        | [ ix ] -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1 && ix.Dependencies.IsEmpty
-                                                    && (match ix.Extent with IRLit (IRLitInt e) -> Some e = literalRank1 | _ -> false)
-                                        | _ -> false))) then
-                        decline "the producer is not a pointwise co-iteration whose every operand supplies its one rank-1 axis (a whole-array or mixed-rank argument: the share leaf repoints the legs at its first operand)"
-                    else
+                    match admission {
+                              do! lrOneJoin joins.Length
+                              do! require (not (total <> r || capturedIds.Contains p || extentUses > 0)) "a consumer is not a synchronized fold leg of the join (a whole-array, keyed or later read, a capture, an extent a type carries -- an unbounded-lag branch keeps the stored strategy)"
+                              do! require (not (legs < 0)) "a join leg reads it through a non-pointwise or non-plain slot (the share leaf repoints plain rank-1 cells only)"
+                              do! require (not (legs < 2)) "one join leg reads it (a single consumer is compute elision's)"
+                              do! require literalRank1.IsSome "the producer is not a plain dense rank-1 map of literal extent >= 1 (v1)"
+                              do! require (not (info.HasReynolds || info.KernelOutputRank <> 0 || not info.KernelTDims.IsEmpty)) "the producer's kernel is a Reynolds / rank-raising / tdim kernel"
+                              do! require (not (inputIds.Length <> info.Arrays.Length)) "a producer operand is not a named stored array (a range, a view or a computed map)"
+                              do! require (not (inputIds |> List.exists isDeferred)) "a producer operand is a deferred map (one level of sharing only)"
+                              do! require (not (inputIds |> List.exists streamed)) "a producer operand is a streamed provider read"
+                              // Codex review E2-1: the share leaf repoints every consumer slot at the
+                              // producer's FIRST operand, so every operand must supply the producer's one
+                              // pointwise axis (a whole-array argument would leave a leg with no level)
+                              do! require (tilePlainInfo info && (info.Arrays.Length = 1 || info.IsCoIteration)
+                                           && info.Arrays.Length = info.ArrayTypes.Length
+                                           && info.KernelInputRanks |> List.forall (fun r -> r = 0)
+                                           && info.ArrayTypes |> List.forall (fun at ->
+                                                 not at.IsVirtual
+                                                 && (match at.IndexTypes with
+                                                     | [ ix ] -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1 && ix.Dependencies.IsEmpty
+                                                                 && (match ix.Extent with IRLit (IRLitInt e) -> Some e = literalRank1 | _ -> false)
+                                                     | _ -> false))) "the producer is not a pointwise co-iteration whose every operand supplies its one rank-1 axis (a whole-array or mixed-rank argument: the share leaf repoints the legs at its first operand)" } with
+                    | Error why -> decline why
+                    | Ok () ->
                     match k with
                     | None -> decline "the producer's kernel does not resolve"
                     | Some kc when kc.IsCudaKernel || kc.IsMpiParallel || kc.IsOmpParallel || not kc.Parallelism.IsEmpty || kc.IsStatic ->

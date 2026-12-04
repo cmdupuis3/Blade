@@ -83,7 +83,7 @@ open Blade.OptimizeStorage
 /// normalized and nothing reaches AliasElideTable; every decision records
 /// `declined -- disabled by BLADE_TRANSPOSE_ELIDE` with what it would have
 /// done. Unset = on. Read per call.
-let transposeElideEnabled () = gateOn "BLADE_TRANSPOSE_ELIDE"
+let transposeElideEnabled () = gateOn Blade.Knobs.transposeElide
 
 /// The read-only alias plan: module binding ids whose `let X = Y` copy is
 /// elided (X shares Y's storage). Read by CodeGenBinding.genVarAliasBinding
@@ -155,6 +155,75 @@ let internal freshStoredChain (modul: IRModule) : IRBinding -> Result<string * I
             | Some how -> Ok (how, [ b ])
             | None -> Error $"`{b.Name}`'s value is not proved fresh (a call's result, a view or a deferred form may share or defer storage)"
     go Set.empty
+
+// ---- the transpose plans' admissions, the named checks (cleanup K9) ---------
+// A check answers Ok or Error (the decline text: the first one is the
+// verdict); each group of checks is one `admission { }` block, in the order
+// the ladder it replaces tested them.
+
+/// The never-written closure: no member (`names`, `count` of them) is assigned.
+let private tnNoneAssigned (count: int) (names: string) : Result<unit, string> =
+    if count > 0 then Error $"""{names} {(if count = 1 then "is" else "are")} assigned in the program""" else Ok ()
+
+/// The never-written closure: no member (`names`, `count` of them) is named by another module.
+let private tnNoneForeign (count: int) (names: string) : Result<unit, string> =
+    if count > 0 then Error $"""{names} {(if count = 1 then "is" else "are")} named by another module (its writes are not judged here)""" else Ok ()
+
+/// The pointwise absorb: the kernel captures nothing.
+let private tnKernelCaptureFree (c: IRCallable) : Result<unit, string> =
+    if not c.Captures.IsEmpty then Error $"the kernel `{c.SourceName}` captures values (v1 calls only a capture-free kernel from the range map)" else Ok ()
+
+/// The pointwise absorb: the kernel requests no omp / cuda / mpi strategy and is not static.
+let private tnKernelUnrequested (c: IRCallable) : Result<unit, string> =
+    if c.IsOmpParallel || not c.Parallelism.IsEmpty || c.IsCudaKernel || c.IsMpiParallel || c.IsStatic then
+        Error $"the kernel `{c.SourceName}` carries an omp / cuda / mpi request or is static (v1 would not carry the request to the range map, and a dropped request is never silent)"
+    else Ok ()
+
+/// The pointwise absorb: the kernel writes nothing.
+let private tnKernelNoWrite (writes: bool) (c: IRCallable) : Result<unit, string> =
+    if writes then Error $"the kernel `{c.SourceName}` may write (the transposed copy was a snapshot taken before it ran)" else Ok ()
+
+/// The pointwise absorb: the kernel is declared after every operand it reads.
+let private tnKernelAfterOperands (before: bool) (c: IRCallable) : Result<unit, string> =
+    if before then
+        Error $"the kernel `{c.SourceName}` is declared before an operand (the range kernel is emitted at the kernel's program point, which must follow every array it reads)"
+    else Ok ()
+
+/// The fold-compute absorb: the map kernel writes nothing.
+let private tnMapKernelNoWrite (writes: bool) (mk: IRCallable) : Result<unit, string> =
+    if writes then Error $"the map kernel `{mk.SourceName}` may write" else Ok ()
+
+/// The fold-nest absorb: a fold kernel that does not resolve keeps the licence's decline as it stands.
+let private tnLicenceDeclineStands (unresolved: bool) (why: string) : Result<unit, string> =
+    if unresolved then Error why else Ok ()
+
+/// The fold-nest absorb: the exact-chain walk's verdict, its decline after the licence's.
+let private tnExactChainToo (why: string) (verdict: Result<'a, string>) : Result<'a, string> =
+    verdict |> Result.mapError (fun w -> $"{why}; the exact-chain walk declines too: {w}")
+
+/// The exact-chain walk: the kernel `kname` writes nothing (the copy shielded the fold from a write to its base).
+let private tnKernelNoWriteShield (writes: bool) (kname: string) : Result<unit, string> =
+    if writes then Error $"the kernel {kname} may write (the transposed copy shields the fold from a write to its base)" else Ok ()
+
+/// The fold-nest absorb: the fold kernel resolves, so its licence can be read.
+let private tnFoldKernelResolves (unresolved: bool) (strictRule: string) : Result<unit, string> =
+    if unresolved then Error $"the fold kernel does not resolve to a callable, so its licence cannot be read: {strictRule}" else Ok ()
+
+/// The fold licence: a strict fold's decline names its reason and the fold-order rule.
+let private tnStrictFold (strictRule: string) (verdict: Result<'a, string>) : Result<'a, string> =
+    verdict |> Result.mapError (fun why -> $"a strict fold ({why}): {strictRule}")
+
+/// The fold licence: the kernel `kname` carries no `where repro` demand.
+let private tnKernelNoReproDemand (vetoed: bool) (kname: string) : Result<unit, string> =
+    if vetoed then Error $"the kernel {kname} carries a `where repro` demand -- its own or its enclosing function's" else Ok ()
+
+/// The fold licence: the kernel `kname` writes nothing (ordered side effects take no licence).
+let private tnKernelNoOrderedWrite (writes: bool) (kname: string) : Result<unit, string> =
+    if writes then Error $"the kernel {kname} may write: its applications are ordered side effects, so no licence reorders them" else Ok ()
+
+/// The fold licence: the kernel `kname` carries a reorder licence.
+let private tnKernelLicensed (licensed: bool) (kname: string) : Result<unit, string> =
+    if not licensed then Error $"the kernel {kname} has no reorder licence: not commutative, no `comm` group, not a builtin `+` / `*`" else Ok ()
 
 /// THE NEVER-WRITTEN CLOSURE (fail closed). `seeds` are module binding ids
 /// whose storage is to be shared. The closure adds every STORAGE-BEARING
@@ -323,11 +392,11 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
         let named (ids: Set<IRId>) = ids |> Set.toList |> List.map (fun id -> $"`{nameOf id}`") |> String.concat ", "
         let assignedHit = Set.intersect members assigned
         let foreignHit = Set.intersect members foreignRefs
-        if not assignedHit.IsEmpty then
-            Error $"""{named assignedHit} {(if assignedHit.Count = 1 then "is" else "are")} assigned in the program"""
-        elif not foreignHit.IsEmpty then
-            Error $"""{named foreignHit} {(if foreignHit.Count = 1 then "is" else "are")} named by another module (its writes are not judged here)"""
-        else
+        match admission {
+                  do! tnNoneAssigned assignedHit.Count (named assignedHit)
+                  do! tnNoneForeign foreignHit.Count (named foreignHit) } with
+        | Error why -> Error why
+        | Ok () ->
             let writingBinding =
                 [ 0 .. arr.Length - 1 ] |> List.tryFind (fun i ->
                     not (Set.isEmpty (Set.intersect payRefs.[i] members)) && writes payX.[i])
@@ -511,18 +580,16 @@ let private tnAbsorbPointwise (ctx: TnContext) (mintedKernels: ResizeArray<IRId 
             decline "v1 absorbs only a scalar-cell kernel (input ranks 0, output rank 0, no reynolds)"
         | IRMethodFor _, Some (ix0, ix1), Some c ->
             let staticAxes = [ ix0; ix1 ] |> List.forall (fun ix -> match ix.Extent with IRLit (IRLitInt _) -> true | _ -> false)
-            if not staticAxes then decline "the output's extents are not literals (v1 builds the range over literal extents)"
-            elif c.Params.Length <> info.Arrays.Length then decline "the kernel's arity is not the operand count"
-            elif not c.Captures.IsEmpty then decline $"the kernel `{c.SourceName}` captures values (v1 calls only a capture-free kernel from the range map)"
-            elif c.IsOmpParallel || not c.Parallelism.IsEmpty || c.IsCudaKernel || c.IsMpiParallel || c.IsStatic then
-                decline $"the kernel `{c.SourceName}` carries an omp / cuda / mpi request or is static (v1 would not carry the request to the range map, and a dropped request is never silent)"
-            elif mayWrite c.Body then decline $"the kernel `{c.SourceName}` may write (the transposed copy was a snapshot taken before it ran)"
-            elif (info.Arrays |> List.exists (fun a -> collectVarRefsIR a |> Set.exists (fun r -> r >= c.Id))) then
-                decline $"the kernel `{c.SourceName}` is declared before an operand (the range kernel is emitted at the kernel's program point, which must follow every array it reads)"
-            else
-            match operandProblem with
-            | Some why -> decline why
-            | None ->
+            match admission {
+                      do! require staticAxes "the output's extents are not literals (v1 builds the range over literal extents)"
+                      do! require (not (c.Params.Length <> info.Arrays.Length)) "the kernel's arity is not the operand count"
+                      do! tnKernelCaptureFree c
+                      do! tnKernelUnrequested c
+                      do! tnKernelNoWrite (mayWrite c.Body) c
+                      do! tnKernelAfterOperands (info.Arrays |> List.exists (fun a -> collectVarRefsIR a |> Set.exists (fun r -> r >= c.Id))) c
+                      do! noProblem operandProblem } with
+            | Error why -> decline why
+            | Ok () ->
             // every transposed base must be NEVER WRITTEN: the copy was a
             // snapshot at this binding, the gather reads the base wherever
             // the map finally runs (a later pass may move it to its reader)
@@ -641,10 +708,12 @@ let private tnAbsorbFoldCompute (ctx: TnContext) (subject: string) (inRepro: boo
         match IRTotality.auditCallable resolveExpr deferredOf isDeferredId mk [] with
         | Error why -> keep $"the map kernel `{mk.SourceName}` is not proved total ({why}): its evaluations would move with the traversal"
         | Ok () ->
-        if mayWrite mk.Body then keep $"the map kernel `{mk.SourceName}` may write"
-        elif mayWrite seed then keep "the fold's seed may write (the transposed copy was taken before it ran)"
-        elif readsForeign [ k; mi.Kernel; seed ] then keep "the kernel or seed reads a value bound in another module (its writes are not audited here)"
-        else
+        match admission {
+                  do! tnMapKernelNoWrite (mayWrite mk.Body) mk
+                  do! require (not (mayWrite seed)) "the fold's seed may write (the transposed copy was taken before it ran)"
+                  do! require (not (readsForeign [ k; mi.Kernel; seed ])) "the kernel or seed reads a value bound in another module (its writes are not audited here)" } with
+        | Error why -> keep why
+        | Ok () ->
         match storedBase prms x, stripUnits (try typeOf x with _ -> IRTUnit) with
         | Error why, _ -> keep why
         | Ok baseHow, ArrayElem xat ->
@@ -717,16 +786,14 @@ let private tnAbsorbFoldNest (ctx: TnContext) (subject: string) (inRepro: bool) 
             // the copy goes: legal when nothing the fold runs can write X
             // (the copy shielded the fold from such a write): a
             // write-free kernel and seed, and a base proved stored.
-            if kf.IsSome && kernel.IsNone then keep why
-            elif (match kernel with Some c -> mayWrite c.Body | None -> false) then
-                keep $"{why}; the exact-chain walk declines too: the kernel {kname} may write (the transposed copy shields the fold from a write to its base)"
-            elif mayWrite seed then
-                keep $"{why}; the exact-chain walk declines too: the fold's seed may write (the transposed copy was taken before it ran)"
-            elif readsForeign ((Option.toList kf) @ [ seed ]) then
-                keep $"{why}; the exact-chain walk declines too: the kernel or seed reads a value bound in another module (its writes are not audited here)"
-            else
-            match storedBase prms x with
-            | Error why2 -> keep $"{why}; the exact-chain walk declines too: {why2}"
+            match admission {
+                      do! tnLicenceDeclineStands (kf.IsSome && kernel.IsNone) why
+                      return! tnExactChainToo why (admission {
+                          do! tnKernelNoWriteShield (match kernel with Some c -> mayWrite c.Body | None -> false) kname
+                          do! require (not (mayWrite seed)) "the fold's seed may write (the transposed copy was taken before it ran)"
+                          do! require (not (readsForeign ((Option.toList kf) @ [ seed ]))) "the kernel or seed reads a value bound in another module (its writes are not audited here)"
+                          return! storedBase prms x }) } with
+            | Error why2 -> keep why2
             | Ok baseHow ->
             let ev =
                 [ $"the strict fold keeps its exact chain: the nest still runs outer {extentTxt ix1} x inner {extentTxt ix0} -- the transposed copy's ascending order -- reading {nameOfExpr x}(b, a) in place (a strided walk); the same terms in the same order from the same seed, with the same association and the same kernel applications, so bitwise the copy's fold in every build (no reorder licence is used: {why})"
@@ -749,10 +816,12 @@ let private tnAbsorbFoldNest (ctx: TnContext) (subject: string) (inRepro: bool) 
                 let inner = IRLet (acc, seed, nest')
                 Some (match x with IRVar _ -> inner | _ -> IRLet (src, x, inner))
         | Ok licence ->
-        if kf.IsSome && kernel.IsNone then keep $"the fold kernel does not resolve to a callable, so its licence cannot be read: {strictRule}"
-        elif mayWrite seed then keep "the fold's seed may write (the transposed copy was taken before it ran)"
-        elif readsForeign ((Option.toList kf) @ [ seed ]) then keep "the kernel or seed reads a value bound in another module (its writes are not audited here)"
-        else
+        match admission {
+                  do! tnFoldKernelResolves (kf.IsSome && kernel.IsNone) strictRule
+                  do! require (not (mayWrite seed)) "the fold's seed may write (the transposed copy was taken before it ran)"
+                  do! require (not (readsForeign ((Option.toList kf) @ [ seed ]))) "the kernel or seed reads a value bound in another module (its writes are not audited here)" } with
+        | Error why -> keep why
+        | Ok () ->
         match storedBase prms x with
         | Error why -> keep why
         | Ok baseHow ->
@@ -922,24 +991,23 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
     let deferredOf (id: IRId) = match Map.tryFind id byId with Some b when isDeferredForm b.Value -> Some b.Value | _ -> None
     let isDeferredId = widenDeferred modul (modul.Functions @ programFuncs) (fun (id: IRId) -> (deferredOf id).IsSome)
     let foldLicence (kname: string) (kernel: IRCallable option) (op: IRBinOp option) (inRepro: bool) : Result<string, string> =
-        if Blade.Toolchain.fpReproEnabled () then
-            Error $"a strict fold (BLADE_FP_REPRO=1: every fold keeps its serial association): {strictRule}"
-        elif inRepro then
-            Error $"a strict fold (it sits in a `where repro` function's body): {strictRule}"
-        else
+        match tnStrictFold strictRule (admission {
+                  do! require (not (Blade.Toolchain.fpReproEnabled ())) "BLADE_FP_REPRO=1: every fold keeps its serial association"
+                  do! require (not inRepro) "it sits in a `where repro` function's body" }) with
+        | Error why -> Error why
+        | Ok () ->
         match kernel, op with
         | None, Some o ->
             if (match o with IRAdd | IRMul | IRAnd | IROr -> true | _ -> false) then
                 Ok $"the fold's operator is a builtin `{operatorFunctionName o}` (commutative and associative: a builtin section's own licence, formalism 2.4), total"
             else Error $"a strict fold (the operator `{operatorFunctionName o}` has no reorder licence): {strictRule}"
         | Some c, _ ->
-            if reproVetoed c then
-                Error $"a strict fold (the kernel {kname} carries a `where repro` demand -- its own or its enclosing function's): {strictRule}"
-            elif mayWrite c.Body then
-                Error $"a strict fold (the kernel {kname} may write: its applications are ordered side effects, so no licence reorders them): {strictRule}"
-            elif not (c.IsCommutative || not c.CommGroups.IsEmpty || (builtinOp c).IsSome) then
-                Error $"a strict fold (the kernel {kname} has no reorder licence: not commutative, no `comm` group, not a builtin `+` / `*`): {strictRule}"
-            else
+            match tnStrictFold strictRule (admission {
+                      do! tnKernelNoReproDemand (reproVetoed c) kname
+                      do! tnKernelNoOrderedWrite (mayWrite c.Body) kname
+                      do! tnKernelLicensed (c.IsCommutative || not c.CommGroups.IsEmpty || (builtinOp c).IsSome) kname }) with
+            | Error why -> Error why
+            | Ok () ->
             match IRTotality.auditCallable resolveExpr deferredOf isDeferredId c [] with
             | Error why -> Error $"the kernel {kname} is licensed but not proved total ({why}): a reordered fold would change which failure fires first"
             | Ok () -> Ok $"the kernel {kname} is {licenceText c} (no `where repro`, no write, total), which admits any permutation of the fold's operands"

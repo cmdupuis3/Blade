@@ -172,7 +172,7 @@ type GrEnv = { GrDir: string; GrBin: string }
 /// GR's own environment, PRE-VALIDATED. Both failure modes below are silent
 /// crashes if spawned into, so they are reasons, not exceptions.
 let resolveGrEnv () : Result<GrEnv, string> =
-    let grdir = Environment.GetEnvironmentVariable "GRDIR"
+    let grdir = Blade.Knobs.raw Blade.Knobs.grDir
     if String.IsNullOrWhiteSpace grdir then Error "GR unavailable: GRDIR not set"
     else
         let root = grdir.Trim()
@@ -410,7 +410,7 @@ let render (spec: string) (width: int) (height: int) (format: string) : Result<s
                             // A response for a request we are not waiting on
                             // means the pipe is out of step; nothing later on
                             // it can be trusted.
-                            malformed (sprintf "expected id %d, got %A" id respId)
+                            malformed $"""expected id {id}, got {(match respId with Some r -> string r | None -> "none")}"""
                         else
                             match okKind with
                             | Some JsonValueKind.True ->

@@ -56,7 +56,49 @@ type Diagnostic = {
 
 /// Carrier for phases that signal failure by exception rather than Result
 /// (codegen feature limits, internal invariants). Caught at the CLI boundary.
+///
+/// THE ONE CARRIER of all three kinds of failure (`FailureKind` below, read by
+/// `Codes.kindOf`): a user diagnostic, an internal failure (raised through
+/// `Failure.internalError`) and an environment failure (`Failure.environment`)
+/// all travel as this exception, so every driver arm that renders it renders
+/// each kind. `Message` is the diagnostic's own message: a catch-all that formats
+/// `ex.Message` reads the text the raise site wrote.
 exception BladeDiagnosticException of Diagnostic
+    with override this.Message = this.Data0.Message
+
+/// The three kinds of failure (K17). A USER diagnostic is about the program;
+/// an INTERNAL failure says the compiler contradicted itself (never the
+/// program's fault, reported as a bug to report); an ENVIRONMENT failure is
+/// about something outside the compiler's control that the program names (a
+/// store, a file, a native library, a setting). `Codes.kindOf` is the one reader.
+type FailureKind =
+    | UserFailure
+    | InternalFailure
+    | EnvironmentFailure
+
+/// What an internal failure is about: the component that found the
+/// contradiction (`"zarr provider"`, `"ml point groups"`), a short stable
+/// message, the offending value when one helps (`what`, and its rendering by the
+/// project's own printers -- never `%A`), and a span when the site knows one.
+type InternalFailureRecord =
+    { Component: string
+      Message: string
+      Subject: (string * string) option
+      Span: Span }
+
+/// The thing outside the compiler an environment failure is about.
+type EnvironmentResource =
+    | ResourceStore of provider: string * path: string
+    | ResourceFile of path: string
+    | ResourceLibrary of name: string
+    | ResourceSetting of name: string
+
+/// An environment failure: the resource, the message as the raise site writes
+/// it (it names the condition, and usually the path), and a span when known.
+type EnvironmentFailureRecord =
+    { Resource: EnvironmentResource
+      Message: string
+      Span: Span }
 
 // SourceMap: original source retained to error-report time for snippets.
 
@@ -261,6 +303,16 @@ module Codes =
             // modules both declare (and the importing module does not); the
             // message lists the qualified spellings (`A.Red`, `B.Red`).
             "BL2010", "ambiguous imported name"
+            // BL2011: an ENVIRONMENT failure after the load site (K17): a store
+            // the load site resolved (BL2008's family: the store, the file, the
+            // library the program names) cannot be READ when the compiler needs
+            // its data -- a chunk file missing or of the wrong length, a corrupt
+            // manifest, a native library call failing on the file, a malformed
+            // file. Raised through Failure.environment, which names the resource
+            // in a note. Not the program's fault and not the compiler's: the
+            // store on disk is the problem. At the load site itself the same
+            // failure is still BL2008.
+            "BL2011", "a store or file the program names cannot be read"
             // BL3xxx: types
             "BL3001", "type mismatch"
             "BL3002", "arity mismatch"
@@ -687,6 +739,45 @@ module Codes =
     /// shape, not a request to report a compiler gap.
     let backendRefusal (span: Span) (message: string) : Diagnostic =
         mkError "BL7004" PhBackend span message
+
+    /// The codes whose diagnostics are ENVIRONMENT failures: the native
+    /// library (BL2007), the store at its load site (BL2008), a store or file
+    /// read after it (BL2011).
+    let private environmentCodes = set [ "BL2007"; "BL2008"; "BL2011" ]
+
+    /// THE ONE READER of a diagnostic's kind (K17): internal when its code is in
+    /// the internal band (BL9xxx, phase PhInternal), environment when it is one
+    /// of `environmentCodes`, user otherwise. Every consumer that needs the kind
+    /// asks here; nobody tests a code prefix by hand.
+    let kindOf (d: Diagnostic) : FailureKind =
+        if d.Phase = PhInternal || phaseOfCode d.Code = PhInternal then InternalFailure
+        elif environmentCodes.Contains d.Code then EnvironmentFailure
+        else UserFailure
+
+    /// The diagnostic of an internal failure: BL9001, the component in the
+    /// header, the report-it note, and the offending value as a second note.
+    let internalFailure (f: InternalFailureRecord) : Diagnostic =
+        let d =
+            mkError "BL9001" PhInternal f.Span $"internal compiler error ({f.Component}): {f.Message}"
+            |> withNote "this is a bug in the Blade compiler, not in your program -- please report it"
+        match f.Subject with
+        | Some (what, rendered) -> d |> withNote $"the offending {what}: {rendered}"
+        | None -> d
+
+    /// How a note names an environment failure's resource.
+    let describeResource (r: EnvironmentResource) : string =
+        match r with
+        | ResourceStore (provider, path) -> $"the {provider} store '{path}'"
+        | ResourceFile path -> $"the file '{path}'"
+        | ResourceLibrary name -> $"the native library {name}"
+        | ResourceSetting name -> $"the setting {name}"
+
+    /// The diagnostic of an environment failure: BL2011, the raise site's own
+    /// message, and a note naming the resource (the message is kept byte for
+    /// byte, because the load site's BL2008 re-reads it as its detail).
+    let environmentFailure (f: EnvironmentFailureRecord) : Diagnostic =
+        mkError "BL2011" (phaseOfCode "BL2011") f.Span f.Message
+        |> withNote $"the program names {describeResource f.Resource}, which is outside the compiler: check it on disk"
 
 // Rendering.
 

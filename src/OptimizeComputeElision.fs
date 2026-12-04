@@ -192,6 +192,108 @@ type ComputeElisionPending = { PendingRule: string; PendingSubject: string; Host
                                /// operand fused may get a new id while this producer stays unspliced)
                                SplicedKernel: IRId option }
 
+// ---- compute elision's admissions, the named checks (cleanup K9) ------------
+// A check answers Ok or Error (the decline text: the first one is the
+// verdict); each admission runs its checks in order in one `admission { }`
+// block, in the order the ladder it replaces tested them. The reader checks
+// are shared with recompute (OptimizeRecompute.fs), whose texts are the same.
+
+/// The let `xn` is captured by no kernel or closure.
+let ceNotCaptured (isCaptured: bool) (xn: string) : Result<unit, string> =
+    if isCaptured then Error $"`{xn}` is captured by a kernel or closure" else Ok ()
+
+/// The let `xn` is never assigned.
+let ceNotAssigned (isAssigned: bool) (xn: string) : Result<unit, string> =
+    if isAssigned then Error $"`{xn}` is assigned" else Ok ()
+
+/// No extent a type carries reads the let `xn`.
+let private ceNotReadByExtent (inExtent: bool) (xn: string) : Result<unit, string> =
+    if inExtent then Error $"`{xn}` is read by an extent expression a type carries (`extents({xn})`)" else Ok ()
+
+/// The producer kernel is proved total -- or, for a fold consumer and a
+/// BL8006 subscript only, admitted by the gather terminal certificate, whose
+/// evidence it leaves in `gatherEv`.
+let private ceProducerTotal (resolve: IRExpr -> IRCallable option) (deferredW: IRId -> bool) (gatherEv: string list option ref)
+                            (kind: Choice<'a, 'b, 'c>) (p: ApplyInfo) (pkc: IRCallable) : Result<unit, string> =
+    match Blade.IRTotality.auditApply resolve (fun _ -> None) deferredW p with
+    | Ok () -> Ok ()
+    | Error why ->
+        let notTotal = $"the producer kernel is not proved total ({why})"
+        match kind with
+        | Choice1Of3 _ when why.Contains "BL8006" ->
+            (match gatherTerminalCertificate resolve deferredW p pkc with
+             | Ok ev -> gatherEv.Value <- Some ev; Ok ()
+             | Error g -> Error $"{notTotal}; gather terminal: {g}")
+        | _ -> Error notTotal
+
+/// The map consumer reads `xn`'s cell once or twice.
+let private ceConsumerReadsCell (refsOf: IRId -> IRExpr -> int) (hk: IRCallable) (pos: int) (xn: string) : Result<unit, string> =
+    if (let occ = refsOf hk.Params.[pos].VarId hk.Body in occ < 1 || occ > 2) then
+        Error $"the consumer kernel reads `{xn}`'s cell {refsOf hk.Params.[pos].VarId hk.Body} times (once or twice is required: fusion binds a twice-read operand once per cell)"
+    else Ok ()
+
+/// The fold's (collapsed) map kernel reads `xn`'s cell once or twice.
+let private ceFoldMapReadsCell (occ: int) (xn: string) : Result<unit, string> =
+    if occ < 1 || occ > 2 then
+        Error $"the fold's map kernel reads `{xn}`'s cell {occ} times (once or twice is required: fusion binds a twice-read operand once per cell)"
+    else Ok ()
+
+/// A lifted callable reachable from a kernel the collapse or fusion renames
+/// (the fold's map kernel, the producer's, an inner producer's) captures one
+/// of that kernel's binders.
+let private ceRenamedBinderCaptured (resolve: IRExpr -> IRCallable option) (resolver: System.Collections.Generic.Dictionary<IRId, IRCallable>)
+                                    (hk: IRCallable) (pk: IRCallable option) (p: ApplyInfo) : bool =
+    let kernels =
+        [ Some hk; pk ] @ (p.Arrays |> List.map (function IRCompute (IRApplyCombinator q) -> resolve q.Kernel | _ -> None))
+        |> List.choose id
+    kernels |> List.exists (fun (k: IRCallable) ->
+        let binders =
+            let s = System.Collections.Generic.HashSet<IRId>(k.Params |> List.map _.VarId)
+            iterIRExpr (function IRLet (lid, _, _) -> s.Add lid |> ignore | _ -> ()) k.Body
+            s
+        let rec reach (seen: Set<IRId>) (body: IRExpr) : bool =
+            let hit = ref false
+            iterIRExpr (fun n ->
+                if not hit.Value then
+                    match n with
+                    | IRVar (cid, _) when not (seen.Contains cid) ->
+                        match resolver.TryGetValue cid with
+                        | true, cc ->
+                            if cc.Captures |> List.exists (fun cap -> binders.Contains cap.Id) then hit.Value <- true
+                            elif reach (seen.Add cid) cc.Body then hit.Value <- true
+                        | _ -> ()
+                    | _ -> ()) body
+            hit.Value
+        reach (Set.singleton k.Id) k.Body)
+
+/// The gather's fold is the adjacent statement (no statement between).
+let private ceGatherFoldAdjacent (pre: string) (between: int) : Result<unit, string> =
+    if between <> 0 then
+        Error $"{pre}{between} statement(s) between the gather and its fold (v1 requires the fold to be the adjacent statement: no observable event between)"
+    else Ok ()
+
+/// The gather's fold kernel resolves to a callable.
+let private ceGatherFoldKernel (pre: string) (fk: IRCallable option) : Result<IRCallable, string> =
+    match fk with
+    | None -> Error $"{pre}the fold kernel does not resolve to a callable"
+    | Some fkc -> Ok fkc
+
+/// The gather's fold kernel is closed-total.
+let private ceGatherFoldKernelTotal (resolve: IRExpr -> IRCallable option) (deferredW: IRId -> bool) (pre: string) (fkc: IRCallable) : Result<unit, string> =
+    match Blade.IRTotality.auditCallable resolve (fun _ -> None) deferredW fkc [] with
+    | Error why -> Error $"{pre}the fold kernel is not proved total ({why}); a fold failure could precede the gather failure"
+    | Ok () -> Ok ()
+
+/// The gather's fold seed, when it has one, is closed-total.
+let private ceGatherFoldSeedTotal (resolve: IRExpr -> IRCallable option) (deferredW: IRId -> bool) (pre: string) (init: IRExpr option) : Result<unit, string> =
+    let seedTotal =
+        match init with
+        | None -> Ok 0L
+        | Some s -> Blade.IRTotality.walk resolve (fun _ -> None) deferredW Map.empty Map.empty Set.empty Set.empty Set.empty s
+    match seedTotal with
+    | Error why -> Error $"{pre}the fold seed is not proved total ({why}); a seed failure would precede the gather failure"
+    | Ok _ -> Ok ()
+
 let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCallable list) (singleModule: bool) (modul: IRModule) : IRModule * ComputeElisionPending list =
     if modul.Functions |> List.exists _.IsCudaKernel then (modul, []) else
     let pending = ResizeArray<ComputeElisionPending>()
@@ -328,13 +430,14 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
             h.Identities.Length = n && h.ArrayTypes.Length = n && h.SDimsPerArray.Length = n
             && h.SymcomStates.Length = n && h.TriangularLevels.Length = n && h.KernelInputRanks.Length = n
             && hk.Params.Length = n
-        if not lengthsOk then Error "the fold's map carries positional records of another length than its operands"
-        elif rest |> List.exists (fun j ->
-                 h.ArrayTypes.[j] <> h.ArrayTypes.[keep] || h.SDimsPerArray.[j] <> h.SDimsPerArray.[keep]
-                 || h.KernelInputRanks.[j] <> 0 || h.KernelInputRanks.[keep] <> 0
-                 || hk.Params.[j].Type <> hk.Params.[keep].Type) then
-            Error "the duplicate operand positions do not read the same cell the same way (types, peels or parameter types differ)"
-        else
+        match admission {
+                  do! require lengthsOk "the fold's map carries positional records of another length than its operands"
+                  do! require (not (rest |> List.exists (fun j ->
+                                   h.ArrayTypes.[j] <> h.ArrayTypes.[keep] || h.SDimsPerArray.[j] <> h.SDimsPerArray.[keep]
+                                   || h.KernelInputRanks.[j] <> 0 || h.KernelInputRanks.[keep] <> 0
+                                   || hk.Params.[j].Type <> hk.Params.[keep].Type))) "the duplicate operand positions do not read the same cell the same way (types, peels or parameter types differ)" } with
+        | Error why -> Error why
+        | Ok () ->
         let keepIdx (l: 'a list) = l |> List.indexed |> List.filter (fun (i, _) -> not (drop.Contains i)) |> List.map snd
         let kp = hk.Params.[keep]
         let body =
@@ -467,12 +570,14 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                 let between = [ for j in i + 1 .. (match at with Some j -> j - 1 | None -> lets.Length - 1) -> lets.[j] ]
                 let decline (why: string) (ev: string list) = recordComputeElision subj (Blade.Effects.Declined why) ev
                 // ---- readers ---------------------------------------------------
-                if Set.contains xid captured then decline $"`{xn}` is captured by a kernel or closure" []
-                elif assigned.Contains xid then decline $"`{xn}` is assigned" []
-                // a reader hidden in a TYPE (a range extent `0..extents(x)`, an
-                // index record's extent) is invisible to the child walk
-                elif extentRefsOf xid root > 0 then decline $"`{xn}` is read by an extent expression a type carries (`extents({xn})`)" []
-                else
+                match admission {
+                          do! ceNotCaptured (Set.contains xid captured) xn
+                          do! ceNotAssigned (assigned.Contains xid) xn
+                          // a reader hidden in a TYPE (a range extent `0..extents(x)`, an
+                          // index record's extent) is invisible to the child walk
+                          do! ceNotReadByExtent (extentRefsOf xid root > 0) xn } with
+                | Error why -> decline why []
+                | Ok () ->
                 // ---- the consumer --------------------------------------------
                 let consumer =
                     match sv with
@@ -521,36 +626,21 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                     match pk with
                     | None -> Some "the producer kernel does not resolve to a callable"
                     | Some pkc ->
-                        if not (tilePlainInfo p) then Some "the producer is not a plain dense map or co-iteration (structured storage, symmetry, or a non-scalar kernel)"
-                        elif not (tilePlainKernel pkc p.Arrays.Length) then Some "the producer kernel declares symmetry, a parallel strategy or arity polymorphism"
-                        elif p.Arrays |> List.exists (function IRVar (id, _) -> streamedIds.Contains id | _ -> false) then Some streamedOperandWhy
-                        elif not (p.Arrays |> List.forall operandOk) then Some "an operand of the producer is not a stored array, a range, or an elided map that itself passes the producer admission (a deferred operand, or a deeper chain, declines)"
-                        // the extents the producer's types carry (a range bound
-                        // `0..(10 / z)`) are evaluated where it runs: they must
-                        // be as total and write-free as its kernel
-                        elif not (embeddedExtentExprs (IRApplyCombinator p) |> List.forall plainExtent) then
-                            Some "an extent of the producer is not a literal, a scalar name or an extent read (it could fail or write where the consumer runs)"
-                        else
-                        let totality =
-                            match Blade.IRTotality.auditApply resolve (fun _ -> None) deferredW p with
-                            | Ok () -> Ok ()
-                            | Error why ->
-                                let notTotal = $"the producer kernel is not proved total ({why})"
-                                match kind with
-                                | Choice1Of3 _ when why.Contains "BL8006" ->
-                                    (match gatherTerminalCertificate resolve deferredW p pkc with
-                                     | Ok ev -> gatherEv.Value <- Some ev; Ok ()
-                                     | Error g -> Error $"{notTotal}; gather terminal: {g}")
-                                | _ -> Error notTotal
-                        match totality with
-                        | Error why -> Some why
-                        | Ok () ->
-                        if mayWrite (IRApplyCombinator p) then Some "the producer may write (a writing producer is evaluated once, at its definition: G45)"
-                        elif p.Arrays.Length > 1
-                             && (let exts = p.ArrayTypes |> List.map staticExtents
-                                 exts |> List.exists (List.exists Option.isNone) || (exts |> List.distinct |> List.length) > 1) then
-                            Some "a co-iteration producer over run-time or unequal extents (its agreement check would move to the consumer)"
-                        else None
+                        admission {
+                            do! require (tilePlainInfo p) "the producer is not a plain dense map or co-iteration (structured storage, symmetry, or a non-scalar kernel)"
+                            do! require (tilePlainKernel pkc p.Arrays.Length) "the producer kernel declares symmetry, a parallel strategy or arity polymorphism"
+                            do! require (not (p.Arrays |> List.exists (function IRVar (id, _) -> streamedIds.Contains id | _ -> false))) streamedOperandWhy
+                            do! require (p.Arrays |> List.forall operandOk) "an operand of the producer is not a stored array, a range, or an elided map that itself passes the producer admission (a deferred operand, or a deeper chain, declines)"
+                            // the extents the producer's types carry (a range bound
+                            // `0..(10 / z)`) are evaluated where it runs: they must
+                            // be as total and write-free as its kernel
+                            do! require (embeddedExtentExprs (IRApplyCombinator p) |> List.forall plainExtent) "an extent of the producer is not a literal, a scalar name or an extent read (it could fail or write where the consumer runs)"
+                            do! ceProducerTotal resolve deferredW gatherEv kind p pkc
+                            do! require (not (mayWrite (IRApplyCombinator p))) "the producer may write (a writing producer is evaluated once, at its definition: G45)"
+                            do! require (not (p.Arrays.Length > 1
+                                              && (let exts = p.ArrayTypes |> List.map staticExtents
+                                                  exts |> List.exists (List.exists Option.isNone) || (exts |> List.distinct |> List.length) > 1))) "a co-iteration producer over run-time or unequal extents (its agreement check would move to the consumer)" }
+                        |> declineOf
                 match producerProblem with
                 | Some why -> decline why []
                 | None ->
@@ -591,23 +681,12 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                         | None -> Ok []
                         | Some gev ->
                             let pre = "the producer kernel is not proved total (body may panic (a subscript not proven in range: BL8006)); gather terminal: "
-                            if not between.IsEmpty then
-                                Error $"{pre}{between.Length} statement(s) between the gather and its fold (v1 requires the fold to be the adjacent statement: no observable event between)"
-                            else
-                            match resolve k with
-                            | None -> Error $"{pre}the fold kernel does not resolve to a callable"
-                            | Some fkc ->
-                            match Blade.IRTotality.auditCallable resolve (fun _ -> None) deferredW fkc [] with
-                            | Error why -> Error $"{pre}the fold kernel is not proved total ({why}); a fold failure could precede the gather failure"
-                            | Ok () ->
-                            let seedTotal =
-                                match init with
-                                | None -> Ok 0L
-                                | Some s -> Blade.IRTotality.walk resolve (fun _ -> None) deferredW Map.empty Map.empty Set.empty Set.empty Set.empty s
-                            match seedTotal with
-                            | Error why -> Error $"{pre}the fold seed is not proved total ({why}); a seed failure would precede the gather failure"
-                            | Ok _ ->
-                            Ok (gev @ [ "the fold is the adjacent statement; its kernel and seed are closed-total (IRTotality) and write-free, so the cells it folded before a failing one leave no trace" ])
+                            admission {
+                                do! ceGatherFoldAdjacent pre between.Length
+                                let! fkc = ceGatherFoldKernel pre (resolve k)
+                                do! ceGatherFoldKernelTotal resolve deferredW pre fkc
+                                do! ceGatherFoldSeedTotal resolve deferredW pre init
+                                return (gev @ [ "the fold is the adjacent statement; its kernel and seed are closed-total (IRTotality) and write-free, so the cells it folded before a failing one leave no trace" ]) }
                     match fold, gatherFold with
                     | Error why, _ -> decline why common
                     | _, Error why -> decline why common
@@ -615,9 +694,11 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                         let stored (e: IRExpr) = match e with IRVar (id, _) when id = xid -> Some xn | _ -> Blade.CostModel.storedArrayName costNameOf e
                         let costLine = Blade.CostModel.foldElisionLine resolve costNameOf stored xn [] p (resolve k)
                         let ev = [ "single consumer fold `reduce` (the whole value of its statement)" ] @ common @ gatherNotes @ [ seedNote; "the fold reads the map in place: no pool, no separate loop"; ceLegality; costLine ]
-                        if not enabled then decline "disabled by BLADE_COMPUTE_ELIDE" ev
-                        elif not gatherNotes.IsEmpty && not (gatherElideEnabled ()) then decline "disabled by BLADE_GATHER_ELIDE" ev
-                        else
+                        match admission {
+                                  do! require enabled "disabled by BLADE_COMPUTE_ELIDE"
+                                  do! require (not (not gatherNotes.IsEmpty && not (gatherElideEnabled ()))) "disabled by BLADE_GATHER_ELIDE" } with
+                        | Error why -> decline why ev
+                        | Ok () ->
                             recordComputeElision subj Blade.Effects.Applied ev
                             let folded = IRReduceCompute (IRApplyCombinator p, k, seed)
                             dropped.Add i |> ignore
@@ -629,26 +710,25 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                     let pos = h.Arrays |> List.findIndex (isX xid)
                     let mapProblem =
                         match tileKernelOf localCallables h with
-                        | _ when not (Blade.Toolchain.envFlag "BLADE_FUSION" true) ->
+                        | _ when not (Blade.Toolchain.envFlag Blade.Knobs.fusion true) ->
                             Some "elementwise fusion, the map consumer's realization, is disabled (BLADE_FUSION)"
                         | None -> Some "the consumer's kernel is not a resolvable callable"
                         | Some hk ->
-                            if not (tilePlainInfo h) then Some "the consumer is not a plain dense map or co-iteration"
-                            elif not (tilePlainKernel hk h.Arrays.Length) then Some "the consumer kernel declares symmetry, a parallel strategy or arity polymorphism"
-                            elif not (tilePureBody resolver Set.empty hk.Body) then Some "the consumer kernel is not repeatable"
-                            elif (match pk with Some pkc -> not (tilePureBody resolver Set.empty pkc.Body) | None -> true) then Some "the producer kernel is not repeatable"
-                            // A kernel that NAMES its parameter twice (`v * v`) still reads
-                            // the CELL once per evaluation (gap G108 (1)): fusion binds a
-                            // twice-named spliced operand ONCE per cell (a let around the
-                            // body, IRMono.fuseElementwiseChainsModule), exactly as the
-                            // fold-of-map arm below admits; the producer is pure and total
-                            // (admitted above), so binding it unconditionally is unobservable.
-                            elif (let occ = refsOf hk.Params.[pos].VarId hk.Body in occ < 1 || occ > 2) then
-                                Some $"the consumer kernel reads `{xn}`'s cell {refsOf hk.Params.[pos].VarId hk.Body} times (once or twice is required: fusion binds a twice-read operand once per cell)"
-                            elif h.Arrays.Length + p.Arrays.Length - 1 > 8 then Some "the fused operand count would exceed elementwise fusion's fan-in cap (8)"
-                            elif h.SharedIndexTypes.IsEmpty && h.Arrays.Length + p.Arrays.Length - 1 > 1 && p.SharedIndexTypes.IsEmpty then
-                                Some "the fused node would read as an outer product (no shared index records)"
-                            else None
+                            admission {
+                                do! require (tilePlainInfo h) "the consumer is not a plain dense map or co-iteration"
+                                do! require (tilePlainKernel hk h.Arrays.Length) "the consumer kernel declares symmetry, a parallel strategy or arity polymorphism"
+                                do! require (tilePureBody resolver Set.empty hk.Body) "the consumer kernel is not repeatable"
+                                do! require (not (match pk with Some pkc -> not (tilePureBody resolver Set.empty pkc.Body) | None -> true)) "the producer kernel is not repeatable"
+                                // A kernel that NAMES its parameter twice (`v * v`) still reads
+                                // the CELL once per evaluation (gap G108 (1)): fusion binds a
+                                // twice-named spliced operand ONCE per cell (a let around the
+                                // body, IRMono.fuseElementwiseChainsModule), exactly as the
+                                // fold-of-map arm below admits; the producer is pure and total
+                                // (admitted above), so binding it unconditionally is unobservable.
+                                do! ceConsumerReadsCell refsOf hk pos xn
+                                do! require (not (h.Arrays.Length + p.Arrays.Length - 1 > 8)) "the fused operand count would exceed elementwise fusion's fan-in cap (8)"
+                                do! require (not (h.SharedIndexTypes.IsEmpty && h.Arrays.Length + p.Arrays.Length - 1 > 1 && p.SharedIndexTypes.IsEmpty)) "the fused node would read as an outer product (no shared index records)" }
+                            |> declineOf
                     match mapProblem with
                     | Some why -> decline why common
                     | None ->
@@ -676,64 +756,36 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                     // the fold's map kernel (bound once per cell when read twice).
                     let shaped =
                         match tileKernelOf localCallables h with
-                        | _ when not (Blade.Toolchain.envFlag "BLADE_FUSION" true) ->
+                        | _ when not (Blade.Toolchain.envFlag Blade.Knobs.fusion true) ->
                             Error "elementwise fusion, the fold map's realization, is disabled (BLADE_FUSION)"
                         | None -> Error "the fold's map kernel is not a resolvable callable"
                         | Some hk ->
-                            if not (tilePlainInfo h) then Error "the fold's map is not a plain dense map or co-iteration"
-                            elif not (tilePlainKernel hk h.Arrays.Length) then Error "the fold's map kernel declares symmetry, a parallel strategy or arity polymorphism"
-                            elif not (tilePureBody resolver Set.empty hk.Body) then Error "the fold's map kernel is not repeatable"
-                            // the minted kernels (the collapse's, fusion's) do not carry a
-                            // repro policy: a strict region keeps its maps as written
-                            elif regionRepro.Value || hk.IsRepro then Error "a `where repro` region (v1: the collapsed and fused map kernels would not carry the repro policy)"
-                            // a lifted callable reachable from a kernel this rewrite or fusion
-                            // renames -- the fold's map kernel (collapse, fusion), the
-                            // producer's and any inner producer's (fusion freshens their
-                            // parameters and lets) -- that CAPTURES one of that kernel's
-                            // binders would keep naming a binder that no longer exists
-                            elif (let kernels =
-                                      [ Some hk; pk ] @ (p.Arrays |> List.map (function IRCompute (IRApplyCombinator q) -> resolve q.Kernel | _ -> None))
-                                      |> List.choose id
-                                  kernels |> List.exists (fun (k: IRCallable) ->
-                                      let binders =
-                                          let s = System.Collections.Generic.HashSet<IRId>(k.Params |> List.map _.VarId)
-                                          iterIRExpr (function IRLet (lid, _, _) -> s.Add lid |> ignore | _ -> ()) k.Body
-                                          s
-                                      let rec reach (seen: Set<IRId>) (body: IRExpr) : bool =
-                                          let hit = ref false
-                                          iterIRExpr (fun n ->
-                                              if not hit.Value then
-                                                  match n with
-                                                  | IRVar (cid, _) when not (seen.Contains cid) ->
-                                                      match resolver.TryGetValue cid with
-                                                      | true, cc ->
-                                                          if cc.Captures |> List.exists (fun cap -> binders.Contains cap.Id) then hit.Value <- true
-                                                          elif reach (seen.Add cid) cc.Body then hit.Value <- true
-                                                      | _ -> ()
-                                                  | _ -> ()) body
-                                          hit.Value
-                                      reach (Set.singleton k.Id) k.Body)) then
-                                Error "a lifted callable reachable from the fold's map kernel or the producer's kernel captures one of that kernel's parameters or lets (the collapse and fusion rename those binders)"
-                            elif (match pk with Some pkc -> not (tilePureBody resolver Set.empty pkc.Body) | None -> true) then Error "the producer kernel is not repeatable"
-                            else
-                            match collapseOperand xid h hk with
-                            | Error why -> Error why
-                            | Ok (h1, hk1, minted) ->
+                            admission {
+                                do! require (tilePlainInfo h) "the fold's map is not a plain dense map or co-iteration"
+                                do! require (tilePlainKernel hk h.Arrays.Length) "the fold's map kernel declares symmetry, a parallel strategy or arity polymorphism"
+                                do! require (tilePureBody resolver Set.empty hk.Body) "the fold's map kernel is not repeatable"
+                                // the minted kernels (the collapse's, fusion's) do not carry a
+                                // repro policy: a strict region keeps its maps as written
+                                do! require (not (regionRepro.Value || hk.IsRepro)) "a `where repro` region (v1: the collapsed and fused map kernels would not carry the repro policy)"
+                                // a lifted callable reachable from a kernel this rewrite or fusion
+                                // renames -- the fold's map kernel (collapse, fusion), the
+                                // producer's and any inner producer's (fusion freshens their
+                                // parameters and lets) -- that CAPTURES one of that kernel's
+                                // binders would keep naming a binder that no longer exists
+                                do! require (not (ceRenamedBinderCaptured resolve resolver hk pk p)) "a lifted callable reachable from the fold's map kernel or the producer's kernel captures one of that kernel's parameters or lets (the collapse and fusion rename those binders)"
+                                do! require (not (match pk with Some pkc -> not (tilePureBody resolver Set.empty pkc.Body) | None -> true)) "the producer kernel is not repeatable"
+                                let! (h1, hk1, minted) = collapseOperand xid h hk
                                 let pos = h1.Arrays |> List.findIndex (isX xid)
                                 let occ = refsOf hk1.Params.[pos].VarId hk1.Body
-                                if occ < 1 || occ > 2 then
-                                    Error $"the fold's map kernel reads `{xn}`'s cell {occ} times (once or twice is required: fusion binds a twice-read operand once per cell)"
+                                do! ceFoldMapReadsCell occ xn
                                 // fusion splices left to right under one fan-in cap: v1 admits
                                 // a fold map whose ONLY computed operand is x's producer (another
                                 // computed operand could exhaust the cap first), counting the
                                 // producer's own operands after ITS inner fusion
-                                elif h1.Arrays |> List.exists (function IRCompute _ -> true | _ -> false) then
-                                    Error "another operand of the fold's map is a computed map (v1 splices only the elided producer, so fusion's fan-in order cannot leave it unspliced)"
-                                elif h1.Arrays.Length - 1 + (p.Arrays |> List.sumBy (function IRCompute (IRApplyCombinator q) -> q.Arrays.Length | _ -> 1)) > 8 then
-                                    Error "the fused operand count would exceed elementwise fusion's fan-in cap (8)"
-                                elif h1.SharedIndexTypes.IsEmpty && h1.Arrays.Length + p.Arrays.Length - 1 > 1 && p.SharedIndexTypes.IsEmpty then
-                                    Error "the fused node would read as an outer product (no shared index records)"
-                                else Ok (h1, minted, h.Arrays.Length - h1.Arrays.Length)
+                                do! require (not (h1.Arrays |> List.exists (function IRCompute _ -> true | _ -> false))) "another operand of the fold's map is a computed map (v1 splices only the elided producer, so fusion's fan-in order cannot leave it unspliced)"
+                                do! require (not (h1.Arrays.Length - 1 + (p.Arrays |> List.sumBy (function IRCompute (IRApplyCombinator q) -> q.Arrays.Length | _ -> 1)) > 8)) "the fused operand count would exceed elementwise fusion's fan-in cap (8)"
+                                do! require (not (h1.SharedIndexTypes.IsEmpty && h1.Arrays.Length + p.Arrays.Length - 1 > 1 && p.SharedIndexTypes.IsEmpty)) "the fused node would read as an outer product (no shared index records)"
+                                return (h1, minted, h.Arrays.Length - h1.Arrays.Length) }
                     match shaped with
                     | Error why -> decline why common
                     | Ok (h1, minted, collapsed) ->

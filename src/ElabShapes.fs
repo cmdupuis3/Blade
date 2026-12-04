@@ -573,7 +573,7 @@ and shapeOfUncached (env: Env) (scope: Scope) (e: Expr) : Shaped =
             shapeOf env (stmts |> List.fold go scope) fin
         | ExprKind.ExprLet (b, body) -> shapeOf env (bindBinding env scope b) body
         | _ -> Error notFollowed
-    with ex -> Error $"its shape could not be determined ({ex.Message})"
+    with ex when not (Blade.Failure.mustSurface ex) -> Error $"its shape could not be determined ({ex.Message})"
 
 /// A let binding entering the scope: its annotation if it has one, else its value's shape.
 and bindBinding (env: Env) (sc: Scope) (b: Binding) : Scope =
@@ -668,7 +668,7 @@ let rec moduleEnvWith (modules: ModuleDecl list) (depth: int) (decls: Located<De
         | None ->
             match resolveStatics decls with
             | Ok (s, _) -> s
-            | Error _ -> (match resolveStatics [] with Ok (s, _) -> s | Error e -> failwith e)
+            | Error _ -> (match resolveStatics [] with Ok (s, _) -> s | Error e -> Blade.Failure.internalError "elaborator shapes" $"the statics of an empty program do not resolve: {e}")
     // Top-level value binders, by name: the binding and the pattern position it sits at.
     let valueDecls =
         decls |> List.choose (fun d ->
@@ -796,7 +796,9 @@ type GenState = {
 let newGenState (prefix: string) : GenState =
     { Prefix = prefix; Counter = 0; Made = Map.empty; Decls = []; Labels = Map.empty }
 
-let fingerprint (op: string) (parts: obj) : string = sprintf "%s|%A" op parts
+/// The generated-function cache key of op over parts: injective on the values the elaborators key on
+/// (Blade.StableKey.text, which replaced a percent-A print).
+let fingerprint (op: string) (parts: obj) : string = op + "|" + Blade.StableKey.text parts
 
 /// The generated routine for `key`, made on first use; `op` names it in messages ("the result of the nested `op` call").
 let ensure (st: GenState) (key: string) (op: string) (make: string -> Result<FunctionDecl, string>) : Result<string, string> =
@@ -815,7 +817,7 @@ let ensure (st: GenState) (key: string) (op: string) (make: string -> Result<Fun
 let ensureT (st: GenState) (key: string) (op: string) (make: string -> FunctionDecl) : string =
     match ensure st key op (fun n -> Ok (make n)) with
     | Ok n -> n
-    | Error e -> failwith e // unreachable: make is total
+    | Error e -> Blade.Failure.unreachable "elaborator shapes" $"a total `make` failed: {e}"
 
 /// The state's routines as the environment sees them.
 let genLookup (st: GenState) : string -> GenInfo option =

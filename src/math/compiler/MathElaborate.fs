@@ -264,7 +264,7 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
                             (Ok [])
                 ranksRes |> Result.bind (fun ranks ->
                     if List.exists2 (fun rk ik -> rk < 1 || rk > ik) ranks dims then
-                        Error (sprintf "hosvd: each truncation rank must be in 1..I_k (dims %A, ranks %A)" dims ranks)
+                        Error $"""hosvd: each truncation rank must be in 1..I_k (dims [{(dims |> List.map string |> String.concat ", ")}], ranks [{(ranks |> List.map string |> String.concat ", ")}])"""
                     else
                         // Per-mode helpers. The eigh fingerprint matches the m.eigh arm exactly, so hosvd and user eigh
                         // calls of the same shape share one generated function.

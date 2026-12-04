@@ -155,18 +155,14 @@ let recognizeFreezeIdiom (calleeAdmissible: string -> string option) (def: RecAr
                     { Blade.Effects.Rule = "freeze-recognition"; Version = 2
                       Span = def.SliceExpr.Span; Subject = def.Name
                       Outcome = outcome; Evidence = evidence }
-            if not (freezeIdiomEnabled ()) then
-                decide (Blade.Effects.Declined "disabled by BLADE_FREEZE_IDIOM") []
+            match admission {
+                      do! require (freezeIdiomEnabled ()) "disabled by BLADE_FREEZE_IDIOM"
+                      do! require (isPrevSliceRead def.PrefixVar def.StepVar elseExpr) "the else-arm is not exactly `prefix(n - 1)` (a live arm, not a freeze)"
+                      do! noProblem (guardInadmissible calleeAdmissible def.PrefixVar def.StepVar g) } with
+            | Error why ->
+                decide (Blade.Effects.Declined why) []
                 None
-            elif not (isPrevSliceRead def.PrefixVar def.StepVar elseExpr) then
-                decide (Blade.Effects.Declined "the else-arm is not exactly `prefix(n - 1)` (a live arm, not a freeze)") []
-                None
-            else
-                match guardInadmissible calleeAdmissible def.PrefixVar def.StepVar g with
-                | Some why ->
-                    decide (Blade.Effects.Declined why) []
-                    None
-                | None ->
+            | Ok () ->
                     decide Blade.Effects.Applied
                         [ "else-arm is `prefix(n - 1)`"
                           "guard reads the prefix at lag 1 only and never the step ordinal"

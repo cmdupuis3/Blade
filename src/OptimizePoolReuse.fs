@@ -181,9 +181,7 @@ let planPoolReuse (mayRetain: Set<IRId> -> Set<IRId> -> IRExpr -> bool) (modul: 
         // `literal` restricts the ANALYSIS to the previous literal-only planner;
         // `0`/`off` still analyses (the disabled record names the pairs)
         let runtimeOn =
-            match System.Environment.GetEnvironmentVariable "BLADE_POOL_REUSE" with
-            | null -> true
-            | v -> v.Trim().ToLowerInvariant() <> "literal"
+            Blade.Knobs.word Blade.Knobs.poolReuse <> Some "literal"
         let unprovedRuntime = ResizeArray<string>()
         // PM60: the run-time extent KEY of a pool, by the PROVENANCE of the
         // producer's operands (the emitted allocation reads its extents from

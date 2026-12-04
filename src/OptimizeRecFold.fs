@@ -141,14 +141,13 @@ let recFoldForeignNaming (callables: IRCallable list) (modul: IRModule) (foreign
                      modul.RandomInits |> Map.toSeq |> Seq.map fst; modul.ProviderWrites |> Map.toSeq |> Seq.map fst
                      modul.ProviderReads |> Map.toSeq |> Seq.map fst ]
         |> Seq.distinct |> List.ofSeq
-    if sideKeys |> List.contains id then Some "a module side table (compound / sparse / random / provider) is keyed by it"
-    elif sideKeys |> List.exists (fun k -> bindingSideOperands modul k |> List.exists named) then
-        Some "a module side-table operand (compound / sparse / random) names it"
-    elif modul.ProviderReads |> Map.exists (fun _ r -> inArrayType r.VarType || (match r.MaskType with Some mt -> inArrayType mt | None -> false)) then
-        Some "a provider read's variable or mask type carries it in an extent"
-    elif modul.ProviderWrites |> Map.exists (fun _ w -> inArrayType w.SourceType) then
-        Some "a provider write's source type carries it in an extent"
-    else
+    match admission {
+              do! require (not (sideKeys |> List.contains id)) "a module side table (compound / sparse / random / provider) is keyed by it"
+              do! require (not (sideKeys |> List.exists (fun k -> bindingSideOperands modul k |> List.exists named))) "a module side-table operand (compound / sparse / random) names it"
+              do! require (not (modul.ProviderReads |> Map.exists (fun _ r -> inArrayType r.VarType || (match r.MaskType with Some mt -> inArrayType mt | None -> false)))) "a provider read's variable or mask type carries it in an extent"
+              do! require (not (modul.ProviderWrites |> Map.exists (fun _ w -> inArrayType w.SourceType))) "a provider write's source type carries it in an extent" } with
+    | Error why -> Some why
+    | Ok () ->
     match foreign with
     | Some refs when refs.Contains id -> Some "another module of the program names it (the foreign-reference census)"
     | Some _ -> None
@@ -539,9 +538,11 @@ let private wrAuditRegion (staticExt: IRIndexType -> int64 option) (clampOf: IRI
             rebuild lets rhs
         | _ -> v
     let preWriters = pre |> List.filter (fun (_, v) -> mentions bufId v && isRowWriter (fun i -> i = IRLit (IRLitInt 0L)) v)
-    if lo = 1L && preWriters.Length <> 1 then fail "the seed does not write row 0 exactly once and completely"
-    elif lo = 0L && not preWriters.IsEmpty then fail "a statement before a seedless recursion writes the trajectory"
-    elif lo <> 0L && lo <> 1L then fail "the recursion loop starts past row 1"
+    admission {
+        do! require (not (lo = 1L && preWriters.Length <> 1)) "the seed does not write row 0 exactly once and completely"
+        do! require (not (lo = 0L && not preWriters.IsEmpty)) "a statement before a seedless recursion writes the trajectory"
+        do! require (not (lo <> 0L && lo <> 1L)) "the recursion loop starts past row 1" }
+    |> declineOf |> Option.iter fail
     let mutable seenSeed = false
     for (_, v) in pre do
         if bad.IsNone && mentions bufId v then
@@ -619,10 +620,12 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
             let elem = at.ElemType
             let evidenceBase = [ $"the {hi}-row trajectory ({hi} x {defaultArg trailingCells 0L} cells)" ]
             let decline (why: string) = Some (Error why, evidenceBase)
-            if staticExt lead <> Some hi || not (plainIx lead) then decline "the recursion loop does not run over the buffer's whole leading axis"
-            elif rank > 2 || trailingCells.IsNone then decline "v1 rings rank-1 and rank-2 trajectories with a static plain trailing axis"
-            elif not (scalarTy elem) then decline "the trajectory's cells are not scalars"
-            else
+            match admission {
+                      do! require (not (staticExt lead <> Some hi || not (plainIx lead))) "the recursion loop does not run over the buffer's whole leading axis"
+                      do! require (not (rank > 2 || trailingCells.IsNone)) "v1 rings rank-1 and rank-2 trajectories with a static plain trailing axis"
+                      do! require (scalarTy elem) "the trajectory's cells are not scalars" } with
+            | Error why -> decline why
+            | Ok () ->
             let stepStmts, stepFin = chainOf stepBody
             if stepFin <> IRLit IRLitUnit then decline "the step does not end in unit (an early exit or a value)" else
             let mutable breaks = false
@@ -830,9 +833,10 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
                         | IRApp (kf, [ IRVar _; _ ], _) ->
                             (match resolveE kf with Some f -> not f.IsOmpParallel && foldKernelOk kf f | None -> false)
                         | _ -> false
-                    if not combOk then Error "the accumulator nest's combine may panic or is not a pure total kernel"
-                    elif not (seedOk seed) then Error "the fold's seed may panic, write, or read a value bound or assigned after the recursion"
-                    else Ok "the rank-2 full fold: for j, acc <- op(acc, x(n, j)) right after each row (the nest's own row-major chain)"
+                    admission {
+                        do! require combOk "the accumulator nest's combine may panic or is not a pure total kernel"
+                        do! require (seedOk seed) "the fold's seed may panic, write, or read a value bound or assigned after the recursion"
+                        return "the rank-2 full fold: for j, acc <- op(acc, x(n, j)) right after each row (the nest's own row-major chain)" }
                 | _ -> Error "internal: unknown consumer"
             let verdicts = consumers |> Seq.map (fun c -> c, admit c) |> List.ofSeq
             match verdicts |> List.tryPick (fun (_, v) -> match v with Error why -> Some why | Ok _ -> None) with
@@ -874,17 +878,16 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
                     && (c.RetType :: (c.Params |> List.map _.Type))
                        |> List.forall (fun t -> irTypeExtentExprs t |> List.forall typeCarriedSimple
                                                  && irTypeExtentExprs t |> List.forall (fun e -> match e with IRLit _ | IRVar _ | IRParam _ | IRBinOp _ | IRUnaryOp _ -> true | _ -> false)))
-            if writes chainMasked then
-                decline "the recursion may write storage other than its own row stores (an earlier row through a view, an alias or a `mut` parameter, or storage a row view could escape into)"
-            elif not (typesQuiet [ chain ]) then
-                decline "an expression a type carries in the recursion (or in a function it calls) computes (a call or an array form): its effects are not audited"
-            elif consumers.Count > 0 && not (typesQuiet (interval @ (consumers |> Seq.map snd |> List.ofSeq))) then
-                decline "an expression a type carries between the recursion and its last fold (or in a kernel it calls) computes: its effects are not audited"
-            elif consumers.Count > 0 && writes block then
-                decline "the recursion (the producer) may write storage outside its own buffer (the folds would move across it)"
-            elif consumers.Count > 0 && (interval |> List.exists writes) then
-                decline "a statement between the recursion and its last fold may write (the folds would move across it)"
-            elif not (recFoldRingEnabled ()) then
+            match admission {
+                      do! require (not (writes chainMasked)) "the recursion may write storage other than its own row stores (an earlier row through a view, an alias or a `mut` parameter, or storage a row view could escape into)"
+                      do! require (typesQuiet [ chain ]) "an expression a type carries in the recursion (or in a function it calls) computes (a call or an array form): its effects are not audited"
+                      do! require (not (consumers.Count > 0 && not (typesQuiet (interval @ (consumers |> Seq.map snd |> List.ofSeq))))) "an expression a type carries between the recursion and its last fold (or in a kernel it calls) computes: its effects are not audited"
+                      do! require (not (consumers.Count > 0 && writes block)) "the recursion (the producer) may write storage outside its own buffer (the folds would move across it)"
+                      do! require (not (consumers.Count > 0 && (interval |> List.exists writes))) "a statement between the recursion and its last fold may write (the folds would move across it)" } with
+            | Error why -> decline why
+            | Ok () ->
+            // the opt-in gate: an admitted ring is recorded with its own evidence
+            if not (recFoldRingEnabled ()) then
                 Some (Error recFoldOptInDecline, evidenceBase @ [ "admitted: by default the trajectory would ring and its folds ride the sweep" ])
             else
             // ---- the rewrite

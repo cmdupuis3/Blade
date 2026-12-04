@@ -58,7 +58,7 @@ open Blade.OptimizeHotRow
 // Gate: BLADE_FUSION (the same escape hatch as the chain fusion it extends;
 // `blade test opt-diff` compares the two).
 let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: IRCallable list) : IRModule =
-    if not (Blade.Toolchain.envFlag "BLADE_FUSION" true) then modul else
+    if not (Blade.Toolchain.envFlag Blade.Knobs.fusion true) then modul else
     let callables = System.Collections.Generic.Dictionary<IRId, IRCallable>()
     for f in programFuncs do callables.[f.Id] <- f
     for f in modul.Functions do callables.[f.Id] <- f
@@ -358,12 +358,13 @@ let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: 
                          | _ -> false)
                      | _ -> false)
                 | _ -> false
-            if not fresh then Error "the state's seed is not the desugar's private copy (the identity map over the seed, computed)"
-            elif not (rowOfExtent m rowT) then Error "the folded slices are not dense rank-1 rows of the state's static extent (v1: a dense rank-2 operand)"
-            elif not (rowOfExtent m retT) then Error "the kernel's result is not a dense rank-1 row of the state's extent"
-            elif (match Map.tryFind g scope with Some v -> mentions accId v | None -> false) then
-                Error "the folded array may alias the state"
-            else
+            match admission {
+                      do! require fresh "the state's seed is not the desugar's private copy (the identity map over the seed, computed)"
+                      do! require (rowOfExtent m rowT) "the folded slices are not dense rank-1 rows of the state's static extent (v1: a dense rank-2 operand)"
+                      do! require (rowOfExtent m retT) "the kernel's result is not a dense rank-1 row of the state's extent"
+                      do! require (not (match Map.tryFind g scope with Some v -> mentions accId v | None -> false)) "the folded array may alias the state" } with
+            | Error why -> Error why
+            | Ok () ->
             let kId = builder.FreshId ()
             let rvId = builder.FreshId ()
             let kVar = IRVar (kId, IRTScalar ETInt64)
@@ -479,26 +480,22 @@ let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: 
                         match Map.tryFind bufId scope with
                         | Some (IRUninit _ | IRCompute _ | IRArrayLit _) -> true
                         | _ -> false
-                    if not (match idxs with [ i0; _ ] -> isN i0 | _ -> false) then
-                        Error "the store is not `BUF[n][k]` with n the enclosing time loop's variable (v1: rank-2 trajectories)"
-                    elif not fresh then Error "the trajectory is not a fresh buffer of this body (a parameter, a module binding, or an alias)"
-                    elif not (rowReads |> Seq.forall (fun r -> match r with [ r0 ] -> earlierRow r0 | _ -> false)) then
-                        Error "a trajectory read is not a row this worker wrote earlier (`prefix(n - c)` with a literal 1 <= c <= the loop's start) or a seed row written before the loop"
-                    elif not bodyUseOk then
-                        Error "the time loop reads or writes the trajectory other than storing its own row and reading earlier rows"
-                    elif sawRepro then Error "a spliced kernel or callee is `where repro` (its demand does not survive the splice)"
-                    elif writes slice then Error "the step may write storage outside its own row"
-                    // The buffer is this body's own fresh storage: judged
-                    // with it bound locally (the row-fold pass's `writes
-                    // block`), so only writes OUTSIDE it count.
-                    elif writes (IRLet (bufId, IRUninit bufT, loopBody)) then
-                        Error "a statement of the time loop may write storage outside the trajectory"
-                    elif not (RecStepTable.record
-                                { CellLoopVar = kId; StepVar = nId; StepLo = lo; BufferId = bufId; Cells = ext
-                                  Subject = subjectName; KernelName = kernelName k
-                                  Fold = ref None; ChunkBounds = ref None; Decided = ref false }) then
-                        Error "the time loop already carries a threaded step (one requesting slice per recursion)"
-                    else Ok ()
+                    admission {
+                        do! require (match idxs with [ i0; _ ] -> isN i0 | _ -> false) "the store is not `BUF[n][k]` with n the enclosing time loop's variable (v1: rank-2 trajectories)"
+                        do! require fresh "the trajectory is not a fresh buffer of this body (a parameter, a module binding, or an alias)"
+                        do! require (rowReads |> Seq.forall (fun r -> match r with [ r0 ] -> earlierRow r0 | _ -> false)) "a trajectory read is not a row this worker wrote earlier (`prefix(n - c)` with a literal 1 <= c <= the loop's start) or a seed row written before the loop"
+                        do! require bodyUseOk "the time loop reads or writes the trajectory other than storing its own row and reading earlier rows"
+                        do! require (not sawRepro) "a spliced kernel or callee is `where repro` (its demand does not survive the splice)"
+                        do! require (not (writes slice)) "the step may write storage outside its own row"
+                        // The buffer is this body's own fresh storage: judged
+                        // with it bound locally (the row-fold pass's `writes
+                        // block`), so only writes OUTSIDE it count.
+                        do! require (not (writes (IRLet (bufId, IRUninit bufT, loopBody)))) "a statement of the time loop may write storage outside the trajectory"
+                        // (last: recording the entry is the admission's one effect)
+                        do! require (RecStepTable.record
+                                         { CellLoopVar = kId; StepVar = nId; StepLo = lo; BufferId = bufId; Cells = ext
+                                           Subject = subjectName; KernelName = kernelName k
+                                           Fold = ref None; ChunkBounds = ref None; Decided = ref false }) "the time loop already carries a threaded step (one requesting slice per recursion)" }
             let expanded =
                 match expand ext kVar outsideOk prelude slice with
                 | Ok (atom, Some k, sawRepro) ->
@@ -629,7 +626,7 @@ let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: 
 //     of its first let): nothing observes the buffer after the recursion.
 // Gate: BLADE_FUSION. Plan rule `row-fold-fusion`.
 let fuseRowFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: IRCallable list) : IRModule =
-    if not (Blade.Toolchain.envFlag "BLADE_FUSION" true) then modul else
+    if not (Blade.Toolchain.envFlag Blade.Knobs.fusion true) then modul else
     let writes = scheduleMayWriteIn programFuncs modul
     let callables = System.Collections.Generic.Dictionary<IRId, IRCallable>()
     for f in programFuncs do callables.[f.Id] <- f
@@ -779,11 +776,13 @@ let fuseRowFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: IRC
                         | IRLet (_, _, b) -> unitTail b
                         | IRLit IRLitUnit -> true
                         | _ -> false
-                    if leading <> Some hi then Some (Error "the recursion loop does not end at the buffer's leading extent")
-                    elif not (lo = 0L || lo = 1L) then Some (Error "the recursion loop starts past row 1")
-                    elif info.KernelOutputRank <> 0 || info.HasReynolds || info.IsCoIteration then
-                        Some (Error "the fold's map is not a plain per-row map")
-                    elif not (match info.OutputType with ArrayElem at -> at.IndexTypes.Length = 1 | _ -> false) then Some (Error "the fold does not reduce the rows to one scalar") else
+                    match admission {
+                              do! require (not (leading <> Some hi)) "the recursion loop does not end at the buffer's leading extent"
+                              do! require (lo = 0L || lo = 1L) "the recursion loop starts past row 1"
+                              do! require (not (info.KernelOutputRank <> 0 || info.HasReynolds || info.IsCoIteration)) "the fold's map is not a plain per-row map"
+                              do! require (match info.OutputType with ArrayElem at -> at.IndexTypes.Length = 1 | _ -> false) "the fold does not reduce the rows to one scalar" } with
+                    | Error why -> Some (Error why)
+                    | Ok () ->
                     // The step's row is written by ONE slice-write-fused
                     // cell loop whose last statement stores a scalar local
                     // into BUF[n][k] (B2r's and E-G5's shape).
@@ -833,18 +832,20 @@ let fuseRowFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: IRC
                     | Some k, Some f when plainScalarKernel 1 k && outerKernelOk f ->
                         let preOk = pre |> List.forall (fun (_, s) -> bufferUseOk bufId isZero s && callsRepeatable s)
                         let seedWrites = pre |> List.exists (fun (_, s) -> mentions bufId s)
-                        if not (bufferUseOk bufId isN body && callsRepeatable body && unitTail body) then
-                            Some (Error "a step writes a row other than its own, calls something that is not repeatable, or may stop early")
-                        // G41: the fold moves INTO the recursion, between its
-                        // steps -- all five parties through the shared write
-                        // predicate (the recursion's own buffer is local to it).
-                        elif writes block then Some (Error "the recursion (the producer) may write storage outside its own buffer")
-                        elif writes (IRApplyCombinator info) then Some (Error "the row kernel may write")
-                        elif writes foldK then Some (Error "the fold kernel may write")
-                        elif writes init then Some (Error "the fold's seed may write")
-                        elif not preOk then Some (Error "a statement before the recursion writes a row other than the seed row")
-                        elif lo = 1L && not seedWrites then Some (Error "no seed statement writes row 0")
-                        elif lo = 0L && seedWrites then Some (Error "a statement before a seedless recursion writes the buffer") else
+                        match admission {
+                                  do! require (bufferUseOk bufId isN body && callsRepeatable body && unitTail body) "a step writes a row other than its own, calls something that is not repeatable, or may stop early"
+                                  // G41: the fold moves INTO the recursion, between its
+                                  // steps -- all five parties through the shared write
+                                  // predicate (the recursion's own buffer is local to it).
+                                  do! require (not (writes block)) "the recursion (the producer) may write storage outside its own buffer"
+                                  do! require (not (writes (IRApplyCombinator info))) "the row kernel may write"
+                                  do! require (not (writes foldK)) "the fold kernel may write"
+                                  do! require (not (writes init)) "the fold's seed may write"
+                                  do! require preOk "a statement before the recursion writes a row other than the seed row"
+                                  do! require (not (lo = 1L && not seedWrites)) "no seed statement writes row 0"
+                                  do! require (not (lo = 0L && seedWrites)) "a statement before a seedless recursion writes the buffer" } with
+                        | Error why -> Some (Error why)
+                        | Ok () ->
                         let accId = builder.FreshId ()
                         let accT = f.RetType
                         // The step variable as the body uses it (a named

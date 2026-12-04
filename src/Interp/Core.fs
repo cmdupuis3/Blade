@@ -457,6 +457,7 @@ let private shouldDeferBindingIn (inner: Set<IRId>) (env: Env) (ty: IRType) (val
     // computeDeferredIds agree) -- its operands are arrays, never scalars.
     | IRFallback _ -> true
     | IRGuard (_, body) ->
+        // WALKER: spine -- follows a nested `guard` chain to its leaf body; default isDeferredOperand(leaf) = "the leaf's own deferral", safe because shouldDeferBindingIn then mirrors CodeGen computeDeferredIds' guard arm
         let rec leafIsDeferred e =
             match e with
             | IRGuard (_, inner) -> leafIsDeferred inner
@@ -602,6 +603,7 @@ let deferredStaticExtent (v: Value) (arrExpr: IRExpr) (dim: int) : int64 option 
 /// Evaluate an IR expression to a runtime value. One step charged per entry;
 /// exceeding the step budget raises a loud panic (there is no matching C++
 /// output -- a runaway is a diagnostic, not a value).
+// WALKER: evaluator -- interprets every IR node; default raises InterpUnsupported(nodeName) = "not interpreted", safe because test interp / REPL then skip (M0 parity) or fall back to the compiled lane
 let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     // TAILCALLS-OFF: grows with the depth of nested expressions and of the program's own recursion; the stack
     // guard answers with the run-time panic BL8017 (the PROGRAM ran out of stack), never a dead process.
@@ -981,6 +983,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     | IRGuard (cond, body) ->
         // Defer iff the guard's LEAF body is a computation -- genGuardBinding's
         // leafIsComputation recursion (CodeGen.fs:9019, nested guards peel).
+        // WALKER: spine -- follows a nested `guard` chain to its leaf body; default isDeferredOperand(leaf) = "the leaf's own deferral", safe because evalExpr's IRGuard arm then mirrors genGuardBinding.leafIsComputation (same list)
         let rec leafIsComp e =
             match e with
             | IRGuard (_, inner) -> leafIsComp inner
@@ -1733,6 +1736,7 @@ let private checkArrayLitRowExtents (varName: string) (elements: IRExpr list) (a
                 (match ix.Extent with IRLit (IRLitInt n) -> Some n | _ -> None))
     let rank = declaredDims.Length
     let formatPath (path: int list) = path |> List.map (sprintf "[%d]") |> String.concat ""
+    // WALKER: evaluator -- walks only IRArrayLit nesting (codegen walkLeaves twin); default () = "full-rank scalar leaf, no row to guard", safe because checkArrayLitRowExtents guards every shorter-path computed row above
     let rec walk (path: int list) (e: IRExpr) : unit =
         match e with
         | IRArrayLit (children, _) ->

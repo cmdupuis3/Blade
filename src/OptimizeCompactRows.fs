@@ -119,6 +119,16 @@ module CompactRowTable =
 /// binding's value (pairkernel's `let (checksum, ..) = { let kmat ..; let ss .. }`).
 /// Records into `CompactRowTable` and the decision collector
 /// (`compact-row-classes`, its declines; the emitter records the outcome).
+// ---- the compact-row admission, the named checks (cleanup K9) ----------------
+// The interval's first two checks are the hot-row plan's
+// (Blade.OptimizeHotRow.hrNotLifetimeBoundary, hrNotReadingProducer).
+
+/// The statement `iName` between the producer and the fold writes nothing.
+let private crNoWriteBetween (mayWrite: bool) (iName: string) : Result<unit, string> =
+    if mayWrite then
+        Error $"`{iName}` may write (an assignment, a mutating call or a provider write -- its side-table payload included) between the producer and the fold"
+    else Ok ()
+
 let planCompactRowClasses (programFuncs: IRCallable list) (modul: IRModule) : unit =
     let funcs = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let facts = cseFactsOf funcs
@@ -187,33 +197,29 @@ let planCompactRowClasses (programFuncs: IRCallable list) (modul: IRModule) : un
                             between |> List.tryPick (fun (iId, iName, iVal0) ->
                                 // the statement's complete payload (W1-4 review finding 7)
                                 let iVal = payloadOf iId iVal0
-                                if lifetimeBarrier iVal then Some $"`{iName}` is an inline lifetime boundary between the producer and the fold"
-                                elif readsTransitively pId iVal then Some $"`{iName}` reads `{pName}` between the producer and the fold"
-                                elif (facts iVal).MayWrite || writes iVal || providerEffect iId then Some $"`{iName}` may write (an assignment, a mutating call or a provider write -- its side-table payload included) between the producer and the fold"
-                                else None)
+                                admission {
+                                    do! Blade.OptimizeHotRow.hrNotLifetimeBoundary (lifetimeBarrier iVal) iName
+                                    do! Blade.OptimizeHotRow.hrNotReadingProducer (readsTransitively pId iVal) iName pName
+                                    do! crNoWriteBetween ((facts iVal).MayWrite || writes iVal || providerEffect iId) iName }
+                                |> declineOf)
                         let (_, _, cVal) = arr.[ci]
-                        if hasReynolds then declined "a Reynolds kernel (v1 schedules the plain compact nest only)"
-                        // The consumer's OWN evaluation (its outer seed, the
-                        // walk) runs after the producer's rows are summed: a
-                        // write there could change the cells first.
-                        elif (facts cVal).MayWrite then
-                            declined "the fold itself may write (its seed or walk calls something that assigns or mutates), so the producer's rows could change before the fold reads them"
-                        // G41 (Codex finding 16): the class partials run behind
-                        // each packed row, so a PRODUCER that writes (a scalar
-                        // the walk body reads, say) would change what later
-                        // rows' partials see. Conservative: any producer write.
-                        elif (facts pinfo.Kernel).MayWrite || writes (IRApplyCombinator pinfo) then
-                            declined "the producer's kernel may write: the class partials would run between its rows and read across its later writes"
-                        elif writes comp then
-                            declined "the walk (consumer) kernel may write"
-                        elif writes k then
-                            declined "the outer fold kernel may write"
-                        elif writes seed then
-                            declined "the fold's seed may write"
-                        else
-                        match offending with
-                        | Some why -> declined why
-                        | None ->
+                        match admission {
+                                  do! require (not hasReynolds) "a Reynolds kernel (v1 schedules the plain compact nest only)"
+                                  // The consumer's OWN evaluation (its outer seed, the
+                                  // walk) runs after the producer's rows are summed: a
+                                  // write there could change the cells first.
+                                  do! require (not (facts cVal).MayWrite) "the fold itself may write (its seed or walk calls something that assigns or mutates), so the producer's rows could change before the fold reads them"
+                                  // G41 (Codex finding 16): the class partials run behind
+                                  // each packed row, so a PRODUCER that writes (a scalar
+                                  // the walk body reads, say) would change what later
+                                  // rows' partials see. Conservative: any producer write.
+                                  do! require (not ((facts pinfo.Kernel).MayWrite || writes (IRApplyCombinator pinfo))) "the producer's kernel may write: the class partials would run between its rows and read across its later writes"
+                                  do! require (not (writes comp)) "the walk (consumer) kernel may write"
+                                  do! require (not (writes k)) "the outer fold kernel may write"
+                                  do! require (not (writes seed)) "the fold's seed may write"
+                                  do! noProblem offending } with
+                        | Error why -> declined why
+                        | Ok () ->
                             let evidence =
                                 [ $"`{cName}` = {what}: each packed row's class partials (diagonal / off-diagonal; strict: the orbit class, and its mirror for a kernel of unknown parity) are computed from zero right after the row is stored, into rank-1 arrays; the consumer sums each in ascending row order and applies the orbit plan's addition-only combine"
                                   "licensed regrouping (taken only where the orbit-class fold is: every level a licensed builtin `+`, not under BLADE_FP_REPRO=1); bits independent of team size" ]

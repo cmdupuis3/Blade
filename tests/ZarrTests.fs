@@ -864,6 +864,14 @@ let runZarrTests () =
     check "genWriteVar: binary chunk write from the flat buffer"
         (wCode.Contains "A_flat" && wCode.Contains "sizeof(double) * 35") ""
     check "genWriteVar: loud on stream failure" (wCode.Contains "Zarr error" && wCode.Contains "std::exit(1)") ""
+    // K17: a write this provider does not support is a USER limit (BL7001); it
+    // used to escape as a bare failwith, printed as an internal compiler error.
+    (let dynType = { wArrType with IndexTypes = [ { f64Idx (IRBuilder()) 5L with Extent = IRParam ("n", 0, IRTNat None) } ] }
+     let outcome =
+         try CppZarr.genWriteVar "out_store" "A" "A" dynType [ "x" ] |> ignore; "<no exception>"
+         with Blade.Diagnostics.BladeDiagnosticException d -> $"{d.Code} {d.Message}"
+     check "genWriteVar: a run-time extent is a user limit, BL7001 (K17)"
+         (outcome.StartsWith "BL7001 Zarr write of 'A' requires literal extents") outcome)
     // genReadVar needs real store metadata: reuse the v2 fixture from section 6.
     (let root = Path.Combine(scratch, "store_v2")
      let rCode = CppZarr.genReadVar root "A" "A" wArrType |> String.concat "\n"
@@ -1429,7 +1437,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                     let ledger = Blade.CodeGenLoopNest.mainAllocLedgerCell().Value
                     let owns (n: string) =
                         match Map.tryFind n ledger with
-                        | Some (Blade.CodeGenLoopNest.RawArrayData (m, Some ex, _)) -> m = n && ex = n + "_extents"
+                        | Some (Blade.CodeGenState.RawArrayData (m, Some ex, _)) -> m = n && ex = n + "_extents"
                         | _ -> false
                     if sga && not (cppCode.Contains "stream-group-aggregate v1: `g` is not stored") then Error "the state form did not apply"
                     elif sga && not (owns "sums" && owns "fps" && owns "psums") then

@@ -2144,7 +2144,7 @@ let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<
     // such a difference reaches a check that can fail (a subscript, an
     // integer division), so the replay could panic where the run did not.
     let contractFast =
-        not (System.String.Equals(System.Environment.GetEnvironmentVariable "BLADE_FP_CONTRACT", "off", System.StringComparison.OrdinalIgnoreCase))
+        Blade.Knobs.fpContracting ()
     let stepCasts =
         (rhs :: (lets |> List.choose (function NLet (_, _, x) -> Some x | _ -> None)))
         |> List.exists (fun x -> let vs = allVarsDeep x in vs.Contains "Int64" || vs.Contains "Int32")

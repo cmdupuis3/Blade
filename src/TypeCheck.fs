@@ -773,7 +773,7 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
             match mods |> List.tryFind importsMe with
             | Some m -> Some $"""module `{String.concat "." m.Name}` imports this module (its writes are not judged here)"""
             | None -> None
-     env.StoredAliasNeverWritten.Value <- storedAliasWriteProof modul.Decls modul.Imports importedElsewhere)
+     env.Shared.StoredAliasNeverWritten.Value <- storedAliasWriteProof modul.Decls modul.Imports importedElsewhere)
     // MODULE-scope ring (rec-window, P3 print replay): a module-level `let
     // rec` read by another module is observed beyond this module's tail scan.
     let ringImportedElsewhere =
@@ -859,21 +859,21 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
             match locDecl.Value with
             | DeclFunction funcDecl when funcDecl.IsStatic ->
                 let paramTypes = funcDecl.Params |> List.map (fun p ->
-                    match p.Type with Some t -> lowerTypeExpr e t | None -> e.Subst.Fresh())
+                    match p.Type with Some t -> lowerTypeExpr e t | None -> e.Shared.Subst.Fresh())
                 let retType = match funcDecl.ReturnType with
                               | Some t -> lowerTypeExpr e t
-                              | None -> e.Subst.Fresh()
+                              | None -> e.Shared.Subst.Fresh()
                 let funcType = mkFuncArrow paramTypes retType
-                let funcVarId = e.Builder.FreshId()
-                e.DeclaredFuncIds.Add funcVarId |> ignore
+                let funcVarId = e.Shared.Builder.FreshId()
+                e.Shared.DeclaredFuncIds.Add funcVarId |> ignore
                 let e' = bindVarSimple funcDecl.Name funcVarId funcType e
                 // Stash the AST so lowerIndexTypeList can inline the body when
                 // this function appears in an eta-reduced DepIdx position.
                 { e' with StaticFunctions = Map.add funcDecl.Name funcDecl e'.StaticFunctions }
             | DeclStatic binding ->
                 let name = match binding.Pattern.Kind with PatternKind.PatVar n -> n | _ -> "_"
-                let varId = e.Builder.FreshId()
-                bindVarSimple name varId (e.Subst.Fresh()) e
+                let varId = e.Shared.Builder.FreshId()
+                bindVarSimple name varId (e.Shared.Subst.Fresh()) e
             | _ -> e) env
     
     let mutable currentEnv = preEnv
@@ -1042,8 +1042,8 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
                 | DeclFunction f -> [f.Name]
                 | _ -> []
             for n in recoveryNames do
-                let varId = currentEnv.Builder.FreshId()
-                currentEnv <- bindVarSimple n varId (currentEnv.Subst.Fresh()) currentEnv
+                let varId = currentEnv.Shared.Builder.FreshId()
+                currentEnv <- bindVarSimple n varId (currentEnv.Shared.Subst.Fresh()) currentEnv
 
     // ARROW APPLICATIONS still pending (TypeEnv.ArrowApplication): a head bound
     // since (a kernel's row, a later call's argument) types its application
@@ -1084,7 +1084,7 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
             let rec settle (roots: TypedExpr list) (fuel: int) =
                 found.AddRange (retargetArrowCalls currentEnv roots)
                 let fresh =
-                    currentEnv.ArrowVariantDecls
+                    currentEnv.Shared.ArrowVariantDecls
                     |> Seq.choose (fun (_, d) ->
                         match d with
                         | TDeclFunction f when walked.Add f.FuncId -> Some f.Body
@@ -1094,7 +1094,7 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
             // Every instance made so far is walked from the module's
             // declarations or below; one made by the walk is walked in turn.
             let preexisting =
-                currentEnv.ArrowVariantDecls
+                currentEnv.Shared.ArrowVariantDecls
                 |> Seq.choose (fun (_, d) ->
                     match d with
                     | TDeclFunction f when walked.Add f.FuncId -> Some f.Body
@@ -1104,8 +1104,8 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
             for (span, err) in found do
                 resetCurrentStmtSpan ()
                 errors <- locateError span currentEnv err :: errors
-        let variants = List.ofSeq currentEnv.ArrowVariantDecls
-        currentEnv.ArrowVariantDecls.Clear()
+        let variants = List.ofSeq currentEnv.Shared.ArrowVariantDecls
+        currentEnv.Shared.ArrowVariantDecls.Clear()
         if variants.IsEmpty then ordered
         else
             let ofOrigin (fid: IRId) = variants |> List.filter (fun (o, _) -> o = fid) |> List.map snd
@@ -1133,17 +1133,17 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
         let saved = subscriptGuardCtx.Value
         let rangeFedSet, rangeFedBounds = rangeFedLambdaParamsWithBounds typedModule
         subscriptGuardCtx.Value <-
-            Some { FreshId = (fun () -> currentEnv.Builder.FreshId())
+            Some { FreshId = (fun () -> currentEnv.Shared.Builder.FreshId())
                    Positions = System.Collections.Generic.HashSet<IRId>()
                    DataVars = System.Collections.Generic.HashSet<IRId>()
                    EnumKeyErrors = enumKeyErrorSink
                    RangeFedParams = rangeFedSet
                    RangeFedBounds = rangeFedBounds
                    CoordVars = System.Collections.Generic.HashSet<IRId>()
-                   Retargets = currentEnv.ArrowRetargets
-                   Subscripts = currentEnv.ArrowSubscripts
+                   Retargets = currentEnv.Shared.ArrowRetargets
+                   Subscripts = currentEnv.Shared.ArrowSubscripts
                    GroupOuter = fun id ->
-                       match currentEnv.GroupOuters.TryGetValue id with
+                       match currentEnv.Shared.GroupOuters.TryGetValue id with
                        | true, gk -> Some gk
                        | _ -> None
                    EnumLabels = fun tag ->
@@ -1167,13 +1167,13 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
                             | IRParam (name, _, _) when name <> "?" ->
                                 (match lookupVar name currentEnv with
                                  | Some vi ->
-                                     (match currentEnv.Subst.Resolve vi.Type |> IR.stripUnits with
+                                     (match currentEnv.Shared.Subst.Resolve vi.Type |> IR.stripUnits with
                                       | IRTScalar (ETInt64 | ETInt32) as t -> Some (name, vi.VarId, t)
                                       | _ -> None)
                                  | None -> None)
                             | _ -> None)
                        | _ -> None }
-        try zonkModule currentEnv.Subst typedModule
+        try zonkModule currentEnv.Shared.Subst typedModule
         finally subscriptGuardCtx.Value <- saved
     // Late direct-application rank check, on the zonked tree -- see
     // collectAppRankErrors. Suppressed when the module already has errors:
@@ -1183,7 +1183,7 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
     let rankErrors =
         if List.isEmpty errors && List.isEmpty staticAssertErrors then
             zonked.Decls |> List.collect declExprs
-                         |> List.collect (collectAppRankErrors currentEnv.Subst)
+                         |> List.collect (collectAppRankErrors currentEnv.Shared.Subst)
         else []
     // Tree-slot laundering and same-rank tree-shape mismatch at direct
     // applications -- the safety half of P5's open signature door, sharing this
@@ -1194,7 +1194,7 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
     let treeArgErrors =
         if List.isEmpty errors && List.isEmpty staticAssertErrors then
             zonked.Decls |> List.collect declExprs
-                         |> List.collect (collectAppTreeErrors currentEnv.Subst)
+                         |> List.collect (collectAppTreeErrors currentEnv.Shared.Subst)
         else []
     // The subscript judgment's post-zonk half (collectSubscriptErrors): the
     // class and nominal rules over every subscript and every index-typed
@@ -1240,37 +1240,37 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
         else []
     let writeErrors =
         zonked.Decls |> List.collect declWriteRoots
-                     |> List.collect (fun (nested, e) -> collectMisplacedProviderWrites currentEnv.Subst nested e)
+                     |> List.collect (fun (nested, e) -> collectMisplacedProviderWrites currentEnv.Shared.Subst nested e)
     // group_keys escapes: structural like the write sweep (IRTGroupKeys is
     // minted in exactly one place and never inferred), so it runs even when
     // the module already has errors.
     let groupKeysErrors =
         zonked.Decls |> List.collect declGroupKeysRoots
-                     |> List.collect (fun (pos, e) -> collectGroupKeysEscapes currentEnv.Subst pos e)
+                     |> List.collect (fun (pos, e) -> collectGroupKeysEscapes currentEnv.Shared.Subst pos e)
     // Grouped values returned out of a callable (R7): structural on the
     // zonked types, so it runs beside the group_keys sweep. Suppressed when
     // the module already has errors (an unresolved body type proves nothing).
     let groupedReturnErrors =
         if List.isEmpty errors && List.isEmpty groupKeysErrors then
-            zonked.Decls |> List.collect (collectGroupedReturnEscapes currentEnv.Subst)
+            zonked.Decls |> List.collect (collectGroupedReturnEscapes currentEnv.Shared.Subst)
         else []
     // Escaping closures that share a reassigned local (collectMutCaptureEscapes):
     // structural, so it runs even when the module already has errors.
     let mutCaptureErrors =
         zonked.Decls |> List.collect declMutCaptureRoots
-                     |> List.collect (fun (pos, e) -> collectMutCaptureEscapes currentEnv.Subst pos e)
+                     |> List.collect (fun (pos, e) -> collectMutCaptureEscapes currentEnv.Shared.Subst pos e)
     // R10: a NUMBER handed to a one-value callee's open parameter without
-    // binding it (an alias, a section: TypeEnv.NumericMetOpenParams) must not
+    // binding it (an alias, a section: SharedTables.NumericMetOpenParams) must not
     // see that parameter decided NON-numeric by anything later -- a Bool call,
     // a kernel unification, an `if` merging two lambdas -- or the earlier call
     // would convert its number. Judged once every unification is done, at the
     // numeric argument.
     let numericMetErrors =
         if List.isEmpty errors && List.isEmpty staticAssertErrors && List.isEmpty mixErrors then
-            currentEnv.NumericMetOpenParams
+            currentEnv.Shared.NumericMetOpenParams
             |> Seq.choose (fun kv ->
                 let what =
-                    match currentEnv.Subst.Resolve (IRTInfer kv.Key) |> IR.stripUnits with
+                    match currentEnv.Shared.Subst.Resolve (IRTInfer kv.Key) |> IR.stripUnits with
                     | IRTScalar ETBool -> Some "Bool"
                     | IRTScalar ETString -> Some "String"
                     | IRTIdxTagged _ -> Some "index value"
@@ -1299,7 +1299,7 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
 
 /// BL2009 for a C++ GLOBAL TYPE name two origins define (deep review R1, a
 /// D11 leftover). A provider load's generated types (`<b>__vars`, `<b>__dims`,
-/// `<b>_cols`, one alias per store axis -- env.ProviderEmittedTypes) keep
+/// `<b>_cols`, one alias per store axis -- env.Shared.ProviderEmittedTypes) keep
 /// their spelling in every module; a second definition of one passed check
 /// and died in g++. Every declared TYPE is entered under the name the back
 /// end emits: a main-module or `__` declaration bare, any other module's
@@ -1353,7 +1353,7 @@ let private providerTypeClashErrors (env: TypeEnv) (program: Program) : CompileE
             | DeclType (TyDeclMutualGroup (members, _)) -> for (n, _) in members do declare n "alias:?" "mutual-group type"
             | _ -> ()
     let errors = ResizeArray<CompileError>()
-    for (n, kind, binding, modName, span) in env.ProviderEmittedTypes do
+    for (n, kind, binding, modName, span) in env.Shared.ProviderEmittedTypes do
         let site = if modName = "" then "in the main module" else $"in module '{modName}'"
         let shown = if kind = "struct" then "struct" elif kind = "type" then "type" else "type alias"
         match seen.TryGetValue n with
@@ -1365,7 +1365,6 @@ let private providerTypeClashErrors (env: TypeEnv) (program: Program) : CompileE
     List.ofSeq errors
 
 let checkProgram (program: Program) : TypedProgram * IRBuilder * CompileError list * string list =
-    resetInferSideTables ()
     Blade.Types.StoredAliasIdentity.reset ()
     let env = emptyEnv ()
     let mutable modules = []
@@ -1411,13 +1410,13 @@ let checkProgram (program: Program) : TypedProgram * IRBuilder * CompileError li
         moduleExports <- Map.add moduleName export moduleExports
     allErrors <- allErrors @ crossModuleDeclErrors env program
     if List.isEmpty allErrors then allErrors <- providerTypeClashErrors env program
-    // env.Warnings is shared by reference across all envWithExports updates
+    // env.Shared.Warnings is shared by reference across all envWithExports updates
     // (mutable ResizeArray, not a Map), so all module-scope warnings
     // accumulate here.
-    let warnings = env.Warnings |> Seq.toList
+    let warnings = env.Shared.Warnings |> Seq.toList
     // G190 (c): the declared `mut` positions, for lowering's storage check
-    Blade.Types.MutParamTable.publish env.MutParamPositions
-    ({ Modules = List.rev modules }, env.Builder, allErrors, warnings)
+    Blade.Types.MutParamTable.publish env.Shared.MutParamPositions
+    ({ Modules = List.rev modules }, env.Shared.Builder, allErrors, warnings)
 
 // 13. Public Entry Point
 

@@ -70,6 +70,14 @@ open System
 open System.IO
 open System.Text
 
+// The failure channel (K17): a spec this writer cannot honour is the CALLER's
+// contract broken (a test building a fixture), an internal failure.
+let private internalError (message: string) : 'a = Blade.Failure.internalError "icechunk fixture writer" message
+/// A list as [a, b], for messages.
+let private seqText (xs: 'a list) : string = "[" + (xs |> List.map string |> String.concat ", ") + "]"
+/// Names as ['a', 'b'], for messages.
+let private namesText (xs: string list) : string = "[" + (xs |> List.map (fun n -> $"'{n}'") |> String.concat ", ") + "]"
+
 // ---------------------------------------------------------------------------
 // The metadata file header (39 bytes)
 // ---------------------------------------------------------------------------
@@ -105,8 +113,7 @@ let compZstd = 1uy
 let makeHeader (implementation: string) (specByte: byte) (fileType: byte) (compression: byte) : byte[] =
     let implBytes = Encoding.UTF8.GetBytes implementation
     if implBytes.Length > implNameSize then
-        failwithf "IcechunkWrite: implementation name '%s' is %d UTF-8 bytes, but the header field is %d"
-                  implementation implBytes.Length implNameSize
+        internalError $"IcechunkWrite: implementation name '{implementation}' is {implBytes.Length} UTF-8 bytes, but the header field is {implNameSize}"
     let implField = Array.create implNameSize 0x20uy
     Array.blit implBytes 0 implField 0 implBytes.Length
     Array.concat [ magicBytes; implField; [| specByte; fileType; compression |] ]
@@ -613,7 +620,7 @@ let private planChunks (spec: RepoSpec) (a: ArraySpec) : ChunkPlan =
                 else
                     match Map.tryFind (key c) packedTable with
                     | Some (id, off, len) -> RefNative (id, off, len)
-                    | None -> failwithf "IcechunkWrite '%s': chunk %A was neither placed nor absent" a.Name c
+                    | None -> internalError $"IcechunkWrite '{a.Name}': chunk {seqText c} was neither placed nor absent"
             (c, p))
     { Placements = placements; Files = chunkFiles }
 
@@ -663,16 +670,15 @@ type private PendingManifest = {
 
 let private validateArray (a: ArraySpec) =
     if a.Shape.Length <> a.Chunks.Length then
-        failwithf "IcechunkWrite '%s': shape rank %d != chunk rank %d" a.Name a.Shape.Length a.Chunks.Length
+        internalError $"IcechunkWrite '{a.Name}': shape rank {a.Shape.Length} != chunk rank {a.Chunks.Length}"
     if a.Chunks |> List.exists (fun c -> c <= 0L) then
-        failwithf "IcechunkWrite '%s': non-positive chunk extent %A" a.Name a.Chunks
+        internalError $"IcechunkWrite '{a.Name}': non-positive chunk extent {seqText a.Chunks}"
     let expected = a.Shape |> List.fold (*) 1L
     if int64 (dataLength a.Data) <> expected then
-        failwithf "IcechunkWrite '%s': Data has %d cells but shape %A needs %d"
-                  a.Name (dataLength a.Data) a.Shape expected
+        internalError $"IcechunkWrite '{a.Name}': Data has {dataLength a.Data} cells but shape {seqText a.Shape} needs {expected}"
     match a.DimNames with
     | Some ds when ds.Length <> a.Shape.Length ->
-        failwithf "IcechunkWrite '%s': %d dimension names for a rank-%d array" a.Name ds.Length a.Shape.Length
+        internalError $"IcechunkWrite '{a.Name}': {ds.Length} dimension names for a rank-{a.Shape.Length} array"
     | _ -> ()
 
 /// Plan one array's manifests: one, or two when `SplitManifests` asks and the
@@ -908,8 +914,7 @@ let snapshotIdBytes (spec: RepoSpec) (snapshotName: string) : byte[] =
     match spec.Snapshots |> List.tryFind (fun s -> s.Name = snapshotName) with
     | Some s -> idOfPlan spec (planSnapshot spec s)
     | None ->
-        failwithf "IcechunkWrite: no snapshot named '%s' in this spec (have: %A)"
-                  snapshotName (spec.Snapshots |> List.map (_.Name))
+        internalError $"IcechunkWrite: no snapshot named '{snapshotName}' in this spec (have: {namesText (spec.Snapshots |> List.map (_.Name))})"
 
 /// The base32 spelling of `snapshotIdBytes` (20 characters) -- the
 /// `snapshots/` file name, and the string a `@snapshot:<id>` key carries.
@@ -929,16 +934,15 @@ let writeRepo (root: string) (spec: RepoSpec) : unit =
     // --- validate the spec before touching the disk -------------------------
     let snapNames = spec.Snapshots |> List.map (_.Name)
     if (snapNames |> List.distinct |> List.length) <> snapNames.Length then
-        failwithf "IcechunkWrite: duplicate snapshot names in %A" snapNames
+        internalError $"IcechunkWrite: duplicate snapshot names in {namesText snapNames}"
     for (kind, refs) in [ ("branch", spec.Branches); ("tag", spec.Tags) ] do
         for (refName, target) in refs do
             if not (List.contains target snapNames) then
-                failwithf "IcechunkWrite: %s '%s' points at snapshot '%s', which the spec does not define (have: %A)"
-                          kind refName target snapNames
+                internalError $"IcechunkWrite: {kind} '{refName}' points at snapshot '{target}', which the spec does not define (have: {namesText snapNames})"
     for s in spec.Snapshots do
         let names = s.Arrays |> List.map (_.Name)
         if (names |> List.distinct |> List.length) <> names.Length then
-            failwithf "IcechunkWrite: snapshot '%s' names an array twice: %A" s.Name names
+            internalError $"IcechunkWrite: snapshot '{s.Name}' names an array twice: {namesText names}"
         for a in s.Arrays do validateArray a
 
     // --- layout -------------------------------------------------------------
@@ -974,8 +978,7 @@ let writeRepo (root: string) (spec: RepoSpec) : unit =
     // repo file claims two, which is a repo no reader can make sense of.
     let planIds = plans |> List.map (fun (_, _, id) -> base32Encode id)
     if (planIds |> List.distinct |> List.length) <> planIds.Length then
-        failwithf "IcechunkWrite: two snapshots serialize identically and so share the content-derived id (%A for %A). Snapshots are told apart by their CONTENT -- message and timestamp included -- not by their spec names."
-                  planIds (spec.Snapshots |> List.map (_.Name))
+        internalError $"IcechunkWrite: two snapshots serialize identically and so share the content-derived id ({namesText planIds} for {namesText (spec.Snapshots |> List.map (_.Name))}). Snapshots are told apart by their CONTENT -- message and timestamp included -- not by their spec names."
 
     for (_, plan, idBytes) in plans do
         // Chunk and manifest files are content-addressed: the same name always

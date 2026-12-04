@@ -1004,8 +1004,8 @@ let genCudaKernelSimplicial (mpiRange: bool) (softSplit: bool) (codeGen: LoopNes
               $"    cudaFree({(cudaDevicePtr srcName)});"
               "    cudaFree(__blade_d_out);"; "}" ]
     // Emit the __device__ binomial helper once per .cu. Idempotency is keyed on
-    // the cell's own contents (race-safe: cudaKernelDefsCell is AsyncLocal, so each
-    // program-assembly flow has its own cell, reset per program) rather than a
+    // the cell's own contents (race-safe: cudaKernelDefsCell is a field of the per-assembly emission
+    // state, so each program-assembly flow has its own, fresh per program) rather than a
     // module-level mutable, which would not reset between programs and would race
     // under the parallel test runner.
     let cell = cudaKernelDefsCell ()

@@ -38,6 +38,12 @@ open System.IO
 open Blade.IR
 open Blade.Types
 
+// The failure channel (K17): this provider's three kinds of failure (see ZarrProvider's twin).
+let private internalError (message: string) : 'a = Blade.Failure.internalError "csv provider" message
+let private fileError (path: string) (message: string) : 'a =
+    Blade.Failure.environment (Blade.Diagnostics.ResourceFile path) message
+let private unsupported (message: string) : 'a = Blade.Failure.unsupported message
+
 // Metadata model
 
 type CsvShape =
@@ -79,7 +85,7 @@ let private cellBlanksCpp =
     cellBlanks
     |> Array.map (function
         | ' ' -> " " | '\t' -> @"\t" | '\r' -> @"\r" | '\v' -> @"\v" | '\f' -> @"\f"
-        | c -> failwith $"cellBlanksCpp: no C++ escape for U+{int c:X4}")
+        | c -> internalError $"cellBlanksCpp: no C++ escape for U+{int c:X4}")
     |> String.concat ""
 
 /// Integer-literal cell that FITS Int64: optional sign, ASCII digits only,
@@ -204,7 +210,7 @@ let parseFile (path: string) : Result<CsvFile * string[][], string> =
 let loadMeta (path: string) : CsvFile =
     match parseFile path with
     | Ok (f, _) -> f
-    | Error e -> failwith $"CSV load failed: {e}"
+    | Error e -> fileError path $"CSV load failed: {e}"
 
 // Compile-time payload (static fold + interpreter dense reads)
 
@@ -230,7 +236,7 @@ let readVarData (path: string) (varName: string) : Result<Blade.ProviderRegistry
                             xs[r * cols + c] <-
                                 match tryParseIntCell dataRows.[r].[c] with
                                 | Some n -> n
-                                | None -> failwith "unreachable: an Int64 table's cells were classified by tryParseIntCell"
+                                | None -> internalError "unreachable: an Int64 table's cells were classified by tryParseIntCell"
                     Blade.ProviderRegistry.PInts xs
                 | _ ->
                     let xs = Array.zeroCreate<float> (rows * cols)
@@ -239,7 +245,7 @@ let readVarData (path: string) (varName: string) : Result<Blade.ProviderRegistry
                             xs[r * cols + c] <-
                                 match tryParseFloat dataRows.[r].[c] with
                                 | Some v -> v
-                                | None -> failwith "unreachable: cells validated numeric by parseFile"
+                                | None -> internalError "unreachable: cells validated numeric by parseFile"
                     Blade.ProviderRegistry.PFloats xs
             Ok { DimLengths = [rows; cols]; Payload = payload })
 
@@ -417,7 +423,7 @@ module CppCsv =
     /// the same closing form as CppZarr.genReadVar.
     let genReadVar (path: string) (varName: string) (cppVarName: string) (arrType: IRArrayType) : string list =
         if varName <> DataVarName then
-            failwith $"CSV codegen: variable '{varName}' not found in '{path}' (the only variable is '{DataVarName}')"
+            internalError $"CSV codegen: variable '{varName}' not found in '{path}' (the only variable is '{DataVarName}')"
         let f = loadMeta path
         let headered = match f.Shape with CsvTable _ -> true | CsvMatrix _ -> false
         let rows = int64 (match f.Shape with CsvTable (_, r) -> r | CsvMatrix (r, _) -> r)
@@ -452,17 +458,17 @@ module CppCsv =
         let p = cppPath path
         arrType.IndexTypes |> List.iter (fun ix ->
             if ix.Symmetry <> SymNone || ix.Rank <> 1 then
-                failwith $"CSV write of '{varName}': packed/compound index groups are not supported -- densify first")
+                unsupported $"CSV write of '{varName}': packed/compound index groups are not supported -- densify first")
         let litExtent (e: IRExpr) =
             match e with
             | IRLit (IRLitInt n) -> n
-            | _ -> failwith $"CSV write of '{varName}' requires literal extents"
+            | _ -> unsupported $"CSV write of '{varName}' requires literal extents"
         let extents = arrType.IndexTypes |> List.map (fun ix -> litExtent ix.Extent)
         let (rows, cols) =
             match extents with
             | [r] -> (r, 1L)
             | [r; c] -> (r, c)
-            | _ -> failwith $"CSV write of '{varName}': rank {extents.Length} is not supported (rank 1 or 2 only)"
+            | _ -> unsupported $"CSV write of '{varName}': rank {extents.Length} is not supported (rank 1 or 2 only)"
         let elemCpp = elemCppOf arrType.ElemType
         let isInt = (elemCpp = "long long" || elemCpp = "int")
         let cellExpr =

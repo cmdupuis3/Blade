@@ -216,6 +216,11 @@ Rules:
 
 - Gates are **functions read per call, never cached values**, so a harness can pin and restore
   one mid-process. Do not "optimize" a gate into a module-level `let`.
+- Every read goes through the registry: no `Environment.GetEnvironmentVariable` in `src/` outside
+  `Knobs.fs` (`PATH` and `INCLUDE` in `Build.fs` are the system's, not knobs), and
+  `Toolchain.envFlag` / `envSwitch` and `OptimizeGates.gateOn` take the registry ENTRY
+  (`Knobs.fusion`), never a name. A knob has ONE parser: two sites that read it call the same
+  reading in `Knobs.fs` (`fpContracting`, `tileCacheOn`, `word`). `blade test knobs` checks both.
 - A new knob: an entry in `src/Knobs.fs` (and in `all`), then `blade test knobs --write`
   regenerates the index; give it a row in the notes when it carries an admission rule. A knob
   that changes the EMISSION is keyed by the exe cache for free and belongs in
@@ -541,6 +546,35 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   bodies, module side tables or match patterns: an analysis that must see those says so and
   walks them (missed channels of exactly this kind are the optimizer's recurring bug class).
   A hand-written walker with a `| _ ->` default is not interchangeable with a generic one.
+  A hand-written recursive walker over `IRExpr` must hand the cases it does not list to the
+  generic descent, or carry `// WALKER: <spine|whitelist|evaluator|rule|channel> -- <reason>`
+  saying what its default answers and why that is safe (name functions, not line numbers); a
+  default that only "fails later" in a back end is not safe. The default suite checks it
+  (`tests/IRWalkerCensus.fs`); `docs/reference/ir-walkers.md` is the generated census
+  (`blade test ir-traversal --write`), with the open findings listed by name.
+- **`TypeEnv` is scoped values plus one shared object.** A `{ env with ... }` copy changes a
+  scoped field for a sub-term; every table all copies share lives in `env.Shared`
+  (`SharedTables`, built only in `emptyEnv`), so a write reads as program-wide where it is
+  written (`env.Shared.FuncWitnessBodies[k] <- v`). A new table goes there, never a new
+  record field holding a Dictionary and never a forwarding member.
+- **Per-compilation emitter state is one object per back end.** The C++ generator's cells are
+  fields of `CodeGenState.CppEmission`, built only by `newCppEmission` and installed fresh by
+  `beginEmission` at every program assembly (and at the LLVM lane's entry); the settings a
+  harness sets across programs are the `EmitModes` record. The LLVM lane's state is
+  `EmitLlvm.Ctx`, five records by lifetime (`Out`, `Mod`, `Fn` -- one frame per body --,
+  `Stmt`, `Scope`). A new cell is a field there: no module-level `AsyncLocal`, `ThreadLocal`
+  or `let mutable` in the generator files.
+- **A failure is one of three kinds** (`Diagnostics.Codes.kindOf`; raising functions in
+  `src/Failure.fs`): a user diagnostic; an INTERNAL failure (`Failure.internalError` /
+  `unreachable`: BL9001 naming its component, recorded in StackGuard's ledger so a catch-all
+  that swallows it cannot let the compile go on -- a probe that must abstain uses
+  `StackGuard.abstainOnInternal` and says why its fallback is right); an ENVIRONMENT failure
+  (`Failure.environment`: BL2011, a store or file the program names cannot be read; a
+  provider's load site stays BL2008). A limit of a back end or provider is a USER diagnostic,
+  `Failure.unsupported` (BL7001). No new bare `failwith` / `invalidOp` / `invalidArg`, and no
+  `%A` in a message or a key (`StableKey.text` prints a structural key): the Diagnostics Core
+  block holds the files not yet converted to an exact table that only shrinks. A catch-all
+  lets these through: `with ex when not (Failure.mustSurface ex) -> ...`.
 - **Error-or-continue staircases** in the type checker use the `typed { }` builder
   (`src/TypedBuilder.fs`). The hand-offs earlier rounds BOUND (`let r = f x in r`) to dodge the
   slow `tail.` helper are no longer needed for speed (tail calls are off, below).
@@ -578,7 +612,9 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   `src/Interp/Numerics.fs`, `src/EmitLlvm.fs` + `src/cpp/blade_llvm_shim.c`,
   `StaticEval.evalBinOp`).
 - **Optimizer plans** follow one template: a gate in `optimizerGates`, an admission that fails
-  closed and records the first failed condition, a `blade plan` record either way, a corpus
+  closed and records the first failed condition (an `admission { }` block of `require` /
+  `noProblem` steps and named checks, `OptimizeGates.fs`: conditions in order, one decline
+  text each), a `blade plan` record either way, a corpus
   witness, and an `opt-diff` comparison. The shared analyses (`scheduleMayWriteIn`,
   `storedArrayProof`, `aliasWriteClosure`, `IRTotality`) are the only accepted proofs of
   "nothing writes", "stored" and "cannot fail"; do not write a local approximation.

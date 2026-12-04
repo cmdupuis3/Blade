@@ -232,6 +232,107 @@ type EpilogueLegFacts = {
     IsDeferred: IRId -> bool
 }
 
+// ---- the A7c admission, the named checks (cleanup K9) -----------------------
+// A check answers Ok or Error (the decline text: the first one is the
+// verdict); producerEpilogueLegAdmission runs them party by party, each party
+// one `admission { }` block, in the order the ladders it replaces tested them.
+
+/// Party 1: the producer `pName` is a dense rank-1 literal-extent map.
+let private elProducerDenseRank1 (notDense: bool) (pName: string) : Result<unit, string> =
+    if notDense then Error $"`{pName}` is not a dense rank-1 literal-extent producer" else Ok ()
+
+/// Party 1: the producer `pName`'s kernel has no Reynolds body and no cuda/mpi strategy.
+let private elProducerKernelPlain (notPlain: bool) (pName: string) : Result<unit, string> =
+    if notPlain then Error $"`{pName}`'s kernel carries a Reynolds body or a cuda/mpi strategy" else Ok ()
+
+/// Party 1: the producer `pName` is a plain co-iteration over stored named arrays.
+let private elProducerCoIteration (notPlain: bool) (pName: string) : Result<unit, string> =
+    if notPlain then Error $"`{pName}` is not a plain co-iteration over stored named arrays" else Ok ()
+
+/// Party 1: the producer `pName` is never assigned after its binding.
+let private elProducerNotAssigned (assigned: bool) (pName: string) : Result<unit, string> =
+    if assigned then Error $"`{pName}` is assigned after its binding (its stores are not the producer's alone)" else Ok ()
+
+/// Party 1: the producer `pName`'s kernel writes nothing.
+let private elProducerNoWrite (writes: bool) (pName: string) : Result<unit, string> =
+    if writes then Error $"the producer kernel of `{pName}` may write (scheduleMayWriteIn): the legs' reads would interleave with its writes" else Ok ()
+
+/// Party 2: the leg folds one of the producer's own operands (not its output).
+let private elLegFoldsProducerOperand (opIds: IRId list) (r: EpilogueLegRegion) (l: EpilogueLegSpec) : Result<unit, string> =
+    if not (List.contains l.OperandId opIds) then
+        if l.OperandId = r.ProducerId then
+            Error $"leg {l.Name} folds the producer's OUTPUT `{r.ProducerName}` (the cell epilogue owns the output; an input leg reads one of the producer's operands)"
+        else
+            Error $"leg {l.Name} folds `{l.OperandName}`, which is not one of `{r.ProducerName}`'s operands (an input leg reads exactly the producer's operand -- not an alias, view, slice or deferred map of it)"
+    else Ok ()
+
+/// Party 2: the leg's operand is over the producer's index space and extent.
+let private elLegOverProducerAxis (axis: (int64 * IRIndexType) option) (pn: int64) (pix: IRIndexType) (r: EpilogueLegRegion) (l: EpilogueLegSpec) : Result<unit, string> =
+    match axis with
+    | Some (n, ix) when n = pn && IRTotality.sameIndex ix pix -> Ok ()
+    | _ -> Error $"leg {l.Name}'s operand `{l.OperandName}` is not over `{r.ProducerName}`'s index space and extent"
+
+/// Party 2: the leg's operand is never assigned.
+let private elLegOperandNotAssigned (assigned: bool) (l: EpilogueLegSpec) : Result<unit, string> =
+    if assigned then Error $"leg {l.Name}'s operand `{l.OperandName}` is assigned somewhere in the module" else Ok ()
+
+/// Party 2: the leg's operand is fresh storage.
+let private elLegOperandFresh (notFresh: string option) (l: EpilogueLegSpec) : Result<unit, string> =
+    match notFresh with
+    | Some why -> Error $"leg {l.Name}'s operand `{l.OperandName}` is {why} (v1 admits fresh operands only: a `|> compute`, a function result, a literal or a parameter -- a shared named view is not proved to be the same storage at both traversals)"
+    | None -> Ok ()
+
+/// Party 2: the leg's fold kernel, a plain two-parameter callable that keeps no thread team.
+let private elLegFoldKernel (facts: EpilogueLegFacts) (l: EpilogueLegSpec) : Result<IRCallable, string> =
+    match facts.Resolve l.Kernel with
+    | None -> Error $"leg {l.Name}'s fold kernel does not resolve to a callable"
+    | Some kc when kc.Params.Length <> 2 || kc.IsCudaKernel || kc.IsMpiParallel -> Error $"leg {l.Name}'s fold kernel is not a plain two-parameter callable"
+    | Some kc when kc.IsOmpParallel && facts.ThreadsBuild ->
+        Error $"leg {l.Name}'s fold kernel requests omp in a build that emits threads: riding the serial producer loop would drop its thread team (the joined pass keeps it)"
+    | Some kc -> Ok kc
+
+/// Party 2: the leg's fold kernel is closed-total.
+let private elLegFoldKernelTotal (facts: EpilogueLegFacts) (l: EpilogueLegSpec) (kc: IRCallable) : Result<unit, string> =
+    match IRTotality.auditCallable facts.Resolve (fun _ -> None) facts.IsDeferred kc [] with
+    | Error why -> Error $"leg {l.Name}'s fold kernel is not closed-total ({why}): running it at the producer could move its failure ahead of an intervening binding's"
+    | Ok () -> Ok ()
+
+/// Party 2: the leg's fold kernel writes nothing (G43).
+let private elLegFoldKernelNoWrite (writes: bool) (l: EpilogueLegSpec) : Result<unit, string> =
+    if writes then Error $"leg {l.Name}'s fold kernel may write (G43)" else Ok ()
+
+/// Party 3: the leg's seed is total.
+let private elLegSeedTotal (total: bool) (l: EpilogueLegSpec) : Result<unit, string> =
+    if not total then Error $"leg {l.Name}'s seed may fail or has effects" else Ok ()
+
+/// Party 3: the leg's seed writes nothing.
+let private elLegSeedNoWrite (writes: bool) (l: EpilogueLegSpec) : Result<unit, string> =
+    if writes then Error $"leg {l.Name}'s seed may write" else Ok ()
+
+/// Party 3: the leg's fold kernel reads nothing bound at or after the producer.
+let private elLegKernelBoundBefore (inside: (IRId * string) option) (l: EpilogueLegSpec) : Result<unit, string> =
+    match inside with
+    | Some (_, n) -> Error $"leg {l.Name}'s fold kernel reads `{n}` (directly or through a callee it names), which is bound at or after the producer (the leg would run before it exists)"
+    | None -> Ok ()
+
+/// Party 3: the leg's seed reads nothing bound at or after the producer.
+let private elLegSeedBoundBefore (inside: (IRId * string) option) (l: EpilogueLegSpec) : Result<unit, string> =
+    match inside with
+    | Some (_, n) -> Error $"leg {l.Name}'s seed reads `{n}` (directly or through a callee it names), which is bound at or after the producer (a strict chain starts at the producer)"
+    | None -> Ok ()
+
+/// Parties 4-5: the statement `what` between the producer and the legs writes nothing.
+let private elBetweenNoWrite (writes: bool) (what: string) : Result<unit, string> =
+    if writes then Error $"{what} may write between the producer and the legs (scheduleMayWriteIn): the legs would read their operands before it" else Ok ()
+
+/// Parties 4-5: the statement `what` has no provider effect.
+let private elBetweenNoProviderEffect (effect: bool) (what: string) : Result<unit, string> =
+    if effect then Error $"{what} has a provider effect between the producer and the legs" else Ok ()
+
+/// Parties 4-5: the statement `what` is repeatable.
+let private elBetweenRepeatable (repeatable: bool) (what: string) : Result<unit, string> =
+    if not repeatable then Error $"{what} is not repeatable (display output or a call the module cannot judge) between the producer and the legs" else Ok ()
+
 /// THE A7c ADMISSION (rule `epilogue-legs` v1). Ok = the evidence (the
 /// five-party matrix); Error = (the first failed condition, the matrix rows
 /// established before it). Codex review A finding 11 is the checklist:
@@ -278,16 +379,15 @@ let producerEpilogueLegAdmission (facts: EpilogueLegFacts) (r: EpilogueLegRegion
     | Some pk ->
     // ---- party 1: the producer kernel ----------------------------------
     let pAxis = plainAxis pinfo.OutputType
-    if pAxis.IsNone || pinfo.KernelOutputRank <> 0 then fail $"`{r.ProducerName}` is not a dense rank-1 literal-extent producer"
-    elif pinfo.HasReynolds || pk.IsCudaKernel || pk.IsMpiParallel then fail $"`{r.ProducerName}`'s kernel carries a Reynolds body or a cuda/mpi strategy"
-    elif opIds.Length <> pinfo.Arrays.Length || pinfo.Arrays.IsEmpty || (pinfo.Arrays.Length > 1 && not pinfo.IsCoIteration) then
-        fail $"`{r.ProducerName}` is not a plain co-iteration over stored named arrays"
-    elif facts.AssignedAnywhere r.ProducerId then fail $"`{r.ProducerName}` is assigned after its binding (its stores are not the producer's alone)"
-    elif facts.Writes (IRApplyCombinator pinfo) then
-        fail $"the producer kernel of `{r.ProducerName}` may write (scheduleMayWriteIn): the legs' reads would interleave with its writes"
-    elif pk.IsOmpParallel && facts.CallbackWrites (IRApplyCombinator pinfo) then
-        fail $"the producer's parallel body may write through a callback (callbackTable)"
-    else
+    match admission {
+              do! elProducerDenseRank1 (pAxis.IsNone || pinfo.KernelOutputRank <> 0) r.ProducerName
+              do! elProducerKernelPlain (pinfo.HasReynolds || pk.IsCudaKernel || pk.IsMpiParallel) r.ProducerName
+              do! elProducerCoIteration (opIds.Length <> pinfo.Arrays.Length || pinfo.Arrays.IsEmpty || (pinfo.Arrays.Length > 1 && not pinfo.IsCoIteration)) r.ProducerName
+              do! elProducerNotAssigned (facts.AssignedAnywhere r.ProducerId) r.ProducerName
+              do! elProducerNoWrite (facts.Writes (IRApplyCombinator pinfo)) r.ProducerName
+              do! require (not (pk.IsOmpParallel && facts.CallbackWrites (IRApplyCombinator pinfo))) "the producer's parallel body may write through a callback (callbackTable)" } with
+    | Error why -> fail why
+    | Ok () ->
     let (pn, pix) = pAxis.Value
     let ompNote = if pk.IsOmpParallel then "; its omp body audited with callbackTable's callbacks too" else ""
     let opsTxt = String.concat ", " opNames
@@ -303,32 +403,16 @@ let producerEpilogueLegAdmission (facts: EpilogueLegFacts) (r: EpilogueLegRegion
     // ---- party 2: the leg kernels (operands, totality, writes) -----------
     let legProblem =
         r.Legs |> List.tryPick (fun l ->
-            if not (List.contains l.OperandId opIds) then
-                if l.OperandId = r.ProducerId then
-                    Some $"leg {l.Name} folds the producer's OUTPUT `{r.ProducerName}` (the cell epilogue owns the output; an input leg reads one of the producer's operands)"
-                else
-                    Some $"leg {l.Name} folds `{l.OperandName}`, which is not one of `{r.ProducerName}`'s operands (an input leg reads exactly the producer's operand -- not an alias, view, slice or deferred map of it)"
-            else
-            let pos = opIds |> List.findIndex (fun id -> id = l.OperandId)
-            match plainAxis (typeOf pinfo.Arrays.[pos]) with
-            | Some (n, ix) when n = pn && IRTotality.sameIndex ix pix ->
-                if facts.AssignedAnywhere l.OperandId then Some $"leg {l.Name}'s operand `{l.OperandName}` is assigned somewhere in the module"
-                else
-                match facts.OperandNotFresh l.OperandId with
-                | Some why -> Some $"leg {l.Name}'s operand `{l.OperandName}` is {why} (v1 admits fresh operands only: a `|> compute`, a function result, a literal or a parameter -- a shared named view is not proved to be the same storage at both traversals)"
-                | None ->
-                match facts.Resolve l.Kernel with
-                | None -> Some $"leg {l.Name}'s fold kernel does not resolve to a callable"
-                | Some kc when kc.Params.Length <> 2 || kc.IsCudaKernel || kc.IsMpiParallel -> Some $"leg {l.Name}'s fold kernel is not a plain two-parameter callable"
-                | Some kc when kc.IsOmpParallel && facts.ThreadsBuild ->
-                    Some $"leg {l.Name}'s fold kernel requests omp in a build that emits threads: riding the serial producer loop would drop its thread team (the joined pass keeps it)"
-                | Some kc ->
-                    match IRTotality.auditCallable facts.Resolve (fun _ -> None) facts.IsDeferred kc [] with
-                    | Error why -> Some $"leg {l.Name}'s fold kernel is not closed-total ({why}): running it at the producer could move its failure ahead of an intervening binding's"
-                    | Ok () ->
-                        if facts.Writes l.Kernel then Some $"leg {l.Name}'s fold kernel may write (G43)"
-                        else None
-            | _ -> Some $"leg {l.Name}'s operand `{l.OperandName}` is not over `{r.ProducerName}`'s index space and extent")
+            admission {
+                do! elLegFoldsProducerOperand opIds r l
+                let pos = opIds |> List.findIndex (fun id -> id = l.OperandId)
+                do! elLegOverProducerAxis (plainAxis (typeOf pinfo.Arrays.[pos])) pn pix r l
+                do! elLegOperandNotAssigned (facts.AssignedAnywhere l.OperandId) l
+                do! elLegOperandFresh (facts.OperandNotFresh l.OperandId) l
+                let! kc = elLegFoldKernel facts l
+                do! elLegFoldKernelTotal facts l kc
+                do! elLegFoldKernelNoWrite (facts.Writes l.Kernel) l }
+            |> declineOf)
     match legProblem with
     | Some why -> fail why
     | None ->
@@ -343,19 +427,16 @@ let producerEpilogueLegAdmission (facts: EpilogueLegFacts) (r: EpilogueLegRegion
         | None -> Set.empty
     let seedProblem =
         r.Legs |> List.tryPick (fun l ->
-            if not (facts.SeedTotal l.Seed) then Some $"leg {l.Name}'s seed may fail or has effects"
-            elif facts.Writes l.Seed then Some $"leg {l.Name}'s seed may write"
-            else
-            // TRANSITIVE (finding 1): the kernel's and the seed's callees, their
-            // captures and their bodies, followed through every resolved callable.
-            let kf = Set.union (kernelFree l.Kernel) (facts.FreeVarsOf l.Kernel)
-            let sf = Set.union (refs l.Seed) (facts.FreeVarsOf l.Seed)
-            match insideIds |> List.tryFind (fun (id, _) -> Set.contains id kf) with
-            | Some (_, n) -> Some $"leg {l.Name}'s fold kernel reads `{n}` (directly or through a callee it names), which is bound at or after the producer (the leg would run before it exists)"
-            | None ->
-            match insideIds |> List.tryFind (fun (id, _) -> Set.contains id sf) with
-            | Some (_, n) -> Some $"leg {l.Name}'s seed reads `{n}` (directly or through a callee it names), which is bound at or after the producer (a strict chain starts at the producer)"
-            | None -> None)
+            admission {
+                do! elLegSeedTotal (facts.SeedTotal l.Seed) l
+                do! elLegSeedNoWrite (facts.Writes l.Seed) l
+                // TRANSITIVE (finding 1): the kernel's and the seed's callees, their
+                // captures and their bodies, followed through every resolved callable.
+                let kf = Set.union (kernelFree l.Kernel) (facts.FreeVarsOf l.Kernel)
+                let sf = Set.union (refs l.Seed) (facts.FreeVarsOf l.Seed)
+                do! elLegKernelBoundBefore (insideIds |> List.tryFind (fun (id, _) -> Set.contains id kf)) l
+                do! elLegSeedBoundBefore (insideIds |> List.tryFind (fun (id, _) -> Set.contains id sf)) l }
+            |> declineOf)
     match seedProblem with
     | Some why -> fail why
     | None ->
@@ -369,10 +450,11 @@ let producerEpilogueLegAdmission (facts: EpilogueLegFacts) (r: EpilogueLegRegion
             let v = match b with Some id -> facts.PayloadOf id v0 | None -> v0
             let isMember = List.contains i r.MemberAts
             let what = if isMember then $"the legs' own statement `{n}` (their outer combine)" else $"`{n}`"
-            if facts.Writes v then Some $"{what} may write between the producer and the legs (scheduleMayWriteIn): the legs would read their operands before it"
-            elif (match b with Some id -> facts.ProviderEffect id | None -> false) then Some $"{what} has a provider effect between the producer and the legs"
-            elif not (facts.Repeatable v) then Some $"{what} is not repeatable (display output or a call the module cannot judge) between the producer and the legs"
-            else None)
+            admission {
+                do! elBetweenNoWrite (facts.Writes v) what
+                do! elBetweenNoProviderEffect (match b with Some id -> facts.ProviderEffect id | None -> false) what
+                do! elBetweenRepeatable (facts.Repeatable v) what }
+            |> declineOf)
     match stmtProblem with
     | Some why -> fail why
     | None ->

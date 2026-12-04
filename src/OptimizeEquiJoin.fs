@@ -166,15 +166,17 @@ let rec private peelApply (e: IRExpr) : ApplyInfo option =
     | IRLet (t, v, IRVar (t', _)) when t = t' -> peelApply v
     | IRApplyCombinator info -> Some info
     | _ -> None
-let private outerOperands (info: ApplyInfo) : Result<IRExpr * IRExpr, string> =
-    if info.IsCoIteration then Error "a co-iteration (`zip`), not an outer product"
-    elif info.HasReynolds then Error "a reynolds kernel"
-    elif info.KernelOutputRank <> 0 then Error "a kernel with an array-valued cell"
-    else
-    match info.Arrays with
+let private ejTwoNamedOperands (arrays: IRExpr list) : Result<IRExpr * IRExpr, string> =
+    match arrays with
     | [ (IRVar _ as l); (IRVar _ as r) ] -> Ok (l, r)
     | [ _; _ ] -> Error "an outer product whose operands are not named stored arrays"
     | xs -> Error $"an outer product over {xs.Length} operand(s) (v1 joins exactly two axes)"
+let private outerOperands (info: ApplyInfo) : Result<IRExpr * IRExpr, string> =
+    admission {
+        do! require (not info.IsCoIteration) "a co-iteration (`zip`), not an outer product"
+        do! require (not info.HasReynolds) "a reynolds kernel"
+        do! require (not (info.KernelOutputRank <> 0)) "a kernel with an array-valued cell"
+        return! ejTwoNamedOperands info.Arrays }
 let private ejNameOfVar (arr: IRBinding[]) (e: IRExpr) =
     match e with
     | IRVar (id, _) -> (match ejIndexOf arr id with Some i -> arr.[i].Name | None -> $"v{id}")
@@ -294,9 +296,9 @@ let private ejKeyKernel (funcs: Map<IRId, IRCallable>) (facts: IRExpr -> CseFact
                 // conjunct must be a pure total scalar of the two key cells
                 // (skipping it on a non-matching pair has no effect).
                 let cs = conjuncts b
-                if not (cs |> List.exists isKeyEq) then Error "the key kernel is not the equality `l == r` of its two parameters (no conjunct is that equality)"
-                elif not (totalScalarOver ec.Params b) then Error "a residual conjunct of the key kernel is not a pure, total scalar of the two key cells (the totalScalar whitelist): the as-written mask pass evaluates it on pairs the probe skips"
-                else Ok ()
+                admission {
+                    do! require (cs |> List.exists isKeyEq) "the key kernel is not the equality `l == r` of its two parameters (no conjunct is that equality)"
+                    do! require (totalScalarOver ec.Params b) "a residual conjunct of the key kernel is not a pure, total scalar of the two key cells (the totalScalar whitelist): the as-written mask pass evaluates it on pairs the probe skips" }
              | _ -> Error "the key kernel is not the equality `l == r` of its two parameters")
          | _ -> Error "the key kernel is not a two-parameter function")
     | _ -> Error "the key kernel does not resolve to a callable"
@@ -315,13 +317,19 @@ let private ejPayloadKernel (funcs: Map<IRId, IRCallable>) (facts: IRExpr -> Cse
          | _ -> Error "the payload kernel is not a two-parameter function")
     | _ -> Error "the payload kernel does not resolve to a callable"
 
+/// One side's key and payload share one nominal axis (index identity, not extent).
+let private ejSideSharesAxis (arr: IRBinding[]) (side: string) (keyAxis: IRIndexType) (payloadAxis: IRIndexType) (key: IRExpr) (payload: IRExpr) : Result<unit, string> =
+    if not (sameAxis keyAxis payloadAxis) then
+        Error $"the {side} key `{ejNameOfVar arr key}` and the {side} payload `{ejNameOfVar arr payload}` do not share one nominal axis (index identity, not extent)"
+    else Ok ()
+
 /// The axes: each key shares one nominal axis with its payload (index identity, not extent).
 let private ejAxes (arr: IRBinding[]) (a0: IRExpr) (a1: IRExpr) (b0: IRExpr) (b1: IRExpr) : Result<unit, string> =
     match ejAxisOf arr a0, ejAxisOf arr a1, ejAxisOf arr b0, ejAxisOf arr b1 with
     | Some l0, Some l1, Some r0, Some r1 ->
-        if not (sameAxis l0 l1) then Error $"the left key `{ejNameOfVar arr a0}` and the left payload `{ejNameOfVar arr a1}` do not share one nominal axis (index identity, not extent)"
-        elif not (sameAxis r0 r1) then Error $"the right key `{ejNameOfVar arr b0}` and the right payload `{ejNameOfVar arr b1}` do not share one nominal axis (index identity, not extent)"
-        else Ok ()
+        admission {
+            do! ejSideSharesAxis arr "left" l0 l1 a0 a1
+            do! ejSideSharesAxis arr "right" r0 r1 b0 b1 }
     | _ -> Error "a source is not a stored rank-1 array over one plain axis"
 
 /// The sources: bound before J, proved stored, never assigned (through their alias chains).

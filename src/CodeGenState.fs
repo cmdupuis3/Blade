@@ -1,4 +1,5 @@
-// Code-generation state and vocabulary: the AsyncLocal emission cells,
+// Code-generation state and vocabulary: the per-compilation emission state
+// (CppEmission) and the emission settings (EmitModes),
 // env-var gates (BLADE_FP_REASSOC / BLADE_OMP_THREADS / BLADE_MEMCHECK --
 // deliberately FUNCTIONS, re-read per call so tests can pin them),
 // diagnostics collectors, CodeGenContext helpers, the array-shape
@@ -182,110 +183,713 @@ type CodeGenContext = {
     Warnings: string list ref
 }
 
-/// PER-PROGRAM RESETS INSTALL A FRESH REF; THEY NEVER MUTATE THE ONE THERE.
+// ---- THE EMISSION STATE: the types its fields hold -------------------------
+// (moved here from the files that use them, so ONE record can name them all;
+// see CppEmission below)
+
+/// Append-only, insertion-ordered line collector for the emission-side cells
+/// below. Replaces the `string list ref` they used to be: every contribution
+/// was `cell.Value <- cell.Value @ lines` (an O(n) list copy per append) and the
+/// de-duplicating ones added an O(n) `List.contains` scan on top, so collecting
+/// n declarations cost O(n^2). Here appends are amortized O(1) and membership is
+/// a hash lookup, while `Value` still reads the lines back as a list in exactly
+/// the insertion order the emitted C++ depends on.
 ///
-/// Every emission cell below is an `AsyncLocal<_ ref>` (or a collector
-/// object) so that each flow -- one test task, one CLI compile -- gets its
-/// own. But an ExecutionContext copy (Task.Run, Array.Parallel, a new
-/// Thread in Runtime.runOnLargeStack) copies the REFERENCE: a child flow
-/// sees the very ref object its parent installed. If the parent had touched
-/// a cell before fanning out, every child shares that one object, and a
-/// `cell.Value <- false` reset in one pipeline clears a flag another
-/// pipeline just set (a program losing its `#include
-/// "blade_packed_gemm.hpp"`). Assigning a new ref to the AsyncLocal itself
-/// only rebinds the CURRENT flow, so after a reset the flow's state is its
-/// own. `freshCell` is that assignment; `resetProgramStateCells` (end of
-/// this file) applies it to every per-program cell, and the mode setters
-/// (`setOmpTestMode`, ...) assign rather than mutate for the same reason.
-let freshCell (storage: System.Threading.AsyncLocal<'T ref>) (v: 'T) : unit =
-    storage.Value <- ref v
+/// `Value` is settable so the existing per-program reset sites (`.Value <- []`)
+/// keep working unchanged; assignment replaces the contents wholesale.
+type DeclCollector() =
+    let items = System.Collections.Generic.List<string>()
+    let seen = System.Collections.Generic.HashSet<string>()
+    /// Append lines unconditionally, in order.
+    member _.Append (lines: string list) = items.AddRange lines
+    /// Append `line` only if an identical line was never appended (by any
+    /// route) -- the idempotent-declaration case. Insertion order is kept.
+    member _.AppendDistinct (line: string) = if seen.Add line then items.Add line
+    /// Does any collected line satisfy `p`? Non-allocating.
+    member _.Exists (p: string -> bool) = Seq.exists p items
+    member _.Value
+        with get () : string list = List.ofSeq items
+        and set (v: string list) =
+            items.Clear()
+            seen.Clear()
+            items.AddRange v
+            for l in v do seen.Add l |> ignore
 
-/// Per-program table of user binding names emitted under a different C++
-/// spelling (RAW IR spelling -> emitted form); see `installCppNameTable`.
-let internal userNameRenamesStorage =
-    System.Threading.AsyncLocal<Map<string, string> ref>()
+/// PRINT REPLAY (rec-print-replay v1, round 4 wave 4 B1). An ADMITTED plan
+/// (CodeGenBinding.planRecPrintReplays): x is never stored; its ring sweep
+/// (the `__replay_<x>` binding) is one C++ lambda `Sweep` run through
+/// `blade_rt::replay_sweep` -- once at the replay binding's slot (filling the
+/// snapshots), once at x's print slot (printing each row).
+type RecReplayPlan =
+    { TargetId: int
+      TargetName: string
+      ReplayId: int
+      Sweep: string
+      /// The trajectory's rank (rows have rank - 1), element C++ type and
+      /// static extents (leading = the recursion axis).
+      Rank: int
+      ElemCpp: string
+      Extents: int64 list
+      /// (row p, snapshot binding id, its C++ name) -- `__snap_<p>_<x> = x(p)`.
+      Snapshots: (int64 * int * string) list }
 
-/// Per-program census of the C++ spellings the PROGRAM's own names take
-/// (bindings, callables, parameters, captures), against which a name the
-/// emitter mints for a body local (`localVarName`) or a renamed parameter is
-/// lengthened (gap G252); see `installCppNameTable`.
-let internal userSpellingCensusStorage =
-    System.Threading.AsyncLocal<Set<string> ref>()
+/// Whether a callee's return value is a pool the CALLER owns. `FreshPool` means
+/// every return hands back storage this call allocated; `NotFresh` means it may
+/// alias a parameter, a capture, or a view, so freeing it at the call site would
+/// free storage the callee's caller still uses. Absent from the facts map reads
+/// as `NotFresh` -- unproven means leaked, never freed.
+///
+/// Declared HERE, ahead of the loop emitters, rather than beside its classifier
+/// (`computeFreshReturnFacts`, further down): stage S3's array-valued kernel
+/// return frees the row the callee handed back, once per outer cell, and that
+/// free is only sound for a `FreshPool` callee. The classifier still lives with
+/// the rest of the deterministic-deallocation block; only the fact TYPE, its
+/// cell and the lookup moved up.
+type FreshReturn =
+    | NotFresh
+    | FreshPool
 
-/// The declaration currently being emitted, for attributing an unhandled node
-/// to a source position. `genModule`/`genModuleSplit` set it around each item.
-let internal currentDeclStorage = System.Threading.AsyncLocal<string ref>()
+/// One tracked allocation, with everything needed to free it recorded at
+/// REGISTRATION time. TemplateArgs in particular is stored verbatim rather than
+/// recomputed at scope exit, so a later hoist cannot make the free's template
+/// arguments drift from the allocation's.
+type TrackedAlloc =
+    /// allocate<> / allocate_strict<> pool + pointer skeleton, freed by the
+    /// mirrored runtime routine. OwnedExtentsName is Some only where this site
+    /// itself did `new size_t[R]` (genApplyCombinator and the fused leaves);
+    /// static-constexpr and borrowed-alias extents are None.
+    | PoolAlloc of
+        ArrayName: string *
+        Routine: string *
+        TemplateArgs: string *
+        OwnedExtentsName: string option *
+        OwnerBindingId: IRId option
+    /// Streamed `_fb_p` fiber buffers: plain `delete[] <name>;`.
+    /// Registered by the streamedNestSetup call sites when a frame is live.
+    | RawAlloc of Name: string * OwnerBindingId: IRId option
+    /// An `Array<T,1> N = { new T[n], ext }` whose backing is a raw `new[]`
+    /// rather than an allocate<> pool (the mask / sort / unique / union /
+    /// intersect family): `delete[] N.data;`. The tracked NAME is the wrapper
+    /// `N`, not `N.data`, so the return-suppression token test in genFuncBody
+    /// still recognises `return N;`. OwnedExtentsName mirrors PoolAlloc's --
+    /// Some where the site did its own `new size_t[R]` -- and is deleted under
+    /// the SAME spare/free decision as the backing, which is the whole reason
+    /// it is a field here instead of a separate RawAlloc registration.
+    | RawArrayData of Name: string * OwnedExtentsName: string option * OwnerBindingId: IRId option
+    /// Ragged / compound teardown. Unlike PoolAlloc there is no template-argument
+    /// mirror to preserve: the ragged and compound layouts have no per-level span
+    /// formula, so the free is a fixed runtime call whose arguments are all NAMES
+    /// chosen at the emission site. Storing the fully rendered argument list
+    /// (rather than a wrapper name plus a convention) is what keeps a site that
+    /// shares its input's tables from being freed as though it owned them.
+    /// Name is the wrapper (for suppression/token tests); Routine is the
+    /// unqualified nested_array_utilities function; Args the complete call text.
+    | ShapedAlloc of
+        Name: string *
+        Routine: string *
+        Args: string *
+        OwnerBindingId: IRId option
 
-let currentDeclCell () : string ref =
-    let v = currentDeclStorage.Value
+type AllocScopeKind = SFunc | SLoop
+
+/// One live scope's bookkeeping. Mutable because registration happens deep inside
+/// string-building code that cannot thread a return value back out; the frame is
+/// reached through the emission state's stack instead.
+type AllocScope = {
+    Kind: AllocScopeKind
+    /// Newest FIRST (prepend). Plain iteration at pop time is therefore
+    /// registration-REVERSE order, which is what guarantees a result that borrows
+    /// an operand's `.extents` is freed before that operand.
+    mutable Allocs: TrackedAlloc list
+    mutable Escapes: Set<IRId>
+    mutable SuppressNames: Set<string>
+    mutable CurrentOwner: IRId option
+    /// Streamed fiber buffers (`_fb_p*`) DECLARED while this frame was live.
+    /// Their C++ names die with the frame's closing brace, so the pop (and the
+    /// exception-path truncate) retires them from streamBufDeclsCell -- a later
+    /// nest in a different scope must re-declare, not reference a dead name.
+    mutable StreamBufNames: Set<string>
+}
+
+type internal SibStash =
+    { SName: string; SCodeGen: LoopNestCodeGen; SNames: Map<int, string>
+      SOperandTypes: IRArrayType list; SIndent: int }
+
+/// A STREAMED halo member's run loop (E1 / G106, kind SibHaloStream): its
+/// geometry key, its per-run body (slab bounds + kernel loop, scoped), its
+/// window name, and its ordinary render (the fallback flush).
+type internal SegStash =
+    { GName: string; GKey: string; GBody: string list; GWin: string; GNormal: unit -> string list }
+
+type internal SibEmission =
+    { Group: Blade.Optimize.SiblingMapGroup
+      mutable Committed: bool
+      mutable Stash: SibStash list
+      mutable SegStash: SegStash list
+      mutable Completed: bool }
+
+// ---- THE EMISSION STATE ----------------------------------------------------
+//
+// ONE OBJECT PER COMPILATION. Every per-compilation cell of the C++ generator is
+// a field of `CppEmission` below, grouped by purpose, and `newCppEmission` is its
+// only constructor: what one program can inherit from the last one compiled in
+// the same flow is answered by reading that one function. CodeGen's
+// `beginProgramAssembly` installs a fresh object for every assembly, and the LLVM
+// lane's entry for every program it emits (it reads the facts group and calls
+// this lane's helpers). The object stays readable after the assembly -- the
+// driver drains the channels, getCudaFileContent reads the .cu collector -- until
+// the next assembly in the flow replaces it.
+//
+// Reached ambiently, through ONE AsyncLocal (`emission ()`), so that each flow --
+// one test task, one CLI compile -- has its own. An ExecutionContext copy
+// (Task.Run, Array.Parallel, a new Thread in Runtime.runOnLargeStack) hands a
+// child flow the very object its parent installed, so an assembly INSTALLS a new
+// object and never clears the one it finds (a reset that mutated a shared cell
+// once cleared a flag a sibling pipeline had just set: a program lost its
+// `#include "blade_packed_gemm.hpp"`). A flow that never began an assembly (a
+// renderer a test calls directly) gets a fresh object on first use, from the
+// same constructor.
+//
+// Not here, and why: the SETTINGS the harness and the CLI set before an assembly
+// and keep across programs (split timing, CUDA / MPI emission); the
+// process-wide CONTENT caches `hoistDeclRegexCache` and
+// CodeGenLoopNest.cppRuntimeHeaderCache; constant tables (the reserved C++
+// names, CodeGenEmitterNames); and cells other phases own (IR's callables
+// context, struct-fields cache and declaration spans, Diagnostics.EmitterWarnings,
+// LinAlgPatterns' repro scope, the Optimize plan tables).
+
+/// The program's C++ name table (installCppNameTable fills it).
+type internal EmissionNames =
+    { /// Per-program table of user binding names emitted under a different C++
+      /// spelling (RAW IR spelling -> emitted form); see `installCppNameTable`.
+      UserNameRenames: Map<string, string> ref
+      /// Per-program census of the C++ spellings the PROGRAM's own names take
+      /// (bindings, callables, parameters, captures), against which a name the
+      /// emitter mints for a body local (`localVarName`) or a renamed parameter is
+      /// lengthened (gap G252); see `installCppNameTable`.
+      UserSpellingCensus: Set<string> ref }
+
+/// Which declaration is being emitted: diagnostics and `blade plan` attribution.
+type internal EmissionDecl =
+    { /// The declaration currently being emitted, for attributing an unhandled node
+      /// to a source position. `genModule`/`genModuleSplit` set it around each item.
+      CurrentDecl: string ref
+      /// The IRId of the declaration being emitted (a top-level binding or a
+      /// function), beside its name: membership hoisting's probes (the IRContains
+      /// arm) read the hoisted structure only while their host binding or one of
+      /// its probing kernels is the declaration being emitted. -1 outside
+      /// genModule / genModuleSplit's item loop.
+      CurrentDeclId: IRId ref
+      /// Emitted declaration name -> the name the PROGRAM wrote, for the emitted
+      /// functions whose two differ (IRCallable.SourceName: a specialization clone,
+      /// an arrow parameter's array instance `walk__arrow1`). Per program.
+      DeclShownNames: Map<string, string> ref
+      /// G55 (the plan subject of a FUNCTION-BODY fold let): while CodeGen's
+      /// genFuncBody emits a scalar fold let through the statement path, `Some
+      /// (emitted C++ name, enclosing declaration, source subject)` -- the subject
+      /// being `<function>.<let name>` (`fsum.s`). A decision recorded about that
+      /// binding -- by its emitted name (`__v<id>`, the applied `[omp]` record), by
+      /// the enclosing declaration's name, or with no subject (`""`, a decline) --
+      /// is attributed to the source subject, so the fold is ONE `blade plan`
+      /// subject whatever the outcome. None outside that window.
+      LocalDecisionSubject: (string * string * string) option ref }
+
+/// Whole-module facts, computed from the module before any body is emitted
+/// (CodeGen.installModuleFacts; the LLVM lane installs the write facts and the
+/// split set it shares with this lane).
+type internal EmissionFacts =
+    { /// Per-module fresh-return facts, installed by genModule / genModuleSplit after
+      /// the callables table (freshReturnOf resolves through it).
+      FreshReturnFacts: Map<IRId, FreshReturn> ref
+      /// Module-level mut array bindings whose whole-array reassignments compile to a
+      /// copy-into-place, mapped to the STATIC element count of the shared pool.
+      /// Filled by `computeCopyInPlaceMuts` (below, where the freshness helpers live);
+      /// read here so `exprToCppCore`'s IRAssign arm can consult it.
+      CopyInPlaceMuts: Map<IRId, int> ref
+      /// Every let-bound value of the module being emitted (module bindings and the
+      /// lets inside every function body; ids are unique per program), installed by
+      /// each emitter's program entry (CodeGen.genModule*, EmitLlvm) so the write
+      /// analysis can follow a NAMED deferred computation that a kernel or a fold
+      /// operand reads to the kernels that run when it is read (gaps G41 / G43).
+      /// Stored values (`|> compute`, calls) are never followed: only deferred forms.
+      ProgramLetValues: Map<IRId, IRExpr> ref
+      /// Every argument a call site of the module passes for a FUNCTION-VALUED
+      /// parameter, keyed by that parameter's id (gap G41, Codex finding 20): a
+      /// kernel that calls a callback is judged through what the callback can be.
+      /// Installed beside programLetValuesCell (after the callables table).
+      ProgramCallbackArgs: Map<IRId, IRExpr list> ref
+      /// The module's ASSIGNABLE array lets (IRModule.MutableArrayLets: every block
+      /// array `let`, since a plain block let is assignable in its scope, and every
+      /// `let mut`), installed beside programLetValuesCell by each emitter's program
+      /// entry. A dense one initialized from an existing array DEEP-COPIES it in
+      /// every lane (gap G46): genVarAliasBinding for a binding-level let, the
+      /// expression emitter's kernel-body copy (CodeGenExpr.kernelLetCopy) for a let
+      /// inside an IIFE kernel body -- the interpreter's IRLet arm copies both.
+      ProgramMutableArrayLets: Set<IRId> ref
+      /// See the note at `groupedCaptureFactsCell` in CodeGenExprSupport.fs.
+      GroupedCaptureFacts: Map<IRId, IRId> ref
+      /// See the note at `reboundVarIdsCell` in CodeGenExprSupport.fs.
+      ReboundVarIds: Set<IRId> ref
+      /// The PARAMETER ids of the program's source functions (lifted kernel lambdas
+      /// excluded: their parameters are cells of the operands they peel). Shape
+      /// monomorphization copies one argument's literal extent onto another
+      /// parameter, so a parameter's literal extent is not a statement about the
+      /// runtime array (the co-iteration guards compare such operands at run time;
+      /// prodsum's guard reads this set -- the wave-end review of G249). Installed
+      /// by CodeGen's program entries beside reboundVarIds.
+      FunctionParamIds: Set<IRId> ref
+      /// See the note at `extentsOnlyGroupBysCell` in CodeGenExprSupport.fs.
+      ExtentsOnlyGroupBys: Set<IRId> ref
+      /// The admitted owned moves, `R -> T`: the assignment `T = R` (R a single-use
+      /// fresh pool, T an owned dense pool no other name can hold) frees T's
+      /// previous pool and hands T R's. Filled by `computeOwnedMoveAssigns`; read
+      /// by computeScopeEscapes (R is spared from its scope's frees, T is not
+      /// pinned) and by the two statement-position IRAssign emitters.
+      OwnedMoveAssigns: Map<IRId, IRId> ref
+      /// The statement text of an admitted owned move, `T = R` -> `deallocate(T);
+      /// T = R` (no trailing `;`), given T's and R's emitted names. Installed per
+      /// program by CodeGen (it reads the allocation frames, which live in
+      /// CodeGenLoopNest, compiled after this file): `CodeGenLoopNest.renderOwnedMove`.
+      mutable OwnedMoveRenderer: string -> string -> bool -> string
+      /// The bodies that take the Int64 -> Float64 split (CodeGenExprSupport,
+      /// i64SplitReachOf), installed once per module before any body is rendered.
+      mutable I64SplitReach: Set<IRId>
+      /// The ADMITTED print-replay plans of this program (RecReplayPlan, above;
+      /// CodeGenBinding.planRecPrintReplays installs them per module).
+      RecReplayPlans: RecReplayPlan list ref }
+
+/// The translation unit's collected parts: the namespace-scope collectors and the
+/// include flags the assembler reads after body generation.
+type internal EmissionUnit =
+    { /// Collector for CUDA kernel definitions destined for the .cu file. genCudaKernel
+      /// appends each __global__ kernel + extern "C" wrapper here; the assembler reads
+      /// it to produce the .cu (only when non-empty). Ambient, like exprWarningsCell, so a
+      /// deep emission site can contribute without a threaded return.
+      CudaKernelDefs: DeclCollector
+      /// Collector for symmetry-vector array declarations, which must live at NAMESPACE
+      /// scope: MSVC (C2131) refuses to treat the ADDRESS of a function-local `static
+      /// constexpr` array as a constant expression, but allocate<>'s SYMM template
+      /// argument for a symmetric output needs one (rectangular outputs dodge this by
+      /// passing nullptr). Mirrors cudaKernelDefsCell; reset at program assembly.
+      SymmDecls: DeclCollector
+      /// Collector for module-level bindings PROMOTED to namespace scope (S0 of the
+      /// kernel-body-materialization plan, docs/plan-kernel-body-materialization.md
+      /// section 6). A module-level `let` is normally a `main()` local, while lifted
+      /// kernels and user functions are namespace-scope -- so a namespace-scope
+      /// function that must NAME a module-level binding (to forward it as a capture
+      /// argument, or because the kernel body was inlined into its loop) emits an
+      /// undeclared identifier. Promotion moves only the DECLARATION out to namespace
+      /// scope; the initialization stays at its original point inside `main()` as a
+      /// plain assignment, so evaluation order, timing phases and allocation scopes
+      /// are untouched. Mirrors symmDeclsCell; reset at program assembly.
+      ModuleGlobalDecls: DeclCollector
+      /// Collector: did THIS program assembly emit a `blade_linalg::` dispatch call?
+      /// Set by the gram / matmul emitters during genModule; the program assemblers
+      /// append the `#include "blade_linalg.hpp"` line after body generation (the
+      /// cudaKernelDefsCell collect-then-assemble pattern).
+      ///
+      /// Codegen does not decide BLAS-vs-native: a recognised route always emits the
+      /// same `blade_linalg::` call text, and the shim header's `#ifdef
+      /// BLADE_HAS_BLAS` -- driven by Build.fs's OPENBLAS_DIR/BLADE_BLAS resolution --
+      /// picks cblas or the native fallback at C++ compile time. The include line
+      /// below is what keeps codegen and build in lockstep; Build.fs keys its
+      /// -D/-I/link flags off it.
+      LinalgUsed: bool ref
+      /// Collector: did THIS program assembly emit a `blade_cuda_*` (cuBLAS) dispatch
+      /// call? Set when `LinAlgPatterns.resolveNodeRoute` picks `CudaBlas`; assemblers
+      /// append `#include "blade_linalg_cuda.hpp"`, which Build.fs sniffs to build the
+      /// companion `.cu` with nvcc and link it in.
+      ///
+      /// A THIRD SEPARATE CELL because the three headers carry independent build
+      /// consequences (`-DBLADE_HAS_BLAS`+`-lopenblas`, `-DBLADE_HAS_LAPACK`, nvcc+
+      /// `-lcublas`): a host-BLAS program must not advertise CUDA, a device program
+      /// must not advertise OpenBLAS, yet one program can legitimately need BOTH (a
+      /// device `matmul` beside a host `dot`).
+      CudaLinalgUsed: bool ref
+      /// Collector: did THIS program assembly emit a `blade_lapack::` dispatch call?
+      /// Set by the eigh emitter; assemblers append `#include "blade_lapack.hpp"`,
+      /// which Build.fs sniffs to add `-DBLADE_HAS_LAPACK`. Separate from
+      /// `linalgUsedCell` (independent headers/defines) so a gram/matmul program
+      /// never advertises a LAPACK dependency it doesn't have, or vice versa.
+      LapackUsed: bool ref
+      /// Revision reuse: set when a tiled binding or a hoisted probe was emitted
+      /// this assembly, so the assemblers include `blade_tilecache.hpp` (and
+      /// Build.fs keys `-DBLADE_TOOLCHAIN_ID` off the include line). Same shape
+      /// as linalgUsedCell.
+      TilesUsed: bool ref
+      /// Set when a fold emitted a `blade_fold::` call (the explicit K-lane vector
+      /// forms and the Path B chunk partition in blade_fold_lanes.hpp); the assembly
+      /// appends that include only then. Same collect-then-append shape as
+      /// tilesUsedCell.
+      FoldLanesUsed: bool ref
+      /// Set when the native matmul arm emitted a `blade_pgemm::` call (the packed
+      /// kernel in blade_packed_gemm.hpp); the assembly appends that include only
+      /// then. Same collect-then-append shape as tilesUsedCell.
+      PackedGemmUsed: bool ref
+      /// Set when a fold took the ordered orbit scatter (a `blade_scatter::` call,
+      /// blade_orbit_scatter.hpp); the assembly appends that include only then.
+      OrbitScatterUsed: bool ref
+      /// Collector: did THIS program assembly emit code calling the OpenMP RUNTIME
+      /// API (`omp_get_max_threads`/`omp_get_thread_num`), vs only `#pragma omp`
+      /// (which needs no header)? Set by the comm-licensed parallel-fold's manual
+      /// chunked path (which computes its own team size); assemblers append
+      /// `#include <omp.h>`. Same shape as linalgUsedCell.
+      OmpApiUsed: bool ref
+      /// Collector: does THIS program assembly carry a membership-hoist plan
+      /// (Optimize.MemberHoistTable)? The assembler then appends
+      /// `#include "blade_member.h"` and the plans' file-scope structures.
+      MemberUsed: bool ref
+      /// The external stable sort (round 4 wave 4 D1, ST14, rule `external-sort
+      /// v1`): the private-spool GRANT this assembly may use for a sort site (the
+      /// CLI's BLADE_PRIVATE_SPOOL, threaded as ProgramEmissionOptions; None = no
+      /// grant, every sort resident), and whether a site emitted the external form
+      /// (the include of blade_external_sort.hpp is appended after generation).
+      ExternalSortGrant: PrivateSpoolPolicy option ref
+      /// Whether a sort site emitted the external form (see ExternalSortGrant).
+      ExternalSortUsed: bool ref
+      /// Whether the program CURRENTLY being assembled has MPI scaffolding (emit gate
+      /// on AND module uses mpi) -- MPI_Init has run and __blade_mpi_rank/size exist.
+      /// Set alongside the generators' mpiOn computation; consumed by provider-I/O
+      /// intercepts (distributed packed reads, rank-0 write guards).
+      MpiProgramOn: bool ref }
+
+/// The diagnostic channels the driver (or the harness) drains after an assembly.
+type internal EmissionChannels =
+    { /// Module-level expression warnings collector: exprToCpp is pure (returns a
+      /// string) so it can't use CodeGenContext directly; warnings sync back into
+      /// CodeGenContext after.
+      ExprWarnings: string list ref
+      /// Expression-position codegen refusals, verbatim, for the `#error` directives
+      /// the assembler appends to the generated translation unit. Separate from
+      /// `exprWarningsCell` because that cell also carries `codegenError`'s messages
+      /// (which already emit their own `#error` at the refusal site) and the
+      /// unresolved-type notes, none of which should be re-emitted.
+      ///
+      /// WHY this exists. `exprError` alone emits a bare `BLADE_CODEGEN_ERROR_...`
+      /// identifier. That does fail the C++ compile -- but as an
+      /// "identifier not declared" from g++, not as a Blade refusal. The corpus
+      /// runner's `// REJECT-AT: codegen` verdict is decided by
+      /// `cppCode.Contains "#error"` (tests/Runner.fs), so without this the entire
+      /// expression-position sentinel class could never form a PASSING reject probe.
+      ExprSentinels: string list ref
+      /// See the note at `unhandledNodesCell` in CodeGenState.fs.
+      UnhandledNodes: (string * string) list ref
+      /// See the note at `codegenRefusalsCell` in CodeGenState.fs.
+      CodegenRefusals: (string * string) list ref
+      /// See the note at `streamedLeaksCell` in CodeGenState.fs.
+      StreamedLeaks: (string * string * string) list ref }
+
+/// Tables one binding's emission leaves for a later binding, the print pass or a scope exit.
+type internal EmissionTables =
+    { /// Ids of module-level DEFERRED bindings codegen actually FORCED (materialized
+      /// under their own name at main's top level) by forceDeferredArrayInput's
+      /// IRVar arm. genPrintStatements consults this: a forced binding auto-prints
+      /// like any eager one; a still-deferred binding prints nothing. Nested-scope
+      /// forcing (Indent > 0) is NOT recorded -- that C++ variable is block-scoped
+      /// and a main-end print would not compile. Reset per program assembly.
+      ForcedDeferredIds: Set<int> ref
+      /// The holder names a FUNCTION BODY's private forces of module deferred maps
+      /// (gap G75) have declared so far, innermost body on top (G190 (b)). A body
+      /// forces such a map once per reading STATEMENT (the statement pre-pass of
+      /// genFuncBodyScoped and genForRangeBinding), each force at the body's own
+      /// scope, so a second force of the same map -- an ad.grad derivative's forward
+      /// and reverse sweep, two scalar lets -- used to redeclare `forcing` /
+      /// `forcing_extents` in one C++ scope. forceDeferredArrayInput consults the
+      /// top set: a name already declared there takes a fresh `__bfh<id>_<name>`
+      /// holder. Empty stack = main's top level (forces there are memoized and
+      /// never repeat). Reset per program assembly.
+      BodyForceNames: System.Collections.Generic.HashSet<string> list ref
+      /// main()'s FLAT tuples: the module-level ctx.TupleChildren genModule /
+      /// genModuleSplit end with (C++ name -> the flat leaf names). Every fusion /
+      /// join emitter builds ONE flat `std::make_tuple(t_0, t_1, t_2)` while the
+      /// binding's IR type is the left-nested pair tree, so the print pass must
+      /// index such a tuple by FLAT leaf (`std::get<k>(t)`) and take only the
+      /// parentheses from the type. Reset per program assembly.
+      ModuleTupleChildren: Map<string, string list> ref
+      /// The bindings (by IRId, unique per program) whose C++ value is a FLAT tuple
+      /// -- a fusion / join emitter's `std::make_tuple(t_0, t_1, t_2)`, an alias or
+      /// a sub-tuple projection of one -- while their IR type is the left-nested
+      /// pair tree. Read by the INLINE tuple-projection render (exprToCpp's
+      /// IRTupleProj arm), which has no ctx.TupleChildren: a projection chain rooted
+      /// at one of these ids is translated to flat leaf positions (`t[1]` of
+      /// ((a, b), c) is `std::get<2>(t)`) instead of walking the nested type against
+      /// a flat value (gap G42). Registered by genBinding wherever the binding's own
+      /// C++ name gained TupleChildren. Reset per program assembly.
+      FlatTupleIds: Set<IRId> ref
+      /// GROUPED BINDINGS: binding id -> (emitted C++ name, grouping stem) for every
+      /// binding whose value is a group_by result -- the group_by itself, and an
+      /// alias of one (genVarAliasBinding). A grouped array's row LENGTHS live in
+      /// the grouping (`<gk>__offsets`), not in the value (whose inner extent is the
+      /// ragged placeholder 0), so the printer needs the grouping to print the rows;
+      /// it reads this map because genPrintStatements runs after body generation
+      /// and has no codegen context. Reset per assembly, like forcedDeferredIdsCell.
+      GroupedBindings: Map<IRId, string * string> ref
+      /// G90 (group-rowmap v1): the per-group ROW MAPS the ragged peel emitted as a
+      /// grouped value (C++ name -> the grouping's C++ name). tryRaggedPeel returns
+      /// code only, so the binding sites that own the codegen context read this to
+      /// register the result in ctx.GroupedArrays (and noteGroupedBinding) exactly as
+      /// a group_by binding registers itself: a peel, a print, an ungroup of the map
+      /// then resolve its row lengths through the SAME grouping. Reset per assembly.
+      GroupRowMaps: Map<string, string> ref
+      /// G283: a grouping's SOURCE ROW COUNT when it is a literal the emitter can
+      /// trust (group_keys over a non-parameter array of literal extent, a
+      /// structural `segments` / `files` grouping), by the grouping binding's id.
+      /// group_by compares its values' extent with the grouping's `__nsrc` before
+      /// the gather (BL8011); two equal literals fold that comparison away. Reset
+      /// per assembly.
+      GroupingStaticRows: Map<IRId, int64> ref
+      /// See the note at `streamedBindingsCell` in CodeGenState.fs.
+      StreamedBindings: Map<IRId, string> ref
+      /// DEFERRED VALUES NEVER REACH C++ EITHER (floor round F9, gap G279): a `let`
+      /// of a map with no `|> compute` emits only a comment, so nothing named after
+      /// it exists until a consumer forces it under its own name
+      /// (CodeGenBinding.forceDeferredArrayInput). id -> emitted name of every such
+      /// binding not yet forced anywhere in the program; the forwarded-capture
+      /// renderer (CodeGenExprSupport.captureForwardArgs) answers a capture of one
+      /// with a refusal sentinel settled exactly like a streamed leak. Removal on ANY
+      /// force keeps the check conservative (no refusal of a name some scope stores).
+      DeferredUnstored: Map<IRId, string> ref
+      /// The LU column-major companions THIS program emitted (gap G109, round 4
+      /// wave 4 lane K; Blade.Optimize.LuCompanionTable admits, the C++ emitter
+      /// builds): factor binding id -> the C++ name of the `blade_lu_cm` object
+      /// kept beside (LU, piv). Set only when the factor's ROUTED arm emitted it,
+      /// so a solve reads a companion that exists.
+      LuCompanion: Map<IRId, string> ref
+      /// The plan whose sweep body is being emitted (the IRReplayRow arm reads it).
+      RecReplayActive: (RecReplayPlan * Map<int64, string>) option ref
+      /// Fiber destination buffers already declared in the CURRENT program --
+      /// a program with several nests over one streamed source must declare
+      /// each `<v>_fb_p<pos>` buffer once and reuse it (sequential nests; same
+      /// source => same length and element type).
+      StreamBufDecls: Set<string> ref
+      /// The live allocation scopes, innermost first (AllocScope, above).
+      AllocScopeStack: AllocScope list ref
+      /// MAIN'S LEDGER (gap G92): main's top level registers nothing for freeing
+      /// (module bindings live for the whole program), but an owned move at main must
+      /// still know how its target's pool was allocated before freeing it. Every
+      /// registration made with NO live frame is recorded here by name; it frees
+      /// nothing and is read only by `renderOwnedMove`.
+      MainAllocLedger: Map<string, TrackedAlloc> ref }
+
+/// Hand-overs set around one emitter call and consumed inside it (keyed by C++
+/// output name, group id, operand node or binding id).
+type internal EmissionHandoffs =
+    { /// Hot-row fold scheduling handoff (Blade.Optimize.planHotRowFolds): the
+      /// plan the compute binding being emitted carries, keyed by its C++ output
+      /// name. Set by the two statement-form producer sites (CodeGen's
+      /// function-body arm, genComputeBinding's top-level arm) around their
+      /// `genApplyCombinator` call, because the apply emitter knows the output's
+      /// NAME and not its let id; cleared right after.
+      HotRowPending: System.Collections.Generic.Dictionary<string, Blade.Optimize.HotRowPlan>
+      /// Compact row-class scheduling's twin of `hotRowPendingCell`: the
+      /// Blade.Optimize.CompactRowPlan of the compact producer being emitted, keyed
+      /// by its C++ output name, set around the statement-form `genApplyCombinator`
+      /// call and cleared right after.
+      CompactRowPending: System.Collections.Generic.Dictionary<string, Blade.Optimize.CompactRowPlan>
+      /// Per sibling-map group id, this emission's state of the group (SibEmission,
+      /// above; the sibling-maps section of CodeGenLoopNest.fs).
+      SiblingEmission: System.Collections.Generic.Dictionary<int, SibEmission>
+      /// The member being emitted, keyed by its C++ output name (the apply emitter
+      /// knows the name, not the let id): (group id, member position).
+      SiblingPending: System.Collections.Generic.Dictionary<string, int * int>
+      /// The C++ holders a fold over a deferred computation declared for its
+      /// RUNTIME-extent anonymous range operands (`reduce(method_for(0..n) <@> k,
+      /// op)`, `0..{ let .. ; bump(s) }` -- gap G201), by operand node (reference
+      /// identity): the fold's array-name maps read the holder instead of a bare
+      /// `__range<i>` nothing declared. Set by CodeGenBinding.genReduceComputeBinding
+      /// for the extent of its own emission.
+      ReduceRangeHolders: System.Collections.Generic.Dictionary<IRExpr, string>
+      /// G209: the holder DECLARATIONS a fold binding owes its operand stage (by the
+      /// binding's id), each with its OPERAND POSITION and rendered in the context
+      /// current at that position (an earlier operand forced privately is named by
+      /// its temporary there -- Codex diff review): genReduceComputeBinding sets
+      /// them, the unheld emitter places each before the forced operand of a higher
+      /// position (the rest after the last, before the co-iteration guard and the
+      /// seed: a range operand is an operand, the lead ruling of round 4 wave 10)
+      /// and removes the entry when it has placed them.
+      ReduceRangeHolderDecls: System.Collections.Generic.Dictionary<IRId, (int * IRExpr list * (CodeGenContext -> string list)) list> }
+
+/// Dynamically scoped switches: set around a sub-emission and restored after it.
+type internal EmissionScope =
+    { /// The CUDA device dialect gate (CodeGenExprSupport.withCudaDeviceDialect).
+      CudaDeviceDialect: bool ref
+      /// Is the code being rendered right now in Int64 -> Float64 split scope?
+      /// (CodeGenExprSupport.withI64SplitScope sets and restores it.)
+      mutable I64SplitScope: bool
+      /// GAP G245 (a): KERNEL-LOCAL ARRAY OWNERSHIP inside an expression block. A
+      /// kernel block's materialized let (`let mut out = [0.0, 0.0, 0.0]` inside a
+      /// lambda body, rendered as an IIFE by renderLetExpr) used to DROP its
+      /// allocation descriptors -- the pool leaked once per evaluation -- and a
+      /// REBINDING `out = [1.0, 2.0, 3.0]` (lifted to `let t = [..]; out = t`)
+      /// repointed the wrapper, leaking the old pool too. When the let's every use
+      /// is IN PLACE (a full element read or write, an extent, a fold / prodsum
+      /// operand) or a whole-array assignment of an ADMITTED fresh literal (same
+      /// shape, read once, by that assignment), and the block's value holds no
+      /// storage, nothing can hold the pool after the block: the rebinding copies
+      /// the literal's cells into the pool the let owns and frees the literal (no
+      /// view or alias of the old storage exists to tell a copy from a rebinding,
+      /// the G227 decision), and the block frees the pool at its end. Every other
+      /// shape keeps the leak (gap G245's remainder). The map: an admitted literal
+      /// R -> its target T and the cell count; the frees of R, recorded when R's own
+      /// let materializes.
+      mutable KernelMoves: Map<IRId, IRId * int64>
+      /// The frees of each admitted rebinding literal R, recorded when R's own let
+      /// materializes (see KernelMoves).
+      mutable KernelMoveFrees: Map<IRId, string list>
+      /// See the note at `streamedMaskCell` in CodeGenState.fs.
+      StreamedMask: Set<string> ref
+      /// See the note at `deferredMaskCell` in CodeGenState.fs.
+      DeferredMask: Set<string> ref }
+
+/// The whole per-compilation state of the C++ generator, by purpose (above).
+type internal CppEmission =
+    { Names: EmissionNames
+      Decl: EmissionDecl
+      Facts: EmissionFacts
+      Unit: EmissionUnit
+      Channels: EmissionChannels
+      Tables: EmissionTables
+      Handoffs: EmissionHandoffs
+      Scope: EmissionScope }
+
+/// THE ONE CONSTRUCTOR: every per-compilation cell, empty.
+let internal newCppEmission () : CppEmission =
+    { Names =
+          { UserNameRenames = ref Map.empty
+            UserSpellingCensus = ref Set.empty }
+      Decl =
+          { CurrentDecl = ref ""
+            CurrentDeclId = ref -1
+            DeclShownNames = ref Map.empty
+            LocalDecisionSubject = ref None }
+      Facts =
+          { FreshReturnFacts = ref Map.empty
+            CopyInPlaceMuts = ref Map.empty
+            ProgramLetValues = ref Map.empty
+            ProgramCallbackArgs = ref Map.empty
+            ProgramMutableArrayLets = ref Set.empty
+            GroupedCaptureFacts = ref Map.empty
+            ReboundVarIds = ref Set.empty
+            FunctionParamIds = ref Set.empty
+            ExtentsOnlyGroupBys = ref Set.empty
+            OwnedMoveAssigns = ref Map.empty
+            OwnedMoveRenderer = (fun t r _ -> $"{t} = {r}")
+            I64SplitReach = Set.empty
+            RecReplayPlans = ref [] }
+      Unit =
+          { CudaKernelDefs = DeclCollector()
+            SymmDecls = DeclCollector()
+            ModuleGlobalDecls = DeclCollector()
+            LinalgUsed = ref false
+            CudaLinalgUsed = ref false
+            LapackUsed = ref false
+            TilesUsed = ref false
+            FoldLanesUsed = ref false
+            PackedGemmUsed = ref false
+            OrbitScatterUsed = ref false
+            OmpApiUsed = ref false
+            MemberUsed = ref false
+            ExternalSortGrant = ref None
+            ExternalSortUsed = ref false
+            MpiProgramOn = ref false }
+      Channels =
+          { ExprWarnings = ref []
+            ExprSentinels = ref []
+            UnhandledNodes = ref []
+            CodegenRefusals = ref []
+            StreamedLeaks = ref [] }
+      Tables =
+          { ForcedDeferredIds = ref Set.empty
+            BodyForceNames = ref []
+            ModuleTupleChildren = ref Map.empty
+            FlatTupleIds = ref Set.empty
+            GroupedBindings = ref Map.empty
+            GroupRowMaps = ref Map.empty
+            GroupingStaticRows = ref Map.empty
+            StreamedBindings = ref Map.empty
+            DeferredUnstored = ref Map.empty
+            LuCompanion = ref Map.empty
+            RecReplayActive = ref None
+            StreamBufDecls = ref Set.empty
+            AllocScopeStack = ref []
+            MainAllocLedger = ref Map.empty }
+      Handoffs =
+          { HotRowPending = System.Collections.Generic.Dictionary<string, Blade.Optimize.HotRowPlan>()
+            CompactRowPending = System.Collections.Generic.Dictionary<string, Blade.Optimize.CompactRowPlan>()
+            SiblingEmission = System.Collections.Generic.Dictionary<int, SibEmission>()
+            SiblingPending = System.Collections.Generic.Dictionary<string, int * int>()
+            ReduceRangeHolders = System.Collections.Generic.Dictionary<IRExpr, string>(HashIdentity.Reference)
+            ReduceRangeHolderDecls = System.Collections.Generic.Dictionary<IRId, (int * IRExpr list * (CodeGenContext -> string list)) list>() }
+      Scope =
+          { CudaDeviceDialect = ref false
+            I64SplitScope = false
+            KernelMoves = Map.empty
+            KernelMoveFrees = Map.empty
+            StreamedMask = ref Set.empty
+            DeferredMask = ref Set.empty } }
+
+let private emissionStorage = System.Threading.AsyncLocal<CppEmission>()
+
+/// The current flow's emission state (a fresh one on first use in a flow that
+/// never began an assembly).
+let internal emission () : CppEmission =
+    let v = emissionStorage.Value
     if isNull (box v) then
-        let fresh = ref ""
-        currentDeclStorage.Value <- fresh
+        let fresh = newCppEmission ()
+        emissionStorage.Value <- fresh
         fresh
     else v
 
-/// Emitted declaration name -> the name the PROGRAM wrote, for the emitted
-/// functions whose two differ (IRCallable.SourceName: a specialization clone,
-/// an arrow parameter's array instance `walk__arrow1`). Per program.
-let internal declShownNamesStorage = System.Threading.AsyncLocal<Map<string, string> ref>()
+/// Begin a compilation in this flow: install a FRESH emission state, never
+/// clearing the one found (it may be a parent flow's, shared with every sibling).
+let beginEmission () : unit = emissionStorage.Value <- newCppEmission ()
 
-let private declShownNamesCell () : Map<string, string> ref =
-    let v = declShownNamesStorage.Value
-    if isNull (box v) then
-        let fresh = ref Map.empty
-        declShownNamesStorage.Value <- fresh
-        fresh
-    else v
+/// THE EMISSION SETTINGS: what the harness or the CLI asks of every program it
+/// compiles from here on (split timing, CUDA / MPI emission), kept across
+/// programs -- so not part of the per-compilation state above. One immutable
+/// record in one AsyncLocal: a setter installs a NEW record in the current flow
+/// and never mutates one a parent flow may share; a flow that set nothing reads
+/// the defaults (everything off). The OpenMP test mode is the toolchain's
+/// (Toolchain.ompCoverageModeCell), read by setOmpTestMode below.
+type EmitModes =
+    { /// main() emits two clock checkpoints (setup / compute): see setSplitTimingMode.
+      SplitTiming: bool
+      /// The binding that starts split timing's compute clock: see setSplitTimingOnlyBinding.
+      SplitTimingOnlyBinding: string option
+      /// `where cuda` kernels are emitted for the device: see setCudaEmitMode.
+      CudaEmit: bool
+      /// `where mpi` kernels decompose across ranks: see setMpiEmitMode.
+      MpiEmit: bool }
 
-/// The IRId of the declaration being emitted (a top-level binding or a
-/// function), beside its name: membership hoisting's probes (the IRContains
-/// arm) read the hoisted structure only while their host binding or one of
-/// its probing kernels is the declaration being emitted. -1 outside
-/// genModule / genModuleSplit's item loop.
-let internal currentDeclIdStorage = System.Threading.AsyncLocal<IRId ref>()
+let private defaultEmitModes : EmitModes =
+    { SplitTiming = false; SplitTimingOnlyBinding = None; CudaEmit = false; MpiEmit = false }
 
-let currentDeclIdCell () : IRId ref =
-    let v = currentDeclIdStorage.Value
-    if isNull (box v) then
-        let fresh = ref -1
-        currentDeclIdStorage.Value <- fresh
-        fresh
-    else v
+let private emitModesStorage = System.Threading.AsyncLocal<EmitModes>()
 
-/// Collector: does THIS program assembly carry a membership-hoist plan
-/// (Optimize.MemberHoistTable)? The assembler then appends
-/// `#include "blade_member.h"` and the plans' file-scope structures.
-let internal memberUsedStorage = System.Threading.AsyncLocal<bool ref>()
+/// The current flow's settings.
+let emitModes () : EmitModes =
+    let v = emitModesStorage.Value
+    if isNull (box v) then defaultEmitModes else v
 
-/// The external stable sort (round 4 wave 4 D1, ST14, rule `external-sort
-/// v1`): the private-spool GRANT this assembly may use for a sort site (the
-/// CLI's BLADE_PRIVATE_SPOOL, threaded as ProgramEmissionOptions; None = no
-/// grant, every sort resident), and whether a site emitted the external form
-/// (the include of blade_external_sort.hpp is appended after generation).
-let internal externalSortGrantStorage = System.Threading.AsyncLocal<PrivateSpoolPolicy option ref>()
-let externalSortGrantCell () : PrivateSpoolPolicy option ref =
-    let v = externalSortGrantStorage.Value
-    if isNull (box v) then
-        let fresh = ref None
-        externalSortGrantStorage.Value <- fresh
-        fresh
-    else v
-let internal externalSortUsedStorage = System.Threading.AsyncLocal<bool ref>()
-let externalSortUsedCell () : bool ref =
-    let v = externalSortUsedStorage.Value
-    if isNull (box v) then
-        let fresh = ref false
-        externalSortUsedStorage.Value <- fresh
-        fresh
-    else v
+/// Install new settings in the current flow.
+let private setEmitModes (m: EmitModes) : unit = emitModesStorage.Value <- m
 
-let memberUsedCell () : bool ref =
-    let v = memberUsedStorage.Value
-    if isNull (box v) then
-        let fresh = ref false
-        memberUsedStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Decl.CurrentDecl` (CppEmission, CodeGenState.fs).
+let currentDeclCell () : string ref = (emission ()).Decl.CurrentDecl
+
+/// The emission state's `Decl.DeclShownNames` (CppEmission, CodeGenState.fs).
+let private declShownNamesCell () : Map<string, string> ref = (emission ()).Decl.DeclShownNames
+
+/// The emission state's `Decl.CurrentDeclId` (CppEmission, CodeGenState.fs).
+let currentDeclIdCell () : IRId ref = (emission ()).Decl.CurrentDeclId
+
+/// The emission state's `Unit.ExternalSortGrant` (CppEmission, CodeGenState.fs).
+let externalSortGrantCell () : PrivateSpoolPolicy option ref = (emission ()).Unit.ExternalSortGrant
+/// The emission state's `Unit.ExternalSortUsed` (CppEmission, CodeGenState.fs).
+let externalSortUsedCell () : bool ref = (emission ()).Unit.ExternalSortUsed
+
+/// The emission state's `Unit.MemberUsed` (CppEmission, CodeGenState.fs).
+let memberUsedCell () : bool ref = (emission ()).Unit.MemberUsed
 
 /// The file-scope structure of one membership-hoist plan: a zero-initialized
 /// static (`BLADE_MEMBER_NONE`, "not built") that the host's build fills and
@@ -331,23 +935,8 @@ let decisionSpan () : Blade.Ast.Span = emittedDeclSpan (currentDeclCell ()).Valu
 /// operator's own span (panicSpanArgs loc.Span).
 let declPanicArgs () : string = panicSpanArgs (decisionSpan ())
 
-/// G55 (the plan subject of a FUNCTION-BODY fold let): while CodeGen's
-/// genFuncBody emits a scalar fold let through the statement path, `Some
-/// (emitted C++ name, enclosing declaration, source subject)` -- the subject
-/// being `<function>.<let name>` (`fsum.s`). A decision recorded about that
-/// binding -- by its emitted name (`__v<id>`, the applied `[omp]` record), by
-/// the enclosing declaration's name, or with no subject (`""`, a decline) --
-/// is attributed to the source subject, so the fold is ONE `blade plan`
-/// subject whatever the outcome. None outside that window.
-let internal localDecisionSubjectStorage = System.Threading.AsyncLocal<(string * string * string) option ref>()
-
-let localDecisionSubjectCell () : (string * string * string) option ref =
-    let v = localDecisionSubjectStorage.Value
-    if isNull (box v) then
-        let fresh = ref None
-        localDecisionSubjectStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Decl.LocalDecisionSubject` (CppEmission, CodeGenState.fs).
+let localDecisionSubjectCell () : (string * string * string) option ref = (emission ()).Decl.LocalDecisionSubject
 
 let recordCodegenDecision (rule: string) (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) : unit =
     if Blade.Effects.Decisions.active () then
@@ -369,180 +958,29 @@ let recordCodegenDecision (rule: string) (subject: string) (outcome: Blade.Effec
                    | None -> shownDeclName (if subject = "" then decl else subject))
               Outcome = outcome; Evidence = evidence }
 
-/// Module-level expression warnings collector: exprToCpp is pure (returns a
-/// string) so it can't use CodeGenContext directly; warnings sync back into
-/// CodeGenContext after. AsyncLocal (not a shared `ref []`) so each parallel
-/// test task gets its own ref cell -- otherwise appends from one task would
-/// interleave with resets from another.
-let internal exprWarningsStorage =
-    System.Threading.AsyncLocal<string list ref>()
+/// The emission state's `Channels.ExprWarnings` (CppEmission, CodeGenState.fs).
+let exprWarningsCell () : string list ref = (emission ()).Channels.ExprWarnings
 
-let exprWarningsCell () : string list ref =
-    let v = exprWarningsStorage.Value
-    // Box to obj before isNull: F# enforces non-nullability on its own
-    // `Ref<T>` record type, even though the CLR-level default is null
-    // when AsyncLocal hasn't been assigned. The Dictionary-based caches
-    // don't need this dance because Dictionary is a BCL class that F#
-    // treats as nullable.
-    if isNull (box v) then
-        let fresh = ref []
-        exprWarningsStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Tables.ForcedDeferredIds` (CppEmission, CodeGenState.fs).
+let forcedDeferredIdsCell () : Set<int> ref = (emission ()).Tables.ForcedDeferredIds
 
-/// Ids of module-level DEFERRED bindings codegen actually FORCED (materialized
-/// under their own name at main's top level) by forceDeferredArrayInput's
-/// IRVar arm. genPrintStatements consults this: a forced binding auto-prints
-/// like any eager one; a still-deferred binding prints nothing. Nested-scope
-/// forcing (Indent > 0) is NOT recorded -- that C++ variable is block-scoped
-/// and a main-end print would not compile. Reset per program assembly.
-let internal forcedDeferredIdsStorage =
-    System.Threading.AsyncLocal<Set<int> ref>()
+/// The emission state's `Tables.BodyForceNames` (CppEmission, CodeGenState.fs).
+let bodyForceNamesCell () : System.Collections.Generic.HashSet<string> list ref = (emission ()).Tables.BodyForceNames
 
-let forcedDeferredIdsCell () : Set<int> ref =
-    let v = forcedDeferredIdsStorage.Value
-    if isNull (box v) then
-        let fresh = ref Set.empty
-        forcedDeferredIdsStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Tables.ModuleTupleChildren` (CppEmission, CodeGenState.fs).
+let moduleTupleChildrenCell () : Map<string, string list> ref = (emission ()).Tables.ModuleTupleChildren
 
-/// The holder names a FUNCTION BODY's private forces of module deferred maps
-/// (gap G75) have declared so far, innermost body on top (G190 (b)). A body
-/// forces such a map once per reading STATEMENT (the statement pre-pass of
-/// genFuncBodyScoped and genForRangeBinding), each force at the body's own
-/// scope, so a second force of the same map -- an ad.grad derivative's forward
-/// and reverse sweep, two scalar lets -- used to redeclare `forcing` /
-/// `forcing_extents` in one C++ scope. forceDeferredArrayInput consults the
-/// top set: a name already declared there takes a fresh `__bfh<id>_<name>`
-/// holder. Empty stack = main's top level (forces there are memoized and
-/// never repeat). Reset per program assembly.
-let internal bodyForceNamesStorage =
-    System.Threading.AsyncLocal<System.Collections.Generic.HashSet<string> list ref>()
+/// The emission state's `Tables.FlatTupleIds` (CppEmission, CodeGenState.fs).
+let flatTupleIdsCell () : Set<IRId> ref = (emission ()).Tables.FlatTupleIds
 
-let bodyForceNamesCell () : System.Collections.Generic.HashSet<string> list ref =
-    let v = bodyForceNamesStorage.Value
-    if isNull (box v) then
-        let fresh = ref []
-        bodyForceNamesStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Unit.CudaKernelDefs` (CppEmission, CodeGenState.fs).
+let cudaKernelDefsCell () : DeclCollector = (emission ()).Unit.CudaKernelDefs
 
-/// main()'s FLAT tuples: the module-level ctx.TupleChildren genModule /
-/// genModuleSplit end with (C++ name -> the flat leaf names). Every fusion /
-/// join emitter builds ONE flat `std::make_tuple(t_0, t_1, t_2)` while the
-/// binding's IR type is the left-nested pair tree, so the print pass must
-/// index such a tuple by FLAT leaf (`std::get<k>(t)`) and take only the
-/// parentheses from the type. Reset per program assembly.
-let internal moduleTupleChildrenStorage =
-    System.Threading.AsyncLocal<Map<string, string list> ref>()
+/// The emission state's `Unit.SymmDecls` (CppEmission, CodeGenState.fs).
+let symmDeclsCell () : DeclCollector = (emission ()).Unit.SymmDecls
 
-let moduleTupleChildrenCell () : Map<string, string list> ref =
-    let v = moduleTupleChildrenStorage.Value
-    if isNull (box v) then
-        let fresh = ref Map.empty
-        moduleTupleChildrenStorage.Value <- fresh
-        fresh
-    else v
-
-/// The bindings (by IRId, unique per program) whose C++ value is a FLAT tuple
-/// -- a fusion / join emitter's `std::make_tuple(t_0, t_1, t_2)`, an alias or
-/// a sub-tuple projection of one -- while their IR type is the left-nested
-/// pair tree. Read by the INLINE tuple-projection render (exprToCpp's
-/// IRTupleProj arm), which has no ctx.TupleChildren: a projection chain rooted
-/// at one of these ids is translated to flat leaf positions (`t[1]` of
-/// ((a, b), c) is `std::get<2>(t)`) instead of walking the nested type against
-/// a flat value (gap G42). Registered by genBinding wherever the binding's own
-/// C++ name gained TupleChildren. Reset per program assembly.
-let internal flatTupleIdsStorage =
-    System.Threading.AsyncLocal<Set<IRId> ref>()
-
-let flatTupleIdsCell () : Set<IRId> ref =
-    let v = flatTupleIdsStorage.Value
-    if isNull (box v) then
-        let fresh = ref Set.empty
-        flatTupleIdsStorage.Value <- fresh
-        fresh
-    else v
-/// Append-only, insertion-ordered line collector for the emission-side cells
-/// below. Replaces the `string list ref` they used to be: every contribution
-/// was `cell.Value <- cell.Value @ lines` (an O(n) list copy per append) and the
-/// de-duplicating ones added an O(n) `List.contains` scan on top, so collecting
-/// n declarations cost O(n^2). Here appends are amortized O(1) and membership is
-/// a hash lookup, while `Value` still reads the lines back as a list in exactly
-/// the insertion order the emitted C++ depends on.
-///
-/// `Value` is settable so the existing per-program reset sites (`.Value <- []`)
-/// keep working unchanged; assignment replaces the contents wholesale.
-type DeclCollector() =
-    let items = System.Collections.Generic.List<string>()
-    let seen = System.Collections.Generic.HashSet<string>()
-    /// Append lines unconditionally, in order.
-    member _.Append (lines: string list) = items.AddRange lines
-    /// Append `line` only if an identical line was never appended (by any
-    /// route) -- the idempotent-declaration case. Insertion order is kept.
-    member _.AppendDistinct (line: string) = if seen.Add line then items.Add line
-    /// Does any collected line satisfy `p`? Non-allocating.
-    member _.Exists (p: string -> bool) = Seq.exists p items
-    member _.Value
-        with get () : string list = List.ofSeq items
-        and set (v: string list) =
-            items.Clear()
-            seen.Clear()
-            items.AddRange v
-            for l in v do seen.Add l |> ignore
-
-/// Collector for CUDA kernel definitions destined for the .cu file. genCudaKernel
-/// appends each __global__ kernel + extern "C" wrapper here; the assembler reads
-/// it to produce the .cu (only when non-empty). AsyncLocal per-flow cell, like
-/// exprWarningsCell, so a deep emission site can contribute without a threaded return.
-let internal cudaKernelDefsStorage =
-    System.Threading.AsyncLocal<DeclCollector>()
-
-let cudaKernelDefsCell () : DeclCollector =
-    let v = cudaKernelDefsStorage.Value
-    if isNull (box v) then
-        let fresh = DeclCollector()
-        cudaKernelDefsStorage.Value <- fresh
-        fresh
-    else v
-
-/// Collector for symmetry-vector array declarations, which must live at NAMESPACE
-/// scope: MSVC (C2131) refuses to treat the ADDRESS of a function-local `static
-/// constexpr` array as a constant expression, but allocate<>'s SYMM template
-/// argument for a symmetric output needs one (rectangular outputs dodge this by
-/// passing nullptr). Mirrors cudaKernelDefsCell; reset at program assembly.
-let internal symmDeclsStorage =
-    System.Threading.AsyncLocal<DeclCollector>()
-
-let symmDeclsCell () : DeclCollector =
-    let v = symmDeclsStorage.Value
-    if isNull (box v) then
-        let fresh = DeclCollector()
-        symmDeclsStorage.Value <- fresh
-        fresh
-    else v
-
-/// Collector for module-level bindings PROMOTED to namespace scope (S0 of the
-/// kernel-body-materialization plan, docs/plan-kernel-body-materialization.md
-/// section 6). A module-level `let` is normally a `main()` local, while lifted
-/// kernels and user functions are namespace-scope -- so a namespace-scope
-/// function that must NAME a module-level binding (to forward it as a capture
-/// argument, or because the kernel body was inlined into its loop) emits an
-/// undeclared identifier. Promotion moves only the DECLARATION out to namespace
-/// scope; the initialization stays at its original point inside `main()` as a
-/// plain assignment, so evaluation order, timing phases and allocation scopes
-/// are untouched. Mirrors symmDeclsCell; reset at program assembly.
-let internal moduleGlobalDeclsStorage =
-    System.Threading.AsyncLocal<DeclCollector>()
-
-let moduleGlobalDeclsCell () : DeclCollector =
-    let v = moduleGlobalDeclsStorage.Value
-    if isNull (box v) then
-        let fresh = DeclCollector()
-        moduleGlobalDeclsStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Unit.ModuleGlobalDecls` (CppEmission, CodeGenState.fs).
+let moduleGlobalDeclsCell () : DeclCollector = (emission ()).Unit.ModuleGlobalDecls
 
 /// Per-binding-name cache for tryHoistModuleBindingDecl's pattern. The pattern
 /// embeds the binding name, so it cannot be compiled once globally -- but it
@@ -763,23 +1201,12 @@ let setOmpTestMode (on: bool) : unit = Blade.Toolchain.setOmpCoverageMode on
 /// setup and computation -- instead of one whole-body clock, so the differential
 /// harness can report compute time excluding (sometimes large) input allocation.
 /// Default OFF so every other test's single "completed in" line is unchanged.
-/// AsyncLocal for the same reason as ompTestMode.
-let internal splitTimingModeStorage =
-    System.Threading.AsyncLocal<bool ref>()
-
-let splitTimingModeCell () : bool ref =
-    let v = splitTimingModeStorage.Value
-    if isNull (box v) then
-        let fresh = ref false
-        splitTimingModeStorage.Value <- fresh
-        fresh
-    else v
-
+/// A setting (EmitModes.SplitTiming).
 let setSplitTimingMode (on: bool) : unit =
-    freshCell splitTimingModeStorage on
+    setEmitModes { emitModes () with SplitTiming = on }
 
 let splitTimingModeEnabled () : bool =
-    (splitTimingModeCell ()).Value
+    (emitModes ()).SplitTiming
 
 // ---- Floating-point fold association: fast by default, BLADE_FP_REPRO opts out --
 
@@ -813,7 +1240,7 @@ let fpReproEnabled () : bool = Blade.Toolchain.fpReproEnabled ()
 /// Which spelling selected the repro build, for the census markers and the
 /// `blade plan` fold-form lines (one phrase, so a grep finds every site).
 let fpReproReason () : string =
-    if Blade.Toolchain.envFlag "BLADE_FP_REPRO" false
+    if Blade.Toolchain.envFlag Blade.Knobs.fpRepro false
     then "BLADE_FP_REPRO=1 -- this build keeps the serial association of every fold (the reorder licence in source is unchanged)"
     else "BLADE_FP_REASSOC=0 -- this build keeps the serial association of every fold (the reorder licence in source is unchanged)"
 
@@ -906,7 +1333,7 @@ let fpReassocEnabled () : bool = not (fpReproEnabled ())
 /// whose folds keep the lex order. Changes the emission, so the exe cache keys
 /// on it for free. A function, re-read per call, like every knob here.
 let domainDiagonalEnabled () : bool =
-    Blade.Toolchain.envSwitch "BLADE_DOMAIN_DIAGONAL" <> Blade.Toolchain.SwitchOff
+    Blade.Toolchain.envSwitch Blade.Knobs.domainDiagonal <> Blade.Toolchain.SwitchOff
 
 /// The one EXPLICIT spelling `BLADE_FP_REASSOC=1` (unset does not count),
 /// for the single consumer whose reassociation is NOT a source licence: the
@@ -916,7 +1343,7 @@ let domainDiagonalEnabled () : bool =
 /// does not invent one, so that merger keeps its old opt-in polarity (corpus
 /// reynolds/026 pins the default).
 let fpReassocExplicitOptIn () : bool =
-    Blade.Toolchain.envSwitch "BLADE_FP_REASSOC" = Blade.Toolchain.SwitchOn
+    Blade.Toolchain.envSwitch Blade.Knobs.fpReassoc = Blade.Toolchain.SwitchOn
     && not (fpReproEnabled ())
 
 /// Record, for `blade plan`, which FORM a fold was emitted in (rule
@@ -1085,7 +1512,7 @@ let ompThreadEmissionEnabled () : bool = Blade.Toolchain.ompThreadEmissionEnable
 /// and can tell a knob decline from a licence decline.
 let ompThreadsSuppressedReason () : string =
     sprintf "BLADE_OMP_THREADS=%s -- this build emits no thread-level OpenMP (the omp licence in source is unchanged; omp simd is unaffected)"
-        (System.Environment.GetEnvironmentVariable("BLADE_OMP_THREADS"))
+        (Blade.Knobs.raw Blade.Knobs.ompThreads)
 
 /// The same marker as a BLOCK comment, for the INTRINSIC emitters (gram /
 /// matmul / the materialize*Form family), whose lines can be SPACE-JOINED into
@@ -1143,22 +1570,6 @@ let intrinsicRowThreading (subject: string) (dynamic: bool) : string =
 let ompSuppressedBlockMarker (requested: bool) (reason: string) : string =
     if requested then $"/* {(ompSuppressedPhrase reason)} */ " else ""
 
-/// Collector: did THIS program assembly emit a `blade_linalg::` dispatch call?
-/// Set by the gram / matmul emitters during genModule; the program assemblers
-/// append the `#include "blade_linalg.hpp"` line after body generation (the
-/// cudaKernelDefsCell collect-then-assemble pattern). AsyncLocal for the
-/// parallel test runner.
-///
-/// Codegen does not decide BLAS-vs-native: a recognised route always emits the
-/// same `blade_linalg::` call text, and the shim header's `#ifdef
-/// BLADE_HAS_BLAS` -- driven by Build.fs's OPENBLAS_DIR/BLADE_BLAS resolution --
-/// picks cblas or the native fallback at C++ compile time. The include line
-/// below is what keeps codegen and build in lockstep; Build.fs keys its
-/// -D/-I/link flags off it.
-/// Revision reuse: set when a tiled binding or a hoisted probe was emitted
-/// this assembly, so the assemblers include `blade_tilecache.hpp` (and
-/// Build.fs keys `-DBLADE_TOOLCHAIN_ID` off the include line). Same shape
-/// as linalgUsedCell.
 /// `blade run --print <names>` / `BLADE_PRINT`: WHICH top-level bindings the
 /// emitted program prints. `None` (unset, or empty) is the default and prints
 /// every printable binding, which is what every corpus pin reads.
@@ -1180,91 +1591,23 @@ let ompSuppressedBlockMarker (requested: bool) (reason: string) : string =
 /// as it does without the flag.
 let printSelection () : Set<string> option = Blade.PrintSelection.names ()
 
-let internal tilesUsedStorage =
-    System.Threading.AsyncLocal<bool ref>()
+/// The emission state's `Unit.TilesUsed` (CppEmission, CodeGenState.fs).
+let tilesUsedCell () : bool ref = (emission ()).Unit.TilesUsed
 
-let tilesUsedCell () : bool ref =
-    let v = tilesUsedStorage.Value
-    if isNull (box v) then
-        let fresh = ref false
-        tilesUsedStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Unit.FoldLanesUsed` (CppEmission, CodeGenState.fs).
+let foldLanesUsedCell () : bool ref = (emission ()).Unit.FoldLanesUsed
 
-/// Set when a fold emitted a `blade_fold::` call (the explicit K-lane vector
-/// forms and the Path B chunk partition in blade_fold_lanes.hpp); the assembly
-/// appends that include only then. Same AsyncLocal collect-then-append shape
-/// as tilesUsedCell.
-let internal foldLanesUsedStorage =
-    System.Threading.AsyncLocal<bool ref>()
+/// The emission state's `Unit.OrbitScatterUsed` (CppEmission, CodeGenState.fs).
+let orbitScatterUsedCell () : bool ref = (emission ()).Unit.OrbitScatterUsed
 
-let foldLanesUsedCell () : bool ref =
-    let v = foldLanesUsedStorage.Value
-    if isNull (box v) then
-        let fresh = ref false
-        foldLanesUsedStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Unit.PackedGemmUsed` (CppEmission, CodeGenState.fs).
+let packedGemmUsedCell () : bool ref = (emission ()).Unit.PackedGemmUsed
 
-/// Set when a fold took the ordered orbit scatter (a `blade_scatter::` call,
-/// blade_orbit_scatter.hpp); the assembly appends that include only then.
-let internal orbitScatterUsedStorage =
-    System.Threading.AsyncLocal<bool ref>()
+/// The emission state's `Handoffs.HotRowPending` (CppEmission, CodeGenState.fs).
+let hotRowPendingCell () : System.Collections.Generic.Dictionary<string, Blade.Optimize.HotRowPlan> = (emission ()).Handoffs.HotRowPending
 
-let orbitScatterUsedCell () : bool ref =
-    let v = orbitScatterUsedStorage.Value
-    if isNull (box v) then
-        let fresh = ref false
-        orbitScatterUsedStorage.Value <- fresh
-        fresh
-    else v
-
-/// Set when the native matmul arm emitted a `blade_pgemm::` call (the packed
-/// kernel in blade_packed_gemm.hpp); the assembly appends that include only
-/// then. Same AsyncLocal collect-then-append shape as tilesUsedCell.
-let internal packedGemmUsedStorage =
-    System.Threading.AsyncLocal<bool ref>()
-
-let packedGemmUsedCell () : bool ref =
-    let v = packedGemmUsedStorage.Value
-    if isNull (box v) then
-        let fresh = ref false
-        packedGemmUsedStorage.Value <- fresh
-        fresh
-    else v
-
-/// Hot-row fold scheduling handoff (Blade.Optimize.planHotRowFolds): the
-/// plan the compute binding being emitted carries, keyed by its C++ output
-/// name. Set by the two statement-form producer sites (CodeGen's
-/// function-body arm, genComputeBinding's top-level arm) around their
-/// `genApplyCombinator` call, because the apply emitter knows the output's
-/// NAME and not its let id; cleared right after. Same AsyncLocal shape as
-/// the cells above.
-let internal hotRowPendingStorage =
-    System.Threading.AsyncLocal<System.Collections.Generic.Dictionary<string, Blade.Optimize.HotRowPlan>>()
-
-let hotRowPendingCell () : System.Collections.Generic.Dictionary<string, Blade.Optimize.HotRowPlan> =
-    let v = hotRowPendingStorage.Value
-    if isNull (box v) then
-        let fresh = System.Collections.Generic.Dictionary<string, Blade.Optimize.HotRowPlan>()
-        hotRowPendingStorage.Value <- fresh
-        fresh
-    else v
-
-/// Compact row-class scheduling's twin of `hotRowPendingCell`: the
-/// Blade.Optimize.CompactRowPlan of the compact producer being emitted, keyed
-/// by its C++ output name, set around the statement-form `genApplyCombinator`
-/// call and cleared right after.
-let internal compactRowPendingStorage =
-    System.Threading.AsyncLocal<System.Collections.Generic.Dictionary<string, Blade.Optimize.CompactRowPlan>>()
-
-let compactRowPendingCell () : System.Collections.Generic.Dictionary<string, Blade.Optimize.CompactRowPlan> =
-    let v = compactRowPendingStorage.Value
-    if isNull (box v) then
-        let fresh = System.Collections.Generic.Dictionary<string, Blade.Optimize.CompactRowPlan>()
-        compactRowPendingStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Handoffs.CompactRowPending` (CppEmission, CodeGenState.fs).
+let compactRowPendingCell () : System.Collections.Generic.Dictionary<string, Blade.Optimize.CompactRowPlan> = (emission ()).Handoffs.CompactRowPending
 
 /// The probe emitted at the FIRST input read of a hoisted tile plan: every
 /// input's need/done masks, the tile hit table, and the need of each unhit
@@ -1352,91 +1695,29 @@ let tileLoopLines (ind: string) (plan: TilePlan) (loopCode: string list) : strin
        else [])
     @ [ $"{ind}}}" ]
 
-let internal linalgUsedStorage =
-    System.Threading.AsyncLocal<bool ref>()
+/// The emission state's `Unit.LinalgUsed` (CppEmission, CodeGenState.fs).
+let linalgUsedCell () : bool ref = (emission ()).Unit.LinalgUsed
 
-let linalgUsedCell () : bool ref =
-    let v = linalgUsedStorage.Value
-    if isNull (box v) then
-        let fresh = ref false
-        linalgUsedStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Unit.CudaLinalgUsed` (CppEmission, CodeGenState.fs).
+let cudaLinalgUsedCell () : bool ref = (emission ()).Unit.CudaLinalgUsed
 
-/// Collector: did THIS program assembly emit a `blade_cuda_*` (cuBLAS) dispatch
-/// call? Set when `LinAlgPatterns.resolveNodeRoute` picks `CudaBlas`; assemblers
-/// append `#include "blade_linalg_cuda.hpp"`, which Build.fs sniffs to build the
-/// companion `.cu` with nvcc and link it in.
-///
-/// A THIRD SEPARATE CELL because the three headers carry independent build
-/// consequences (`-DBLADE_HAS_BLAS`+`-lopenblas`, `-DBLADE_HAS_LAPACK`, nvcc+
-/// `-lcublas`): a host-BLAS program must not advertise CUDA, a device program
-/// must not advertise OpenBLAS, yet one program can legitimately need BOTH (a
-/// device `matmul` beside a host `dot`).
-let internal cudaLinalgUsedStorage =
-    System.Threading.AsyncLocal<bool ref>()
+/// The emission state's `Unit.LapackUsed` (CppEmission, CodeGenState.fs).
+let lapackUsedCell () : bool ref = (emission ()).Unit.LapackUsed
 
-let cudaLinalgUsedCell () : bool ref =
-    let v = cudaLinalgUsedStorage.Value
-    if isNull (box v) then
-        let fresh = ref false
-        cudaLinalgUsedStorage.Value <- fresh
-        fresh
-    else v
-
-/// Collector: did THIS program assembly emit a `blade_lapack::` dispatch call?
-/// Set by the eigh emitter; assemblers append `#include "blade_lapack.hpp"`,
-/// which Build.fs sniffs to add `-DBLADE_HAS_LAPACK`. Separate from
-/// `linalgUsedCell` (independent headers/defines) so a gram/matmul program
-/// never advertises a LAPACK dependency it doesn't have, or vice versa.
-let internal lapackUsedStorage =
-    System.Threading.AsyncLocal<bool ref>()
-
-let lapackUsedCell () : bool ref =
-    let v = lapackUsedStorage.Value
-    if isNull (box v) then
-        let fresh = ref false
-        lapackUsedStorage.Value <- fresh
-        fresh
-    else v
-
-/// Collector: did THIS program assembly emit code calling the OpenMP RUNTIME
-/// API (`omp_get_max_threads`/`omp_get_thread_num`), vs only `#pragma omp`
-/// (which needs no header)? Set by the comm-licensed parallel-fold's manual
-/// chunked path (which computes its own team size); assemblers append
-/// `#include <omp.h>`. Same shape as linalgUsedCell.
-let internal ompApiUsedStorage =
-    System.Threading.AsyncLocal<bool ref>()
-
-let ompApiUsedCell () : bool ref =
-    let v = ompApiUsedStorage.Value
-    if isNull (box v) then
-        let fresh = ref false
-        ompApiUsedStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Unit.OmpApiUsed` (CppEmission, CodeGenState.fs).
+let ompApiUsedCell () : bool ref = (emission ()).Unit.OmpApiUsed
 
 /// Optional refinement of split-timing: Some name starts the compute clock
 /// immediately before that binding (everything earlier is "input allocation"),
 /// isolating one final kernel's runtime from its input prep. None falls back to
 /// "first compute binding starts the clock". Dependency-safe: bindings emit in
 /// strict ID order, so everything the named binding reads is already emitted.
-let internal splitTimingOnlyBindingStorage =
-    System.Threading.AsyncLocal<string option ref>()
-
-let internal splitTimingOnlyBindingCell () : string option ref =
-    let v = splitTimingOnlyBindingStorage.Value
-    if isNull (box v) then
-        let fresh = ref None
-        splitTimingOnlyBindingStorage.Value <- fresh
-        fresh
-    else v
-
+/// A setting (EmitModes.SplitTimingOnlyBinding).
 let setSplitTimingOnlyBinding (name: string option) : unit =
-    freshCell splitTimingOnlyBindingStorage name
+    setEmitModes { emitModes () with SplitTimingOnlyBinding = name }
 
 let splitTimingOnlyBinding () : string option =
-    (splitTimingOnlyBindingCell ()).Value
+    (emitModes ()).SplitTimingOnlyBinding
 
 
 /// Query whether OpenMP test-mode instrumentation should be emitted.
@@ -1450,7 +1731,7 @@ let ompTestModeEnabled () : bool =
 /// nest's team with `blade_rr::ws_site_begin` / `ws_site_end`, so the C++ run
 /// record (BLADE_RUN_RECORD) carries a `workspace` row per site. Unset/`0` =
 /// no census code at all (the default emission). Read per call.
-let workspaceCensusEnabled () : bool = Blade.Toolchain.envFlag "BLADE_WORKSPACE_CENSUS" false
+let workspaceCensusEnabled () : bool = Blade.Toolchain.envFlag Blade.Knobs.workspaceCensus false
 
 /// Memcheck emission gate (BLADE_MEMCHECK=1): the generated program includes
 /// blade_memcheck.hpp, whose static Report object brackets main() with
@@ -1461,7 +1742,7 @@ let workspaceCensusEnabled () : bool = Blade.Toolchain.envFlag "BLADE_WORKSPACE_
 /// set by `blade run --memcheck` before codegen starts. Default
 /// (unset/empty/"0") emits NOTHING -- default output stays byte-identical,
 /// and the interpreter/REPL lanes never pay for it.
-let memcheckEnabled () : bool = Blade.Toolchain.envFlag "BLADE_MEMCHECK" false
+let memcheckEnabled () : bool = Blade.Toolchain.envFlag Blade.Knobs.memcheck false
 
 /// CUDA emission gate. genCudaKernel[Simplicial] emits an `extern "C"` launch
 /// call into the host .cpp plus a `__global__` kernel into a separate .cu, which
@@ -1469,49 +1750,27 @@ let memcheckEnabled () : bool = Blade.Toolchain.envFlag "BLADE_MEMCHECK" false
 /// CUDA test phase. During ordinary (host-only) compilation the .cu is never
 /// built, so a launch call would be an undefined-symbol link error; this flag
 /// keeps the `cuda` clause inert (host fallback) outside that phase. Default OFF,
-/// AsyncLocal like ompTestMode.
-let internal cudaEmitModeStorage =
-    System.Threading.AsyncLocal<bool ref>()
-
-let cudaEmitModeCell () : bool ref =
-    let v = cudaEmitModeStorage.Value
-    if isNull (box v) then
-        let fresh = ref false
-        cudaEmitModeStorage.Value <- fresh
-        fresh
-    else v
-
+/// a setting (EmitModes.CudaEmit).
 /// Enable/disable actual CUDA kernel emission (called by the CUDA test phase).
 let setCudaEmitMode (on: bool) : unit =
-    freshCell cudaEmitModeStorage on
+    setEmitModes { emitModes () with CudaEmit = on }
 
 /// Query whether CUDA kernels should actually be emitted (vs host fallback).
 let cudaEmitModeEnabled () : bool =
-    (cudaEmitModeCell ()).Value
+    (emitModes ()).CudaEmit
 
 /// MPI emission gate. When ON, `where mpi` kernels decompose across ranks (SPMD:
 /// slab/flat-range local loop + MPI_Allgatherv), and the program gains
 /// MPI_Init/Finalize + `#include <mpi.h>` (needs -lmsmpi, runs meaningfully only
 /// under mpiexec). OFF during ordinary compilation, so the default suite never
-/// needs an MPI toolchain. Same AsyncLocal pattern as cudaEmitMode.
-let internal mpiEmitModeStorage =
-    System.Threading.AsyncLocal<bool ref>()
-
-let mpiEmitModeCell () : bool ref =
-    let v = mpiEmitModeStorage.Value
-    if isNull (box v) then
-        let fresh = ref false
-        mpiEmitModeStorage.Value <- fresh
-        fresh
-    else v
-
+/// needs an MPI toolchain. A setting (EmitModes.MpiEmit).
 /// Enable/disable MPI decomposition emission (`blade run --mpi N`, MPI tests).
 let setMpiEmitMode (on: bool) : unit =
-    freshCell mpiEmitModeStorage on
+    setEmitModes { emitModes () with MpiEmit = on }
 
 /// Query whether MPI decomposition should actually be emitted (vs serial).
 let mpiEmitModeEnabled () : bool =
-    (mpiEmitModeCell ()).Value
+    (emitModes ()).MpiEmit
 
 /// The MPI datatype constant for an element type, or None when it has no direct
 /// MPI datatype (bool, structs -- not MPI-eligible; Allgatherv needs a native
@@ -1544,20 +1803,8 @@ let moduleUsesMpi (modul: IRModule) : bool =
 let moduleHybridMpiOmp (modul: IRModule) : bool =
     modul.Functions |> List.exists (fun f -> f.IsMpiParallel && f.IsOmpParallel)
 
-/// Whether the program CURRENTLY being assembled has MPI scaffolding (emit gate
-/// on AND module uses mpi) -- MPI_Init has run and __blade_mpi_rank/size exist.
-/// Set alongside the generators' mpiOn computation; consumed by provider-I/O
-/// intercepts (distributed packed reads, rank-0 write guards).
-let internal mpiProgramOnStorage =
-    System.Threading.AsyncLocal<bool ref>()
-
-let internal mpiProgramOnCell () : bool ref =
-    let v = mpiProgramOnStorage.Value
-    if isNull (box v) then
-        let fresh = ref false
-        mpiProgramOnStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Unit.MpiProgramOn` (CppEmission, CodeGenState.fs).
+let internal mpiProgramOnCell () : bool ref = (emission ()).Unit.MpiProgramOn
 
 let setMpiProgramOn (on: bool) : unit =
     (mpiProgramOnCell ()).Value <- on
@@ -1566,30 +1813,8 @@ let mpiProgramOn () : bool =
     (mpiProgramOnCell ()).Value
 
 
-/// Expression-position codegen refusals, verbatim, for the `#error` directives
-/// the assembler appends to the generated translation unit. Separate from
-/// `exprWarningsCell` because that cell also carries `codegenError`'s messages
-/// (which already emit their own `#error` at the refusal site) and the
-/// unresolved-type notes, none of which should be re-emitted.
-///
-/// WHY this exists. `exprError` alone emits a bare `BLADE_CODEGEN_ERROR_...`
-/// identifier. That does fail the C++ compile -- but as an
-/// "identifier not declared" from g++, not as a Blade refusal. The corpus
-/// runner's `// REJECT-AT: codegen` verdict is decided by
-/// `cppCode.Contains "#error"` (tests/Runner.fs), so without this the entire
-/// expression-position sentinel class could never form a PASSING reject probe.
-/// AsyncLocal per-flow ref for the same per-parallel-test-task isolation as
-/// exprWarningsCell.
-let internal exprSentinelsStorage =
-    System.Threading.AsyncLocal<string list ref>()
-
-let exprSentinelsCell () : string list ref =
-    let v = exprSentinelsStorage.Value
-    if isNull (box v) then
-        let fresh = ref []
-        exprSentinelsStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Channels.ExprSentinels` (CppEmission, CodeGenState.fs).
+let exprSentinelsCell () : string list ref = (emission ()).Channels.ExprSentinels
 
 // UNHANDLED IR NODES, as opposed to deliberate refusals.
 //
@@ -1610,16 +1835,8 @@ let exprSentinelsCell () : string list ref =
 // the C++ compiler is ever invoked. The `#error` half is kept as-is: the test
 // harness drives codegen directly rather than through the driver, and the
 // guard is what its codegen-stage verdict reads.
-let internal unhandledNodesStorage =
-    System.Threading.AsyncLocal<(string * string) list ref>()
-
-let unhandledNodesCell () : (string * string) list ref =
-    let v = unhandledNodesStorage.Value
-    if isNull (box v) then
-        let fresh = ref []
-        unhandledNodesStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Channels.UnhandledNodes` (CppEmission, CodeGenState.fs).
+let unhandledNodesCell () : (string * string) list ref = (emission ()).Channels.UnhandledNodes
 
 /// Record that `nodeName` reached codegen with no arm in `position`, tagging it
 /// with the declaration being emitted. Deduplicated: one loop nest can render
@@ -1669,16 +1886,8 @@ let takeUnhandledIRNodeDiagnostics () : Blade.Diagnostics.Diagnostic list =
 // therefore refuses only when the generated source actually carries a
 // marker; otherwise the channel is drained and dropped, preserving the
 // discarded-render behavior byte for byte.
-let internal codegenRefusalsStorage =
-    System.Threading.AsyncLocal<(string * string) list ref>()
-
-let codegenRefusalsCell () : (string * string) list ref =
-    let v = codegenRefusalsStorage.Value
-    if isNull (box v) then
-        let fresh = ref []
-        codegenRefusalsStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Channels.CodegenRefusals` (CppEmission, CodeGenState.fs).
+let codegenRefusalsCell () : (string * string) list ref = (emission ()).Channels.CodegenRefusals
 
 let recordCodegenRefusal (msg: string) : unit =
     let cell = codegenRefusalsCell ()
@@ -1731,114 +1940,28 @@ let takeCodegenRefusalDiagnostics (cppCode: string) : Blade.Diagnostics.Diagnost
 // consumer that renders an operand before deciding it takes the streamed
 // route -- therefore cost nothing, which is the lazy-rendering trap
 // `exprError` cannot avoid.
-let internal streamedBindingsStorage = System.Threading.AsyncLocal<Map<IRId, string> ref>()
-let internal streamedMaskStorage = System.Threading.AsyncLocal<Set<string> ref>()
-let internal streamedLeaksStorage = System.Threading.AsyncLocal<(string * string * string) list ref>()
 
-let private asyncCell (storage: System.Threading.AsyncLocal<'T ref>) (empty: 'T) : 'T ref =
-    let v = storage.Value
-    if isNull (box v) then
-        let fresh = ref empty
-        storage.Value <- fresh
-        fresh
-    else v
-
-let private streamedBindingsCell () = asyncCell streamedBindingsStorage Map.empty
-let private streamedMaskCell () = asyncCell streamedMaskStorage Set.empty
-let private streamedLeaksCell () = asyncCell streamedLeaksStorage []
-/// DEFERRED VALUES NEVER REACH C++ EITHER (floor round F9, gap G279): a `let`
-/// of a map with no `|> compute` emits only a comment, so nothing named after
-/// it exists until a consumer forces it under its own name
-/// (CodeGenBinding.forceDeferredArrayInput). id -> emitted name of every such
-/// binding not yet forced anywhere in the program; the forwarded-capture
-/// renderer (CodeGenExprSupport.captureForwardArgs) answers a capture of one
-/// with a refusal sentinel settled exactly like a streamed leak. Removal on ANY
-/// force keeps the check conservative (no refusal of a name some scope stores).
-let internal deferredUnstoredStorage = System.Threading.AsyncLocal<Map<IRId, string> ref>()
-let internal deferredMaskStorage = System.Threading.AsyncLocal<Set<string> ref>()
-let private deferredUnstoredCell () = asyncCell deferredUnstoredStorage Map.empty
-let private deferredMaskCell () = asyncCell deferredMaskStorage Set.empty
-/// PRINT REPLAY (rec-print-replay v1, round 4 wave 4 B1). An ADMITTED plan
-/// (CodeGenBinding.planRecPrintReplays): x is never stored; its ring sweep
-/// (the `__replay_<x>` binding) is one C++ lambda `Sweep` run through
-/// `blade_rt::replay_sweep` -- once at the replay binding's slot (filling the
-/// snapshots), once at x's print slot (printing each row).
-type RecReplayPlan =
-    { TargetId: int
-      TargetName: string
-      ReplayId: int
-      Sweep: string
-      /// The trajectory's rank (rows have rank - 1), element C++ type and
-      /// static extents (leading = the recursion axis).
-      Rank: int
-      ElemCpp: string
-      Extents: int64 list
-      /// (row p, snapshot binding id, its C++ name) -- `__snap_<p>_<x> = x(p)`.
-      Snapshots: (int64 * int * string) list }
-let internal recReplayPlansStorage = System.Threading.AsyncLocal<RecReplayPlan list ref>()
-/// The plan whose sweep body is being emitted (the IRReplayRow arm reads it).
-let internal recReplayActiveStorage = System.Threading.AsyncLocal<(RecReplayPlan * Map<int64, string>) option ref>()
-let recReplayPlansCell () = asyncCell recReplayPlansStorage []
-let recReplayActiveCell () = asyncCell recReplayActiveStorage None
-/// The LU column-major companions THIS program emitted (gap G109, round 4
-/// wave 4 lane K; Blade.Optimize.LuCompanionTable admits, the C++ emitter
-/// builds): factor binding id -> the C++ name of the `blade_lu_cm` object
-/// kept beside (LU, piv). Set only when the factor's ROUTED arm emitted it,
-/// so a solve reads a companion that exists.
-let internal luCompanionStorage = System.Threading.AsyncLocal<Map<IRId, string> ref>()
-let private luCompanionCell () = asyncCell luCompanionStorage Map.empty
+/// The emission state's `Tables.StreamedBindings` (CppEmission, CodeGenState.fs).
+let private streamedBindingsCell () = (emission ()).Tables.StreamedBindings
+/// The emission state's `Scope.StreamedMask` (CppEmission, CodeGenState.fs).
+let private streamedMaskCell () = (emission ()).Scope.StreamedMask
+/// The emission state's `Channels.StreamedLeaks` (CppEmission, CodeGenState.fs).
+let private streamedLeaksCell () = (emission ()).Channels.StreamedLeaks
+/// The emission state's `Tables.DeferredUnstored` (CppEmission, CodeGenState.fs).
+let private deferredUnstoredCell () = (emission ()).Tables.DeferredUnstored
+/// The emission state's `Scope.DeferredMask` (CppEmission, CodeGenState.fs).
+let private deferredMaskCell () = (emission ()).Scope.DeferredMask
+/// The emission state's `Facts.RecReplayPlans` (CppEmission, CodeGenState.fs).
+let recReplayPlansCell () = (emission ()).Facts.RecReplayPlans
+/// The emission state's `Tables.RecReplayActive` (CppEmission, CodeGenState.fs).
+let recReplayActiveCell () = (emission ()).Tables.RecReplayActive
+/// The emission state's `Tables.LuCompanion` (CppEmission, CodeGenState.fs).
+let private luCompanionCell () = (emission ()).Tables.LuCompanion
 let noteLuCompanion (factorId: IRId) (cppName: string) : unit =
     let cell = luCompanionCell ()
     cell.Value <- Map.add factorId cppName cell.Value
 let luCompanionOf (factorId: IRId) : string option =
     Map.tryFind factorId (luCompanionCell ()).Value
-
-/// Per-program reset, beside the other codegen channels (fresh refs: see
-/// `freshCell`).
-let resetStreamedValueState () : unit =
-    freshCell streamedBindingsStorage Map.empty
-    freshCell streamedMaskStorage Set.empty
-    freshCell streamedLeaksStorage []
-    freshCell deferredUnstoredStorage Map.empty
-    freshCell deferredMaskStorage Set.empty
-    freshCell recReplayPlansStorage []
-    freshCell recReplayActiveStorage None
-
-/// Every per-PROGRAM cell this file owns, reset for a new assembly by
-/// installing fresh state in the current flow (`freshCell`) -- never by
-/// mutating a ref that a parent flow, and through it a sibling pipeline,
-/// may share. The mode flags (`setOmpTestMode`, `setCudaEmitMode`, ...)
-/// are settings, not per-program state, and are not touched here.
-let resetProgramStateCells () : unit =
-    freshCell exprWarningsStorage []
-    freshCell exprSentinelsStorage []
-    freshCell unhandledNodesStorage []
-    freshCell codegenRefusalsStorage []
-    freshCell currentDeclStorage ""
-    freshCell currentDeclIdStorage -1
-    freshCell memberUsedStorage false
-    freshCell externalSortGrantStorage None
-    freshCell externalSortUsedStorage false
-    freshCell declShownNamesStorage Map.empty
-    freshCell forcedDeferredIdsStorage Set.empty
-    freshCell bodyForceNamesStorage []
-    freshCell moduleTupleChildrenStorage Map.empty
-    freshCell flatTupleIdsStorage Set.empty
-    cudaKernelDefsStorage.Value <- DeclCollector()
-    symmDeclsStorage.Value <- DeclCollector()
-    moduleGlobalDeclsStorage.Value <- DeclCollector()
-    freshCell linalgUsedStorage false
-    freshCell tilesUsedStorage false
-    freshCell packedGemmUsedStorage false
-    freshCell orbitScatterUsedStorage false
-    freshCell cudaLinalgUsedStorage false
-    freshCell lapackUsedStorage false
-    freshCell luCompanionStorage Map.empty
-    freshCell ompApiUsedStorage false
-    freshCell mpiProgramOnStorage false
-    freshCell userNameRenamesStorage Map.empty
-    freshCell userSpellingCensusStorage Set.empty
-    resetStreamedValueState ()
 
 /// A `.stream` binding was emitted under C++ name `name`: from here on, a
 /// render of that binding as a value is a leak unless a scope masks it.
@@ -2098,9 +2221,7 @@ let private baseCppName (name: string) : string =
 /// binding that keeps its spelling is never a key and no emitted spelling is
 /// one, so re-sanitizing an already emitted name is the identity.
 let sanitizeCppName (name: string) : string =
-    let r = userNameRenamesStorage.Value
-    if isNull (box r) then baseCppName name
-    else match Map.tryFind name r.Value with Some t -> t | None -> baseCppName name
+    match Map.tryFind name (emission ()).Names.UserNameRenames.Value with Some t -> t | None -> baseCppName name
 
 /// The suffixes the emitters append to a binding's C++ name (a census of the
 /// `{name}_...` spellings in CodeGen*.fs and the provider emitters; a
@@ -2317,8 +2438,7 @@ let private lengthenPast (census: Set<string>) (s: string) : string =
 /// spelling unless the program spells it too (gap G252: `let __v3 = 10.0` read
 /// inside a function whose own local is `__v3` read 6.0 for 13.0).
 let avoidUserSpelled (s: string) : string =
-    let c = userSpellingCensusStorage.Value
-    if isNull (box c) then s else lengthenPast c.Value s
+    lengthenPast (emission ()).Names.UserSpellingCensus.Value s
 
 /// The C++ name of the body-local / temporary for IR id `id`: `__v<id>`, unless
 /// the program spells that.
@@ -2372,7 +2492,7 @@ let rangeHolderName (i: int) (s: string) : string =
     $"__range{i}_{(prefixFamilyHole bareRangeWord s)}"
 
 /// THE C++ NAME TABLE OF ONE PROGRAM (gap G252), installed per program assembly
-/// (after `resetProgramStateCells`). It returns the module with its CALLABLES
+/// (after `beginEmission`). It returns the module with its CALLABLES
 /// renamed at IR level (Name only: SourceName, which frames and diagnostics
 /// print, is kept; call sites resolve by id through VarNames, so the rename is
 /// total), installs the RAW-keyed rename table of the BINDINGS
@@ -2530,7 +2650,7 @@ let installCppNameTable (modul: IRModule) : IRModule =
             else
                 anyChanged <- true
                 { f with Name = name; Params = ps; Captures = cs })
-    freshCell userNameRenamesStorage (renames |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq)
+    (emission ()).Names.UserNameRenames.Value <- (renames |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq)
     // The census of the program's FINAL spellings the minted names avoid. A
     // lowering temporary named `__v<id>` after its own id is the emitter's own
     // name, not a user spelling.
@@ -2543,7 +2663,7 @@ let installCppNameTable (modul: IRModule) : IRModule =
                 for p in f.Params do if p.Name <> $"__v{p.VarId}" then yield p.Name
                 for c in f.Captures do if c.Name <> $"__v{c.Id}" then yield c.Name }
         |> Set.ofSeq
-    freshCell userSpellingCensusStorage userSpellings
+    (emission ()).Names.UserSpellingCensus.Value <- userSpellings
     if not anyChanged then modul else { modul with Functions = functions }
 
 

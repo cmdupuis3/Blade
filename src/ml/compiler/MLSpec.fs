@@ -8,6 +8,13 @@ type SpecEntry = { L: int; Parity: int; Mult: int }
 type Spec = SpecEntry list
 type TPConfig = { Spec1: Spec; Spec2: Spec; SpecOut: Spec }
 
+/// A spec as [(l, parity, mult), ...], for messages.
+let specText (s: Spec) : string =
+    "[" + (s |> List.map (fun e -> $"({e.L}, {e.Parity}, {e.Mult})") |> String.concat ", ") + "]"
+
+/// The failure channel (K17): the counting layer contradicting itself is an internal failure.
+let private internalError (message: string) : 'a = Blade.Failure.internalError "ml spec counting" message
+
 let dim (e: SpecEntry) = 2 * e.L + 1
 let blockDim (e: SpecEntry) = e.Mult * dim e
 let totalDim (s: Spec) = s |> List.sumBy blockDim
@@ -245,8 +252,7 @@ let private s2TpWeightDim (comp: S2Component) (s: Spec) : int =
     let packed, _ = s2TpCompaction comp s
     let closed = s2TpWeightDimClosed comp s
     if packed <> closed then
-        failwithf "internal: S2 %s compaction of the self-TP enumerated %d packed slots but the closed form says %d (spec %A)"
-            (match comp with S2Sym -> "symmetric" | S2Alt -> "antisymmetric") packed closed s
+        internalError $"""S2 {(match comp with S2Sym -> "symmetric" | S2Alt -> "antisymmetric")} compaction of the self-TP enumerated {packed} packed slots but the closed form says {closed} (spec {specText s})"""
     packed
 
 /// dim of the exchange-SYMMETRIC equivariant bilinear maps s x s -> tp_spec
@@ -402,9 +408,9 @@ let private peelSector (what: string) (p: int) (off: int) (hist: int[]) : SpecEn
     let check (stage: string) =
         for i in 0 .. histWidth off - 1 do
             if h[i] < 0 then
-                failwith $"internal: {what} weight histogram went negative (parity {p}, weight {(i - off)}, {stage})"
+                internalError $"{what} weight histogram went negative (parity {p}, weight {(i - off)}, {stage})"
             if h[i] <> h[histWidth off - 1 - i] then
-                failwith $"internal: {what} weight histogram is not w <-> -w symmetric (parity {p}, weight {(i - off)}, {stage})"
+                internalError $"{what} weight histogram is not w <-> -w symmetric (parity {p}, weight {(i - off)}, {stage})"
     check "before the peel"
     let out = ResizeArray<SpecEntry> ()
     for l in off .. -1 .. 0 do
@@ -415,7 +421,7 @@ let private peelSector (what: string) (p: int) (off: int) (hist: int[]) : SpecEn
                 h[off + w] <- h[off + w] - c
             check $"after peeling l={l}"
     if h |> Array.exists (fun x -> x <> 0) then
-        failwithf "internal: %s weight histogram did not peel to zero (parity %d, residue %A)" what p h
+        internalError $"{what} weight histogram did not peel to zero (parity {p}, residue {Blade.StableKey.text (box h)})"
     List.ofSeq out
 
 /// Sym^k(V) / Lambda^k(V) as a spec, merged-canonical ascending by
@@ -423,7 +429,7 @@ let private peelSector (what: string) (p: int) (off: int) (hist: int[]) : SpecEn
 /// Coq-proved cardinalities every call: total_dim(Sym^k)=C(n+k-1,k),
 /// total_dim(Lambda^k)=C(n,k), n=total_dim s.
 let powerSpec (kind: PowerKind) (s: Spec) (k: int) : Spec =
-    if k < 0 then failwith $"internal: {powerName kind} with negative k ({k})"
+    if k < 0 then internalError $"{powerName kind} with negative k ({k})"
     let n = totalDim s
     let lMax = s |> List.fold (fun a e -> max a e.L) 0
     let off = lMax * k
@@ -435,8 +441,7 @@ let powerSpec (kind: PowerKind) (s: Spec) (k: int) : Spec =
         |> List.map (fun ((l, p), es) -> { L = l; Parity = p; Mult = es |> List.sumBy _.Mult })
     let expected = match kind with PowSym -> binomial (n + k - 1) k | PowAlt -> binomial n k
     if int64 (totalDim res) <> expected then
-        failwithf "internal: %s(spec, %d) decomposed to total_dim %d but the basis cardinality is %d (spec %A)"
-            (powerName kind) k (totalDim res) expected s
+        internalError $"{powerName kind}(spec, {k}) decomposed to total_dim {totalDim res} but the basis cardinality is {expected} (spec {specText s})"
     res
 
 /// Sym^k(V): the degree-k monomial space, whose basis is the canonical
@@ -518,12 +523,12 @@ let polyCopies (s: Spec) : PolyCopy list =
 /// j l` emits `Occurrences` in (pinned against it in tests, since MLSpec
 /// stays dependency-free). COUNTS come from `powerSpec PowSym [(l,p,1)] j`.
 let symOccurrences (l: int) (p: int) (j: int) : (int * int) list =
-    if j < 1 then failwith $"internal: symOccurrences with degree {j} (must be >= 1)"
+    if j < 1 then internalError $"symOccurrences with degree {j} (must be >= 1)"
     let entries = powerSpec PowSym [ { L = l; Parity = p; Mult = 1 } ] j
     let want = (j * p) % 2
     for e in entries do
         if e.Parity <> want then
-            failwith $"internal: Sym^{j}(V_{l} parity {p}) produced an occurrence of parity {e.Parity} (the copy-power parity rule says {want})"
+            internalError $"Sym^{j}(V_{l} parity {p}) produced an occurrence of parity {e.Parity} (the copy-power parity rule says {want})"
     entries
     |> List.sortByDescending _.L
     |> List.collect (fun e -> [ for c in 0 .. e.Mult - 1 -> (e.L, c) ])
@@ -568,7 +573,7 @@ type PolyLabel = {
 /// k`'s multiplicity; (2) sum_(L,P) count*(2L+1) = C(total_dim s+k-1,k) --
 /// redundant given (1), but catches grouping bugs for free.
 let polyLabels (s: Spec) (k: int) : PolyLabel list =
-    if k < 0 then failwith $"internal: polyLabels with negative k ({k})"
+    if k < 0 then internalError $"polyLabels with negative k ({k})"
     let copies = polyCopies s |> List.toArray
     let n = copies.Length
     // occ.[c].[j] -- the occurrence list of copy c at degree j (index 0 unused).
@@ -618,14 +623,12 @@ let polyLabels (s: Spec) (k: int) : PolyLabel list =
         |> List.map (fun e -> ((e.L, e.Parity), e.Mult))
         |> Map.ofList
     if got <> want then
-        failwithf "internal: the Sym^%d label basis of %A counts %A per (L, parity) but sym_spec says %A"
-            k s (Map.toList got) (Map.toList want)
+        internalError $"the Sym^{k} label basis of {specText s} counts {Blade.StableKey.text (box (Map.toList got))} per (L, parity) but sym_spec says {Blade.StableKey.text (box (Map.toList want))}"
     // (2) dimension closure against the Coq-proved basis cardinality
     let dimSum = got |> Map.fold (fun acc (l, _) c -> acc + int64 c * int64 (2 * l + 1)) 0L
     let expected = binomial (totalDim s + k - 1) k
     if dimSum <> expected then
-        failwithf "internal: the Sym^%d label basis of %A spans %d dimensions but the basis cardinality is %d"
-            k s dimSum expected
+        internalError $"the Sym^{k} label basis of {specText s} spans {dimSum} dimensions but the basis cardinality is {expected}"
     labels
 
 /// Label multiplicity per (L, parity) -- equal to `symPowerSpec s k` block

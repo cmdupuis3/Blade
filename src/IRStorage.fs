@@ -1455,6 +1455,7 @@ let storedLeafTraversal (builder: IRBuilder) (leaf: IRExpr) : IRExpr option =
 let rewriteStoredLeaves (builder: IRBuilder) (isStored: IRId -> bool) (tree: IRExpr) : (IRExpr * bool) option =
     let mutable ok = true
     let mutable changed = false
+    // WALKER: spine -- follows a fused-fold IRFusion tree to its leaves; default e = "leaf left as written" (deferred, fused by every lane); caller then keeps compExpr unless `changed` (CodeGenBinding.genReduceComputeBindingUnheld, CodeGenBinding.tryReduceSpineRoute, Loops.storedLeafRewrite)
     let rec go (e: IRExpr) =
         match e with
         | IRFusion (l, r) -> IRFusion (go l, go r)

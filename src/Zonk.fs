@@ -244,7 +244,7 @@ type SubscriptGuardCtx = {
     /// a reduction result) and never a user binder a compiler pass renamed
     /// (isUserProvenanceName).
     CoordVars: System.Collections.Generic.HashSet<IRId>
-    /// Calls the checker REPLACED after typing them (TypeEnv.ArrowRetargets,
+    /// Calls the checker REPLACED after typing them (SharedTables.ArrowRetargets,
     /// by node): a call handing an array to an arrow parameter is the call of
     /// that declaration's array instance. Zonked in place of the original.
     Retargets: System.Collections.Generic.Dictionary<TypedExpr, TypedExpr>
@@ -253,7 +253,7 @@ type SubscriptGuardCtx = {
     /// guarded -- in place of the application.
     Subscripts: System.Collections.Generic.Dictionary<TypedExpr, TypedExpr>
     /// The grouping (`gk`, the bare group_keys name) a `group_by` result's
-    /// OUTER slot came from, by that slot's id (TypeEnv.GroupOuters): what
+    /// OUTER slot came from, by that slot's id (SharedTables.GroupOuters): what
     /// its group count, each group's length and its key type are read from.
     GroupOuter: IRId -> TypedExpr option
 }
@@ -1025,7 +1025,7 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
             // a NAMED axis included, whose reads formalism 3.10 guarantees --
             // and no guard is placed after zonk. A plain declaration's
             // parameter gets an ARRAY INSTANCE per named axis instead
-            // (TypeEnv.FuncAxisSubscriptParams); a pack's elements cannot be
+            // (SharedTables.FuncAxisSubscriptParams); a pack's elements cannot be
             // fixed one by one, so the read is checked against the element's
             // own extent for every caller, named or anonymous alike.
             | IxKPlain, SymNone when ix.Rank <= 1

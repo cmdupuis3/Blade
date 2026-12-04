@@ -96,9 +96,9 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                 // an arity-2 var would refuse in `unify` instead, which reports
                 // the raw IRTArrow rather than prodsum's own rank guidance.
                 let materialize =
-                    match env.Subst.Resolve t.Type with
-                    | IRTInfer vid when env.Subst.GetArityConstraint vid = Some 1
-                                        || (env.Subst.GetArityConstraint vid).IsNone ->
+                    match env.Shared.Subst.Resolve t.Type with
+                    | IRTInfer vid when env.Shared.Subst.GetArityConstraint vid = Some 1
+                                        || (env.Shared.Subst.GetArityConstraint vid).IsNone ->
                         requireArrayArg env t "prodsum" |> Result.map ignore
                     | _ -> Ok ()
                 materialize |> Result.bind (fun () ->
@@ -107,7 +107,7 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                 // array is refused as `*` over it is. A generic element is
                 // judged per instance.
                 let nonNumericCells =
-                    match env.Subst.Resolve t.Type with
+                    match env.Shared.Subst.Resolve t.Type with
                     | ArrayElem _ -> nonNumericOperandOf env t.Type
                     | _ -> None
                 match nonNumericCells with
@@ -118,14 +118,14 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                                             + "numbers -- Blade converts nothing implicitly. Convert the cells explicitly with a "
                                             + "numeric cast (`prodsum(Float64(m), v)`)."))
                 | None ->
-                (match env.CurrentGenericObligations, env.Subst.Resolve t.Type with
+                (match env.CurrentGenericObligations, env.Shared.Subst.Resolve t.Type with
                  | Some acc, ArrayElem arr ->
-                     (match IR.stripUnits (env.Subst.Resolve arr.ElemType) with
-                      | IRTInfer v when env.Subst.IsPolymorphicId v && (env.Subst.GetLiteralDefault v).IsNone ->
+                     (match IR.stripUnits (env.Shared.Subst.Resolve arr.ElemType) with
+                      | IRTInfer v when env.Shared.Subst.IsPolymorphicId v && (env.Shared.Subst.GetLiteralDefault v).IsNone ->
                           acc.Add(GONumericOperand (v, "prodsum", false))
                       | _ -> ())
                  | _ -> ())
-                match env.Subst.Resolve t.Type with
+                match env.Shared.Subst.Resolve t.Type with
                 // Fold refusal first, for reduce()'s reason (see there).
                 | ArrayElem arrTy when arrTy.IndexTypes |> List.exists (fun ix -> ix.Symmetry = SymWreath) ->
                     let ix = arrTy.IndexTypes |> List.find (fun ix -> ix.Symmetry = SymWreath)
@@ -173,19 +173,19 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                         // before -- the refusals are unchanged, only the
                         // accepted mixed-numeric case moves.
                         let joinElem (acc: IRType) (next: IRType) : Result<IRType, TypeError> =
-                            match IR.stripUnits (env.Subst.Resolve acc),
-                                  IR.stripUnits (env.Subst.Resolve next) with
+                            match IR.stripUnits (env.Shared.Subst.Resolve acc),
+                                  IR.stripUnits (env.Shared.Subst.Resolve next) with
                             | IRTScalar a, IRTScalar b when a = b -> Ok acc
                             | IRTScalar a, IRTScalar b ->
                                 (match IR.promoteElemType a b with
                                  | Some p -> Ok (IRTScalar p)
-                                 | None -> unify env.Subst acc next |> Result.map (fun () -> acc))
+                                 | None -> unify env.Shared.Subst acc next |> Result.map (fun () -> acc))
                             // One side still generic: the concrete side is the
                             // best answer available, and binding the var to it
                             // is the #18 miscompile.
                             | IRTScalar _, IRTInfer _ -> Ok acc
                             | IRTInfer _, IRTScalar _ -> Ok next
-                            | _ -> unify env.Subst acc next |> Result.map (fun () -> acc)
+                            | _ -> unify env.Shared.Subst acc next |> Result.map (fun () -> acc)
                         // UNITS MULTIPLY: prodsum is a sum of PRODUCTS, so the
                         // result's element unit is the product of the operands'
                         // (as for `a * b`), not the first operand's -- the
@@ -193,10 +193,10 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                         // which typed prodsum(meters, seconds) as meters.
                         let joinElemUnits (acc: IRType) (next: IRType) : Result<IRType, TypeError> =
                             joinElem acc next |> Result.bind (fun joined ->
-                                unitRulesForOpWith OpMul (IR.getUnits (env.Subst.Resolve acc))
-                                                         (IR.getUnits (env.Subst.Resolve next)) None
+                                unitRulesForOpWith OpMul (IR.getUnits (env.Shared.Subst.Resolve acc))
+                                                         (IR.getUnits (env.Shared.Subst.Resolve next)) None
                                 |> Result.map (fun u ->
-                                    let bare = IR.stripUnits (env.Subst.Resolve joined)
+                                    let bare = IR.stripUnits (env.Shared.Subst.Resolve joined)
                                     match u with
                                     | Some u -> IRTUnitAnnotated (bare, u)
                                     | None -> bare))
@@ -212,7 +212,7 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                 // A `T^k` operand with k <> 1: the caret already declared the
                 // rank, so this is the same refusal as a concrete rank-k array
                 // and reads better than "requires array arguments" would.
-                | IRTInfer vid when (env.Subst.GetArityConstraint vid |> Option.exists (fun k -> k <> 1)) ->
+                | IRTInfer vid when (env.Shared.Subst.GetArityConstraint vid |> Option.exists (fun k -> k <> 1)) ->
                     Error (ReductionFormErr "prodsum() supports only rank-1 arrays (fibers); pass each operand's innermost slice")
                 | _ ->
                     Error (ReductionFormErr "prodsum() requires array arguments"))
@@ -238,17 +238,17 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
             // otherwise), and swapping a peeled row out of that position would
             // change which rule applies.
             let bareElemOf (t: TypedExpr) =
-                match env.Subst.Resolve t.Type with
-                | ArrayElem a -> Some (IR.stripUnits (env.Subst.Resolve a.ElemType))
+                match env.Shared.Subst.Resolve t.Type with
+                | ArrayElem a -> Some (IR.stripUnits (env.Shared.Subst.Resolve a.ElemType))
                 | _ -> None
             let anyRagged =
                 tArgs |> List.exists (fun t ->
-                    match env.Subst.Resolve t.Type with
+                    match env.Shared.Subst.Resolve t.Type with
                     | ArrayElem a ->
                         a.IndexTypes |> List.exists (fun ix ->
                             isRaggedRowKind ix.IxKind || isRaggedFamilyKind ix.IxKind)
                     | _ -> false)
-            let joined = IR.stripUnits (env.Subst.Resolve elemTy)
+            let joined = IR.stripUnits (env.Shared.Subst.Resolve elemTy)
             let ordered =
                 if anyRagged || tArgs.Length < 2 || bareElemOf (List.head tArgs) = Some joined then tArgs
                 else
@@ -271,7 +271,7 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
 /// only producers of Dist values.
 and inferDistPack ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (args: Expr list) : TypeResult<TypedExpr> =
     args |> List.map (inferExpr env) |> sequenceResults |> Result.bind (fun tArgs ->
-        match env.Subst.Resolve tArgs.Head.Type with
+        match env.Shared.Subst.Resolve tArgs.Head.Type with
         | ArrayElem a1 ->
             let order = tArgs.Length
             Ok (mkTyped (TExprTuple tArgs) (IRTDist (order, a1.ElemType, a1.IndexTypes)))
@@ -286,7 +286,7 @@ and inferDistPack ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (args:
 /// elaboration-level registry could never reach.
 and inferCumulantProj ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (dExpr: Expr) (kExpr: Expr) : TypeResult<TypedExpr> =
     inferExpr env dExpr |> Result.bind (fun tD ->
-        match env.Subst.Resolve tD.Type with
+        match env.Shared.Subst.Resolve tD.Type with
         | IRTDist (order, elem, axes) ->
             (match evalStaticIntExpr env kExpr with
              | None ->
@@ -333,7 +333,7 @@ and inferDecompact ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) array
                     // validator enforces the kind/Tag agreement, and
                     // orbitLevelsOf would keep answering with the level list).
                     let denseAxis () =
-                        { Id = env.Builder.FreshId(); Rank = 1; Extent = baseExtent
+                        { Id = env.Shared.Builder.FreshId(); Rank = 1; Extent = baseExtent
                           Symmetry = SymNone; Tag = None; IxKind = IxKPlain
                           Kind = SDimension; Dependencies = [] }
                     let newIndexTypes = List.init axes (fun _ -> denseAxis ())
@@ -415,11 +415,11 @@ and inferDecompact ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) array
                     let mkRemainder (a: int) : IRIndexType list =
                         if a <= 0 then []
                         elif a = 1 then
-                            [ { ix with Id = env.Builder.FreshId(); Rank = 1; Symmetry = SymNone } ]
+                            [ { ix with Id = env.Shared.Builder.FreshId(); Rank = 1; Symmetry = SymNone } ]
                         else
-                            [ { ix with Id = env.Builder.FreshId(); Rank = a } ]
+                            [ { ix with Id = env.Shared.Builder.FreshId(); Rank = a } ]
                     let extracted =
-                        { ix with Id = env.Builder.FreshId(); Rank = 1; Symmetry = SymNone }
+                        { ix with Id = env.Shared.Builder.FreshId(); Rank = 1; Symmetry = SymNone }
                     let leftRem = mkRemainder posInSlot
                     let rightRem = mkRemainder (r - 1 - posInSlot)
                     let replacement = leftRem @ [extracted] @ rightRem
@@ -494,16 +494,16 @@ and inferGram ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) leftE righ
                     match stripUnits t with
                     | IRTScalar (ETComplex64 | ETComplex128) -> true
                     | _ -> false
-                match unify env.Subst (stripUnits lTy.ElemType) (stripUnits rTy.ElemType) with
+                match unify env.Shared.Subst (stripUnits lTy.ElemType) (stripUnits rTy.ElemType) with
                 | Error _ ->
-                    Error (BuiltinArgErr (sprintf "gram(A, B): the operands must share one element type, got %s and %s. Convert one operand explicitly (e.g. `Float64(B)` / `Complex128(A)`, which lift elementwise) so the contraction's width is named in the source." (ppIRType (env.Subst.Resolve (stripUnits lTy.ElemType))) (ppIRType (env.Subst.Resolve (stripUnits rTy.ElemType)))))
+                    Error (BuiltinArgErr (sprintf "gram(A, B): the operands must share one element type, got %s and %s. Convert one operand explicitly (e.g. `Float64(B)` / `Complex128(A)`, which lift elementwise) so the contraction's width is named in the source." (ppIRType (env.Shared.Subst.Resolve (stripUnits lTy.ElemType))) (ppIRType (env.Shared.Subst.Resolve (stripUnits rTy.ElemType)))))
                 | Ok () ->
                     // The contraction sum_k A[i][k]*conj(B[j][k]) is
                     // multiplicative, so the result's unit signature follows
                     // `*`'s rule (unitMul when both sides carry one, nominal
                     // dropped one-sided; conj never changes a unit) and is
                     // re-attached to the agreed bare type.
-                    let outBare = env.Subst.Resolve (stripUnits lTy.ElemType)
+                    let outBare = env.Shared.Subst.Resolve (stripUnits lTy.ElemType)
                     let isComplex = isComplexElem outBare
                     unitRulesForOp OpMul (getUnits lTy.ElemType) (getUnits rTy.ElemType) |> Result.bind (fun outUnit ->
                     let outElem =
@@ -523,7 +523,7 @@ and inferGram ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) leftE righ
                             sameIdentity (loopOperandIdentity env n1 v1) (loopOperandIdentity env n2 v2)
                         | _ -> false
                     let freshSlot (ext: IRExpr) (sym: SymmetryClass) (rank: int) =
-                        { Id = env.Builder.FreshId(); Rank = rank; Extent = ext
+                        { Id = env.Shared.Builder.FreshId(); Rank = rank; Extent = ext
                           Symmetry = sym; Tag = None; IxKind = IxKPlain; Kind = SDimension; Dependencies = [] }
                     let resultType =
                         if sameArray then
@@ -575,12 +575,12 @@ and inferGramApply ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) leftE
                 elif staticDisagree rOuter xExt then
                     Error (ExtentErr "gram_apply(A, B, x): x must have B's leading extent (B is p x n, so x has p cells).")
                 else
-                let sameElem (a: IRType) (b: IRType) = unify env.Subst (stripUnits a) (stripUnits b)
+                let sameElem (a: IRType) (b: IRType) = unify env.Shared.Subst (stripUnits a) (stripUnits b)
                 match sameElem lTy.ElemType rTy.ElemType |> Result.bind (fun () -> sameElem lTy.ElemType xTy.ElemType) with
                 | Error _ ->
-                    Error (BuiltinArgErr (sprintf "gram_apply(A, B, x): the operands must share one element type, got %s, %s and %s. Convert explicitly (e.g. `Float64(B)`, `Complex128(x)`, which lift elementwise) so the contraction's width is named in the source." (ppIRType (env.Subst.Resolve (stripUnits lTy.ElemType))) (ppIRType (env.Subst.Resolve (stripUnits rTy.ElemType))) (ppIRType (env.Subst.Resolve (stripUnits xTy.ElemType)))))
+                    Error (BuiltinArgErr (sprintf "gram_apply(A, B, x): the operands must share one element type, got %s, %s and %s. Convert explicitly (e.g. `Float64(B)`, `Complex128(x)`, which lift elementwise) so the contraction's width is named in the source." (ppIRType (env.Shared.Subst.Resolve (stripUnits lTy.ElemType))) (ppIRType (env.Shared.Subst.Resolve (stripUnits rTy.ElemType))) (ppIRType (env.Shared.Subst.Resolve (stripUnits xTy.ElemType)))))
                 | Ok () ->
-                    let outBare = env.Subst.Resolve (stripUnits lTy.ElemType)
+                    let outBare = env.Shared.Subst.Resolve (stripUnits lTy.ElemType)
                     unitRulesForOp OpMul (getUnits lTy.ElemType) (getUnits rTy.ElemType) |> Result.bind (fun u1 ->
                     unitRulesForOp OpMul u1 (getUnits xTy.ElemType) |> Result.bind (fun outUnit ->
                     let outElem =
@@ -588,7 +588,7 @@ and inferGramApply ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) leftE
                         | Some u -> IRTUnitAnnotated (outBare, u)
                         | None -> outBare
                     let slot =
-                        { Id = env.Builder.FreshId(); Rank = 1; Extent = lOuter
+                        { Id = env.Shared.Builder.FreshId(); Rank = 1; Extent = lOuter
                           Symmetry = SymNone; Tag = None; IxKind = IxKPlain; Kind = SDimension; Dependencies = [] }
                     Ok (mkTyped (TExprGramApply (tL, tR, tX)) (mkArrayArrow [slot] outElem None))))))))))
 
@@ -628,7 +628,7 @@ and inferMatmul ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) leftE ri
                     // Dense m x n: two independent plain axes, exactly the
                     // shape the synthesized routine's return type declared.
                     let freshSlot (ext: IRExpr) =
-                        { Id = env.Builder.FreshId(); Rank = 1; Extent = ext
+                        { Id = env.Shared.Builder.FreshId(); Rank = 1; Extent = ext
                           Symmetry = SymNone; Tag = None; IxKind = IxKPlain
                           Kind = SDimension; Dependencies = [] }
                     let resultType =
@@ -723,7 +723,7 @@ and inferEigh ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (operandE:
                         | IRTScalar ETComplex64 -> IRTScalar ETFloat32
                         | t -> t
                     let freshSlot () =
-                        { Id = env.Builder.FreshId(); Rank = 1; Extent = nExtent
+                        { Id = env.Shared.Builder.FreshId(); Rank = 1; Extent = nExtent
                           Symmetry = SymNone; Tag = None; IxKind = IxKPlain
                           Kind = SDimension; Dependencies = [] }
                     // Q is DENSE n x n whatever the operand's storage was: the
@@ -806,7 +806,7 @@ and inferSolve ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (matrixE:
                     // taken from A, not from b, because A's is the extent the
                     // factorization iterates and the shim's `n`.
                     let freshSlot (ext: IRExpr) =
-                        { Id = env.Builder.FreshId(); Rank = 1; Extent = ext
+                        { Id = env.Shared.Builder.FreshId(); Rank = 1; Extent = ext
                           Symmetry = SymNone; Tag = None; IxKind = IxKPlain
                           Kind = SDimension; Dependencies = [] }
                     let resultType = mkArrayArrow [ freshSlot n0 ] aTy.ElemType None
@@ -843,7 +843,7 @@ and inferLu ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (matrixE: Ex
                     Error (ExtentErr "lu: A must be SQUARE (n x n); its two extents disagree.")
                 else
                     let freshSlot (ext: IRExpr) =
-                        { Id = env.Builder.FreshId(); Rank = 1; Extent = ext
+                        { Id = env.Shared.Builder.FreshId(); Rank = 1; Extent = ext
                           Symmetry = SymNone; Tag = None; IxKind = IxKPlain
                           Kind = SDimension; Dependencies = [] }
                     let luTy = mkArrayArrow [ freshSlot n0; freshSlot n0 ] aTy.ElemType None
@@ -895,7 +895,7 @@ and inferLuSolve ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (luE: E
                     Error (ExtentErr $"{what}(LU, piv, b): b's extent must match the factor's dimension (LU is n x n, b must be length n).")
                 else
                     let freshSlot (ext: IRExpr) =
-                        { Id = env.Builder.FreshId(); Rank = 1; Extent = ext
+                        { Id = env.Shared.Builder.FreshId(); Rank = 1; Extent = ext
                           Symmetry = SymNone; Tag = None; IxKind = IxKPlain
                           Kind = SDimension; Dependencies = [] }
                     let resultType = mkArrayArrow [ freshSlot n0 ] lTy.ElemType None
@@ -932,7 +932,7 @@ and stackJoinOperandTypes
         match rest with
         | [] -> Ok (List.rev acc)
         | te :: tl ->
-            match env.Subst.Resolve te.Type with
+            match env.Shared.Subst.Resolve te.Type with
             | ArrayElem at ->
                 match at.IndexTypes |> List.tryFindIndex (isDenseStackableSlot >> not) with
                 | Some bad -> Error (StackJoinCompactSlot (opName, bad))
@@ -966,12 +966,12 @@ and inferStack ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (exprs: E
                             match extentClash with
                             | Some (x, y) -> Error (StackShapeMismatch (pos, $"extent {y} vs extent {x}"))
                             | None ->
-                                match unify env.Subst first.ElemType at.ElemType with
+                                match unify env.Shared.Subst first.ElemType at.ElemType with
                                 | Ok () -> Ok ()
                                 | Error _ -> Error (StackShapeMismatch (pos, "element types differ")))) (Ok ())
             shapeCheck |> Result.map (fun () ->
                 let leadIdx = {
-                    Id = env.Builder.FreshId()
+                    Id = env.Shared.Builder.FreshId()
                     Rank = 1
                     Extent = IRLit (IRLitInt (int64 tExprs.Length))
                     Symmetry = SymNone
@@ -1011,7 +1011,7 @@ and inferJoin ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arrays: E
                             match offAxisClash with
                             | Some (d, x, y) -> Error (JoinShapeMismatch (pos, $"dimension {d} has extent {y}, not {x}"))
                             | None ->
-                                match unify env.Subst first.ElemType at.ElemType with
+                                match unify env.Shared.Subst first.ElemType at.ElemType with
                                 | Ok () -> Ok ()
                                 | Error _ -> Error (JoinShapeMismatch (pos, "element types differ")))) (Ok ())
             shapeCheck |> Result.map (fun () ->
@@ -1027,7 +1027,7 @@ and inferJoin ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arrays: E
                         dimExtents |> List.reduce (fun a b -> IRBinOp (IRElementwise, IRAdd, a, b, SrcLoc.Nowhere))
                 let joinedIdx =
                     { first.IndexTypes.[dim] with
-                        Id = env.Builder.FreshId()
+                        Id = env.Shared.Builder.FreshId()
                         Extent = joinedExtent
                         Tag = None }
                 let resultIndexTypes =
@@ -1125,7 +1125,7 @@ and inferGroupBy ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) values 
             // over exactly those two axes, in slot order; the result is one
             // ragged row per tile (docs/plans/structural/07 §4.1b).
             let gridCase =
-                match env.Subst.Resolve(tGrouping.Type) with
+                match env.Shared.Subst.Resolve(tGrouping.Type) with
                 | IRTGroupKeys (outer, _, _) ->
                     (match outer.Tag with
                      | Some t when t.StartsWith "__segmentsgrid|" -> Some (outer, t.Substring "__segmentsgrid|".Length)
@@ -1148,47 +1148,47 @@ and inferGroupBy ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) values 
                         Error (SegmentedDomainErr $"group_by over segments({aliasKey}): the values' slots must be the segmented axes {aliasKey}, in that order")
                     else
                         let member_ = {
-                            Id = env.Builder.FreshId(); Rank = 1
+                            Id = env.Shared.Builder.FreshId(); Rank = 1
                             Extent = IRParam ("__groupsz", 0, IRTNat None)
                             Symmetry = SymNone; Tag = Some "__group_member"; IxKind = IxKGroupMember
                             Kind = SDimension; Dependencies = []
                         }
-                        let outer' = { outer with Id = env.Builder.FreshId(); Tag = Some "__group_outer"; IxKind = IxKGroupOuter }
-                        env.SegmentedOuters.[outer'.Id] <- aliasKey
+                        let outer' = { outer with Id = env.Shared.Builder.FreshId(); Tag = Some "__group_outer"; IxKind = IxKGroupOuter }
+                        env.Shared.SegmentedOuters.[outer'.Id] <- aliasKey
                         let resultType = mkArrayArrow [outer'; member_] arrTy.ElemType None
                         Ok (mkTyped (TExprGroupBy (tVals, tGrouping)) resultType)
             | None ->
             // Extract group structure from GroupKeys type, or fall back for raw key arrays
             let (outerIdx, memberIdx) =
-                match env.Subst.Resolve(tGrouping.Type) with
+                match env.Shared.Subst.Resolve(tGrouping.Type) with
                 | IRTGroupKeys (outer, _, _) ->
                     let member_ = {
-                        Id = env.Builder.FreshId(); Rank = 1
+                        Id = env.Shared.Builder.FreshId(); Rank = 1
                         Extent = IRParam ("__groupsz", 0, IRTNat None)
                         Symmetry = SymNone; Tag = Some "__group_member"; IxKind = IxKGroupMember
                         Kind = SDimension; Dependencies = []
                     }
-                    let outer' = { outer with Id = env.Builder.FreshId(); Tag = Some "__group_outer"; IxKind = IxKGroupOuter }
+                    let outer' = { outer with Id = env.Shared.Builder.FreshId(); Tag = Some "__group_outer"; IxKind = IxKGroupOuter }
                     // The grouping behind this slot, for the read guards (G1).
-                    if tGrouping.Kind.IsTExprVar then env.GroupOuters.[outer'.Id] <- tGrouping
+                    if tGrouping.Kind.IsTExprVar then env.Shared.GroupOuters.[outer'.Id] <- tGrouping
                     // A STRUCTURAL grouping (`segments(A)`, docs/plans/
                     // structural/07): remember which axis this outer slot
                     // partitions, so `ungroup(G)` can restore it.
                     (match outer.Tag with
                      | Some t when t.StartsWith "__segments|" ->
-                         env.SegmentedOuters.[outer'.Id] <- t.Substring "__segments|".Length
+                         env.Shared.SegmentedOuters.[outer'.Id] <- t.Substring "__segments|".Length
                      | _ -> ())
                     (outer', member_)
                 | _ ->
                     // Fallback: treat second arg as raw key array (backward compat)
                     let outer = {
-                        Id = env.Builder.FreshId(); Rank = 1
+                        Id = env.Shared.Builder.FreshId(); Rank = 1
                         Extent = IRParam ("__ngroups", 0, IRTNat None)
                         Symmetry = SymNone; Tag = Some "__group_outer"; IxKind = IxKGroupOuter
                         Kind = SDimension; Dependencies = []
                     }
                     let member_ = {
-                        Id = env.Builder.FreshId(); Rank = 1
+                        Id = env.Shared.Builder.FreshId(); Rank = 1
                         Extent = IRParam ("__groupsz", 0, IRTNat None)
                         Symmetry = SymNone; Tag = Some "__group_member"; IxKind = IxKGroupMember
                         Kind = SDimension; Dependencies = []
@@ -1208,7 +1208,7 @@ and inferGroupKeys ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) keys 
                 let sourceIdx =
                     if not (List.isEmpty arrTy.IndexTypes) then arrTy.IndexTypes.[0]
                     else {
-                        Id = env.Builder.FreshId(); Rank = 1
+                        Id = env.Shared.Builder.FreshId(); Rank = 1
                         Extent = IRParam ("__src", 0, IRTNat None)
                         Symmetry = SymNone; Tag = None; IxKind = IxKPlain
                         Kind = SDimension; Dependencies = []
@@ -1222,7 +1222,7 @@ and inferGroupKeys ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) keys 
                     | Some name ->
                         match lookupTypeDef name env with
                         | Some (TDIIndexType (_, idx, _)) ->
-                            ({ idx with Id = env.Builder.FreshId(); Tag = Some name; IxKind = ixKindOfTag (Some name) }, None)
+                            ({ idx with Id = env.Shared.Builder.FreshId(); Tag = Some name; IxKind = ixKindOfTag (Some name) }, None)
                         | Some (TDIEnumIdx (_, idx, values, _)) ->
                             // An INTEGER EnumIdx value is represented as its
                             // position (D2), so the key array already holds
@@ -1232,14 +1232,14 @@ and inferGroupKeys ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) keys 
                                 if values |> List.forall (function EVInt _ -> true | _ -> false)
                                 then values |> List.mapi (fun i _ -> EVInt (int64 i))
                                 else values
-                            ({ idx with Id = env.Builder.FreshId(); Tag = Some name; IxKind = ixKindOfTag (Some name) }, Some values)
+                            ({ idx with Id = env.Shared.Builder.FreshId(); Tag = Some name; IxKind = ixKindOfTag (Some name) }, Some values)
                         | _ ->
-                            ({ Id = env.Builder.FreshId(); Rank = 1
+                            ({ Id = env.Shared.Builder.FreshId(); Rank = 1
                                Extent = IRParam ("__ngroups", 0, IRTNat None)
                                Symmetry = SymNone; Tag = None; IxKind = IxKPlain
                                Kind = SDimension; Dependencies = [] }, None)
                     | None ->
-                        ({ Id = env.Builder.FreshId(); Rank = 1
+                        ({ Id = env.Shared.Builder.FreshId(); Rank = 1
                            Extent = IRParam ("__ngroups", 0, IRTNat None)
                            Symmetry = SymNone; Tag = None; IxKind = IxKPlain
                            Kind = SDimension; Dependencies = [] }, None)
@@ -1282,7 +1282,7 @@ and inferGroupKeys ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) keys 
                 // them from the IRGroupKeys node's keys list at emit
                 // time, and IDE tooltips would do the same.
                 let outerIdx = {
-                    Id = env.Builder.FreshId(); Rank = 1
+                    Id = env.Shared.Builder.FreshId(); Rank = 1
                     Extent = IRParam ("__ngroups", 0, IRTNat None)
                     Symmetry = SymNone
                     Tag = Some "__compoundidx_dynamic"; IxKind = IxKCompoundDynamic
@@ -1327,7 +1327,7 @@ and requireGroupingName ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) 
     match grouping.Kind with
     | ExprKind.ExprVar name ->
         inferExpr env grouping |> Result.bind (fun tGk ->
-            match env.Subst.Resolve(tGk.Type) with
+            match env.Shared.Subst.Resolve(tGk.Type) with
             | IRTGroupKeys (outerIdx, sourceIdx, _) -> Ok (tGk, outerIdx, sourceIdx)
             | _ -> Error (GroupBucketNotGrouping name))
     | _ -> Error (GroupingNeedsName (intrinsic, describe grouping))
@@ -1355,7 +1355,7 @@ and inferUngroupRows ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (ro
             |> List.fold (fun acc r -> acc |> Result.bind (fun xs -> r |> Result.map (fun x -> xs @ [ x ]))) (Ok [])
             |> Result.bind (fun tRows ->
                 let checkRow (i: int) (tr: TypedExpr) : TypeResult<unit> =
-                    match env.Subst.Resolve tr.Type with
+                    match env.Shared.Subst.Resolve tr.Type with
                     | ArrayElem at when not at.IndexTypes.IsEmpty ->
                         (match at.IndexTypes.Head.Extent with
                          | IRLit (IRLitInt n) when n = extents.[i] -> Ok ()
@@ -1365,7 +1365,7 @@ and inferUngroupRows ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (ro
                 tRows |> List.mapi checkRow
                 |> List.fold (fun acc r -> acc |> Result.bind (fun () -> r)) (Ok ())
                 |> Result.bind (fun () ->
-                    match env.Subst.Resolve tRows.Head.Type with
+                    match env.Shared.Subst.Resolve tRows.Head.Type with
                     | ArrayElem at ->
                         let rest = at.IndexTypes |> List.tail
                         let resultType = mkArrayArrow (seg.Source :: rest) at.ElemType None
@@ -1380,7 +1380,7 @@ and inferUngroupRows ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (ro
 /// keep the id, the two-argument form names the axis explicitly.
 and inferUngroup ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (grouped: Expr) (aliasOpt: string option) : TypeResult<TypedExpr> =
     inferExpr env grouped |> Result.bind (fun tG ->
-        match env.Subst.Resolve(tG.Type) with
+        match env.Shared.Subst.Resolve(tG.Type) with
         | ArrayElem arrTy when arrTy.IndexTypes.Length >= 2 ->
             let outer = arrTy.IndexTypes.[0]
             let member_ = arrTy.IndexTypes.[1]
@@ -1388,7 +1388,7 @@ and inferUngroup ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (groupe
                 match aliasOpt with
                 | Some a -> Ok a
                 | None ->
-                    match env.SegmentedOuters.TryGetValue outer.Id with
+                    match env.Shared.SegmentedOuters.TryGetValue outer.Id with
                     | true, a -> Ok a
                     | _ -> Error (SegmentedDomainErr "ungroup(G): G is not (directly) the result of `group_by(_, segments(A))`; if it derives from one, name the axis: ungroup(G, A)")
             alias |> Result.bind (fun a ->
@@ -1416,8 +1416,8 @@ and inferUngroup ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (groupe
                 // interpreter concatenated). Only a structural grouping's
                 // outer slot (or a row map's derived from one) is restored.
                 if outer.IxKind = IxKGroupOuter && member_.IxKind = IxKGroupMember
-                   && not (env.SegmentedOuters.ContainsKey outer.Id) then
-                    let what = if env.GroupRowMapOuters.ContainsKey outer.Id then "a per-group row map over a KEY grouping" else "a KEY grouping (group_keys)"
+                   && not (env.Shared.SegmentedOuters.ContainsKey outer.Id) then
+                    let what = if env.Shared.GroupRowMapOuters.ContainsKey outer.Id then "a per-group row map over a KEY grouping" else "a KEY grouping (group_keys)"
                     Error (SegmentedDomainErr $"ungroup(_, {a}): the grouped array is {what}, whose rows are in the grouping's permuted order; restoring the axis is a scatter by its permutation, not built (G90 v2). ungroup restores the axis of a structural grouping (`group_by(_, segments(A))`) and of row maps over one")
                 else
                 match Map.tryFind a env.Segmentations with
@@ -1441,7 +1441,7 @@ and inferGroupBucket (ie: InferEntries) (env: TypeEnv) (grouping: Expr) : TypeRe
         | ExprKind.ExprVar n ->
             (match lookupVar n env with
              | Some vi ->
-                 (match env.Subst.Resolve vi.Type with
+                 (match env.Shared.Subst.Resolve vi.Type with
                   | IRTGroupKeys (outer, _, _) when (match outer.Tag with Some t -> t.StartsWith "__segmentsgrid|" | None -> false) -> true
                   | _ -> false)
              | None -> false)
@@ -1459,8 +1459,8 @@ and inferReplicate ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) count
     inferExpr env count |> Result.bind (fun tC ->
     // A count is index-like (round 6): a literal-only count is an Int64.
     let tC =
-        match literalOnlyElem env.Subst tC with
-        | Some le when litClassOf le = 0 -> retypeLiteralOnly env.Subst ETInt64 tC |> Option.defaultValue tC
+        match literalOnlyElem env.Shared.Subst tC with
+        | Some le when litClassOf le = 0 -> retypeLiteralOnly env.Shared.Subst ETInt64 tC |> Option.defaultValue tC
         | _ -> tC
     inferExpr env body |> Result.bind (fun tB ->
         // The count must be compile-time known. Accept a bare literal, or any
@@ -1496,10 +1496,10 @@ and inferReplicate ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) count
             // replicate(1, c) == c
             Ok tB
         | Some n when n >= 2 ->
-            let resolved = env.Subst.Resolve(tB.Type)
+            let resolved = env.Shared.Subst.Resolve(tB.Type)
             // Create anonymous Idx<N> for the replicate dimension
             let seqIdx = {
-                Id = env.Builder.FreshId()
+                Id = env.Shared.Builder.FreshId()
                 Rank = 1
                 Extent = IRLit (IRLitInt (int64 n))
                 Symmetry = SymNone

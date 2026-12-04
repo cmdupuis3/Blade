@@ -18,6 +18,9 @@ module Blade.ML.WignerTables
 open System.Collections.Generic
 open System.Numerics
 
+/// The failure channel (K17): a coupling table that fails its own check is an internal failure.
+let private internalError (message: string) : 'a = Blade.Failure.internalError "ml Wigner tables" message
+
 /// One nonzero entry of a real-basis coupling tensor. C1/C2/C3 are 0-based
 /// m-components (signed m = c - l); out[C3] += Coef * in1[C1] * in2[C2].
 type CGEntry = { C1: int; C2: int; C3: int; Coef: float }
@@ -146,8 +149,7 @@ let realCGDense (l1: int) (l2: int) (l3: int) : float[][][] =
                         residual <- max residual (abs v.Imaginary)
                         v.Real)))
         if residual > 1e-10 * max 1.0 (max maxRe maxIm) then
-            failwithf "realCGDense(%d,%d,%d): tensor not real after phase fix (residual %g)"
-                l1 l2 l3 residual
+            internalError $"realCGDense({l1},{l2},{l3}): tensor not real after phase fix (residual %g{residual})"
         denseCache[(l1, l2, l3)] <- res
         res
 

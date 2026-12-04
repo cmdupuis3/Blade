@@ -265,7 +265,7 @@ let treeTables (deg: int list) : Result<TreeTables, string> =
 let treeTablesUnchecked (deg: int list) : TreeTables =
     match treeTables deg with
     | Ok t -> t
-    | Error e -> failwith $"TreeRank.treeTablesUnchecked: {e}"
+    | Error e -> Blade.Failure.internalError "tree ranking" $"TreeRank.treeTablesUnchecked: {e}"
 
 // ---------------------------------------------------------------------------
 // forward : Path -> Offset

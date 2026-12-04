@@ -27,6 +27,7 @@ open Blade.IR
 
 /// Literal integer arithmetic (the narrow evaluator IRPrint.tryEvalIntIR
 /// implements; repeated here because this module compiles before IRPrint).
+// WALKER: whitelist -- literal integer arithmetic; default None = "not static", safe because sameIndex then answers false (subscript unproven -> Error) and rangeIx None (inner fold declined)
 let rec evalInt (expr: IRExpr) : int64 option =
     match expr with
     | IRLit (IRLitInt n) -> Some n
@@ -98,6 +99,7 @@ let mulSat (a: int64) (b: int64) =
 /// by parameter name for the positional `IRParam` spelling) to its index
 /// record; `bound` are let-bound and callee-parameter scalars; `visiting`
 /// guards recursion through calls.
+// WALKER: whitelist -- the closed purity/totality whitelist; every default arm is an Error or false = "declined", safe because auditCallable/auditApply callers then refuse
 let rec walk (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr option) (isDeferred: IRId -> bool)
              (levels: Map<IRId, IRIndexType>) (levelNames: Map<string, IRIndexType>)
              (bound: Set<IRId>) (boundNames: Set<string>) (visiting: Set<IRId>) (e: IRExpr) : Result<int64, string> =

@@ -2882,6 +2882,39 @@ let private emissionOrderedItems (modul: IRModule) (mainLocalFuncIds: Set<IRId>)
         | _ -> (k, 1, 0)
     bindingItems @ funcItems |> List.sortBy sortKey
 
+/// The whole-module facts of this emission (CodeGenState's `EmissionFacts`),
+/// installed before any body is emitted, after the callables table. Shared by
+/// genModuleCore and genModuleSplitCore, which carried this block twice: a
+/// missing install in the split-timing entry would silently demote every callee
+/// to NotFresh (leaks only, but a divergence between the two modes).
+let private installModuleFacts (modul: IRModule) : unit =
+    let facts = (emission ()).Facts
+    // The bodies that take the Int64 -> Float64 split (needs the callables table).
+    setI64SplitReach (i64SplitReachOf modul)
+
+    // Deterministic deallocation: the fresh-return fixpoint resolves callees
+    // through the callables table, so it must run AFTER it. The stack reset
+    // is a belt (beginProgramAssembly resets too): a previous module that raised
+    // mid-emission must not leave a frame active for this one's bindings.
+    facts.FreshReturnFacts.Value <- computeFreshReturnFacts modul
+    facts.CopyInPlaceMuts.Value <- computeCopyInPlaceMuts modul
+    facts.ProgramLetValues.Value <- computeProgramLetValues modul
+    facts.ProgramCallbackArgs.Value <- computeProgramCallbackArgs modul
+    facts.ProgramMutableArrayLets.Value <- modul.MutableArrayLets
+    facts.GroupedCaptureFacts.Value <- computeGroupedCaptureFacts modul
+    facts.ReboundVarIds.Value <- computeReboundVarIds modul
+    facts.FunctionParamIds.Value <- computeFunctionParamIds modul
+    // Also after the callables table: kernel bodies are resolved through it.
+    facts.ExtentsOnlyGroupBys.Value <- computeExtentsOnlyGroupBys modul
+    resetAllocScopeStack ()
+    // G92 owned moves: after the write facts (callableMayWrite) and the
+    // fresh-return facts it reads.
+
+    facts.OwnedMoveAssigns.Value <- computeOwnedMoveAssigns modul
+    facts.OwnedMoveRenderer <- renderOwnedMove
+    // PRINT REPLAY admission (after the write facts and callables table).
+    planRecPrintReplays modul
+
 let private genModuleCore (wholeProgram: bool) (spool: Blade.OptimizePrivateSpool.Plan option) (modul: IRModule) (builder: IRBuilder) : string list * string list =
     // Companion-array gap: populate the codegen-side struct fields
     // cache so inferExprType can resolve IRFieldAccess result types.
@@ -2895,31 +2928,7 @@ let private genModuleCore (wholeProgram: bool) (spool: Blade.OptimizePrivateSpoo
     // arm can walk them with parameter substitution.
     let callables = IRPrint.buildCallablesTableForModule modul
     IR.setCallablesContext callables |> ignore
-    // The bodies that take the Int64 -> Float64 split (needs the table above).
-    setI64SplitReach (i64SplitReachOf modul)
-
-    // Deterministic deallocation: the fresh-return fixpoint resolves callees
-    // through the table installed above, so it must run AFTER it. The stack reset
-    // is a belt (beginProgramAssembly resets too): a previous module that raised
-    // mid-emission must not leave a frame active for this one's bindings.
-    freshCell freshReturnFactsStorage (computeFreshReturnFacts modul)
-    freshCell copyInPlaceMutsStorage (computeCopyInPlaceMuts modul)
-    freshCell programLetValuesStorage (computeProgramLetValues modul)
-    freshCell programCallbackArgsStorage (computeProgramCallbackArgs modul)
-    freshCell programMutableArrayLetsStorage modul.MutableArrayLets
-    freshCell groupedCaptureFactsStorage (computeGroupedCaptureFacts modul)
-    freshCell reboundVarIdsStorage (computeReboundVarIds modul)
-    freshCell functionParamIdsStorage (computeFunctionParamIds modul)
-    // Also after the callables table: kernel bodies are resolved through it.
-    freshCell extentsOnlyGroupBysStorage (computeExtentsOnlyGroupBys modul)
-    resetAllocScopeStack ()
-    // G92 owned moves: after the write facts (callableMayWrite) and the
-    // fresh-return facts it reads.
-
-    freshCell ownedMoveAssignsStorage (computeOwnedMoveAssigns modul)
-    ownedMoveRenderer <- renderOwnedMove
-    // PRINT REPLAY admission (after the write facts and callables table).
-    planRecPrintReplays modul
+    installModuleFacts modul
 
     let ctx0 = emptyContext ()
     let ctx0 = { ctx0 with ProviderReads = modul.ProviderReads; ProviderWrites = modul.ProviderWrites; RandomInits = modul.RandomInits; CompoundInits = modul.CompoundInits; SparseInits = modul.SparseInits; MutableArrayLets = modul.MutableArrayLets }
@@ -3053,29 +3062,7 @@ let private genModuleSplitCore (wholeProgram: bool) (spool: Blade.OptimizePrivat
     setCodegenStructFieldsCache modul.Types
     let callables = IRPrint.buildCallablesTableForModule modul
     IR.setCallablesContext callables |> ignore
-    // The bodies that take the Int64 -> Float64 split (needs the table above).
-    setI64SplitReach (i64SplitReachOf modul)
-    // Same install as genModule -- split-timing mode goes through this entry point
-    // instead, and a missing install here would silently demote every callee to
-    // NotFresh (leaks only, but a divergence between the two modes).
-    freshCell freshReturnFactsStorage (computeFreshReturnFacts modul)
-    freshCell copyInPlaceMutsStorage (computeCopyInPlaceMuts modul)
-    freshCell programLetValuesStorage (computeProgramLetValues modul)
-    freshCell programCallbackArgsStorage (computeProgramCallbackArgs modul)
-    freshCell programMutableArrayLetsStorage modul.MutableArrayLets
-    freshCell groupedCaptureFactsStorage (computeGroupedCaptureFacts modul)
-    freshCell reboundVarIdsStorage (computeReboundVarIds modul)
-    freshCell functionParamIdsStorage (computeFunctionParamIds modul)
-    // Also after the callables table: kernel bodies are resolved through it.
-    freshCell extentsOnlyGroupBysStorage (computeExtentsOnlyGroupBys modul)
-    resetAllocScopeStack ()
-    // G92 owned moves: after the write facts (callableMayWrite) and the
-    // fresh-return facts it reads.
-
-    freshCell ownedMoveAssignsStorage (computeOwnedMoveAssigns modul)
-    ownedMoveRenderer <- renderOwnedMove
-    // PRINT REPLAY admission (after the write facts and callables table).
-    planRecPrintReplays modul
+    installModuleFacts modul
     let ctx0 = emptyContext ()
     let ctx0 = { ctx0 with ProviderReads = modul.ProviderReads; ProviderWrites = modul.ProviderWrites; RandomInits = modul.RandomInits; CompoundInits = modul.CompoundInits; SparseInits = modul.SparseInits; MutableArrayLets = modul.MutableArrayLets }
     // Revision reuse (docs/plans/structural/04): empty unless BLADE_TILE_CACHE is set.
@@ -4853,19 +4840,15 @@ let private genSelfContainedProgram (spool: Blade.OptimizePrivateSpool.Plan opti
     let rrLines = runRecordLines modul testName mpiOn (funcDefs @ mainBody)
     (includes @ typeDefs @ [""] @ mpiDecls @ rrLines @ symmDecls @ moduleGlobalDecls @ memberDecls @ [""] @ cudaProtos @ dllBinds @ [""] @ funcDefs @ mainBody) |> String.concat "\n"
 
-/// Every per-program emission cell, reset for a new assembly: warnings and
-/// refusal channels (back-end holes from a previous assembly must not be
-/// attributed to this one -- the driver drains them, but a caller that never
-/// drains, the test harness, would otherwise accumulate across tests), the
-/// decl collectors, the include flags, the deallocation facts, the alloc
-/// scope stack. Each reset installs FRESH state in the current flow and
-/// never mutates what it finds, which may be a ref shared with a parent
-/// flow and every sibling pipeline (CodeGenState.freshCell).
+/// Begin a program assembly: a FRESH emission state for the current flow (CodeGenState.newCppEmission,
+/// every per-compilation cell of this lane: warnings and refusal channels -- back-end holes from a previous
+/// assembly must not be attributed to this one; the driver drains them, but a caller that never drains, the
+/// test harness, would otherwise accumulate across tests -- the decl collectors, the include flags, the
+/// deallocation facts, the alloc scope stack), installed, never cleared in place: the one found may be a
+/// parent flow's, shared with every sibling pipeline. The two resets after it are other phases' cells.
 let beginProgramAssembly () : unit =
-    resetProgramStateCells ()
+    beginEmission ()
     Blade.Diagnostics.EmitterWarnings.reset ()
-    resetExprSupportCells ()
-    resetLoopNestCells ()
     Blade.LinAlgPatterns.resetReproScope ()
 
 /// Generate a self-contained C++ program from an IR program: THE program

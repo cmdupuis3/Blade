@@ -27,6 +27,7 @@ let private serial (f: IRCallable) : bool =
     not f.IsArityPoly && f.ArityParam.IsNone && f.AntisymGroups.IsEmpty
 
 let private scalar (known: Set<IRId>) (expr: IRExpr) : bool =
+    // WALKER: whitelist -- admits float literals, known Float64 snapshots and + - * over them; default false = "not closed scalar", safe because kernel and the observation arm of rewrite then `require` fails and no schedule is made
     let rec go e =
         match e with
         | IRLit (IRLitFloat _) -> true
@@ -97,6 +98,7 @@ let private scheduleModule (builder: IRBuilder) (modules: IRModule list) (modul:
     let functions = modules |> List.collect _.Functions
     let funcs = functions |> List.map (fun f -> f.Id, f) |> Map.ofList
     let roots = modules |> List.collect (fun m -> Blade.Optimize.compactionRoots m.Functions m)
+    // WALKER: spine -- follows the body's IRLet chain to its tail; default ([], tail) = "end of chain", safe because rewrite admits only `(pool, compute map) :: obs, compute map` and leaves anything else unscheduled
     let rec spine e =
         match e with
         | IRLet (id, value, rest) -> let ls, tail = spine rest in (id, value) :: ls, tail

@@ -447,16 +447,18 @@ let private tryGalCandidate (mlAliases: Set<string>) (sgsAliases: Set<string>)
                             (table: Map<string, GalSig>) (fd: FunctionDecl)
                             (velocities: string list)
     : GalSig option =
-    try
-        let vs = Set.ofList velocities
-        let cert =
-            { Params =
-                fd.Params
-                |> List.map (fun p -> (p.Name, if Set.contains p.Name vs then BVar else BInv)) }
-        match judgeFunction (Map.add fd.Name cert table) mlAliases sgsAliases fd with
-        | [] -> Some cert
-        | _ :: _ -> None
-    with _ -> None
+    // LISTED ABSTENTION (K17, StackGuard.abstainOnInternal): a BL4014 proposal is advisory -- no proposal never changes what compiles.
+    Blade.StackGuard.abstainOnInternal (fun () ->
+        try
+            let vs = Set.ofList velocities
+            let cert =
+                { Params =
+                    fd.Params
+                    |> List.map (fun p -> (p.Name, if Set.contains p.Name vs then BVar else BInv)) }
+            match judgeFunction (Map.add fd.Name cert table) mlAliases sgsAliases fd with
+            | [] -> Some cert
+            | _ :: _ -> None
+        with ex when not (Blade.StackGuard.isInternal ex) -> None) (fun _ -> None)
 
 /// Run the galilean judgment speculatively over a module's declarations and
 /// return the BL4014 suggestions, in decl order. Never fails or changes a

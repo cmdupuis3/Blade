@@ -78,6 +78,7 @@ let certify (callables: Map<IRId, IRCallable>) (selfRecursive: IRId -> bool) (cl
                 match ix.Extent with IRLit (IRLitInt n) when n > 0L -> Some ix | _ -> None
             | _ -> None
         | _ -> None
+    // WALKER: spine -- follows cl.Body's IRLet chain; default ([], tail) = "end of chain", safe because certify admits only one computed same-cell map tail, else `require false`
     let rec spine e =
         match e with
         | IRLet (id, v, body) ->
@@ -90,6 +91,7 @@ let certify (callables: Map<IRId, IRCallable>) (selfRecursive: IRId -> bool) (cl
     let ordinary (k: IRCallable) =
         not k.IsStatic && not k.IsOmpParallel && k.Parallelism.IsEmpty && not k.IsCudaKernel && not k.IsMpiParallel &&
         not k.IsArityPoly && k.ArityParam.IsNone && k.AntisymGroups.IsEmpty
+    // WALKER: whitelist -- admits float literals, Float64 vars in scope and + - *; default false = "not closed scalar", safe because kernel and the observation check in certify then fail the certificate
     let rec scalar (vars: Set<IRId>) e =
         match e with
         | IRLit (IRLitFloat _) -> true

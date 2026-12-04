@@ -21,6 +21,9 @@ module Blade.Math.Decls
 
 open Blade.Ast
 
+/// The failure channel (K17): this component contradicting itself is an internal failure (BL9001).
+let private internalError (message: string) : 'a = Blade.Failure.internalError "math declarations" message
+
 // AST construction helpers (mirroring MLElaborate's style)
 let v (n: string) = syn (ExprVar n)
 // These generated kernels have an explicit Float64/Complex128 contract. Their
@@ -144,8 +147,8 @@ let tyFloatTensor (dims: int list) =
     TyArray (tyFloat, dims |> List.map (fun d -> TyIdx (iLit d)))
 /// Rank-N reshape of a flat row-major work array (the rank-N generalization of nestedFromFlat); `offset` must be 0.
 let nestedFromFlatN (arr: string) (dims: int list) (offset: int) : Expr =
-    if dims.IsEmpty then failwith "nestedFromFlatN: empty dims"
-    if offset <> 0 then failwith "nestedFromFlatN: only a whole-buffer reshape (offset 0) is supported"
+    if dims.IsEmpty then internalError "nestedFromFlatN: empty dims"
+    if offset <> 0 then internalError "nestedFromFlatN: only a whole-buffer reshape (offset 0) is supported"
     reshapeFlat arr dims
 /// N-deep loop nest: vars/extents outermost first, around the given body.
 let loopNest (vars: string list) (extents: int list) (body: Stmt list) : Stmt list =
@@ -693,7 +696,7 @@ let unfoldDecl (name: string) (dims: int list) (mode: int) : FunctionDecl =
 /// tensorop (full, 89 x 97 x 101; 11 interleaved runs): peak 39.5 -> 32.9 MB but wall
 /// 172 -> 189 ms (the nested-pointer cell store is slower than the flat one), so the
 /// flat form stays the default. Read per call.
-let modeProductDestEnabled () = Blade.Toolchain.envFlag "BLADE_MODE_PRODUCT_DEST" false
+let modeProductDestEnabled () = Blade.Toolchain.envFlag Blade.Knobs.modeProductDest false
 
 /// The decision record (one per generated mode-product instance).
 let recordModeProductDest (name: string) (applied: bool) (dims: int list) (mode: int) (jOut: int) =

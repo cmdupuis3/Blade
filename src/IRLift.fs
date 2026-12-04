@@ -429,6 +429,7 @@ let internal isNestedLoopFormArg (e: IRExpr) : bool =
 /// (e.g., the genArrayLiteral walker treats IRLet as a leaf and emits an
 /// IIFE that doesn't know how to render an IRArrayLit inline).
 let peelLetChain (e: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+    // WALKER: spine -- peels an IRLet chain; default (acc, e) = "the chain's final value", safe because every caller (shouldDeferValue, Core.makeStateWith, Core.letChainDefers, Lowering.norm, EmitLlvm.deferredValue) re-wraps or judges that final value
     let rec loop acc e =
         match e with
         | IRLet (id, v, body) -> loop (acc @ [(id, typeOf v, v)]) body
@@ -1409,6 +1410,7 @@ let computeDeferredIds (bindings: IRBinding list) : Set<int> =
         | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ | IRChoice _ | IRFallback _ | IRComposeObj _ | IRComposeMeth _ | IRBind _ | IRZip _ | IRSequence _ -> true
         | IRVar (id, _) -> Set.contains id ids
         | _ -> false
+    // WALKER: evaluator -- THE deferred-binding classification every lane shares; default false = "evaluated at its binding, has storage", the meaning of every non-listed form; safety analyses use the wider deferredValuePredicate (opaque fails closed)
     let rec shouldDeferValue (ids: Set<int>) (ty: IRType) (value: IRExpr) : bool =
         // A combinator whose RESULT TYPE is an array is a deferred computation
         // regardless of whether its operands are already deferred -- it materializes
@@ -1447,6 +1449,7 @@ let computeDeferredIds (bindings: IRBinding list) : Set<int> =
             // (genFallbackBinding) -- materialization happens at |> compute.
             | IRFallback _ -> true
             | IRGuard (_, body) ->
+                // WALKER: spine -- follows nested IRGuard bodies to their leaf; default isDeferred ids e = the leaf's own judgment, so nothing is skipped
                 let rec leafIsDeferred e =
                     match e with
                     | IRGuard (_, inner) -> leafIsDeferred inner
@@ -1482,6 +1485,7 @@ let deferredAliasClasses (bindings: IRBinding list) (deferredIds: Set<int>) : Ma
         // the same class, so forcing either prints both (siblings included).
         | ProjOfNamed (pid, _, k, _) when deferredIds.Contains b.Id && isArray b.Type ->
             // through tuple ALIASES (`let q = p`) to the tuple itself
+            // WALKER: spine -- follows `let q = p` aliases to the tuple; default other = "end of alias chain", safe because the caller (deferredAliasClasses) then adds no class link and borrowPrintingClasses' closure (Lowering.borrowPrintingClasses) still forces every name a forced value reads
             let rec tupleOf (seen: Set<IRId>) (id: IRId) =
                 match Map.tryFind id valueOf with
                 | Some (IRVar (q, _)) when not (seen.Contains q) -> tupleOf (seen.Add q) q
@@ -1553,6 +1557,7 @@ let deferredValuePredicate (bindings: IRBinding list) (roots: IRExpr seq) (opaqu
         || (match letValues.TryGetValue id with
             | true, v when not (seen.Contains id) -> valueDeferred (seen.Add id) v
             | _ -> false)
+    // WALKER: evaluator -- storage-less value: isDeferredValueForm, aliases, all-deferred tuples, projections, let results; default false = "evaluated at binding" (agrees with computeDeferredIds); unknown ids go through `opaque` (Optimize.programDeferredId)
     and valueDeferred (seen: Set<IRId>) (v: IRExpr) =
         isDeferredValueForm v
         || (match v with
@@ -1627,6 +1632,7 @@ let deferredTupleMembersOf (dv: DeferredView) (e: IRExpr) : IRExpr list option =
             // its let chain's RESULT, as computeDeferredIds and the C++
             // emitter (genLetChainBinding) already do -- so the lowering
             // pass's raw let table and the emitter's resolved view agree.
+            // WALKER: spine -- normalizes a binder's let-chain value to its result; default v = "already the result", nothing skipped
             let rec norm (v: IRExpr) =
                 match v with
                 | IRLet _ -> norm (snd (peelLetChain v))
@@ -1649,6 +1655,7 @@ let isWhollyDeferredTupleOf (dv: DeferredView) (elems: IRExpr list) : bool =
 
 /// Some leaf of a (possibly nested) tuple member is an explicit compute of an
 /// unforced array, a bare one, or a named deferred tuple.
+// WALKER: spine -- follows nested IRTuple members to leaves; default = the leaf judgment (explicit compute / bare deferred / deferred tuple); inherits the deferredTupleMembersOf gap
 let rec memberNeedsOrderOf (dv: DeferredView) (e: IRExpr) : bool =
     match e with
     | IRTuple es -> es |> List.exists (memberNeedsOrderOf dv)
@@ -1676,6 +1683,7 @@ let memberMayFailOf (dv: DeferredView) (e: IRExpr) : bool =
         match scalarElem (dv.TypeOfExpr x) with
         | Some et -> et = ETFloat64 || et = ETFloat32
         | None -> false
+    // WALKER: whitelist -- clears only lit/param/non-deferred names and total arithmetic, if, projections; default true = "may fail", safe because CodeGenBinding.memberMayFail, EmitLlvm.callArgsNeedOrder, the if-rule region walk and inert in Lowering then order members / treat as non-inert
     let rec mayFail (x: IRExpr) =
         match x with
         | IRLit _ | IRParam _ -> false
@@ -1698,6 +1706,7 @@ let memberMayFailOf (dv: DeferredView) (e: IRExpr) : bool =
     | e -> mayFail e
 
 /// The leaves of a (possibly nested) tuple value, left to right.
+// WALKER: spine -- flattens nested IRTuple values; default [e] = "a leaf", correct for every non-tuple node (each leaf is then judged by memberMayFailOf)
 let rec tupleLeavesOf (value: IRExpr) : IRExpr list =
     match value with
     | IRTuple es -> es |> List.collect tupleLeavesOf
@@ -1716,6 +1725,7 @@ let tupleNeedsMemberOrderOf (dv: DeferredView) (value: IRExpr) : bool =
 /// compute. The C++ emitter routes exactly these through its ordered path,
 /// and Lowering.refuseDeferredWritesAndUnorderedIfs audits exactly these.
 let ifNeedsOrderedArms (dv: DeferredView) (value: IRExpr) : bool =
+    // WALKER: spine -- follows nested `if` arms and tuple arms; default explicitComputeMemberOf = the leaf judgment; other arm shapes are audited by Lowering's ifRuleBadRead, which refuses an arm forcing a deferred read
     let rec armNeeds (e: IRExpr) =
         match e with
         | IRIf (_, t, f) -> armNeeds t || armNeeds f

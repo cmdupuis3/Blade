@@ -90,6 +90,9 @@ open Blade.Ast
 open Blade.StaticEval
 open Blade.StructIdxFence
 
+/// The failure channel (K17): this component contradicting itself is an internal failure (BL9001).
+let private internalError (message: string) : 'a = Blade.Failure.internalError "struct index enumeration" message
+
 // Caps
 
 /// The box-volume cap in cells: PI (Hi - Lo + 1) over the INCLUSIVE
@@ -309,27 +312,27 @@ let private certify
     let render (e: int64 list) =
         List.zip (fields |> List.map (_.Field)) e |> renderCell
     if List.length flat <> List.length heads then
-        failwith $"internal: the two enumerations of {label} disagree on CARDINALITY -- the flat box filter found {(List.length flat)} solutions, the arrow heads-filtered enumeration found {(List.length heads)} (see the certificate block in StructIdxSpec.fs)"
+        internalError $"the two enumerations of {label} disagree on CARDINALITY -- the flat box filter found {(List.length flat)} solutions, the arrow heads-filtered enumeration found {(List.length heads)} (see the certificate block in StructIdxSpec.fs)"
     // ORDER agreement, position by position. This is the half that catches an
     // offset bug: a wrong shift permutes values without changing the set.
     List.iteri2 (fun i (a: int64 list) (b: int64 list) ->
         if a <> b then
-            failwith $"internal: the two enumerations of {label} disagree at POSITION {i} -- the flat box filter has {(render a)}, the arrow heads-filtered enumeration has {(render b)}. Set agreement without order agreement is the offset-bug signature (retired constrained-index-types plan section 7 C1, the 5a-i third-route discipline)") flat heads
+            internalError $"the two enumerations of {label} disagree at POSITION {i} -- the flat box filter has {(render a)}, the arrow heads-filtered enumeration has {(render b)}. Set agreement without order agreement is the offset-bug signature (retired constrained-index-types plan section 7 C1, the 5a-i third-route discipline)") flat heads
     // Every solution must actually lie in the box, and the list must be
     // strictly lex ascending -- the two properties the storage offset depends
     // on, checked against the box rather than against the other route.
     let arr = List.toArray fields
     flat |> List.iteri (fun i e ->
         if List.length e <> arr.Length then
-            failwith $"internal: solution {i} of {label} has {(List.length e)} coordinates but the box has {arr.Length} fields"
+            internalError $"solution {i} of {label} has {(List.length e)} coordinates but the box has {arr.Length} fields"
         List.iteri (fun j v ->
             if v < arr[j].Lo || v > arr[j].Hi then
-                failwith $"internal: solution {i} of {label} is outside the box -- field '{arr[j].Field}' = {v} is not in the inclusive range {arr[j].Lo} .. {arr[j].Hi}") e)
+                internalError $"solution {i} of {label} is outside the box -- field '{arr[j].Field}' = {v} is not in the inclusive range {arr[j].Lo} .. {arr[j].Hi}") e)
     let rec ascending (xs: int64 list list) =
         match xs with
         | a :: (b :: _ as rest) ->
             if compare a b >= 0 then
-                failwith $"internal: the enumeration of {label} is not strictly lex ascending -- {(render a)} is not before {(render b)}"
+                internalError $"the enumeration of {label} is not strictly lex ascending -- {(render a)} is not before {(render b)}"
             ascending rest
         | _ -> ()
     ascending flat
@@ -367,7 +370,7 @@ let enumerateBox (label: string) (fields: BoxField list) (pred: CellPredicate) :
         |> Result.map (fun r ->
             // card = |entries|, restated at the boundary.
             if r.Card <> List.length r.Entries then
-                failwith $"internal: {label} reported card {r.Card} but produced {List.length r.Entries} entries"
+                internalError $"{label} reported card {r.Card} but produced {List.length r.Entries} entries"
             r)
 
 // The fence seam -- struct declaration -> box + cell predicate. The FENCE
@@ -519,7 +522,7 @@ let domainRoute (env: StaticEnv) (name: string) : Result<DomainRoute, string> =
                 |> Result.map (fun counted ->
                     let mine = Blade.Types.enumerateDomain plan |> List.map List.ofArray
                     if mine <> counted.Entries then
-                        failwith $"internal: the closed-form enumeration of {name} ({List.length mine} cells) disagrees with the counting layer ({counted.Card} cells) -- the recogniser's projection is wrong for this constraint shape; please report it"
+                        internalError $"the closed-form enumeration of {name} ({List.length mine} cells) disagrees with the counting layer ({counted.Card} cells) -- the recogniser's projection is wrong for this constraint shape; please report it"
                     DomainClosedForm plan)
             else Ok (DomainClosedForm plan)
         | Error why ->

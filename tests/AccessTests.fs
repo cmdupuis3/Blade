@@ -149,7 +149,7 @@ let private runUnder (name: string) (gate: string option) (src: string) : Result
         let cppFile = Path.Combine(outputDir, name + ".cpp")
         File.WriteAllText(cppFile, cpp)
         match Build.compileCpp cppFile outputDir with
-        | Error e when e.StartsWith "Skipped:" -> Error e
+        | Error e when Blade.Build.isSkipError e -> Error e
         | Error e -> Error $"compile ({cppFile}): {e}"
         | Ok exe ->
             match Build.runExecutable exe with
@@ -174,7 +174,7 @@ let private memcheckGather (name: string) (gate: string option) (src: string) : 
         let cppFile = Path.Combine(outputDir, name + "_asan.cpp")
         File.WriteAllText(cppFile, cpp)
         match Build.compileCppMemcheck (Some src) [] cppFile outputDir with
-        | Error e when e.StartsWith "Skipped:" -> resultLine Skip (name + "_asan") e; None
+        | Error e when Blade.Build.isSkipError e -> resultLine Skip (name + "_asan") e; None
         | Error e ->
             // the same C++ just compiled under g++; an ASan-profile compile
             // failure is the sanitizer toolchain's, not a route disagreement
@@ -194,11 +194,11 @@ let private memcheckGather (name: string) (gate: string option) (src: string) : 
 /// Both routes on one program; Some pass/fail, None = skipped.
 let private differential (name: string) (src: string) : bool option =
     match runUnder (name + "_gather") None src with
-    | Error e when e.StartsWith "Skipped:" -> resultLine Skip name e; None
+    | Error e when Blade.Build.isSkipError e -> resultLine Skip name e; None
     | Error e -> resultLine Fail name e; Some false
     | Ok gather ->
         match runUnder (name + "_scatter") (Some "0") src with
-        | Error e when e.StartsWith "Skipped:" -> resultLine Skip name e; None
+        | Error e when Blade.Build.isSkipError e -> resultLine Skip name e; None
         | Error e -> resultLine Fail name e; Some false
         | Ok scatter ->
             if gather = scatter && not gather.IsEmpty then
@@ -459,7 +459,7 @@ let private zeroFillCase (c: ZeroFillCase) : bool option list =
                     resultLine Skip $"{name}_values_cpp_{n}" "g++ not available"; None
                 else
                     match runUnder $"{name}_cpp_{n}" None src with
-                    | Error e when e.StartsWith "Skipped:" -> resultLine Skip $"{name}_values_cpp_{n}" e; None
+                    | Error e when Blade.Build.isSkipError e -> resultLine Skip $"{name}_values_cpp_{n}" e; None
                     | Error e -> resultLine Fail $"{name}_values_cpp_{n}" e; Some false
                     | Ok lines ->
                         match checkValues "C++" c.Expected lines with
@@ -475,7 +475,7 @@ let private zeroFillCase (c: ZeroFillCase) : bool option list =
                     let llFile = Path.Combine(outputDir, $"{name}_ll_{n}.ll")
                     File.WriteAllText(llFile, ll)
                     match Build.compileLlvmProgram llFile outputDir with
-                    | Error e when e.StartsWith "Skipped:" -> resultLine Skip $"{name}_values_llvm_{n}" e; None
+                    | Error e when Blade.Build.isSkipError e -> resultLine Skip $"{name}_values_llvm_{n}" e; None
                     | Error e -> resultLine Fail $"{name}_values_llvm_{n}" ("llvm compile: " + (if e.Length > 300 then e.Substring(0, 300) else e)); Some false
                     | Ok exe ->
                         match Build.runExecutable exe with
@@ -710,7 +710,7 @@ let private ckDifferential (name: string) (src: string) (arms: (string * Result<
     let runArm (knob: string) =
         withEnvs (("BLADE_AD_CHECKPOINT", Some knob) :: repro) (fun () -> runUnder $"{name}_k{knob}" None src)
     match runArm "0" with
-    | Error e when e.StartsWith "Skipped:" -> resultLine Skip name e; [ None ]
+    | Error e when Blade.Build.isSkipError e -> resultLine Skip name e; [ None ]
     | Error e -> resultLine Fail name e; [ Some false ]
     | Ok full ->
         [ for (knob, want) in arms do
@@ -730,7 +730,7 @@ let private ckDifferential (name: string) (src: string) (arms: (string * Result<
                 resultLine Fail caseName $"decision: wanted {want}; saw {seen}"; yield Some false
             else
             match runArm knob with
-            | Error e when e.StartsWith "Skipped:" -> resultLine Skip caseName e; yield None
+            | Error e when Blade.Build.isSkipError e -> resultLine Skip caseName e; yield None
             | Error e -> resultLine Fail caseName e; yield Some false
             | Ok lines ->
                 let bits = lines |> List.forall (fun l -> not (l.Contains " = ") || not (l.Contains ".") || l.Contains " #")

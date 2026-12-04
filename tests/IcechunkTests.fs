@@ -67,6 +67,22 @@ let runIcechunkTests () =
             "<no exception>"
         with ex -> ex.Message
 
+    /// The failure channel's code and kind (K17) of what an entry point raised:
+    /// "BL2011 environment", "BL7001 user", "BL9001 internal", or "<no exception>".
+    let caughtKind (f: unit -> 'a) : string =
+        try
+            f () |> ignore
+            "<no exception>"
+        with
+        | Blade.Diagnostics.BladeDiagnosticException d ->
+            let kind =
+                match Blade.Diagnostics.Codes.kindOf d with
+                | Blade.Diagnostics.UserFailure -> "user"
+                | Blade.Diagnostics.InternalFailure -> "internal"
+                | Blade.Diagnostics.EnvironmentFailure -> "environment"
+            $"{d.Code} {kind}"
+        | ex -> "untyped: " + ex.Message
+
     // "Check the environment FIRST." Probed once, here, so the e2e section
     // can tell a genuine missing-toolchain SKIP from a real failure.
     let icCaps = Blade.Build.capabilities.Value
@@ -603,7 +619,10 @@ let runIcechunkTests () =
          check "codegen: an offset of exactly 2^63 is refused"
              ((emit Int64.MinValue).Contains "chunk offset out of range") (emit Int64.MinValue)
          check "codegen: a legal offset still emits (the guard does not over-fire)"
-             ((emit 4096L) = "<no exception>") (emit 4096L))
+             ((emit 4096L) = "<no exception>") (emit 4096L)
+         let kind (off: int64) = caughtKind (fun () -> CppIcechunk.icechunkChunkFetch (resolved off) "v" 48)
+         check "codegen: a corrupt manifest is an ENVIRONMENT failure (BL2011), not an internal one (K17)"
+             (kind (-1L) = "BL2011 environment") (kind (-1L)))
 
     // ---------------------------------------------------------------
     // 7. Repo-file gates (hand-assembled headers -- no real repo)
@@ -3367,7 +3386,7 @@ let total = reduce(w, (+))
                 { Root = "wx.icechunk"; Ref = (RefBranch, "main"); SnapshotId = Array.create 12 0x03uy
                   VarName = "big"; Node = node; Meta = meta
                   Table = [| Inline (Array.zeroCreate (cells * 8)) |] }
-            caught (fun () -> CppIcechunk.icechunkChunkFetch ra "v" (cells * 8))
+            caught (fun () -> CppIcechunk.icechunkChunkFetch ra "v" (cells * 8)) + " | " + caughtKind (fun () -> CppIcechunk.icechunkChunkFetch ra "v" (cells * 8))
 
     // 655360 float64 = 5 MiB in ONE chunk: one table entry, past the 4 MiB cap.
     (let msg = emitInline 655360
@@ -3378,7 +3397,9 @@ let total = reduce(w, (+))
      check "inline cap: ... and gives a remedy in the STORE, not in the compiler"
          (msg.Contains "Re-chunk" && msg.Contains "natively") msg)
     check "inline cap: an ordinary small inline chunk still emits (the cap does not over-fire)"
-        (emitInline 8 = "<no exception>") (emitInline 8)
+        (emitInline 8 = "<no exception> | <no exception>") (emitInline 8)
+    check "inline cap: the refusal is a USER limit (BL7001), not an internal compiler error (K17)"
+        ((emitInline 655360).EndsWith " | BL7001 user") (emitInline 655360)
 
     // -- (b) rank-0 and the int64 chunk-grid product -----------------------
     // Both are gates at `arrayMetaOfNode`, the seam every checkout reads every

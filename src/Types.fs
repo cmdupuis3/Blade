@@ -574,7 +574,7 @@ module SegmentTable =
         | ExplicitRuns offsets -> offsets
         | UniformRuns (n, k) ->
             if n < 0L || k <= 0L || (n > 0L && k > n) then
-                invalidArg "runs" "invalid uniform segmentation extent/edge"
+                Blade.Failure.internalError "segmentation" $"invalid uniform segmentation extent/edge (extent {n}, edge {k})"
             if n = 0L then [0L; 0L]
             else
                 let rec loop at acc =
@@ -943,7 +943,7 @@ let private normScale (num: bigint) (den: bigint) (consts: Map<string, int>) : U
     if den.IsZero then
         // Only reachable from `x / 0` in a unit RHS; the parser rejects a
         // zero literal before this, so this is a belt-and-braces invariant.
-        failwith "unit scale: zero denominator"
+        Blade.Failure.internalError "units" "unit scale: zero denominator"
     let signFix = if den.Sign < 0 then bigint -1 else bigint 1
     let num = num * signFix
     let den = abs den

@@ -52,12 +52,12 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
     let isDeferredId = programDeferredId modul allCallables Seq.empty
     let closedTotal (root: IRCallable) : Result<unit, string> =
         let rec audit visiting (c: IRCallable) =
-            if visiting |> Set.contains c.Id then Error "a recursive callable"
-            elif not (unstrategized c) then Error "a parallel/device/static/arity strategy"
-            elif not c.Captures.IsEmpty then Error "a callable capture"
-            elif writes c.Body then Error "a callable body may write"
-            else
-            match IRTotality.auditCallable resolve (fun _ -> None) isDeferredId c [] with
+            match admission {
+                      do! require (not (visiting |> Set.contains c.Id)) "a recursive callable"
+                      do! require (unstrategized c) "a parallel/device/static/arity strategy"
+                      do! require c.Captures.IsEmpty "a callable capture"
+                      do! require (not (writes c.Body)) "a callable body may write"
+                      return! IRTotality.auditCallable resolve (fun _ -> None) isDeferredId c [] } with
             | Error why -> Error why
             | Ok () ->
                 let mutable bound = c.Params |> List.map _.VarId |> Set.ofList
@@ -125,7 +125,7 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
         match foreignCensus with
         | None -> unchanged "requires explicit complete foreign-demand census evidence"
         | Some refs when refs.Contains pid -> unchanged "the private transpose is referenced by another module"
-        | Some _ when not (gateOn "BLADE_FUSION") -> unchanged "disabled by BLADE_FUSION"
+        | Some _ when not (gateOn Blade.Knobs.fusion) -> unchanged "disabled by BLADE_FUSION"
         | Some _ when not (Blade.Toolchain.fpReproEnabled ()) -> unchanged "requires the reproducible serial column graph (BLADE_FP_REPRO=1)"
         | Some _ when hasDemand || uses <> 2 -> unchanged "the private transpose has an additional value/type/capture/side-table demand"
         | Some _ when not (bindingSideOperands modul host.Id).IsEmpty
@@ -164,21 +164,23 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
                             && (match mf.Arrays with [IRVar (v, t)] -> v = pid && t = privateType | _ -> false)
                         | _ -> false)
                 let payloadUnsafe b = bindingPayload modul b |> List.exists (fun e -> writes e || lifetimeBarrier e)
-                if not metadataKnown then unchanged "the transpose/consumer/index metadata is outside the known plain column geometry"
-                elif not (literalSeed seed) || typeOf seed <> scalar64 then unchanged "requires an explicit literal Float64 seed per column"
-                elif not (modul.Functions |> List.exists (fun f -> f.Id = row.Id)) then unchanged "the row callable is not owned by this module"
-                elif payloadUnsafe host then unchanged "a host payload may write or cross a pool lifetime event"
-                else
+                match admission {
+                          do! require metadataKnown "the transpose/consumer/index metadata is outside the known plain column geometry"
+                          do! require (not (not (literalSeed seed) || typeOf seed <> scalar64)) "requires an explicit literal Float64 seed per column"
+                          do! require (modul.Functions |> List.exists (fun f -> f.Id = row.Id)) "the row callable is not owned by this module"
+                          do! require (not (payloadUnsafe host)) "a host payload may write or cross a pool lifetime event" } with
+                | Error why -> unchanged why
+                | Ok () ->
                 match resolve foldExpr, storedArrayProof modul source with
                 | None, _ -> unchanged "the scalar fold is unresolved"
                 | _, Error why -> unchanged $"source is not proved stored: {why}"
                 | Some fold, Ok (_, chain) ->
-                    if fold.Params.Length <> 2 || (fold.Params |> List.exists (fun p -> p.Type <> scalar64)) || fold.RetType <> scalar64
-                       || (match foldExpr with IRVar (_, ty) -> ty <> mkFuncArrow [scalar64; scalar64] scalar64 | _ -> true) then
-                        unchanged "the fold is outside the concrete scalar admission"
-                    elif chain |> List.exists (fun b -> modul.ProviderReads.ContainsKey b.Id || payloadUnsafe b) then
-                        unchanged "a stored source initializer/alias is a provider, may write or has a lifetime event"
-                    else
+                    match admission {
+                              do! require (not (fold.Params.Length <> 2 || (fold.Params |> List.exists (fun p -> p.Type <> scalar64)) || fold.RetType <> scalar64
+                                                || (match foldExpr with IRVar (_, ty) -> ty <> mkFuncArrow [scalar64; scalar64] scalar64 | _ -> true))) "the fold is outside the concrete scalar admission"
+                              do! require (not (chain |> List.exists (fun b -> modul.ProviderReads.ContainsKey b.Id || payloadUnsafe b))) "a stored source initializer/alias is a provider, may write or has a lifetime event" } with
+                    | Error why -> unchanged why
+                    | Ok () ->
                     match closedTotal fold with
                     | Error why -> unchanged $"the fold is not closed pure/total: {why}"
                     | Ok () ->
@@ -272,24 +274,23 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
                     n
                 let privateTypeDemand =
                     embeddedExtentExprs host.Value |> List.exists (fun e -> (collectVarRefsIR e).Contains pid)
-                if not (gateOn "BLADE_FUSION") then unchanged "disabled by BLADE_FUSION"
-                elif not (Blade.Toolchain.fpReproEnabled ()) then unchanged "requires the reproducible serial row graph (BLADE_FP_REPRO=1)"
-                elif hasDemand || privateTypeDemand || privateMentions <> 2 then
-                    unchanged "the private producer has an additional type/capture/side-table demand"
-                elif not (literalSeed seed) then unchanged "requires an explicit literal Float64 seed per row"
-                elif not loopsKnown then unchanged "an unsupported loop provenance payload survives"
-                elif producer.KernelInputRanks <> [0] || producer.KernelOutputRank <> 0 || producer.IsCoIteration
-                     || producer.HasReynolds || not producer.KernelTDims.IsEmpty
-                     || producer.SpeedupFactor <> 1L || producer.ReynoldsSpeedup <> 1L
-                     || producer.SymcomStates <> [SCNeither; SCNeither]
-                     || producer.TriangularLevels <> [false; false] then
-                    unchanged "the producer is not one plain scalar map"
-                elif consumer.KernelInputRanks <> [1] || consumer.KernelOutputRank <> 0 || consumer.HasReynolds
-                     || consumer.IsCoIteration || not consumer.KernelTDims.IsEmpty
-                     || consumer.SpeedupFactor <> 1L || consumer.ReynoldsSpeedup <> 1L
-                     || consumer.TriangularLevels <> [false] || consumer.SymcomStates <> [SCNeither] then
-                    unchanged "the consumer is not one plain row fold"
-                else
+                match admission {
+                          do! require (gateOn Blade.Knobs.fusion) "disabled by BLADE_FUSION"
+                          do! require (Blade.Toolchain.fpReproEnabled ()) "requires the reproducible serial row graph (BLADE_FP_REPRO=1)"
+                          do! require (not (hasDemand || privateTypeDemand || privateMentions <> 2)) "the private producer has an additional type/capture/side-table demand"
+                          do! require (literalSeed seed) "requires an explicit literal Float64 seed per row"
+                          do! require loopsKnown "an unsupported loop provenance payload survives"
+                          do! require (not (producer.KernelInputRanks <> [0] || producer.KernelOutputRank <> 0 || producer.IsCoIteration
+                                            || producer.HasReynolds || not producer.KernelTDims.IsEmpty
+                                            || producer.SpeedupFactor <> 1L || producer.ReynoldsSpeedup <> 1L
+                                            || producer.SymcomStates <> [SCNeither; SCNeither]
+                                            || producer.TriangularLevels <> [false; false])) "the producer is not one plain scalar map"
+                          do! require (not (consumer.KernelInputRanks <> [1] || consumer.KernelOutputRank <> 0 || consumer.HasReynolds
+                                            || consumer.IsCoIteration || not consumer.KernelTDims.IsEmpty
+                                            || consumer.SpeedupFactor <> 1L || consumer.ReynoldsSpeedup <> 1L
+                                            || consumer.TriangularLevels <> [false] || consumer.SymcomStates <> [SCNeither])) "the consumer is not one plain row fold" } with
+                | Error why -> unchanged why
+                | Ok () ->
                 match arrayOf 2 sourceType, arrayOf 2 producer.OutputType, arrayOf 1 consumer.OutputType,
                       resolve producer.Kernel, resolve foldExpr, sourceBinding with
                 | Some input, Some mapped, Some result, Some map, Some fold, Some si when si < hostIndex ->
@@ -322,17 +323,16 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
                         && storedRoles input && storedRoles mapped && storedRoles result
                         && loopMetadata producer input && loopMetadata consumer mapped
                         && (match arrayOf 2 privateType with Some at -> sameAxes at mapped && storedRoles at | None -> false)
-                    if not (sameAxes input mapped) || not (IRTotality.sameIndex result.IndexTypes.Head input.IndexTypes.Head) then
-                        unchanged "source/map/result index provenance disagrees"
-                    elif not (bindingSideOperands modul host.Id).IsEmpty
-                         || modul.ProviderReads.ContainsKey host.Id || modul.ProviderWrites.ContainsKey host.Id then
-                        unchanged "the host has an additional execution payload"
-                    elif not metadataKnown then unchanged "the apply/method_for metadata is outside the known plain row geometry"
-                    elif map.Params.Length <> 1 || map.Params.Head.Type <> scalar64 || map.RetType <> scalar64
-                         || fold.Params.Length <> 2 || (fold.Params |> List.exists (fun p -> p.Type <> scalar64))
-                         || fold.RetType <> scalar64 || not (modul.Functions |> List.exists (fun f -> f.Id = row.Id)) then
-                        unchanged "the map/fold/row callable is outside the concrete scalar admission"
-                    else
+                    match admission {
+                              do! require (not (not (sameAxes input mapped) || not (IRTotality.sameIndex result.IndexTypes.Head input.IndexTypes.Head))) "source/map/result index provenance disagrees"
+                              do! require (not (not (bindingSideOperands modul host.Id).IsEmpty
+                                                || modul.ProviderReads.ContainsKey host.Id || modul.ProviderWrites.ContainsKey host.Id)) "the host has an additional execution payload"
+                              do! require metadataKnown "the apply/method_for metadata is outside the known plain row geometry"
+                              do! require (not (map.Params.Length <> 1 || map.Params.Head.Type <> scalar64 || map.RetType <> scalar64
+                                                || fold.Params.Length <> 2 || (fold.Params |> List.exists (fun p -> p.Type <> scalar64))
+                                                || fold.RetType <> scalar64 || not (modul.Functions |> List.exists (fun f -> f.Id = row.Id)))) "the map/fold/row callable is outside the concrete scalar admission" } with
+                    | Error why -> unchanged why
+                    | Ok () ->
                     match proof, closedTotal map, closedTotal fold with
                     | Error why, _, _ -> unchanged $"source is not proved stored: {why}"
                     | _, Error why, _ | _, _, Error why -> unchanged $"a producer/fold is not closed pure/total: {why}"
@@ -537,18 +537,19 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
                             match position sid, position host.Id with Some s, Some h -> s < h | _ -> false
                         let sourceIdentity =
                             match info.Identities with [AIDVariable name] -> name = source.Name | _ -> false
-                        if not (gateOn "BLADE_FUSION") || not (Blade.Toolchain.fpReproEnabled ()) then unchanged "requires FUSION and reproducible serial folding"
-                        elif not unique || not dominates then unchanged "nonunique local identities or source does not dominate"
-                        elif not (literalSeed seed) || typeOf seed <> scalar64 then unchanged "requires a literal Float64 seed"
-                        elif not (metadata input output && sourceIdentity && signature 1 map info.Kernel && signature 2 fold foldExpr) then
-                            unchanged "unsupported map/loop/fold metadata or index provenance"
-                        elif not (serialGraph Set.empty map && serialGraph Set.empty fold) then unchanged "a callable has effect/strategy metadata"
-                        elif not (Set.intersect owned foreign).IsEmpty || extraDemand then unchanged "additional local/source/foreign demand"
-                        elif unsafeRoots || (chain |> List.exists (fun b -> modul.ProviderReads.ContainsKey b.Id)) then unchanged "a source/payload may write or cross a lifetime/provider boundary"
-                        elif hiddenExecution || not (bindingSideOperands modul host.Id).IsEmpty || modul.ProviderReads.ContainsKey host.Id || modul.ProviderWrites.ContainsKey host.Id then unchanged "host/local execution side payload"
-                        elif ownerConflict || (Set.intersect removed modul.MutableArrayLets |> Set.exists ((<>) pid))
-                             || (modul.DerivedFuncOrigins |> Map.exists (fun a b -> removed.Contains a || removed.Contains b)) then unchanged "overlapping storage/identity owner"
-                        else
+                        match admission {
+                                  do! require (not (not (gateOn Blade.Knobs.fusion) || not (Blade.Toolchain.fpReproEnabled ()))) "requires FUSION and reproducible serial folding"
+                                  do! require (not (not unique || not dominates)) "nonunique local identities or source does not dominate"
+                                  do! require (not (not (literalSeed seed) || typeOf seed <> scalar64)) "requires a literal Float64 seed"
+                                  do! require (metadata input output && sourceIdentity && signature 1 map info.Kernel && signature 2 fold foldExpr) "unsupported map/loop/fold metadata or index provenance"
+                                  do! require (serialGraph Set.empty map && serialGraph Set.empty fold) "a callable has effect/strategy metadata"
+                                  do! require (not (not (Set.intersect owned foreign).IsEmpty || extraDemand)) "additional local/source/foreign demand"
+                                  do! require (not (unsafeRoots || (chain |> List.exists (fun b -> modul.ProviderReads.ContainsKey b.Id)))) "a source/payload may write or cross a lifetime/provider boundary"
+                                  do! require (not (hiddenExecution || not (bindingSideOperands modul host.Id).IsEmpty || modul.ProviderReads.ContainsKey host.Id || modul.ProviderWrites.ContainsKey host.Id)) "host/local execution side payload"
+                                  do! require (not (ownerConflict || (Set.intersect removed modul.MutableArrayLets |> Set.exists ((<>) pid))
+                                                    || (modul.DerivedFuncOrigins |> Map.exists (fun a b -> removed.Contains a || removed.Contains b)))) "overlapping storage/identity owner" } with
+                        | Error why -> unchanged why
+                        | Ok () ->
                             removedFullPools.Add pid |> ignore
                             decide Blade.Effects.Applied ["one private rank-2 mapped pool removed; stored source retained"; "one literal seed and original ascending scalar fold graph; complete residual/foreign/write census"]
                             Some { host with Value = residual }
@@ -599,7 +600,7 @@ let certifySparseWildcardFold (wholeProgram: IRModule option) (binding: IRBindin
         | _ -> false
     match wholeProgram with
     | None -> Error "requires complete whole-program emission evidence"
-    | Some _ when not (gateOn "BLADE_FUSION") -> Error "disabled by BLADE_FUSION"
+    | Some _ when not (gateOn Blade.Knobs.fusion) -> Error "disabled by BLADE_FUSION"
     | Some _ when not (Blade.Toolchain.fpReproEnabled ()) -> Error "requires the reproducible serial graph"
     | Some _ when not candidate -> Error "not a direct rank-2 sparse partial operand"
     | Some m ->
@@ -621,21 +622,19 @@ let certifySparseWildcardFold (wholeProgram: IRModule option) (binding: IRBindin
         let closedTotal root =
             let scalarType = function IRTScalar (ETFloat64 | ETInt64 | ETBool) -> true | _ -> false
             let rec audit visiting (f: IRCallable) =
-                if Set.contains f.Id visiting then Error "a recursive fold/callee"
-                elif f.IsStatic || f.IsArityPoly || f.IsOmpParallel || not f.Parallelism.IsEmpty
-                     || f.IsCudaKernel || f.IsMpiParallel || not f.Captures.IsEmpty then
-                    Error "a captured or strategized fold/callee"
-                elif not (scalarType f.RetType) || (f.Params |> List.exists (fun p -> not (scalarType p.Type)))
-                     || (f.Params |> List.mapi (fun i p -> p.Index <> i) |> List.exists id)
-                     || (f.Params |> List.map _.VarId |> Set.ofList |> Set.count) <> f.Params.Length then
-                    Error "a non-scalar or malformed fold/callee signature"
-                elif writes f.Body || lifetime f.Body then Error "a writing/resource fold/callee"
-                else
-                    // the deferred-value predicate (gap G98); the closed-graph
-                    // rule below refuses every non-callable free reference too
-                    match IRTotality.auditCallable resolve (fun _ -> None) isDeferredId f [] with
-                    | Error why -> Error why
-                    | Ok () ->
+                match admission {
+                          do! require (not (Set.contains f.Id visiting)) "a recursive fold/callee"
+                          do! require (not (f.IsStatic || f.IsArityPoly || f.IsOmpParallel || not f.Parallelism.IsEmpty
+                                            || f.IsCudaKernel || f.IsMpiParallel || not f.Captures.IsEmpty)) "a captured or strategized fold/callee"
+                          do! require (not (not (scalarType f.RetType) || (f.Params |> List.exists (fun p -> not (scalarType p.Type)))
+                                            || (f.Params |> List.mapi (fun i p -> p.Index <> i) |> List.exists id)
+                                            || (f.Params |> List.map _.VarId |> Set.ofList |> Set.count) <> f.Params.Length)) "a non-scalar or malformed fold/callee signature"
+                          do! require (not (writes f.Body || lifetime f.Body)) "a writing/resource fold/callee"
+                          // the deferred-value predicate (gap G98); the closed-graph
+                          // rule below refuses every non-callable free reference too
+                          return! IRTotality.auditCallable resolve (fun _ -> None) isDeferredId f [] } with
+                | Error why -> Error why
+                | Ok () ->
                         let mutable bound = f.Params |> List.map _.VarId |> Set.ofList
                         iterIRExpr (function IRLet (id, _, _) -> bound <- bound.Add id | _ -> ()) f.Body
                         let refs = collectVarRefsIR f.Body |> Set.filter (fun id -> not (bound.Contains id)) |> Set.toList
@@ -650,13 +649,13 @@ let certifySparseWildcardFold (wholeProgram: IRModule option) (binding: IRBindin
                                     | Ok () -> check rest
                         check refs
             audit Set.empty root
-        if not ordinary || (m.Bindings |> List.map _.Id |> Set.ofList |> Set.count) <> m.Bindings.Length
-                        || funcs.Count <> m.Functions.Length then
-            Error "requires the exact ordinary host and unique binding/callable identities"
-        elif not m.ProviderReads.IsEmpty || not m.ProviderWrites.IsEmpty || not m.RandomInits.IsEmpty
-             || not m.CompoundInits.IsEmpty || not m.MutableArrayLets.IsEmpty then
-            Error "additional execution/ownership side payloads"
-        else
+        match admission {
+                  do! require (not (not ordinary || (m.Bindings |> List.map _.Id |> Set.ofList |> Set.count) <> m.Bindings.Length
+                                    || funcs.Count <> m.Functions.Length)) "requires the exact ordinary host and unique binding/callable identities"
+                  do! require (not (not m.ProviderReads.IsEmpty || not m.ProviderWrites.IsEmpty || not m.RandomInits.IsEmpty
+                                    || not m.CompoundInits.IsEmpty || not m.MutableArrayLets.IsEmpty)) "additional execution/ownership side payloads" } with
+        | Error why -> Error why
+        | Ok () ->
         match operand, resolve kernel, seed with
         | IndexOfNamed (sid, sty, [IRTuple coords], _), Some fold, Some init when literal init ->
             let parent = m.Bindings |> List.tryFind (fun b -> b.Id = sid)
@@ -749,14 +748,13 @@ let certifySparseWildcardFold (wholeProgram: IRModule option) (binding: IRBindin
                         | RootSideOperand (_, _, e) | RootFunctionBody { Body = e } ->
                             embeddedExtentExprs e |> List.exists (fun x -> writes x || lifetime x)
                         | _ -> false))
-                if not dominates || not geometry || not signature || not residualType then Error "unsupported source/operand/fold geometry or provenance"
-                elif ownerConflict then Error "overlapping storage/schedule owner"
-                elif extraDemand then Error "additional residual/alias/capture/type/side-payload demand"
-                elif effect then Error "a whole-program payload may write or cross a resource boundary"
-                else
-                    match closedTotal fold with
-                    | Error why -> Error why
-                    | Ok () -> Ok { ParentId = sid; PinAxis = axis; Pin = pinValue; Fold = fold; Seed = init }
+                admission {
+                    do! require (not (not dominates || not geometry || not signature || not residualType)) "unsupported source/operand/fold geometry or provenance"
+                    do! require (not ownerConflict) "overlapping storage/schedule owner"
+                    do! require (not extraDemand) "additional residual/alias/capture/type/side-payload demand"
+                    do! require (not effect) "a whole-program payload may write or cross a resource boundary"
+                    do! closedTotal fold
+                    return { ParentId = sid; PinAxis = axis; Pin = pinValue; Fold = fold; Seed = init } }
             | _ -> Error "requires one known stored sparse constructor and a literal pin"
         | _ -> Error "requires a direct sparse partial operand, resolved fold and literal seed"
 

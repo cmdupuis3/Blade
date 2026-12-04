@@ -79,6 +79,9 @@ open System.Numerics
 open Blade.Ast
 open Blade.StaticEval
 
+/// The failure channel (K17): exact arithmetic handed an impossible operand is an internal failure.
+let private internalError (message: string) : 'a = Blade.Failure.internalError "ml polynomial extraction" message
+
 // Minimal exact rationals over BigInteger, a local copy of the SymPowerTables
 // pattern (must not drag Sym-power tables or MLSpec in front of MLEquiv in
 // the build order). Always normalized, so structural equality is value equality.
@@ -88,7 +91,7 @@ type Rat = { Num: bigint; Den: bigint }
 [<RequireQualifiedAccess>]
 module Rat =
     let make (n: bigint) (d: bigint) : Rat =
-        if d.IsZero then failwith "internal: MLPolyExtract rational with zero denominator"
+        if d.IsZero then internalError "MLPolyExtract rational with zero denominator"
         let n, d = if d.Sign < 0 then -n, -d else n, d
         let g = BigInteger.GreatestCommonDivisor(n, d)
         if g.IsOne then { Num = n; Den = d } else { Num = n / g; Den = d / g }
@@ -101,7 +104,7 @@ module Rat =
     let sub (a: Rat) (b: Rat) = make (a.Num * b.Den - b.Num * a.Den) (a.Den * b.Den)
     let mul (a: Rat) (b: Rat) = make (a.Num * b.Num) (a.Den * b.Den)
     let div (a: Rat) (b: Rat) =
-        if b.Num.IsZero then failwith "internal: MLPolyExtract rational division by zero"
+        if b.Num.IsZero then internalError "MLPolyExtract rational division by zero"
         make (a.Num * b.Den) (a.Den * b.Num)
     let neg (a: Rat) = { a with Num = -a.Num }
     let toFloat (a: Rat) = float a.Num / float a.Den

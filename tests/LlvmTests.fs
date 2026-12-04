@@ -323,7 +323,7 @@ let private goldenNames = [ "scalar_arith"; "function_branch"; "array_reduce" ]
 /// Env gate, read per call (never a module-level `let`, per the repo's
 /// environment discipline): rewrite the goldens instead of asserting them.
 let private goldenUpdateEnabled () : bool =
-    match Environment.GetEnvironmentVariable "BLADE_LLVM_GOLDEN_UPDATE" with
+    match Blade.Knobs.raw Blade.Knobs.llvmGoldenUpdate with
     | "1" | "on" -> true
     | _ -> false
 
@@ -2495,7 +2495,7 @@ let runLlvmCallOrderRunTests () : BlockResult =
             let llFile = Path.Combine(dir, "facts_" + name + ".ll")
             File.WriteAllText(llFile, ll)
             match Build.compileLlvmProgram llFile dir with
-            | Error e when e.StartsWith "Skipped:" -> skipped <- skipped + 1; resultLine Skip name e
+            | Error e when Blade.Build.isSkipError e -> skipped <- skipped + 1; resultLine Skip name e
             | Error e -> fail name ("llvm compile: " + (if e.Length > 300 then e.Substring(0, 300) else e))
             | Ok exe ->
                 match runExeCapture exe with
@@ -3377,7 +3377,7 @@ let private runCaseWith (dir: string) (name: string) (lower: unit -> Result<Blad
             let cppFile = Path.Combine(dir, cppStem + ".cpp")
             File.WriteAllText(cppFile, cppCode)
             match Build.compileCpp cppFile dir with
-            | Error e when e.StartsWith "Skipped:" -> SkippedCase ("C++ oracle: " + e)
+            | Error e when Blade.Build.isSkipError e -> SkippedCase ("C++ oracle: " + e)
             | Error _ -> SkippedCase "the C++ oracle does not compile"
             | Ok cppExe ->
             match runExeCapture cppExe with
@@ -3388,7 +3388,7 @@ let private runCaseWith (dir: string) (name: string) (lower: unit -> Result<Blad
             let llFile = Path.Combine(dir, llStem + ".ll")
             File.WriteAllText(llFile, ll)
             match Build.compileLlvmProgram llFile dir with
-            | Error e when e.StartsWith "Skipped:" -> SkippedCase e
+            | Error e when Blade.Build.isSkipError e -> SkippedCase e
             | Error e -> FailedCase ($"""llvm compile failed ({llFile}): {(e.Replace("\n", " ") |> fun s -> if s.Length > 400 then s.Substring(0, 400) + "..." else s)}""")
             | Ok llExe ->
             // An abort's identity: the `error[BLxxxx]: message` line and its

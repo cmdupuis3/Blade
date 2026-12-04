@@ -136,6 +136,9 @@ open System.Collections.Generic
 module PX = Blade.ML.PolyExtract
 module MLS = Blade.ML.Spec
 
+/// The failure channel (K17): a caller breaking this module's contract is an internal failure.
+let private internalError (message: string) : 'a = Blade.Failure.internalError "ml Lie discharge" message
+
 // Radical vectors
 
 /// A Q-linear combination of square roots of SQUAREFREE positive integers,
@@ -147,7 +150,7 @@ type Radical = Map<int, PX.Rat>
 /// radicands are at most 2*l(l+1) ~ 4l^2, a two-digit number at the l <= 8
 /// end of any shipped spec.
 let squarefree (n: int) : int * int =
-    if n <= 0 then failwith $"internal: MLLieDischarge.squarefree of {n}"
+    if n <= 0 then internalError $"MLLieDischarge.squarefree of {n}"
     let mutable rest = n
     let mutable s = 1
     let mutable d = 2
@@ -248,7 +251,7 @@ let private blockCache = Dictionary<Axis * int, Radical [][]>()
 /// module header for the derivation; shapes are L_z: integers +/-m; L_x,
 /// L_y: (1/2)*sqrt(integer), with the m = 0 seam carrying an extra sqrt(2).
 let blockGenerator (axis: Axis) (l: int) : Radical [][] =
-    if l < 0 then failwith $"internal: MLLieDischarge.blockGenerator negative l ({l})"
+    if l < 0 then internalError $"MLLieDischarge.blockGenerator negative l ({l})"
     match blockCache.TryGetValue((axis, l)) with
     | true, v -> v
     | _ ->

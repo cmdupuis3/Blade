@@ -32,9 +32,9 @@ open Blade.TypeCheckInferArrayOps
 let rec inferLoadCompound ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (varE: Expr) (maskE: Expr) (alias: string) : TypeResult<TypedExpr> =
     inferExpr env varE |> Result.bind (fun tVar ->
     inferExpr env maskE |> Result.bind (fun tMask ->
-        match env.Subst.Resolve(tVar.Type), env.Subst.Resolve(tMask.Type) with
+        match env.Shared.Subst.Resolve(tVar.Type), env.Shared.Subst.Resolve(tMask.Type) with
         | ArrayElem varArr, ArrayElem maskArr ->
-            (match compoundViewType (env.Builder.FreshId()) varArr maskArr (IRLit IRLitUnit) with
+            (match compoundViewType (env.Shared.Builder.FreshId()) varArr maskArr (IRLit IRLitUnit) with
              | Ok compoundTy ->
                  let aliasVi = (lookupVar alias env).Value
                  let tAlias = mkTyped (TExprVar (alias, aliasVi.VarId, aliasVi.Identity)) aliasVi.Type
@@ -51,7 +51,7 @@ and inferProviderReadWindow ({ InferEntries.InferExpr = inferExpr }) (env: TypeE
     (match args with
      | [operand; { Kind = ExprKind.ExprLit (LitInt lo) }; { Kind = ExprKind.ExprLit (LitInt hi) }] ->
          inferExpr env operand |> Result.bind (fun tE ->
-             match env.Subst.Resolve tE.Type with
+             match env.Shared.Subst.Resolve tE.Type with
              | ArrayElem at ->
                  (match at.IndexTypes with
                   // A wreath lead passes the packed test below, but has no
@@ -65,7 +65,7 @@ and inferProviderReadWindow ({ InferEntries.InferExpr = inferExpr }) (env: TypeE
                   | lead :: rest when lead.Symmetry <> SymNone && lead.Rank >= 2 ->
                       (match lead.Extent with
                        | IRLit (IRLitInt n) when lo >= 0L && lo < hi && hi <= n ->
-                           let winIdx = { lead with Id = env.Builder.FreshId()
+                           let winIdx = { lead with Id = env.Shared.Builder.FreshId()
                                                     Extent = IRLit (IRLitInt (hi - lo)) }
                            let winTy = mkArrayLike { at with IndexTypes = winIdx :: rest }
                            let aliasVi = (lookupVar alias env).Value
@@ -95,7 +95,7 @@ and inferProviderWrite ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (
          (match valueE.Kind with
           | ExprKind.ExprVar _ ->
               inferExpr env valueE |> Result.bind (fun tValue ->
-                  match env.Subst.Resolve(tValue.Type) with
+                  match env.Shared.Subst.Resolve(tValue.Type) with
                   | ArrayElem _ ->
                       let aliasVi = (lookupVar alias env).Value
                       let tAlias = mkTyped (TExprVar (alias, aliasVi.VarId, aliasVi.Identity)) aliasVi.Type
@@ -120,12 +120,12 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
         // type is a generic declaration's variable -- a top-level function's, or
         // a NESTED one's (a lambda body: InLambdaBody does not matter here) --
         // must be a number at every instance, whatever reaches the return.
-        (match IR.stripUnits (env.Subst.Resolve tArg.Type), env.CurrentGenericObligations with
-         | IRTInfer vid, Some acc when env.Subst.IsPolymorphicId vid && (env.Subst.GetLiteralDefault vid).IsNone ->
+        (match IR.stripUnits (env.Shared.Subst.Resolve tArg.Type), env.CurrentGenericObligations with
+         | IRTInfer vid, Some acc when env.Shared.Subst.IsPolymorphicId vid && (env.Shared.Subst.GetLiteralDefault vid).IsNone ->
              acc.Add(GONumericOperand (vid, name + "()", false))
          | _ -> ())
         recordOpenNumericDemand env (name + "()") false tArg
-        match env.Subst.Resolve tArg.Type with
+        match env.Shared.Subst.Resolve tArg.Type with
         | ArrayElem arr ->
             // ARRAY operand: lift elementwise. `cos(A)` / `A |> cos`
             // (same ExprApp after the pipe desugar) re-synthesizes as
@@ -143,7 +143,7 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
             // elements are not numbers. An unresolved element type falls
             // through to the synthesis -- apply-site unification inside
             // the map resolves it the same way it does for `cos <@> A`.
-            (match IR.stripUnits (env.Subst.Resolve arr.ElemType) with
+            (match IR.stripUnits (env.Shared.Subst.Resolve arr.ElemType) with
              | IRTScalar (ETComplex64 | ETComplex128) when not (isComplexMathIntrinsic name) ->
                  Error (IntrinsicNotComplex name)
              | IRTScalar ETBool | IRTScalar ETString ->
@@ -220,7 +220,7 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
             // truncation for an integer one (`function r(x: T^0) -> T^0 =
             // sqrt(x)` at Int64 emitted `int64_t r(int64_t x) { return
             // std::sqrt(x); }`). Record the demand; each call judges it.
-            if not env.InLambdaBody && env.Subst.IsPolymorphicId vid then
+            if not env.InLambdaBody && env.Shared.Subst.IsPolymorphicId vid then
                 (match env.CurrentGenericObligations with
                  | Some acc ->
                      acc.Add(GOFractionalMath (vid, name))
@@ -237,7 +237,7 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
         // instance would truncate a Float64 result, and a complex one
         // has no overload. The cast around it still sees the floor, so
         // its rounding license flows through (castRoundingLicensed).
-        | IRTInfer vid when not env.InLambdaBody && env.Subst.IsPolymorphicId vid
+        | IRTInfer vid when not env.InLambdaBody && env.Shared.Subst.IsPolymorphicId vid
                             && env.CurrentGenericObligations.IsSome ->
             env.CurrentGenericObligations.Value.Add(GOFractionalMath (vid, name))
             Ok (mkTyped (TExprUnaryOp (OpMath name, tArg)) tArg.Type)
@@ -246,7 +246,7 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
             // really is real; pin it to Float64, the intrinsic's natural
             // domain, which also rejects a later complex binding here
             // instead of letting it reach codegen as std::floor(complex).
-            unify env.Subst tArg.Type (IRTScalar ETFloat64) |> Result.bind (fun () ->
+            unify env.Shared.Subst tArg.Type (IRTScalar ETFloat64) |> Result.bind (fun () ->
             Ok (mkTyped (TExprUnaryOp (OpMath name, tArg)) (IRTScalar ETFloat64)))
         | IRTInfer _ ->
             // NOT inside a lambda body, though -- the same carve-out
@@ -307,7 +307,7 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
                     | None -> IRTScalar resElem
                 // A literal-only call is widened by its exact value
                 // (`exp(100.0)` is past Float32's range: Float64).
-                mkTyped (TExprUnaryOp (OpMath name, tArg)) resTy |> widenLiteralOnlyByValue env.Subst))
+                mkTyped (TExprUnaryOp (OpMath name, tArg)) resTy |> widenLiteralOnlyByValue env.Shared.Subst))
 
 // ---- abs(x): polymorphic numeric intrinsic ----
 // Deliberately NOT in mathIntrinsics (those are real-valued, typed
@@ -318,7 +318,7 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
 and inferAbsCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg: Expr) : TypeResult<TypedExpr> =
     // R3: a value of an integer EnumIdx is observed as its key (Int64).
     inferExpr env arg |> Result.map (observeEnumKeyTyped env) |> Result.bind (fun tArg ->
-        match env.Subst.Resolve tArg.Type with
+        match env.Shared.Subst.Resolve tArg.Type with
         | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64) as sc ->
             Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) sc)
         | IRTScalar (ETComplex64 | ETComplex128 as cet) ->
@@ -330,7 +330,7 @@ and inferAbsCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg: E
             // The numbers-only rule: a generic operand must be a number at
             // every instance (an open kernel operand: the post-zonk sweep).
             (match env.CurrentGenericObligations with
-             | Some acc when env.Subst.IsPolymorphicId vid -> acc.Add(GONumericOperand (vid, "abs()", false))
+             | Some acc when env.Shared.Subst.IsPolymorphicId vid -> acc.Add(GONumericOperand (vid, "abs()", false))
              | _ -> ())
             Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) tArg.Type)
         | IRTUnitAnnotated (IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64), _) as t ->
@@ -342,7 +342,7 @@ and inferAbsCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg: E
             // intrinsics and complex accessors above. The element class is
             // judged here so the message still names abs; anything abs
             // accepts as a scalar, it accepts as an element.
-            (match IR.stripUnits (env.Subst.Resolve arr.ElemType) with
+            (match IR.stripUnits (env.Shared.Subst.Resolve arr.ElemType) with
              | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128)
              | IRTInfer _ ->
                  let sp = arg.Span
@@ -375,7 +375,7 @@ and inferComplexPartCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv)
                  | "real" -> OpReal
                  | "imag" -> OpImag
                  | _ -> OpArg
-        match env.Subst.Resolve tArg.Type with
+        match env.Shared.Subst.Resolve tArg.Type with
         | resolvedArg when (match IR.stripUnits resolvedArg with
                             | IRTScalar (ETComplex64 | ETComplex128) -> true
                             | _ -> false) ->
@@ -418,7 +418,7 @@ and inferComplexPartCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv)
             // them. Unresolved elements defer into the synthesis, where
             // apply-site unification settles them as it does for
             // `real <@> Z`.
-            (match IR.stripUnits (env.Subst.Resolve arr.ElemType) with
+            (match IR.stripUnits (env.Shared.Subst.Resolve arr.ElemType) with
              | IRTScalar (ETComplex64 | ETComplex128) | IRTInfer _ ->
                  let sp = arg.Span
                  let synth =
@@ -454,7 +454,7 @@ and inferComplexPartCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv)
 // stealing it.
 and inferLeavesCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg: Expr) : TypeResult<TypedExpr> =
     inferExpr env arg |> Result.bind (fun tArr ->
-        match env.Subst.Resolve tArr.Type with
+        match env.Shared.Subst.Resolve tArr.Type with
         | ArrayElem at ->
             (match at.IndexTypes with
              | [ ix ] when ix.IxKind = IxKTree ->
@@ -463,7 +463,7 @@ and inferLeavesCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg
                  // second source of truth for the cardinality, and
                  // `leaves(T)` cannot disagree with `extents(T)`.
                  let leafAxis =
-                     { ix with Id = env.Builder.FreshId()
+                     { ix with Id = env.Shared.Builder.FreshId()
                                Tag = None; IxKind = IxKPlain }
                  Ok { tArr with Type = mkArrayLike { at with IndexTypes = [ leafAxis ] } }
              // A tree slot BESIDE other slots is the hybrid form. The pool
@@ -482,7 +482,7 @@ and inferLeavesCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg
              // class...") would read as nonsense about the user's plain
              // array. Answer in its own words instead.
              | _ ->
-                 Error (BuiltinArgErr $"leaves(A) takes a TREE-slotted array and retypes its flat leaf pool onto the derived dense leaf axis LeafIdx<shape>. This argument's type is {ppIRType (env.Subst.Resolve tArr.Type)}, which has no tree slot -- it is already an ordinary dense array, so there is nothing to retype: use it directly."))
+                 Error (BuiltinArgErr $"leaves(A) takes a TREE-slotted array and retypes its flat leaf pool onto the derived dense leaf axis LeafIdx<shape>. This argument's type is {ppIRType (env.Shared.Subst.Resolve tArr.Type)}, which has no tree slot -- it is already an ordinary dense array, so there is nothing to retype: use it directly."))
         | _ -> Error (BuiltinArgErr "leaves(A) takes a tree-slotted ARRAY: it retypes the tree's flat leaf pool onto its derived dense leaf axis (LeafIdx<shape>), which is an ordinary Idx over the leaf count. This argument is not an array."))
 
 and inferFmaCall ({ InferEntries.InferExpr = inferExpr; InferEntries.CheckExpr = checkExpr }) (env: TypeEnv) (aExpr: Expr) (bExpr: Expr) (cExpr: Expr) : TypeResult<TypedExpr> =
@@ -491,8 +491,8 @@ and inferFmaCall ({ InferEntries.InferExpr = inferExpr; InferEntries.CheckExpr =
     let f32 =
         match inferExpr env aExpr, inferExpr env bExpr, inferExpr env cExpr with
         | Ok a, Ok b, Ok c ->
-            let isF32 (t: TypedExpr) = (match env.Subst.Resolve t.Type with IRTScalar ETFloat32 -> true | _ -> false)
-            let nonLit = [ a; b; c ] |> List.filter (fun t -> (literalOnlyElem env.Subst t).IsNone)
+            let isF32 (t: TypedExpr) = (match env.Shared.Subst.Resolve t.Type with IRTScalar ETFloat32 -> true | _ -> false)
+            let nonLit = [ a; b; c ] |> List.filter (fun t -> (literalOnlyElem env.Shared.Subst t).IsNone)
             if not nonLit.IsEmpty && nonLit |> List.forall isF32 then
                 match adaptLiteralPeers env [ a; b; c ] with
                 | [ a; b; c ] when isF32 a && isF32 b && isF32 c ->
@@ -526,7 +526,7 @@ and inferComplexCtorCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Che
     // Complex64). Anything else (arrays, units, open components, mixed
     // widths) takes the original Float64-checked path below.
     let scalarFloat (t: TypedExpr) =
-        match env.Subst.Resolve t.Type with
+        match env.Shared.Subst.Resolve t.Type with
         | IRTScalar (ETFloat32 | ETFloat64 as et) -> Some et
         | _ -> None
     let byWidth =
@@ -561,7 +561,7 @@ and inferComplexCtorCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Che
         // unchanged.
         let arrayOperand (e: Expr) =
             match inferExpr env e with
-            | Ok t -> (match env.Subst.Resolve t.Type with ArrayElem _ -> true | _ -> false)
+            | Ok t -> (match env.Shared.Subst.Resolve t.Type with ArrayElem _ -> true | _ -> false)
             | Error _ -> false
         let sp = mergeSpan reExpr.Span imExpr.Span
         let cparam n : LambdaParam = { Name = n; Type = Some TyFloat64; Default = None; NameSpan = noSpan }
@@ -674,13 +674,13 @@ and inferRandFamilyCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Chec
         // rank, element type and extent-staticness are three separate
         // reasons and each gets its own message.
         let pinWeights (tW: TypedExpr) : TypeResult<TypedExpr * int> =
-            match env.Subst.Resolve(tW.Type) with
+            match env.Shared.Subst.Resolve(tW.Type) with
             | ArrayElem arrTy ->
                 let rank = arrTy.IndexTypes |> List.sumBy (fun ix -> max 1 ix.Rank)
                 if rank <> 1 then
                     Error (BuiltinArgErr $"rand.{kind}: weights must be a rank-1 array (got rank {rank})")
                 else
-                    match env.Subst.Resolve(arrTy.ElemType) with
+                    match env.Shared.Subst.Resolve(arrTy.ElemType) with
                     | AnyPrimElem ETFloat64 ->
                         match arrTy.IndexTypes with
                         | [ix] ->
@@ -738,7 +738,7 @@ and inferRandFamilyCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Chec
         checkExpr env (IRTScalar ETInt64) keyE |> Result.map (fun tKey ->
             let indices =
                 dims |> List.map (fun n ->
-                    { Id = env.Builder.FreshId(); Rank = 1; Extent = IRLit (IRLitInt (int64 n))
+                    { Id = env.Shared.Builder.FreshId(); Rank = 1; Extent = IRLit (IRLitInt (int64 n))
                       Symmetry = SymNone; Tag = None; IxKind = IxKPlain; Kind = SDimension; Dependencies = [] })
             // Element type: Int64 for categorical (its draws are indices),
             // Float64 for every other family.
@@ -835,7 +835,7 @@ and inferRandSampleAt ({ InferEntries.InferExpr = inferExpr; InferEntries.CheckE
             | None -> Ok None
             | Some wE ->
                 inferExpr env wE |> Result.bind (fun tw ->
-                    match env.Subst.Resolve tw.Type with
+                    match env.Shared.Subst.Resolve tw.Type with
                     | ArrayElem { IndexTypes = [ { Extent = IRLit (IRLitInt k) } ] } when k > 0L -> Ok (Some (tw, int k))
                     | _ -> Error (BuiltinArgErr "rand.categorical_at: the weights must be a rank-1 Float64 array of static extent"))
         tW |> Result.map (fun tWeights ->
@@ -892,12 +892,12 @@ and inferDisplayJsonArray ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv
         // shape the var here exactly like requireArrayArgMinRank does,
         // so the body's serializer rank is pinned at the declaration and
         // shape monomorphization sees an ordinary array param.
-        (match env.Subst.Resolve tArr.Type with
+        (match env.Shared.Subst.Resolve tArr.Type with
          | IRTInfer vid ->
-             (match env.Subst.GetArityConstraint vid with
+             (match env.Shared.Subst.GetArityConstraint vid with
               | Some k when k = 1 || k = 2 ->
                   let freshIdx (i: int) = {
-                      Id = env.Builder.FreshId(); Rank = 1
+                      Id = env.Shared.Builder.FreshId(); Rank = 1
                       Extent = IRParam ($"__json_inferred_n{i}", 0, IRTNat None)
                       Symmetry = SymNone; Tag = None; IxKind = IxKPlain
                       Kind = SDimension; Dependencies = []
@@ -913,27 +913,27 @@ and inferDisplayJsonArray ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv
                   // ("could not convert Array<float> to Array<double>"),
                   // because THIS arm shaped X/Y with a plain builder var.
                   let freshElem =
-                      if env.Subst.IsPolymorphicId vid then
-                          let e = env.Subst.Fresh()
+                      if env.Shared.Subst.IsPolymorphicId vid then
+                          let e = env.Shared.Subst.Fresh()
                           (match e with
-                           | IRTInfer eid -> env.Subst.MarkPolymorphic eid
+                           | IRTInfer eid -> env.Shared.Subst.MarkPolymorphic eid
                            | _ -> ())
                           e
-                      else env.Builder.FreshInferType()
+                      else env.Shared.Builder.FreshInferType()
                   let freshArrType = {
                       ElemType = freshElem
                       IndexTypes = List.init k freshIdx
                       IsVirtual = false; Identity = None
                   }
-                  unify env.Subst tArr.Type (mkArrayLike freshArrType) |> ignore
+                  unify env.Shared.Subst tArr.Type (mkArrayLike freshArrType) |> ignore
               | _ -> ())
          | _ -> ())
-        match env.Subst.Resolve tArr.Type with
+        match env.Shared.Subst.Resolve tArr.Type with
         | ArrayElem at when at.IndexTypes.Length >= 1 && at.IndexTypes.Length <= 2 ->
             if not (at.IndexTypes |> List.forall isPlainDenseIx) then
                 Error (BuiltinArgErr "display.json_array: the array must be plain dense on every axis (compact symmetric/ragged storage has no JSON layout) -- decompact(A, d) first")
             else
-                (match IR.stripUnits (env.Subst.Resolve at.ElemType) with
+                (match IR.stripUnits (env.Shared.Subst.Resolve at.ElemType) with
                  | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32)
                  // Unresolved element (an abstract-rank param shaped just
                  // above, or a generic slice): defer -- the concrete call

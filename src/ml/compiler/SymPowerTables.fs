@@ -77,6 +77,9 @@ open System.Numerics
 module Spec = Blade.ML.Spec
 module WT = Blade.ML.WignerTables
 
+/// The failure channel (K17): a table that fails its own construction checks is an internal failure.
+let private internalError (message: string) : 'a = Blade.Failure.internalError "ml sym-power tables" message
+
 // Minimal exact rationals over System.Numerics.BigInteger. Local by design:
 // MLSpec stays dependency-free (shared with the BladeML project) and nothing
 // else compiler-side needs exact fractions. Always normalized (Den > 0,
@@ -88,7 +91,7 @@ type Rat = { Num: bigint; Den: bigint }
 [<RequireQualifiedAccess>]
 module Rat =
     let make (n: bigint) (d: bigint) : Rat =
-        if d.IsZero then failwith "internal: SymPowerTables rational with zero denominator"
+        if d.IsZero then internalError "SymPowerTables rational with zero denominator"
         let n, d = if d.Sign < 0 then -n, -d else n, d
         let g = BigInteger.GreatestCommonDivisor(n, d)
         if g.IsOne then { Num = n; Den = d } else { Num = n / g; Den = d / g }
@@ -101,7 +104,7 @@ module Rat =
     let sub (a: Rat) (b: Rat) = make (a.Num * b.Den - b.Num * a.Den) (a.Den * b.Den)
     let mul (a: Rat) (b: Rat) = make (a.Num * b.Num) (a.Den * b.Den)
     let div (a: Rat) (b: Rat) =
-        if b.Num.IsZero then failwith "internal: SymPowerTables rational division by zero"
+        if b.Num.IsZero then internalError "SymPowerTables rational division by zero"
         make (a.Num * b.Den) (a.Den * b.Num)
     let neg (a: Rat) = { a with Num = -a.Num }
     let scaleInt (k: int) (a: Rat) = make (a.Num * bigint k) a.Den
@@ -159,8 +162,8 @@ let private spaceCache = Dictionary<int * int, CellSpace>()
 
 let private cellSpace (j: int) (l: int) : CellSpace =
     if j < 1 || j > 4 then
-        failwith $"internal: SymPowerTables j = {j} out of scope (1..4, plan section 6.5)"
-    if l < 0 then failwith $"internal: SymPowerTables negative l ({l})"
+        internalError $"SymPowerTables j = {j} out of scope (1..4, plan section 6.5)"
+    if l < 0 then internalError $"SymPowerTables negative l ({l})"
     match spaceCache.TryGetValue((j, l)) with
     | true, v -> v
     | _ ->
@@ -336,7 +339,7 @@ let symPowerExact (j: int) (l: int) : ExactWeightSpace list =
             let mult = canon.Length
             let expectedMult = expected |> Map.tryFind L |> Option.defaultValue 0
             if mult <> expectedMult then
-                failwith $"internal: SymPowerTables({j},{l}): ker E at weight {L} has dim {mult} but powerSpec says {expectedMult}"
+                internalError $"SymPowerTables({j},{l}): ker E at weight {L} has dim {mult} but powerSpec says {expectedMult}"
             if mult > 0 then
                 let toFull (v: Rat[]) =
                     let full = Array.create nCells Rat.zero
@@ -358,18 +361,18 @@ let symPowerExact (j: int) (l: int) : ExactWeightSpace list =
                                 v[i] <- Rat.sub v[i] (Rat.mul coef prev[i])
                     let n2 = gramDotSp sp v v
                     if Rat.isZero n2 then
-                        failwith $"internal: SymPowerTables({j},{l}) L={L}: Gram-Schmidt hit a zero norm"
+                        internalError $"SymPowerTables({j},{l}) L={L}: Gram-Schmidt hit a zero norm"
                     gs.Add v
                     norm2.Add n2
                 // Re-verify E.v = 0 exactly for every RREF and GS row.
                 for v in Seq.append (Seq.ofArray rrefFull) gs do
                     if applyAct sp.EAct v |> Array.exists (fun x -> not (Rat.isZero x)) then
-                        failwith $"internal: SymPowerTables({j},{l}) L={L}: kernel vector not annihilated by E"
+                        internalError $"SymPowerTables({j},{l}) L={L}: kernel vector not annihilated by E"
                 spaces.Add { L = L; WeightCells = cols; Pivots = pivots
                              RrefRows = rrefFull; GsRows = gs.ToArray(); Norm2 = norm2.ToArray() }
         let total = spaces |> Seq.sumBy (fun w -> w.RrefRows.Length * (2 * w.L + 1))
         if total <> nCells then
-            failwith $"internal: SymPowerTables({j},{l}): occurrences cover {total} of {nCells} dimensions"
+            internalError $"SymPowerTables({j},{l}): occurrences cover {total} of {nCells} dimensions"
         let res = List.ofSeq spaces
         exactCache[(j, l)] <- res
         res
@@ -440,7 +443,7 @@ let symPowerTable (j: int) (l: int) : SymPowerTable =
                     if step > 0 then vec <- applyAct sp.FAct vec  // integer lowering
                     let n2 = gramDotSp sp vec vec
                     if Rat.isZero n2 then
-                        failwith $"internal: SymPowerTables({j},{l}) L={L} copy {r}: lowering lost the vector at M={M}"
+                        internalError $"SymPowerTables({j},{l}) L={L} copy {r}: lowering lost the vector at M={M}"
                     let invNorm = 1.0 / sqrt (Rat.toFloat n2)   // diagonal unitarization
                     // Per-M realization: expand each monomial's arrangements through conj(U).
                     let dM = Array.zeroCreate<Complex> nCells
@@ -478,8 +481,7 @@ let symPowerTable (j: int) (l: int) : SymPowerTable =
                 let big = max maxRe maxIm
                 let resid = if flipped then maxRe else maxIm
                 if resid > 1e-10 * big || big < 0.05 then
-                    failwithf "internal: SymPowerTables(%d,%d) L=%d copy %d: phase rule violated or residuals not gapped (maxRe %g, maxIm %g, rule says %s)"
-                        j l L r maxRe maxIm (if flipped then "imaginary" else "real")
+                    internalError $"""SymPowerTables({j},{l}) L={L} copy {r}: phase rule violated or residuals not gapped (maxRe %g{maxRe}, maxIm %g{maxIm}, rule says {(if flipped then "imaginary" else "real")})"""
                 let phase = if flipped then Complex(0.0, -1.0) else Complex.One
                 let rows = cplx |> Array.map (Array.map (fun v -> (v * phase).Real))
                 // Unit-row sanity under identity (3)'s /N_I weighting.
@@ -488,7 +490,7 @@ let symPowerTable (j: int) (l: int) : SymPowerTable =
                     for i in 0 .. nCells - 1 do
                         s <- s + row[i] * row[i] / float sp.NMult[i]
                     if abs (s - 1.0) > 1e-10 then
-                        failwithf "internal: SymPowerTables(%d,%d) L=%d copy %d: realized row norm^2 = %.17g" j l L r s
+                        internalError $"SymPowerTables({j},{l}) L={L} copy {r}: realized row norm^2 = %.17g{s}"
                 occs.Add { L = L; Copy = r; Pivot = ws.Pivots[r]
                            Flipped = flipped; MaxRe = maxRe; MaxIm = maxIm; Rows = rows }
         let res = {

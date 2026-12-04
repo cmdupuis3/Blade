@@ -81,7 +81,7 @@ let readVarId : IRId = -770001
 /// BLADE_ORBIT_FOLD=0|off keeps the logical walk (the A/B escape hatch; read
 /// per call, default on). A walk it turns away records the decline in
 /// `blade plan`.
-let orbitFoldEnabled () : bool = Blade.Toolchain.envFlag "BLADE_ORBIT_FOLD" true
+let orbitFoldEnabled () : bool = Blade.Toolchain.envFlag Blade.Knobs.orbitFold true
 
 /// Parity of the kernel body in the read value, PROVED syntactically (bitwise
 /// under round-to-nearest, with or without contraction: every rule below is
@@ -243,6 +243,7 @@ let private substReads (gid: IRId) (sameTuple: IRExpr list -> bool) (readTy: IRT
 
 /// Is the substituted body a pure scalar function of the read (and of
 /// loop-invariant scalars)? Returns the reason it is not.
+// WALKER: whitelist -- admits a pure scalar function of the read (lit, read var, bound/scalar names, ops, if, let, fma); default Some reason = refusal, so the orbit-class fold declines
 let rec private pureScalarBody (levelIds: Set<IRId>) (levelNames: Set<string>) (bound: Set<IRId>) (e: IRExpr) : string option =
     let go = pureScalarBody levelIds levelNames bound
     let first (xs: IRExpr list) = xs |> List.tryPick go
@@ -346,6 +347,7 @@ type WalkRecognition =
 /// refusal here is shared by both plans (and keeps today's order and text).
 let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable option)
                   (sourceName: IRId -> string) (comp: IRExpr) (kernel: IRExpr) (seed: IRExpr) : WalkRecognition =
+    // WALKER: spine -- follows nested level folds; default (List.rev acc, body) = "innermost body", which pureScalarBody / strictWalk then audit in full
     let rec collect (comp: IRExpr) (kernel: IRExpr) (seed: IRExpr) acc =
         match levelOf resolveCl (resolve comp) kernel seed with
         | None -> None
@@ -596,7 +598,7 @@ let recognise (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable optio
 
 /// BLADE_ORBIT_SCATTER=0|off keeps the logical walk (A/B escape hatch; read
 /// per call, default on). Emission-only: both lanes, no optimizer pass.
-let orbitScatterEnabled () : bool = Blade.Toolchain.envFlag "BLADE_ORBIT_SCATTER" true
+let orbitScatterEnabled () : bool = Blade.Toolchain.envFlag Blade.Knobs.orbitScatter true
 
 /// The scatter's state cap (accumulators): rank 2 holds n row chains, rank 3
 /// C(n + 1, 2) pair chains.
@@ -631,6 +633,7 @@ type StrictRecognition =
 /// `levels` / `levelNames` are the walk's coordinates (a mention is refused
 /// with `coordWhy`); `bound` / `boundNames` are let-bound and parameter
 /// scalars; `visiting` guards recursion through calls.
+// WALKER: whitelist -- structural scatter whitelist collecting free scalars; default Some reason = refusal, so the strict plan declines (no unlisted node reaches emission uncollected)
 let rec private strictWalk (resolveCl: IRExpr -> IRCallable option) (levels: Set<IRId>) (levelNames: Set<string>) (coordWhy: string)
                            (bound: Set<IRId>) (boundNames: Set<string>) (visiting: Set<IRId>)
                            (free: System.Collections.Generic.HashSet<IRId>) (e: IRExpr) : string option =
@@ -949,7 +952,7 @@ let recordScatterYieldedToRows (subject: string) (p: StrictPlan) : unit =
 /// complete-row form or the serial scatter, by their own precedence); unset /
 /// `1` / `on` = on. Emission-only (C++ lane; `suiteClearedKnobs`, not an
 /// optimizer gate); read per call.
-let orbitPullEnabled () : bool = Blade.Toolchain.envFlag "BLADE_ORBIT_PULL" true
+let orbitPullEnabled () : bool = Blade.Toolchain.envFlag Blade.Knobs.orbitPull true
 
 /// The pull form's STATIC WORK GATE (BLADE_TILE_TUNE pull_min): pool reads
 /// (slice cells + pulls) below which the team is not opened. Default 2^18 =
@@ -1155,7 +1158,7 @@ type ActionsMode =
     | ActionsOff
 
 let orbitActionsMode () : ActionsMode =
-    match Blade.Toolchain.envSwitch "BLADE_ORBIT_ACTIONS" with
+    match Blade.Toolchain.envSwitch Blade.Knobs.orbitActions with
     | Blade.Toolchain.SwitchOff -> ActionsOff
     | Blade.Toolchain.SwitchOther v when v.ToLowerInvariant() = "strict" -> ActionsStrict
     | _ -> ActionsOn

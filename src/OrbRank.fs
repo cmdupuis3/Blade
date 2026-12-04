@@ -68,6 +68,9 @@ module Blade.OrbRank
 
 open System
 
+/// The failure channel (K17): this component contradicting itself is an internal failure (BL9001).
+let private internalError (message: string) : 'a = Blade.Failure.internalError "orbit ranking" message
+
 // The class
 
 /// Per-level character: OPlus = invariant (symmetric), OMinus = sgn (antisymmetric).
@@ -218,12 +221,12 @@ let rec canonOrb (levels: Level list) (tup: int list) : (int list * int) option 
     | [] ->
         match tup with
         | [ x ] -> Some([ x ], 1)
-        | _ -> failwith $"canonOrb: base case needs a 1-element tuple, got {List.length tup}"
+        | _ -> internalError $"canonOrb: base case needs a 1-element tuple, got {List.length tup}"
     | _ ->
         let inner, (r, s) = peelOuter levels
-        if r < 1 then failwith $"canonOrb: level rank {r} must be >= 1"
+        if r < 1 then internalError $"canonOrb: level rank {r} must be >= 1"
         let total = List.length tup
-        if total % r <> 0 then failwith $"canonOrb: tuple length {total} not divisible by r={r}"
+        if total % r <> 0 then internalError $"canonOrb: tuple length {total} not divisible by r={r}"
         let subs = tup |> List.chunkBySize (total / r) |> List.map (canonOrb inner)
         if List.exists Option.isNone subs then None else
         let parts = subs |> List.map Option.get
@@ -266,11 +269,11 @@ let rec keysFrom (levels: Level list) (n: int) (lo: int list option) (strict: bo
             | None -> 0
             | Some [ p ] -> if strict then p + 1 else p
             | Some other ->
-                failwith $"OrbRank.keysFrom: base class needs a 1-element bound, got {List.length other}"
+                internalError $"OrbRank.keysFrom: base class needs a 1-element bound, got {List.length other}"
         seq { for x in max 0 start .. n - 1 -> [ x ] }
     | _ ->
         let inner, (r, s) = peelOuter levels
-        if r < 1 then failwith $"OrbRank.keysFrom: level rank {r} must be >= 1"
+        if r < 1 then internalError $"OrbRank.keysFrom: level rank {r} must be >= 1"
         let strictLevel = (s = OMinus)
         // The free tail: `m` further sub-keys, each above the previous one per
         // the level sign, in ascending lex order.
@@ -287,7 +290,7 @@ let rec keysFrom (levels: Level list) (n: int) (lo: int list option) (strict: bo
         | Some flat ->
             let total = List.length flat
             if total % r <> 0 then
-                failwith $"OrbRank.keysFrom: bound length {total} not divisible by r={r}"
+                internalError $"OrbRank.keysFrom: bound length {total} not divisible by r={r}"
             let ls = flat |> List.chunkBySize (total / r) |> List.toArray
             seq {
                 // Segment E: the equality region, at its stream position.

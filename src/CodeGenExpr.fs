@@ -120,30 +120,10 @@ let isBindOnceCompactRead (inferTy: IRExpr -> IRType) (e: IRExpr) : bool =
         | _ -> false
     | _ -> false
 
-/// GAP G245 (a): KERNEL-LOCAL ARRAY OWNERSHIP inside an expression block. A
-/// kernel block's materialized let (`let mut out = [0.0, 0.0, 0.0]` inside a
-/// lambda body, rendered as an IIFE by renderLetExpr) used to DROP its
-/// allocation descriptors -- the pool leaked once per evaluation -- and a
-/// REBINDING `out = [1.0, 2.0, 3.0]` (lifted to `let t = [..]; out = t`)
-/// repointed the wrapper, leaking the old pool too. When the let's every use
-/// is IN PLACE (a full element read or write, an extent, a fold / prodsum
-/// operand) or a whole-array assignment of an ADMITTED fresh literal (same
-/// shape, read once, by that assignment), and the block's value holds no
-/// storage, nothing can hold the pool after the block: the rebinding copies
-/// the literal's cells into the pool the let owns and frees the literal (no
-/// view or alias of the old storage exists to tell a copy from a rebinding,
-/// the G227 decision), and the block frees the pool at its end. Every other
-/// shape keeps the leak (gap G245's remainder). The map: an admitted literal
-/// R -> its target T and the cell count; the frees of R, recorded when R's own
-/// let materializes.
-let private kernelMovesStorage = System.Threading.AsyncLocal<Map<IRId, IRId * int64>>()
-let private kernelMoves () : Map<IRId, IRId * int64> =
-    let v = kernelMovesStorage.Value
-    if isNull (box v) then Map.empty else v
-let private kernelMoveFreesStorage = System.Threading.AsyncLocal<Map<IRId, string list>>()
-let private kernelMoveFrees () : Map<IRId, string list> =
-    let v = kernelMoveFreesStorage.Value
-    if isNull (box v) then Map.empty else v
+/// GAP G245 (a), kernel-local array ownership: the emission state's
+/// `Scope.KernelMoves` / `Scope.KernelMoveFrees` (CppEmission, CodeGenState.fs).
+let private kernelMoves () : Map<IRId, IRId * int64> = (emission ()).Scope.KernelMoves
+let private kernelMoveFrees () : Map<IRId, string list> = (emission ()).Scope.KernelMoveFrees
 
 /// The free statements of a block-local materialization (the descriptors
 /// registerMaterializedAllocs turns into scope-exit frees); None for a kind
@@ -168,7 +148,7 @@ let private literalCells (value: IRExpr) : (int * int64) option =
     | _ -> None
 
 /// G245 (a): the admission of a kernel-block let `id = value` in `body` (see
-/// kernelMovesStorage): Some (the admitted rebinding literals) when every use of
+/// Scope.KernelMoves): Some (the admitted rebinding literals) when every use of
 /// `id` is in place or an admitted rebinding, the value is a dense plain array
 /// literal and the block's value holds no storage.
 let private kernelOwnedLet (id: IRId) (value: IRExpr) (body: IRExpr) : IRId list option =
@@ -1087,7 +1067,7 @@ and private renderAssignExpr (subst: SubstMap) (names: Map<IRId, string>) (targe
     // Owned move (gap G92): free T's previous pool, then take R's.
     match ownedMoveAssign target value with
     | Some (_, rid) ->
-        ownedMoveRenderer targetStr (Map.tryFind rid names |> Option.defaultValue ((localVarName rid))) (ownedMoveStaticShape target)
+        (emission ()).Facts.OwnedMoveRenderer targetStr (Map.tryFind rid names |> Option.defaultValue ((localVarName rid))) (ownedMoveStaticShape target)
     | None ->
         $"{targetStr} = {(exprToCppCore subst names value)}"
 
@@ -2207,10 +2187,10 @@ and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : s
         | Some (preludeStmts, allocs) ->
             let prelude = preludeStmts |> String.concat " "
             // G245 (a): an admitted rebinding literal records its frees for the
-            // assignment that consumes it (kernelMovesStorage)
+            // assignment that consumes it (Scope.KernelMoves)
             if (kernelMoves ()).ContainsKey id then
                 (match allocs |> List.map materializedFreeLines with
-                 | [ Some fl ] -> kernelMoveFreesStorage.Value <- Map.add id fl (kernelMoveFrees ())
+                 | [ Some fl ] -> (emission ()).Scope.KernelMoveFrees <- Map.add id fl (kernelMoveFrees ())
                  | _ -> ())
             // G245 (a): a let this block OWNS is freed at the block's end
             let owned =
@@ -2224,12 +2204,12 @@ and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : s
                 let cells = match literalCells value with Some (_, c) -> c | None -> 0L
                 let saved = kernelMoves ()
                 let savedFrees = kernelMoveFrees ()
-                kernelMovesStorage.Value <- admitted |> List.fold (fun m r -> Map.add r (id, cells) m) saved
+                (emission ()).Scope.KernelMoves <- admitted |> List.fold (fun m r -> Map.add r (id, cells) m) saved
                 let bodyStr =
                     try exprToCppCore subst names' body
                     finally
-                        kernelMovesStorage.Value <- saved
-                        kernelMoveFreesStorage.Value <- savedFrees
+                        (emission ()).Scope.KernelMoves <- saved
+                        (emission ()).Scope.KernelMoveFrees <- savedFrees
                 $$"""([&]() { {{prelude}} auto __r{{id}} = {{bodyStr}}; {{(String.concat " " frees)}} return __r{{id}}; }())"""
             | None ->
             // a statement body (an assignment of the materialized value, gap
@@ -2325,7 +2305,7 @@ and renderUnitStmts (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) 
                     // it, as renderLetExpr's expression arm does
                     if (kernelMoves ()).ContainsKey letId then
                         (match allocs |> List.map materializedFreeLines with
-                         | [ Some fl ] -> kernelMoveFreesStorage.Value <- Map.add letId fl (kernelMoveFrees ())
+                         | [ Some fl ] -> (emission ()).Scope.KernelMoveFrees <- Map.add letId fl (kernelMoveFrees ())
                          | _ -> ())
                     (prelude |> String.concat " ", "")
                 | None ->

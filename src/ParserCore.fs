@@ -197,7 +197,7 @@ let describeToken (kind: TokenKind) : string =
     | TokKeyword kw ->
         match Map.tryFind kw keywordText with
         | Some s -> $"keyword '{s}'"
-        | None -> sprintf "keyword %A" kw
+        | None -> $"keyword {Blade.StableKey.text (box kw)}"
     | TokOp s -> $"'{s}'"
     | TokNamedInfix s -> $"operator ':{s}:'"
     | TokLParen -> "'('"
@@ -722,7 +722,7 @@ let sepBy parser sep (tokens: Token list) =
 
 // The only forward reference we need - expressions can be nested
 let parseExprRef : (Token list -> ParseResult<Expr>) ref = 
-    ref (fun _ -> failwith "parseExpr not initialized")
+    ref (fun _ -> Blade.Failure.internalError "parser" "parseExpr not initialized")
 
 let parseExpr tokens = !parseExprRef tokens
 

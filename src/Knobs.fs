@@ -21,11 +21,19 @@
 // Toolchain.fs, which owns that file's parse cache.
 //
 // Compiled early (right after Runtime.fs): every file that reads a knob can
-// name its entry. Not every reader goes through the registry yet -- the sites
-// in the files a cleanup lane could not edit (Optimize*.fs, CodeGen*.fs,
-// EmitLlvm.fs, IRMono.fs, CliSelfTests.fs, ...) still call
-// `Environment.GetEnvironmentVariable` or `Toolchain.envSwitch` with the name
-// spelled out; the K16 report lists each with the entry it should use.
+// name its entry, and every reader does (K16, second part): no file in src/
+// but this one calls `Environment.GetEnvironmentVariable`, except for PATH and
+// INCLUDE, which are the operating system's and the MSVC environment's search
+// variables, not Blade knobs (Build.fs reads them to find DLLs, g++ and a
+// vcvars64 environment), and CliSelfTests.fs, which saves and restores the
+// variables its blocks set. The name-keyed helpers (`Toolchain.envFlag`,
+// `Toolchain.envSwitch`, `OptimizeGates.gateOn`) take the ENTRY, and the
+// toolchain-file lookups (`Toolchain.get` / `getWithOrigin`) are passed an
+// entry's `.Name`. `blade test knobs` checks all of it.
+//
+// ONE PARSER PER KNOB (review row T12): where two sites read the same knob
+// they call the same reading below (`fpContractMode`, `tileCacheOn`, `word`
+// over the one switch grammar), trimmed and case-insensitive.
 module Blade.Knobs
 
 open System
@@ -427,7 +435,8 @@ let march =
         "The g++ (and clang) -march= value; off drops the flag."
 let fpContract =
     knob "BLADE_FP_CONTRACT" Policy [ Compiler ] "fast"
-        [ v "off" "no contraction: the per-build reproducible mode"; v "<mode>" "-ffp-contract=<mode>, trimmed" ]
+        [ v "off" "no contraction: the per-build reproducible mode"
+          v "<mode>" "-ffp-contract=<mode>, trimmed and lower-cased; every lane and plan contracts at fast / on / 1 only" ]
         Cleared EnvOnly true
         "The g++ -ffp-contract= mode (default fast); off is the per-build reproducible mode; the LLVM lane follows the same default."
 
@@ -450,12 +459,14 @@ let printForm =
         "Which spelling prints use: the test form or the display form; `--print-form` wins over it."
 let printBits =
     knob "BLADE_PRINT_BITS" Instrumentation [ Compiler; CompiledProgram ] "off"
-        [ v "1 / on" "append each printed float's raw IEEE-754 bits (` #<hex>`) after its decimal text" ]
+        [ v "1 / on" "append each printed float's raw IEEE-754 bits (` #<hex>`) after its decimal text"
+          v "0 / off / OFF / false" "plain text: the compiled programs' grammar, exact spellings, untrimmed (any other set value appends)" ]
         Cleared EnvOnly true
         "A run-time test instrument: each printed float's raw IEEE-754 bit pattern after its decimal text."
 let tileCache =
     knob "BLADE_TILE_CACHE" Policy [ Compiler; CompiledProgram ] "off"
-        [ v "1 / on" "the store %LOCALAPPDATA%\\Blade\\tile-cache"; v "<absolute path>" "that store"; v "0 / off" "off" ]
+        [ v "1 / on" "the store %LOCALAPPDATA%\\Blade\\tile-cache"; v "<absolute path>" "that store"; v "0 / off" "off"
+          v "<other>" "off (a relative path too), at every compiler site" ]
         Cleared EnvOnly true
         "Revision reuse of tiled bindings (structural/04): the compiler plans them and the program probes, loads and stores."
 let tileCacheVerbose =
@@ -642,6 +653,11 @@ let testFsharpParallel =
         [ v "1 / on" "run the F# pipeline unlocked (an experiment)" ]
         Untouched EnvOnly false
         "Runs the test harness's F# pipeline unlocked (an experiment; the default stays locked)."
+let grDir =
+    knob "GRDIR" Infrastructure [ Compiler ] "unset: no GR, the display helper is not spawned"
+        [ v "<dir>" "GR's install root, trimmed; its bin directory must exist (it goes on the helper's PATH)" ]
+        Untouched EnvOnly false
+        "GR's own install-root variable, which the gr-render display helper needs; Blade validates it before spawning."
 
 /// Every knob, in the order of the notes table, the undocumented ones
 /// last.
@@ -664,7 +680,7 @@ let all : Knob list =
       poolEarlyRelease
       blasLink; blasInclude; lapackLink; lapackInclude; msmpiBin; llvmBricks; llvmFacts
       llvmDumpIr; shapeSpecCap; debugShapeSpec; gradDump; memcheckCxx; exeCacheVerbose
-      grRender; llvmGoldenUpdate; testFsharpParallel ]
+      grRender; llvmGoldenUpdate; testFsharpParallel; grDir ]
 
 /// The entry named `name`, if the registry has one.
 let tryFind (name: string) : Knob option =
@@ -763,6 +779,26 @@ module Parse =
         | Other t when IO.Path.IsPathRooted t -> AtDirectory t
         | Other _ -> NoDirectory
 
+    /// BLADE_PRINT_BITS as the COMPILED PROGRAMS read it (blade_rt::print_bits
+    /// in blade_runtime.hpp, `bits_mode` in blade_llvm_shim.c), which the
+    /// interpreter must reproduce byte for byte, so NOT the switch grammar:
+    /// unset or empty = off, exactly `0` / `off` / `OFF` / `false` (untrimmed)
+    /// = off, any other set value = on.
+    let printBits (raw: string) : bool =
+        match raw with
+        | null | "" -> false
+        | e -> not (e = "0" || e = "off" || e = "OFF" || e = "false")
+
+    /// BLADE_FP_CONTRACT's mode: trimmed and lower-cased; unset, empty or all
+    /// blanks is `fast` (g++'s `-ffp-contract=fast`, the default).
+    let fpContractMode (raw: string) : string =
+        match raw with
+        | null -> "fast"
+        | v ->
+            match v.Trim().ToLowerInvariant() with
+            | "" -> "fast"
+            | m -> m
+
 // ---------------------------------------------------------------------------
 // The reads. Every one reads the process environment NOW.
 // ---------------------------------------------------------------------------
@@ -788,3 +824,55 @@ let flag (k: Knob) (defaultOn: bool) : bool =
 /// `k` read as a cache directory (see `Parse.directory`).
 let directory (k: Knob) (unsetIsDefault: bool) : Parse.Directory =
     Parse.directory unsetIsDefault (raw k)
+
+/// The VALUE WORD of a switch knob that also takes words (a variant, a mirror
+/// arm): `Some w` when the knob is set to something other than an on / off
+/// spelling, `w` trimmed and lower-cased; `None` when it is unset, empty,
+/// blank, or an on / off spelling. The one parse of `top`, `strict`,
+/// `nostream`, `chain`, `literal`, `stencil`, `lanes`, `4x4`, ...
+let word (k: Knob) : string option =
+    match switch k with
+    | Parse.Other t -> Some (t.ToLowerInvariant())
+    | _ -> None
+
+/// The raw value of `k` at a persisted scope (the user's or the machine's
+/// environment block, not the process's): `Build.mpiexecPath` consults the
+/// scopes a fresh MS-MPI install writes before the process inherits them.
+let rawInScope (k: Knob) (scope: EnvironmentVariableTarget) : string =
+    Environment.GetEnvironmentVariable(k.Name, scope)
+
+// ---------------------------------------------------------------------------
+// The readings of the knobs more than one site reads with their own grammar
+// (T12: one parser per knob, and every site agrees with what the build does).
+// ---------------------------------------------------------------------------
+
+/// BLADE_FP_CONTRACT's mode (`Parse.fpContractMode`): what g++ gets as
+/// `-ffp-contract=<mode>`.
+let fpContractMode () : string =
+    Parse.fpContractMode (raw fpContract)
+
+/// Does this build CONTRACT (`a*b + c` may become one FMA)? At `fast` (the
+/// default), `on` and `1`: the LLVM lane's per-instruction `contract` flag
+/// and g++'s fast / on modes. Every other mode (`off`, `0`, an unknown word)
+/// contracts in no lane: g++ rejects an unknown mode, and the LLVM lane emits
+/// no `contract` flag for it.
+let fpContracting () : bool =
+    match fpContractMode () with
+    | "fast" | "on" | "1" -> true
+    | _ -> false
+
+/// The plans' question: is contraction OFF in this build (the per-build
+/// reproducible mode)? Exactly `not (fpContracting ())`.
+let fpContractOff () : bool =
+    not (fpContracting ())
+
+/// Does the compiler plan revision reuse (BLADE_TILE_CACHE)? Exactly when the
+/// build names a store (`Build.tileCacheDir`, the compiled program's
+/// `blade_tilecache::dir()`): `1` / `on` / `true` or a rooted path. Unset,
+/// `0` / `off` / `false`, a relative path and any other word are off.
+let tileCacheOn () : bool =
+    directory tileCache false <> Parse.NoDirectory
+
+/// BLADE_PRINT_BITS as the compiled programs read it (`Parse.printBits`).
+let printBitsOn () : bool =
+    Parse.printBits (raw printBits)

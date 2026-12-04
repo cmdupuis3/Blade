@@ -5,6 +5,7 @@ open Blade.Types
 open Blade.IR
 open Blade.Optimize
 open Blade.OptimizeStorage
+open Blade.OptimizeGates
 
 type Plan = {
     Module: IRModule
@@ -211,11 +212,12 @@ let tryPlan (policy: PrivateSpoolPolicy) (printDemand: Set<string> option) (prog
             let ids = Set.union (regionIds p) (p.Kernels |> List.map _.Id |> Set.ofList)
             let allParams = p.Kernels |> List.collect _.Params |> List.map _.VarId
             let declaredIds = m.Bindings |> List.map _.Id |> Set.ofList
-            if allParams |> List.exists declaredIds.Contains then fail "callable parameter collides with a module binding"
-            elif hasAssignmentOrLifetime m then fail "assignment or explicit pool lifetime exists in the whole module"
-            elif not (noEscapes p) then fail "private source/statistic/producer escapes through a value, capture, type, extent or side payload"
-            elif ownerConflict ids then fail "an existing storage/schedule owner overlaps the complete region"
-            else Ok p
+            admission {
+                do! require (not (allParams |> List.exists declaredIds.Contains)) "callable parameter collides with a module binding"
+                do! require (not (hasAssignmentOrLifetime m)) "assignment or explicit pool lifetime exists in the whole module"
+                do! require (noEscapes p) "private source/statistic/producer escapes through a value, capture, type, extent or side payload"
+                do! require (not (ownerConflict ids)) "an existing storage/schedule owner overlaps the complete region"
+                return p }
         | [_] -> fail "the entire private producer/statistic region requires print selection of only its terminal"
         | _ -> fail "requires exactly one adjacent rank-one Float64 producer, seeded sum, extent barrier and seeded transformed sum"
     | _ -> fail "requires a single whole-program module and one ordinary provider source without hidden initialization/write payloads"

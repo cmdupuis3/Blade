@@ -40,7 +40,7 @@ open Blade.OptimizeStreaming
 
 /// BLADE_ASSEMBLY_DEST=0|off keeps the stored temporary and the copy; unset =
 /// on. Read per call.
-let assemblyDestEnabled () = gateOn "BLADE_ASSEMBLY_DEST"
+let assemblyDestEnabled () = gateOn Blade.Knobs.assemblyDest
 
 type AssemblyDestPlan =
     { ProducerId: IRId
@@ -82,6 +82,27 @@ let recordAssemblyDest (subject: string) (outcome: Blade.Effects.DecisionOutcome
           Span = declSpanOf subject; Subject = subject
           Outcome = outcome; Evidence = evidence }
 
+// ---- the assembly-dest admission, the named checks (cleanup K9) -------------
+// A check answers Ok or Error (the decline text: the first one is the
+// verdict); planAssemblyDest's verdict runs its groups of checks in order,
+// each an `admission { }` block, in the order the ladders it replaces tested them.
+
+/// The producer `yName` is bound before the stack / join (`kindName`).
+let private adBoundBefore (after: bool) (yName: string) (kindName: string) : Result<unit, string> =
+    if after then Error $"`{yName}` is not bound before the {kindName}" else Ok ()
+
+/// The stack / join (`kindName`) names the producer `yName` once.
+let private adNamedOnce (several: bool) (yName: string) (kindName: string) : Result<unit, string> =
+    if several then Error $"the {kindName} names `{yName}` more than once" else Ok ()
+
+/// No other module references the producer `yName`.
+let private adNotForeign (foreign: bool) (yName: string) : Result<unit, string> =
+    if foreign then Error $"`{yName}` is referenced by another module" else Ok ()
+
+/// No provider write stores the producer `yName`.
+let private adNotStored (stored: bool) (yName: string) : Result<unit, string> =
+    if stored then Error $"`{yName}` is written to a store" else Ok ()
+
 let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (singleModule: bool) (modul: IRModule) : unit =
     let arr = List.toArray modul.Bindings
     // An assembly's operands are usually LOCAL temporaries: `transpose(A * 2.0,
@@ -119,9 +140,7 @@ let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
     let printSelection =
         Blade.PrintSelection.names ()
     let tileCacheOn =
-        match Blade.Toolchain.envSwitch "BLADE_TILE_CACHE" with
-        | Blade.Toolchain.SwitchUnset | Blade.Toolchain.SwitchOff -> false
-        | _ -> true
+        Blade.Knobs.tileCacheOn ()
     /// A plain dense array with literal, NON-ZERO extents: its element and
     /// extents (an empty axis declines: the fill takes pool base pointers,
     /// which an empty skeleton does not have).
@@ -189,13 +208,15 @@ let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
                 let inputBound = match pos with Choice1Of2 _ -> ai | Choice2Of2 yi -> yi
                 let fail (s: string) : Result<AssemblyDestPlan, string> = Error s
                 let verdict : Result<AssemblyDestPlan, string> =
-                    if not singleModule then fail "a multi-module program (the print selection and the census are single-module)"
-                    elif hasMpi then fail "an MPI build"
-                    elif hasCuda then fail "the module holds a CUDA kernel"
-                    elif tileCacheOn then fail "revision reuse (BLADE_TILE_CACHE) plans tiled bindings at emission"
-                    elif (match pos with Choice2Of2 yi -> yi >= ai | _ -> false) then fail $"`{yName}` is not bound before the {kindName}"
-                    elif (operandIds |> List.filter ((=) yid) |> List.length) > 1 then fail $"the {kindName} names `{yName}` more than once"
-                    else
+                    match admission {
+                              do! require singleModule "a multi-module program (the print selection and the census are single-module)"
+                              do! require (not hasMpi) "an MPI build"
+                              do! require (not hasCuda) "the module holds a CUDA kernel"
+                              do! require (not tileCacheOn) "revision reuse (BLADE_TILE_CACHE) plans tiled bindings at emission"
+                              do! adBoundBefore (match pos with Choice2Of2 yi -> yi >= ai | _ -> false) yName kindName
+                              do! adNamedOnce ((operandIds |> List.filter ((=) yid) |> List.length) > 1) yName kindName } with
+                    | Error why -> fail why
+                    | Ok () ->
                     let otherOperands =
                         match tail with
                         | IRStack xs | IRJoin (xs, _) ->
@@ -214,9 +235,11 @@ let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
                     match denseLit yType with
                     | None -> fail $"`{yName}` is not a plain dense array with literal non-zero extents"
                     | Some (et, exts) ->
-                    if h.HasReynolds then fail "the kernel is a Reynolds symmetrization"
-                    elif h.KernelOutputRank <> 0 || h.KernelInputRanks |> List.exists (fun r -> r <> 0) then fail "the kernel does not map one cell of each operand to one cell"
-                    else
+                    match admission {
+                              do! require (not h.HasReynolds) "the kernel is a Reynolds symmetrization"
+                              do! require (not (h.KernelOutputRank <> 0 || h.KernelInputRanks |> List.exists (fun r -> r <> 0))) "the kernel does not map one cell of each operand to one cell" } with
+                    | Error why -> fail why
+                    | Ok () ->
                     let operandProof =
                         h.Arrays |> List.tryPick (fun o ->
                             match o with
@@ -238,12 +261,13 @@ let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
                     | None -> fail "the kernel does not resolve to a callable"
                     | Some c ->
                     let scalarOf (t: IRType) = IRTotality.scalarElem (stripUnits t)
-                    if c.Params.Length <> h.Arrays.Length then fail "the kernel parameters are not one per operand"
-                    elif c.Params |> List.exists (fun p -> (scalarOf p.Type).IsNone) then fail "a kernel parameter is not a scalar"
-                    elif scalarOf c.RetType <> Some et then fail "the kernel result is not the array scalar element"
-                    elif c.IsOmpParallel || not c.Parallelism.IsEmpty || c.IsCudaKernel || c.IsMpiParallel then
-                        fail "the kernel requests a parallel strategy (v1's fill is serial)"
-                    else
+                    match admission {
+                              do! require (not (c.Params.Length <> h.Arrays.Length)) "the kernel parameters are not one per operand"
+                              do! require (not (c.Params |> List.exists (fun p -> (scalarOf p.Type).IsNone))) "a kernel parameter is not a scalar"
+                              do! require (not (scalarOf c.RetType <> Some et)) "the kernel result is not the array scalar element"
+                              do! require (not (c.IsOmpParallel || not c.Parallelism.IsEmpty || c.IsCudaKernel || c.IsMpiParallel)) "the kernel requests a parallel strategy (v1's fill is serial)" } with
+                    | Error why -> fail why
+                    | Ok () ->
                     let captureProof =
                         c.Captures |> List.tryPick (fun cap ->
                             match Map.tryFind cap.Id byId, Map.tryFind cap.Id indexOf with
@@ -284,9 +308,11 @@ let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
                                 | RootType (where, t) when where <> $"`{yName}`" && typeDemand t -> Some $"the type of {where}"
                                 | RootNameRef (where, nm) when nm = yName -> Some where
                                 | _ -> None)
-                    if foreignRefs.Contains yid then fail $"`{yName}` is referenced by another module"
-                    elif modul.ProviderWrites |> Map.exists (fun _ s -> s.SourceId = yid) then fail $"`{yName}` is written to a store"
-                    else
+                    match admission {
+                              do! adNotForeign (foreignRefs.Contains yid) yName
+                              do! adNotStored (modul.ProviderWrites |> Map.exists (fun _ s -> s.SourceId = yid)) yName } with
+                    | Error why -> fail why
+                    | Ok () ->
                     match observer with
                     | Some why -> fail $"`{yName}` has another observer: {why}"
                     | None ->

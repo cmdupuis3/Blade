@@ -169,6 +169,13 @@
       ],
       "docs": []
     },
+    "BL2011": {
+      "title": "a store or file the program names cannot be read",
+      "explanation": "An ENVIRONMENT failure after the load site: a store the program's load resolved (or a file a provider reads) cannot be read as the compiler needs its data -- a chunk file missing or of the wrong length, a corrupt manifest, a chunk offset past the end of its file, a native library call failing on the file. Neither the program nor the compiler is at fault: the store on disk is. The message is the provider's own and names the array, the chunk and the path; a note names the store. At the load site itself (`let s = z.load(path)`) the same failure is BL2008.",
+      "fix": "Check the store named in the note on disk: restore the missing or truncated chunk file, re-write the store with the tool that produced it, or point the load at a complete copy. An Icechunk snapshot whose chunk files were garbage-collected must be checked out at a snapshot that still has them.",
+      "examples": [],
+      "docs": []
+    },
     "BL2009": {
       "title": "duplicate declaration",
       "explanation": "A second top-level declaration reuses a name its namespace already holds; the refusal names both sites. Values and functions share one namespace (a second `let x`, a `let x` beside `function x`, a leaf of a destructuring `let` an earlier `let` bound), types another (`type`, `struct`, sum types, index types), units a third. Before this code a duplicate function silently SHADOWED the first (calls matching the first signature died blaming the call site), a top-level re-`let` passed the checker and died in g++ as a redeclaration while the interpreter shadowed it -- two lanes, two meanings -- and a duplicate `type`/`struct` let the last one win silently. Within one module a variant-constructor name belongs to one sum type. ACROSS modules nothing clashes: a declared type's identity is its module's (module A's `struct P` is `A.P`, B's is `B.P`, main's is `P`), so two modules may each declare one; an unqualified use that two imports both answer is refused at the use (BL2010). Same-scope only: inside a block, `let` and nested `function`s may still shadow outer names, and an imported name (`from X import f`) is not a declaration. Values and functions of different modules never clash: a non-main module's members are namespaced (`Util.scale`).",

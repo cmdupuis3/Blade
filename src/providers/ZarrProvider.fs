@@ -32,6 +32,26 @@ open Blade.IRPrint
 open Blade.IRValidate
 open Blade.Types
 
+// The failure channel (K17): this provider's three kinds of failure. An internal
+// failure is the provider contradicting the checker or its own parser (BL9001); a
+// store that cannot be read as the compiler needs it is an environment failure
+// naming the store (BL2011; at the load site the checker reports it as BL2008); a
+// program asking for a read or write this provider does not support is BL7001.
+let private internalError (message: string) : 'a = Blade.Failure.internalError "zarr provider" message
+let private storeError (path: string) (message: string) : 'a =
+    Blade.Failure.environment (Blade.Diagnostics.ResourceStore ("zarr", path)) message
+let private unsupported (message: string) : 'a = Blade.Failure.unsupported message
+/// A symmetry kind as its case name, for messages.
+let symmetryName (s: SymmetryClass) : string =
+    match s with
+    | SymNone -> "SymNone"
+    | SymSymmetric -> "SymSymmetric"
+    | SymAntisymmetric -> "SymAntisymmetric"
+    | SymHermitian -> "SymHermitian"
+    | SymWreath -> "SymWreath"
+/// An extent list as `[a, b, c]`, for messages.
+let extentList (xs: int64 list) : string = "[" + (xs |> List.map string |> String.concat ", ") + "]"
+
 // Metadata model
 
 /// Normalized dtype: Code is the v2-style suffix without the byte-order char ("f8", "i4", "u2", ...); v3 names normalize onto the same codes.
@@ -113,7 +133,7 @@ let packedCardinalityChecked (g: PackedGroup) : Result<int64, string> =
     | SymWreath ->
         Blade.OrbRank.cellCountChecked (Blade.IR.orbRankLevels g.Levels) g.Extent
     | s ->
-        Error (sprintf "packed group symmetry %A has no pool cardinality" s)
+        Error $"packed group symmetry {symmetryName s} has no pool cardinality"
 
 /// Unchecked cardinality for the depth-1 (simplex) call sites (packed-blocks
 /// math and window extraction, neither reachable by a wreath head). A failure
@@ -226,7 +246,7 @@ module SimplexBlocks =
     /// Physical row of each block under "path" order: pathRows.[lexBlockRank] = row index in the store.
     let pathRows (r: int) (T: int64) : int64[] =
         if not (isPowerOfTwo T) then
-            failwith $"simplex-blocks path order requires a power-of-two grid (got {T})"
+            internalError $"simplex-blocks path order requires a power-of-two grid (got {T})"
         let rows = Array.zeroCreate (int (blockCount r T))
         pathMultisets 0L T r
         |> Seq.iteri (fun i ms ->
@@ -379,7 +399,7 @@ let private parseFill (where_: string) (isFloat: bool) (el: JsonElement option) 
              | "Infinity", true -> Ok (FillFloat infinity)
              | "-Infinity", true -> Ok (FillFloat (-infinity))
              | s, _ -> Error $"{where_}: unsupported fill_value '{s}'")
-        | _ -> Error (sprintf "%s: unsupported fill_value kind %A" where_ e.ValueKind)
+        | _ -> Error $"{where_}: unsupported fill_value kind {e.ValueKind}"
 
 /// Parse + validate the `blade` layout attribute (spec_version 1 or 2)
 /// against the physical shape. `attrs` is the attributes object (v2
@@ -523,7 +543,7 @@ let parseBladeLayout (where_: string) (shape: int64 list) (attrs: JsonElement op
                             | pool :: _ when pool <> card ->
                                 Error ($"{where_}: blade packed group ({headDesc}, rank {group.Rank}, extent {group.Extent}) has cardinality {card} but the pool dimension is {(List.head shape)} -- a corrupt or mislabeled store")
                             | _ ->
-                                Error (sprintf "%s: blade dense dims %A do not match the physical trailing shape %A" where_ denseDims (List.tail shape))
+                                Error $"{where_}: blade dense dims {extentList denseDims} do not match the physical trailing shape {extentList (List.tail shape)}"
                         else
                             // packed-blocks: shape = [blockCount, tile^rank] @ dense,
                             // parameters from the decomposition object.
@@ -571,8 +591,7 @@ let parseBladeLayout (where_: string) (shape: int64 list) (attrs: JsonElement op
                                                        DenseDims = denseDims
                                                        Blocks = Some { Tile = tile; Grid = grid; Order = order } })
                                         | _ ->
-                                            Error (sprintf "%s: packed-blocks physical shape %A does not match [blockCount %d, tile^rank %d] @ dense %A"
-                                                       where_ shape nBlocks rowW denseDims)
+                                            Error $"{where_}: packed-blocks physical shape {extentList shape} does not match [blockCount {nBlocks}, tile^rank {rowW}] @ dense {extentList denseDims}"
                                 | _ ->
                                     Error $"{where_}: blade decomposition needs positive integer tile and grid"
                 | _ ->
@@ -669,7 +688,7 @@ let parseArrayMetaV2 (name: string) (arrayDir: string) (zarrayJson: string) (zat
                  Dtype = dt; DimNames = dimNames; FillValue = fill; Codec = CodecIdentity
                  Blade = blade; Version = 2; ChunkKeySep = sep; ChunkKeyPrefix = "" }
         | _ -> Error $"array '{name}': .zarray is missing shape/chunks/dtype"
-    with ex ->
+    with ex when not (Blade.Failure.mustSurface ex) ->
         Error $"array '{name}': malformed .zarray JSON: {ex.Message}"
 
 /// Parse a v3 array's `zarr.json`.
@@ -780,7 +799,7 @@ let parseArrayMetaV3 (name: string) (arrayDir: string) (zarrJson: string) : Resu
                  Dtype = dt; DimNames = dimNames; FillValue = fill; Codec = CodecIdentity
                  Blade = blade; Version = 3; ChunkKeySep = sep; ChunkKeyPrefix = prefix }
         | _ -> Error $"array '{name}': zarr.json is missing shape/data_type/chunk_grid"
-    with ex ->
+    with ex when not (Blade.Failure.mustSurface ex) ->
         Error $"array '{name}': malformed zarr.json: {ex.Message}"
 
 // Store discovery (the multi-file walk)
@@ -798,13 +817,13 @@ let private loadArrayV2 (name: string) (arrayDir: string) : ZarrArrayMeta =
     let zattrs = readTextOpt (Path.Combine(arrayDir, ".zattrs"))
     match parseArrayMetaV2 name arrayDir zarray zattrs with
     | Ok m -> m
-    | Error e -> failwith $"Zarr store: {e}"
+    | Error e -> storeError arrayDir $"Zarr store: {e}"
 
 let private loadArrayV3 (name: string) (arrayDir: string) : ZarrArrayMeta =
     let zj = File.ReadAllText (Path.Combine(arrayDir, "zarr.json"))
     match parseArrayMetaV3 name arrayDir zj with
     | Ok m -> m
-    | Error e -> failwith $"Zarr store: {e}"
+    | Error e -> storeError arrayDir $"Zarr store: {e}"
 
 /// Load all metadata from a Zarr store directory. Recognizes, in order: v3
 /// (`zarr.json` group or single array), v2 group (`.zgroup` + array
@@ -816,7 +835,7 @@ let load (path: string) : ZarrStore =
     let full = Path.GetFullPath (Blade.ProviderRegistry.SourceBase.resolve path)
     let checkName (n: string) =
         if not (isValidIdent n) then
-            failwith $"Zarr store '{path}': array name '{n}' is not a valid identifier (it becomes a struct field)"
+            storeError path $"Zarr store '{path}': array name '{n}' is not a valid identifier (it becomes a struct field)"
     let leafName () =
         let n = Path.GetFileName (full.TrimEnd [| '/' ; '\\' |])
         let n = if n.EndsWith ".zarr" then n.Substring(0, n.Length - 5) else n
@@ -847,7 +866,7 @@ let load (path: string) : ZarrStore =
                 |> Array.sortBy _.Name
                 |> List.ofArray
             { Path = full; Version = 3; Arrays = arrays }
-        | other -> failwith $"Zarr store '{path}': zarr.json node_type '{other}' is neither 'group' nor 'array'"
+        | other -> storeError path $"Zarr store '{path}': zarr.json node_type '{other}' is neither 'group' nor 'array'"
     elif File.Exists (Path.Combine(full, ".zgroup")) then
         let arrays =
             Directory.GetDirectories full
@@ -863,7 +882,7 @@ let load (path: string) : ZarrStore =
         let name = leafName ()
         { Path = full; Version = 2; Arrays = [ loadArrayV2 name full ] }
     else
-        failwith $"'{path}' is not a Zarr store (no zarr.json, .zgroup, or .zarray found)"
+        storeError path $"'{path}' is not a Zarr store (no zarr.json, .zgroup, or .zarray found)"
 
 let tryFindArray (store: ZarrStore) (varName: string) : ZarrArrayMeta option =
     store.Arrays |> List.tryFind (fun a -> a.Name = varName)
@@ -909,7 +928,7 @@ let private decodeFloatCell (code: string) (b: byte[]) (off: int) : float =
     match code with
     | "f8" -> BitConverter.ToDouble(b, off)
     | "f4" -> float (BitConverter.ToSingle(b, off))
-    | c -> failwith $"decodeFloatCell: not a float code '{c}'"
+    | c -> internalError $"decodeFloatCell: not a float code '{c}'"
 
 let private decodeIntCell (code: string) (b: byte[]) (off: int) : int64 =
     match code with
@@ -921,7 +940,7 @@ let private decodeIntCell (code: string) (b: byte[]) (off: int) : int64 =
     | "u2" -> int64 (BitConverter.ToUInt16(b, off))
     | "u4" -> int64 (BitConverter.ToUInt32(b, off))
     | "u8" -> int64 (BitConverter.ToUInt64(b, off))
-    | c -> failwith $"decodeIntCell: not an integer code '{c}'"
+    | c -> internalError $"decodeIntCell: not an integer code '{c}'"
 
 /// The chunk-source seam. Everything ABOVE it -- the padded-chunk size check,
 /// fill handling, edge intersection, the row-major scatter, packed-pool
@@ -967,12 +986,12 @@ let readArrayDataFrom (src: ChunkSource) (meta: ZarrArrayMeta) : Result<ZarrVarD
                 match src.Fetch coords with
                 | Some raw ->
                     if raw.Length <> chunkCount * bs then
-                        failwith $"chunk '{src.Label coords}' of array '{meta.Name}' is {raw.Length} bytes, expected {(chunkCount * bs)} -- a compressed or corrupt store?"
+                        storeError meta.ArrayDir $"chunk '{src.Label coords}' of array '{meta.Name}' is {raw.Length} bytes, expected {(chunkCount * bs)} -- a compressed or corrupt store?"
                     Some raw
                 | None ->
                     match meta.FillValue with
                     | FillNone ->
-                        failwith $"chunk '{src.Label coords}' of array '{meta.Name}' is missing and fill_value is null -- refusing to invent data"
+                        storeError meta.ArrayDir $"chunk '{src.Label coords}' of array '{meta.Name}' is missing and fill_value is null -- refusing to invent data"
                     | _ -> None
             // Copy the chunk's intersection with the array bounds (edge
             // chunks are stored full-size; the overhang is ignored).
@@ -997,7 +1016,7 @@ let readArrayDataFrom (src: ChunkSource) (meta: ZarrArrayMeta) : Result<ZarrVarD
             if total > 0 then copy 0 0 0
         Ok { DimLengths = shape
              Payload = if meta.Dtype.IsFloat then ZFloats outF else ZInts outI }
-    with ex ->
+    with ex when not (Blade.Failure.mustSurface ex) ->
         Error ex.Message
 
 /// Read an array's full payload out of its Zarr store directory.
@@ -1012,7 +1031,7 @@ let readVarData (path: string) (varName: string) : Result<ZarrVarData, string> =
         | None ->
             Error ($"""variable '{varName}' not found in Zarr store '{path}' (arrays: {(store.Arrays |> List.map _.Name |> String.concat ", ")})""")
         | Some meta -> readArrayData meta
-    with ex ->
+    with ex when not (Blade.Failure.mustSurface ex) ->
         Error ex.Message
 
 /// Canonical pool of a packed variable regardless of physical layout:
@@ -1071,7 +1090,7 @@ let private resolvedDimNames (a: ZarrArrayMeta) : string list =
     match a.DimNames with
     | Some ns when ns.Length = a.Shape.Length -> ns
     | Some ns ->
-        failwith $"Zarr array '{a.Name}': {ns.Length} dimension names for rank {a.Shape.Length}"
+        storeError a.ArrayDir $"Zarr array '{a.Name}': {ns.Length} dimension names for rank {a.Shape.Length}"
     | None -> a.Shape |> List.mapi (fun i _ -> $"{a.Name}_dim{i}")
 
 /// The chunk edge of every dimension the store chunks UNIFORMLY across its
@@ -1145,10 +1164,10 @@ let zarrStoreToModuleWith
     for a in store.Arrays do
         for (dn, ext) in sharedDims a do
             if not (isValidIdent dn) then
-                failwith $"Zarr array '{a.Name}': dimension name '{dn}' is not a valid identifier"
+                storeError a.ArrayDir $"Zarr array '{a.Name}': dimension name '{dn}' is not a valid identifier"
             match dimExtents.TryGetValue dn with
             | true, prev when prev <> ext ->
-                failwith $"Zarr store '{store.Path}': dimension '{dn}' has conflicting extents {prev} and {ext} across arrays"
+                storeError store.Path $"Zarr store '{store.Path}': dimension '{dn}' has conflicting extents {prev} and {ext} across arrays"
             | true, _ -> ()
             | _ ->
                 dimExtents[dn] <- ext
@@ -1194,7 +1213,7 @@ let zarrStoreToModuleWith
                 |> List.map (fun (dn, _) ->
                     match Map.tryFind dn dimMap with
                     | Some idx -> idx
-                    | None -> failwith $"Zarr array '{a.Name}': dimension '{dn}' not found in module dim map")
+                    | None -> internalError $"Zarr array '{a.Name}': dimension '{dn}' not found in module dim map")
             let indexTypes =
                 match a.Blade with
                 | Some layout ->
@@ -1210,7 +1229,7 @@ let zarrStoreToModuleWith
                             | OrbNfWreath ls ->
                                 mkWreathIndexRecord (builder.FreshId()) ls (IRLit (IRLitInt g.Extent))
                             | _ ->
-                                failwith $"Zarr array '{a.Name}': orbit head {(ppOrbitLevels g.Levels)} normalizes to depth <= 1, which parseBladeLayout rejects -- a depth-1 class is stored as kind 'sym'/'antisym'"
+                                internalError $"Zarr array '{a.Name}': orbit head {(ppOrbitLevels g.Levels)} normalizes to depth <= 1, which parseBladeLayout rejects -- a depth-1 class is stored as kind 'sym'/'antisym'"
                         else
                             { Id = builder.FreshId()
                               Rank = g.Rank
@@ -1354,7 +1373,7 @@ module CppZarr =
         | "u2" -> "uint16_t"
         | "u4" -> "uint32_t"
         | "u8" -> "uint64_t"
-        | c -> failwith $"diskCppOf: unknown dtype code '{c}'"
+        | c -> internalError $"diskCppOf: unknown dtype code '{c}'"
 
     /// v2 dtype string for a Blade elem type (the write format).
     let private v2DtypeOf (t: IRType) : string =
@@ -1470,7 +1489,7 @@ module CppZarr =
         let messagePath = defaultArg check ""
         let rank = meta.Shape.Length
         if rank = 0 then
-            failwith $"Zarr codegen: rank-0 variable '{varName}' has no runtime read (bind it with `let static` instead)"
+            unsupported $"Zarr codegen: rank-0 variable '{varName}' has no runtime read (bind it with `let static` instead)"
         let diskCpp = diskCppOf meta.Dtype.Code
         let shape = meta.Shape |> List.map int
         let chunks = meta.Chunks |> List.map int
@@ -1486,10 +1505,10 @@ module CppZarr =
             match destination with
             | OwnedFlat -> $"{v}_flat", [ $"{elemCpp}* {v}_flat = new {elemCpp}[{total}];" ]
             | CallerDestination (buf, setup) ->
-                if mask.IsSome || phase <> 1 then failwith "caller-owned Zarr assembly requires an ordinary whole read"
+                if mask.IsSome || phase <> 1 then internalError "caller-owned Zarr assembly requires an ordinary whole read"
                 buf, setup
             | RetainCells cells ->
-                if mask.IsSome || phase <> 1 then failwith "a keyed-cell projection requires an ordinary whole read"
+                if mask.IsSome || phase <> 1 then internalError "a keyed-cell projection requires an ordinary whole read"
                 "", (cells |> List.map (fun (_, nm) -> $"{elemCpp} {nm} = ({elemCpp})0;"))
 
         let fillDecl =
@@ -1643,9 +1662,9 @@ module CppZarr =
         let meta =
             match tryFindArray store varName with
             | Some m -> m
-            | None -> failwith $"Zarr codegen: variable '{varName}' not found in store '{storePath}'"
+            | None -> internalError $"Zarr codegen: variable '{varName}' not found in store '{storePath}'"
         if meta.Blade.IsSome then
-            failwith $"Zarr codegen: variable '{varName}' is blade-packed; the dense reader cannot materialize it (this indicates a typing inconsistency)"
+            internalError $"Zarr codegen: variable '{varName}' is blade-packed; the dense reader cannot materialize it (this indicates a typing inconsistency)"
         let v = cppVarName
         let elemCpp = elemCppOf arrType.ElemType
         let shape = meta.Shape |> List.map int
@@ -1780,7 +1799,7 @@ module CppZarr =
             | OrderLex -> []
             | OrderPath ->
                 if nBlocks > 1_000_000L then
-                    failwith $"Zarr codegen: variable '{meta.Name}': path-order block table would need {nBlocks} entries -- beyond the emission cap"
+                    unsupported $"Zarr codegen: variable '{meta.Name}': path-order block table would need {nBlocks} entries -- beyond the emission cap"
                 let rows = SimplexBlocks.pathRows r T
                 [ $"""static const size_t {v}_sbrow[{rows.Length}] = {{ {(rows |> Array.map string |> String.concat ", ")} }};""" ]
         let rowExpr =
@@ -1912,7 +1931,7 @@ module CppZarr =
             | "float" -> "MPI_FLOAT"
             | "long long" -> "MPI_LONG_LONG"
             | "int" -> "MPI_INT"
-            | other -> failwith $"Zarr codegen: variable '{meta.Name}': no MPI datatype for element type '{other}'"
+            | other -> unsupported $"Zarr codegen: variable '{meta.Name}': no MPI datatype for element type '{other}'"
         let gather =
             if not distribute then [] else
             [ $"if (__blade_mpi_size > 1) {{ // zarr mpi: restore full pool of '{meta.Name}' on all ranks"
@@ -1961,10 +1980,10 @@ module CppZarr =
         let meta =
             match tryFindArray store varName with
             | Some m -> m
-            | None -> failwith $"Zarr codegen: variable '{varName}' not found in store '{storePath}'"
+            | None -> internalError $"Zarr codegen: variable '{varName}' not found in store '{storePath}'"
         match meta.Blade with
         | None ->
-            failwith $"Zarr codegen: variable '{varName}' has no blade packed layout but was typed packed (this indicates a typing inconsistency)"
+            internalError $"Zarr codegen: variable '{varName}' has no blade packed layout but was typed packed (this indicates a typing inconsistency)"
         | Some layout when layout.Group.Sym = SymWreath ->
             // The store's pool IS the in-memory representation, so assembly is
             // the ordinary flat chunk walk and downstream "materialization" is
@@ -1979,17 +1998,15 @@ module CppZarr =
                      | IRLit (IRLitInt n) -> n
                      | _ -> -1L
                  if declLevels <> g.Levels || declExtent <> g.Extent then
-                     failwithf "Zarr codegen: variable '%s': declared OrbIdx<%s, %d> does not match the store's orbit head OrbIdx<%s, %d>"
-                               varName (Blade.IR.ppOrbitLevels declLevels) declExtent
-                               (Blade.IR.ppOrbitLevels g.Levels) g.Extent
+                     internalError $"Zarr codegen: variable '{varName}': declared OrbIdx<{Blade.IR.ppOrbitLevels declLevels}, {declExtent}> does not match the store's orbit head OrbIdx<{Blade.IR.ppOrbitLevels g.Levels}, {g.Extent}>"
              | _ ->
-                 failwith $"Zarr codegen: variable '{varName}': the store declares an orbit (iterated-wreath) head, so the variable must type as a SOLE OrbIdx group")
+                 internalError $"Zarr codegen: variable '{varName}': the store declares an orbit (iterated-wreath) head, so the variable must type as a SOLE OrbIdx group")
             if opts.Window.IsSome then
-                failwith $"Zarr codegen: variable '{varName}': z.read_window over an OrbIdx (iterated-wreath) pool is not supported -- a wreath class has no translated sub-class to window into"
+                internalError $"Zarr codegen: variable '{varName}': z.read_window over an OrbIdx (iterated-wreath) pool is not supported -- a wreath class has no translated sub-class to window into"
             if opts.Distribute then
-                failwith $"Zarr codegen: variable '{varName}': the MPI-distributed read is not defined for an OrbIdx (iterated-wreath) pool (spec_version 2 is the flat single-pool layout only)"
+                unsupported $"Zarr codegen: variable '{varName}': the MPI-distributed read is not defined for an OrbIdx (iterated-wreath) pool (spec_version 2 is the flat single-pool layout only)"
             if layout.Blocks.IsSome then
-                failwith $"Zarr codegen: variable '{varName}': 'packed-blocks' is not defined for an orbit head"
+                internalError $"Zarr codegen: variable '{varName}': 'packed-blocks' is not defined for an orbit head"
             genAssembleFlat storePath store meta cppVarName (elemCppOf arrType.ElemType)
         | Some layout ->
             let g = layout.Group
@@ -1998,7 +2015,7 @@ module CppZarr =
                 | None -> g.Extent
                 | Some (lo, hi) ->
                     if lo < 0L || lo >= hi || hi > g.Extent then
-                        failwith $"Zarr codegen: variable '{varName}': window [{lo}, {hi}) is outside the packed extent {g.Extent}"
+                        internalError $"Zarr codegen: variable '{varName}': window [{lo}, {hi}) is outside the packed extent {g.Extent}"
                     hi - lo
             (match arrType.IndexTypes with
              | lead :: rest ->
@@ -2012,9 +2029,8 @@ module CppZarr =
                      (rest |> List.forall (fun ix -> ix.Symmetry = SymNone && ix.Rank = 1))
                      && restExtents = layout.DenseDims
                  if not (leadOk && restOk) then
-                     failwithf "Zarr codegen: variable '%s': declared packed type does not match the store's blade layout (group %A rank %d expected lead extent %d, dense %A)"
-                         varName g.Sym g.Rank expectedLead layout.DenseDims
-             | [] -> failwith $"Zarr codegen: variable '{varName}': packed read with no index types")
+                     internalError $"Zarr codegen: variable '{varName}': declared packed type does not match the store's blade layout (group {symmetryName g.Sym} rank {g.Rank} expected lead extent {expectedLead}, dense {extentList layout.DenseDims})"
+             | [] -> internalError $"Zarr codegen: variable '{varName}': packed read with no index types")
             let elemCpp = elemCppOf arrType.ElemType
             match opts.Window with
             | None ->
@@ -2085,13 +2101,13 @@ module CppZarr =
         let meta =
             match tryFindArray store varName with
             | Some m -> m
-            | None -> failwith $"Zarr codegen: variable '{varName}' not found in store '{storePath}'"
+            | None -> internalError $"Zarr codegen: variable '{varName}' not found in store '{storePath}'"
         if meta.Blade.IsSome then
-            failwith $"Zarr stream of '{varName}': packed variables are not streamable (bind with .read)"
+            unsupported $"Zarr stream of '{varName}': packed variables are not streamable (bind with .read)"
         if arrType.IndexTypes |> List.exists (fun ix -> ix.Symmetry <> SymNone || ix.Rank <> 1) then
-            failwith $"Zarr stream of '{varName}': dense variables only"
+            unsupported $"Zarr stream of '{varName}': dense variables only"
         if meta.Shape.Length < 2 then
-            failwith $"Zarr stream of '{varName}': needs at least one site dim plus the trailing fiber axis (rank >= 2)"
+            unsupported $"Zarr stream of '{varName}': needs at least one site dim plus the trailing fiber axis (rank >= 2)"
         let v = cppVarName
         let elemCpp = elemCppOf arrType.ElemType
         let diskCpp = diskCppOf meta.Dtype.Code
@@ -2120,11 +2136,11 @@ module CppZarr =
         let meta =
             match tryFindArray store varName with
             | Some m -> m
-            | None -> failwith $"Zarr codegen: variable '{varName}' not found in store '{storePath}'"
+            | None -> internalError $"Zarr codegen: variable '{varName}' not found in store '{storePath}'"
         if meta.Blade.IsSome then
-            failwith $"Zarr stream of '{varName}': packed variables are not streamable (bind with .read)"
+            unsupported $"Zarr stream of '{varName}': packed variables are not streamable (bind with .read)"
         if meta.Shape.Length < 1 then
-            failwith $"Zarr per-segment stream of '{varName}': a rank-0 variable has no runs"
+            unsupported $"Zarr per-segment stream of '{varName}': a rank-0 variable has no runs"
         let v = cppVarName
         let elemCpp = elemCppOf arrType.ElemType
         let diskCpp = diskCppOf meta.Dtype.Code
@@ -2163,10 +2179,10 @@ module CppZarr =
         let meta =
             match tryFindArray store varName with
             | Some m -> m
-            | None -> failwith $"Zarr codegen: variable '{varName}' not found in store '{storePath}'"
+            | None -> internalError $"Zarr codegen: variable '{varName}' not found in store '{storePath}'"
         let rank = meta.Shape.Length
         if ranges.Length <> rank then
-            failwith $"Zarr window of '{varName}': {ranges.Length} bounds for rank {rank}"
+            internalError $"Zarr window of '{varName}': {ranges.Length} bounds for rank {rank}"
         let v = cppVarName
         let elemCpp = elemCppOf arrType.ElemType
         let shape = meta.Shape |> List.map int
@@ -2250,7 +2266,7 @@ module CppZarr =
                                $"({destBuf})[{v}_mq]" $"({v}_wlo0 + {v}_mq)"
                 if note = "" then []
                 else [ $"for (size_t {v}_mq = 0; {v}_mq < {v}_whi0 - {v}_wlo0; ++{v}_mq) {{{note} }}" ]
-            | Some _ -> failwith "Zarr whole-read terminal tally requires rank 1"
+            | Some _ -> internalError "Zarr whole-read terminal tally requires rank 1"
             | None ->
                 Blade.ProviderRegistry.refuseScanCpp (missingRuleOfMeta meta) varName storePath
                     destBuf (wext |> List.map (fun e -> $"({e})") |> String.concat " * ")
@@ -2259,7 +2275,7 @@ module CppZarr =
         | None ->
             scratch @ boundDecls @ gridLoops @ limDecls @ src.Locate gInd @ presentBranch @ missingBranch @ gridClose @ scan
         | Some (cb, slots) ->
-            if rank <> 1 then failwith $"Zarr halo chunk cache of '{varName}': rank {rank} (rank 1 only)"
+            if rank <> 1 then internalError $"Zarr halo chunk cache of '{varName}': rank {rank} (rank 1 only)"
             let i1 = gInd + "    "
             let i2 = i1 + "    "
             let absent =
@@ -2375,7 +2391,7 @@ module CppZarr =
         let meta =
             match tryFindArray store varName with
             | Some m -> m
-            | None -> failwith $"Zarr codegen: variable '{varName}' not found in store '{storePath}'"
+            | None -> internalError $"Zarr codegen: variable '{varName}' not found in store '{storePath}'"
         // rows [lo, hi) of the leading axis, every trailing cell
         let ranges = (lo, hi) :: [ for n in List.tail meta.Shape -> ("0", $"{n}UL") ]
         genStreamWindow storePath varName cppVarName destBuf ranges arrType
@@ -2388,7 +2404,7 @@ module CppZarr =
         let meta =
             match tryFindArray store varName with
             | Some m -> m
-            | None -> failwith $"Zarr codegen: variable '{varName}' not found in store '{storePath}'"
+            | None -> internalError $"Zarr codegen: variable '{varName}' not found in store '{storePath}'"
         let v = cppVarName
         let elemCpp = elemCppOf arrType.ElemType
         let bs = meta.Dtype.ByteSize
@@ -2396,7 +2412,7 @@ module CppZarr =
         let chunks = meta.Chunks
         let d = shape.Length - 1
         if siteExprs.Length <> d then
-            failwith $"Zarr stream of '{varName}': {siteExprs.Length} site coordinates for {d} site dims"
+            internalError $"Zarr stream of '{varName}': {siteExprs.Length} site coordinates for {d} site dims"
         let fiberLen = List.last shape
         let ctT = List.last chunks
         let gridT = (fiberLen + ctT - 1L) / ctT
@@ -2461,24 +2477,24 @@ module CppZarr =
         let litExtent (context: string) (e: IRExpr) =
             match e with
             | IRLit (IRLitInt n) -> n
-            | _ -> failwith $"Zarr write of '{varName}' requires literal extents ({context})"
+            | _ -> unsupported $"Zarr write of '{varName}' requires literal extents ({context})"
         let (shape, bladeAttrJson) =
             match packedLead with
             | Some lead when lead.Symmetry = SymWreath ->
                 // The array IS the flat pool, so the on-disk shape is [cardinality]
                 // and the caller's buffer is copied verbatim (no trailing dims: a wreath group never composes with another index group).
                 if arrType.IndexTypes.Length <> 1 then
-                    failwith $"Zarr write of '{varName}': an OrbIdx (iterated-wreath) group is stored as a SOLE flat pool; {arrType.IndexTypes.Length} index groups were declared"
+                    unsupported $"Zarr write of '{varName}': an OrbIdx (iterated-wreath) group is stored as a SOLE flat pool; {arrType.IndexTypes.Length} index groups were declared"
                 let levels = Blade.IR.orbitLevelsOf lead
                 if List.isEmpty levels then
-                    failwith $"Zarr write of '{varName}': the wreath record carries no level list (its Extent must be the IROrbitClass marker)"
+                    internalError $"Zarr write of '{varName}': the wreath record carries no level list (its Extent must be the IROrbitClass marker)"
                 let n = litExtent "orbit base extent" (Blade.IR.orbitBaseExtent lead)
                 let group = { Sym = SymWreath; Rank = lead.Rank; Extent = n; Levels = levels }
                 let card =
                     match packedCardinalityChecked group with
                     | Ok c -> c
                     | Error detail ->
-                        failwith $"Zarr write of '{varName}': OrbIdx{(Blade.IR.ppOrbitLevels levels)} at extent {n} -- {detail}"
+                        unsupported $"Zarr write of '{varName}': OrbIdx{(Blade.IR.ppOrbitLevels levels)} at extent {n} -- {detail}"
                 let levelsJson =
                     levels
                     |> List.map (fun (r, plus) -> sprintf "[%d, \\\"%s\\\"]" r (if plus then "+" else "-"))
@@ -2489,11 +2505,11 @@ module CppZarr =
             | Some lead ->
                 (match lead.Symmetry with
                  | SymSymmetric | SymAntisymmetric -> ()
-                 | s -> failwithf "Zarr write of '%s': %A packed groups are not supported" varName s)
+                 | s -> unsupported $"Zarr write of '{varName}': {symmetryName s} packed groups are not supported")
                 let trailing =
                     arrType.IndexTypes |> List.tail |> List.map (fun ix ->
                         if ix.Symmetry <> SymNone || ix.Rank <> 1 then
-                            failwith $"Zarr write of '{varName}': only one leading packed group plus dense trailing dims is supported"
+                            unsupported $"Zarr write of '{varName}': only one leading packed group plus dense trailing dims is supported"
                         litExtent "trailing dim" ix.Extent)
                 let group = { Sym = lead.Symmetry; Rank = lead.Rank; Extent = litExtent "packed extent" lead.Extent; Levels = [] }
                 let card = packedCardinality group
@@ -2692,8 +2708,7 @@ module ZarrWrite =
             let trail = layout.DenseDims |> List.fold (fun a d -> a * int d) 1
             let logicalShape = card :: layout.DenseDims
             if var.Shape <> logicalShape then
-                failwithf "ZarrWrite '%s': blocks-layout vars take the LOGICAL shape [cardinality] @ dense = %A (got %A); Data is the canonical pool"
-                    var.Name logicalShape var.Shape
+                internalError $"ZarrWrite '{var.Name}': blocks-layout vars take the LOGICAL shape [cardinality] @ dense = {extentList logicalShape} (got {extentList var.Shape}); Data is the canonical pool"
             let cellMap = SimplexBlocks.blocksCellMap strict g.Extent info.Tile g.Rank info.Order
             let physCells = cellMap.Length
             let nBlocks = SimplexBlocks.blockCount g.Rank info.Grid
@@ -2852,7 +2867,7 @@ let spec : Blade.ProviderRegistry.ProviderSpec = {
             | Some m when m.Blade.IsSome ->
                 Error $"variable '{varName}' has a packed (blade: layout=packed) pool layout -- triangular and orbit (iterated-wreath) variables do not fold at compile time; bind with a plain `let ... |> <alias>.read`"
             | _ -> readVarData path varName |> Result.map adaptVarData
-        with ex -> Error ex.Message
+        with ex when not (Blade.Failure.mustSurface ex) -> Error ex.Message
     MissingRuleOf = missingRuleOf
     GenReadVar = CppZarr.genReadVar
     GenReadPacked = Some CppZarr.genReadPacked
@@ -2872,7 +2887,7 @@ let spec : Blade.ProviderRegistry.ProviderSpec = {
                     Error $"variable '{varName}' has a depth-1 packed (sym/antisym) layout, not an orbit head"
                 | None ->
                     Error $"variable '{varName}' is an ordinary dense array, not an orbit (iterated-wreath) pool"
-        with ex -> Error ex.Message)
+        with ex when not (Blade.Failure.mustSurface ex) -> Error ex.Message)
     GenReadCompoundVar = None  // load_compound: rejected loudly in v1
     GenWriteVar = CppZarr.genWriteVar
     GenStreamOpen = Some CppZarr.genStreamOpen

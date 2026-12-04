@@ -80,19 +80,33 @@ let diagnostic (what: string) (phase: string) (span: Span) : Diagnostic =
 // emitter declining a program too deep for it (EmitLlvm.tryEmitProgramNamed, through `abstainSince`: the C++
 // lane then answers in a compile unit of its own). TypeCheckInfer.trialChecks lets BL7006 through rather than
 // abstaining.
+//
+// INTERNAL FAILURES SHARE THE LEDGER (K17). An internal failure (`Failure.internalError`: the compiler
+// contradicted itself, BL9001) is recorded here before it is raised, for the same reason as a trip: a
+// catch-all that swallows it and takes a fallback would compile on a fact nobody proved. The same rules hold
+// -- a compile unit refuses with a swallowed one, an escaping one propagates to the driver as before and stays
+// in the ledger, and a concurrent unit in the same process may see a neighbour's unanswered entry and refuse
+// too (fail closed). Each entry keeps its own diagnostic, so an answer can tell the two kinds apart: the
+// stack-guard abstentions (`abstainWhenTooDeep`) answer trips only, `abstainOnInternal` answers internal
+// failures only, and the LLVM lane's whole-unit `abstainSince` answers both (it declines, and the C++ lane
+// answers in a compile unit of its own).
 /// [0] the number of the last trip, [1] the floor (see above). An array, so Interlocked can take a cell's address.
 let private ledgerCounts : int64[] = Array.zeroCreate 2
 let private tripLedger = System.Collections.Concurrent.ConcurrentDictionary<int64, struct (int * Diagnostic)>()
 
-/// Raise BL7006, recorded in the ledger. Out of line, so a guarded site stays one call and one branch.
-[<MethodImpl(MethodImplOptions.NoInlining)>]
-let trip (what: string) (phase: string) (span: Span) : unit =
-    let d = diagnostic what phase span
+/// Record `d` in the ledger (a trip, or an internal failure about to be raised: `Failure.internalError`).
+let record (d: Diagnostic) : unit =
     let n = System.Threading.Interlocked.Increment(&ledgerCounts[0])
     if tripLedger.Count > 4096 then
         System.Threading.Interlocked.Exchange(&ledgerCounts[1], n) |> ignore
         tripLedger.Clear()
     tripLedger[n] <- struct (System.Environment.CurrentManagedThreadId, d)
+
+/// Raise BL7006, recorded in the ledger. Out of line, so a guarded site stays one call and one branch.
+[<MethodImpl(MethodImplOptions.NoInlining)>]
+let trip (what: string) (phase: string) (span: Span) : unit =
+    let d = diagnostic what phase span
+    record d
     raise (BladeDiagnosticException d)
 
 /// The ledger's position at the start of a compile unit or of an abstaining analysis: the number of the last
@@ -102,11 +116,17 @@ type Mark = { Trips: int64 }
 
 let mark () : Mark = { Trips = System.Threading.Interlocked.Read(&ledgerCounts[0]) }
 
-/// Answer (remove from the ledger) the trips raised on THIS thread since `m`.
-let private answerOwnSince (m: Mark) : unit =
+/// Answer (remove from the ledger) the entries raised on THIS thread since `m` whose diagnostic `which` admits.
+let private answerOwnSince (m: Mark) (which: Diagnostic -> bool) : unit =
     let me = System.Environment.CurrentManagedThreadId
-    for KeyValue (n, struct (thread, _)) in tripLedger do
-        if n > m.Trips && thread = me then tripLedger.TryRemove n |> ignore
+    for KeyValue (n, struct (thread, d)) in tripLedger do
+        if n > m.Trips && thread = me && which d then tripLedger.TryRemove n |> ignore
+
+/// Is `d` a trip of this guard?
+let private isTrip (d: Diagnostic) = d.Code = Code
+
+/// Is `d` an internal failure (the one reader, `Codes.kindOf`)?
+let private isInternalDiagnostic (d: Diagnostic) = Codes.kindOf d = InternalFailure
 
 /// A trip since `m` that nobody answered: the diagnostic of the first such trip, else None. A mark below the
 /// floor answers a span-less BL7006: its records were cleared.
@@ -135,16 +155,36 @@ let isTooDeep (ex: exn) : bool =
 /// `f` did, so it answers every trip this thread raised inside `f`.
 let abstainWhenTooDeep (f: unit -> 'T) (fallback: unit -> 'T) : 'T =
     let m = mark ()
-    try f () with ex when isTooDeep ex -> answerOwnSince m; fallback ()
+    try f () with ex when isTooDeep ex -> answerOwnSince m isTrip; fallback ()
+
+/// Is `ex` an internal failure (BL9xxx, `Codes.kindOf`)? With `isTooDeep`, what a catch-all must let
+/// through: `with ex when not (Failure.mustSurface ex) -> ...`.
+let isInternal (ex: exn) : bool =
+    match ex with
+    | BladeDiagnosticException d -> isInternalDiagnostic d
+    | _ -> false
+
+/// For a PROBE that may legitimately abstain when its callee fails internally (the model is
+/// `abstainWhenTooDeep`): run `f`, and answer `fallback d` when an internal failure `d` escapes it. The
+/// abstention gives up everything `f` did, so it answers every internal failure this thread raised inside
+/// `f`. EVERY USE IS A LISTED ABSTENTION: say at the site why the fallback is correct whatever the callee's
+/// contradiction was (the K17 report lists them).
+let abstainOnInternal (f: unit -> 'T) (fallback: Diagnostic -> 'T) : 'T =
+    let m = mark ()
+    try f ()
+    with BladeDiagnosticException d when isInternalDiagnostic d ->
+        answerOwnSince m isInternalDiagnostic
+        fallback d
 
 /// A listed abstention that gives up a whole unit of work started at `m` (the LLVM lane's emitter
-/// declining): the trips this thread raised since `m` are answered now. A trip raised on another thread
-/// stays, and the enclosing compile unit refuses.
-let abstainSince (m: Mark) : unit = answerOwnSince m
+/// declining): the trips and internal failures this thread raised since `m` are answered now. One raised
+/// on another thread stays, and the enclosing compile unit refuses.
+let abstainSince (m: Mark) : unit = answerOwnSince m (fun _ -> true)
 
 /// ONE COMPILE UNIT (a driver entry, a back end's entry): run `f`; a BL7006 raised out of it, or one raised
 /// inside it and swallowed by a catch-all that is not a listed abstention, is answered by `onTooDeep d`
-/// instead of `f`'s result (see the ledger note above).
+/// instead of `f`'s result (see the ledger note above). So is an internal failure swallowed inside it; one
+/// that ESCAPES `f` propagates unchanged to the caller's driver arm, as every exception did before K17.
 let compileUnit (f: unit -> 'r) (onTooDeep: Diagnostic -> 'r) : 'r =
     let m = mark ()
     let r =
