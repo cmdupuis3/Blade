@@ -50,11 +50,64 @@
          (the build has stayed at 0 warnings by hand until now). NuGet advisory
          warnings (NU1900-NU1905: a vulnerability notice about a package, published
          from outside) stay warnings, so an outside advisory cannot break a build.
-         Opt-in warning codes are not switched on. -->
+         The opt-in warning codes: the table below (K14). -->
     <Tailcalls>false</Tailcalls>
     <TieredPGO>false</TieredPGO>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1900;NU1901;NU1902;NU1903;NU1904;NU1905</WarningsNotAsErrors>
+    <!-- NULLNESS (K15): F# nullness checking (the compiler switch checknulls). A value that can be null carries
+         `| null` from the .NET API that produces it to the one place that decides what null means
+         there (src/Nullness.fs holds the places that repeat); its warnings (FS3261, FS3264) fail the
+         build like any other. -->
+    <Nullable>enable</Nullable>
+
+    <!-- THE OPT-IN WARNINGS (K14, deep review 2, K round 2026-12-03). Every code the F# 10
+         compiler (fsc 15.2.400) has but does not report as a warning by default: the
+         off-by-default list (CompilerDiagnostics.fs, PhasedDiagnostic.IsEnabled), the
+         level-5 codes (the SDK's WarningLevel is 3) and the info codes the build prints but
+         never fails on. Each is ON (in WarnOn below: a new site fails the build, and no
+         #nowarn or NoWarn hides one) or LEFT OFF with its reason. Counts are the distinct
+         sites in this project when the decision was made; the oracle projects carry the
+         same WarnOn list. To re-count a LEFT OFF code: set the environment variable WarnOn
+         to it and build with -p:TreatWarningsAsErrors=false.
+
+         ON, no site:  21 recursive use checked at runtime; 22 let rec evaluated out of
+                       order; 3186 damaged F# metadata in a reference; 3395 op_Implicit at a
+                       method argument; 3582 function shadows a union case; 3878 attribute
+                       not valid on a union case with fields.
+         ON, fixed:    3370 ref-cell `!` / `:=` (2); 3388 / 3389 implicit int to int64 (3);
+                       3390 badly formed XML doc (2); 3520 `///` on no declaration (15, info);
+                       3570 `_` both a discard and `_.Member` in one scope (6); 3559 a type
+                       inferred as obj (23: a type annotation at the site); 52 a defensive
+                       copy of a struct (18: the struct bound to a local first, or
+                       Result.isOk / isError for `.IsOk` on a call's result); 3886 a list
+                       of one tuple, `[ a, b ]` (183, info: written `[ (a, b) ]`); 1182 an
+                       unused value (164: a dead local deleted, an unused parameter of a
+                       fixed signature renamed `_name`, an unused pattern variable `_`, a
+                       right-hand side that can raise kept evaluated); 3366 the old index
+                       syntax `arr.[i]` (3815 here, 1375 in the oracles: `arr[i]`, and an
+                       argument written `f (arr[i])`, never `f arr[i]`).
+
+         LEFT OFF:
+           3579 untyped interpolation hole (12701): a typed specifier formats differently
+                (%f, %A are not ToString), and these strings ARE the emitted C++ / LLVM text
+                and the diagnostics; the untyped hole is the ToString the code means.
+           3180 mutable local captured by a closure becomes a ref cell (687): every site
+                read is an intended accumulator or flag a local closure updates; the cell
+                costs one allocation per call of the enclosing function, never per element;
+                explicit `ref` would rewrite every read and write of 687 locals for nothing.
+           3517 [<InlineIfLambda>] value not a lambda (277): 269 sites hand a partial
+                application to FSharp.Core's List.map / Option.map; the 8 others are the
+                standalone compiled copies of our own inline helpers (TypedBuilder,
+                admission, ParserCore >>=, StackGuard.at / checkWith), which no edit silences.
+           3560 copy-and-update that sets every field (30): `{ p with .. }` is the code
+                base's carry-along idiom (IRProgram.DeclSpans is carried that way); the
+                construction form would stop carrying a field added later.
+           1178 type silently not structurally comparable (94): [<NoComparison>] would
+                restate what every use already enforces (compare or a Set over such a type
+                is an error) and would be owed by every future record holding a Dictionary,
+                a ResizeArray or a function. -->
+    <WarnOn>$(WarnOn);21;22;52;1182;3186;3366;3370;3388;3389;3390;3395;3520;3559;3570;3582;3878;3886</WarnOn>
   </PropertyGroup>
 
   <ItemGroup>
@@ -99,6 +152,10 @@
          environment), all over Diagnostics.BladeDiagnosticException; an internal failure is
          recorded in the stack guard's ledger, so a catch-all cannot swallow it. -->
     <Compile Include="src/Failure.fs" />
+    <!-- Nullness (K15): the repeated places where a .NET null meets the compiler's own types (the
+         null-or-empty patterns, Process.Start, the Path name helpers, a JSON string's text, `boxed`);
+         after Failure.fs, so a cannot-be-null arm raises through the failure channel. -->
+    <Compile Include="src/Nullness.fs" />
     <!-- The stable, injective printer of a structural cache key (K17), in place of `%A`. -->
     <Compile Include="src/StableKey.fs" />
     <Compile Include="src/Types.fs" />
@@ -211,6 +268,8 @@
          families' re-exports). -->
     <Compile Include="src/OptimizeGates.fs" />
     <Compile Include="src/OptimizeAnalysis.fs" />
+    <!-- The plan types every plan table holds (K8); the per-compilation object of the tables. -->
+    <Compile Include="src/OptimizePlans.fs" />
     <Compile Include="src/OptimizeStorage.fs" />
     <Compile Include="src/OptimizeCse.fs" />
     <Compile Include="src/OptimizePoolReuse.fs" />
@@ -558,6 +617,8 @@
     <!-- Revision reuse (docs/plans/structural/04): the tile PLANNER: which
          bindings tile, and each tile's content key. Needs Fusion's
          bindingCppName; the emission helpers it feeds live in CodeGenState. -->
+    <!-- The exact tile-cache task key (K10 F2, G347): needs IR / Types / StableKey only; its one consumer is CodeGenTiles. -->
+    <Compile Include="src/TileKey.fs" />
     <Compile Include="src/CodeGenTiles.fs" />
     <Compile Include="src/CodeGenBinding.fs" />
     <Compile Include="src/CodeGenPrivateSpool.fs" />

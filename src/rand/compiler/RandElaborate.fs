@@ -169,10 +169,10 @@ type ParamDomain =
 let paramGuards (kind: string) : (int * string * ParamDomain) list =
     let fam = if kind.EndsWith "_at" then kind.Substring(0, kind.Length - 3) else kind
     match fam with
-    | "exponential" -> [ 0, "rate", Positive ]
+    | "exponential" -> [ (0, "rate", Positive) ]
     | "gamma"       -> [ 0, "shape", Positive; 1, "rate", Positive ]
-    | "poisson"     -> [ 0, "lam", NonNegative ]
-    | "bernoulli"   -> [ 0, "p", UnitInterval ]
+    | "poisson"     -> [ (0, "lam", NonNegative) ]
+    | "bernoulli"   -> [ (0, "p", UnitInterval) ]
     | "beta"        -> [ 0, "a", Positive; 1, "b", Positive ]
     | _             -> []
 

@@ -98,11 +98,11 @@ let buildCertTable (decls: Located<Decl> list)
 /// The galilean-certificate suggestion side-channel -- BL4014's channel,
 /// mirroring `Equiv.CertSuggestions` (BL4011). AsyncLocal, like the others.
 module GalCertSuggestions =
-    let private slot = new System.Threading.AsyncLocal<(string * Blade.Ast.Span) list>()
+    let private slot = new System.Threading.AsyncLocal<(string * Blade.Ast.Span) list | null>()
     let reset () = slot.Value <- []
-    let add (msg: string) (span: Blade.Ast.Span) = slot.Value <- (msg, span) :: slot.Value
+    let add (msg: string) (span: Blade.Ast.Span) = slot.Value <- (msg, span) :: (match slot.Value with null -> [] | v -> v)
     let get () : (string * Blade.Ast.Span) list =
-        match box slot.Value with null -> [] | _ -> List.rev slot.Value
+        match slot.Value with null -> [] | v -> List.rev v
 
 /// Aliases bound to `sgs`; without `import sgs` the axioms are absent.
 let sgsAliasesOf (decls: Located<Decl> list) : Set<string> =

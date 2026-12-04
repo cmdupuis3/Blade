@@ -234,7 +234,7 @@ let readVarData (path: string) (varName: string) : Result<Blade.ProviderRegistry
                     for r in 0 .. rows - 1 do
                         for c in 0 .. cols - 1 do
                             xs[r * cols + c] <-
-                                match tryParseIntCell dataRows.[r].[c] with
+                                match tryParseIntCell (dataRows[r][c]) with
                                 | Some n -> n
                                 | None -> internalError "unreachable: an Int64 table's cells were classified by tryParseIntCell"
                     Blade.ProviderRegistry.PInts xs
@@ -243,7 +243,7 @@ let readVarData (path: string) (varName: string) : Result<Blade.ProviderRegistry
                     for r in 0 .. rows - 1 do
                         for c in 0 .. cols - 1 do
                             xs[r * cols + c] <-
-                                match tryParseFloat dataRows.[r].[c] with
+                                match tryParseFloat (dataRows[r][c]) with
                                 | Some v -> v
                                 | None -> internalError "unreachable: cells validated numeric by parseFile"
                     Blade.ProviderRegistry.PFloats xs

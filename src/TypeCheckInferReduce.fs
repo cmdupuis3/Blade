@@ -39,14 +39,14 @@ open Blade.TypeCheckInferArith
 /// (written freely: let mut b = g; b(1) = 50.0), so the chase stops at it
 /// and the fold reads the copy's stored cells. By binder IDENTITY, so a
 /// shadowing name elsewhere changes nothing. Reset by checkModule.
-let internal blockLocalVidsStorage = System.Threading.AsyncLocal<System.Collections.Generic.HashSet<IRId>>()
+let internal blockLocalVidsStorage = System.Threading.AsyncLocal<System.Collections.Generic.HashSet<IRId> | null>()
 let internal blockLocalVids () : System.Collections.Generic.HashSet<IRId> =
-    let v = blockLocalVidsStorage.Value
-    if isNull (box v) then
+    match blockLocalVidsStorage.Value with
+    | null ->
         let fresh = System.Collections.Generic.HashSet<IRId>()
         blockLocalVidsStorage.Value <- fresh
         fresh
-    else v
+    | v -> v
 
 /// A PROJECTION OF A NAMED WHOLLY-DEFERRED TUPLE IS ITS MEMBER (formalism
 /// 10.2, "by substitution"; gap G326, borrow round lane x): `reduce(t[k], op)`
@@ -72,6 +72,16 @@ let deferredTupleProjectionMember (env: TypeEnv) (t: TypedExpr) : TypedExpr opti
                     | TExprTuple es -> not es.IsEmpty && es |> List.forall (deferredValue (fuel - 1))
                     | _ -> false)
             | _ -> false)
+    // a NAME bound to a projection (`let q = t[0]`, K10 finding F3, ledger
+    // G348): the projection it names (the spelling `t[0]` written in place)
+    let projectionNamedBy (b: TypedExpr) : TypedExpr option =
+        match b.Kind with
+        | TExprVar (_, vid, _) when not (blockLocal.Contains vid) ->
+            let r = resolveTypedExprDeep env b
+            (match r.Kind with
+             | TExprTupleIndex (_, { Kind = TExprLit (LitInt _) }) when not (System.Object.ReferenceEquals (r, b)) -> Some r
+             | _ -> None)
+        | _ -> None
     let rec membersOf (fuel: int) (b: TypedExpr) : TypedExpr list option =
         if fuel <= 0 then None else
         match b.Kind with
@@ -79,16 +89,20 @@ let deferredTupleProjectionMember (env: TypeEnv) (t: TypedExpr) : TypedExpr opti
             (match (resolveTypedExprDeep env b).Kind with
              | TExprTuple es -> Some es
              | _ -> None)
+        | TExprVar _ when (projectionNamedBy b).IsSome -> membersOf (fuel - 1) (projectionNamedBy b).Value
         | TExprTupleIndex (inner, { Kind = TExprLit (LitInt k) }) ->
             (match membersOf (fuel - 1) inner with
-             | Some es when k >= 0L && k < int64 es.Length -> membersOf (fuel - 1) es.[int k]
+             | Some es when k >= 0L && k < int64 es.Length -> membersOf (fuel - 1) (es[int k])
              | _ -> None)
         | _ -> None
+    // the fold operand a name bound to a projection (`let v = q[1]`): judged as
+    // the projection itself
+    let t = projectionNamedBy t |> Option.defaultValue t
     match t.Kind with
     | TExprTupleIndex (b, { Kind = TExprLit (LitInt k) }) ->
         (match membersOf 64 b with
          | Some es when k >= 0L && k < int64 es.Length ->
-             let m = es.[int k]
+             let m = es[int k]
              (match m.Kind with
               | TExprVar (_, vid, _) when not (blockLocal.Contains vid) ->
                   (match (resolveTypedExprDeep env m).Kind with
@@ -407,7 +421,7 @@ and tryInferReduceComputeFused (env: TypeEnv) (tKernel: TypedExpr) (tArr: TypedE
                                                  | TExprApply mi -> not mi.IsComposeApply
                                                  | _ -> false)
                                              | _ -> false) ->
-                    (match es.[int k].Kind with
+                    (match es[int k].Kind with
                      | TExprVar (n, vid, _) -> reachesVar n vid
                      | _ -> false)
                  | _ -> false)

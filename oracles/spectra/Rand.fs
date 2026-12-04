@@ -23,18 +23,18 @@ type Mt19937_64(seed: uint64) =
     let mt = Array.zeroCreate<uint64> n
     let mutable mti = n
     do
-        mt.[0] <- seed
+        mt[0] <- seed
         for i in 1 .. n - 1 do
-            mt.[i] <- 6364136223846793005UL * (mt.[i-1] ^^^ (mt.[i-1] >>> 62)) + uint64 i
+            mt[i] <- 6364136223846793005UL * (mt[i-1] ^^^ (mt[i-1] >>> 62)) + uint64 i
     member _.Next() : uint64 =
         if mti >= n then
             for i in 0 .. n - 1 do
-                let x = (mt.[i] &&& upperMask) ||| (mt.[(i + 1) % n] &&& lowerMask)
+                let x = (mt[i] &&& upperMask) ||| (mt[(i + 1) % n] &&& lowerMask)
                 let mutable xa = x >>> 1
                 if x &&& 1UL <> 0UL then xa <- xa ^^^ matrixA
-                mt.[i] <- mt.[(i + m) % n] ^^^ xa
+                mt[i] <- mt[(i + m) % n] ^^^ xa
             mti <- 0
-        let mutable y = mt.[mti]
+        let mutable y = mt[mti]
         mti <- mti + 1
         y <- y ^^^ ((y >>> 29) &&& 0x5555555555555555UL)
         y <- y ^^^ ((y <<< 17) &&& 0x71D67FFFEDA60000UL)

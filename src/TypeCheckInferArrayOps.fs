@@ -131,7 +131,7 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                     let ix = arrTy.IndexTypes |> List.find (fun ix -> ix.Symmetry = SymWreath)
                     Error (OrbitFoldUnsupported (ppOrbitLevels (orbitLevelsOf ix), "prodsum"))
                 | ArrayElem arrTy when arrTy.IndexTypes.Length = 1
-                                       && (match arrTy.IndexTypes.[0].Symmetry with
+                                       && (match arrTy.IndexTypes[0].Symmetry with
                                            | SymSymmetric | SymAntisymmetric | SymHermitian -> true
                                            | SymWreath -> true   // unreachable: taken above
                                            | SymNone -> false) ->
@@ -142,7 +142,7 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                     // Provably mismatched static extents are an error now;
                     // unknown extents are trusted (codegen loops over the
                     // first operand's extent).
-                    let thisN = tryEvalIntIR arrTy.IndexTypes.[0].Extent
+                    let thisN = tryEvalIntIR (arrTy.IndexTypes[0].Extent)
                     (match staticN, thisN with
                      | Some a, Some b when a <> b ->
                          Error (ProdsumExtentMismatch (a, b))
@@ -254,7 +254,7 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                 else
                     match tArgs |> List.tryFindIndex (fun a -> bareElemOf a = Some joined) with
                     | Some idx when idx > 0 ->
-                        tArgs.[idx] :: (tArgs |> List.indexed
+                        tArgs[idx] :: (tArgs |> List.indexed
                                               |> List.filter (fun (j, _) -> j <> idx)
                                               |> List.map snd)
                     | _ -> tArgs
@@ -363,7 +363,7 @@ and inferDecompact ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) array
                             else walk (slotIdx + 1) (acc + ar) rest
                     walk 0 0 arrTy.IndexTypes
             dimToSlot d |> Result.bind (fun (slot, r, posInSlot) ->
-                let ix = arrTy.IndexTypes.[slot]
+                let ix = arrTy.IndexTypes[slot]
                 if r < 2 || ix.Symmetry = SymNone then
                     Error (DecompactPlainAxis d)
                 // Unreachable: the two wreath arms above (sole slot / combined
@@ -463,10 +463,10 @@ and inferGram ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) leftE righ
                 Error (GramCompactOperand side)
             else
                 // Extents: outer (m / p) and inner contracted (n) per operand.
-                let lOuter = lTy.IndexTypes.[0].Extent
-                let lInner = lTy.IndexTypes.[1].Extent
-                let rOuter = rTy.IndexTypes.[0].Extent
-                let rInner = rTy.IndexTypes.[1].Extent
+                let lOuter = lTy.IndexTypes[0].Extent
+                let lInner = lTy.IndexTypes[1].Extent
+                let rOuter = rTy.IndexTypes[0].Extent
+                let rInner = rTy.IndexTypes[1].Extent
                 // Static contracted-dim mismatch is a hard error; otherwise trust.
                 let innerMismatch =
                     match tryEvalIntIR lInner, tryEvalIntIR rInner with
@@ -561,11 +561,11 @@ and inferGramApply ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) leftE
             elif xTy.IndexTypes.Length <> 1 || xTy.IndexTypes.Head.Rank <> 1 || xTy.IndexTypes.Head.Symmetry <> SymNone then
                 Error (BuiltinArgErr "gram_apply(A, B, x): x must be a rank-1 array over one plain axis (B's leading axis).")
             else
-                let lOuter = lTy.IndexTypes.[0].Extent
-                let lInner = lTy.IndexTypes.[1].Extent
-                let rOuter = rTy.IndexTypes.[0].Extent
-                let rInner = rTy.IndexTypes.[1].Extent
-                let xExt = xTy.IndexTypes.[0].Extent
+                let lOuter = lTy.IndexTypes[0].Extent
+                let lInner = lTy.IndexTypes[1].Extent
+                let rOuter = rTy.IndexTypes[0].Extent
+                let rInner = rTy.IndexTypes[1].Extent
+                let xExt = xTy.IndexTypes[0].Extent
                 let staticDisagree (a: IRExpr) (b: IRExpr) =
                     match tryEvalIntIR a, tryEvalIntIR b with
                     | Some va, Some vb -> va <> vb
@@ -616,8 +616,8 @@ and inferMatmul ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) leftE ri
             if not (isFloat64 lTy.ElemType) || not (isFloat64 rTy.ElemType) then
                 Error (BuiltinArgErr "matmul: both arguments must have Float64 elements (Array<Float64 like Idx<m>, Idx<k>>).")
             else
-                let lInner = lTy.IndexTypes.[1].Extent
-                let rOuter = rTy.IndexTypes.[0].Extent
+                let lInner = lTy.IndexTypes[1].Extent
+                let rOuter = rTy.IndexTypes[0].Extent
                 let innerMismatch =
                     match tryEvalIntIR lInner, tryEvalIntIR rOuter with
                     | Some a, Some b -> a <> b
@@ -632,8 +632,8 @@ and inferMatmul ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) leftE ri
                           Symmetry = SymNone; Tag = None; IxKind = IxKPlain
                           Kind = SDimension; Dependencies = [] }
                     let resultType =
-                        mkArrayArrow [ freshSlot lTy.IndexTypes.[0].Extent
-                                       freshSlot rTy.IndexTypes.[1].Extent ] lTy.ElemType None
+                        mkArrayArrow [ freshSlot (lTy.IndexTypes[0].Extent)
+                                       freshSlot (rTy.IndexTypes[1].Extent) ] lTy.ElemType None
                     Ok (mkTyped (TExprMatmul (tL, tR)) resultType)))))
 
 and inferEigh ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (operandE: Expr) : TypeResult<TypedExpr> =
@@ -790,8 +790,8 @@ and inferSolve ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (matrixE:
                 // can see. A dynamic mismatch is not silently wrong either; the
                 // emitted loops and the shim both take n from A's extents table
                 // and read b at those indices.
-                let n0 = aTy.IndexTypes.[0].Extent
-                let n1 = aTy.IndexTypes.[1].Extent
+                let n0 = aTy.IndexTypes[0].Extent
+                let n1 = aTy.IndexTypes[1].Extent
                 let bn = bTy.IndexTypes.Head.Extent
                 let disagree (l: IRExpr) (r: IRExpr) =
                     match tryEvalIntIR l, tryEvalIntIR r with
@@ -833,8 +833,8 @@ and inferLu ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (matrixE: Ex
             elif (match aTy.ElemType with IRTScalar ETFloat64 -> false | _ -> true) then
                 Error (BuiltinArgErr "lu: A must have Float64 elements (Array<Float64 like Idx<n>, Idx<n>>).")
             else
-                let n0 = aTy.IndexTypes.[0].Extent
-                let n1 = aTy.IndexTypes.[1].Extent
+                let n0 = aTy.IndexTypes[0].Extent
+                let n1 = aTy.IndexTypes[1].Extent
                 let disagree (l: IRExpr) (r: IRExpr) =
                     match tryEvalIntIR l, tryEvalIntIR r with
                     | Some a, Some b -> a <> b
@@ -879,8 +879,8 @@ and inferLuSolve ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (luE: E
             elif not (isF64 lTy.ElemType) || not (isF64 bTy.ElemType) then
                 Error (BuiltinArgErr $"{what}: LU and b must have Float64 elements.")
             else
-                let n0 = lTy.IndexTypes.[0].Extent
-                let n1 = lTy.IndexTypes.[1].Extent
+                let n0 = lTy.IndexTypes[0].Extent
+                let n1 = lTy.IndexTypes[1].Extent
                 let pn = pTy.IndexTypes.Head.Extent
                 let bn = bTy.IndexTypes.Head.Extent
                 let disagree (l: IRExpr) (r: IRExpr) =
@@ -1018,7 +1018,7 @@ and inferJoin ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arrays: E
                 // Joined extent: the literal sum when every operand's extent is
                 // static (the overwhelmingly common case, and what pins/prints
                 // depend on), otherwise a runtime addition chain.
-                let dimExtents = arrTys |> List.map (fun at -> at.IndexTypes.[dim].Extent)
+                let dimExtents = arrTys |> List.map (fun at -> at.IndexTypes[dim].Extent)
                 let joinedExtent =
                     let statics = dimExtents |> List.map staticExtentOf
                     if statics |> List.forall Option.isSome then
@@ -1026,7 +1026,7 @@ and inferJoin ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arrays: E
                     else
                         dimExtents |> List.reduce (fun a b -> IRBinOp (IRElementwise, IRAdd, a, b, SrcLoc.Nowhere))
                 let joinedIdx =
-                    { first.IndexTypes.[dim] with
+                    { first.IndexTypes[dim] with
                         Id = env.Shared.Builder.FreshId()
                         Extent = joinedExtent
                         Tag = None }
@@ -1069,8 +1069,8 @@ and inferTranspose ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) array
             else
                 dimToSlot d1 |> Result.bind (fun (slot1, ar1, _) ->
                 dimToSlot d2 |> Result.bind (fun (slot2, ar2, _) ->
-                    let ix1 = arrTy.IndexTypes.[slot1]
-                    let ix2 = arrTy.IndexTypes.[slot2]
+                    let ix1 = arrTy.IndexTypes[slot1]
+                    let ix2 = arrTy.IndexTypes[slot2]
                     if slot1 = slot2 then
                         // Both dimensions lie INSIDE one index type -- an intra-
                         // group swap. The index-type class decides the behavior
@@ -1107,8 +1107,8 @@ and inferTranspose ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) array
                             let swapped =
                                 arrTy.IndexTypes
                                 |> List.mapi (fun i ix ->
-                                    if i = slot1 then arrTy.IndexTypes.[slot2]
-                                    elif i = slot2 then arrTy.IndexTypes.[slot1]
+                                    if i = slot1 then arrTy.IndexTypes[slot2]
+                                    elif i = slot2 then arrTy.IndexTypes[slot1]
                                     else ix)
                             let resultType = mkArrayArrow swapped arrTy.ElemType None
                             Ok (mkTyped (TExprTranspose (tArr, d1, d2)) resultType)
@@ -1141,8 +1141,8 @@ and inferGroupBy ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) values 
                     Error (SegmentedDomainErr $"group_by over segments({aliasKey}): an alias is no longer in scope")
                 else
                     let slotMatches (d: int) =
-                        let ix = arrTy.IndexTypes.[d]
-                        let src = segs.[d].Source
+                        let ix = arrTy.IndexTypes[d]
+                        let src = segs[d].Source
                         ix.Id = src.Id || (ix.Tag.IsSome && ix.Tag = src.Tag) || (match ix.Extent, src.Extent with IRLit (IRLitInt a), IRLit (IRLitInt b) -> a = b && ix.Tag.IsNone | _ -> false)
                     if not (slotMatches 0 && slotMatches 1) then
                         Error (SegmentedDomainErr $"group_by over segments({aliasKey}): the values' slots must be the segmented axes {aliasKey}, in that order")
@@ -1154,7 +1154,7 @@ and inferGroupBy ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) values 
                             Kind = SDimension; Dependencies = []
                         }
                         let outer' = { outer with Id = env.Shared.Builder.FreshId(); Tag = Some "__group_outer"; IxKind = IxKGroupOuter }
-                        env.Shared.SegmentedOuters.[outer'.Id] <- aliasKey
+                        env.Shared.SegmentedOuters[outer'.Id] <- aliasKey
                         let resultType = mkArrayArrow [outer'; member_] arrTy.ElemType None
                         Ok (mkTyped (TExprGroupBy (tVals, tGrouping)) resultType)
             | None ->
@@ -1170,13 +1170,13 @@ and inferGroupBy ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) values 
                     }
                     let outer' = { outer with Id = env.Shared.Builder.FreshId(); Tag = Some "__group_outer"; IxKind = IxKGroupOuter }
                     // The grouping behind this slot, for the read guards (G1).
-                    if tGrouping.Kind.IsTExprVar then env.Shared.GroupOuters.[outer'.Id] <- tGrouping
+                    if tGrouping.Kind.IsTExprVar then env.Shared.GroupOuters[outer'.Id] <- tGrouping
                     // A STRUCTURAL grouping (`segments(A)`, docs/plans/
                     // structural/07): remember which axis this outer slot
                     // partitions, so `ungroup(G)` can restore it.
                     (match outer.Tag with
                      | Some t when t.StartsWith "__segments|" ->
-                         env.Shared.SegmentedOuters.[outer'.Id] <- t.Substring "__segments|".Length
+                         env.Shared.SegmentedOuters[outer'.Id] <- t.Substring "__segments|".Length
                      | _ -> ())
                     (outer', member_)
                 | _ ->
@@ -1206,7 +1206,7 @@ and inferGroupKeys ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) keys 
         inferExpr env singleKey |> Result.bind (fun tKeys ->
             requireArrayArg env tKeys "group_keys" |> Result.bind (fun arrTy ->
                 let sourceIdx =
-                    if not (List.isEmpty arrTy.IndexTypes) then arrTy.IndexTypes.[0]
+                    if not (List.isEmpty arrTy.IndexTypes) then arrTy.IndexTypes[0]
                     else {
                         Id = env.Shared.Builder.FreshId(); Rank = 1
                         Extent = IRParam ("__src", 0, IRTNat None)
@@ -1263,11 +1263,11 @@ and inferGroupKeys ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) keys 
             // that the same Idx<N> annotation produces equal Extent
             // values across multiple bindings.
             let firstSource =
-                pairs |> List.head |> snd |> fun ty -> ty.IndexTypes.[0]
+                pairs |> List.head |> snd |> fun ty -> ty.IndexTypes[0]
             let allShareOuter =
                 pairs |> List.forall (fun (_, ty) ->
                     ty.IndexTypes.Length = 1
-                    && extentsAgree ty.IndexTypes.[0].Extent firstSource.Extent)
+                    && extentsAgree (ty.IndexTypes[0].Extent) firstSource.Extent)
             if not allShareOuter then
                 Error (GroupKeysRank1 ())
             else
@@ -1358,8 +1358,8 @@ and inferUngroupRows ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (ro
                     match env.Shared.Subst.Resolve tr.Type with
                     | ArrayElem at when not at.IndexTypes.IsEmpty ->
                         (match at.IndexTypes.Head.Extent with
-                         | IRLit (IRLitInt n) when n = extents.[i] -> Ok ()
-                         | IRLit (IRLitInt n) -> Error (SegmentedDomainErr $"ungroup([..], {alias}): row {i} has extent {n} but store {i} of {alias} has extent {extents.[i]}")
+                         | IRLit (IRLitInt n) when n = extents[i] -> Ok ()
+                         | IRLit (IRLitInt n) -> Error (SegmentedDomainErr $"ungroup([..], {alias}): row {i} has extent {n} but store {i} of {alias} has extent {extents[i]}")
                          | _ -> Ok ())
                     | _ -> Error (SegmentedDomainErr $"ungroup([..], {alias}): row {i} is not an array")
                 tRows |> List.mapi checkRow
@@ -1382,8 +1382,8 @@ and inferUngroup ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (groupe
     inferExpr env grouped |> Result.bind (fun tG ->
         match env.Shared.Subst.Resolve(tG.Type) with
         | ArrayElem arrTy when arrTy.IndexTypes.Length >= 2 ->
-            let outer = arrTy.IndexTypes.[0]
-            let member_ = arrTy.IndexTypes.[1]
+            let outer = arrTy.IndexTypes[0]
+            let member_ = arrTy.IndexTypes[1]
             let alias =
                 match aliasOpt with
                 | Some a -> Ok a
@@ -1399,7 +1399,7 @@ and inferUngroup ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (groupe
                     if segs.Length <> 2 then Error (SegmentedDomainErr $"ungroup: the tile grouping's axes {a} are not both in scope")
                     else
                         let bounds = segs |> List.map segmentationOffsets
-                        let g = int64 ((bounds.[0].Length - 1) * (bounds.[1].Length - 1))
+                        let g = int64 ((bounds[0].Length - 1) * (bounds[1].Length - 1))
                         (match outer.Extent with
                          | IRLit (IRLitInt n) when n <> g -> Error (SegmentedDomainErr $"ungroup: the outer slot has {n} tiles but segments({a}) has {g}")
                          | _ ->

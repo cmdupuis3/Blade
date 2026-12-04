@@ -219,9 +219,9 @@ let rec private reshapeFlat (extents: int64[]) (dim: int) (flat: Store) : Store 
     if dim >= extents.Length - 1 then
         flat
     else
-        let outer = int extents.[dim]
+        let outer = int (extents[dim])
         let innerLen =
-            [ for d in dim + 1 .. extents.Length - 1 -> int extents.[d] ]
+            [ for d in dim + 1 .. extents.Length - 1 -> int (extents[d]) ]
             |> List.fold (*) 1
         SNested (Array.init outer (fun r -> reshapeFlat extents (dim + 1) (sliceStore flat (r * innerLen) innerLen)))
 
@@ -245,23 +245,23 @@ let rank (arr: BladeArray) : int = arr.Extents.Length
 
 /// Extent of a dimension (0 for an out-of-range dim).
 let extent (arr: BladeArray) (dim: int) : int64 =
-    if dim >= 0 && dim < arr.Extents.Length then arr.Extents.[dim] else 0L
+    if dim >= 0 && dim < arr.Extents.Length then arr.Extents[dim] else 0L
 
 /// Read the scalar leaf at a FULL coordinate path (absolute dense row-major
 /// coords). For partial (sub-array) reads use peelDim / indexArray instead.
 let readCell (arr: BladeArray) (coords: int64 list) : Value =
     let rec go (store: Store) (cs: int64 list) : Value =
         match cs, store with
-        | [ i ], SFloat a -> VFloat a.[int i]
-        | [ i ], SInt a -> VInt a.[int i]
-        | [ i ], SFloat32 a -> VFloat32 a.[int i]
-        | [ i ], SInt32 a -> VInt32 a.[int i]
-        | [ i ], SComplex a -> let struct (r, im) = a.[int i] in VComplex (r, im)
-        | [ i ], SComplex64 a -> let struct (r, im) = a.[int i] in VComplex64 (r, im)
-        | [ i ], SBool a -> VBool a.[int i]
-        | [ i ], SObj a -> a.[int i]
-        | i :: rest, SNested rows -> go rows.[int i] rest
-        | i :: rest, SRagged (rows, _, _) -> go rows.[int i] rest
+        | [ i ], SFloat a -> VFloat (a[int i])
+        | [ i ], SInt a -> VInt (a[int i])
+        | [ i ], SFloat32 a -> VFloat32 (a[int i])
+        | [ i ], SInt32 a -> VInt32 (a[int i])
+        | [ i ], SComplex a -> let struct (r, im) = a[int i] in VComplex (r, im)
+        | [ i ], SComplex64 a -> let struct (r, im) = a[int i] in VComplex64 (r, im)
+        | [ i ], SBool a -> VBool (a[int i])
+        | [ i ], SObj a -> a[int i]
+        | i :: rest, SNested rows -> go (rows[int i]) rest
+        | i :: rest, SRagged (rows, _, _) -> go (rows[int i]) rest
         | _ -> raise (InterpPanic ("BL8003", "array read: coordinate/shape mismatch", None, 0))
     go arr.Data coords
 
@@ -270,16 +270,16 @@ let readCell (arr: BladeArray) (coords: int64 list) : Value =
 let writeCell (arr: BladeArray) (coords: int64 list) (v: Value) : unit =
     let rec go (store: Store) (cs: int64 list) : unit =
         match cs, store with
-        | [ i ], SFloat a -> a.[int i] <- toF64v v
-        | [ i ], SInt a -> a.[int i] <- toI64v v
-        | [ i ], SFloat32 a -> a.[int i] <- toF32v v
-        | [ i ], SInt32 a -> a.[int i] <- toI32v v
-        | [ i ], SComplex a -> let (r, im) = toComplexv v in a.[int i] <- struct (r, im)
-        | [ i ], SComplex64 a -> a.[int i] <- toComplex64v v
-        | [ i ], SBool a -> a.[int i] <- toBoolv v
-        | [ i ], SObj a -> a.[int i] <- v
-        | i :: rest, SNested rows -> go rows.[int i] rest
-        | i :: rest, SRagged (rows, _, _) -> go rows.[int i] rest
+        | [ i ], SFloat a -> a[int i] <- toF64v v
+        | [ i ], SInt a -> a[int i] <- toI64v v
+        | [ i ], SFloat32 a -> a[int i] <- toF32v v
+        | [ i ], SInt32 a -> a[int i] <- toI32v v
+        | [ i ], SComplex a -> let (r, im) = toComplexv v in a[int i] <- struct (r, im)
+        | [ i ], SComplex64 a -> a[int i] <- toComplex64v v
+        | [ i ], SBool a -> a[int i] <- toBoolv v
+        | [ i ], SObj a -> a[int i] <- v
+        | i :: rest, SNested rows -> go (rows[int i]) rest
+        | i :: rest, SRagged (rows, _, _) -> go (rows[int i]) rest
         | _ -> raise (InterpPanic ("BL8003", "array write: coordinate/shape mismatch", None, 0))
     go arr.Data coords
 
@@ -292,17 +292,17 @@ let peelDim (arr: BladeArray) (i: int64) : Value =
         readCell arr [ i ]
     else
         let childIdx = match arr.IndexTypes with _ :: t -> t | [] -> []
-        let childExt = arr.Extents.[1..]
+        let childExt = arr.Extents[1..]
         match arr.Data with
         | SNested rows ->
-            VArray { ElemType = arr.ElemType; IndexTypes = childIdx; Extents = childExt; Data = rows.[int i] }
+            VArray { ElemType = arr.ElemType; IndexTypes = childIdx; Extents = childExt; Data = rows[int i] }
         | SRagged (rows, lens, _) ->
             // A peeled ragged row: its length is per-row (lens[i]), not the
             // parent's placeholder inner extent. The row becomes an ordinary
             // flat rank-1 array (its own leaf store) so every downstream
             // dense op (index, extents(row), reduce, print) works unchanged.
-            let rlen = if int i < lens.Length then lens.[int i] else int64 (storeLen rows.[int i])
-            VArray { ElemType = arr.ElemType; IndexTypes = childIdx; Extents = [| rlen |]; Data = rows.[int i] }
+            let rlen = if int i < lens.Length then lens[int i] else int64 (storeLen (rows[int i]))
+            VArray { ElemType = arr.ElemType; IndexTypes = childIdx; Extents = [| rlen |]; Data = rows[int i] }
         | _ ->
             // A rank>=2 array whose backing is unexpectedly flat: fall back to a
             // scalar read (keeps the interpreter total; should not occur for
@@ -324,9 +324,9 @@ let private sortWithParity (coords: int64[]) : int64[] * int =
     let mutable swaps = 0
     for i in 1 .. a.Length - 1 do
         let mutable j = i
-        while j > 0 && a.[j - 1] > a.[j] do
-            let t = a.[j - 1] in a.[j - 1] <- a.[j]
-            a.[j] <- t
+        while j > 0 && a[j - 1] > a[j] do
+            let t = a[j - 1] in a[j - 1] <- a[j]
+            a[j] <- t
             swaps <- swaps + 1
             j <- j - 1
     (a, swaps % 2)
@@ -346,7 +346,7 @@ let canonFold (sym: SymmetryClass) (coords: int64[]) : int64[] * int * bool =
     match sym with
     | SymNone -> (Array.copy coords, 0, false)
     | SymWreath ->
-        failwith (Blade.IR.orbitStorageUnsupported "compact read (canonFold)" [])
+        Blade.Failure.unsupported (Blade.IR.orbitStorageUnsupported "compact read (canonFold)" [])
     | SymSymmetric
     | SymHermitian ->
         let sorted, parity = sortWithParity coords
@@ -363,9 +363,9 @@ let canonFold (sym: SymmetryClass) (coords: int64[]) : int64[] * int * bool =
 let canonLeftJustify (sorted: int64[]) (strict: bool) : int64[] =
     let r = sorted.Length
     let c = Array.zeroCreate r
-    if r > 0 then c.[0] <- sorted.[0]
+    if r > 0 then c[0] <- sorted[0]
     for k in 1 .. r - 1 do
-        c.[k] <- sorted.[k] - sorted.[k - 1] - (if strict then 1L else 0L)
+        c[k] <- sorted[k] - sorted[k - 1] - (if strict then 1L else 0L)
     c
 
 // 1b Compact (symmetric / antisymmetric / Hermitian) output allocation.
@@ -387,15 +387,15 @@ let allocCompact (elemTy: IRType) (idxTys: IRIndexType list) (extents: int64[])
                  (symmVec: int[]) (strictVec: int[]) : BladeArray =
     let rank = extents.Length
     let rec build (depth: int) (lastIndex: int64) : Store =
-        let inGroupWithPrev = depth > 0 && symmVec.[depth - 1] = symmVec.[depth]
+        let inGroupWithPrev = depth > 0 && symmVec[depth - 1] = symmVec[depth]
         let n =
-            let raw = if inGroupWithPrev then extents.[depth] - lastIndex else extents.[depth]
+            let raw = if inGroupWithPrev then extents[depth] - lastIndex else extents[depth]
             if raw < 0L then 0L else raw
         if depth >= rank - 1 then
             storeOfElemType elemTy (int n)
         else
-            let nextInGroup = symmVec.[depth] = symmVec.[depth + 1]
-            let strictOff = int64 strictVec.[depth]
+            let nextInGroup = symmVec[depth] = symmVec[depth + 1]
+            let strictOff = int64 (strictVec[depth])
             SNested (Array.init (int n) (fun i ->
                 let childLast =
                     if nextInGroup then
@@ -405,7 +405,7 @@ let allocCompact (elemTy: IRType) (idxTys: IRIndexType list) (extents: int64[])
                 build (depth + 1) childLast))
     let data =
         if rank = 0 then storeOfElemType elemTy 1
-        elif rank = 1 then storeOfElemType elemTy (int extents.[0])
+        elif rank = 1 then storeOfElemType elemTy (int (extents[0]))
         else build 0 0L
     { ElemType = elemTy; IndexTypes = idxTys; Extents = extents; Data = data }
 
@@ -575,7 +575,7 @@ let readCompact (arr: BladeArray) (logicalCoords: int64 list) : Value =
     // slots still refuses: the mixed case has no pool layout at all.
     match arr.IndexTypes with
     | [ ix ] when ix.Symmetry = SymWreath ->
-        let n = if arr.Extents.Length >= 1 then arr.Extents.[0] else 0L
+        let n = if arr.Extents.Length >= 1 then arr.Extents[0] else 0L
         // int64 -> int is the one narrowing here. Range-check BEFORE
         // truncating: 2^32 + 1 truncates to 1, which the storage gate would
         // then accept as a valid coordinate -- the silent aliased read this
@@ -591,7 +591,7 @@ let readCompact (arr: BladeArray) (logicalCoords: int64 list) : Value =
     | _ ->
     arr.IndexTypes |> List.iter (fun ix ->
         if ix.Symmetry = SymWreath then
-            failwith (Blade.IR.orbitStorageUnsupported "compact read of a wreath group combined with \
+            Blade.Failure.unsupported (Blade.IR.orbitStorageUnsupported "compact read of a wreath group combined with \
 other index slots (readCompact)"
                                                        (Blade.IR.orbitLevelsOf ix)))
     let coords = Array.ofList logicalCoords
@@ -627,7 +627,7 @@ other index slots (readCompact)"
 let writeCompact (arr: BladeArray) (logicalCoords: int64 list) (v: Value) : unit =
     arr.IndexTypes |> List.iter (fun ix ->
         if ix.Symmetry = SymWreath then
-            failwith (Blade.IR.orbitStorageUnsupported "element write into a wreath pool (writeCompact)"
+            Blade.Failure.unsupported (Blade.IR.orbitStorageUnsupported "element write into a wreath pool (writeCompact)"
                                                        (Blade.IR.orbitLevelsOf ix)))
     let coords = Array.ofList logicalCoords
     let storage = ResizeArray<int64>()
@@ -708,7 +708,7 @@ subscripts; a partial (sub-array) read of a wreath pool has no residual class"
                 | [], _ -> cur
                 | iv :: rest, VArray a ->
                     let i = toI64v iv
-                    if i < 0L || a.Extents.Length < 1 || i >= a.Extents.[0] then
+                    if i < 0L || a.Extents.Length < 1 || i >= a.Extents[0] then
                         raise (InterpPanic ("BL8006", "index out of bounds", None, 0))
                     peel (peelDim a i) rest
                 | _ -> raise (InterpPanic ("BL8003", "indexing a non-array value", None, 0))
@@ -723,7 +723,7 @@ subscripts; a partial (sub-array) read of a wreath pool has no residual class"
             match cur with
             | VArray a ->
                 let i = match iv with VString _ -> raise (InterpPanic ("BL8006", "index out of bounds: a string key is not a position", None, 0)) | _ -> toI64v iv
-                if i < 0L || a.Extents.Length < 1 || i >= a.Extents.[0] then
+                if i < 0L || a.Extents.Length < 1 || i >= a.Extents[0] then
                     raise (InterpPanic ("BL8006", "index out of bounds", None, 0))
                 go (peelDim a i) rest
             | _ -> raise (InterpPanic ("BL8003", "indexing a non-array value", None, 0))
@@ -732,7 +732,7 @@ subscripts; a partial (sub-array) read of a wreath pool has no residual class"
 /// Poly-pack indexing (IRPolyIndex): a tuple pack -> get<i>; an array pack -> peel.
 let polyIndex (pack: Value) (i: int64) : Value =
     match pack with
-    | VTuple els when i >= 0L && int i < els.Length -> els.[int i]
+    | VTuple els when i >= 0L && int i < els.Length -> els[int i]
     | VArray a -> peelDim a i
     | _ -> raise (ArrayOpUnsupported "IRPolyIndex: pack is neither a tuple nor an array")
 
@@ -804,16 +804,16 @@ let arrayLitFromValues (arrType: IRArrayType) (elems: Value list) : BladeArray =
             elems
             |> List.map (function
                 | VArray a -> a.Data
-                | v -> raise (ArrayOpUnsupported (sprintf "ragged literal: non-array row (%A)" v)))
+                | v -> raise (ArrayOpUnsupported $"ragged literal: non-array row (value case {v.GetType().Name})"))
             |> Array.ofList
         let lens =
             elems
             |> List.map (function
-                | VArray a -> (if a.Extents.Length >= 1 then a.Extents.[0] else 0L)
+                | VArray a -> (if a.Extents.Length >= 1 then a.Extents[0] else 0L)
                 | _ -> 0L)
             |> Array.ofList
         let offsets = Array.zeroCreate (rows.Length + 1)
-        for r in 0 .. rows.Length - 1 do offsets.[r + 1] <- offsets.[r] + lens.[r]
+        for r in 0 .. rows.Length - 1 do offsets[r + 1] <- offsets[r] + lens[r]
         let innerExtent = if lens.Length = 0 then 0L else Array.max lens
         { ElemType = elemTy
           IndexTypes = idxTys
@@ -834,7 +834,7 @@ let arrayLitFromValues (arrType: IRArrayType) (elems: Value list) : BladeArray =
             elems
             |> List.map (function
                 | VArray a -> a.Data
-                | v -> raise (ArrayOpUnsupported (sprintf "compact literal: non-array row (%A)" v)))
+                | v -> raise (ArrayOpUnsupported $"compact literal: non-array row (value case {v.GetType().Name})"))
             |> Array.ofList
         let extents =
             idxTys
@@ -853,7 +853,7 @@ let arrayLitFromValues (arrType: IRArrayType) (elems: Value list) : BladeArray =
             elems
             |> List.map (function
                 | VArray a -> a.Data
-                | v -> raise (ArrayOpUnsupported (sprintf "array literal: mixed row/scalar elements (%A)" v)))
+                | v -> raise (ArrayOpUnsupported $"array literal: mixed row/scalar elements (value case {v.GetType().Name})"))
             |> Array.ofList
         let extents = Array.append [| int64 rows.Length |] first.Extents
         { ElemType = elemTy; IndexTypes = idxTys; Extents = extents; Data = SNested rows }
@@ -905,7 +905,7 @@ let private flatLeaves (arr: BladeArray) : Value[] =
     let rec loop (dim: int) (acc: int64 list) =
         if dim = arr.Extents.Length then out.Add(readCell arr (List.rev acc))
         else
-            let e = arr.Extents.[dim]
+            let e = arr.Extents[dim]
             let mutable i = 0L
             while i < e do
                 loop (dim + 1) (i :: acc)
@@ -928,9 +928,9 @@ let reduceArray (arr: BladeArray) (fold: Value -> Value -> Value) (init: Value o
     | None ->
         if leaves.Length = 0 then
             raise (InterpPanic ("BL8003", "reduce: empty array, no reduction possible", None, 0))
-        let mutable acc = leaves.[0]
+        let mutable acc = leaves[0]
         for k in 1 .. leaves.Length - 1 do
-            acc <- fold acc leaves.[k]
+            acc <- fold acc (leaves[k])
         acc
 
 /// prodsum(x1..xk) = sum_t prod_l xl[t] over rank-1 equal-extent arrays; seed
@@ -940,7 +940,7 @@ let prodSum (args: BladeArray list) : Value =
     match args with
     | [] -> VInt 0L
     | first :: _ ->
-        let n = if first.Extents.Length >= 1 then int first.Extents.[0] else 0
+        let n = if first.Extents.Length >= 1 then int (first.Extents[0]) else 0
         let zero =
             match elemThrough first.ElemType with
             | Some (ETFloat64 | ETFloat32) -> VFloat 0.0
@@ -979,7 +979,7 @@ let private eqValues (a: Value) (b: Value) : bool = cmpValues a b = 0
 let private elems1 (arr: BladeArray) : Value list =
     if arr.Extents.Length <> 1 then
         raise (ArrayOpUnsupported "eager op: only rank-1 arrays are supported")
-    [ for i in 0L .. arr.Extents.[0] - 1L -> readCell arr [ i ] ]
+    [ for i in 0L .. arr.Extents[0] - 1L -> readCell arr [ i ] ]
 
 let private mkRank1 (elemTy: IRType) (idxTys: IRIndexType list) (vs: Value list) : BladeArray =
     let a = Array.ofList vs
@@ -1015,13 +1015,13 @@ let maskPresence (arr: BladeArray) (pred: Value -> Value) : BladeArray =
             let mutable rem = int64 i
             let cs = Array.zeroCreate ext.Length
             for d in ext.Length - 1 .. -1 .. 0 do
-                cs.[d] <- rem % ext.[d]
-                rem <- rem / ext.[d]
+                cs[d] <- rem % ext[d]
+                rem <- rem / ext[d]
             List.ofArray cs
         let bools = Array.init total (fun i -> toBoolv (pred (readCell arr (coordsOf i))))
         mkDenseArray (IRTScalar ETBool) arr.IndexTypes ext (SBool bools)
     else
-    let n = arr.Extents.[0]
+    let n = arr.Extents[0]
     let bools = Array.init (int n) (fun i -> toBoolv (pred (readCell arr [ int64 i ])))
     { ElemType = IRTScalar ETBool
       IndexTypes = arr.IndexTypes
@@ -1063,19 +1063,19 @@ let transposeArray (arr: BladeArray) (d1: int) (d2: int) : BladeArray =
     if d1 < 0 || d2 < 0 || d1 >= r || d2 >= r then
         raise (ArrayOpUnsupported "transpose: dimension index out of range")
     let newExtents = Array.copy arr.Extents
-    let t = newExtents.[d1] in newExtents.[d1] <- newExtents.[d2]
-    newExtents.[d2] <- t
+    let t = newExtents[d1] in newExtents[d1] <- newExtents[d2]
+    newExtents[d2] <- t
     let out = allocDense arr.ElemType arr.IndexTypes newExtents
     let rec loop (dim: int) (acc: int64 list) =
         if dim = r then
             let src = readCell arr (List.rev acc)
             let dst = List.rev acc |> List.toArray
-            let tmp = dst.[d1] in dst.[d1] <- dst.[d2]
-            dst.[d2] <- tmp
+            let tmp = dst[d1] in dst[d1] <- dst[d2]
+            dst[d2] <- tmp
             writeCell out (List.ofArray dst) src
         else
             let mutable i = 0L
-            while i < arr.Extents.[dim] do
+            while i < arr.Extents[dim] do
                 loop (dim + 1) (i :: acc)
                 i <- i + 1L
     loop 0 []
@@ -1100,7 +1100,7 @@ let stackArrays (arrs: BladeArray list) : BladeArray =
                     writeCell out (int64 k :: coords) (readCell src coords)
                 else
                     let mutable i = 0L
-                    while i < src.Extents.[dim] do
+                    while i < src.Extents[dim] do
                         loop (dim + 1) (i :: acc)
                         i <- i + 1L
             loop 0 [])
@@ -1117,7 +1117,7 @@ let joinArrays (arrs: BladeArray list) (dim: int) : BladeArray =
         if dim < 0 || dim >= r then
             raise (ArrayOpUnsupported "join: dimension index out of range")
         let outExtents = Array.copy first.Extents
-        outExtents.[dim] <- arrs |> List.sumBy (fun a -> a.Extents.[dim])
+        outExtents[dim] <- arrs |> List.sumBy (fun a -> a.Extents[dim])
         let out = allocDense first.ElemType first.IndexTypes outExtents
         let mutable offset = 0L
         for src in arrs do
@@ -1128,11 +1128,11 @@ let joinArrays (arrs: BladeArray list) (dim: int) : BladeArray =
                     writeCell out dst (readCell src coords)
                 else
                     let mutable i = 0L
-                    while i < src.Extents.[dim2] do
+                    while i < src.Extents[dim2] do
                         loop (dim2 + 1) (i :: acc)
                         i <- i + 1L
             loop 0 []
-            offset <- offset + src.Extents.[dim]
+            offset <- offset + src.Extents[dim]
         out
 
 // 6.5 Symmetry producers: decompact / gram / negate / conjugate. Eager
@@ -1186,7 +1186,7 @@ let private forEachStorageCell (idxTys: IRIndexType list) (extents: int64[])
         // shrink per LEVEL, not per the triangle this bound describes) --
         // walking it that way would visit the wrong cell set, silently.
         if ix.Symmetry = SymWreath then
-            failwith (Blade.IR.orbitStorageUnsupported "storage-cell walk (forEachStorageCell)"
+            Blade.Failure.unsupported (Blade.IR.orbitStorageUnsupported "storage-cell walk (forEachStorageCell)"
                                                        (Blade.IR.orbitLevelsOf ix))
         let isSym =
             ix.Symmetry = SymSymmetric || ix.Symmetry = SymAntisymmetric || ix.Symmetry = SymHermitian
@@ -1202,16 +1202,16 @@ let private forEachStorageCell (idxTys: IRIndexType list) (extents: int64[])
     let rec loop (d: int) =
         if d = rank then visit (List.ofArray storage) (List.ofArray logical)
         else
-            let (dIdx, priorDims, strictConst) = dims.[d]
-            let subStore = priorDims |> List.sumBy (fun pd -> storage.[pd])
-            let bound = extents.[dIdx] - subStore - int64 (List.length priorDims * strictConst)
+            let (dIdx, priorDims, strictConst) = dims[d]
+            let subStore = priorDims |> List.sumBy (fun pd -> storage[pd])
+            let bound = extents[dIdx] - subStore - int64 (List.length priorDims * strictConst)
             let mutable i = 0L
             while i < bound do
-                storage.[d] <- i
-                logical.[d] <-
+                storage[d] <- i
+                logical[d] <-
                     match priorDims with
                     | [] -> i
-                    | _ -> logical.[d - 1] + i + int64 strictConst
+                    | _ -> logical[d - 1] + i + int64 strictConst
                 loop (d + 1)
                 i <- i + 1L
     if rank > 0 then loop 0
@@ -1233,7 +1233,7 @@ let decompactArray (src: BladeArray) (outType: IRType) : BladeArray =
         let outIdxTys = outArr.IndexTypes
         let outElem = outArr.ElemType
         let totalRank = outIdxTys |> List.sumBy (fun ix -> max 1 ix.Rank)
-        let n = if src.Extents.Length >= 1 then src.Extents.[0] else 0L
+        let n = if src.Extents.Length >= 1 then src.Extents[0] else 0L
         let extents = Array.create totalRank n
         let (osym, ostrict) = buildSymmVecWithStrict outType
         let out =
@@ -1256,14 +1256,14 @@ let gramArray (left: BladeArray) (right: BladeArray) (outType: IRType) : BladeAr
     match outType with
     | ArrayElem outArr ->
         let outElem = outArr.ElemType
-        let m = if left.Extents.Length >= 1 then left.Extents.[0] else 0L
-        let nn = if left.Extents.Length >= 2 then left.Extents.[1] else 0L
-        let p = if right.Extents.Length >= 1 then right.Extents.[0] else 0L
+        let m = if left.Extents.Length >= 1 then left.Extents[0] else 0L
+        let nn = if left.Extents.Length >= 2 then left.Extents[1] else 0L
+        let p = if right.Extents.Length >= 1 then right.Extents[0] else 0L
         // Contracted-dim guard (BL8011), the twin of materializeGramForm's:
         // the k-fold runs to A's trailing extent and reads B's row at the
         // same k, so B's trailing extent must be equal. The checker refuses
         // literal disagreements; this covers the extents it cannot see.
-        let rn = if right.Extents.Length >= 2 then right.Extents.[1] else 0L
+        let rn = if right.Extents.Length >= 2 then right.Extents[1] else 0L
         if rn <> nn then
             raise (InterpPanic ("BL8011", "co-iteration extent mismatch", None, 0))
         let zero = zeroOfElemTy outElem
@@ -1311,11 +1311,11 @@ let gramApplyArray (a: BladeArray) (b: BladeArray) (x: BladeArray) (outType: IRT
     match outType with
     | ArrayElem outArr ->
         let outElem = outArr.ElemType
-        let m = if a.Extents.Length >= 1 then a.Extents.[0] else 0L
-        let n = if a.Extents.Length >= 2 then a.Extents.[1] else 0L
-        let p = if b.Extents.Length >= 1 then b.Extents.[0] else 0L
-        let bn = if b.Extents.Length >= 2 then b.Extents.[1] else 0L
-        let xp = if x.Extents.Length >= 1 then x.Extents.[0] else 0L
+        let m = if a.Extents.Length >= 1 then a.Extents[0] else 0L
+        let n = if a.Extents.Length >= 2 then a.Extents[1] else 0L
+        let p = if b.Extents.Length >= 1 then b.Extents[0] else 0L
+        let bn = if b.Extents.Length >= 2 then b.Extents[1] else 0L
+        let xp = if x.Extents.Length >= 1 then x.Extents[0] else 0L
         // The two guards carry the emitter's wording so an ABORT pin reads the
         // same in both lanes.
         if bn <> n then
@@ -1337,7 +1337,7 @@ let gramApplyArray (a: BladeArray) (b: BladeArray) (x: BladeArray) (outType: IRT
             let mutable acc = zero
             for k in 0L .. n - 1L do
                 let av = narrow (readCell a [ i; k ])
-                acc <- narrow (N.evalBinOp IRAdd acc (narrow (N.evalBinOp IRMul av t.[int k])))
+                acc <- narrow (N.evalBinOp IRAdd acc (narrow (N.evalBinOp IRMul av (t[int k]))))
             writeCell out [ i ] acc
         out
     | _ -> raise (ArrayOpUnsupported "gram_apply: output type is not an array")
@@ -1352,9 +1352,9 @@ let matmulArray (left: BladeArray) (right: BladeArray) (outType: IRType) : Blade
     match outType with
     | ArrayElem outArr ->
         let outElem = outArr.ElemType
-        let m = if left.Extents.Length >= 1 then left.Extents.[0] else 0L
-        let kk = if left.Extents.Length >= 2 then left.Extents.[1] else 0L
-        let n = if right.Extents.Length >= 2 then right.Extents.[1] else 0L
+        let m = if left.Extents.Length >= 1 then left.Extents[0] else 0L
+        let kk = if left.Extents.Length >= 2 then left.Extents[1] else 0L
+        let n = if right.Extents.Length >= 2 then right.Extents[1] else 0L
         let zero = zeroOfElemTy outElem
         // Width-exact, as gramArray's fold (see narrowToElem).
         let narrow = narrowToElem outElem
@@ -1406,49 +1406,49 @@ let matmulArray (left: BladeArray) (right: BladeArray) (outType: IRType) : Blade
 let solveArray (matrix: BladeArray) (rhs: BladeArray) (outType: IRType) : BladeArray =
     match outType with
     | ArrayElem outArr ->
-        let n = if matrix.Extents.Length >= 1 then int matrix.Extents.[0] else 0
+        let n = if matrix.Extents.Length >= 1 then int (matrix.Extents[0]) else 0
         // Working copy + right-hand side, in the compiled arm's own order: the
         // whole row of `lu`, then that row's `x` cell.
         let lu = Array.zeroCreate<float> (n * n)
         let x = Array.zeroCreate<float> n
         for i in 0 .. n - 1 do
             for j in 0 .. n - 1 do
-                lu.[i * n + j] <- toF64v (indexArray matrix [VInt (int64 i); VInt (int64 j)])
-            x.[i] <- toF64v (indexArray rhs [VInt (int64 i)])
+                lu[i * n + j] <- toF64v (indexArray matrix [VInt (int64 i); VInt (int64 j)])
+            x[i] <- toF64v (indexArray rhs [VInt (int64 i)])
         for k in 0 .. n - 1 do
             // Partial pivot: first maximal |value|, strict >.
             let mutable p = k
-            let mutable big = abs lu.[k * n + k]
+            let mutable big = abs (lu[k * n + k])
             for i in k + 1 .. n - 1 do
-                let m = abs lu.[i * n + k]
+                let m = abs (lu[i * n + k])
                 if m > big then
                     big <- m
                     p <- i
-            if lu.[p * n + k] = 0.0 then
+            if lu[p * n + k] = 0.0 then
                 raise (InterpPanic ("BL8007",
                                     "solve(A, b): the matrix is SINGULAR -- LU factorization found an exactly-zero pivot",
                                     None, 0))
             if p <> k then
                 for j in 0 .. n - 1 do
-                    let t = lu.[k * n + j]
-                    lu.[k * n + j] <- lu.[p * n + j]
-                    lu.[p * n + j] <- t
-                let xt = x.[k] in x.[k] <- x.[p]; x.[p] <- xt
+                    let t = lu[k * n + j]
+                    lu[k * n + j] <- lu[p * n + j]
+                    lu[p * n + j] <- t
+                let xt = x[k] in x[k] <- x[p]; x[p] <- xt
             for i in k + 1 .. n - 1 do
-                let f = lu.[i * n + k] / lu.[k * n + k]
-                lu.[i * n + k] <- f
+                let f = lu[i * n + k] / lu[k * n + k]
+                lu[i * n + k] <- f
                 for j in k + 1 .. n - 1 do
-                    lu.[i * n + j] <- lu.[i * n + j] - f * lu.[k * n + j]
-                x.[i] <- x.[i] - f * x.[k]
+                    lu[i * n + j] <- lu[i * n + j] - f * lu[k * n + j]
+                x[i] <- x[i] - f * x[k]
         // Back substitution, k descending.
         for kk in n .. -1 .. 1 do
             let k = kk - 1
-            let mutable s = x.[k]
+            let mutable s = x[k]
             for j in k + 1 .. n - 1 do
-                s <- s - lu.[k * n + j] * x.[j]
-            x.[k] <- s / lu.[k * n + k]
+                s <- s - lu[k * n + j] * x[j]
+            x[k] <- s / lu[k * n + k]
         let out = allocDense outArr.ElemType outArr.IndexTypes [| int64 n |]
-        for i in 0 .. n - 1 do writeCell out [ int64 i ] (VFloat x.[i])
+        for i in 0 .. n - 1 do writeCell out [ int64 i ] (VFloat (x[i]))
         out
     | _ -> raise (ArrayOpUnsupported "solve: output type is not an array")
 
@@ -1459,40 +1459,40 @@ let solveArray (matrix: BladeArray) (rhs: BladeArray) (outType: IRType) : BladeA
 let luArrays (matrix: BladeArray) (outType: IRType) : BladeArray * BladeArray =
     match outType with
     | IRTTuple [ ArrayElem luArr; ArrayElem pivArr ] ->
-        let n = if matrix.Extents.Length >= 1 then int matrix.Extents.[0] else 0
+        let n = if matrix.Extents.Length >= 1 then int (matrix.Extents[0]) else 0
         let lu = Array.zeroCreate<float> (n * n)
         let piv = Array.zeroCreate<int64> n
         for i in 0 .. n - 1 do
             for j in 0 .. n - 1 do
-                lu.[i * n + j] <- toF64v (indexArray matrix [VInt (int64 i); VInt (int64 j)])
+                lu[i * n + j] <- toF64v (indexArray matrix [VInt (int64 i); VInt (int64 j)])
         for k in 0 .. n - 1 do
             let mutable p = k
-            let mutable big = abs lu.[k * n + k]
+            let mutable big = abs (lu[k * n + k])
             for i in k + 1 .. n - 1 do
-                let m = abs lu.[i * n + k]
+                let m = abs (lu[i * n + k])
                 if m > big then
                     big <- m
                     p <- i
-            if lu.[p * n + k] = 0.0 then
+            if lu[p * n + k] = 0.0 then
                 raise (InterpPanic ("BL8007",
                                     "lu(A): the matrix is SINGULAR -- LU factorization found an exactly-zero pivot",
                                     None, 0))
-            piv.[k] <- int64 p
+            piv[k] <- int64 p
             if p <> k then
                 for j in 0 .. n - 1 do
-                    let t = lu.[k * n + j]
-                    lu.[k * n + j] <- lu.[p * n + j]
-                    lu.[p * n + j] <- t
+                    let t = lu[k * n + j]
+                    lu[k * n + j] <- lu[p * n + j]
+                    lu[p * n + j] <- t
             for i in k + 1 .. n - 1 do
-                let f = lu.[i * n + k] / lu.[k * n + k]
-                lu.[i * n + k] <- f
+                let f = lu[i * n + k] / lu[k * n + k]
+                lu[i * n + k] <- f
                 for j in k + 1 .. n - 1 do
-                    lu.[i * n + j] <- lu.[i * n + j] - f * lu.[k * n + j]
+                    lu[i * n + j] <- lu[i * n + j] - f * lu[k * n + j]
         let luOut = allocDense luArr.ElemType luArr.IndexTypes [| int64 n; int64 n |]
         for i in 0 .. n - 1 do
-            for j in 0 .. n - 1 do writeCell luOut [ int64 i; int64 j ] (VFloat lu.[i * n + j])
+            for j in 0 .. n - 1 do writeCell luOut [ int64 i; int64 j ] (VFloat (lu[i * n + j]))
         let pivOut = allocDense pivArr.ElemType pivArr.IndexTypes [| int64 n |]
-        for k in 0 .. n - 1 do writeCell pivOut [ int64 k ] (VInt piv.[k])
+        for k in 0 .. n - 1 do writeCell pivOut [ int64 k ] (VInt (piv[k]))
         (luOut, pivOut)
     | _ -> raise (ArrayOpUnsupported "lu: output type is not a (LU, piv) tuple")
 
@@ -1503,7 +1503,7 @@ let luArrays (matrix: BladeArray) (outType: IRType) : BladeArray * BladeArray =
 let luSolveArray (lu: BladeArray) (piv: BladeArray) (rhs: BladeArray) (transposed: bool) (outType: IRType) : BladeArray =
     match outType with
     | ArrayElem outArr ->
-        let n = if lu.Extents.Length >= 1 then int lu.Extents.[0] else 0
+        let n = if lu.Extents.Length >= 1 then int (lu.Extents[0]) else 0
         let l (i: int) (j: int) = toF64v (indexArray lu [VInt (int64 i); VInt (int64 j)])
         let pv (k: int) =
             match indexArray piv [VInt (int64 k)] with
@@ -1516,36 +1516,36 @@ let luSolveArray (lu: BladeArray) (piv: BladeArray) (rhs: BladeArray) (transpose
             for k in 0 .. n - 1 do
                 let p = pv k
                 if p <> k then
-                    let t = x.[k] in x.[k] <- x.[p]; x.[p] <- t
+                    let t = x[k] in x[k] <- x[p]; x[p] <- t
                 for i in k + 1 .. n - 1 do
-                    x.[i] <- x.[i] - l i k * x.[k]
+                    x[i] <- x[i] - l i k * x[k]
             for kk in n .. -1 .. 1 do
                 let k = kk - 1
-                let mutable s = x.[k]
+                let mutable s = x[k]
                 for j in k + 1 .. n - 1 do
-                    s <- s - l k j * x.[j]
-                x.[k] <- s / l k k
+                    s <- s - l k j * x[j]
+                x[k] <- s / l k k
         else
             let y = Array.zeroCreate<float> n
             for k in 0 .. n - 1 do
-                let mutable s = x.[k]
+                let mutable s = x[k]
                 for j in 0 .. k - 1 do
-                    s <- s - l j k * y.[j]
-                y.[k] <- s / l k k
+                    s <- s - l j k * y[j]
+                y[k] <- s / l k k
             for kk in n .. -1 .. 1 do
                 let k = kk - 1
-                let mutable s = y.[k]
+                let mutable s = y[k]
                 for j in k + 1 .. n - 1 do
-                    s <- s - l j k * y.[j]
-                y.[k] <- s
+                    s <- s - l j k * y[j]
+                y[k] <- s
             for kk in n .. -1 .. 1 do
                 let k = kk - 1
                 let p = pv k
                 if p <> k then
-                    let t = y.[k] in y.[k] <- y.[p]; y.[p] <- t
-            for i in 0 .. n - 1 do x.[i] <- y.[i]
+                    let t = y[k] in y[k] <- y[p]; y[p] <- t
+            for i in 0 .. n - 1 do x[i] <- y[i]
         let out = allocDense outArr.ElemType outArr.IndexTypes [| int64 n |]
-        for i in 0 .. n - 1 do writeCell out [ int64 i ] (VFloat x.[i])
+        for i in 0 .. n - 1 do writeCell out [ int64 i ] (VFloat (x[i]))
         out
     | _ -> raise (ArrayOpUnsupported "lu_solve: output type is not an array")
 
@@ -1583,7 +1583,7 @@ let eighArrays (operand: BladeArray) (outType: IRType) : BladeArray * BladeArray
      | Some (ETComplex64 | ETComplex128) ->
          raise (ArrayOpUnsupported "eigh: the interpreter implements the REAL symmetric case only; a Hermitian (complex) eigendecomposition is available from the compiled LAPACK route (?heev / ?hpev) and is deliberately not re-implemented here without an oracle behind it")
      | _ -> ())
-    let n = if operand.Extents.Length >= 1 then int operand.Extents.[0] else 0
+    let n = if operand.Extents.Length >= 1 then int (operand.Extents[0]) else 0
     // Working copy of the symmetric input + the eigenvector accumulator,
     // identical to the oracle's `aw` / `q` (and to eighDecl's `aw` / `qm`).
     let aw = Array2D.init n n (fun i j -> toF64v (indexArray operand [VInt (int64 i); VInt (int64 j)]))
@@ -1599,9 +1599,9 @@ let eighArrays (operand: BladeArray) (outType: IRType) : BladeArray * BladeArray
     for _sweep in 1 .. sweeps do
         for p in 0 .. n - 2 do
             for r in p + 1 .. n - 1 do
-                let apq = aw.[p, r]
-                let app = aw.[p, p]
-                let aqq = aw.[r, r]
+                let apq = aw[p, r]
+                let app = aw[p, p]
+                let aqq = aw[r, r]
                 let conv = abs apq <= 1.0e-15 * sqrt (abs app * abs aqq + 1.0e-300)
                 let theta = (aqq - app) / (if conv then 1.0 else 2.0 * apq)
                 let tt = (if theta >= 0.0 then 1.0 else -1.0) / (abs theta + sqrt (1.0 + theta * theta))
@@ -1609,51 +1609,51 @@ let eighArrays (operand: BladeArray) (outType: IRType) : BladeArray * BladeArray
                 let sn = if conv then 0.0 else cs * tt
                 // AW <- AW.R (columns p, r), then AW <- R^T.AW (rows p, r).
                 for i in 0 .. n - 1 do
-                    let tp = aw.[i, p]
-                    let tq = aw.[i, r]
-                    aw.[i, p] <- cs * tp - sn * tq
-                    aw.[i, r] <- sn * tp + cs * tq
+                    let tp = aw[i, p]
+                    let tq = aw[i, r]
+                    aw[i, p] <- cs * tp - sn * tq
+                    aw[i, r] <- sn * tp + cs * tq
                 for i in 0 .. n - 1 do
-                    let tp = aw.[p, i]
-                    let tq = aw.[r, i]
-                    aw.[p, i] <- cs * tp - sn * tq
-                    aw.[r, i] <- sn * tp + cs * tq
+                    let tp = aw[p, i]
+                    let tq = aw[r, i]
+                    aw[p, i] <- cs * tp - sn * tq
+                    aw[r, i] <- sn * tp + cs * tq
                 // Accumulate the column rotation into Q.
                 for i in 0 .. n - 1 do
-                    let tp = qm.[i, p]
-                    let tq = qm.[i, r]
-                    qm.[i, p] <- cs * tp - sn * tq
-                    qm.[i, r] <- sn * tp + cs * tq
-    let ld = Array.init n (fun j -> aw.[j, j])
+                    let tp = qm[i, p]
+                    let tq = qm[i, r]
+                    qm[i, p] <- cs * tp - sn * tq
+                    qm[i, r] <- sn * tp + cs * tq
+    let ld = Array.init n (fun j -> aw[j, j])
     // STABLE descending order (ties keep diagonal order; the oracle's and
     // `MathDecls.stableDescPerm`'s insertion sort of an index array), then
     // one gather each for LAM and Q's columns.
     let perm = Array.init n id
     for kk in 1 .. n - 1 do
         for j in kk - 1 .. -1 .. 0 do
-            let a = perm.[j]
-            let b = perm.[j + 1]
-            if ld.[b] > ld.[a] then
-                perm.[j] <- b
-                perm.[j + 1] <- a
-    let lam = Array.init n (fun k -> ld.[perm.[k]])
-    let qm = Array2D.init n n (fun i j -> qm.[i, perm.[j]])
+            let a = perm[j]
+            let b = perm[j + 1]
+            if ld[b] > ld[a] then
+                perm[j] <- b
+                perm[j + 1] <- a
+    let lam = Array.init n (fun k -> ld[perm[k]])
+    let qm = Array2D.init n n (fun i j -> qm[i, perm[j]])
     // Sign fix: first row attaining max |entry| per column made positive.
     for j in 0 .. n - 1 do
         let mutable bigv = 0.0
         let mutable best = 0
         for i in 0 .. n - 1 do
-            let mag = abs qm.[i, j]
+            let mag = abs (qm[i, j])
             if mag > bigv then
                 best <- i
                 bigv <- mag
-        let flip = if qm.[best, j] < 0.0 then -1.0 else 1.0
-        for i in 0 .. n - 1 do qm.[i, j] <- qm.[i, j] * flip
+        let flip = if qm[best, j] < 0.0 then -1.0 else 1.0
+        for i in 0 .. n - 1 do qm[i, j] <- qm[i, j] * flip
     let qOut = allocDense qTy.ElemType qTy.IndexTypes [| int64 n; int64 n |]
     let lamOut = allocDense lamTy.ElemType lamTy.IndexTypes [| int64 n |]
     for i in 0 .. n - 1 do
-        for j in 0 .. n - 1 do writeCell qOut [ int64 i; int64 j ] (VFloat qm.[i, j])
-    for j in 0 .. n - 1 do writeCell lamOut [ int64 j ] (VFloat lam.[j])
+        for j in 0 .. n - 1 do writeCell qOut [ int64 i; int64 j ] (VFloat (qm[i, j]))
+    for j in 0 .. n - 1 do writeCell lamOut [ int64 j ] (VFloat (lam[j]))
     (qOut, lamOut)
 
 // 7 Compound (masked product space, formalism 4.5): construction + reads.
@@ -1674,7 +1674,7 @@ let maskToBits (arr: BladeArray) : bool[] = flatLeaves arr |> Array.map toBoolv
 /// compound_index_t::mask_offset (index_types.h:283): off = off*extents[d]+t[d].
 let compoundMaskOffset (leadExtents: int64[]) (tuple: int64[]) : int64 =
     let mutable off = 0L
-    for d in 0 .. leadExtents.Length - 1 do off <- off * leadExtents.[d] + tuple.[d]
+    for d in 0 .. leadExtents.Length - 1 do off <- off * leadExtents[d] + tuple[d]
     off
 
 /// Build the rank<->tuple bijection from flat mask bits over the masked grid,
@@ -1689,14 +1689,14 @@ let buildCompoundIndex (leadExtents: int64[]) (maskBits: bool[]) : int64[][] * D
     let rec enumerate (depth: int) =
         if depth = rank then
             let off = compoundMaskOffset leadExtents idx
-            if maskBits.[int off] then
-                rankOf.[off] <- table.Count
+            if maskBits[int off] then
+                rankOf[off] <- table.Count
                 table.Add(Array.copy idx)
         else
-            let e = leadExtents.[depth]
+            let e = leadExtents[depth]
             let mutable v = 0L
             while v < e do
-                idx.[depth] <- v
+                idx[depth] <- v
                 enumerate (depth + 1)
                 v <- v + 1L
     (if rank > 0 then enumerate 0)
@@ -1705,14 +1705,14 @@ let buildCompoundIndex (leadExtents: int64[]) (maskBits: bool[]) : int64[][] * D
 /// Read compact-buffer cell `i` as a Value (mirrors the stored element type).
 let private compactCell (data: Store) (i: int) : Value =
     match data with
-    | SFloat a -> VFloat a.[i]
-    | SInt a -> VInt a.[i]
-    | SFloat32 a -> VFloat32 a.[i]
-    | SInt32 a -> VInt32 a.[i]
-    | SComplex a -> let struct (r, im) = a.[i] in VComplex (r, im)
-    | SComplex64 a -> let struct (r, im) = a.[i] in VComplex64 (r, im)
-    | SBool a -> VBool a.[i]
-    | SObj a -> a.[i]
+    | SFloat a -> VFloat (a[i])
+    | SInt a -> VInt (a[i])
+    | SFloat32 a -> VFloat32 (a[i])
+    | SInt32 a -> VInt32 (a[i])
+    | SComplex a -> let struct (r, im) = a[i] in VComplex (r, im)
+    | SComplex64 a -> let struct (r, im) = a[i] in VComplex64 (r, im)
+    | SBool a -> VBool (a[i])
+    | SObj a -> a[i]
     | _ -> raise (InterpPanic ("BL8003", "compound read: unexpected backing store", None, 0))
 
 /// linearize(tuple) -> compact rank via the reverse map (compound_index_t::
@@ -1743,14 +1743,14 @@ let buildCompound (arrType: IRArrayType) (dense: BladeArray) (mask: BladeArray) 
     let (table, rankOf, card) = buildCompoundIndex leadExtents maskBits
     let trail =
         [ leadRank .. dense.Extents.Length - 1 ]
-        |> List.fold (fun acc d -> acc * dense.Extents.[d]) 1L
+        |> List.fold (fun acc d -> acc * dense.Extents[d]) 1L
     let denseVals = flatLeaves dense
     let itrail = int trail
     let compact = Array.create (int card * itrail) VUnit
     for r in 0 .. int card - 1 do
-        let off = int (compoundMaskOffset leadExtents table.[r])
+        let off = int (compoundMaskOffset leadExtents (table[r]))
         for t in 0 .. itrail - 1 do
-            compact.[r * itrail + t] <- denseVals.[off * itrail + t]
+            compact[r * itrail + t] <- denseVals[off * itrail + t]
     { ElemType = arrType.ElemType
       IndexTypes = arrType.IndexTypes
       LeadRank = leadRank
@@ -1826,7 +1826,7 @@ let fallbackCompoundLeft (cvS: CompoundValue) (d: BladeArray) : BladeArray =
     let result = copyBladeArray d
     let itrail = int cvS.TrailingStride
     for r in 0 .. int cvS.Cardinality - 1 do
-        let lead = Array.toList cvS.Table.[r]
+        let lead = Array.toList (cvS.Table[r])
         for tr in 0 .. itrail - 1 do
             let coords = if itrail = 1 then lead else lead @ [ int64 tr ]
             writeCell result coords (compactCell cvS.Data (r * itrail + tr))
@@ -1847,7 +1847,7 @@ let buildSparseIndex (keys: int64[][]) : Dictionary<int64[], int> * int64 =
     keys |> Array.iteri (fun r key ->
         if rankOf.ContainsKey key then
             raise (InterpPanic ("BL8005", "SparseIdx: duplicate key tuple", None, 0))
-        rankOf.[key] <- r)
+        rankOf[key] <- r)
     (rankOf, int64 keys.Length)
 
 /// Build a Sparse VALUE from a values array + an explicit key list (the
@@ -1862,12 +1862,12 @@ let buildSparse (arrType: IRArrayType) (values: BladeArray) (keys: int64[][])
         arrType.IndexTypes
         |> List.tryFind (fun ix -> ix.IxKind = IxKSparse)
         |> Option.map _.Rank
-        |> Option.defaultValue (if keys.Length > 0 then keys.[0].Length else 1)
-    if values.Extents.Length < 1 || values.Extents.[0] <> card then
+        |> Option.defaultValue (if keys.Length > 0 then keys[0].Length else 1)
+    if values.Extents.Length < 1 || values.Extents[0] <> card then
         raise (InterpPanic ("BL8001", "sparse(values, keys): values length does not match key count", None, 0))
     let trail =
         [ 1 .. values.Extents.Length - 1 ]
-        |> List.fold (fun acc d -> acc * values.Extents.[d]) 1L
+        |> List.fold (fun acc d -> acc * values.Extents[d]) 1L
     let valueCells = flatLeaves values
     { ElemType = arrType.ElemType
       IndexTypes = arrType.IndexTypes
@@ -1916,9 +1916,9 @@ let sparsePartial (sv: SparseValue) (pinned: (int * int64) list) (freePos: int l
     let freeArr = Array.ofList freePos
     let matches =
         [| for r in 0 .. int sv.Cardinality - 1 do
-             let key = sv.Keys.[r]
-             if pinned |> List.forall (fun (pos, v) -> key.[pos] = v) then
-                 yield (r, freeArr |> Array.map (fun p -> key.[p])) |]
+             let key = sv.Keys[r]
+             if pinned |> List.forall (fun (pos, v) -> key[pos] = v) then
+                 yield (r, freeArr |> Array.map (fun p -> key[p])) |]
     if rr = 1 then
         if itrail = 1 then
             let vs = matches |> Array.map (fun (r, _) -> compactCell sv.Data r)
@@ -1947,7 +1947,7 @@ let sparsePartial (sv: SparseValue) (pinned: (int * int64) list) (freePos: int l
         let compact = Array.create (int subCard * itrail) VUnit
         matches |> Array.iteri (fun i (r, _) ->
             for t in 0 .. itrail - 1 do
-                compact.[i * itrail + t] <- compactCell sv.Data (r * itrail + t))
+                compact[i * itrail + t] <- compactCell sv.Data (r * itrail + t))
         VSparse
             { ElemType = sv.ElemType
               IndexTypes = sv.IndexTypes
@@ -2027,7 +2027,7 @@ let private isNegativeKey (v: Value) : bool =
 /// contiguous input order). Bucket order per the regime; counts/offsets/perm
 /// exactly mirror genGroupKeysBinding (CodeGen.fs:7595-7607).
 let buildGroupKeys (keyArrays: BladeArray list) (gkCase: GroupKeyCase) : GroupKeysValue =
-    let n = if List.isEmpty keyArrays then 0 else int keyArrays.[0].Extents.[0]
+    let n = if List.isEmpty keyArrays then 0 else int (keyArrays[0].Extents[0])
     let buckets = Array.zeroCreate n
     // Negative-key drop, mirroring the `continue` guard codegen puts at the top
     // of EVERY pass that walks the key array (negativeKeyDrop, CodeGen.fs:14409):
@@ -2042,7 +2042,7 @@ let buildGroupKeys (keyArrays: BladeArray list) (gkCase: GroupKeyCase) : GroupKe
     | GKEnum _ -> ()
     | GKPositional _ | GKDynamic ->
         for i in 0 .. n - 1 do
-            dropped.[i] <- keyArrays |> List.exists (fun a -> isNegativeKey (readCell a [ int64 i ]))
+            dropped[i] <- keyArrays |> List.exists (fun a -> isNegativeKey (readCell a [ int64 i ]))
     let ngroups =
         match gkCase with
         | GKPositional ng ->
@@ -2050,18 +2050,18 @@ let buildGroupKeys (keyArrays: BladeArray list) (gkCase: GroupKeyCase) : GroupKe
             // (genGroupKeysBinding's Case 1 guard) -- never an index past the
             // counts array.
             for i in 0 .. n - 1 do
-                if not dropped.[i] then
-                    let k = toI64v (readCell keyArrays.[0] [ int64 i ])
+                if not (dropped[i]) then
+                    let k = toI64v (readCell (keyArrays[0]) [ int64 i ])
                     if k >= int64 ng then
                         raise (InterpPanic ("BL8006", $"index out of bounds: a group_keys key outside 0 .. {ng - 1}", None, 0))
-                    buckets.[i] <- int k
+                    buckets[i] <- int k
             ng
         | GKEnum values ->
             // An unknown key aborts (the emitted bucket lookup's twin): it
             // used to fall into bucket 0, silently merging with the first group.
             for i in 0 .. n - 1 do
-                let v = readCell keyArrays.[0] [ int64 i ]
-                buckets.[i] <-
+                let v = readCell (keyArrays[0]) [ int64 i ]
+                buckets[i] <-
                     (match values |> Array.tryFindIndex (eqValues v) with
                      | Some p -> p
                      | None -> raise (InterpPanic ("BL8006", "index out of bounds: a group_keys key outside its EnumIdx", None, 0)))
@@ -2070,25 +2070,25 @@ let buildGroupKeys (keyArrays: BladeArray list) (gkCase: GroupKeyCase) : GroupKe
             let lookup = Dictionary<string, int>()
             let mutable ng = 0
             for i in 0 .. n - 1 do
-                if not dropped.[i] then
+                if not (dropped[i]) then
                     let key =
                         keyArrays |> List.map (fun a -> valueDedupKey (readCell a [ int64 i ])) |> String.concat ""
                     match lookup.TryGetValue key with
-                    | true, b -> buckets.[i] <- b
-                    | _ -> lookup.[key] <- ng; buckets.[i] <- ng; ng <- ng + 1
+                    | true, b -> buckets[i] <- b
+                    | _ -> lookup[key] <- ng; buckets[i] <- ng; ng <- ng + 1
             ng
     let counts = Array.zeroCreate (max 1 ngroups)
     for i in 0 .. n - 1 do
-        if not dropped.[i] then counts.[buckets.[i]] <- counts.[buckets.[i]] + 1
+        if not (dropped[i]) then counts[buckets[i]] <- counts[buckets[i]] + 1
     let offsets = Array.zeroCreate (ngroups + 1)
-    for g in 0 .. ngroups - 1 do offsets.[g + 1] <- offsets.[g] + int64 counts.[g]
+    for g in 0 .. ngroups - 1 do offsets[g + 1] <- offsets[g] + int64 (counts[g])
     let fill = Array.zeroCreate (max 1 ngroups)
     let perm = Array.zeroCreate n
     for i in 0 .. n - 1 do
-        if not dropped.[i] then
-            let g = buckets.[i]
-            perm.[int offsets.[g] + fill.[g]] <- int64 i
-            fill.[g] <- fill.[g] + 1
+        if not (dropped[i]) then
+            let g = buckets[i]
+            perm[int (offsets[g]) + fill[g]] <- int64 i
+            fill[g] <- fill[g] + 1
     { Offsets = offsets; Members = perm; Coords = None }
 
 /// group_bucket(gk): invert the CSR pair into a dense row -> bucket map over the
@@ -2103,8 +2103,8 @@ let buildGroupBucket (idxTys: IRIndexType list) (gk: GroupKeysValue) : BladeArra
     let n = gk.Members.Length
     let bucket = Array.create n -1L
     for g in 0 .. gk.Offsets.Length - 2 do
-        for p in int gk.Offsets.[g] .. int gk.Offsets.[g + 1] - 1 do
-            bucket.[int gk.Members.[p]] <- int64 g
+        for p in int (gk.Offsets[g]) .. int (gk.Offsets[g + 1]) - 1 do
+            bucket[int (gk.Members[p])] <- int64 g
     { ElemType = IRTScalar ETInt64
       IndexTypes = idxTys
       Extents = [| int64 n |]
@@ -2118,7 +2118,7 @@ let buildGroupSizes (idxTys: IRIndexType list) (gk: GroupKeysValue) : BladeArray
     { ElemType = IRTScalar ETInt64
       IndexTypes = idxTys
       Extents = [| int64 ngroups |]
-      Data = SInt (Array.init ngroups (fun g -> gk.Offsets.[g + 1] - gk.Offsets.[g])) }
+      Data = SInt (Array.init ngroups (fun g -> gk.Offsets[g + 1] - gk.Offsets[g])) }
 
 /// group_by(vals, gk): gather each group's values (`vals[perm[offsets[g]+k]]`,
 /// input order) into a ragged rank-2 array (genGroupByBinding, CodeGen.fs:8767).
@@ -2127,14 +2127,14 @@ let buildGroupBy (idxTys: IRIndexType list) (gk: GroupKeysValue) (vals: BladeArr
     let ngroups = gk.Offsets.Length - 1
     let rows =
         Array.init ngroups (fun g ->
-            let lo = int gk.Offsets.[g]
-            let hi = int gk.Offsets.[g + 1]
+            let lo = int (gk.Offsets[g])
+            let hi = int (gk.Offsets[g + 1])
             let vs =
                 match gk.Coords with
-                | Some coords -> Array.init (hi - lo) (fun k -> readCell vals coords.[lo + k])
-                | None -> Array.init (hi - lo) (fun k -> readCell vals [ gk.Members.[lo + k] ])
+                | Some coords -> Array.init (hi - lo) (fun k -> readCell vals (coords[lo + k]))
+                | None -> Array.init (hi - lo) (fun k -> readCell vals [ gk.Members[lo + k] ])
             storeOfValues vals.ElemType vs)
-    let lens = Array.init ngroups (fun g -> gk.Offsets.[g + 1] - gk.Offsets.[g])
+    let lens = Array.init ngroups (fun g -> gk.Offsets[g + 1] - gk.Offsets[g])
     { ElemType = vals.ElemType
       IndexTypes = idxTys
       Extents = [| int64 ngroups; 0L |]
@@ -2224,7 +2224,7 @@ let private forEachCoordRowMajor (extents: int64[]) (f: int64 list -> unit) : un
     let rec loop (dim: int) (acc: int64 list) =
         if dim = n then f (List.rev acc)
         else
-            let e = extents.[dim]
+            let e = extents[dim]
             let mutable i = 0L
             while i < e do
                 loop (dim + 1) (i :: acc)
@@ -2259,7 +2259,7 @@ let private emitNested2 (sb: StringBuilder) (name: string) (arr: BladeArray) (et
 /// any rank (the coord walk is rank-generic).
 let private emitFlat (sb: StringBuilder) (name: string) (arr: BladeArray) (et: ElemType) : unit =
     if arr.Extents.Length = 2 then
-        emitNested2 sb name arr et arr.Extents.[0] (fun _ -> arr.Extents.[1])
+        emitNested2 sb name arr et (arr.Extents[0]) (fun _ -> arr.Extents[1])
     else
     sb.Append(name).Append(" = [") |> ignore
     let mutable first = true
@@ -2295,7 +2295,7 @@ let private emitSymAware (sb: StringBuilder) (name: string) (arr: BladeArray) (e
         // has a wreath walk, and a triangular walk here would print a cell set
         // that no other path agrees with.
         if ix.Symmetry = SymWreath then
-            failwith (Blade.IR.orbitStorageUnsupported "compact print (interp emitSymAware)"
+            Blade.Failure.unsupported (Blade.IR.orbitStorageUnsupported "compact print (interp emitSymAware)"
                                                        (Blade.IR.orbitLevelsOf ix))
         let isSym =
             ix.Symmetry = SymSymmetric || ix.Symmetry = SymAntisymmetric || ix.Symmetry = SymHermitian
@@ -2309,9 +2309,9 @@ let private emitSymAware (sb: StringBuilder) (name: string) (arr: BladeArray) (e
     // Bound at one dimension: extent minus the prior group coords minus the
     // strict constant -- the twin of genPrintArraySymAware's `boundAt`.
     let boundAt (d: int) (coords: int64[]) =
-        let (dIdx, priorDims, strictConst) = dims.[d]
-        let sub = (priorDims |> List.sumBy (fun pd -> coords.[pd])) + int64 (List.length priorDims * strictConst)
-        arr.Extents.[dIdx] - sub
+        let (dIdx, priorDims, strictConst) = dims[d]
+        let sub = (priorDims |> List.sumBy (fun pd -> coords[pd])) + int64 (List.length priorDims * strictConst)
+        arr.Extents[dIdx] - sub
     if rank < 1 || rank > 8 then
         sb.Append(name).Append(" = <rank-").Append(string rank).Append(" array>").Append('\n') |> ignore
     elif rank = 2 then
@@ -2326,12 +2326,12 @@ let private emitSymAware (sb: StringBuilder) (name: string) (arr: BladeArray) (e
                 first <- false
                 sb.Append(formatCell et (readCell arr (List.ofArray coords))) |> ignore
             else
-                let (dIdx, priorDims, strictConst) = dims.[d]
-                let sub = (priorDims |> List.sumBy (fun pd -> coords.[pd])) + int64 (List.length priorDims * strictConst)
-                let bound = arr.Extents.[dIdx] - sub
+                let (dIdx, priorDims, strictConst) = dims[d]
+                let sub = (priorDims |> List.sumBy (fun pd -> coords[pd])) + int64 (List.length priorDims * strictConst)
+                let bound = arr.Extents[dIdx] - sub
                 let mutable i = 0L
                 while i < bound do
-                    coords.[d] <- i
+                    coords[d] <- i
                     loop (d + 1)
                     i <- i + 1L
         loop 0
@@ -2362,7 +2362,7 @@ let printCompoundCells (name: string) (cv: CompoundValue) (nested: bool) (sb: St
         | Some et -> et
         | None -> raise (ArrayOpUnsupported $"print: compound '{name}' of non-scalar element type")
     let cells = raggedFlatValues cv.Data |> Array.ofList
-    let cell (k: int64) = if k < int64 cells.Length then formatCell et cells.[int k] else formatCell et (zeroOfElemTy cv.ElemType)
+    let cell (k: int64) = if k < int64 cells.Length then formatCell et (cells[int k]) else formatCell et (zeroOfElemTy cv.ElemType)
     sb.Append(name).Append(" = [") |> ignore
     if nested then
         for r in 0L .. cv.Cardinality - 1L do
@@ -2408,7 +2408,7 @@ let printArrayBinding (b: IRBinding) (arr: BladeArray) (sb: StringBuilder) : uni
                     // store can hold more than its length (a peel or a provider
                     // read backs rows with a shared buffer).
                     raggedFlatValues row
-                    |> List.truncate (int lens.[i])
+                    |> List.truncate (int (lens[i]))
                     |> List.iteri (fun j v ->
                         if j > 0 then sb.Append(", ") |> ignore
                         sb.Append(formatCell et v) |> ignore)

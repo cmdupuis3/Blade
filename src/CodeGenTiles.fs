@@ -99,7 +99,7 @@ let planTiles (modul: IRModule) : Map<string, TilePlan> * Map<IRId, TilePlan> =
     if not (tileCacheEnabled ()) || mpiProgramOn () then Map.empty, Map.empty
     else
     let callables = Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in modul.Functions do callables.[f.Id] <- f
+    for f in modul.Functions do callables[f.Id] <- f
     let bindingById = modul.Bindings |> List.map (fun b -> b.Id, b) |> Map.ofList
     let cppNameOf (b: IRBinding) = Blade.CodeGenFusion.bindingCppName b
     // ids referenced by each top-level binding's value and by any function body
@@ -116,7 +116,7 @@ let planTiles (modul: IRModule) : Map<string, TilePlan> * Map<IRId, TilePlan> =
         | IRCompute (IRApplyCombinator info) ->
             match plainInfoWhy info with
             | Some why ->
-                let kinds = info.ArrayTypes |> List.map (fun at -> at.IndexTypes |> List.map (fun ix -> sprintf "%A/%A" ix.IxKind ix.Symmetry) |> String.concat ",") |> String.concat " | "
+                let kinds = info.ArrayTypes |> List.map (fun at -> at.IndexTypes |> List.map (fun ix -> Blade.StableKey.text ix.IxKind + "/" + Blade.StableKey.text ix.Symmetry) |> String.concat ",") |> String.concat " | "
                 let lens = $"arrays={info.Arrays.Length} ids={info.Identities.Length} types={info.ArrayTypes.Length} sdims={info.SDimsPerArray.Length} symcom={info.SymcomStates.Length} tri={info.TriangularLevels.Length} kranks={info.KernelInputRanks.Length}"
                 decline b $"not a plain dense elementwise map / co-iteration ({why}; index kinds {kinds}; {lens})"
             | None ->
@@ -142,6 +142,19 @@ let planTiles (modul: IRModule) : Map<string, TilePlan> * Map<IRId, TilePlan> =
                 elif not (Blade.IRMono.tilePureBody callables Set.empty k.Body) then decline b "the kernel is not pure (display, assignment, or an unresolvable call)"
                 elif not k.Captures.IsEmpty then decline b "the kernel captures values (v1 keys capture-free tasks only)"
                 else
+                // THE TASK TEXT (K10 finding F2, ledger G347): the exact key printer
+                // (Blade.TileKey) -- the kernel and every callable it reaches, the
+                // `let static` constants it reads by value, the arity, co-iteration
+                // and output type, ids renumbered canonically. A task it cannot key
+                // exactly is NOT cached (it used to be keyed by IRPrint's text for
+                // people, so two kernels could share a key and a run could load the
+                // values the other computed).
+                match Blade.TileKey.taskText
+                        (fun id -> match callables.TryGetValue id with | true, c -> Some c | _ -> None)
+                        (fun id -> Map.tryFind id bindingById)
+                        k info.Arrays.Length info.IsCoIteration b.Type with
+                | Error why -> decline b $"the task cannot be keyed exactly: {why}"
+                | Ok taskText ->
                 let inputs = inputs |> List.map Option.get
                 // every input resolves, and all share the output's shape and one chunk grid
                 let resolved =
@@ -170,18 +183,6 @@ let planTiles (modul: IRModule) : Map<string, TilePlan> * Map<IRId, TilePlan> =
                         let leadBounds = [ for t in 0 .. nt -> min n0 (int64 t * c0) ]
                         let elemCpp = elemTypeToCpp outAt.ElemType
                         let outName = cppNameOf b
-                        // The task text: the kernel as the IR prints it (its body
-                        // over its parameters), the operands' order, the output
-                        // type. Compiler-generated ids can drift between programs
-                        // (a spurious miss, never a wrong hit); for one program
-                        // compiled against two snapshots they are identical.
-                        let paramText = k.Params |> List.map (fun p -> $"{p.Name}:{Blade.IRPrint.ppIRType p.Type}") |> String.concat ","
-                        let taskText =
-                            String.concat "\n"
-                                [ $"kernel({paramText})"
-                                  Blade.IRPrint.ppIRExpr 0 k.Body
-                                  $"arrays={info.Arrays.Length};coiter={info.IsCoIteration}"
-                                  $"out={Blade.IRPrint.ppIRType b.Type}" ]
                         let taskHash = sha256Hex taskText
                         let extText = shape |> List.map string |> String.concat "x"
                         let tags =
@@ -197,15 +198,15 @@ let planTiles (modul: IRModule) : Map<string, TilePlan> * Map<IRId, TilePlan> =
                                 let refs =
                                     [ for j in 0L .. trailingGrid - 1L ->
                                         let flat = int (int64 t * trailingGrid + j)
-                                        if flat < ra.Table.Length then Blade.IcechunkProvider.chunkIdentityText ra.Table.[flat] else "-" ]
+                                        if flat < ra.Table.Length then Blade.IcechunkProvider.chunkIdentityText (ra.Table[flat]) else "-" ]
                                     |> String.concat ","
                                 $"in[{kx}]={repo};var={spec.VarName};node={node};user={user};access=identity;chunks={refs}")
                         let keys =
                             [ for t in 0 .. nt - 1 ->
                                 let material =
-                                    [ "blade-tile-v1"
+                                    [ "blade-tile-v2"   // v2: the exact task key (K10 F2); every v1 entry is unreachable
                                       $"task={taskHash}"
-                                      $"out={elemCpp};{extText};{tags};lead=[{leadBounds.[t]},{leadBounds.[t + 1]});t={t}" ]
+                                      $"out={elemCpp};{extText};{tags};lead=[{leadBounds[t]},{leadBounds[t + 1]});t={t}" ]
                                     @ inputLines t
                                     |> String.concat "\n"
                                 sha256Hex material ]

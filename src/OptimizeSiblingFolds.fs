@@ -10,6 +10,7 @@ open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
 open Blade.OptimizeStorage
 open Blade.OptimizeCse
+open Blade.OptimizePlans
 open Blade.OptimizeHotRow
 open Blade.OptimizeEpilogueLegs
 
@@ -217,6 +218,7 @@ type private SfMember =
 let private sfWalk (isCall: IRExpr -> bool) (onFold: int -> IRExpr -> IRExpr) (onCall: int -> IRExpr -> IRExpr) (e: IRExpr) : IRExpr =
     let mutable fo = 0
     let mutable co = 0
+    // WALKER: whitelist -- finds folds and calls in unconditional, once-evaluated positions; default e = "not a candidate position", returned unchanged, safe because discovery and rewrite share sfWalk's ordinals, so an unlisted fold is neither joined nor moved
     let rec go (e: IRExpr) : IRExpr =
         match e with
         | IRReduce _ | IRReduceCompute _ | IRProdSum _ ->
@@ -325,7 +327,7 @@ let private sfAdmit (ctx: SfContext) (tentative: SfUnit[]) (freeVarsOf: IRExpr -
           leavesOf = leavesOf; showAtom = showAtom; plainLeaf = plainLeaf; plainLeafWith = plainLeafWith;
           capturedIds = capturedIds; funcs = funcs; deferred = deferred; resolveAlias = resolveAlias;
           classifiedDeferred = classifiedDeferred } = ctx
-    let u = tentative.[ui]
+    let u = tentative[ui]
     let baseM legs n ix ids key desc join =
         { Unit = ui; UnitKey = u.Key; Ordinal = ord; Legs = legs; Join = join; Extent = n
           Axis = axisName ix; Operands = ids; Key = key; Desc = desc; FreeVars = freeVarsOf node }
@@ -449,7 +451,7 @@ let private sfAdmit (ctx: SfContext) (tentative: SfUnit[]) (freeVarsOf: IRExpr -
         match sfFor desc (admission {
                   do! require (not (infos.Length <> leaves.Length)) "a leaf is a named deferred map (one level of sharing only)"
                   do! require (not (ks.Length <> leaves.Length || ss.Length <> leaves.Length)) "an unexpected join encoding"
-                  do! require (not (not isJoin && epilogueReserved ui ord node)) "left for the producer epilogue" }) with
+                  do! require (isJoin || not (epilogueReserved ui ord node)) "left for the producer epilogue" }) with
         | Error why -> Error why
         | Ok () ->
         let pls = infos |> List.map plainLeaf
@@ -499,7 +501,7 @@ let private sfAdmit (ctx: SfContext) (tentative: SfUnit[]) (freeVarsOf: IRExpr -
                             | _ -> ()) v.Value
                     sfFor desc (admission {
                         do! require (not (all <> proj || capturedIds.Contains jid)) "the join's tuple is used whole, not only projected"
-                        do! require (not (not perLeg && structural > 0)) "a shared-fold tree read by a structural (nested-pair) projection; v1 joins only flat leaf projections"
+                        do! require (perLeg || structural <= 0) "a shared-fold tree read by a structural (nested-pair) projection; v1 joins only flat leaf projections"
                         return Some jid })
                 | _ -> Error $"{desc}: an existing join that is not let-bound on its own"
         match joinId with
@@ -522,7 +524,7 @@ let private sfAdmit (ctx: SfContext) (tentative: SfUnit[]) (freeVarsOf: IRExpr -
 let private sfPlanEpilogueLegs (ctx: SfContext) (tentative: SfUnit[]) (freeVarsOf: IRExpr -> Set<IRId>) (boundAt: System.Collections.Generic.Dictionary<IRId, int>) (regionParams: Set<IRId>) (applied: ResizeArray<SfMember list * SfLeg list * int list list>) (epilogueReserved: int -> int -> IRExpr -> bool) (oneCellConsumerOf: IRExpr -> (IRId * ApplyInfo * IRCallable) option) (subject: string) (resolveNames: string -> string) (inlineDisp: int * int -> string) (legInlines: System.Collections.Generic.Dictionary<int * int, (IRId * IRType) list * string>) (legPlans: System.Collections.Generic.Dictionary<int, IRId * ApplyInfo * EpilogueLegSpec list * string option>) : unit =
     let { cellEpilogueOn = cellEpilogueOn; topLevel = topLevel; programFuncs = programFuncs; modul = modul;
           funcs = funcs; mayWrite = mayWrite; facts = facts; sfTotal = sfTotal; nameOf = nameOf;
-          reorderingBuild = reorderingBuild; names = names; kernelOf = kernelOf; builtinOp = builtinOp;
+          reorderingBuild = reorderingBuild; kernelOf = kernelOf; builtinOp = builtinOp;
           licensed = licensed; blasGateProbe = blasGateProbe; isDeferredForm = isDeferredForm } = ctx
     if cellEpilogueOn () && not topLevel.Value then
         let legFacts : EpilogueLegFacts =
@@ -557,7 +559,7 @@ let private sfPlanEpilogueLegs (ctx: SfContext) (tentative: SfUnit[]) (freeVarsO
                       | CallOfNamed (y, _, _, _) -> Some $"a named view into `{nameOf y}`"
                       | _ -> Some "bound to a value that is not fresh storage of its own"
                   match boundAt.TryGetValue id with
-                  | true, ui -> fresh tentative.[ui].Value
+                  | true, ui -> fresh (tentative[ui].Value)
                   | _ ->
                       if regionParams.Contains id then None
                       else
@@ -588,9 +590,9 @@ let private sfPlanEpilogueLegs (ctx: SfContext) (tentative: SfUnit[]) (freeVarsO
                 let producers =
                     [ 0 .. tentative.Length - 1 ]
                     |> List.choose (fun ci ->
-                        if not (epilogueReserved ci 0 tentative.[ci].Value) then None
+                        if not (epilogueReserved ci 0 (tentative[ci].Value)) then None
                         else
-                            match oneCellConsumerOf tentative.[ci].Value, tentative.[ci].Value with
+                            match oneCellConsumerOf (tentative[ci].Value), tentative[ci].Value with
                             | Some (pId, cinfo, ck), IRReduceCompute (_, ck2, cseed) ->
                                 (match boundAt.TryGetValue pId with
                                  | true, pu when pu < joinAt -> Some (pu, pId, (cinfo, ck, ck2, cseed))
@@ -598,14 +600,14 @@ let private sfPlanEpilogueLegs (ctx: SfContext) (tentative: SfUnit[]) (freeVarsO
                             | _ -> None)
                     |> List.distinctBy (fun (pu, pId, _) -> (pu, pId))
                 let reads (pu: int, pId: IRId, b1) =
-                    match collapseC tentative.[pu].Value with
+                    match collapseC (tentative[pu].Value) with
                     | IRApplyCombinator pinfo ->
                         let ops = pinfo.Arrays |> List.choose (function IRVar (id, _) -> Some id | _ -> None)
                         if legOps |> List.exists (fun a -> a = pId || List.contains a ops) then Some (pu, pId, pinfo, b1) else None
                     | _ -> None
                 match producers |> List.choose reads |> List.sortBy (fun (pu, _, _, _) -> -pu) with
                 | [] -> ()
-                | (pu, pId, pinfo, (cinfo, ck, fkExpr, b1Seed)) :: _ ->
+                | (pu, pId, pinfo, (_, ck, fkExpr, b1Seed)) :: _ ->
                 let pName = nameOf pId
                 let specs =
                     legs |> List.map (fun l ->
@@ -638,7 +640,7 @@ let private sfPlanEpilogueLegs (ctx: SfContext) (tentative: SfUnit[]) (freeVarsO
                       ProducerAt = pu; JoinAt = joinAt
                       MemberAts = g |> List.map _.Unit |> List.distinct |> List.sort
                       Legs = specs }
-                let inlineKey = match tentative.[pu].Key with SfInl (i, c, _) -> Some (i, c) | SfOrig _ -> None
+                let inlineKey = match tentative[pu].Key with SfInl (i, c, _) -> Some (i, c) | SfOrig _ -> None
                 // The inlined callee's ARRAY lets (its stored pools), freed at the
                 // call's lifetime region (IRBeginPoolScope .. IRReleasePools), in both lanes.
                 let inlinedPools =
@@ -824,27 +826,27 @@ let private sfPlanEpilogueLegs (ctx: SfContext) (tentative: SfUnit[]) (freeVarsO
                 | None ->
                     taken.Add pId |> ignore
                     (match inlineKey with
-                     | Some key -> legInlines.[key] <- (inlinedPools, inlineDisp key)
+                     | Some key -> legInlines[key] <- (inlinedPools, inlineDisp key)
                      | None -> ())
                     recordEpilogueLegs subject Blade.Effects.Applied
                         ((headline :: [ licenceNote; "planner admission (each lane's emitter records whether its fused form carried the legs)" ] @ inlNote @ rows) |> List.map resolveNames)
-                    legPlans.[gi] <- (pId, pinfo, specs, (inlineKey |> Option.map inlineDisp)))
+                    legPlans[gi] <- (pId, pinfo, specs, (inlineKey |> Option.map inlineDisp)))
 
 let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId option) (regionParams: Set<IRId>) (body: IRExpr) : IRExpr =
     // the pass's setup, bound under its old names (one record, built once per call of the pass)
-    let { blasGateProbe = blasGateProbe; builder = builder; programFuncs = programFuncs; modul = modul;
+    let { builder = builder; modul = modul;
           enabled = enabled; own = own; funcs = funcs; facts = facts; threadsBuild = threadsBuild;
-          reorderingBuild = reorderingBuild; names = names; noteIdentityNames = noteIdentityNames; nameOf = nameOf;
-          showAtom = showAtom; isDeferredForm = isDeferredForm; deferred = deferred; capturedIds = capturedIds;
+          reorderingBuild = reorderingBuild; noteIdentityNames = noteIdentityNames; nameOf = nameOf;
+          showAtom = showAtom; deferred = deferred;
           resolveAlias = resolveAlias; classifiedDeferred = classifiedDeferred; closedDeferred = closedDeferred;
           regionClosed = regionClosed; foreignDeferred = foreignDeferred; topPayloadOf = topPayloadOf;
           isStreamed = isStreamed; ownBindingIds = ownBindingIds; moduleValues = moduleValues; mayWrite = mayWrite;
-          cellEpilogueOn = cellEpilogueOn; sfTotal = sfTotal; kernelOf = kernelOf; kernelTotal = kernelTotal;
-          builtinOp = builtinOp; licensed = licensed; plainAxis = plainAxis; axisName = axisName;
-          bareElem = bareElem; leavesOf = leavesOf; plainLeaf = plainLeaf; plainLeafWith = plainLeafWith;
+          cellEpilogueOn = cellEpilogueOn; kernelOf = kernelOf;
+          builtinOp = builtinOp; licensed = licensed;
+          leavesOf = leavesOf;
           expressionRendered = expressionRendered; topLevel = topLevel; topBarrier = topBarrier;
           schedWritesTop = schedWritesTop; isOwnCall = isOwnCall; unrollSpine = unrollSpine;
-          countFolds = countFolds; inlineJudge = inlineJudge; mint = mint } = ctx
+          countFolds = countFolds; inlineJudge = inlineJudge } = ctx
     let lifetimeProblem =
         admission {
             do! require (not (Blade.Toolchain.ompCoverageModeCell ()).Value) "OpenMP coverage renderer"
@@ -859,7 +861,7 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
     let inlineCache = System.Collections.Generic.Dictionary<int * int, Result<(IRId * IRExpr) list * IRExpr * string, string>>()
     let callNodes = System.Collections.Generic.Dictionary<int * int, IRExpr>()
     let judgeAt (i: int) (ord: int) (call: IRExpr) =
-        callNodes.[(i, ord)] <- call
+        callNodes[(i, ord)] <- call
         match inlineCache.TryGetValue((i, ord)) with
         | true, r -> r
         | _ ->
@@ -867,14 +869,14 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
                 match inlineJudge call with
                 | Ok (_, _, disp) when lifetimeProblem.IsSome ->
                     Error $"{disp} not inlined: lifetime event not honoured by {lifetimeProblem.Value}; retained inline declined"
-                | Ok _ when stmtWrites.[i] ->
+                | Ok _ when stmtWrites[i] ->
                     let disp =
                         match call with
-                        | CallOfNamed (fid, _, args, _) -> $"""{own.[fid].SourceName}({args |> List.map showAtom |> String.concat ", "})"""
+                        | CallOfNamed (fid, _, args, _) -> $"""{own[fid].SourceName}({args |> List.map showAtom |> String.concat ", "})"""
                         | _ -> "the call"
                     Error $"{disp} not inlined: its statement may write (inlining moves the call's body ahead of the whole statement, across that write)"
                 | r -> r
-            inlineCache.[(i, ord)] <- r
+            inlineCache[(i, ord)] <- r
             r
     let refusedCallFolds = System.Collections.Generic.Dictionary<int * int, int>()
     let buildUnits (keep: int * int -> bool) : SfUnit list =
@@ -890,7 +892,7 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
                     | Ok _ -> call
                     | Error _ ->
                         (match call with
-                         | CallOfNamed (fid, _, _, _) -> refusedCallFolds.[(i, ord)] <- countFolds own.[fid].Body
+                         | CallOfNamed (fid, _, _, _) -> refusedCallFolds[(i, ord)] <- countFolds (own[fid].Body)
                          | _ -> ())
                         call) v
             for (ord, lets) in here do
@@ -931,7 +933,7 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
     if found.Count + refusedFolds < 2 then body else
 
     let boundAt = System.Collections.Generic.Dictionary<IRId, int>()
-    tentative |> Array.iteri (fun ui u -> match u.Binder with Some id -> boundAt.[id] <- ui | None -> ())
+    tentative |> Array.iteri (fun ui u -> match u.Binder with Some id -> boundAt[id] <- ui | None -> ())
     let imperative =
         tentative |> Array.exists (fun u ->
             let mutable hit = false
@@ -989,13 +991,13 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
         | _ -> None
     let epilogueReserved (ui: int) (ord: int) (node: IRExpr) : bool =
         if not (cellEpilogueOn ()) || ord <> 0 then false else
-        let u = tentative.[ui]
+        let u = tentative[ui]
         match u.Binder, oneCellConsumerOf u.Value, node with
         | Some _, Some (pId, cinfo, ck), IRReduceCompute (_, k, _) when obj.ReferenceEquals(u.Value, node) ->
             (match boundAt.TryGetValue pId with
              | true, pu when pu < ui ->
                 let rec collapse (e: IRExpr) = match e with IRCompute i -> collapse i | e -> e
-                (match collapse tentative.[pu].Value, tentative.[pu].Value with
+                (match collapse (tentative[pu].Value), tentative[pu].Value with
                  | IRApplyCombinator pinfo, IRCompute _ ->
                     let rank1 =
                         match stripUnits pinfo.OutputType with
@@ -1012,12 +1014,12 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
                         | None -> false
                     let firstConsumer =
                         seq { pu + 1 .. ui - 1 }
-                        |> Seq.forall (fun i -> match oneCellConsumerOf tentative.[i].Value with Some (a, _, _) -> a <> pId | None -> true)
+                        |> Seq.forall (fun i -> match oneCellConsumerOf (tentative[i].Value) with Some (a, _, _) -> a <> pId | None -> true)
                     let captureIds = ck.Captures |> List.map _.Id |> Set.ofList
                     let betweenOk =
                         seq { pu + 1 .. ui - 1 }
                         |> Seq.forall (fun i ->
-                            let t = tentative.[i]
+                            let t = tentative[i]
                             let r = collectVarRefsIR t.Value
                             (match t.Binder with Some b -> not (captureIds.Contains b) | None -> true)
                             && not (Set.contains pId r)
@@ -1076,7 +1078,7 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
                       else
                           let valueOf =
                               match boundAt.TryGetValue x with
-                              | true, ui -> Some tentative.[ui].Value
+                              | true, ui -> Some (tentative[ui].Value)
                               | _ -> Map.tryFind x moduleValues
                           match valueOf with
                           | Some v ->
@@ -1088,7 +1090,7 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
                                   | _ -> false
                               structural v
                           | None -> foreignDeferred x
-                  memo.[x] <- r
+                  memo[x] <- r
                   r
               (boundAt.ContainsKey id || ownBindingIds.Contains id) && reachesForeign 64 id
         admission {
@@ -1117,9 +1119,9 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
         let b =
             mapIRExpr (fun e ->
                 match e with
-                | IRVar (id, t) when Map.containsKey id subst -> IRVar (subst.[id], t)
+                | IRVar (id, t) when Map.containsKey id subst -> IRVar (subst[id], t)
                 | _ -> floatBitsLit e) f.Body
-        IRTuple [ b; IRLit (IRLitString $"{f.IsOmpParallel}|{f.IsCommutative}|{f.IsRepro}|%A{f.CommGroups}") ]
+        IRTuple [ b; IRLit (IRLitString $"{f.IsOmpParallel}|{f.IsCommutative}|{f.IsRepro}|{Blade.StableKey.text f.CommGroups}") ]
     let canon (e: IRExpr) : IRExpr =
         mapIRExpr (fun n ->
             match n with
@@ -1161,7 +1163,7 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
         let p = first.Unit
         let availableAt (m: SfMember) =
             m.FreeVars |> Set.forall (fun v -> match boundAt.TryGetValue v with | true, b -> b < p | _ -> true)
-        let crossesWrite (m: SfMember) = seq { p .. m.Unit } |> Seq.exists (fun i -> unitWrites.[i])
+        let crossesWrite (m: SfMember) = seq { p .. m.Unit } |> Seq.exists (fun i -> unitWrites[i])
         let ok (m: SfMember) =
             m.Extent = first.Extent && availableAt m && not (crossesWrite m)
         for m in remaining.Tail do
@@ -1202,14 +1204,14 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
                     // join would be dissolved and re-minted identically (no sharing gained)
                     if part.Length >= 2 then
                         groups.Add part
-                        splitNote.[part] <-
+                        splitNote[part] <-
                             $"split by reorder licence (G107): the {label} legs share this traversal; the {otherLabel} legs ({showAll other}) are judged as their own group -- one traversal has one order, so a mixed join would serialize the licensed legs (BLADE_SIBLING_FOLDS=strict joins every leg in one strict traversal instead)"
                     else
                         for m in part do
                             rejected.Add $"{m.Desc}: the only {label} leg beside {otherLabel} siblings ({showAll other}); split by reorder licence (G107), it keeps its own pass"
             elif mixed && licenceArm = "strict" && take |> List.forall uniform then
                 groups.Add take
-                splitNote.[take] <- "BLADE_SIBLING_FOLDS=strict: every leg in ONE strict traversal (each its own ascending chain from its own seed; the licensed legs give up their lane / simd form for the shared pass)"
+                splitNote[take] <- "BLADE_SIBLING_FOLDS=strict: every leg in ONE strict traversal (each its own ascending chain from its own seed; the licensed legs give up their lane / simd form for the shared pass)"
             else groups.Add take
         remaining <- rest
 
@@ -1300,7 +1302,7 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
         @ inl @ seedLines @ [ $"per-leg licences kept: {lic}" ]
 
     let resolveNames (s: string) =
-        System.Text.RegularExpressions.Regex.Replace(s, "\u0002(-?[0-9]+)\u0003", fun m -> nameOf (int m.Groups.[1].Value))
+        System.Text.RegularExpressions.Regex.Replace(s, "\u0002(-?[0-9]+)\u0003", fun m -> nameOf (int (m.Groups[1].Value)))
     let record (outcome: Blade.Effects.DecisionOutcome) (ev: string list) =
         let outcome =
             match outcome with
@@ -1410,8 +1412,8 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
         if not pools.IsEmpty then
             let sid = builder.FreshId()
             let call = resolveNames (inlineDisp key)
-            starts.[us.Head.Key] <- (sid, call)
-            ends.[(List.last us).Key] <- (sid, pools, call)
+            starts[us.Head.Key] <- (sid, call)
+            ends[(List.last us).Key] <- (sid, pools, call)
             if legInlines.ContainsKey key then
                 match pools.Head with
                 | IRVar (start, _) ->
@@ -1456,23 +1458,23 @@ let private sfProcessRegion (ctx: SfContext) (subject: string) (origin: IRId opt
         let lets =
             (jId, rc) :: (List.mapi (fun i pid -> (pid, IRTupleProj (IRVar (jId, jTy), i, false))) pIds)
         let earliest = (g |> List.minBy (fun m -> (m.Unit, m.Ordinal))).UnitKey
-        inserts.[earliest] <- (match inserts.TryGetValue earliest with | true, l -> l | _ -> []) @ lets
+        inserts[earliest] <- (match inserts.TryGetValue earliest with | true, l -> l | _ -> []) @ lets
         List.iter2 (fun (m: SfMember) (ix: int list) ->
             match m.Join with
             | Some jid ->
                 dropUnits.Add m.UnitKey |> ignore
-                projOf.[jid] <- (ix |> List.map (fun i -> pIds.[i]), ix |> List.map (fun i -> pTys.[i]))
+                projOf[jid] <- (ix |> List.map (fun i -> pIds[i]), ix |> List.map (fun i -> pTys[i]))
             | None ->
                 let i = ix.Head
-                replace.[(m.UnitKey, m.Ordinal)] <- IRVar (pIds.[i], pTys.[i])) g idx
+                replace[(m.UnitKey, m.Ordinal)] <- IRVar (pIds[i], pTys[i])) g idx
     let fixProj (e: IRExpr) =
         if projOf.Count = 0 then e
         else
             mapIRExpr (fun n ->
                 match n with
                 | ProjOfNamed (jid, _, k, _) when projOf.ContainsKey jid ->
-                    let (ps, ts) = projOf.[jid]
-                    if k < ps.Length then IRVar (ps.[k], ts.[k]) else n
+                    let (ps, ts) = projOf[jid]
+                    if k < ps.Length then IRVar (ps[k], ts[k]) else n
                 | _ -> n) e
     let out = ResizeArray<IRId option * IRExpr>()
     for u in finalUnits do
@@ -1513,16 +1515,16 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
     // map's array identities carry.
     let names = System.Collections.Generic.Dictionary<IRId, string>()
     for KeyValue (_, f) in funcs do
-        for p in f.Params do names.[p.VarId] <- p.Name
-    for b in modul.Bindings do names.[b.Id] <- b.Name
+        for p in f.Params do names[p.VarId] <- p.Name
+    for b in modul.Bindings do names[b.Id] <- b.Name
     let noteIdentityNames (e: IRExpr) =
         iterIRExpr (fun n ->
             match n with
             | IRApplyCombinator info when info.Arrays.Length = info.Identities.Length ->
                 List.iter2 (fun a ident ->
                     match a, ident with
-                    | IRVar (id, _), AIDVariable nm when not (nm.StartsWith "__") && not (names.ContainsKey id) -> names.[id] <- nm
-                    | IRVar (id, _), AIDAlias (_, nm) when not (nm.StartsWith "__") && not (names.ContainsKey id) -> names.[id] <- nm
+                    | IRVar (id, _), AIDVariable nm when not (nm.StartsWith "__") && not (names.ContainsKey id) -> names[id] <- nm
+                    | IRVar (id, _), AIDAlias (_, nm) when not (nm.StartsWith "__") && not (names.ContainsKey id) -> names[id] <- nm
                     | _ -> ()) info.Arrays info.Identities
             | _ -> ()) e
     let nameOf (id: IRId) = match names.TryGetValue id with | true, n -> n | _ -> $"__v{id}"
@@ -1551,13 +1553,13 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
             match n with
             | IRLet (id, v, _) when isDeferredForm v ->
                 deferred.Add id |> ignore
-                deferredValue.[id] <- v
+                deferredValue[id] <- v
             | _ -> ()) e
     for f in modul.Functions do noteDeferred f.Body
     for b in modul.Bindings do
         if isDeferredForm b.Value then
             deferred.Add b.Id |> ignore
-            deferredValue.[b.Id] <- b.Value
+            deferredValue[b.Id] <- b.Value
         noteDeferred b.Value
     let capturedIds =
         funcs |> Map.fold (fun acc _ f -> f.Captures |> List.fold (fun a c -> Set.add c.Id a) acc) Set.empty
@@ -1567,12 +1569,12 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
     let noteAliases (e: IRExpr) =
         iterIRExpr (fun n ->
             match n with
-            | IRLet (id, IRVar (y, _), _) when not (Map.containsKey y funcs) -> aliasOf.[id] <- y
+            | IRLet (id, IRVar (y, _), _) when not (Map.containsKey y funcs) -> aliasOf[id] <- y
             | _ -> ()) e
     for f in modul.Functions do noteAliases f.Body
     for b in modul.Bindings do
         (match b.Value with
-         | IRVar (y, _) when not (Map.containsKey y funcs) -> aliasOf.[b.Id] <- y
+         | IRVar (y, _) when not (Map.containsKey y funcs) -> aliasOf[b.Id] <- y
          | _ -> ())
         noteAliases b.Value
     let rec resolveAlias (fuel: int) (id: IRId) =
@@ -1638,7 +1640,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
         | true, r -> r
         | _ ->
             let r = writesIn Set.empty e
-            writeMemo.[e] <- r
+            writeMemo[e] <- r
             r
     // Mirror of the rank-1 producer-epilogue switch (BLADE_CELL_EPILOGUE,
     // the cell-epilogue item's gate): unset/anything else = on, 0/off/false
@@ -1730,6 +1732,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
         match t with
         | IRTScalar ((ETFloat64 | ETFloat32 | ETInt64 | ETInt32) as et) -> Some et
         | _ -> None
+    // WALKER: spine -- splits an IRFusion tree into its leaves; default [x] = "one leaf", safe because sfAdmit and foldTotal accept only IRApplyCombinator plain leaves and decline any other leaf
     let rec leavesOf (e: IRExpr) =
         match e with
         | IRFusion (l, r) -> leavesOf l @ leavesOf r
@@ -1768,7 +1771,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
         | ReduceOfNamed (aid, ArrayElem at, k, init) when not (isStreamed aid) ->
             (match plainAxis at, kernelOf k with
              | Some (n, _), Some c ->
-                kernelTotal c 2 && (match init with Some s -> sfTotal Set.empty s | None -> n >= 1)
+                kernelTotal c 2 && (match init with Some s -> sfTotal Set.empty s | None -> n >= 1L)
              | _ -> false)
         | IRReduceCompute (comp, k, s) ->
             let leaves = leavesOf comp
@@ -1816,6 +1819,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
              | Some c -> not (c.Name.StartsWith "__lambda_")
              | None -> false)
         | _ -> false
+    // WALKER: spine -- splits a let spine into (lets, final); default ([], e) = "end of the spine", safe because sfProcessRegion adds the final value as a statement and inlineJudge judges it with inlineValueOk
     let rec unrollSpine (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
         match e with
         | IRLet (id, v, b) ->
@@ -1841,7 +1845,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
     let inlineJudge (call: IRExpr) : Result<(IRId * IRExpr) list * IRExpr * string, string> =
         match call with
         | CallOfNamed (fid, _, args, retTy) ->
-            let c = own.[fid]
+            let c = own[fid]
             let disp = $"""{c.SourceName}({args |> List.map showAtom |> String.concat ", "})"""
             // the callee body's shape: no capturing lambda, pack form or assignment
             let shapeOk () =
@@ -1881,7 +1885,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
                 let body'' =
                     mapIRExpr (fun n ->
                         match n with
-                        | IRVar (id, _) when Map.containsKey id subst -> subst.[id]
+                        | IRVar (id, _) when Map.containsKey id subst -> subst[id]
                         | _ -> n) body'
                 let (lets, r) = unrollSpine body''
                 let lets, atom =
@@ -1999,7 +2003,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
                 // (nor one a binding EXTENDS with `_`: the emitter names the
                 // join legs `<carrier>_0`, `<carrier>_1`, ...)
                 let carrierName (id: IRId) =
-                    let clashes (n: string) = occupied.Contains n || occupied |> Seq.exists (fun o -> not (isNull o) && o.StartsWith (n + "_"))
+                    let clashes (n: string) = occupied.Contains n || occupied |> Seq.exists (fun o -> o.StartsWith (n + "_"))
                     let rec pick (k: int) =
                         let n = if k = 0 then $"__sfj{id}" else $"__sfj{id}r{k}"
                         if clashes n then pick (k + 1) else n
@@ -2010,7 +2014,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
                     lets |> List.map (fun (id, v) ->
                         match Map.tryFind id byId with
                         | Some b ->
-                            for n in pendingNew do topOrigins.[n] <- b.Id
+                            for n in pendingNew do topOrigins[n] <- b.Id
                             pendingNew.Clear()
                             if opaque b then b else { b with Value = v }
                         | None ->

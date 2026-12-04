@@ -1373,11 +1373,11 @@ let engineVerdict (certs: Map<string, CertSig>) (statics: StaticEnv) (fd: Functi
 /// `TypeCheck.typeCheck` (string twins into the warning list) and
 /// `Ide.ideCheck` (structured, `warning[BL4011]`).
 module CertSuggestions =
-    let private slot = new System.Threading.AsyncLocal<(string * Span) list>()
+    let private slot = new System.Threading.AsyncLocal<(string * Span) list | null>()
     let reset () = slot.Value <- []
-    let add (msg: string) (span: Span) = slot.Value <- (msg, span) :: slot.Value
+    let add (msg: string) (span: Span) = slot.Value <- (msg, span) :: (match slot.Value with null -> [] | v -> v)
     let get () : (string * Span) list =
-        match box slot.Value with null -> [] | _ -> List.rev slot.Value
+        match slot.Value with null -> [] | v -> List.rev v
 
 /// The STRUCTURED twin of the suggestion strings, as data. `Discipline` is
 /// "equiv" | "galilean"; `Group` is the group name for equiv and the
@@ -1392,11 +1392,11 @@ type CertFact = {
 }
 
 module CertFacts =
-    let private slot = new System.Threading.AsyncLocal<(CertFact * Span) list>()
+    let private slot = new System.Threading.AsyncLocal<(CertFact * Span) list | null>()
     let reset () = slot.Value <- []
-    let add (f: CertFact) (span: Span) = slot.Value <- (f, span) :: slot.Value
+    let add (f: CertFact) (span: Span) = slot.Value <- (f, span) :: (match slot.Value with null -> [] | v -> v)
     let get () : (CertFact * Span) list =
-        match box slot.Value with null -> [] | _ -> List.rev slot.Value
+        match slot.Value with null -> [] | v -> List.rev v
 
 /// Which index families a signature annotation MENTIONS -- the syntactic
 /// gate that picks the candidate groups. Deliberately a mirror of

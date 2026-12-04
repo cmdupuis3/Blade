@@ -65,7 +65,7 @@ let inferElemTypeStrict (ctx: CodeGenContext) (ind: string) (expr: IRExpr) (opNa
     | ArrayElem arr -> (arr.ElemType, [])
     | IRTScalar _ as t -> (t, [])
     | t ->
-        let msg = sprintf "%s: could not determine element type from expression (got %A) -- likely a typechecker or IR bug" opName t
+        let msg = sprintf "%s: could not determine element type from expression (got %s) -- likely a typechecker or IR bug" opName (Blade.IRPrint.ppIRType t)
         let errLines = codegenError ctx ind msg
         // Sentinel: the #error makes the C++ refuse to compile, so the
         // Float64 we return is never actually exercised in valid output.
@@ -113,7 +113,7 @@ let inferInlineElemTypeStr (opName: string) (form: IRExpr) : string =
     | t ->
         let cell = exprWarningsCell ()
         cell.Value <- cell.Value @
-            [sprintf "%s: could not determine element type from inline form (got %A) -- likely a typechecker or IR bug" opName t]
+            [sprintf "%s: could not determine element type from inline form (got %s) -- likely a typechecker or IR bug" opName (Blade.IRPrint.ppIRType t)]
         "BLADE_UNRESOLVED_INLINE_ELEM_TYPE"
 
 
@@ -167,7 +167,7 @@ let renderMath2 (name: string) (lStr: string) (rStr: string) : string =
 let unaryOpToCpp = function
     | IRNeg -> "-"
     | IRNot -> "!"
-    | IRConj -> "std::conj"   // function-call form; exprToCppCore/exprToCppSimple
+    | IRConj -> "std::conj"   // function-call form; exprToCppCore
                               // special-case IRConj for the complex-vs-real
                               // decision (real conj is the identity)
     // std::real/std::imag/std::arg are <complex> free functions with C++11
@@ -315,7 +315,7 @@ let withI64SplitScope (on: bool) (f: unit -> 'a) : 'a =
 /// dialect: complex operands use thrust:: (thrust has no free real()/imag(), so
 /// those emit __host__ __device__ member accessors instead); real operands emit
 /// math intrinsics UNQUALIFIED (`exp(x)`) since CUDA's device overloads live in
-/// the global namespace. Shared by exprToCppCore and exprToCppSimple.
+/// the global namespace. Used by exprToCppCore.
 let renderUnaryOpTyped (op: IRUnaryOp) (operandTy: IRType) (inner: string) : string =
     if inCudaDeviceDialect () then
         if isComplexType operandTy then
@@ -588,42 +588,6 @@ let escapeStringLit (s: string) : string =
         | _ -> sb.Append(c) |> ignore
     sb.Append('"') |> ignore
     sb.ToString()
-
-/// Simplified exprToCpp that doesn't recurse into complex IR nodes
-/// Used for kernel bodies in inline generation
-let rec exprToCppSimple (names: Map<IRId, string>) (expr: IRExpr) : string =
-    match expr with
-    | IRLit (IRLitInt n) -> int64LiteralToCpp n
-    | IRLit (IRLitFloat f) -> floatToCppLiteral f
-    | IRLit (IRLitFloat32 f) -> float32ToCppLiteral f
-    | IRLit (IRLitBool b) -> if b then "true" else "false"
-    | IRLit (IRLitString s) -> $"std::string({(escapeStringLit s)})"
-    | IRLit IRLitUnit -> "((void)0)"
-    | IRVar (id, _) -> Map.tryFind id names |> Option.defaultValue ((localVarName id))
-    | IRParam (name, _, _) -> Blade.Types.TypeOrigins.cppName name
-    | IRBinOp (_, op, l, r, loc) ->
-        let (la, ra) = int32AdaptedLiterals inferExprType l r
-        let lStr = match l with IRLit (IRLitInt n) when la -> int32LiteralToCpp n | _ -> exprToCppSimple names l
-        let rStr = match r with IRLit (IRLitInt n) when ra -> int32LiteralToCpp n | _ -> exprToCppSimple names r
-        match renderContractBinOp op l r lStr rStr inferExprType loc, op with
-        | Some s, _ -> s
-        | None, IRCaret -> $"pow({lStr}, {rStr})"
-        | None, IRMath2 name -> renderMath2 name lStr rStr
-        | None, _ -> emitBinOpWithComplexCoercion op l r lStr rStr inferExprType binOpToCpp
-    | IRFma (a, b, c) ->
-        $"std::fma({(exprToCppSimple names a)}, {(exprToCppSimple names b)}, {(exprToCppSimple names c)})"
-    | IRRandAt (kind, args, weights) ->
-        renderRandAt kind (args |> List.map (exprToCppSimple names))
-                     (weights |> Option.map (fun (w, n) -> (exprToCppSimple names w, n)))
-    | IRUnaryOp (IRConj, e) ->
-        let inner = exprToCppSimple names e
-        if isComplexType (inferExprType e) then $"""{(complexFnName "conj")}({inner})"""
-        else inner
-    | IRUnaryOp (op, e) -> renderUnaryOpTyped op (inferExprType e) (exprToCppSimple names e)
-    | IRGuard (cond, body) ->
-        let zero = if scalarElemOf (inferExprType body) = Some ETFloat32 then "0.0f" else "0.0"
-        $"({(exprToCppSimple names cond)} ? {(exprToCppSimple names body)} : {zero})"
-    | other -> $"BLADE_UNSUPPORTED_EXPR_{(other.GetType().Name.ToUpper())}"
 
 /// Convert IRLit to C++ literal string
 let litToCpp (lit: IRLit) : string =
@@ -964,7 +928,7 @@ let computeGroupedCaptureFacts (modul: IRModule) : Map<IRId, IRId> =
         match strip v with
         | IRGroupBy (_, gkE) ->
             (match strip gkE with
-             | IRVar (gkId, _) -> acc.[id] <- gkId
+             | IRVar (gkId, _) -> acc[id] <- gkId
              | _ -> ())
         | _ -> ()
     let walkBody (b: IRExpr) =
@@ -994,13 +958,13 @@ let computeGroupedCaptureFacts (modul: IRModule) : Map<IRId, IRId> =
                  | [ IRVar (src, _) ], ArrayElem oa
                      when acc.ContainsKey src
                           && oa.IndexTypes |> List.exists (fun ix -> ix.IxKind = IxKGroupMember) ->
-                     acc.[id] <- acc.[src]
+                     acc[id] <- acc[src]
                      changed.Value <- true
                  | _ -> ())
             | IRVar (src, ArrayElem at)
                 when acc.ContainsKey src
                      && at.IndexTypes |> List.exists (fun ix -> ix.IxKind = IxKGroupMember) ->
-                acc.[id] <- acc.[src]
+                acc[id] <- acc[src]
                 changed.Value <- true
             | _ -> ()
     while changed.Value do
@@ -1051,7 +1015,7 @@ let computeExtentsOnlyGroupBys (modul: IRModule) : Set<IRId> =
     let kernelExtentsOnly (kernel: IRExpr) : bool =
         match resolveCallable kernel with
         | Some c when c.Params.Length = 1 ->
-            let pid = c.Params.[0].VarId
+            let pid = c.Params[0].VarId
             let mutable total = 0
             let mutable underExtent = 0
             iterIRExpr (fun e ->
@@ -1084,7 +1048,7 @@ let computeExtentsOnlyGroupBys (modul: IRModule) : Set<IRId> =
         match e with
         | IRApplyCombinator info ->
             (match soleGroupedOperand info with
-             | Some gid when kernelExtentsOnly info.Kernel -> scan info.Kernel
+             | Some _ when kernelExtentsOnly info.Kernel -> scan info.Kernel
              | _ -> (match e with ExprShape (cs, _) -> cs |> List.iter scan))
         | IRVar (i, _) when groupByIds.Contains i -> bad.Add i |> ignore
         | ExprShape (cs, _) -> cs |> List.iter scan
@@ -1190,11 +1154,14 @@ let computeReboundVarIds (modul: IRModule) : Set<IRId> =
     // passes an array subscript (the store lands in shared cells). The type
     // checker's twin (TypeCheckValidate.collectMutCaptureEscapes, storeRoot)
     // must judge at least these bindings rebound: it refuses the escapes that
-    // this `[&]` cannot survive.
+    // this `[&]` cannot survive. A tuple member is stored in its tuple, so a
+    // store through `t[0].x` rebinds `t`, as the twin's TExprTupleIndex arm says.
+    // WALKER: spine -- follows an assignment target's chain (field, tuple projection, non-array subscript) to the binding it rebinds; default None = "rebinds no captured binding": the store lands in array cells a copied wrapper shares, or the root is an IRParam (no closure captures it by id), or the target is one renderAssignExpr refuses (LVOther), so a by-value capture never misses a write
     let rec storeRoot (e: IRExpr) =
         match e with
         | IRVar (id, _) -> Some id
         | IRFieldAccess (b, _) -> storeRoot b
+        | IRTupleProj (b, _, _) -> storeRoot b
         | IRIndex (b, _, _) ->
             (match inferExprType b with
              | ArrayElem _ -> None
@@ -1327,6 +1294,7 @@ let kernelBodyIsExpressionShaped (body: IRExpr) : bool = Blade.IRLift.kernelBody
 /// return arm would have to find a destination for. Consumed by
 /// `genFuncBodyScoped`'s return dispatch (stage S4) to refuse that shape with an
 /// accurate message instead of letting each arm reach an unrelated sentinel.
+// WALKER: spine -- follows the return spine (if / match arms, let tails); default isNonExpressionNode leaf = "this leaf's own verdict", safe because genFuncBodyScoped only uses true to refuse early with an accurate message, false keeps the general return path
 let rec internal branchingReturnMaterializes (e: IRExpr) : bool =
     match e with
     | IRIf (_, t, f) -> branchingReturnMaterializes t || branchingReturnMaterializes f
@@ -1378,6 +1346,7 @@ let routeKernelBodyThroughCall (info: ApplyInfo) (cg: LoopNestCodeGen) : LoopNes
 /// fold constants. None means something can't be reduced statically (free
 /// variables, IRParam, non-arithmetic ops); used to produce the `_lens` table
 /// for DepIdx literals, where None currently errors out (no runtime eval yet).
+// WALKER: evaluator -- statically evaluates a DepIdx inner-extent formula (int literal, the outer var, + - * / %, negation); default None = "not static", safe because the _lens table builder then refuses the literal
 let rec evalDepIdxExtent (outerId: IRId) (i: int) (expr: IRExpr) : int option =
     match expr with
     | IRLit (IRLitInt n) -> Some (int n)
@@ -1673,6 +1642,7 @@ let foldKernelBuiltinOp (callable: IRCallable) : IRBinOp option =
 /// part's IR type). None when the root is not such a binding, or a step does
 /// not fit the type (the ordinary render then reports it).
 let flatTupleProjection (e: IRExpr) : (IRExpr * int * IRType) option =
+    // WALKER: spine -- peels an IRTupleProj chain to its root; default (root, steps) = "the root", safe because flatTupleProjection answers Some only for an IRVar root in flatTupleIdsCell and otherwise the ordinary tuple-projection render runs
     let rec peel (x: IRExpr) (steps: (int * bool) list) =
         match x with
         | IRTupleProj (inner, i, fl) -> peel inner ((i, fl) :: steps)
@@ -1686,10 +1656,10 @@ let flatTupleProjection (e: IRExpr) : (IRExpr * int * IRType) option =
                 match stripUnits ty with
                 | IRTTuple ts when not isFlat && i >= 0 && i < ts.Length ->
                     let before = ts |> List.take i |> List.sumBy (fun t -> (IR.flattenTupleLeaves t).Length)
-                    Some (ts.[i], off + before)
+                    Some (ts[i], off + before)
                 | IRTTuple _ as tt when isFlat ->
                     let leaves = IR.flattenTupleLeaves tt
-                    if i >= 0 && i < leaves.Length then Some (leaves.[i], off + i) else None
+                    if i >= 0 && i < leaves.Length then Some (leaves[i], off + i) else None
                 | _ -> None
         steps |> List.fold step (Some (rootTy, 0))
         |> Option.map (fun (ty, off) -> (root, off, ty))
@@ -1719,9 +1689,9 @@ let programLetValuesCell () : Map<IRId, IRExpr> ref = (emission ()).Facts.Progra
 
 let computeProgramLetValues (modul: IRModule) : Map<IRId, IRExpr> =
     let acc = System.Collections.Generic.Dictionary<IRId, IRExpr>()
-    let note (e: IRExpr) = iterIRExpr (fun n -> match n with IRLet (id, v, _) -> acc.[id] <- v | _ -> ()) e
+    let note (e: IRExpr) = iterIRExpr (fun n -> match n with IRLet (id, v, _) -> acc[id] <- v | _ -> ()) e
     for b in modul.Bindings do
-        acc.[b.Id] <- b.Value
+        acc[b.Id] <- b.Value
         note b.Value
     for f in modul.Functions do note f.Body
     acc |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq
@@ -2502,7 +2472,7 @@ let foldVecStreams (k: FoldVecKind) : int =
 /// run both FMA units, which needs 8 chains. 8 is never worse than 4 at any
 /// shape measured (bench/notes/gap-register.md, G26 entry), so 8 is the
 /// default everywhere; `BLADE_FOLD_LANES=4|8` forces either for A/B.
-let foldVecLanes (k: FoldVecKind) : int =
+let foldVecLanes (_k: FoldVecKind) : int =
     match foldLanesMode () with
     | FoldLanesFixed n -> n
     | _ -> 8

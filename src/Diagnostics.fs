@@ -198,8 +198,8 @@ let buildOutputNote (span: Span) : string option =
 // its own). Per async flow, like Effects.Decisions.
 
 module EmitterWarnings =
-    let private cell = System.Threading.AsyncLocal<(string * Diagnostic) list>()
-    let private get () = match box cell.Value with null -> [] | _ -> cell.Value
+    let private cell = System.Threading.AsyncLocal<(string * Diagnostic) list | null>()
+    let private get () = match cell.Value with null -> [] | v -> v
     /// Start a fresh channel (each lane's whole-program entry).
     let reset () = cell.Value <- []
     /// Raise `d` once for `key`.
@@ -777,7 +777,9 @@ module Codes =
     /// byte, because the load site's BL2008 re-reads it as its detail).
     let environmentFailure (f: EnvironmentFailureRecord) : Diagnostic =
         mkError "BL2011" (phaseOfCode "BL2011") f.Span f.Message
-        |> withNote $"the program names {describeResource f.Resource}, which is outside the compiler: check it on disk"
+        |> withNote (match f.Resource with
+                     | ResourceSetting _ -> $"{describeResource f.Resource} comes from outside the compiler (the environment or blade.toolchain.json): check its value"
+                     | _ -> $"the program names {describeResource f.Resource}, which is outside the compiler: check it on disk")
 
 // Rendering.
 

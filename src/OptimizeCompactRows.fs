@@ -8,6 +8,7 @@ open Blade.IR
 open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
+open Blade.OptimizePlans
 open Blade.OptimizeStorage
 
 // --- Compact row classes: the orbit fold's class sums behind each row (B3) --
@@ -39,44 +40,15 @@ open Blade.OptimizeStorage
 // same inputs the consumer's orbit dispatch uses); a lane that cannot place
 // the epilogue publishes nothing and the consumer keeps the orbit pass.
 
-/// One scheduled compact producer / orbit-fold consumer pair.
-type CompactRowPlan = {
-    ProducerId: IRId
-    ProducerName: string
-    ConsumerId: IRId
-    ConsumerName: string
-    /// The consumer's `IRReduceCompute (comp, kernel, seed)` -- the input the
-    /// emitters hand OrbitFold.recognise at the producer.
-    ConsumerComp: IRExpr
-    ConsumerKernel: IRExpr
-    ConsumerSeed: IRExpr
-    /// The bindings that DOMINATE the producer (bound before it in its own
-    /// chain, the enclosing function's parameters, the module bindings ahead
-    /// of the enclosing top-level binding). The epilogue evaluates the cell
-    /// body at the producer, so every free variable of that body must be one
-    /// of these (`CompactRowTable.bodyDominated`, checked at emission).
-    DominatingIds: Set<IRId>
-    /// The C++ lane's handshake: the per-row class arrays' names (accumulator
-    /// order), written when the nest placed the epilogue; read by the consumer.
-    EmittedCpp: string list option ref
-    /// The LLVM lane's twin: the class pools' pointer registers.
-    EmittedLlvm: string list option ref
-    /// Set by the C++ producer side when it recorded its own decline, so the
-    /// consumer does not add a second, vaguer one.
-    DeclinedCpp: bool ref
-}
-
+/// A table of the compilation's `OptimizerPlans` (OptimizePlans.fs).
 module CompactRowTable =
-    open System.Threading
-    type State = { ByProducer: Map<IRId, CompactRowPlan>; ByConsumer: Map<IRId, CompactRowPlan> }
-    let private empty = { ByProducer = Map.empty; ByConsumer = Map.empty }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> empty | _ -> cell.Value
-    let reset () = cell.Value <- empty
+    type State = CompactRowTableState
+    let private get () = (plans ()).CompactRows
+    let private put (s: State) = updatePlans (fun p -> { p with CompactRows = s })
     let record (p: CompactRowPlan) =
         let s = get ()
-        cell.Value <- { ByProducer = Map.add p.ProducerId p s.ByProducer
-                        ByConsumer = Map.add p.ConsumerId p s.ByConsumer }
+        put { ByProducer = Map.add p.ProducerId p s.ByProducer
+              ByConsumer = Map.add p.ConsumerId p s.ByConsumer }
     let tryProducer (id: IRId) : CompactRowPlan option = Map.tryFind id (get ()).ByProducer
     let tryConsumer (id: IRId) : CompactRowPlan option = Map.tryFind id (get ()).ByConsumer
 
@@ -114,11 +86,11 @@ module CompactRowTable =
             | _ -> ()) body
         used |> Seq.forall (fun id -> id = readVarId || binders.Contains id || plan.DominatingIds.Contains id)
 
-/// Plan the compact row-class schedule: function-body let chains, the
-/// top-level binding sequence, and the let chain nested inside a top-level
-/// binding's value (pairkernel's `let (checksum, ..) = { let kmat ..; let ss .. }`).
-/// Records into `CompactRowTable` and the decision collector
-/// (`compact-row-classes`, its declines; the emitter records the outcome).
+// Plan the compact row-class schedule: function-body let chains, the
+// top-level binding sequence, and the let chain nested inside a top-level
+// binding's value (pairkernel's `let (checksum, ..) = { let kmat ..; let ss .. }`).
+// Records into `CompactRowTable` and the decision collector
+// (`compact-row-classes`, its declines; the emitter records the outcome).
 // ---- the compact-row admission, the named checks (cleanup K9) ----------------
 // The interval's first two checks are the hot-row plan's
 // (Blade.OptimizeHotRow.hrNotLifetimeBoundary, hrNotReadingProducer).
@@ -170,7 +142,7 @@ let planCompactRowClasses (programFuncs: IRCallable list) (modul: IRModule) : un
     let planChain (outer: Set<IRId>) (items: (IRId * string * IRExpr) list) =
         let arr = List.toArray items
         for pi in 0 .. arr.Length - 1 do
-            let (pId, pName, pVal) = arr.[pi]
+            let (pId, pName, pVal) = arr[pi]
             match pVal with
             | IRCompute (IRApplyCombinator pinfo) ->
                 match compactRank2 pinfo with
@@ -178,7 +150,7 @@ let planCompactRowClasses (programFuncs: IRCallable list) (modul: IRModule) : un
                 | Some (_, hasReynolds) ->
                     let consumer =
                         [ pi + 1 .. arr.Length - 1 ] |> List.tryPick (fun ci ->
-                            let (cId, cName, cVal) = arr.[ci]
+                            let (cId, cName, cVal) = arr[ci]
                             match cVal with
                             | IRReduceCompute ((IRApplyCombinator oinfo as comp), k, seed) ->
                                 (match oinfo.Arrays, resolveCallableIn funcs oinfo.Kernel with
@@ -192,7 +164,7 @@ let planCompactRowClasses (programFuncs: IRCallable list) (modul: IRModule) : un
                     | Some (ci, cId, cName, comp, k, seed) ->
                         let what = $"orbit fold of `{pName}`"
                         let declined (why: string) = decide cName (Blade.Effects.Declined why) [ what ]
-                        let between = [ pi + 1 .. ci - 1 ] |> List.map (fun i -> arr.[i])
+                        let between = [ pi + 1 .. ci - 1 ] |> List.map (fun i -> arr[i])
                         let offending =
                             between |> List.tryPick (fun (iId, iName, iVal0) ->
                                 // the statement's complete payload (W1-4 review finding 7)
@@ -202,7 +174,7 @@ let planCompactRowClasses (programFuncs: IRCallable list) (modul: IRModule) : un
                                     do! Blade.OptimizeHotRow.hrNotReadingProducer (readsTransitively pId iVal) iName pName
                                     do! crNoWriteBetween ((facts iVal).MayWrite || writes iVal || providerEffect iId) iName }
                                 |> declineOf)
-                        let (_, _, cVal) = arr.[ci]
+                        let (_, _, cVal) = arr[ci]
                         match admission {
                                   do! require (not hasReynolds) "a Reynolds kernel (v1 schedules the plain compact nest only)"
                                   // The consumer's OWN evaluation (its outer seed, the
@@ -230,9 +202,10 @@ let planCompactRowClasses (programFuncs: IRCallable list) (modul: IRModule) : un
                                     { ProducerId = pId; ProducerName = pName
                                       ConsumerId = cId; ConsumerName = cName
                                       ConsumerComp = comp; ConsumerKernel = k; ConsumerSeed = seed
-                                      DominatingIds = Set.union outer (set [ for i in 0 .. pi - 1 -> (let (id, _, _) = arr.[i] in id) ])
+                                      DominatingIds = Set.union outer (set [ for i in 0 .. pi - 1 -> (let (id, _, _) = arr[i] in id) ])
                                       EmittedCpp = ref None; EmittedLlvm = ref None; DeclinedCpp = ref false }
             | _ -> ()
+    // WALKER: spine -- a let chain's statements; default [] = "end of chain", safe because planChain pairs a producer only with a later let of the same chain and audits every let between them
     let rec chain (e: IRExpr) : (IRId * string * IRExpr) list =
         match e with
         | IRLet (id, v, body) -> (id, $"__v{id}", v) :: chain body

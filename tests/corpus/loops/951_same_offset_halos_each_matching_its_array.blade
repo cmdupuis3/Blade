@@ -1,0 +1,18 @@
+// TEST: Two Same-Offset Halos Of Different Extents, Each Matching Its Array
+// ============================================================================
+// K10 finding F9 (ledger G351): the halo-extent agreement (BL3016) judged a
+// window read by its TAG, and a tag names the inner index and the offsets,
+// not the extent: two anonymous halos with the same offsets and different
+// extents shared one tag, the check dropped it (fail-open), and neither read
+// was compared with the array it windows over. A read whose tag is so
+// ambiguous is now judged by its window PARAMETER, against that parameter's
+// own slot (the kernel takes one window per slot).
+// Each halo here matches the array it windows over, so the program is
+// accepted as before: r(i, j) = A(i + 1) + C(j + 1), a 3 x 7 table.
+// ============================================================================
+let A: Array<Float64 like Idx<5>> = [1.0, 2.0, 3.0, 4.0, 5.0]
+let C: Array<Float64 like Idx<9>> = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0]
+let r = method_for(halo<Idx<5>, [-1, 0, 1]>, halo<Idx<9>, [-1, 0, 1]>) <@> lambda(w, v) -> A(w(1)) + C(v(1)) |> compute
+// EXPECT: A = [1.0, 2.0, 3.0, 4.0, 5.0]
+// EXPECT: C = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0]
+// EXPECT: r = [[33.0, 43.0, 53.0, 63.0, 73.0, 83.0, 93.0], [34.0, 44.0, 54.0, 64.0, 74.0, 84.0, 94.0], [35.0, 45.0, 55.0, 65.0, 75.0, 85.0, 95.0]]

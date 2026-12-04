@@ -29,7 +29,7 @@ open Blade.Tests.TestHarness
 /// every consultation rather than freezing a module value.
 let private pinEnv (name: string) (value: string option) =
     let prior = System.Environment.GetEnvironmentVariable(name)
-    System.Environment.SetEnvironmentVariable(name, (match value with Some v -> v | None -> null))
+    System.Environment.SetEnvironmentVariable(name, (Option.toObj value))
     { new System.IDisposable with
         member _.Dispose() = System.Environment.SetEnvironmentVariable(name, prior) }
 
@@ -185,7 +185,7 @@ let private emissionCases : (string * (string * string) list * string list * str
 let private runEmissionCase
         ((name, sources, mustContain, mustNotContain)
             : string * (string * string) list * string list * string list) =
-    match (if List.length sources = 1 then cppOfSource name (snd sources.[0]) else cppOfModules name sources) with
+    match (if List.length sources = 1 then cppOfSource name (snd (sources[0])) else cppOfModules name sources) with
     | Error e -> resultLine Fail name e; false
     | Ok cpp ->
         let missing = mustContain |> List.filter (fun s -> not (cpp.Contains s))
@@ -228,8 +228,8 @@ let private bodyOf (cpp: string) (signature: string) : string option =
     let mutable fin = -1
     if j < 0 then None else
     while fin < 0 && j < cpp.Length do
-        (if cpp.[j] = '{' then depth <- depth + 1
-         elif cpp.[j] = '}' then
+        (if cpp[j] = '{' then depth <- depth + 1
+         elif cpp[j] = '}' then
              depth <- depth - 1
              if depth = 0 then fin <- j)
         j <- j + 1
@@ -309,7 +309,7 @@ let private absenceCases : (string * (string * string) list * string list) list 
 let private runScopedCase
         ((name, sources, checks)
             : string * (string * string) list * (string * string list * string list) list) =
-    match (if List.length sources = 1 then cppOfSource name (snd sources.[0]) else cppOfModules name sources) with
+    match (if List.length sources = 1 then cppOfSource name (snd (sources[0])) else cppOfModules name sources) with
     | Error e -> resultLine Fail name e; false
     | Ok cpp ->
         let problems =
@@ -326,7 +326,7 @@ let private runScopedCase
 
 let private runAbsenceCase
         ((name, sources, forbidden) : string * (string * string) list * string list) =
-    match (if List.length sources = 1 then cppOfSource name (snd sources.[0]) else cppOfModules name sources) with
+    match (if List.length sources = 1 then cppOfSource name (snd (sources[0])) else cppOfModules name sources) with
     | Error e -> resultLine Fail name e; false
     | Ok cpp ->
         match forbidden |> List.filter cpp.Contains with

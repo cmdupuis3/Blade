@@ -373,7 +373,7 @@ let private runBlock (withCorpus: bool) : BlockResult =
                 for i in 0 .. programs.Length - 1 do
                     if not (isCorpus i) then
                         let _, full, _ = programs[i]
-                        Directory.SetCurrentDirectory(Path.GetDirectoryName full)
+                        Blade.Nullness.directoryOf full |> Option.iter Directory.SetCurrentDirectory
                         lowerOne i
             finally Directory.SetCurrentDirectory cwd
             let mutable lowered = 0
@@ -407,12 +407,12 @@ let private runBlock (withCorpus: bool) : BlockResult =
                     Directory.CreateDirectory dir |> ignore
                     let file = Path.Combine(dir, "witness.blade")
                     File.WriteAllText(file, witness)
-                    let psi = Diagnostics.ProcessStartInfo(Environment.ProcessPath, $"run --print-form test --print __fk,r \"{file}\"")
+                    let psi = Diagnostics.ProcessStartInfo((match Environment.ProcessPath with null -> Blade.Failure.unreachable "emitter name tests" "the test process has no executable path" | p -> p), $"run --print-form test --print __fk,r \"{file}\"")
                     psi.RedirectStandardOutput <- true
                     psi.RedirectStandardError <- true
                     psi.UseShellExecute <- false
                     psi.WorkingDirectory <- dir
-                    use p = Diagnostics.Process.Start psi
+                    use p = Blade.Nullness.startProcess psi
                     let err = p.StandardError.ReadToEndAsync()
                     let out = p.StandardOutput.ReadToEnd()
                     p.WaitForExit()

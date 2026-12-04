@@ -248,7 +248,7 @@ let runRunRecordTests () : BlockResult =
     printfn "\n--- record (g++) ---"
     let withRecord (path: string option) (f: unit -> unit) =
         let prior = Environment.GetEnvironmentVariable "BLADE_RUN_RECORD"
-        Environment.SetEnvironmentVariable("BLADE_RUN_RECORD", (match path with Some p -> p | None -> null))
+        Environment.SetEnvironmentVariable("BLADE_RUN_RECORD", (Option.toObj path))
         try f () finally Environment.SetEnvironmentVariable("BLADE_RUN_RECORD", prior)
     let buildExe (name: string) (source: string) : Result<string, string> =
         match Blade.Lowering.lower source with
@@ -258,10 +258,10 @@ let runRunRecordTests () : BlockResult =
             deployRuntimeHeaders e2eDir
             let cppFile = Path.Combine(e2eDir, name + ".cpp")
             File.WriteAllText(cppFile, cpp)
-            compileCpp cppFile e2eDir
+            compileCpp cppFile e2eDir |> Result.mapError Blade.Build.BuildFailure.text
     (match buildExe "rr_ok" readSource with
      | Error e ->
-         if isSkipError e then skip "record: ok run" e else check "record: compiles" false e
+         if Blade.Tests.Runner.isSkipNote e then skip "record: ok run" e else check "record: compiles" false e
      | Ok exe ->
          let recPath = Path.GetFullPath(Path.Combine(e2eDir, "rr_ok.record.json"))
          if File.Exists recPath then File.Delete recPath
@@ -270,7 +270,7 @@ let runRunRecordTests () : BlockResult =
              match runExecutable exe with
              | Ok (0, _) -> check "record: no BLADE_RUN_RECORD, no file" (not (File.Exists recPath)) ""
              | Ok (code, out) -> check "record: plain run exits 0" false $"exit {code}: {out}"
-             | Error e -> check "record: plain run" false e)
+             | Error e -> check "record: plain run" false (Blade.Build.BuildFailure.text e))
          withRecord (Some recPath) (fun () ->
              match runExecutable exe with
              | Ok (0, out) ->
@@ -288,7 +288,7 @@ let runRunRecordTests () : BlockResult =
                          (js.Contains "\"routes\":{\"blas\":" && js.Contains "\"executable\":{\"path\":" && js.Contains "\"compiler\":\"") js
                      check "record: no rng in a program that draws none" (js.Contains "\"rng\":null") js
              | Ok (code, out) -> check "record: run exits 0 with the pin set" false $"exit {code}: {out}"
-             | Error e -> check "record: run with the pin set" false e))
+             | Error e -> check "record: run with the pin set" false (Blade.Build.BuildFailure.text e)))
     // The failure path: a singular factor aborts BL8007 and the record says so.
     let abortSource = """
 import math as m
@@ -298,7 +298,7 @@ let x = m.solve(A, b)
 """
     (match buildExe "rr_abort" abortSource with
      | Error e ->
-         if isSkipError e then skip "record: aborting run" e else check "record: aborting program compiles" false e
+         if Blade.Tests.Runner.isSkipNote e then skip "record: aborting run" e else check "record: aborting program compiles" false e
      | Ok exe ->
          let recPath = Path.GetFullPath(Path.Combine(e2eDir, "rr_abort.record.json"))
          if File.Exists recPath then File.Delete recPath
@@ -311,7 +311,7 @@ let x = m.solve(A, b)
                      let js = File.ReadAllText recPath
                      check "record: status carries the failure code"
                          (js.Contains "\"status\":{\"ok\":false,\"code\":\"BL8007\"" && js.Contains "\"inputs\":[]") js
-             | Error e -> check "record: aborting run" false e))
+             | Error e -> check "record: aborting run" false (Blade.Build.BuildFailure.text e)))
 
     // MANY THREADS FAIL AT ONCE: every iteration of an OpenMP loop divides by
     // zero. The runtime's failure exit used to call std::exit from each worker
@@ -325,7 +325,7 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
 """
     (match buildExe "rr_omp_abort" ompAbortSource with
      | Error e ->
-         if isSkipError e then skip "record: concurrent failures" e else check "record: concurrently failing program compiles" false e
+         if Blade.Tests.Runner.isSkipNote e then skip "record: concurrent failures" e else check "record: concurrently failing program compiles" false e
      | Ok exe ->
          let recPath = Path.GetFullPath(Path.Combine(e2eDir, "rr_omp_abort.record.json"))
          if File.Exists recPath then File.Delete recPath
@@ -344,7 +344,7 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
                          check "record: one well-formed record carrying the failure code"
                              (js.Contains "\"status\":{\"ok\":false,\"code\":\"BL8013\"" && js.TrimEnd().EndsWith "]}"
                               && (js.Split("\"blade_run_record\"").Length = 2)) js
-                 | Error e -> check "record: concurrently failing run" false e)
+                 | Error e -> check "record: concurrently failing run" false (Blade.Build.BuildFailure.text e))
          finally
              Environment.SetEnvironmentVariable("OMP_NUM_THREADS", priorThreads))
 
@@ -359,7 +359,7 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
     // forms only, on a team of 3 (`row-pull`) and of 1 (`serial-leaf3`) /
     // both together.
     printfn "\n--- record: optional members (parsed JSON) ---"
-    let withPins (pins: (string * string) list) (f: unit -> 'a) : 'a =
+    let withPins (pins: (string * (string | null)) list) (f: unit -> 'a) : 'a =
         let prior = pins |> List.map (fun (k, _) -> (k, Environment.GetEnvironmentVariable k))
         for (k, v) in pins do Environment.SetEnvironmentVariable(k, v)
         try f () finally for (k, v) in prior do Environment.SetEnvironmentVariable(k, v)
@@ -377,9 +377,9 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
         + "let x13 = method_for(range<V13>, range<Obs>) <@> lambda(i, s) -> Float64((i * 7 + s * 3) % 11) * 0.37 + 0.1 / Float64(i + 1) |> compute\n"
         + "let t13 = method_for(x13, x13, x13) <@> lambda(a: Array<Float64 like Obs>, b: Array<Float64 like Obs>, c: Array<Float64 like Obs>) where comm(a, b, c) -> prodsum(a, b, c) |> compute\n"
         + "let a0 = reduce(method_for(range<V13>) <@> lambda(i) -> reduce(method_for(range<V13>) <@> lambda(j) -> reduce(method_for(range<V13>) <@> lambda(k) -> t13(i, j, k) * t13(i, j, k), (+), 0.0), (+), 0.0), lambda(u, v) where omp -> u + v, 0.0)\n"
-    let buildPins = [ ("BLADE_FP_REPRO", "1"); ("BLADE_FP_CONTRACT", "off"); ("BLADE_TILE_TUNE", "pull_min=0"); ("BLADE_OMP_THREADS", null)
-                      ("BLADE_ORBIT_PULL", null); ("BLADE_ORBIT_SCATTER", null); ("BLADE_ORBIT_FOLD", null); ("BLADE_FOLD_ROW_SLOTS", null)
-                      ("BLADE_MEMBER_HOIST", null) ]
+    let buildPins : (string * (string | null)) list = [ ("BLADE_FP_REPRO", "1"); ("BLADE_FP_CONTRACT", "off"); ("BLADE_TILE_TUNE", "pull_min=0"); ("BLADE_OMP_THREADS", null)
+                                                        ("BLADE_ORBIT_PULL", null); ("BLADE_ORBIT_SCATTER", null); ("BLADE_ORBIT_FOLD", null); ("BLADE_FOLD_ROW_SLOTS", null)
+                                                        ("BLADE_MEMBER_HOIST", null) ]
     // (stem, source, top-level members in order, member_hoist expected, the
     // one forms row expected (form, requested, actual), OMP_NUM_THREADS at run
     // time): the forms program runs on a team of 3 (the row-owned pull) and,
@@ -394,7 +394,7 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
     for (stem, src, wantMembers, wantMember, wantForms, threads) in fixtures do
         let name = $"record (parsed): {stem} -- top-level members, the route fields"
         match withPins buildPins (fun () -> buildExe stem src) with
-        | Error e when isSkipError e -> skip name e
+        | Error e when Blade.Tests.Runner.isSkipNote e -> skip name e
         | Error e -> check name false ("build: " + e)
         | Ok exe ->
             let recPath = Path.GetFullPath(Path.Combine(e2eDir, stem + ".record.json"))
@@ -402,7 +402,7 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
             let runOutcome =
                 withPins [ ("OMP_NUM_THREADS", threads) ] (fun () ->
                     let r = ref (Error "not run")
-                    withRecord (Some recPath) (fun () -> r.Value <- runExecutable exe)
+                    withRecord (Some recPath) (fun () -> r.Value <- runExecutable exe |> Result.mapError Blade.Build.BuildFailure.text)
                     r.Value)
             match runOutcome with
             | Ok (0, _) -> ()
@@ -422,7 +422,7 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
                         else
                             let mh = root.GetProperty "member_hoist"
                             mh.GetArrayLength() = 1
-                            && (let e = mh.[0]
+                            && (let e = mh[0]
                                 e.GetProperty("host").GetString() = "keep" && e.GetProperty("set").GetString() = "evens"
                                 && e.GetProperty("m").GetInt64() = 20L && e.GetProperty("preferred").GetString() = "bitmap"
                                 && e.GetProperty("actual").GetString() = "bitmap" && e.GetProperty("fallback").GetString() = "")
@@ -433,7 +433,7 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
                         | Some (form, requested, actual) ->
                             let fs = root.GetProperty "forms"
                             fs.GetArrayLength() = 1
-                            && (let e = fs.[0]
+                            && (let e = fs[0]
                                 e.GetProperty("site").GetString() = "a0" && e.GetProperty("form").GetString() = form
                                 && e.GetProperty("requested").GetInt32() = requested && e.GetProperty("actual").GetInt32() = actual
                                 && e.GetProperty("calls").GetInt64() = 1L)
@@ -449,7 +449,7 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
     printfn "\n--- pool retention (BLADE_POOL_RETAIN) ---"
     let withPool (v: string option) (f: unit -> 'a) : 'a =
         let prior = Environment.GetEnvironmentVariable "BLADE_POOL_RETAIN"
-        Environment.SetEnvironmentVariable("BLADE_POOL_RETAIN", (match v with Some s -> s | None -> null))
+        Environment.SetEnvironmentVariable("BLADE_POOL_RETAIN", (Option.toObj v))
         try f () finally Environment.SetEnvironmentVariable("BLADE_POOL_RETAIN", prior)
     let parse (v: string option) = Toolchain.parsePoolRetention v "test"
     let p1 = parse (Some "1")
@@ -519,15 +519,15 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
          check "pool emission: a malformed value emits the default byte for byte" (bad = dflt) ""
          let offLines = off.Replace("\r\n", "\n").Split('\n')
          check "pool emission: `0` (the pre-wave-6 limits) writes the 4 MB / 8 MB define pair"
-             (offLines.[0].StartsWith "// BLADE_POOL_RETAIN=0:" && offLines.[1] = "#define BLADE_POOL_MAX_BLOCK 4194304"
-              && offLines.[2] = "#define BLADE_POOL_BUDGET 8388608"
+             (offLines[0].StartsWith "// BLADE_POOL_RETAIN=0:" && offLines[1] = "#define BLADE_POOL_MAX_BLOCK 4194304"
+              && offLines[2] = "#define BLADE_POOL_BUDGET 8388608"
               && String.concat "\n" (Array.skip 3 offLines) = dflt.Replace("\r\n", "\n"))
              (String.concat " | " (Array.truncate 4 offLines))
          let lines = arm.Replace("\r\n", "\n").Split('\n')
          let firstInclude = lines |> Array.findIndex (fun l -> l.StartsWith "#include")
          check "pool emission: the arm writes its #define pair ahead of every include"
-             (firstInclude = 3 && lines.[0].StartsWith "// BLADE_POOL_RETAIN=1:"
-              && lines.[1] = "#define BLADE_POOL_MAX_BLOCK 67108864" && lines.[2] = "#define BLADE_POOL_BUDGET 100663296")
+             (firstInclude = 3 && lines[0].StartsWith "// BLADE_POOL_RETAIN=1:"
+              && lines[1] = "#define BLADE_POOL_MAX_BLOCK 67108864" && lines[2] = "#define BLADE_POOL_BUDGET 100663296")
              (String.concat " | " (Array.truncate 4 lines))
          check "pool emission: the arm differs from the default ONLY by those lines"
              (String.concat "\n" (Array.skip 3 lines) = dflt.Replace("\r\n", "\n")) ""
@@ -538,7 +538,7 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
          // reader must accept records that lack it. The version stays 1.
          // Fixtures: the default (`off`), an explicit pair, and a memcheck
          // (ASan) build of the arm -- the cache compiled OFF, its caps kept.
-         let buildPool (name: string) (v: string option) (memcheck: bool) : Result<string, string> =
+         let buildPool (name: string) (v: string option) (memcheck: bool) : Result<string, Blade.Build.BuildFailure> =
              // BLADE_PRINT=s: the 6M-cell arrays are not printed (an ASan
              // build printing them runs past the harness's 120 s ceiling).
              withPins [ ("BLADE_MEMCHECK", (if memcheck then "1" else null)); ("BLADE_PRINT", "s") ] (fun () ->
@@ -557,13 +557,14 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
              let label = $"pool record (parsed): {name} -- policy.pool {retain} {maxBlock}/{budget} per-thread, cache {cache}"
              match buildPool name v memcheck with
              | Error e ->
-                 if isSkipError e || (memcheck && (e.Contains "clang" || e.Contains "sanitize" || e.Contains "not found")) then skip label e
-                 else check label false ("build: " + e)
+                 // a memcheck build skips when the ASan toolchain is missing or rejects the program (K17: by the failure's type)
+                 if Blade.Build.BuildFailure.isSkip e || (memcheck && (match e with Blade.Build.ToolMissing _ | Blade.Build.CompileFailed _ -> true | _ -> false)) then skip label (Blade.Build.BuildFailure.text e)
+                 else check label false ("build: " + Blade.Build.BuildFailure.text e)
              | Ok exe ->
                  let recPath = Path.GetFullPath(Path.Combine(e2eDir, name + ".record.json"))
                  if File.Exists recPath then File.Delete recPath
                  let run = ref (Error "not run")
-                 withRecord (Some recPath) (fun () -> run.Value <- runExecutable exe)
+                 withRecord (Some recPath) (fun () -> run.Value <- runExecutable exe |> Result.mapError Blade.Build.BuildFailure.text)
                  match run.Value with
                  | Error e -> check label false ("run: " + e)
                  | Ok (code, out) ->
@@ -603,13 +604,13 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
     // built under the arm: the same top-level member list, both routes present.
     (let name = "record (parsed): rr_opt_both under BLADE_POOL_RETAIN=1 -- policy.pool beside forms and member_hoist"
      match withPins (buildPins @ [ ("BLADE_POOL_RETAIN", "1") ]) (fun () -> buildExe "rr_opt_both_pool" (formsPart + memberPart)) with
-     | Error e when isSkipError e -> skip name e
+     | Error e when Blade.Tests.Runner.isSkipNote e -> skip name e
      | Error e -> check name false ("build: " + e)
      | Ok exe ->
          let recPath = Path.GetFullPath(Path.Combine(e2eDir, "rr_opt_both_pool.record.json"))
          if File.Exists recPath then File.Delete recPath
          let run = ref (Error "not run")
-         withPins [ ("OMP_NUM_THREADS", "3") ] (fun () -> withRecord (Some recPath) (fun () -> run.Value <- runExecutable exe))
+         withPins [ ("OMP_NUM_THREADS", "3") ] (fun () -> withRecord (Some recPath) (fun () -> run.Value <- runExecutable exe |> Result.mapError Blade.Build.BuildFailure.text))
          let text = if File.Exists recPath then File.ReadAllText recPath else ""
          match run.Value, (try Ok (System.Text.Json.JsonDocument.Parse text) with ex -> Error ex.Message) with
          | Ok (0, _), Ok doc ->
@@ -641,13 +642,13 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
          + "let rp = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> {\n    let mut c = G\n    c((0 : K)) = Float64(i)\n    c((0 : K)) + G((0 : K))\n} |> compute\n"
          + "let s = reduce(rp, (+))\n"
      match withPins [ ("BLADE_WORKSPACE_CENSUS", "1"); ("BLADE_OMP_THREADS", null) ] (fun () -> buildExe "rr_ws" src) with
-     | Error e when isSkipError e -> skip name e
+     | Error e when Blade.Tests.Runner.isSkipNote e -> skip name e
      | Error e -> check name false ("build: " + e)
      | Ok exe ->
          let recPath = Path.GetFullPath(Path.Combine(e2eDir, "rr_ws.record.json"))
          if File.Exists recPath then File.Delete recPath
          let run = ref (Error "not run")
-         withPins [ ("OMP_NUM_THREADS", "3") ] (fun () -> withRecord (Some recPath) (fun () -> run.Value <- runExecutable exe))
+         withPins [ ("OMP_NUM_THREADS", "3") ] (fun () -> withRecord (Some recPath) (fun () -> run.Value <- runExecutable exe |> Result.mapError Blade.Build.BuildFailure.text))
          let text = if File.Exists recPath then File.ReadAllText recPath else ""
          match run.Value, (try Ok (System.Text.Json.JsonDocument.Parse text) with ex -> Error ex.Message) with
          | Ok (0, out), Ok doc ->
@@ -655,7 +656,7 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
              let root = doc.RootElement
              let members = [ for p in root.EnumerateObject() -> p.Name ]
              let ws = root.GetProperty "workspace"
-             let row = if ws.GetArrayLength() = 1 then Some ws.[0] else None
+             let row = if ws.GetArrayLength() = 1 then Some (ws[0]) else None
              let ok =
                  members = [ "blade_run_record"; "program"; "status"; "executable"; "policy"; "routes"; "rng"; "workspace"; "inputs" ]
                  && out.Contains "s = 45150.0"

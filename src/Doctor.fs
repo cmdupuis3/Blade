@@ -77,7 +77,7 @@ let private toolFirstLine (exe: string) (args: string) : string option =
         psi.RedirectStandardError <- true
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
-        use proc = Process.Start(psi)
+        use proc = Blade.Nullness.startProcess psi
         let out = proc.StandardOutput.ReadToEnd()
         proc.StandardError.ReadToEnd() |> ignore
         proc.WaitForExit(10000) |> ignore
@@ -98,7 +98,7 @@ let private gppCompile (compileFlags: string) (linkFlags: string) (src: string) 
         psi.RedirectStandardError <- true
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
-        use proc = Process.Start(psi)
+        use proc = Blade.Nullness.startProcess psi
         let stdout = proc.StandardOutput.ReadToEnd()
         let stderr = proc.StandardError.ReadToEnd()
         if not (proc.WaitForExit(120000)) then
@@ -138,7 +138,8 @@ let private checkGpp () : CheckResult * bool =
     let fail detail =
         { Key = "gpp"; Title = "g++ / OpenMP"; Status = StatusError; Detail = detail + gppHint; Origin = "" }, false
     match Build.compileCpp src dir with
-    | Error e ->
+    | Error failure ->
+        let e = Build.BuildFailure.text failure
         // compileCpp's error opens with a "Compilation failed (exit N):" header,
         // and g++'s output comes on the lines after it. Keep the first
         // diagnostic line as well, or the row says only that the compile failed.
@@ -147,20 +148,20 @@ let private checkGpp () : CheckResult * bool =
             match lines with
             | [||] -> e.Trim()
             | [| only |] -> only
-            | _ when lines.[0].EndsWith ":" -> $"{lines.[0]} {lines.[1]}"
-            | _ -> lines.[0]
+            | _ when lines[0].EndsWith ":" -> $"{lines[0]} {lines[1]}"
+            | _ -> lines[0]
         fail $"compile FAILED: {shown}"
     | Ok exe ->
         match Build.runExecutable exe with
         | Ok (0, out) when out.Contains "blade-doctor-ok" ->
             let threads =
                 let m = System.Text.RegularExpressions.Regex.Match(out, @"threads=(\d+)")
-                if m.Success then m.Groups.[1].Value else "?"
+                if m.Success then m.Groups[1].Value else "?"
             { Key = "gpp"; Title = "g++ / OpenMP"; Status = StatusOk
               Detail = $"{version} -- compiles and runs (OpenMP max threads {threads})"
               Origin = "" }, true
         | Ok (code, _) -> fail $"compiled but run failed (exit {code})"
-        | Error e -> fail $"compiled but run failed: {e}"
+        | Error e -> fail $"compiled but run failed: {Build.BuildFailure.text e}"
 
 /// The BLADE_LLVM lane's toolchain row.
 ///
@@ -202,7 +203,8 @@ let private checkLlvm () : CheckResult =
              }\n")
         let args = $"-O2 -Wno-override-module -o \"{exe}\" \"{ll}\""
         match Build.runProc clang args 120000 with
-        | Error e ->
+        | Error failure ->
+            let e = Build.BuildFailure.text failure
             let firstLine = e.Split('\n') |> Array.tryFind (fun l -> l.Trim() <> "") |> Option.defaultValue e
             row StatusError $"{clang} found, but compiling a .ll FAILED: {firstLine.Trim()}"
         | Ok () ->
@@ -210,7 +212,7 @@ let private checkLlvm () : CheckResult =
             | Ok (0, out) when out.Contains "blade-doctor-llvm-ok" ->
                 row StatusOk $"{version} -- compiles and runs textual LLVM IR{gate}"
             | Ok (code, _) -> row StatusWarn $"{clang} compiled a .ll but the binary failed (exit {code})"
-            | Error e -> row StatusWarn $"{clang} compiled a .ll but the binary failed: {e}"
+            | Error e -> row StatusWarn $"{clang} compiled a .ll but the binary failed: {Build.BuildFailure.text e}"
 
 let private tierName = function
     | LinAlgPatterns.TierOff -> "off"
@@ -333,14 +335,15 @@ let private checkNetcdf (gppOk: bool) : CheckResult =
         // Build.compileCpp's own sniff assembles the netcdf flags -- doctor
         // deliberately goes through the same path the compiler uses.
         match Build.compileCpp src dir with
-        | Error e ->
+        | Error failure ->
+            let e = Build.BuildFailure.text failure
             let firstLine = e.Split('\n') |> Array.tryFind (fun l -> l.Contains "error" || l.Contains "cannot find") |> Option.defaultValue "link failed"
             if configured then row StatusError $"NETCDF_DIR set but probe does not build: {firstLine.Trim()}"
             else row StatusMissing "optional -- not on default paths; set NETCDF_DIR or install libnetcdf"
         | Ok exe ->
             match Build.runExecutable exe with
             | Ok (0, out) when out.Contains "blade-doctor-netcdf" ->
-                let ver = out.Replace("blade-doctor-netcdf", "").Trim().Split('\n').[0].Trim()
+                let ver = (out.Replace("blade-doctor-netcdf", "").Trim().Split('\n')[0]).Trim()
                 row StatusOk $"links and runs (libnetcdf {ver})"
             | other ->
                 // HOW it failed, not only that it did: the PATH hint alone sent
@@ -353,7 +356,7 @@ let private checkNetcdf (gppOk: bool) : CheckResult =
                         match Build.describeCrashExit code with
                         | Some why -> $"exit {code}: {why}"
                         | None -> $"exit {code}"
-                    | Error e -> e.Split('\n').[0].Trim()
+                    | Error e -> ((Build.BuildFailure.text e).Split('\n')[0]).Trim()
                 row StatusWarn ($"""links but does not run ({how}){(runtimeDirHint Knobs.netcdfDir.Name)}""")
 
 let private checkMpi (gppOk: bool) : CheckResult =
@@ -493,7 +496,7 @@ let renderJson (checks: CheckResult list) (healthy: bool) : string =
                 (jsonEscape c.Key) (jsonEscape c.Title) (statusJson c.Status) (jsonEscape c.Detail) (jsonEscape c.Origin))
         |> String.concat ","
     sprintf "{\"os\":\"%s\",\"arch\":\"%s\",\"healthy\":%b,\"checks\":[%s]}"
-        osName (RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant()) healthy rows
+        osName ((string RuntimeInformation.ProcessArchitecture).ToLowerInvariant()) healthy rows
 
 let private renderText (checks: CheckResult list) (healthy: bool) =
     let osName =

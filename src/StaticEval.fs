@@ -398,7 +398,7 @@ let private externalBuiltins =
 
 /// Register (idempotently -- last write wins) an external static builtin.
 let registerStaticBuiltin (name: string) (f: StaticValue list -> Result<StaticValue, string>) =
-    externalBuiltins.[name] <- f
+    externalBuiltins[name] <- f
 
 /// Extension point: static builtins whose arguments must NOT be evaluated --
 /// the argument NAMES A DECLARATION rather than denoting a value.
@@ -425,7 +425,7 @@ let private syntacticBuiltins =
 /// Register (idempotently -- last write wins) a static builtin that takes
 /// its arguments UNEVALUATED.
 let registerSyntacticStaticBuiltin (name: string) (f: StaticEnv -> int -> Expr list -> Result<StaticValue, string>) =
-    syntacticBuiltins.[name] <- f
+    syntacticBuiltins[name] <- f
 
 let internal trySyntacticBuiltin (name: string) =
     match syntacticBuiltins.TryGetValue name with
@@ -756,14 +756,14 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
             | SVBool false -> Ok (SVBool false)
             | SVBool true ->
                 evalCore env fuel (depth + 1) r |> Result.bind (fun rv -> evalBinOp OpAnd lv rv)
-            | _ -> Error (sprintf "Static evaluation: cannot apply %A to %A" OpAnd lv))
+            | _ -> Error (sprintf "Static evaluation: cannot apply %s to %s" (Blade.StableKey.text OpAnd) (Blade.StableKey.text lv)))
     | ExprKind.ExprBinOp (_, OpOr, l, r) ->
         evalCore env fuel (depth + 1) l |> Result.bind (fun lv ->
             match lv with
             | SVBool true -> Ok (SVBool true)
             | SVBool false ->
                 evalCore env fuel (depth + 1) r |> Result.bind (fun rv -> evalBinOp OpOr lv rv)
-            | _ -> Error (sprintf "Static evaluation: cannot apply %A to %A" OpOr lv))
+            | _ -> Error (sprintf "Static evaluation: cannot apply %s to %s" (Blade.StableKey.text OpOr) (Blade.StableKey.text lv)))
 
     // A literal-only operand beside a non-literal one ADAPTS (as a whole) to
     // the width its partner fixes, within its class (round 6 rule 5): the
@@ -926,7 +926,7 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprField ({ Kind = ExprKind.ExprVar _alias }, "read") }, [inner]) ->
         foldProviderRead env inner
 
-    | ExprKind.ExprApp (func, args) ->
+    | ExprKind.ExprApp _ ->
         // Non-variable function position -- try evaluating
         Error "Static evaluation: unsupported function form in call"
 
@@ -959,7 +959,7 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
     // into Values under their qualified name by checkModule's pre-pass --
     // consult that before treating the field access as a structural read.
     | ExprKind.ExprField ({ Kind = ExprKind.ExprVar objName }, field) when Map.containsKey $"{objName}.{field}" env.Values ->
-        Ok env.Values.[$"{objName}.{field}"]
+        Ok (env.Values[$"{objName}.{field}"])
 
     | ExprKind.ExprField (obj, field) ->
         evalCore env fuel (depth + 1) obj |> Result.bind (fun ov ->
@@ -1068,7 +1068,7 @@ and private evalNeg (op: UnaryOp) (v: StaticValue) : Result<StaticValue, string>
     | OpNeg, SVInt32 n -> Ok (SVInt32 (0 - n))
     | OpNeg, SVFloat32 f -> Ok (SVFloat32 (-f))
     | OpNot, SVBool b -> Ok (SVBool (not b))
-    | _ -> Error (sprintf "Static evaluation: cannot apply %A to %A" op v)
+    | _ -> Error (sprintf "Static evaluation: cannot apply %s to %s" (Blade.StableKey.text op) (Blade.StableKey.text v))
 
 /// Evaluate a LITERAL-ONLY subtree (isLitOnly) with its float literals at
 /// width `fw` and its integer literals at width `iw`. A float literal's value
@@ -1184,7 +1184,7 @@ and tryMatchPattern (value: StaticValue) (pat: Pattern) : (string * StaticValue)
                 Some (results |> List.choose id |> List.concat)
             else None
         | _ -> None
-    | PatternKind.PatVariant (tag, payloadPat) ->
+    | PatternKind.PatVariant _ ->
         // Simplified: full variant matching would need the static value
         // to carry a tag.
         None
@@ -1271,9 +1271,9 @@ and private applyBuiltin (name: string) (argVals0: StaticValue list) : Result<St
             ]
         match name, argVals with
         | _, [v] when (Map.containsKey name mathFns) && (asFloat v).IsSome ->
-            Ok (SVFloat (mathFns.[name] (asFloat v).Value))
+            Ok (SVFloat (mathFns[name] (asFloat v).Value))
         | _, [a; b] when (Map.containsKey name mathFns2) && (asFloat a).IsSome && (asFloat b).IsSome ->
-            Ok (SVFloat (mathFns2.[name] (asFloat a).Value (asFloat b).Value))
+            Ok (SVFloat (mathFns2[name] (asFloat a).Value (asFloat b).Value))
         // fma: the same correctly-rounded FusedMultiplyAdd the interpreter
         // evaluates, so a static fold and a runtime evaluation agree.
         | "fma", [a; b; c] when (asFloat a).IsSome && (asFloat b).IsSome && (asFloat c).IsSome ->
@@ -1293,11 +1293,11 @@ and private applyBuiltin (name: string) (argVals0: StaticValue list) : Result<St
             if tuples |> List.exists (fun t -> t.Length <> n) then
                 Error "prodsum: static operands must share one length"
             else
-                let asF = function SVInt i -> Ok (float i) | SVFloat f -> Ok f | v -> Error (sprintf "prodsum: non-numeric static element %A" v)
+                let asF = function SVInt i -> Ok (float i) | SVFloat f -> Ok f | v -> Error (sprintf "prodsum: non-numeric static element %s" (Blade.StableKey.text v))
                 let folded =
                     [0 .. n - 1] |> List.fold (fun acc t ->
                         acc |> Result.bind (fun s ->
-                            tuples |> List.fold (fun p tup -> p |> Result.bind (fun pv -> asF tup.[t] |> Result.map (fun x -> pv * x))) (Ok 1.0)
+                            tuples |> List.fold (fun p tup -> p |> Result.bind (fun pv -> asF (tup[t]) |> Result.map (fun x -> pv * x))) (Ok 1.0)
                             |> Result.map (fun prod -> s + prod))) (Ok 0.0)
                 folded |> Result.map SVFloat
         | _ ->
@@ -1344,7 +1344,7 @@ and convertStatic (target: Blade.Types.ElemType) (v: StaticValue) : Result<Stati
     | Blade.Types.ETInt64, SVInt32 n -> Ok (SVInt (int64 n))
     | Blade.Types.ETInt64, SVFloat f -> f2i -9223372036854775808.0 9223372036854775808.0 f (fun x -> SVInt (int64 x))
     | Blade.Types.ETInt64, SVFloat32 f -> f2i -9223372036854775808.0 9223372036854775808.0 (float f) (fun x -> SVInt (int64 x))
-    | _ -> Error (sprintf "Static evaluation: cannot convert %A to %A" v target)
+    | _ -> Error (sprintf "Static evaluation: cannot convert %s to %s" (Blade.StableKey.text v) (Blade.StableKey.text target))
 
 
 /// Evaluate binary operations with type promotion
@@ -1386,7 +1386,7 @@ and evalBinOp (op: BinOp) (lv: StaticValue) (rv: StaticValue) : Result<StaticVal
          | OpGe -> Ok (SVBool (a >= b))
          | OpMath2 "atan2" -> applyBuiltin "atan2" [ lv; rv ]
          | OpMath2 "log_base" -> applyBuiltin "log_base" [ lv; rv ]
-         | _ -> Error (sprintf "Static evaluation: cannot apply %A to %A and %A" op lv rv))
+         | _ -> Error (sprintf "Static evaluation: cannot apply %s to %s and %s" (Blade.StableKey.text op) (Blade.StableKey.text lv) (Blade.StableKey.text rv)))
     | _, SVInt32 a, SVInt32 b ->
         (match op with
          | OpAdd -> Ok (SVInt32 (a + b))
@@ -1404,7 +1404,7 @@ and evalBinOp (op: BinOp) (lv: StaticValue) (rv: StaticValue) : Result<StaticVal
          | OpLe -> Ok (SVBool (a <= b))
          | OpGt -> Ok (SVBool (a > b))
          | OpGe -> Ok (SVBool (a >= b))
-         | _ -> Error (sprintf "Static evaluation: cannot apply %A to %A and %A" op lv rv))
+         | _ -> Error (sprintf "Static evaluation: cannot apply %s to %s and %s" (Blade.StableKey.text op) (Blade.StableKey.text lv) (Blade.StableKey.text rv)))
     // Mixed widths: widen the narrow side and fold at the wide width.
     | _, (SVFloat32 _ | SVInt32 _), _ | _, _, (SVFloat32 _ | SVInt32 _) ->
         evalBinOp op (normalizeStatic lv) (normalizeStatic rv)
@@ -1470,7 +1470,7 @@ and evalBinOp (op: BinOp) (lv: StaticValue) (rv: StaticValue) : Result<StaticVal
     // String equality
     | OpEq,  SVString a, SVString b -> Ok (SVBool (a = b))
     | OpNeq, SVString a, SVString b -> Ok (SVBool (a <> b))
-    | _ -> Error (sprintf "Static evaluation: cannot apply %A to %A and %A" op lv rv)
+    | _ -> Error (sprintf "Static evaluation: cannot apply %s to %s and %s" (Blade.StableKey.text op) (Blade.StableKey.text lv) (Blade.StableKey.text rv))
 
 /// Fold an expression under an explicit budget. Each call starts a FRESH
 /// pool at depth zero -- the budget bounds one top-level fold, not the compiler.
@@ -1577,10 +1577,10 @@ let segmentTables (decls: Located<Decl> list) : Map<string, int64 list> =
         | _ -> None)
     |> Map.ofList
 
-/// `segments(A)` in a static position evaluates to the tuple of GROUP SIZES
-/// (what `extents(gk)` answers at run time), so `length(segments(A))` is the
-/// segment count and its sum the axis extent. Registered as a syntactic
-/// builtin: the argument names a type, not a value.
+// `segments(A)` in a static position evaluates to the tuple of GROUP SIZES
+// (what `extents(gk)` answers at run time), so `length(segments(A))` is the
+// segment count and its sum the axis extent. Registered as a syntactic
+// builtin: the argument names a type, not a value.
 do registerSyntacticStaticBuiltin "segments" (fun env _ args ->
     match args with
     | [ { Kind = ExprKind.ExprVar alias } ] ->
@@ -1646,7 +1646,7 @@ let resolveStatics (decls: Located<Decl> list) : Result<StaticEnv * StaticFailur
             | DeclLet { Pattern = { Kind = PatternKind.PatVar root }; Value = { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprField ({ Kind = ExprKind.ExprVar alias }, "load") }, [{ Kind = ExprKind.ExprLit (LitString path) }]) } }
             | DeclStatic { Pattern = { Kind = PatternKind.PatVar root }; Value = { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprField ({ Kind = ExprKind.ExprVar alias }, "load") }, [{ Kind = ExprKind.ExprLit (LitString path) }]) } }
                 when Map.containsKey alias providerAliases ->
-                Map.add root (providerAliases.[alias], path) acc
+                Map.add root (providerAliases[alias], path) acc
             | _ -> acc) Map.empty
 
     // Phase 2: Dependency graph over bound names -- a destructured decl's
@@ -1667,7 +1667,7 @@ let resolveStatics (decls: Located<Decl> list) : Result<StaticEnv * StaticFailur
                 callees
                 |> Set.toList
                 |> List.map (fun f ->
-                    let fd = staticFuncs.[f]
+                    let fd = staticFuncs[f]
                     Set.difference (collectFreeNames fd.Body) (Set.ofList fd.Params))
                 |> Set.unionMany
             namesThroughStaticCallees visited' (Set.union names fromBodies)

@@ -43,7 +43,7 @@ type private Scratch() =
     /// intermediate directories. Returns the absolute path.
     member _.Write (rel: string) (text: string) : string =
         let full = Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar))
-        Directory.CreateDirectory(Path.GetDirectoryName full) |> ignore
+        Blade.Nullness.directoryOf full |> Option.iter (Directory.CreateDirectory >> ignore)
         File.WriteAllText(full, text)
         full
     interface IDisposable with
@@ -54,7 +54,7 @@ type private Scratch() =
 /// VALUE rather than freezing the first answer.
 let private pinEnv (name: string) (value: string option) =
     let prior = Environment.GetEnvironmentVariable name
-    Environment.SetEnvironmentVariable(name, (match value with Some v -> v | None -> null))
+    Environment.SetEnvironmentVariable(name, (Option.toObj value))
     { new IDisposable with
         member _.Dispose() = Environment.SetEnvironmentVariable(name, prior) }
 
@@ -360,7 +360,7 @@ let runModuleResolveTests () : BlockResult =
             let cppFile = Path.Combine(outDir, "si_main.cpp")
             File.WriteAllText(cppFile, cpp)
             match compileForBackendSource (Some cpp) capabilities.Value (inferBackendReq cpp) cppFile outDir with
-            | Error e when isSkipError e -> skip "units_SI_program_computes_the_right_values" e
+            | Error e when BuildFailure.isSkip e -> skip "units_SI_program_computes_the_right_values" (BuildFailure.text e)
             | Error e -> check "units_SI_program_computes_the_right_values" false ($"compile: {e}")
             | Ok exe ->
                 match runExecutable exe with

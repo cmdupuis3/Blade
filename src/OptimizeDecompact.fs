@@ -40,27 +40,27 @@ type DecompactHost =
       PoolNotPlaced: string
       VectorNotPlaced: string }
 
-/// PM29: THE ROW FOLD OF A DECOMPACTED POOL READS THE POOL. A top-level
-/// `let r = reduce(decompact(S, d), k[, s])` over a stored rank-2 real
-/// SymIdx / AntisymIdx pool S (d = 0 or 1: for a rank-2 group both
-/// decompactions are the full logical matrix, D(i, j) = S(i, j)) allocates
-/// the n x n dense buffer, scatters the pool into it with its mirror / sign,
-/// and folds its rows. Rewritten here to the written-out row walk the orbit
-/// action takes (`method_for(range<I>) <@> lambda(i) -> reduce(method_for(
-/// range<I>) <@> lambda(j) -> S(i, j), k, s)`): every logical cell is the
-/// canonical read with its sign applied per cell (the antisymmetric diagonal
-/// reads 0.0, as the decompaction writes it), so the row's cells are the
-/// decompaction's cells, in its order, from the same seed -- no n x n buffer.
-/// Admission (fail closed): S a top-level binding before r, proved stored
-/// (`storedArrayProof`); the fold kernel a resolved serial two-parameter
-/// Float64 callable, closed-total (IRTotality: the walk / action may visit
-/// cells in another GLOBAL order, so a kernel failure must be impossible)
-/// and write-free (the decompaction was a snapshot; nothing may write S
-/// while the fold reads it in place), the seed likewise; an unseeded fold
-/// takes the fused fold's route seed (`elidedFoldSeed`: a builtin `+` / `*`
-/// over a literal extent >= 1). Strict builds: bitwise (the action and the
-/// walk feed each row chain its source order; the dense row fold is the same
-/// ascending chain). Licensed builds may take another licensed form.
+// PM29: THE ROW FOLD OF A DECOMPACTED POOL READS THE POOL. A top-level
+// `let r = reduce(decompact(S, d), k[, s])` over a stored rank-2 real
+// SymIdx / AntisymIdx pool S (d = 0 or 1: for a rank-2 group both
+// decompactions are the full logical matrix, D(i, j) = S(i, j)) allocates
+// the n x n dense buffer, scatters the pool into it with its mirror / sign,
+// and folds its rows. Rewritten here to the written-out row walk the orbit
+// action takes (`method_for(range<I>) <@> lambda(i) -> reduce(method_for(
+// range<I>) <@> lambda(j) -> S(i, j), k, s)`): every logical cell is the
+// canonical read with its sign applied per cell (the antisymmetric diagonal
+// reads 0.0, as the decompaction writes it), so the row's cells are the
+// decompaction's cells, in its order, from the same seed -- no n x n buffer.
+// Admission (fail closed): S a top-level binding before r, proved stored
+// (`storedArrayProof`); the fold kernel a resolved serial two-parameter
+// Float64 callable, closed-total (IRTotality: the walk / action may visit
+// cells in another GLOBAL order, so a kernel failure must be impossible)
+// and write-free (the decompaction was a snapshot; nothing may write S
+// while the fold reads it in place), the seed likewise; an unseeded fold
+// takes the fused fold's route seed (`elidedFoldSeed`: a builtin `+` / `*`
+// over a literal extent >= 1). Strict builds: bitwise (the action and the
+// walk feed each row chain its source order; the dense row fold is the same
+// ascending chain). Licensed builds may take another licensed form.
 // ---- the decompact folds' admissions, the named checks (cleanup K9) ---------
 // A check answers Ok or Error (the decline text: the first one is the
 // verdict); each group of checks is one `admission { }` block, in the order
@@ -383,7 +383,7 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
           Locate = fun id ->
             match modul.Bindings |> List.tryFindIndex (fun x -> x.Id = id) with
             | Some si when si < i ->
-                let src = modul.Bindings.[si]
+                let src = modul.Bindings[si]
                 Some (src.Name, src.IsMutable, fun () -> storedArrayProof modul src |> Result.map fst)
             | _ -> None
           PoolNotPlaced = "the pool is not a top-level binding defined before this one (v1 reads top-level pools only)"
@@ -407,7 +407,7 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
     let callHeads = System.Collections.Generic.Dictionary<IRId, int>()
     let varRefs = System.Collections.Generic.Dictionary<IRId, int>()
     let bump (d: System.Collections.Generic.Dictionary<IRId, int>) (id: IRId) =
-        d.[id] <- (match d.TryGetValue id with | true, n -> n + 1 | _ -> 1)
+        d[id] <- (match d.TryGetValue id with | true, n -> n + 1 | _ -> 1)
     let countRefs (e: IRExpr) =
         iterIRExpr (fun n ->
             match n with
@@ -449,6 +449,7 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
     // through a `mut` parameter is the interval audit's.)
     let assignedAnywhere =
         let s = System.Collections.Generic.HashSet<IRId>()
+        // WALKER: spine -- assignment target's root id for assignedAnywhere; default None = "no id here", safe because only an IRVar root can name the body let dcBodyLetNotAssigned asks about
         let rec rootOf (t: IRExpr) =
             match t with
             | IRIndex (b, _, _) | IRFieldAccess (b, _) | IRTupleProj (b, _, _) -> rootOf b
@@ -495,6 +496,7 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
         // (scheduleMayWriteIn: a mut-parameter callee, a write through a view
         // or a deferred alias). An alias `let P = Q` chains to Q's own proof.
         let locate (earlier: (IRId * IRExpr) list) (hostValue: IRExpr) (id: IRId) =
+            // WALKER: whitelist -- locates a pool / vector: a parameter, an alias of one, or an earlier \|> compute / array-literal let; default answers None or an Error proof, so the decompaction host declines
             let rec go (seen: Set<IRId>) (id: IRId) =
                 match paramLocate id with
                 | Some r -> Some r
@@ -503,7 +505,7 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
                 | None -> None
                 | Some li ->
                     let name = $"__v{id}"
-                    let v = snd earlier.[li]
+                    let v = snd (earlier[li])
                     let interval = (earlier |> List.skip (li + 1) |> List.map snd) @ [ hostValue ]
                     let intervalProof () =
                         admission {
@@ -519,6 +521,21 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
                                  match intervalProof () with
                                  | Error why -> Error why
                                  | Ok () -> aproof () |> Result.map (fun how -> $"a body let aliasing `{an}`, {how}"))
+                         // an assignable body let of a dense array DEEP-COPIES
+                         // its source at its own site in every lane (`let w =
+                         // weights`, and `weights |> compute`, which lowering
+                         // respells so: formalism 10.2) -- stored there like a
+                         // `|> compute` (round K, lane k10b)
+                         | None when modul.MutableArrayLets.Contains id
+                                     && (match stripUnits (typeOf v) with
+                                         | ArrayElem at -> at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
+                                         | _ -> false) ->
+                             Some (name, false, fun () ->
+                                 match intervalProof () with
+                                 | Error why -> Error why
+                                 | Ok () ->
+                                 if not (decompactFoldBodyEnabled ()) then Error bodyOptIn
+                                 else Ok $"a body let of `{region}`, a copy-on-bind of a dense array materialized at its own site in every route that runs the body; never assigned, nothing between it and the host writes (scheduleMayWriteIn)")
                          | None -> Some (name, false, fun () -> Error $"the body let `{name}` aliases a value that is not a parameter or an earlier let of `{region}`"))
                     | _ ->
                     Some (name, false, fun () ->
@@ -553,6 +570,7 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
             iterIRExpr (fun n -> match n with IRDecompact _ -> hit <- true | _ -> ()) e
             hit
         // the spine lets before the host, NEWEST first (reversed only at a host)
+        // WALKER: spine -- the function body's let spine to decompaction hosts; default tail unchanged = "not a host", safe because the rewrite is optional and the as-written decompaction stays
         let rec walk (earlierRev: (IRId * IRExpr) list) (e: IRExpr) : IRExpr =
             match e with
             | IRLet (_, IRDecompact _, (IRReduce _ | IRCompute _)) ->

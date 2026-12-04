@@ -1044,13 +1044,13 @@ let emptyEnv () = {
 /// (not TypeCheck) because its writer `emitWarning` is TypeEnv-owned and
 /// TypeEnv (compile index 156) cannot reference TypeCheck (158); re-exported as `TypeCheck.WarningLog`.
 module WarningLog =
-    let private slot = new System.Threading.AsyncLocal<Blade.Diagnostics.Diagnostic list>()
+    let private slot = new System.Threading.AsyncLocal<Blade.Diagnostics.Diagnostic list | null>()
     let reset () = slot.Value <- []
-    let add (d: Blade.Diagnostics.Diagnostic) = slot.Value <- d :: slot.Value
+    let add (d: Blade.Diagnostics.Diagnostic) = slot.Value <- d :: (match slot.Value with null -> [] | v -> v)
     let get () : Blade.Diagnostics.Diagnostic list =
-        match box slot.Value with
+        match slot.Value with
         | null -> []
-        | _ -> List.rev slot.Value
+        | v -> List.rev v
 
 /// What the checker DEDUCED vs. what the source ANNOTATED -- an editor
 /// otherwise can't tell a rank the user WROTE from one the checker PROVED
@@ -1071,13 +1071,13 @@ type DeducedFact =
     | DeducedPackComm of owner: string * pack: string
 
 module DeducedFacts =
-    let private slot = new System.Threading.AsyncLocal<(DeducedFact * Span) list>()
+    let private slot = new System.Threading.AsyncLocal<(DeducedFact * Span) list | null>()
     let reset () = slot.Value <- []
-    let add (f: DeducedFact) (span: Span) = slot.Value <- (f, span) :: slot.Value
+    let add (f: DeducedFact) (span: Span) = slot.Value <- (f, span) :: (match slot.Value with null -> [] | v -> v)
     let get () : (DeducedFact * Span) list =
-        match box slot.Value with
+        match slot.Value with
         | null -> []
-        | _ -> List.rev slot.Value |> List.distinct
+        | v -> List.rev v |> List.distinct
 
     /// THE ZONK STITCH: hook for the zonk rank auto-close in
     /// `Zonk.zonkType`'s `IRTInfer n` arm (where it builds a rank-k array
@@ -1105,11 +1105,11 @@ module DeducedFacts =
 /// operand (a materialized `let D = ... |> compute` elsewhere, or a kernel body
 /// nested inside the operand) is never matched; `noSpan` is never recorded.
 module FoldOperandApplies =
-    let private slot = new System.Threading.AsyncLocal<Set<Span>>()
+    let private slot = new System.Threading.AsyncLocal<Set<Span> | null>()
     let private current () : Set<Span> =
-        match box slot.Value with
+        match slot.Value with
         | null -> Set.empty
-        | _ -> slot.Value
+        | v -> v
     let contains (s: Span) : bool = s <> noSpan && (current ()).Contains s
     /// Run `f` with `spans` added to the set, restoring the previous set after.
     let within (spans: Span list) (f: unit -> 'a) : 'a =
@@ -1169,13 +1169,13 @@ let pushContext (ctx: string) (env: TypeEnv) : TypeEnv =
 /// (A scoped cell -- restore on exit, so a parent's error is the parent's --
 /// was tried first and measured on the corpus: 327 of 1113 refusals moved, most
 /// to a coarser place. The last child IS usually the offender.)
-let private currentStmtSpanStorage = System.Threading.AsyncLocal<Span>()
+let private currentStmtSpanStorage = System.Threading.AsyncLocal<Span | null>()
 
 /// Expression-level span, stamped by inferExpr on entry to every node.
 /// Finer than the statement span; since inference short-circuits on first
 /// error, the last stamp lies on the path to the failing expression. Cleared
 /// on each new statement so a previous leaf can't win.
-let private currentExprSpanStorage = System.Threading.AsyncLocal<Span>()
+let private currentExprSpanStorage = System.Threading.AsyncLocal<Span | null>()
 
 /// The declaration check in progress (see condition (2) above).
 type private SpanEpoch() =
@@ -1186,9 +1186,9 @@ let private currentSpanEpoch = System.Threading.AsyncLocal<int64>()
 let setCurrentExprSpan (s: Span) = currentExprSpanStorage.Value <- s
 
 let currentExprSpan () : Span =
-    match box currentExprSpanStorage.Value with
+    match currentExprSpanStorage.Value with
     | null -> noSpan
-    | _ -> currentExprSpanStorage.Value
+    | v -> v
 
 let setCurrentStmtSpan (s: Span) =
     currentStmtSpanStorage.Value <- s
@@ -1199,9 +1199,9 @@ let resetCurrentStmtSpan () =
     currentSpanEpoch.Value <- System.Threading.Interlocked.Increment(&spanEpochCounter.n)
 
 let currentStmtSpan () : Span =
-    match box currentStmtSpanStorage.Value with
+    match currentStmtSpanStorage.Value with
     | null -> noSpan
-    | _ -> currentStmtSpanStorage.Value
+    | v -> v
 
 /// The two cells as they stand, for a trial check that puts them back
 /// (`restoreSpanCells`).
@@ -2370,4 +2370,4 @@ let generalize (subst: Subst) (envVars: Map<string, VarInfo>) (ty: IRType) : Typ
 
 // 3. Constant Expression Evaluation (for index extents)
 
-/// Try to evaluate an AST expression to a compile-time int64.
+// Try to evaluate an AST expression to a compile-time int64.

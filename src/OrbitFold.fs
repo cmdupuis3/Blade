@@ -181,7 +181,7 @@ let rec private compositions (r: int) (maxRuns: int) : int list list =
 /// first: w = 3 -> [double; add] = (S + S) + S; w = 6 -> [double; add;
 /// double] = ((S + S) + S) + ((S + S) + S).
 let repSteps (w: int64) : bool list =
-    if w < 1L then invalidArg "w" "rep weight must be >= 1"
+    if w < 1L then Blade.Failure.internalError "orbit fold" $"repSteps: a rep weight must be >= 1, got {w}"
     let bits = [ for b in 62 .. -1 .. 0 -> (w >>> b) &&& 1L = 1L ] |> List.skipWhile not |> List.tail
     bits |> List.collect (fun bit -> if bit then [ true; false ] else [ true ])
 
@@ -362,7 +362,7 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
             | _ -> Some (List.rev acc, body)
     match collect comp kernel seed [] with
     | None -> WalkNotOrbit
-    | Some (levels, body) when levels.Length < 2 -> WalkNotOrbit
+    | Some (levels, _) when levels.Length < 2 -> WalkNotOrbit
     | Some (levelsIx, body) ->
     let levels = levelsIx |> List.map fst
     let levelIds = levels |> List.map _.VarId |> Set.ofList
@@ -375,7 +375,7 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
     let reads = ResizeArray()
     collectReads isLevel body reads
     if reads.Count = 0 then WalkNotOrbit else
-    let (gid, gty, idxs0) = reads.[0]
+    let (gid, gty, idxs0) = reads[0]
     let r = levels.Length
     let (gix, gelemTy) = (compactGroupOf gty).Value
     // Structural: a read of a compact group whose every coordinate is a level
@@ -424,7 +424,7 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
     | None -> decline "the compact group's extent is not static"
     | Some n when not levelExtentsOk -> decline $"the level ranges do not each cover the group's {n} logical positions"
     | Some n when n < 1L -> decline "an empty group (the logical fold's emptiness rules stay with the walk)"
-    | Some n when r > 6 -> decline $"rank {r} > 6 (the class nest has 2^(r-1) leaves)"
+    | Some _ when r > 6 -> decline $"rank {r} > 6 (the class nest has 2^(r-1) leaves)"
     | Some n ->
     let accTys = levels |> List.map (fun l -> scalarElem l.Fold.RetType)
     let accOpt =
@@ -1267,7 +1267,7 @@ let private analyseAction (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCa
     let reads = ResizeArray()
     collectReads isCoord gBody reads
     if reads.Count = 0 then None else
-    let (gid, gty, idxs0) = reads.[0]
+    let (gid, gty, idxs0) = reads[0]
     let (gix, gelemTy) = (compactGroupOf gty).Value
     let decline (why: string) = Some (Error why)
     let keys (xs: IRExpr list) = xs |> List.map coordKey
@@ -1330,8 +1330,8 @@ let private analyseAction (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCa
                      let k =
                          match weights |> Seq.tryFindIndex (fun w -> w.ArrayId = wid) with
                          | Some k ->
-                             let w = weights.[k]
-                             weights.[k] <- { w with Own = w.Own || own; Partner = w.Partner || not own }
+                             let w = weights[k]
+                             weights[k] <- { w with Own = w.Own || own; Partner = w.Partner || not own }
                              k
                          | None ->
                              weights.Add { ArrayId = wid; ArrayName = sourceName wid; ElemTy = wet; ReadTy = IRTScalar wet
@@ -1601,7 +1601,7 @@ let orbitActionAdmissible (deferred: Map<IRId, IRExpr>) (actionId: IRId) (p: Act
     elif exprMayWriteIn deferred s.Level.Seed then Error "the seed may write (callback-aware codegen write analysis)"
     else
     let line (id: IRId) =
-        let r = audit.Reads.[id]
+        let r = audit.Reads[id]
         let between = match r.Between with Ok k -> k | Error _ -> 0
         let how = match r.Producer with Ok h -> h | Error _ -> ""
         $"`{r.Name}` {how}, {between} binding(s) between it and the action -- no write"

@@ -343,7 +343,10 @@ let private dtypeOfCode (code: string) : Result<ZarrDtype, string> =
     | other -> Error $"unsupported dtype '{other}' (numeric f4/f8/i*/u* only -- bool, complex, datetime and string dtypes are not supported)"
 
 /// v2 dtype string ("<f8", "|i1", ">f4"): byte-order char + code.
-let zarrDtypeV2 (dtype: string) : Result<ZarrDtype, string> =
+let zarrDtypeV2 (dtype: string | null) : Result<ZarrDtype, string> =
+    match dtype with
+    | null -> Error $"malformed v2 dtype '{dtype}'"
+    | dtype ->
     if String.IsNullOrEmpty dtype || dtype.Length < 2 then
         Error $"malformed v2 dtype '{dtype}'"
     else
@@ -353,7 +356,7 @@ let zarrDtypeV2 (dtype: string) : Result<ZarrDtype, string> =
         | _ -> Error $"malformed v2 dtype '{dtype}' (expected a byte-order prefix '<', '|' or '>')"
 
 /// v3 data_type name ("float64", "int32", ...).
-let zarrDtypeV3 (name: string) : Result<ZarrDtype, string> =
+let zarrDtypeV3 (name: string | null) : Result<ZarrDtype, string> =
     match name with
     | "float32" -> dtypeOfCode "f4"
     | "float64" -> dtypeOfCode "f8"
@@ -377,8 +380,13 @@ let private tryProp (el: JsonElement) (name: string) : JsonElement option =
 let private jsonInt64List (el: JsonElement) : int64 list =
     el.EnumerateArray() |> Seq.map (_.GetInt64()) |> List.ofSeq
 
-let private jsonStringList (el: JsonElement) : string list =
-    el.EnumerateArray() |> Seq.map (_.GetString()) |> List.ofSeq
+/// The strings of a JSON array of strings; None when an entry is the JSON null (GetString throws on any
+/// other non-string entry). A null _ARRAY_DIMENSIONS entry names no dimension: the array's names are
+/// synthesized, as a v3 array's are when its dimension_names hold a null.
+let private jsonStringList (el: JsonElement) : string list option =
+    let entries = el.EnumerateArray() |> Seq.map (_.GetString()) |> List.ofSeq
+    let names = entries |> List.choose Option.ofObj
+    if names.Length = entries.Length then Some names else None
 
 /// fill_value: number, "NaN"/"Infinity"/"-Infinity" strings, or null.
 let private parseFill (where_: string) (isFloat: bool) (el: JsonElement option) : Result<ZarrFill, string> =
@@ -662,7 +670,7 @@ let parseArrayMetaV2 (name: string) (arrayDir: string) (zarrayJson: string) (zat
             | Ok fill ->
             let sep =
                 match tryProp root "dimension_separator" with
-                | Some s when s.ValueKind = JsonValueKind.String -> s.GetString()
+                | Some s when s.ValueKind = JsonValueKind.String -> Blade.Nullness.jsonText s
                 | _ -> "."
             if sep <> "." && sep <> "/" then
                 Error $"{where_}: unsupported dimension_separator '{sep}'"
@@ -677,7 +685,7 @@ let parseArrayMetaV2 (name: string) (arrayDir: string) (zarrayJson: string) (zat
                         let root = adoc.RootElement
                         let dn =
                             match tryProp root "_ARRAY_DIMENSIONS" with
-                            | Some arr when arr.ValueKind = JsonValueKind.Array -> Some (jsonStringList arr)
+                            | Some arr when arr.ValueKind = JsonValueKind.Array -> jsonStringList arr
                             | _ -> None
                         (dn, parseBladeLayout where_ shape (Some root))
                     with _ -> (None, Ok None)
@@ -770,12 +778,12 @@ let parseArrayMetaV3 (name: string) (arrayDir: string) (zarrJson: string) : Resu
                 | Some cke ->
                     let ename =
                         match tryProp cke "name" with
-                        | Some n when n.ValueKind = JsonValueKind.String -> n.GetString()
+                        | Some n when n.ValueKind = JsonValueKind.String -> Blade.Nullness.jsonText n
                         | _ -> "default"
                     let csep dflt =
                         tryProp cke "configuration"
                         |> Option.bind (fun c -> tryProp c "separator")
-                        |> Option.map (_.GetString())
+                        |> Option.map (fun e -> match e.GetString() with null -> "" | s -> s)  // a JSON null is refused below, as ''
                         |> Option.defaultValue dflt
                     match ename with
                     | "default" -> ("c", csep "/")
@@ -789,7 +797,7 @@ let parseArrayMetaV3 (name: string) (arrayDir: string) (zarrJson: string) : Resu
             let dimNames =
                 match tryProp root "dimension_names" with
                 | Some dn when dn.ValueKind = JsonValueKind.Array ->
-                    let names = dn.EnumerateArray() |> Seq.map (fun e -> if e.ValueKind = JsonValueKind.String then e.GetString() else "") |> List.ofSeq
+                    let names = dn.EnumerateArray() |> Seq.map (fun e -> if e.ValueKind = JsonValueKind.String then Blade.Nullness.jsonText e else "") |> List.ofSeq
                     if names |> List.exists String.IsNullOrEmpty then None else Some names
                 | _ -> None
             match parseBladeLayout where_ shape (tryProp root "attributes") with
@@ -837,7 +845,7 @@ let load (path: string) : ZarrStore =
         if not (isValidIdent n) then
             storeError path $"Zarr store '{path}': array name '{n}' is not a valid identifier (it becomes a struct field)"
     let leafName () =
-        let n = Path.GetFileName (full.TrimEnd [| '/' ; '\\' |])
+        let n = (Blade.Nullness.fileName (full.TrimEnd [| '/' ; '\\' |]))
         let n = if n.EndsWith ".zarr" then n.Substring(0, n.Length - 5) else n
         if isValidIdent n then n else "data"
     let v3Path = Path.Combine(full, "zarr.json")
@@ -859,7 +867,7 @@ let load (path: string) : ZarrStore =
                     use adoc = JsonDocument.Parse (File.ReadAllText (Path.Combine(d, "zarr.json")))
                     match adoc.RootElement.TryGetProperty "node_type" with
                     | true, nt when nt.ValueKind = JsonValueKind.String && nt.GetString() = "array" ->
-                        let name = Path.GetFileName d
+                        let name = Blade.Nullness.fileName d
                         checkName name
                         Some (loadArrayV3 name d)
                     | _ -> None)
@@ -872,7 +880,7 @@ let load (path: string) : ZarrStore =
             Directory.GetDirectories full
             |> Array.filter (fun d -> File.Exists (Path.Combine(d, ".zarray")))
             |> Array.map (fun d ->
-                let name = Path.GetFileName d
+                let name = Blade.Nullness.fileName d
                 checkName name
                 loadArrayV2 name d)
             |> Array.sortBy _.Name
@@ -1311,7 +1319,7 @@ let storeFingerprint (root: string) : string =
         let content = File.ReadAllBytes file
         sha.TransformBlock(content, 0, content.Length, null, 0) |> ignore
     sha.TransformFinalBlock([||], 0, 0) |> ignore
-    sha.Hash |> Array.map (sprintf "%02x") |> String.concat ""
+    (match sha.Hash with null -> Blade.Failure.unreachable "zarr provider" "SHA-256 has no hash after TransformFinalBlock" | h -> h) |> Array.map (sprintf "%02x") |> String.concat ""
 
 /// Max mtime over the store's files (fold-memo change stamp).
 let storeVersionStamp (root: string) : int64 =
@@ -2345,7 +2353,7 @@ module CppZarr =
     /// must emit tallyReportCpp before publishing its scalar results.
     let genStreamRowsTerminal (spec: ProviderReadSpec) (cppVarName: string) (destBuf: string)
                               (lo: string) (hi: string) (tally: string) : string list =
-        genStreamWindowCore (Some tally) None spec.FilePath spec.VarName cppVarName destBuf [ lo, hi ] spec.VarType
+        genStreamWindowCore (Some tally) None spec.FilePath spec.VarName cppVarName destBuf [ (lo, hi) ] spec.VarType
 
     /// Only the certified private statistical barrier may borrow this storage.
     /// Same normal None-validation core, same chunk reads/scan/global origin;
@@ -2355,7 +2363,7 @@ module CppZarr =
                             : Result<string list, string> =
         match rank1TerminalChunk spec with
         | Ok (chunk, 8) when chunk = capacity ->
-            Ok (genStreamWindowCore None (Some decode) spec.FilePath spec.VarName cppName dest [lo,hi] spec.VarType)
+            Ok (genStreamWindowCore None (Some decode) spec.FilePath spec.VarName cppName dest [(lo,hi)] spec.VarType)
         | _ -> Error "private-spool borrowed decode requires its exact certified rank-one local identity Float64 chunk capacity"
 
     /// The run [lo, hi) of a rank-1 dense variable read into `destBuf[0 ..
@@ -2367,7 +2375,7 @@ module CppZarr =
     /// window [lo, hi) with its chunk traffic counted into `io` and, when
     /// `cache` is given, served from the direct-mapped chunk slots.
     let genStreamRowsCounted (io: string) (cache: (string * int) option) (storePath: string) (varName: string) (cppVarName: string) (destBuf: string) (lo: string) (hi: string) (arrType: IRArrayType) : string list =
-        genStreamWindowCoreIo (Some io) cache None None storePath varName cppVarName destBuf [ lo, hi ] arrType
+        genStreamWindowCoreIo (Some io) cache None None storePath varName cppVarName destBuf [ (lo, hi) ] arrType
 
     /// The halo chunk cache's slot geometry for a rank-1 local Zarr variable:
     /// (one padded chunk's cells, its disk element C++ type, its bytes), or
@@ -2786,7 +2794,7 @@ module ZarrWrite =
                     | p, [] -> p
                     | p, _ -> p + sep + joined
                 let file = Path.Combine(arrayDir, key.Replace('/', Path.DirectorySeparatorChar))
-                Directory.CreateDirectory (Path.GetDirectoryName file) |> ignore
+                Blade.Nullness.directoryOf file |> Option.iter (Directory.CreateDirectory >> ignore)
                 File.WriteAllBytes(file, chunkBytesFor var coords)
 
     /// Write a Zarr v2 group store ("." chunk keys, .zgroup/.zarray/.zattrs).

@@ -828,17 +828,17 @@ let internal newCppEmission () : CppEmission =
             StreamedMask = ref Set.empty
             DeferredMask = ref Set.empty } }
 
-let private emissionStorage = System.Threading.AsyncLocal<CppEmission>()
+let private emissionStorage = System.Threading.AsyncLocal<CppEmission | null>()
 
 /// The current flow's emission state (a fresh one on first use in a flow that
 /// never began an assembly).
 let internal emission () : CppEmission =
-    let v = emissionStorage.Value
-    if isNull (box v) then
+    match emissionStorage.Value with
+    | null ->
         let fresh = newCppEmission ()
         emissionStorage.Value <- fresh
         fresh
-    else v
+    | v -> v
 
 /// Begin a compilation in this flow: install a FRESH emission state, never
 /// clearing the one found (it may be a parent flow's, shared with every sibling).
@@ -864,12 +864,13 @@ type EmitModes =
 let private defaultEmitModes : EmitModes =
     { SplitTiming = false; SplitTimingOnlyBinding = None; CudaEmit = false; MpiEmit = false }
 
-let private emitModesStorage = System.Threading.AsyncLocal<EmitModes>()
+let private emitModesStorage = System.Threading.AsyncLocal<EmitModes | null>()
 
 /// The current flow's settings.
 let emitModes () : EmitModes =
-    let v = emitModesStorage.Value
-    if isNull (box v) then defaultEmitModes else v
+    match emitModesStorage.Value with
+    | null -> defaultEmitModes
+    | v -> v
 
 /// Install new settings in the current flow.
 let private setEmitModes (m: EmitModes) : unit = emitModesStorage.Value <- m
@@ -1021,17 +1022,17 @@ let tryHoistModuleBindingDecl (name: string) (lines: string list) : (string * st
         |> List.mapi (fun i l -> (i, re.Match l))
         |> List.filter (fun (_, m) ->
             m.Success &&
-            (let ty = m.Groups.["ty"].Value.Trim()
+            (let ty = m.Groups["ty"].Value.Trim()
              ty <> "" && not (ty.Contains "&") &&
              (ty.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
               |> Array.forall (fun w -> not (reserved.Contains w)))))
     match matches with
     | [ (idx, m) ] ->
-        let ty = m.Groups.["ty"].Value.Trim()
+        let ty = m.Groups["ty"].Value.Trim()
         let decl = $"{ty} {name};"
         let rewritten =
             lines |> List.mapi (fun i l ->
-                if i = idx then $"""{(m.Groups.["ind"].Value)}{name} = {(m.Groups.["rhs"].Value)}"""
+                if i = idx then $"""{(m.Groups["ind"].Value)}{name} = {(m.Groups["rhs"].Value)}"""
                 else l)
         Some (decl, rewritten)
     | _ -> None
@@ -1541,7 +1542,7 @@ let ompSuppressedPhrase (reason: string) : string =
 /// Record an emitted OpenMP construct for `blade plan` (rule `omp`, applied):
 /// its spelling (the macro, first line) and where it sits.
 let recordOmpConstruct (subject: string) (construct: string) (where: string) : unit =
-    let c = construct.Split('\n').[0].Trim()
+    let c = (construct.Split('\n')[0]).Trim()
     if c <> "" then recordCodegenDecision "omp" subject Blade.Effects.Applied [ c; where ]
 
 /// The thread construct over a native intrinsic's OUTPUT-ROW loop (gram /
@@ -2122,6 +2123,7 @@ let isUnitExpr (expr: IRExpr) : bool =
 /// isUnitExpr through a let CHAIN: `let t = [..]; out = t` is a statement
 /// (gap G227: the lift pass binds an array literal assigned inside a kernel
 /// block this way; rendered as a value it became `auto x = void`, BL9002).
+// WALKER: spine -- follows a let chain to its tail; default isUnitExpr expr = the tail's own unit verdict, so no node is skipped
 let rec isUnitValue (expr: IRExpr) : bool =
     match expr with
     | IRLet (_, _, body) -> isUnitValue body
@@ -2376,20 +2378,27 @@ let addVarName id name ctx =
 let private cppReservedNameSets : Lazy<Map<string, System.Collections.Generic.HashSet<string>>> =
     lazy (
         let asm = System.Reflection.Assembly.GetExecutingAssembly()
-        use s = asm.GetManifestResourceStream "CppReservedNames.txt"
-        if isNull s then failwith "internal compiler error: the CppReservedNames.txt resource is missing from Blade.dll"
+        use s =
+            match asm.GetManifestResourceStream "CppReservedNames.txt" with
+            | null -> Blade.Failure.internalError "C++ names" "the CppReservedNames.txt resource is missing from Blade.dll"
+            | s -> s
         use r = new System.IO.StreamReader(s)
         let sets = System.Collections.Generic.Dictionary<string, System.Collections.Generic.HashSet<string>>()
-        let mutable cur : System.Collections.Generic.HashSet<string> = null
-        let mutable line = r.ReadLine()
-        while not (isNull line) do
+        let mutable cur : System.Collections.Generic.HashSet<string> | null = null
+        let mutable atEnd = false
+        while not atEnd do
+            match r.ReadLine() with
+            | null -> atEnd <- true
+            | line ->
             let t = line.Trim()
             if t.StartsWith "[" && t.Contains "]" then
-                cur <- System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
-                sets.[t.Substring(1, t.IndexOf ']' - 1)] <- cur
-            elif t <> "" && not (t.StartsWith "#") && not (isNull cur) then
-                for w in t.Split([| ' ' |], System.StringSplitOptions.RemoveEmptyEntries) do cur.Add w |> ignore
-            line <- r.ReadLine()
+                let set = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+                cur <- set
+                sets[t.Substring(1, t.IndexOf ']' - 1)] <- set
+            elif t <> "" && not (t.StartsWith "#") then
+                match cur with
+                | null -> ()
+                | cur -> for w in t.Split([| ' ' |], System.StringSplitOptions.RemoveEmptyEntries) do cur.Add w |> ignore
         sets |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq)
 
 let private reservedIn (section: string) (s: string) : bool =
@@ -2468,6 +2477,7 @@ let prefixFamilyHole (taken: string -> bool) (s: string) : string =
 /// A binding reached again through its own value (no let table builds one) is
 /// kept whole.
 let expandStage (ctx: CodeGenContext) (w: IRExpr) : IRExpr list =
+    // WALKER: spine -- expands a <$> stage through compositions and StageCompositions bindings; default [w] = "one callable stage", safe because the kernel slot then resolves it as a callable (an unresolvable one is refused there)
     let rec go (seen: Set<IRId>) (w: IRExpr) =
         match w with
         | IRCompose (f, g) -> go seen f @ go seen g
@@ -2574,7 +2584,7 @@ let installCppNameTable (modul: IRModule) : IRModule =
     let keptOfGroup =
         modul.Functions
         |> List.groupBy (fun f -> baseCppName f.Name)
-        |> List.choose (fun (_, fs) ->
+        |> List.choose (fun (_spelling, fs) ->
             match fs |> List.distinctBy _.Id with
             | [] | [_] -> None
             | many ->
@@ -2595,20 +2605,20 @@ let installCppNameTable (modul: IRModule) : IRModule =
             let besideGenerated =
                 bindingSpellings |> Set.exists (fun b -> b <> s && s.StartsWith (b + "_") && generatedNameSuffix (s.Substring b.Length))
             if callableSpellingReserved adl s || emitterName s || bindingSpellings.Contains s || keptOfGroup.Contains f.Id || besideGenerated then
-                callableNames.[f.Id] <- fresh s
+                callableNames[f.Id] <- fresh s
     // BINDINGS.
     let renames = System.Collections.Generic.Dictionary<string, string>(System.StringComparer.Ordinal)
-    for raw in generatedSuffixAtRisk bindingRaws do renames.[raw] <- fresh (baseCppName raw)
+    for raw in generatedSuffixAtRisk bindingRaws do renames[raw] <- fresh (baseCppName raw)
     for b in modul.Bindings do
         if not (b.Name.StartsWith "_(") && not (renames.ContainsKey b.Name)
            && (valueSpellingReserved (functionValued b.Type) (baseCppName b.Name) || emitterName (baseCppName b.Name)) then
-            renames.[b.Name] <- fresh (baseCppName b.Name)
+            renames[b.Name] <- fresh (baseCppName b.Name)
     let emitted (raw: string) = match renames.TryGetValue raw with | true, t -> t | _ -> baseCppName raw
     for (spelling, raws) in bindingRaws |> List.groupBy emitted do
         if raws.Length > 1 then
             let keep = match raws |> List.tryFind (fun r -> r = spelling) with Some r -> r | None -> List.min raws
             for r in raws do
-                if r <> keep then renames.[r] <- fresh spelling
+                if r <> keep then renames[r] <- fresh spelling
     // PARAMETERS and CAPTURES (emitted raw): a keyword or reserved spelling moves.
     let rawSpellings =
         seq {
@@ -2631,7 +2641,7 @@ let installCppNameTable (modul: IRModule) : IRModule =
                             // a keyword: its `_` spelling, unless the program spells that too
                             let b = baseCppName name
                             if rawSpellings.Contains b || reservedAny b then fresh b else b
-                    valueMoves.[name] <- t
+                    valueMoves[name] <- t
                     Some t
             if Set.contains name cppReservedWords || valueSpellingReserved functionValuedName name || emitterName name then
                 (moved ()).Value
@@ -2738,7 +2748,7 @@ let isRaggedArrayType (arrTy: IRArrayType) : bool =
 /// sub-view binding emission, reduce (both forms), IRExtent, and print, so
 /// the accessor never disagrees with the declared type.
 let isRaggedRowType (arrTy: IRArrayType) : bool =
-    arrTy.IndexTypes.Length = 1 && isRaggedRowKind arrTy.IndexTypes.[0].IxKind
+    arrTy.IndexTypes.Length = 1 && isRaggedRowKind (arrTy.IndexTypes[0].IxKind)
 
 
 /// Detect whether an IRArrayType represents a DepIdx array -- outer Idx plus an
@@ -2832,7 +2842,7 @@ let rec elemTypeToCpp (ty: IRType) : string =
     | InvalidElem ->
         let cell = exprWarningsCell ()
         cell.Value <- cell.Value @
-            [sprintf "elemTypeToCpp: invalid type in element position: %A" ty]
+            [$"elemTypeToCpp: invalid type in element position: {Blade.IRPrint.ppIRType ty}"]
         "BLADE_INVALID_ELEM_TYPE"
     | _ ->
         // FuncElem / ArrayElem / TupleElem / other: delegate to irTypeToCpp.

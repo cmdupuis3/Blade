@@ -531,7 +531,7 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
                 let uid = env.Shared.Builder.FreshId()
                 let r = ixL.Rank
                 let pNames = List.init r (fun m -> $"__sg{uid}_{m}")
-                let pVar m = synAt (ExprVar pNames.[m])
+                let pVar m = synAt (ExprVar (pNames[m]))
                 let lit (n: int) = synAt (ExprLit (LitInt (int64 n)))
                 let add a b = synAt (ExprBinOp (Elementwise, OpAdd, a, b))
                 // The kernel receives the range's PREFIX OFFSETS

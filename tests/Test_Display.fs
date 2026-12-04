@@ -168,7 +168,7 @@ add "REPL channel: the frame is a whole line at column 0 of stdout" (fun () ->
         | None -> false, sprintf "no sentinel line in %A" lines
         | Some i ->
             // Column 0 by construction, and NOTHING but the frame on the line.
-            let l = lines.[i]
+            let l = lines[i]
             let json = l.Substring F.Sentinel.Length
             (json.StartsWith "{" && json.EndsWith "}" && not (json.Contains "\n")),
             $"line {i} = {json}")
@@ -365,7 +365,7 @@ add "plot: a title with quotes, a backslash and a tab still parses" (fun () ->
     | Error e -> false, e
     | Ok doc ->
         let layout = doc.RootElement.GetProperty("data").GetProperty "layout"
-        let text = (layout.GetProperty("title").GetProperty "text").GetString()
+        let text = Blade.Nullness.jsonText (layout.GetProperty("title").GetProperty "text")
         // Round trip: the reader hands back the ORIGINAL characters, not the
         // escapes -- the escaping is transport, not content.
         eq "he said \"hi\"\tand\\left" text)
@@ -419,7 +419,7 @@ add "plot: json_num of a non-finite scalar slot is null too" (fun () ->
         let trace = (doc.RootElement.GetProperty("data").GetProperty "data").EnumerateArray() |> Seq.head
         let row (i: int) =
             (trace.GetProperty "z").EnumerateArray() |> Seq.item i
-            |> fun r -> r.EnumerateArray() |> Seq.map (_.ValueKind.ToString()) |> String.concat ","
+            |> fun r -> r.EnumerateArray() |> Seq.map (fun e -> string e.ValueKind) |> String.concat ","
         ((trace.GetProperty "ncontours").GetInt32() = 5
          && row 0 = "Number,Null" && row 1 = "Null,Number"),
         $"row0={(row 0)} row1={(row 1)}")
@@ -794,11 +794,11 @@ add "the sink takes stream frames only, and leaves the buffer alone" (fun () ->
             text.Replace("\r\n", "\n").Split('\n')
             |> Array.filter (fun l -> l.StartsWith F.Sentinel)
         let sunkIsStream =
-            seen.Count = 1 && seen.[0].StartsWith (F.Sentinel + F.headFor F.StreamMime)
+            seen.Count = 1 && seen[0].StartsWith (F.Sentinel + F.headFor F.StreamMime)
         // The stream frame is NOT also on stdout: section 3 of the spec
         // forbids delivering one frame twice.
         let stdoutIsPlotlyOnly =
-            frames.Length = 1 && frames.[0].Contains "application/vnd.plotly.v1+json"
+            frames.Length = 1 && frames[0].Contains "application/vnd.plotly.v1+json"
         (sunkIsStream && stdoutIsPlotlyOnly),
         $"sunk={seen.Count} stdoutFrames={frames.Length}")
 

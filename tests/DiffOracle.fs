@@ -68,7 +68,7 @@ let private runBlade (exePath: string) (srcFile: string) : Result<string, string
         psi.RedirectStandardError <- true
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
-        use proc = Process.Start(psi)
+        use proc = Blade.Nullness.startProcess psi
         let outT = Blade.Runtime.readToEndOffPool proc.StandardOutput
         let errT = Blade.Runtime.readToEndOffPool proc.StandardError
         if not (proc.WaitForExit(180000)) then
@@ -126,7 +126,7 @@ let runDiffOracleTests (oracleExe: string) (categories: string list) : BlockResu
         printfn "Skipped: requires g++."
         { Block = blockName; Passed = 0; Failed = 0; Skipped = 1; FailedNames = [] }
     else
-        let thisExe = Environment.ProcessPath
+        let thisExe = match Environment.ProcessPath with null -> Blade.Failure.unreachable "diff oracle" "the test process has no executable path" | p -> p
         printfn "current: %s" thisExe
         printfn "oracle:  %s" (Path.GetFullPath oracleExe)
         // Per PROCESS, like the interp differential: a fixed name lets two
@@ -163,7 +163,7 @@ let runDiffOracleTests (oracleExe: string) (categories: string list) : BlockResu
                             resultLine Pass name "oracle agrees (old unsound path did not fire for this shape)"
                         else
                             resultLine Pass name "values identical"
-                    | Ok mine, Ok theirs when Set.contains name correctedSlice ->
+                    | Ok _, Ok _ when Set.contains name correctedSlice ->
                         // Corrected-semantics slice: this divergence is the point.
                         passed <- passed + 1
                         resultLine Pass name "INTENTIONAL divergence from pinned oracle confirmed (corrected semantics; corpus EXPECTs are ground truth)"

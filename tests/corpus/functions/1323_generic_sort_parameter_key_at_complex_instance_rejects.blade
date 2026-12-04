@@ -1,0 +1,15 @@
+// TEST: A Generic Sort Whose Key Is A Function Parameter, At A Complex Instance (rejects)
+// ============================================================================
+// K10 finding F7 (ledger G351): after monomorphization the sort key's result
+// is checked once more (BL3033: a complex value has no order). The check
+// resolved only a key that names a callable; a key that is a function
+// PARAMETER (or an `if` choosing a lambda) answered "unknown" and was skipped,
+// and the back ends then refused the program with an internal-sounding
+// BL7004 ("key must resolve to a single-parameter callable"). Such a key is
+// judged by its own function type's result now.
+// ============================================================================
+// ERROR: BL3033
+// ERROR-CONTAINS: at this instance it returns Complex128
+function srt(a: T^1, k: (T) -> T) = sort(a, k)
+let a: Array<Complex128 like Idx<3>> = [complex(1.0, 0.0), complex(3.0, 0.0), complex(2.0, 0.0)]
+let s = srt(a, lambda(x: Complex128) -> x)

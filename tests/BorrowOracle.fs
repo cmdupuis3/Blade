@@ -92,9 +92,9 @@ let printedEntries (stdout: string) : (string * string) list =
         let entries = Collections.Generic.List<string * Text.StringBuilder>()
         for line in text.Split('\n') do
             let m = entryHead.Match line
-            if m.Success then entries.Add((m.Groups.[1].Value, Text.StringBuilder(m.Groups.[2].Value)))
+            if m.Success then entries.Add((m.Groups[1].Value, Text.StringBuilder(m.Groups[2].Value)))
             elif entries.Count = 0 then entries.Add(("(preamble)", Text.StringBuilder(line)))
-            else (snd entries.[entries.Count - 1]).Append('\n').Append(line) |> ignore
+            else (snd (entries[entries.Count - 1])).Append('\n').Append(line) |> ignore
         [ for (n, sb) in entries -> (n, sb.ToString()) ]
 
 /// The first entry that differs between two runs: in A's order, then the
@@ -230,11 +230,11 @@ let private runAhead (items: 'A[]) (work: 'A -> 'B) : int -> 'B =
     let mutable started = 0
     fun (i: int) ->
         while started < items.Length && started < i + maxInFlight do
-            let item = items.[started]
-            tasks.[started] <- Task.Factory.StartNew<'B>(Func<'B>(fun () -> work item), TaskCreationOptions.LongRunning)
+            let item = items[started]
+            tasks[started] <- Task.Factory.StartNew<'B>(Func<'B>(fun () -> work item), TaskCreationOptions.LongRunning)
             started <- started + 1
-        let t = tasks.[i]
-        tasks.[i] <- Unchecked.defaultof<Task<'B>>
+        let t = tasks[i]
+        tasks[i] <- Unchecked.defaultof<Task<'B>>
         t.GetAwaiter().GetResult()
 
 /// The per-directory tally and the DIFFER findings.
@@ -284,7 +284,7 @@ let private runDirectory (strict: bool) (tmpRoot: string) (dir: string) (fail: s
     let mutable refused = 0
     let differ = Collections.Generic.List<string * Verdict>()
     for i in 0 .. items.Length - 1 do
-        let (name, _) = items.[i]
+        let (name, _) = items[i]
         match fronts i with
         | Refused _ -> refused <- refused + 1
         | Lowered (irA, ir) ->
@@ -416,7 +416,7 @@ let runBorrowOracle (dirs: string list) (strict: bool) (censusPath: string optio
 /// under readings A and B, each output printed, then the verdict. No g++.
 let runOracleOnFile (path: string) : int =
     let source = File.ReadAllText path
-    let name = Path.GetFileNameWithoutExtension path
+    let name = Blade.Nullness.fileStem path
     let tmpRoot = Path.Combine(Path.GetTempPath(), $"blade_borrow_oracle_{Diagnostics.Process.GetCurrentProcess().Id}")
     Directory.CreateDirectory tmpRoot |> ignore
     let r = runFullTest name source tmpRoot false

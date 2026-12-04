@@ -88,7 +88,7 @@ let dumpAll () =
     let fmt2D (r: int) (c: int) (xs: float[]) =
         "[" + (String.concat ", "
                  [ for i in 0 .. r - 1 ->
-                     "[" + (String.concat ", " [ for j in 0 .. c - 1 -> fmt xs.[i * c + j] ]) + "]" ]) + "]"
+                     "[" + (String.concat ", " [ for j in 0 .. c - 1 -> fmt (xs[i * c + j]) ]) + "]" ]) + "]"
 
     // corpus spectra/044: fft2 of the (0,0) impulse, 4x4 (radix-2 x radix-2).
     let imp44 = [| yield 1.0; for _ in 1 .. 15 -> 0.0 |]
@@ -112,7 +112,7 @@ let dumpAll () =
     let y88 = ifft2 8 8 (fft2 8 8 x88)
     let mutable resid46 = 0.0
     for t in 0 .. 63 do
-        let d = y88.[t] - x88.[t]
+        let d = y88[t] - x88[t]
         resid46 <- resid46 + d * d
     printfn "// corpus spectra/046 (roundtrip 8x8): resid actual = %s" (fmt resid46)
     printfn ""
@@ -128,11 +128,11 @@ let dumpAll () =
     let mutable sx47 = 0.0
     for i in 0 .. 5 do
         for j in 0 .. 3 do
-            sx47 <- sx47 + x64.[i * 4 + j] * x64.[i * 4 + j]
+            sx47 <- sx47 + x64[i * 4 + j] * x64[i * 4 + j]
     let mutable sXX47 = 0.0
     for i in 0 .. 5 do
         for j in 0 .. 3 do
-            let z = sX47.[i * 4 + j]
+            let z = sX47[i * 4 + j]
             sXX47 <- sXX47 + z.Re * z.Re + z.Im * z.Im
     printfn "//   resid (oracle order) = %s" (fmt (sXX47 - 24.0 * sx47))
     printfn "// EXPECT: parseval_ok = %b" (abs (sXX47 - 24.0 * sx47) < 1.0e-9)
@@ -146,9 +146,9 @@ let dumpAll () =
     for s in 0 .. 2 do
         for i in 0 .. 3 do
             for j in 0 .. 3 do
-                f48.[i * 4 + j] <- 1.0 * float (s + 1) * float (i * 4 + j)
+                f48[i * 4 + j] <- 1.0 * float (s + 1) * float (i * 4 + j)
         let sX = fft2 4 4 f48
-        acc48 <- acc48 + sX.[0 * 4 + 0].Re + sX.[2 * 4 + 1].Im
+        acc48 <- acc48 + sX[0 * 4 + 0].Re + sX[2 * 4 + 1].Im
     printfn "// corpus spectra/048 (fft2 in loop on mut field):"
     printfn "// EXPECT: acc = %s" (fmt acc48)
     printfn ""

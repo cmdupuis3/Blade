@@ -176,7 +176,7 @@ let private kernelOwnedLet (id: IRId) (value: IRExpr) (body: IRExpr) : IRId list
         iterIRExpr (fun n ->
             match n with
             | IRVar (v, _) ->
-                refCount.[v] <- (match refCount.TryGetValue v with | true, k -> k + 1 | _ -> 1)
+                refCount[v] <- (match refCount.TryGetValue v with | true, k -> k + 1 | _ -> 1)
                 (match resolveCallable n with
                  | Some c -> for cap in c.Captures do captured.Add cap.Id |> ignore
                  | None -> ())
@@ -188,7 +188,7 @@ let private kernelOwnedLet (id: IRId) (value: IRExpr) (body: IRExpr) : IRId list
     let rec walk (e: IRExpr) =
         match e with
         | IRVar (v, _) when v = id -> ok <- false
-        | IRVar (v, _) ->
+        | IRVar _ ->
             // a callable that captures the let could hold it
             (match resolveCallable e with
              | Some c when c.Captures |> List.exists (fun cap -> cap.Id = id) -> ok <- false
@@ -323,7 +323,7 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         // the interpreter's Math.FusedMultiplyAdd under any -ffp-contract --
         // contraction only ever fuses SEPARATE nodes, never unfuses this one.
         renderOrderedCall [ a; b; c ] ([ a; b; c ] |> List.map (exprToCppCore subst names))
-            (fun ps -> $"std::fma({ps.[0]}, {ps.[1]}, {ps.[2]})")
+            (fun ps -> $"std::fma({ps[0]}, {ps[1]}, {ps[2]})")
     | IRRandAt (kind, args, weights) ->
         renderRandAt kind (args |> List.map (exprToCppCore subst names))
                      (weights |> Option.map (fun (w, n) -> (exprToCppCore subst names w, n)))
@@ -337,7 +337,7 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
             | Some ETFloat32 -> complexCppTypeName ETComplex64
             | _ -> complexCppTypeName ETComplex128  // Float64 default
         renderOrderedCall [ re; im ] ([ re; im ] |> List.map (exprToCppCore subst names))
-            (fun ps -> $"{cppType}({ps.[0]}, {ps.[1]})")
+            (fun ps -> $"{cppType}({ps[0]}, {ps[1]})")
     | IRTupleProj _ when (flatTupleProjection expr).IsSome ->
         renderFlatTupleProj subst names expr
     | IRTupleProj (e, i, isFlat) ->
@@ -437,7 +437,7 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
     | IRBind (comp, cont) ->
         // Monadic bind - comp >>= cont
         $"{(exprToCppCore subst names cont)}({(exprToCppCore subst names comp)})"
-    | IRReynolds (kernel, isAntisym) ->
+    | IRReynolds _ ->
         // Reynolds operator wraps kernel
         exprError "reynolds wrapper in expression position"
     | IRZip arrs ->
@@ -449,13 +449,13 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         exprError "stack(...) must be bound to a let before it is used in an expression"
     | IRJoin _ ->
         exprError "join(...) must be bound to a let before it is used in an expression"
-    | IRSlice (arr, dim, start, stop) ->
+    | IRSlice _ ->
         exprError "slice not yet implemented in codegen"
-    | IRCurry (arr, idx, resultRank) ->
+    | IRCurry (arr, idx, _) ->
         $"{(exprToCppCore subst names arr)}[{(exprToCppCore subst names idx)}]"
     | IRTupleCons (head, tail) ->
         renderOrderedCall [ head; tail ] ([ head; tail ] |> List.map (exprToCppCore subst names))
-            (fun ps -> $"std::tuple_cat(std::make_tuple({ps.[0]}), {ps.[1]})")
+            (fun ps -> $"std::tuple_cat(std::make_tuple({ps[0]}), {ps[1]})")
     | IRTupleDecons tuple ->
         exprToCppCore subst names tuple  // Decons is handled by projection
     | IRMatch (scrutinee, cases) ->
@@ -482,9 +482,9 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         | _ -> $"{(exprToCppCore subst names pack)}[{(exprToCppCore subst names idx)}]"
     | IRPolyTail _ ->
         exprError "IRPolyTail should not reach codegen (parameter pack was not monomorphized)"
-    | IRParallel (a, b, _) ->
+    | IRParallel _ ->
         exprError "parallel combinator in expression position"
-    | IRFusion (a, b) ->
+    | IRFusion _ ->
         exprError "fusion combinator in expression position"
     | IRChoice (a, b) ->
         // a <|> b: the left operand is bound to a temporary so it is
@@ -499,13 +499,13 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         renderGuardExpr subst names cond body
     | IRCompose (f, g) ->
         renderComposeExpr subst names f g
-    | IRComposeObj (f, g) ->
+    | IRComposeObj _ ->
         exprError "compose_obj in expression position"
-    | IRComposeMeth (f, g) ->
+    | IRComposeMeth _ ->
         exprError "compose_meth in expression position"
-    | IRArrayProduct (a, b) ->
+    | IRArrayProduct _ ->
         exprError "array_product in expression position"
-    | IRFunctorMap (f, c) ->
+    | IRFunctorMap _ ->
         exprError "functor_map in expression position"
     | IRConstraintCheck (cond, blCode, message, span) ->
         // Expression-position fallback: a portable IIFE so the guard still
@@ -521,7 +521,7 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         exprError "break_if (a rec-array while guard) in expression position"
     | IRAssign (target, value) ->
         renderAssignExpr subst names target value
-    | IRForRange (vid, lo, hi, body) ->
+    | IRForRange _ ->
         exprError "for-range loop in expression position"
     | IROpaqueExtent ->
         // IROpaqueExtent is a marker that lives inside an IRIndexType.Extent
@@ -552,7 +552,7 @@ and private renderLiteralTableRead (subst: SubstMap) (names: Map<IRId, string>) 
         $"std::array<{elemStr}, {elems.Length}>{{{{ {cells} }}}}[{pStr}]"
 
 /// exprToCppCore's variable reference.
-and private renderVarExpr (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) (id: IRId) : string =
+and private renderVarExpr (_subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) (id: IRId) : string =
     // A reference to a lifted callable WITH captures cannot stand bare
     // in value position: the lifted C++ function carries trailing
     // capture params, so the bare name neither converts to a
@@ -654,10 +654,10 @@ and private renderTupleProjExpr (subst: SubstMap) (names: Map<IRId, string>) (e:
                 let mutable found = None
                 for idx in 0 .. ts.Length - 1 do
                     if found.IsNone then
-                        let count = IR.flattenTupleLeaves ts.[idx] |> List.length
+                        let count = IR.flattenTupleLeaves (ts[idx]) |> List.length
                         if targetFlat < offset + count then
-                            match ts.[idx] with
-                            | IRTTuple _ -> found <- Some (idx :: findPath ts.[idx] (targetFlat - offset))
+                            match ts[idx] with
+                            | IRTTuple _ -> found <- Some (idx :: findPath (ts[idx]) (targetFlat - offset))
                             | _ -> found <- Some [idx]
                         offset <- offset + count
                 found |> Option.defaultValue [i]
@@ -725,7 +725,7 @@ and private renderProdSumExpr (subst: SubstMap) (names: Map<IRId, string>) (args
     // and every fold form below read plain names.
     let isPlainOperand (s: string) =
         s.Length > 0
-        && (System.Char.IsLetter s.[0] || s.[0] = '_')
+        && (System.Char.IsLetter (s[0]) || s[0] = '_')
         && s |> Seq.forall (fun c -> System.Char.IsLetterOrDigit c || c = '_')
     let rawStrs = args |> List.map (exprToCppCore subst names)
     // (a UNARY prodsum too: its serial form re-spells the operand per
@@ -825,7 +825,7 @@ and private renderProdSumFold (args: IRExpr list) (opStrs: string list) : string
         // evaluated exactly once, as it is today.
         let isPlainName (s: string) =
             s.Length > 0
-            && (System.Char.IsLetter s.[0] || s.[0] = '_')
+            && (System.Char.IsLetter (s[0]) || s[0] = '_')
             && s |> Seq.forall (fun c -> System.Char.IsLetterOrDigit c || c = '_')
         let needAlias = argStrs |> List.exists (isPlainName >> not)
         let opNames =
@@ -1043,7 +1043,7 @@ and private renderAssignExpr (subst: SubstMap) (names: Map<IRId, string>) (targe
             let idxStr = idxs |> List.map (fun i -> $"[{(exprToCppCore subst names i)}]") |> String.concat ""
             $"{arrStr}{idxStr}"
         | LVField (obj, f) -> $"{(exprToCppCore subst names obj)}.{f}"
-        | LVOther e -> exprError "invalid assignment target"
+        | LVOther _ -> exprError "invalid assignment target"
     // Copy-in-place: a sole-owner mut keeps ONE pool for the whole program. The
     // wrapper is NOT repointed at the RHS; the RHS's elements are copied
     // into the pool the mut has always owned, which leaves the RHS temp
@@ -1054,9 +1054,9 @@ and private renderAssignExpr (subst: SubstMap) (names: Map<IRId, string>) (targe
     match target, value with
     | LVVar tid, IRVar (rid, _) when (match Map.tryFind rid (kernelMoves ()) with Some (t, _) -> t = tid | None -> false)
                                     && (kernelMoveFrees ()).ContainsKey rid ->
-        let (_, n) = (kernelMoves ()).[rid]
+        let (_, n) = (kernelMoves ())[rid]
         let rhsStr = Map.tryFind rid names |> Option.defaultValue ((localVarName rid))
-        let frees = (kernelMoveFrees ()).[rid] |> String.concat " "
+        let frees = (kernelMoveFrees ())[rid] |> String.concat " "
         $"std::copy_n(pool_base({rhsStr}.data), {n}, pool_base({targetStr}.data)); {frees.TrimEnd(';')}"
     | _ ->
     match copyInPlaceAssign target value with
@@ -1105,7 +1105,7 @@ and renderIndexStore (subst: SubstMap) (names: Map<IRId, string>) arr indices (v
             // a write into a wreath pool is refused here rather than emitted
             // as a plain-multiset fold.
             (match slots |> List.tryFind (fun s -> s.Symmetry = SymWreath) with
-             | Some ix -> failwith (orbitStorageUnsupported "element write into a wreath pool (renderIndexStore)" (orbitLevelsOf ix))
+             | Some ix -> Blade.Failure.unsupported (orbitStorageUnsupported "element write into a wreath pool (renderIndexStore)" (orbitLevelsOf ix))
              | None -> ())
             let arrStr = exprToCppCore subst names arr
             let elemTypeStr = irTypeToCpp arrTy.ElemType
@@ -1117,7 +1117,7 @@ and renderIndexStore (subst: SubstMap) (names: Map<IRId, string>) arr indices (v
             let mutable transforms = []      // (parityVar, tfStr) per compact group
             for s in slots do
                 let a = max 1 s.Rank
-                let these = [ for j in 0 .. a - 1 -> idxStrs.[cursor + j] ]
+                let these = [ for j in 0 .. a - 1 -> idxStrs[cursor + j] ]
                 cursor <- cursor + a
                 if s.Symmetry <> SymNone && a >= 2 then
                     let beh = behaviorFor s.Symmetry
@@ -1126,7 +1126,7 @@ and renderIndexStore (subst: SubstMap) (names: Map<IRId, string>) arr indices (v
                         | CanonSortStrict -> "true"
                         | CanonSort | CanonNone -> "false"
                         | CanonWreathFold ->
-                            failwith (orbitStorageUnsupported "element write (canon_fold emission)" (orbitLevelsOf s))
+                            Blade.Failure.unsupported (orbitStorageUnsupported "element write (canon_fold emission)" (orbitLevelsOf s))
                     let tf =
                         match beh.ReadTransform () with
                         | TfIdentity -> "nested_array_utilities::ReadTransform::Identity"
@@ -1162,6 +1162,7 @@ and renderIndexStore (subst: SubstMap) (names: Map<IRId, string>) arr indices (v
         else None
     | _ -> None
 
+// WALKER: evaluator -- chain of named read attempts (compound, wreath, lazy compact, dense partial sub-view); each default None = "not this read form", safe because the chain ends in rawSubscript, the ordinary positional read
 and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : string =
     let arrStr = exprToCppCore subst names arr
     // Lazy sign-on-read: a compact-group (Symmetric/Antisymmetric/Hermitian,
@@ -1256,7 +1257,7 @@ and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : s
                 let mutable ok = true
                 for s in slots do
                     let a = max 1 s.Rank
-                    let these = [ for j in 0 .. a - 1 -> idxStrs.[cursor + j] ]
+                    let these = [ for j in 0 .. a - 1 -> idxStrs[cursor + j] ]
                     cursor <- cursor + a
                     if s.Symmetry <> SymNone && a >= 2 then
                         let beh = behaviorFor s.Symmetry
@@ -1274,8 +1275,8 @@ and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : s
                             // declines -- combined with other slots, or at the
                             // wrong arity -- which TypeCheck refuses. Backstop.
                             | CanonWreathFold ->
-                                failwith (orbitStorageUnsupported "lazy compact read (canon_fold emission)"
-                                                                  (orbitLevelsOf s))
+                                Blade.Failure.unsupported (orbitStorageUnsupported "lazy compact read (canon_fold emission)"
+                                                                             (orbitLevelsOf s))
                         let tf =
                             match beh.ReadTransform () with
                             | TfIdentity -> "nested_array_utilities::ReadTransform::Identity"
@@ -1298,7 +1299,7 @@ and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : s
                         transforms <- transforms @ [ ($"__p{g}", tf) ]
                     elif s.Symmetry <> SymNone && a = 1 then
                         // arity-1 compact (e.g. SymIdx<1> = Idx): no fold.
-                        fetchParts <- fetchParts @ [ $"[{these.[0]}]" ]
+                        fetchParts <- fetchParts @ [ $"[{these[0]}]" ]
                     else
                         // plain slot(s): pass each index through directly.
                         for t in these do fetchParts <- fetchParts @ [ $"[{t}]" ]
@@ -1723,6 +1724,7 @@ and renderCompactionFold (names: Map<IRId, string>) (plan: Blade.Optimize.Compac
             $"[&]() {{ {guard}{wrapperStr} const size_t __rn = {m}; double __r = {y}.data[0] * {y}.data[0]; BLADE_FOLD_ROUND(__r); for (size_t __ri = 1; __ri < __rn; __ri++) {{ double __t = {y}.data[__ri] * {y}.data[__ri]; BLADE_FOLD_ROUND(__t); __r = {wname}(__r, __t); }} return __r; }}()"
     | _ -> "/* reduce: non-callable kernel (typechecker or IR bug) */"
 
+// WALKER: evaluator -- renders an expression-position fold; the defaults pick the general IIFE path, "not a bare range", "dense operand", "guard needed", and a kernel that is neither callable nor a function value is refused (exprError)
 and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernelExpr (initExpr: IRExpr option) : string =
     // An inline partial sparse read as the operand (`reduce(S((k, _)), (+))`):
     // the fold below spells its operand at every element read, the extent
@@ -1809,7 +1811,7 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
     let isStaticallyNonEmpty =
         match inferExprType arrExpr with
         | ArrayElem at when at.IndexTypes.Length >= 1 ->
-            match tryEvalIntIR at.IndexTypes.[at.IndexTypes.Length - 1].Extent with
+            match tryEvalIntIR (at.IndexTypes[at.IndexTypes.Length - 1].Extent) with
             | Some n -> n > 0L
             | None -> false
         | _ -> false
@@ -1967,7 +1969,7 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
             sprintf "[&]() { auto&& __rk = %s; %s%s __r = %s; for (size_t __ri = 1; __ri < %s; __ri++) { __r = __rk(__r, %s); } return __r; }()"
                 kStr guard elemStr (reduceAccAt "0") reduceBound (reduceAccAt "__ri")
     | _ ->
-        "/* reduce: non-callable kernel (typechecker or IR bug) */"
+        exprError "reduce: non-callable kernel (typechecker or IR bug)"
 
 
 
@@ -1983,6 +1985,7 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
 /// freed. The consumer's result is a scalar, never a view into the binding,
 /// so the free cannot dangle. The IIFE sits where the fold sat, so the call
 /// is evaluated exactly once, at the fold's own point in evaluation order.
+// WALKER: whitelist -- binds an inline array call once; the free is admitted only for a FreshPool dense AllocDense unsymmetric call result; default "" = "no free", safe because the binding then leaks instead of dangling (G221)
 and bindInlineArrayCall (subst: SubstMap) (names: Map<IRId, string>) (retains: bool) (call: IRExpr) (render: IRExpr -> string) : string =
     let fnv (t: string) =
         let mutable h = 2166136261u
@@ -2073,6 +2076,7 @@ and bindInlineGathers (subst: SubstMap) (names: Map<IRId, string>) (retains: boo
 /// rebinding). Otherwise it is left to the IIFE leak convention
 /// (materializeInlineForm's expression-position consumers): never a
 /// dangling read.
+// WALKER: spine -- copies an assignable kernel-local let mut c = G of a dense array; the effect visitor flags every IRAssign, call (IRApp view covers IRAppAt) and callable reference; defaults keep the plain binding exactly where the interpreter aliases
 and kernelLetCopy (subst: SubstMap) (names: Map<IRId, string>) (id: IRId) (value: IRExpr) (body: IRExpr) : (string list * string list) option =
     match value with
     | IRVar _ when Set.contains id (programMutableArrayLetsCell ()).Value ->
@@ -2328,6 +2332,7 @@ and renderUnitStmts (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) 
         $"(void)({(exprToCppCore subst names other)});"
 
 
+// WALKER: evaluator -- renders extents(a, dim): gather bind, group length, static literal, run-time extents table, range extent; the defaults fall to the general table read, and a non-array operand is refused (exprError)
 and renderExtentExpr (subst: SubstMap) (names: Map<IRId, string>) arr dim : string =
     // `extents(S((k, _)))` inline: one gather, bound and freed (it leaked).
     match arr with
@@ -2338,8 +2343,8 @@ and renderExtentExpr (subst: SubstMap) (names: Map<IRId, string>) arr dim : stri
     // row view is a bare pointer with no length of its own.
     | IRIndex (baseArr, [ gi ], _) when dim = 0
                                      && (match inferExprType baseArr with
-                                         | ArrayElem bat -> bat.IndexTypes.Length = 2 && bat.IndexTypes.[0].IxKind = IxKGroupOuter
-                                                            && bat.IndexTypes.[1].IxKind = IxKGroupMember
+                                         | ArrayElem bat -> bat.IndexTypes.Length = 2 && bat.IndexTypes[0].IxKind = IxKGroupOuter
+                                                            && bat.IndexTypes[1].IxKind = IxKGroupMember
                                          | _ -> false) ->
         let b = exprToCppCore subst names baseArr
         let iS = exprToCppCore subst names gi
@@ -2353,7 +2358,7 @@ and renderExtentExpr (subst: SubstMap) (names: Map<IRId, string>) arr dim : stri
     // those, etc.).
     match inferExprType arr with
     | ArrayElem at when dim < at.IndexTypes.Length ->
-        match tryEvalIntIR at.IndexTypes.[dim].Extent with
+        match tryEvalIntIR (at.IndexTypes[dim].Extent) with
         | Some n -> int64LiteralToCpp n
         | None ->
             let arrName = exprToCppCore subst names arr
@@ -2372,7 +2377,7 @@ and renderExtentExpr (subst: SubstMap) (names: Map<IRId, string>) arr dim : stri
             // A GROUP's row (G1) reaches a reader as a RaggedRow (a let-bound
             // row) or an Array<T, 1> view (a peeled kernel row): one overload
             // answers both.
-            if dim = 0 && at.IndexTypes.Length = 1 && at.IndexTypes.[0].IxKind = IxKGroupMember then
+            if dim = 0 && at.IndexTypes.Length = 1 && at.IndexTypes[0].IxKind = IxKGroupMember then
                 $"(int64_t)(group_row_len({arrName}))"
             elif isRaggedRow && dim = 0 then
                 $"(int64_t)({arrName}.len)"
@@ -2399,18 +2404,18 @@ and renderExtentExpr (subst: SubstMap) (names: Map<IRId, string>) arr dim : stri
             | ExprShape (children, _) -> children |> List.forall namesOnlyInScope
         match arr with
         | IRRange (idxTys, _) when dim < idxTys.Length ->
-            (match tryEvalIntIR idxTys.[dim].Extent with
+            (match tryEvalIntIR (idxTys[dim].Extent) with
              | Some n -> int64LiteralToCpp n
-             | None when namesOnlyInScope idxTys.[dim].Extent ->
-                 $"(int64_t)({exprToCppCore subst names idxTys.[dim].Extent})"
+             | None when namesOnlyInScope (idxTys[dim].Extent) ->
+                 $"(int64_t)({exprToCppCore subst names (idxTys[dim].Extent)})"
              | None -> exprError "extents(range<...>): the range's extent is not statically evaluable, and a virtual range has no runtime object to read it from -- take extents of a materialized array instead")
         | _ ->
-            // Should be unreachable -- typecheck rejects non-arrays. Surface a
-            // visible marker rather than emit garbage if the IR is malformed.
-            "/* extents: argument is not an array (typechecker bug) */"
+            // Should be unreachable -- typecheck rejects non-arrays. Refuse
+            // (coded) rather than emit garbage if the IR is malformed.
+            exprError "extents: argument is not an array (typechecker bug)"
 
 
-and genApplyCombinatorExpr (subst: SubstMap) (names: Map<IRId, string>) (info: ApplyInfo) : string =
+and genApplyCombinatorExpr (_subst: SubstMap) (names: Map<IRId, string>) (info: ApplyInfo) : string =
     let arrayNames = 
         info.Arrays |> List.mapi (fun i arr ->
             match arr with
@@ -2484,6 +2489,7 @@ and exprToCppWithVar (names: Map<IRId, string>) (varId: IRId) (varName: string) 
 /// question to the arms that actually consume the answer, so the arm list
 /// below is the single definition of which forms need one; a caller cannot
 /// drift out of step with it.
+// WALKER: evaluator -- materializes the inline array forms (mask, sort, linear algebra, range, uninit, small literals); default None = "not an inline form", safe because renderLetExpr / renderUnitStmts then render the ordinary auto __v = ... binding
 and materializeInlineForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: Lazy<string>) (form: IRExpr) : (string list * MaterializedAlloc list) option =
     match form with
     | IRMask (arrExpr, predExpr) ->
@@ -2663,7 +2669,7 @@ and materializeMaskForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
 /// runs only while n is under the plan's selectivity cap; otherwise this
 /// arm's plain counted pass runs and the compound does B4's pass itself. The
 /// fourth component is what the compound's emission adopts.
-and materializeMaskFormCounted (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (arrExpr: IRExpr) (predExpr: IRExpr) (countVar: string option) (gather: Blade.Optimize.CompactionPlan option) : (string list * MaterializedAlloc list * bool * Blade.Optimize.CompactionGatherCpp option) option =
+and materializeMaskFormCounted (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (_elemTypeStr: string) (arrExpr: IRExpr) (predExpr: IRExpr) (countVar: string option) (gather: Blade.Optimize.CompactionPlan option) : (string list * MaterializedAlloc list * bool * Blade.Optimize.CompactionGatherCpp option) option =
     let uncounted (r: (string list * MaterializedAlloc list) option) = r |> Option.map (fun (s, a) -> (s, a, false, None))
     // mask(A, pred) -> the Bool PRESENCE array over A's own index space,
     // m[i] = pred(A[i]). One pass, no value copying: compaction belongs
@@ -2814,7 +2820,7 @@ and materializeMaskFormCounted (subst: SubstMap) (names: Map<IRId, string>) (var
                 let members =
                     s.Members |> List.map (fun (cid, _, src) ->
                         let srcName = if Some src = maskSrc then Some arrName else Map.tryFind src names
-                        (cid, srcName, elemTypeToCpp s.ElemTypes.[cid]))
+                        (cid, srcName, elemTypeToCpp (s.ElemTypes[cid])))
                 if members |> List.exists (fun (_, n, _) -> n.IsNone) then
                     // a source this emission cannot name: the plain counted
                     // pass; the first companion runs the joint pass itself
@@ -3088,6 +3094,7 @@ and materializeUniqueForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
     ], [MatRawData (varName, ownedExtents)])
 
 
+// WALKER: evaluator -- emits sort(A, key) for a resolved one-parameter key, a key that is a function value (called as the value) or the identity-source / gather forms; an unresolved non-function key is refused (exprError), never sorted by a constant key
 and materializeSortForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (arrExpr: IRExpr) (keyExpr: IRExpr) : (string list * MaterializedAlloc list) option =
     // sort(A, key): STABLE ascending by key under the TOTAL preorder
     // `blade_rt::sort_key_less` (NaN keys first, all NaNs tie; -0.0 and +0.0
@@ -3097,8 +3104,12 @@ and materializeSortForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
     //
     // The key callable emits as a local wrapper closure (`__wrap_<id>_<var>`)
     // forwarding to the lifted function with captures by reference.
-    // Fallback for an unresolved key (shouldn't happen for well-typed sort
-    // calls): a constant key -- every element ties, input order kept.
+    // A key that is a FUNCTION VALUE no resolution reaches (a closure held by
+    // a binding, `let kf = factory(-1.0)`; a function-typed parameter) is
+    // called as the value it is, bound once, as renderReduceExpr does for a
+    // fold kernel (G260); no key cache (no plan names it). It rendered a
+    // constant key, so every element tied and the sort returned its input
+    // order (round K, lane k10b). Anything else is refused.
     let (wrapperCode, keyCall, keyParamCpp) =
         match resolveCallable keyExpr with
         | Some callable when callable.Params.Length = 1 ->
@@ -3106,7 +3117,10 @@ and materializeSortForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
             let p = callable.Params.Head
             let pcpp = match p.Type with ArrayElem arr -> cppArrayTypeStr arr | _ -> irTypeToCpp p.Type
             (code, wname, Some (callable.Id, pcpp))
-        | _ -> ([], "[](auto) { return 0; }", None)
+        | _ when (match stripUnits (inferExprType keyExpr) with FuncElem _ -> true | _ -> false) ->
+            let kname = $"{varName}__sk"
+            ([ $"auto&& {kname} = {exprToCppCore subst names keyExpr};" ], kname, None)
+        | _ -> ([], exprError "sort: the key is neither a single-parameter callable nor a function value", None)
     let plan = keyParamCpp |> Option.bind (fun (id, _) -> Blade.OptimizeSort.SortFormTable.tryKey id)
     let keyCache = plan |> Option.exists _.KeyCache
     // The cached key buffer, in the key's OWN type (never widened), filled in
@@ -3933,7 +3947,7 @@ and materializeArrayCopyForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
      | _ -> None)
 
 
-and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (lExpr: IRExpr) (rExpr: IRExpr) (sameArray: bool) : (string list * MaterializedAlloc list) option =
+and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (_elemTypeStr: string) (lExpr: IRExpr) (rExpr: IRExpr) (sameArray: bool) : (string list * MaterializedAlloc list) option =
     // gram(A, B) = A * B^H:  result[i][j] = sum_k A[i][k] * conj(B[j][k]).
     // A : m x n, B : p x n.  conj() is std::conj on complex, identity on real
     // (we always emit std::conj; for real element types it is a harmless
@@ -4055,7 +4069,6 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
          | Some call, _ -> Blade.LinAlgPatterns.recordRoute (decisionSpan ()) varName call resolved
          | None, _ -> Blade.LinAlgPatterns.recordUnroutable (decisionSpan ()) varName "gram" "the operands are not one BLAS precision over dense rows (mixed element types, or a non-dense layout): Blade's own loops")
         let shimEntry = resolved |> Option.map snd
-        let useShim = shimEntry.IsSome
         // Pool capacities for the shim's contiguity probe. See
         // `denseCellCountExpr`: the probe cannot derive these from the row
         // skeleton, and without them an n = 2 packed-symmetric operand passes
@@ -4443,7 +4456,7 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
      | _ -> None)
 
 
-and materializeGramApplyForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (lExpr: IRExpr) (rExpr: IRExpr) (xExpr: IRExpr) : (string list * MaterializedAlloc list) option =
+and materializeGramApplyForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (_elemTypeStr: string) (lExpr: IRExpr) (rExpr: IRExpr) (xExpr: IRExpr) : (string list * MaterializedAlloc list) option =
     // gram_apply(A, B, x) = A * (B^H * x):  y[i] = sum_k A[i][k] * t[k], with
     // t[k] = sum_j conj(B[j][k]) * x[j]. A : m x n, B : p x n, x : p. TWO
     // rank-1 pools (t: n cells, y: m cells) and no m x p matrix -- the action
@@ -4547,7 +4560,7 @@ and materializeGramApplyForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
                 MatPool (varName, outElemStr, 1, "nullptr", None, yOwned) ])
      | _ -> None)
 
-and materializeMatmulForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (lExpr: IRExpr) (rExpr: IRExpr) : (string list * MaterializedAlloc list) option =
+and materializeMatmulForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (_elemTypeStr: string) (lExpr: IRExpr) (rExpr: IRExpr) : (string list * MaterializedAlloc list) option =
     // matmul(A, B) = A * B:  result[i][j] = sum_t A[i][t] * B[t][j].
     // A : m x k, B : k x n -> DENSE m x n. No conjugation, no symmetry claim
     // (A*A is not symmetric), so unlike gram there is exactly one mode.
@@ -4989,7 +5002,7 @@ and materializeLuSolveForm (subst: SubstMap) (names: Map<IRId, string>) (varName
 /// G109): the routed arm hands it to `?getrs` instead of rebuilding the
 /// column-major factor from the row-major value (a released companion falls
 /// back to that copy inside `blade_lu_solve_cm_d`).
-and materializeLuSolveFormWith (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (lExpr: IRExpr) (pExpr: IRExpr) (rExpr: IRExpr) (transposed: bool) (companion: string option) : (string list * MaterializedAlloc list) option =
+and materializeLuSolveFormWith (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (_elemTypeStr: string) (lExpr: IRExpr) (pExpr: IRExpr) (rExpr: IRExpr) (transposed: bool) (companion: string option) : (string list * MaterializedAlloc list) option =
     // lu_solve(LU, piv, b) -> x with A x = b from the stored factors: x = b,
     // the pivot swaps applied in step order, the multipliers applied in the
     // solve form's fused order (k outer, i inner), then the same back
@@ -5069,7 +5082,7 @@ and materializeLuSolveFormWith (subst: SubstMap) (names: Map<IRId, string>) (var
               [MatPool (varName, outElemStr, 1, "nullptr", None, ownedExtents)])
      | _ -> None)
 
-and materializeSolveForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (mExpr: IRExpr) (rExpr: IRExpr) : (string list * MaterializedAlloc list) option =
+and materializeSolveForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (_elemTypeStr: string) (mExpr: IRExpr) (rExpr: IRExpr) : (string list * MaterializedAlloc list) option =
     // solve(A, b) -> x with A.x = b, by partial-pivoted LU. A : n x n dense,
     // b : n dense, x : a fresh dense rank-1 pool of n cells.
     //

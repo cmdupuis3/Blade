@@ -108,7 +108,7 @@ let rec private countLeaves (v: Value) : int =
 let rec private projectValue (v: Value) (i: int) (isFlat: bool) : Value =
     if not isFlat then
         match v with
-        | VTuple els when i >= 0 && i < els.Length -> els.[i]
+        | VTuple els when i >= 0 && i < els.Length -> els[i]
         | _ -> raise (InterpUnsupported "tuple projection of a non-tuple (deferred tuple did not force to a VTuple)")
     else
         match v with
@@ -117,10 +117,10 @@ let rec private projectValue (v: Value) (i: int) (isFlat: bool) : Value =
             let mutable result = None
             let mutable k = 0
             while result.IsNone && k < els.Length do
-                let c = countLeaves els.[k]
+                let c = countLeaves (els[k])
                 if i < offset + c then
-                    match els.[k] with
-                    | VTuple _ -> result <- Some (projectValue els.[k] (i - offset) true)
+                    match els[k] with
+                    | VTuple _ -> result <- Some (projectValue (els[k]) (i - offset) true)
                     | leaf -> result <- Some leaf
                 offset <- offset + c
                 k <- k + 1
@@ -227,7 +227,7 @@ let private coIterationGuard (bindings: LoopIndexBinding list) (inputs: Dictiona
           | Some bound ->
             for e in rest do
                 match e.Virtual, inputs.TryGetValue e.ArrayPosition with
-                | RealArray, (true, SReal a) when e.DimIndex < a.Extents.Length && a.Extents.[e.DimIndex] <> bound ->
+                | RealArray, (true, SReal a) when e.DimIndex < a.Extents.Length && a.Extents[e.DimIndex] <> bound ->
                     raise (InterpPanic ("BL8011", "co-iteration extent mismatch", None, 0))
                 | VirtualRange _, _ ->
                     (match rangeExtent e with
@@ -339,7 +339,7 @@ let private evalArrayLit (st: InterpState) (env: Env) (elems: IRExpr list) (arrT
 // Forward declarations resolved via the recursive block below.
 
 /// Public Force hook: drive a possibly-deferred Value to a concrete one.
-let rec force (st: InterpState) (env: Env) (v: Value) : Value =
+let rec force (st: InterpState) (_env: Env) (v: Value) : Value =
     match v with
     // READING B (BLADE_INTERP_READING=use): a suspension is evaluated afresh
     // at each use from the current inputs and never kept in its cell. Two uses
@@ -367,7 +367,7 @@ let rec force (st: InterpState) (env: Env) (v: Value) : Value =
                           | None -> forceExpr st denv expr)
                      | _ -> forceExpr st denv expr)
                 | _ -> forceExpr st denv expr
-            if st.WriteEpoch = epoch then st.ReadMemo.[v] <- struct (epoch, fv)
+            if st.WriteEpoch = epoch then st.ReadMemo[v] <- struct (epoch, fv)
             fv)
     | VDeferred (expr, denv) ->
         // Forced-on-read auto-print parity: a payload that is a module-level
@@ -476,11 +476,11 @@ and private forceKernelDeferredCaptures (st: InterpState) (env: Env) (anyDeferre
                                  | Some c ->
                                      (match c.V with
                                       | VDeferred (e2, env2) -> memberOf (seenT.Add tid) e2 env2
-                                      | VTuple vs when k < vs.Length -> rootIsMap seen vs.[k]
+                                      | VTuple vs when k < vs.Length -> rootIsMap seen (vs[k])
                                       | _ -> false)
                                  | None -> false)
                             | IRTuple es when k < es.Length ->
-                                (match es.[k] with
+                                (match es[k] with
                                  | IRApplyCombinator _ | IRComposeApply _ | IRFunctorMap _ -> true
                                  | IRVar (m, _) when not (seen.Contains m) ->
                                      (match envTryFind tenv m with
@@ -631,7 +631,7 @@ and private stageWalk (a: BladeArray) (staticElem: IRType option) (wrappers: IRE
                     o
             A.writeCell o coords value
         else
-            for i in 0L .. a.Extents.[level] - 1L do walk (level + 1) (i :: acc)
+            for i in 0L .. a.Extents[level] - 1L do walk (level + 1) (i :: acc)
     walk 0 []
     match out.Value with
     | Some o -> o
@@ -821,7 +821,7 @@ and private choiceArray (la: BladeArray) (ra: BladeArray) : BladeArray =
             let lval = A.readCell la coords
             A.writeCell out coords (if isNonZero lval then lval else A.readCell ra coords)
         else
-            for i in 0L .. la.Extents.[level] - 1L do walk (level + 1) (i :: acc)
+            for i in 0L .. la.Extents[level] - 1L do walk (level + 1) (i :: acc)
     walk 0 []
     out
 
@@ -935,7 +935,7 @@ and private forceSequence (st: InterpState) (env: Env) (elems: IRExpr list) (wra
         // representation is copied cell for cell (copyStore: dense, nested and
         // ragged stores alike; a compact child's cells are its store), so
         // `sequence(a, a)` holds two independent rows (Codex probe G, wave 9).
-        let rows = childVals |> List.map (function VArray a -> copyStore a.Data | _ -> failwith "unreachable") |> Array.ofList
+        let rows = childVals |> List.map (function VArray a -> copyStore a.Data | _ -> Blade.Failure.unreachable "interpreter" "a sequence member its guard excluded") |> Array.ofList
         let outExtents = Array.append [| int64 elems.Length |] first.Extents
         VArray { ElemType = first.ElemType; IndexTypes = first.IndexTypes; Extents = outExtents; Data = SNested rows }
     | _ ->
@@ -956,7 +956,7 @@ and private forceBind (st: InterpState) (env: Env) (comp: IRExpr) (cont: IRExpr)
     match resolveCallable (resolveContRef st env cont) with
     | Some lInfo when lInfo.Params.Length >= 1 ->
         let benv = envChild env
-        envBind benv lInfo.Params.[0].VarId s1 |> ignore
+        envBind benv (lInfo.Params[0].VarId) s1 |> ignore
         for c in lInfo.Captures do
             match envTryFind env c.Id with Some cell -> envBindRef benv c.Id cell | None -> ()
         // The continuation body is itself a computation (IRCompute-wrapped).
@@ -1068,7 +1068,7 @@ and private materializeComposeApply (st: InterpState) (env: Env) (cinfo: Compose
                     let coords = List.rev acc
                     A.writeCell dst coords (call (A.readCell src coords))
                 else
-                    for i in 0L .. src.Extents.[level] - 1L do walk src dst call (level + 1) (i :: acc)
+                    for i in 0L .. src.Extents[level] - 1L do walk src dst call (level + 1) (i :: acc)
             // Stage 1 then stage 2, each its own pass (matching CodeGen's two
             // loops). Each store carries ITS STAGE'S result type -- the twin
             // of genComposeApply's `stageElemOf`: an Int64 input through
@@ -1139,7 +1139,7 @@ and private materializeComposeApply (st: InterpState) (env: Env) (cinfo: Compose
                             let coords = List.rev acc
                             A.writeCell wrapped coords (wrapAll (A.readCell o coords))
                         else
-                            for i in 0L .. o.Extents.[level] - 1L do walkOut (level + 1) (i :: acc)
+                            for i in 0L .. o.Extents[level] - 1L do walkOut (level + 1) (i :: acc)
                     walkOut 0 []
                     VArray wrapped
                 | _ -> fail "a stage that returned no array"
@@ -1223,6 +1223,12 @@ and private resolveUnaryKernel (st: InterpState) (env: Env) (kernel: IRExpr) : (
             |> List.choose (fun c -> envTryFind env c.Id |> Option.map (fun cell -> (c.Id, cell)))
             |> Map.ofList
         (fun v -> Core.evalCall st rk.Callable caps [ v ])
+    // a kernel that is a FUNCTION VALUE no resolution reaches (a closure held
+    // by a binding) is evaluated once and applied as that value, as
+    // resolveBinaryFold does (G260; round K, lane k10b: the compiled sort form)
+    | None when (match stripUnits (typeOf kernel) with FuncElem _ -> true | _ -> false) ->
+        let fv = Core.evalExpr st env kernel
+        (fun v -> Core.applyValue st fv [ v ])
     | _ -> raise (InterpUnsupported "sort/mask kernel does not resolve to a unary callable")
 
 /// Inline object_for application: `A [op] B` (bracketed OUTER product) and its
@@ -1274,8 +1280,8 @@ and private materializeObjectForApp
     match objInfo.InputRanks, arrs with
     | [1; 1], [ a; b ] ->
         // Outer product: out[i][j] = kernel(A[i], B[j]); dense m x p.
-        let m = a.Extents.[0]
-        let p = b.Extents.[0]
+        let m = a.Extents[0]
+        let p = b.Extents[0]
         let out = A.allocDense outElem srcIdxTys [| m; p |]
         for i in 0L .. m - 1L do
             for j in 0L .. p - 1L do
@@ -1283,14 +1289,14 @@ and private materializeObjectForApp
         VArray out
     | [0; 0], [ a; b ] ->
         // Elementwise: out[i] = kernel(A[i], B[i]); dense m.
-        let m = a.Extents.[0]
+        let m = a.Extents[0]
         let out = A.allocDense outElem srcIdxTys [| m |]
         for i in 0L .. m - 1L do
             A.writeCell out [ i ] (call [ A.peelDim a i; A.peelDim b i ])
         VArray out
     | [0], [ a ] ->
         // Single-array broadcast map: out[i] = kernel(A[i]); dense m.
-        let m = a.Extents.[0]
+        let m = a.Extents[0]
         let out = A.allocDense outElem srcIdxTys [| m |]
         for i in 0L .. m - 1L do
             A.writeCell out [ i ] (call [ A.peelDim a i ])
@@ -1335,7 +1341,7 @@ and private materializeApply (st: InterpState) (env: Env) (info0: ApplyInfo) (wr
     // compiled lanes materialize inside the map's own emission
     info.Arrays |> List.iteri (fun i arr ->
         match arr with
-        | IRVar _ -> inputs.[i] <- resolveArraySource st env arr
+        | IRVar _ -> inputs[i] <- resolveArraySource st env arr
         | _ -> ())
     forceKernelDeferredCaptures st env true [ info.Kernel ]
         (storedOperandIds env info)
@@ -1360,12 +1366,12 @@ and private materializeApply (st: InterpState) (env: Env) (info0: ApplyInfo) (wr
                 List.iteri2 (fun k (ix: IRIndexType) n ->
                     match ix.Extent with
                     | IRLit _ -> ()
-                    | _ -> rangeExtents.[(i, k)] <- n) ixs exts
+                    | _ -> rangeExtents[(i, k)] <- n) ixs exts
                 (match offset, off with
-                 | Some o, Some v when (match o with IRLit _ -> false | _ -> true) -> rangeOffsets.[i] <- v
+                 | Some o, Some v when (match o with IRLit _ -> false | _ -> true) -> rangeOffsets[i] <- v
                  | _ -> ())
-            inputs.[i] <- resolveArraySource st env arr
-        | _ -> inputs.[i] <- resolveArraySource st env arr)
+            inputs[i] <- resolveArraySource st env arr
+        | _ -> inputs[i] <- resolveArraySource st env arr)
     let cg = patchRangeOffsets cg rangeOffsets
     // G207 (3): the halo extent guard runs AFTER the capture prelude, as
     // genApplyCombinator's guard does after genComputeBinding's forces
@@ -1403,7 +1409,7 @@ and private materializeApply (st: InterpState) (env: Env) (info0: ApplyInfo) (wr
                 (match envTryFind env r.ArrayId with
                  | Some cell ->
                      (match force st env cell.V with
-                      | VArray a when r.Dim < a.Extents.Length && a.Extents.[r.Dim] <> declared ->
+                      | VArray a when r.Dim < a.Extents.Length && a.Extents[r.Dim] <> declared ->
                           raise (InterpPanic ("BL8009", "halo extent mismatch", None, 0))
                       | _ -> ())
                  | None -> ())
@@ -1420,7 +1426,7 @@ and private materializeApply (st: InterpState) (env: Env) (info0: ApplyInfo) (wr
         | Some d ->
             let pos = match b.Elements with e :: _ -> e.ArrayPosition | [] -> 0
             let a = realAt pos
-            [ 0 .. d - 1 ] |> List.fold (fun acc j -> acc * a.Extents.[j]) 1L
+            [ 0 .. d - 1 ] |> List.fold (fun acc j -> acc * a.Extents[j]) 1L
         | None ->
         match b.Extent with
         | IRLit (IRLitInt n) -> n
@@ -1428,7 +1434,7 @@ and private materializeApply (st: InterpState) (env: Env) (info0: ApplyInfo) (wr
         | _ ->
             let pos = match b.Elements with e :: _ -> e.ArrayPosition | [] -> 0
             match inputs.TryGetValue pos with
-            | true, SReal a -> a.Extents.[b.ExtentDimRef]
+            | true, SReal a -> a.Extents[b.ExtentDimRef]
             | _ ->
                 let cached =
                     b.Elements |> List.tryPick (fun e ->
@@ -1486,7 +1492,7 @@ and private materializeApply (st: InterpState) (env: Env) (info0: ApplyInfo) (wr
                         |> List.tryFindIndex (fun ix -> ix.Extent = extent)
                         |> Option.bind (fun d ->
                             match inputs.TryGetValue i with
-                            | true, SReal a when d < a.Extents.Length -> Some a.Extents.[d]
+                            | true, SReal a when d < a.Extents.Length -> Some (a.Extents[d])
                             | _ -> None))
             | _ -> None
         let trailingExtents =
@@ -1564,7 +1570,7 @@ and private tryWreathApply (info: ApplyInfo) : WreathTie option =
             // Unreachable: the typecheck seam runs the same call with the same
             // arguments (SignParities is the summary it recorded) and refuses
             // the program before interpretation starts. Loud, not a fallback.
-            failwith (sprintf "internal: interpreter reached a wreath tie whose kernel is not \
+            Blade.Failure.internalError "interpreter" (sprintf "interpreter reached a wreath tie whose kernel is not \
 provably sign-odd in tied argument %d; typecheck should have refused this application" argPos)
     | None -> None
 
@@ -1617,7 +1623,7 @@ and private materializeWreathApply
     let paramCells = Dictionary<IRId, ValueRef>()
     for p in rk.Callable.Params do
         let cell = { V = VUnit }
-        paramCells.[p.VarId] <- cell
+        paramCells[p.VarId] <- cell
         envBindRef kenv p.VarId cell
     let innerAxes = tie.InnerLevels |> List.fold (fun a (r, _) -> a * r) 1
     let k = List.length tie.Positions
@@ -1630,11 +1636,11 @@ and private materializeWreathApply
     for tuple in stream do
         let t = List.toArray tuple
         for j in 0 .. k - 1 do
-            let subKey = [ for a in 0 .. innerAxes - 1 -> t.[j * innerAxes + a] ]
+            let subKey = [ for a in 0 .. innerAxes - 1 -> t[j * innerAxes + a] ]
             let v = wreathArgValue src tie.InnerLevels n subKey
-            let p = tie.Positions.[j]
+            let p = tie.Positions[j]
             if p < rk.Callable.Params.Length then
-                match paramCells.TryGetValue rk.Callable.Params.[p].VarId with
+                match paramCells.TryGetValue (rk.Callable.Params[p].VarId) with
                 | true, cell -> cell.V <- v
                 | _ -> ()
         A.wreathWriteAt out pos (force st kenv (Core.evalExpr st kenv rk.Callable.Body))
@@ -1644,7 +1650,7 @@ and private materializeWreathApply
     // `orb_cell_count`: a short stream leaves the pool tail zero-initialized
     // (plausible-looking data), and a long one would already have thrown.
     if pos <> int64 (A.wreathCellCount out) then
-        failwith $"OrbIdx{(ppOrbitLevels tie.OutputLevels)} at extent {n}: the traversal visited {pos} cells but the class's fold says {(A.wreathCellCount out)}"
+        Blade.Failure.internalError "interpreter" $"OrbIdx{(ppOrbitLevels tie.OutputLevels)} at extent {n}: the traversal visited {pos} cells but the class's fold says {(A.wreathCellCount out)}"
     st.Cells <- st.Cells + pos
     VArray out
 
@@ -1704,7 +1710,7 @@ and private materializeCompoundRangeMap
     let paramCells = Dictionary<IRId, ValueRef>()
     for p in cg.KernelParams do
         let cell = { V = VUnit }
-        paramCells.[p.VarId] <- cell
+        paramCells[p.VarId] <- cell
         envBindRef kenv p.VarId cell
     // (paramVarId, coordinate index rc): the compound level's element bindings,
     // each `int64 <param> = <cidx>->unhash(r)[rc]`.
@@ -1713,12 +1719,12 @@ and private materializeCompoundRangeMap
     st.Cells <- st.Cells + card
     let results = Array.create (int card) VUnit
     for r in 0 .. int card - 1 do
-        let tuple = table.[r]
+        let tuple = table[r]
         for (pv, rc) in paramCoord do
             match paramCells.TryGetValue pv with
-            | true, cell -> cell.V <- VInt tuple.[rc]
+            | true, cell -> cell.V <- VInt (tuple[rc])
             | _ -> ()
-        results.[r] <- force st kenv (Core.evalExpr st kenv cg.KernelExpr)
+        results[r] <- force st kenv (Core.evalExpr st kenv cg.KernelExpr)
     VCompound
         { ElemType = elemTy
           IndexTypes = outIdxTys
@@ -1760,7 +1766,7 @@ and private resolveSparseKeys (st: InterpState) (env: Env) (src: SparseKeysSourc
             | _ -> raise (InterpUnsupported "SparseIdx: keys operand is not an array")
         if keysArr.Extents.Length <> 1 then
             raise (InterpUnsupported "SparseIdx: keys array is not rank 1")
-        Array.init (int keysArr.Extents.[0]) (fun i ->
+        Array.init (int (keysArr.Extents[0])) (fun i ->
             match A.readCell keysArr [ int64 i ] with
             | VTuple comps -> comps |> Array.map toI64
             | scalar when leadRank = 1 -> [| toI64 scalar |]
@@ -1795,19 +1801,19 @@ and private materializeSparseRangeMap
     let paramCells = Dictionary<IRId, ValueRef>()
     for p in cg.KernelParams do
         let cell = { V = VUnit }
-        paramCells.[p.VarId] <- cell
+        paramCells[p.VarId] <- cell
         envBindRef kenv p.VarId cell
     let paramCoord =
         cg.Bindings |> List.collect (fun b -> b.Elements |> List.map (fun e -> (e.ParamVarId, e.RankComponent)))
     st.Cells <- st.Cells + card
     let results = Array.create (int card) VUnit
     for r in 0 .. int card - 1 do
-        let key = keys.[r]
+        let key = keys[r]
         for (pv, rc) in paramCoord do
             match paramCells.TryGetValue pv with
-            | true, cell -> cell.V <- VInt key.[rc]
+            | true, cell -> cell.V <- VInt (key[rc])
             | _ -> ()
-        results.[r] <- force st kenv (Core.evalExpr st kenv cg.KernelExpr)
+        results[r] <- force st kenv (Core.evalExpr st kenv cg.KernelExpr)
     VSparse
         { ElemType = elemTy
           IndexTypes = outIdxTys
@@ -1862,7 +1868,7 @@ and private materializeCompoundHaloMap
             { ElemType = IRTScalar ETInt64
               IndexTypes = []
               Extents = [| card |]
-              Data = SInt (Array.init (int card) (fun r -> table.[r].[0])) }
+              Data = SInt (Array.init (int card) (fun r -> table[r][0])) }
     let arrayNames = info.Arrays |> List.mapi (fun i _ -> $"a{i}")
     let cg = buildLoopNestCodeGen info arrayNames "out" st.Builder
     let elemTy =
@@ -1934,7 +1940,7 @@ and private materializeRowPeelMap (st: InterpState) (env: Env) (info: ApplyInfo)
     if not (List.isEmpty wrappers) then
         raise (InterpUnsupported "functor-map wrapper over a row-peel map")
     let grouped =
-        match resolveArraySource st env info.Arrays.[0] with
+        match resolveArraySource st env (info.Arrays[0]) with
         | SReal a -> a
         | _ -> raise (InterpUnsupported "row-peel map: input is not a materialized array")
     let arrayNames = info.Arrays |> List.mapi (fun i _ -> $"a{i}")
@@ -1954,7 +1960,7 @@ and private materializeRowPeelMap (st: InterpState) (env: Env) (info: ApplyInfo)
     bindKernelCaptures st env kenv cg.Captures cg.KernelExpr
     let cell = { V = VUnit }
     envBindRef kenv param.VarId cell
-    let ngroups = int grouped.Extents.[0]
+    let ngroups = int (grouped.Extents[0])
     let outIdxTys =
         match cg.OutputType with
         | ArrayElem arr -> arr.IndexTypes
@@ -1992,7 +1998,7 @@ and private materializeRowPeelMap (st: InterpState) (env: Env) (info: ApplyInfo)
         let outRows =
             rowStores
             |> Array.mapi (fun g rowStore ->
-                let rlen = if g < lens.Length then lens.[g] else 0L
+                let rlen = if g < lens.Length then lens[g] else 0L
                 let vals =
                     if isElement then
                         let rowArr =
@@ -2006,7 +2012,7 @@ and private materializeRowPeelMap (st: InterpState) (env: Env) (info: ApplyInfo)
                     else
                         cell.V <- A.peelDim grouped (int64 g)
                         match force st kenv (Core.evalExpr st kenv cg.KernelExpr) with
-                        | VArray row when row.Extents.Length = 1 && row.Extents.[0] = rlen ->
+                        | VArray row when row.Extents.Length = 1 && row.Extents[0] = rlen ->
                             Array.init (int rlen) (fun k -> A.readCell row [ int64 k ])
                         | VArray _ -> raise (InterpUnsupported "per-group map: a row kernel returned a row of another length (the type checker's grammar should have refused it)")
                         | _ -> raise (InterpUnsupported "per-group map: a row kernel returned a non-array")
@@ -2036,7 +2042,7 @@ and private materializeRowPeelMap (st: InterpState) (env: Env) (info: ApplyInfo)
                 // `lens` is the authority on a row's length (the parent's
                 // inner extent is the max-row placeholder), same rule
                 // A.peelDim follows.
-                let rlen = if g < lens.Length then lens.[g] else 0L
+                let rlen = if g < lens.Length then lens[g] else 0L
                 let rowArr =
                     { ElemType = grouped.ElemType
                       IndexTypes = (match grouped.IndexTypes with _ :: t -> t | [] -> [])
@@ -2097,7 +2103,7 @@ and private assembleArrayValuedRows
             if dim = row.Extents.Length then
                 A.writeCell out (int64 g :: List.rev acc) (A.readCell row (List.rev acc))
             else
-                for j in 0L .. row.Extents.[dim] - 1L do walk (dim + 1) (j :: acc)
+                for j in 0L .. row.Extents[dim] - 1L do walk (dim + 1) (j :: acc)
         walk 0 [])
     VArray out
 
@@ -2192,7 +2198,7 @@ and private materializeGroupedZipPeel (st: InterpState) (env: Env) (info: ApplyI
     // G173 (2): the kernel's deferred captures, after the inputs, before the first cell
     forceArmCaptures st env info
     let caps = bindCallCaptures st env callable
-    let ngroups = int arrs.Head.Extents.[0]
+    let ngroups = int (arrs.Head.Extents[0])
     let rowAt (g: int) : Value =
         let args = arrs |> List.map (fun a -> A.peelDim a (int64 g))
         force st env (Core.evalCall st callable caps args)
@@ -2313,7 +2319,7 @@ and materializeCompoundBinding
         // check before the index build -- the mask's leading extents against
         // the dense operand's (the scatter walks the mask's grid)
         for d in 0 .. mask.Extents.Length - 1 do
-            if d >= dense.Extents.Length || dense.Extents.[d] <> mask.Extents.[d] then
+            if d >= dense.Extents.Length || dense.Extents[d] <> mask.Extents[d] then
                 raise (InterpPanic ("BL8011", "co-iteration extent mismatch", None, 0))
         let cv = A.buildCompound arrTy dense mask
         st.Cells <- st.Cells + cv.Cardinality * cv.TrailingStride
@@ -2369,7 +2375,7 @@ and private resolveArraySource (st: InterpState) (env: Env) (arr: IRExpr) : Arra
             // G243: an EARLIER private operand of the fold being evaluated,
             // read by a later one: its private value (the C++ temporary),
             // never forced under its own name
-            | VDeferred _ when st.PrivateOperandVals.ContainsKey id -> SReal st.PrivateOperandVals.[id]
+            | VDeferred _ when st.PrivateOperandVals.ContainsKey id -> SReal (st.PrivateOperandVals[id])
             | VDeferred (dexpr, _) as d ->
                 let fv = force st env d
                 // memoize once (a second consumer sees the array) -- except a
@@ -2465,7 +2471,7 @@ and private interpretNest
     let paramCells = Dictionary<IRId, ValueRef>()
     for p in cg.KernelParams do
         let cell = { V = VUnit }
-        paramCells.[p.VarId] <- cell
+        paramCells[p.VarId] <- cell
         envBindRef kenv p.VarId cell
     // A zero-level nest passes whole operands to its kernel. No peel runs
     // to fill the parameter cells (e.g. a fused partial fold specialized to
@@ -2473,7 +2479,7 @@ and private interpretNest
     // genLoopNestStreamed's zero-level parameter-name initialization.
     if n = 0 && cg.KernelParams.Length = cg.InputArrayNames.Length then
         cg.KernelParams |> List.iteri (fun pos p ->
-            paramCells.[p.VarId].V <- VArray (realAt pos))
+            paramCells[p.VarId].V <- VArray (realAt pos))
 
     // Reynolds term plan (precomputed once per nest; iteration-invariant). The
     // kernel is summed over the surviving parameter permutations exactly as
@@ -2493,12 +2499,12 @@ and private interpretNest
             let paramNames = Array.init n (fun i -> $"__rp{i}")
             let permNameMap (perm: int list) : Map<int, string> =
                 cg.KernelParams
-                |> List.mapi (fun i p -> (p.VarId, paramNames.[perm.[i]]))
+                |> List.mapi (fun i p -> (p.VarId, paramNames[perm[i]]))
                 |> List.fold (fun acc (vid, nm) -> Map.add vid nm acc) Map.empty
             let plan =
                 Blade.ReynoldsCore.reynoldsTermPlan n cg.IsAntisymmetric
                     (fun perm -> Blade.CodeGen.canonicalKey (permNameMap perm) reynoldsTerm)
-            let pcells = cg.KernelParams |> List.map (fun p -> paramCells.[p.VarId]) |> Array.ofList
+            let pcells = cg.KernelParams |> List.map (fun p -> paramCells[p.VarId]) |> Array.ofList
             Some (pcells, plan)
         else None
 
@@ -2512,7 +2518,7 @@ and private interpretNest
     let evalReynolds (pcells: ValueRef[]) (plan: Blade.ReynoldsCore.ReynoldsTermPlan) : Value =
         let origVals = pcells |> Array.map _.V
         let evalPerm (perm: int list) : Value =
-            perm |> List.iteri (fun i src -> pcells.[i].V <- origVals.[src])
+            perm |> List.iteri (fun i src -> pcells[i].V <- origVals[src])
             force st kenv (Core.evalExpr st kenv reynoldsTerm)
         let sum =
             match plan.Terms with
@@ -2535,7 +2541,7 @@ and private interpretNest
                         acc <- N.evalBinOp IRAdd acc part
                 acc
         // Restore the peeled values so the next output cell starts clean.
-        Array.iteri (fun i (c: ValueRef) -> c.V <- origVals.[i]) pcells
+        Array.iteri (fun i (c: ValueRef) -> c.V <- origVals[i]) pcells
         // ...then the post stage, once, on the summed value.
         match reynoldsPost with
         | None -> sum
@@ -2551,7 +2557,7 @@ and private interpretNest
     // genElementBindingNew arm-for-arm in value space.
     let peelElement (b: LoopIndexBinding) (elem: ElementBinding) (extent: int64)
                     (curArrays: Map<int, BladeArray>) (sliced: Set<int>) : Map<int, BladeArray> * Set<int> =
-        let i = idxVals.[b.Level]
+        let i = idxVals[b.Level]
         match elem.Virtual with
         // range<I>: the param is the raw loop counter (plus a literal offset).
         // As in CodeGen's VirtualRange arm, b.BoundDependencies / b.StrictOffset
@@ -2563,13 +2569,13 @@ and private interpretNest
         // must land in BOTH arms.
         | VirtualRange (Some off) ->
             let offV = toI64 (Core.evalExpr st kenv off)
-            paramCells.[elem.ParamVarId].V <- VInt (i + offV)
+            paramCells[elem.ParamVarId].V <- VInt (i + offV)
             (curArrays, sliced)
         | VirtualRange None ->
-            paramCells.[elem.ParamVarId].V <- VInt i
+            paramCells[elem.ParamVarId].V <- VInt i
             (curArrays, sliced)
         | VirtualReverse ->
-            paramCells.[elem.ParamVarId].V <- VInt (extent - 1L - i)
+            paramCells[elem.ParamVarId].V <- VInt (extent - 1L - i)
             (curArrays, sliced)
         | RealArray when b.FusedRank.IsSome ->
             // Arc-1 fused JOINT level (IRLoopStructure.fuseJointSLevels; genElementBinding
@@ -2586,8 +2592,8 @@ and private interpretNest
             let pos = elem.ArrayPosition
             let baseArr = realAt pos
             let pAbs =
-                i + (b.BoundDependencies |> List.sumBy (fun dd -> idxVals.[dd])) + int64 b.StrictOffset
-            let extAt j = baseArr.Extents.[j]
+                i + (b.BoundDependencies |> List.sumBy (fun dd -> idxVals[dd])) + int64 b.StrictOffset
+            let extAt j = baseArr.Extents[j]
             let strideAfter k =
                 if k >= d - 1 then 1L
                 else [ k + 1 .. d - 1 ] |> List.fold (fun acc j -> acc * extAt j) 1L
@@ -2598,7 +2604,7 @@ and private interpretNest
                 else (pAbs / (strideAfter rc)) % (extAt rc)
             let currentArr = Map.tryFind pos curArrays |> Option.defaultValue baseArr
             let peeled = A.peelDim currentArr coordRc
-            paramCells.[elem.ParamVarId].V <- peeled
+            paramCells[elem.ParamVarId].V <- peeled
             match peeled with
             | VArray sub -> (Map.add pos sub curArrays, Set.add pos sliced)
             | _ -> (curArrays, sliced)
@@ -2614,9 +2620,9 @@ and private interpretNest
             // and BOTH shifts drop (mirrors genElementBindingNew RealArray arm).
             let index =
                 if isSliced then i
-                else (b.BoundDependencies |> List.sumBy (fun d -> idxVals.[d])) + int64 b.StrictOffset + i
+                else (b.BoundDependencies |> List.sumBy (fun d -> idxVals[d])) + int64 b.StrictOffset + i
             let peeled = A.peelDim currentArr index
-            paramCells.[elem.ParamVarId].V <- peeled
+            paramCells[elem.ParamVarId].V <- peeled
             match peeled with
             | VArray sub -> (Map.add pos sub curArrays, Set.add pos sliced)
             | _ -> (curArrays, sliced)
@@ -2633,7 +2639,7 @@ and private interpretNest
             | None -> force st kenv (Core.evalExpr st kenv cg.KernelExpr)
         match out with
         | OutArray a ->
-            let coords = [ for lvl in 0 .. n - 1 -> idxVals.[lvl] ]
+            let coords = [ for lvl in 0 .. n - 1 -> idxVals[lvl] ]
             A.writeCell a coords v
         | OutArrayRows a ->
             // The kernel value IS the row. Walk the row's own coordinate space
@@ -2641,14 +2647,14 @@ and private interpretNest
             // extents come from the row, so a shorter/longer row than the
             // output's trailing axes would raise the coordinate/shape mismatch
             // rather than silently truncate.
-            let outer = [ for lvl in 0 .. n - 1 -> idxVals.[lvl] ]
+            let outer = [ for lvl in 0 .. n - 1 -> idxVals[lvl] ]
             (match v with
              | VArray row ->
                  let rec walk (dim: int) (acc: int64 list) =
                      if dim = row.Extents.Length then
                          A.writeCell a (outer @ List.rev acc) (A.readCell row (List.rev acc))
                      else
-                         for j in 0L .. row.Extents.[dim] - 1L do walk (dim + 1) (j :: acc)
+                         for j in 0L .. row.Extents[dim] - 1L do walk (dim + 1) (j :: acc)
                  walk 0 []
              | _ -> raise (InterpUnsupported "array-valued kernel return produced a non-array row"))
         | OutFold (acc, wrapper) ->
@@ -2657,13 +2663,13 @@ and private interpretNest
     let rec loop (lvl: int) (curArrays: Map<int, BladeArray>) (sliced: Set<int>) =
         if lvl = n then evalKernelAndStore ()
         else
-            let b = bindings.[lvl]
+            let b = bindings[lvl]
             let extent = levelExtent b
-            let sub = (b.BoundDependencies |> List.sumBy (fun d -> idxVals.[d])) + int64 b.StrictOffset
+            let sub = (b.BoundDependencies |> List.sumBy (fun d -> idxVals[d])) + int64 b.StrictOffset
             let bound = extent - sub
             let mutable i = 0L
             while i < bound do
-                idxVals.[lvl] <- i
+                idxVals[lvl] <- i
                 let mutable ca = curArrays
                 let mutable sl = sliced
                 for elem in b.Elements do
@@ -2709,7 +2715,7 @@ let private resolveFusedArraySource (st: InterpState) (env: Env) (arr: IRExpr) :
         (match envTryFind env id with
          | Some cell ->
              (match cell.V with
-              | VDeferred _ when st.PrivateOperandVals.ContainsKey id -> SReal st.PrivateOperandVals.[id]
+              | VDeferred _ when st.PrivateOperandVals.ContainsKey id -> SReal (st.PrivateOperandVals[id])
               | VDeferred (dexpr0, denv0) ->
                   // G266: an ALIAS chain of a deferred map (`let a = e`) is
                   // evaluated as its ROOT map's private copy -- the C++ alias
@@ -2858,7 +2864,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
         | _ -> infos |> List.map (fun _ -> resolveBinaryFold st env kernel)
     let legSeed (li: int) : Value =
         match seedL.Force() with
-        | VTuple ss when ss.Length = infos.Length -> ss.[li]
+        | VTuple ss when ss.Length = infos.Length -> ss[li]
         | seed -> seed
     // A CLOSED-FORM DOMAIN leaf (`range<R>` over a static struct with linear
     // conjuncts, docs/plans/structural/06) folds its solutions in LEX order --
@@ -2877,7 +2883,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
         let paramCells = Dictionary<IRId, ValueRef>()
         for p in cg.KernelParams do
             let cell = { V = VUnit }
-            paramCells.[p.VarId] <- cell
+            paramCells[p.VarId] <- cell
             envBindRef kenv p.VarId cell
         let paramCoord =
             cg.Bindings |> List.collect (fun b -> b.Elements |> List.map (fun e -> (e.ParamVarId, e.RankComponent)))
@@ -2886,7 +2892,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
         for key in enumerateDomain plan do
             for (pv, rc) in paramCoord do
                 match paramCells.TryGetValue pv with
-                | true, cell -> cell.V <- VInt key.[rc]
+                | true, cell -> cell.V <- VInt (key[rc])
                 | _ -> ()
             acc <- fold acc (force st kenv (Core.evalExpr st kenv cg.KernelExpr))
         acc
@@ -2919,12 +2925,12 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
                      List.iteri2 (fun k (ix: IRIndexType) n ->
                          match ix.Extent with
                          | IRLit _ -> ()
-                         | _ -> rangeExtents.[(i, k)] <- n) ixs exts
+                         | _ -> rangeExtents[(i, k)] <- n) ixs exts
                      (match offset, off with
-                      | Some o, Some v when (match o with IRLit _ -> false | _ -> true) -> rangeOffsets.[i] <- v
+                      | Some o, Some v when (match o with IRLit _ -> false | _ -> true) -> rangeOffsets[i] <- v
                       | _ -> ())
                  | _ -> ())
-                inputs.[i] <- resolveFusedArraySource st env arr)
+                inputs[i] <- resolveFusedArraySource st env arr)
             let cg = patchRangeOffsets cg rangeOffsets
             let realAt (pos: int) = match inputs.TryGetValue pos with | true, SReal a -> a | _ -> raise (InterpUnsupported "reduce-compute: virtual position needs no realAt")
             let levelExtent (b: LoopIndexBinding) : int64 =
@@ -2934,7 +2940,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
                 | _ ->
                     let pos = match b.Elements with e :: _ -> e.ArrayPosition | [] -> 0
                     match inputs.TryGetValue pos with
-                    | true, SReal a -> a.Extents.[b.ExtentDimRef]
+                    | true, SReal a -> a.Extents[b.ExtentDimRef]
                     | _ ->
                         let cached =
                             b.Elements |> List.tryPick (fun e ->
@@ -3052,7 +3058,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
         let sharePlans = shares |> List.map (fun (id, di) -> (id, prepare di Map.empty))
         let legPlans =
             infos |> List.mapi (fun li info ->
-                match leafIdOf.[li] with
+                match leafIdOf[li] with
                 | Some id when shareIds.Contains id -> Some None   // folds the share's memo
                 | _ -> prepare info (legLazy info) |> Option.map Some)
         if sharePlans |> List.exists (fun (_, p) -> p.IsNone) || legPlans |> List.exists Option.isNone then None else
@@ -3064,7 +3070,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
             gateInputs info
             let inputs = Dictionary<int, ArraySource>()
             info.Arrays |> List.iteri (fun i arr ->
-                if not (lazyPos.ContainsKey i) then inputs.[i] <- resolveFusedArraySource st env arr)
+                if not (lazyPos.ContainsKey i) then inputs[i] <- resolveFusedArraySource st env arr)
             let realAt (pos: int) =
                 match inputs.TryGetValue pos with
                 | true, SReal a -> a
@@ -3077,18 +3083,18 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
                         let real =
                             b.Elements |> List.tryPick (fun e ->
                                 match e.Virtual, inputs.TryGetValue e.ArrayPosition with
-                                | RealArray, (true, SReal a) -> Some a.Extents.[e.DimIndex]
+                                | RealArray, (true, SReal a) -> Some (a.Extents[e.DimIndex])
                                 | _ -> None)
                         match real, lazyExtents with
                         | Some n, _ -> n
-                        | None, Some le when b.Level < le.Length && (b.Elements |> List.exists (fun e -> lazyPos.ContainsKey e.ArrayPosition)) -> le.[b.Level]
+                        | None, Some le when b.Level < le.Length && (b.Elements |> List.exists (fun e -> lazyPos.ContainsKey e.ArrayPosition)) -> le[b.Level]
                         | _ -> toI64 (Core.evalExpr st env b.Extent))
             let kenv = envChild env
             bindKernelCaptures st env kenv cg.Captures cg.KernelExpr
             let paramCells = Dictionary<IRId, ValueRef>()
             for p in cg.KernelParams do
                 let cell = { V = VUnit }
-                paramCells.[p.VarId] <- cell
+                paramCells[p.VarId] <- cell
                 envBindRef kenv p.VarId cell
             let setParam (vid: IRId) (v: Value) =
                 match paramCells.TryGetValue vid with
@@ -3098,23 +3104,23 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
             let evalAt (coords: int64[]) : Value =
                 let cur = Dictionary<int, BladeArray>()
                 for lvl in 0 .. last do
-                    let b = bindings.[lvl]
-                    let i = coords.[lvl]
+                    let b = bindings[lvl]
+                    let i = coords[lvl]
                     for elem in b.Elements do
                         match elem.Virtual with
                         | VirtualRange (Some off) -> setParam elem.ParamVarId (VInt (i + toI64 (Core.evalExpr st kenv off)))
                         | VirtualRange None -> setParam elem.ParamVarId (VInt i)
-                        | VirtualReverse -> setParam elem.ParamVarId (VInt (extents.[lvl] - 1L - i))
+                        | VirtualReverse -> setParam elem.ParamVarId (VInt (extents[lvl] - 1L - i))
                         | RealArray ->
                             match Map.tryFind elem.ArrayPosition lazyPos with
-                            | Some sid -> if lvl = last then setParam elem.ParamVarId memo.[sid]
+                            | Some sid -> if lvl = last then setParam elem.ParamVarId (memo[sid])
                             | None ->
                                 let pos = elem.ArrayPosition
                                 let arr = match cur.TryGetValue pos with | true, a -> a | _ -> realAt pos
                                 let peeled = A.peelDim arr i
                                 setParam elem.ParamVarId peeled
                                 match peeled with
-                                | VArray sub -> cur.[pos] <- sub
+                                | VArray sub -> cur[pos] <- sub
                                 | _ -> ()
                 force st kenv (Core.evalExpr st kenv cg.KernelExpr)
             (extents, evalAt)
@@ -3125,7 +3131,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
             legPlans |> List.mapi (fun li p ->
                 match p with
                 | Some (Some plan) -> Choice1Of2 (start plan (Some jointExtents))
-                | _ -> Choice2Of2 leafIdOf.[li].Value)
+                | _ -> Choice2Of2 (leafIdOf[li].Value))
         if legEvals |> List.exists (function Choice1Of2 (ex, _) -> ex <> jointExtents | _ -> false) then None else
         let accs = Array.init infos.Length legSeed
         let rank = jointExtents.Length
@@ -3133,14 +3139,14 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
         let rec walk (lvl: int) =
             if lvl = rank then
                 memo.Clear()
-                for (id, (_, ev)) in shareEvals do memo.[id] <- ev coords
+                for (id, (_, ev)) in shareEvals do memo[id] <- ev coords
                 legEvals |> List.iteri (fun li le ->
-                    let v = match le with Choice1Of2 (_, ev) -> ev coords | Choice2Of2 sid -> memo.[sid]
-                    accs.[li] <- legFolds.[li] accs.[li] v)
+                    let v = match le with Choice1Of2 (_, ev) -> ev coords | Choice2Of2 sid -> memo[sid]
+                    accs[li] <- legFolds[li] (accs[li]) v)
             else
                 let mutable i = 0L
-                while i < jointExtents.[lvl] do
-                    coords.[lvl] <- i
+                while i < jointExtents[lvl] do
+                    coords[lvl] <- i
                     walk (lvl + 1)
                     i <- i + 1L
         walk 0
@@ -3238,7 +3244,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
     | None ->
     let accVals =
         match infos with
-        | [ info ] -> [ runLeg 0 info legFolds.[0] ignore ]
+        | [ info ] -> [ runLeg 0 info (legFolds[0]) ignore ]
         | _ ->
             // a reduction JOIN forces no operand up front (per-cell shares):
             // its seeds are initialized right after the capture prelude; a
@@ -3255,7 +3261,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
                         | IRVar (id, _) when seedReadIds.Contains id -> force st env (Core.evalExpr st env arr) |> ignore
                         | IRVar (id, _) ->
                             (match resolveFusedArraySource st env arr with
-                             | SReal a -> privateVals.[id] <- a
+                             | SReal a -> privateVals[id] <- a
                              | _ -> ())
                         | _ -> ()
             // G249: THE FOLD'S CO-ITERATION EXTENT GUARDS (BL8011), before
@@ -3300,7 +3306,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
                     let stored = Dictionary<int, ArraySource>()
                     info.Arrays |> List.iteri (fun i arr ->
                         match storedOf arr with
-                        | Some a -> stored.[i] <- SReal a
+                        | Some a -> stored[i] <- SReal a
                         | None -> ())
                     (cg, stored, info))
              let firstExtent (stored: Dictionary<int, ArraySource>) (b: LoopIndexBinding) =
@@ -3310,14 +3316,14 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
                 match b.Elements |> List.tryFind (fun e -> (match e.Virtual with RealArray -> true | _ -> false)) with
                 | Some e0 ->
                     (match stored.TryGetValue e0.ArrayPosition with
-                     | true, SReal a when e0.DimIndex < a.Extents.Length -> Some a.Extents.[e0.DimIndex]
+                     | true, SReal a when e0.DimIndex < a.Extents.Length -> Some (a.Extents[e0.DimIndex])
                      | _ -> None)
                 | None -> (match b.Extent with IRLit (IRLitInt n) -> Some n | _ -> None)
              for (cg, stored, uinfo) in units do
                  coIterationGuard cg.Bindings stored (fun b ->
                      match b.Elements with
                      | e0 :: _ -> (match stored.TryGetValue e0.ArrayPosition with
-                                   | true, SReal a when e0.DimIndex < a.Extents.Length -> Some a.Extents.[e0.DimIndex]
+                                   | true, SReal a when e0.DimIndex < a.Extents.Length -> Some (a.Extents[e0.DimIndex])
                                    | _ -> None)
                      | [] -> None) (rangeLiteralExtent uinfo)
              match units with
@@ -3339,7 +3345,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
                 infos |> List.mapi (fun li info ->
                     let cells = ref -1L
                     let fold (a: Value) (v: Value) =
-                        let r = legFolds.[li] a v
+                        let r = legFolds[li] a v
                         cells.Value <- cells.Value + 1L
                         r
                     try Ok (runLeg li info fold (fun () -> cells.Value <- 0L))
@@ -3356,7 +3362,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
                 // operand fails is not seen then: gap G115.)
                 let legFails =
                     fails
-                    |> List.filter (fun (c, l, _) -> not (c < 0L && not (slotShareIds infos.[l]).IsEmpty))
+                    |> List.filter (fun (c, l, _) -> not (c < 0L && not (slotShareIds (infos[l])).IsEmpty))
                     |> List.map (fun (c, l, ex) -> (c, 1, l, ex))
                 let shareFails =
                     shareOrder () |> List.mapi (fun si di ->
@@ -3517,7 +3523,7 @@ let rec evalArrayNode (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         (match arrs with
          | first :: rest when first.Extents.Length >= 1 ->
              for a in rest do
-                 if a.Extents.Length >= 1 && a.Extents.[0] <> first.Extents.[0] then
+                 if a.Extents.Length >= 1 && a.Extents[0] <> first.Extents[0] then
                      raise (InterpPanic ("BL8011", "co-iteration extent mismatch", None, 0))
          | _ -> ())
         A.prodSum arrs
@@ -3535,7 +3541,7 @@ let rec evalArrayNode (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         // G283: the values against the grouping's source rows (BL8011), the
         // compiled lanes' check before the gather (a tile grouping addresses
         // the rank-2 values by coordinates over type-checked static axes)
-        if gk.Coords.IsNone && (vals.Extents.Length = 0 || vals.Extents.[0] <> int64 gk.Members.Length) then
+        if gk.Coords.IsNone && (vals.Extents.Length = 0 || vals.Extents[0] <> int64 gk.Members.Length) then
             raise (InterpPanic ("BL8011", "co-iteration extent mismatch", None, 0))
         let idxTys = match typeOf expr with ArrayElem at -> at.IndexTypes | _ -> []
         VArray (A.buildGroupBy idxTys gk vals)
@@ -3548,7 +3554,7 @@ let rec evalArrayNode (st: InterpState) (env: Env) (expr: IRExpr) : Value =
          | SRagged (rows, lens, _) ->
              let cells =
                  [| for r in 0 .. rows.Length - 1 do
-                        for k in 0L .. lens.[r] - 1L do
+                        for k in 0L .. lens[r] - 1L do
                             yield A.readCell g [ int64 r; k ] |]
              VArray { ElemType = g.ElemType
                       IndexTypes = [ src ]
@@ -3560,24 +3566,24 @@ let rec evalArrayNode (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     //    (genUngroupGridBinding's twin).
     | IRUngroupGrid (gExpr, srcs, bounds) ->
         let g = forceInputArray st env gExpr
-        let b0, b1 = Array.ofList bounds.[0], Array.ofList bounds.[1]
-        let n0, n1 = int b0.[b0.Length - 1], int b1.[b1.Length - 1]
+        let b0, b1 = Array.ofList (bounds[0]), Array.ofList (bounds[1])
+        let n0, n1 = int (b0[b0.Length - 1]), int (b1[b1.Length - 1])
         let g1 = b1.Length - 1
         let cells : Value[] = Array.zeroCreate (n0 * n1)
         (match g.Data with
          | SRagged (rows, _, _) ->
              for t in 0 .. rows.Length - 1 do
                  let t0, t1 = t / g1, t % g1
-                 let lo0, hi0 = int b0.[t0], int b0.[t0 + 1]
-                 let lo1, hi1 = int b1.[t1], int b1.[t1 + 1]
+                 let lo0, hi0 = int (b0[t0]), int (b0[t0 + 1])
+                 let lo1, hi1 = int (b1[t1]), int (b1[t1 + 1])
                  let w = hi1 - lo1
                  for i in lo0 .. hi0 - 1 do
                      for j in lo1 .. hi1 - 1 do
-                         cells.[i * n1 + j] <- A.readCell g [ int64 t; int64 ((i - lo0) * w + (j - lo1)) ]
+                         cells[i * n1 + j] <- A.readCell g [ int64 t; int64 ((i - lo0) * w + (j - lo1)) ]
          | _ -> raise (InterpUnsupported "ungroup: operand is not a ragged (grouped) array"))
         // a rank-2 dense value is NESTED rows in the interpreter (peelDim's
         // view contract), not a flat pool
-        let rows = Array.init n0 (fun i -> A.storeOfValues g.ElemType cells.[i * n1 .. i * n1 + n1 - 1])
+        let rows = Array.init n0 (fun i -> A.storeOfValues g.ElemType (cells[i * n1 .. i * n1 + n1 - 1]))
         VArray { ElemType = g.ElemType
                  IndexTypes = srcs
                  Extents = [| int64 n0; int64 n1 |]
@@ -3592,7 +3598,7 @@ let rec evalArrayNode (st: InterpState) (env: Env) (expr: IRExpr) : Value =
          | first :: _ ->
              let cells =
                  rows |> List.toArray |> Array.collect (fun r ->
-                     Array.init (int r.Extents.[0]) (fun k -> A.readCell r [ int64 k ]))
+                     Array.init (int (r.Extents[0])) (fun k -> A.readCell r [ int64 k ]))
              VArray { ElemType = first.ElemType
                       IndexTypes = [ src ]
                       Extents = [| int64 cells.Length |]
@@ -3681,7 +3687,7 @@ let rec evalArrayNode (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                 elif lvl = rank then
                     let cell = A.readCell a (List.rev acc)
                     if valuesEqual cell target then found <- true
-                else for i in 0L .. a.Extents.[lvl] - 1L do (if not found then walk (lvl + 1) (i :: acc))
+                else for i in 0L .. a.Extents[lvl] - 1L do (if not found then walk (lvl + 1) (i :: acc))
             walk 0 []
             VBool found
          | VCompound cv -> scanCompact (A.compoundCompactCount cv) (A.compoundCompactCell cv)

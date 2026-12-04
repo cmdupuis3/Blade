@@ -701,10 +701,6 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
                 | IRTScalar (ETInt64 | ETInt32 as et) when op <> OpCaret -> Some et
                 | _ -> None
             let isFloatLit (te: TypedExpr) = isNumericLiteralOperand te
-            let scalarResult (vid: int) () =
-                match IR.getUnits resTy0 with
-                | Some u -> IRTUnitAnnotated (IRTInfer vid, u)
-                | None -> IRTInfer vid
             // A literal also follows an open scalar element or arrow-result
             // variable: first(c) = c(0) + 1.0 keeps the cell width.
             // A typed non-literal partner retains the fixed-width judgment.
@@ -1402,7 +1398,7 @@ and funcUnitTransform (env: TypeEnv) (funcId: IRId) (unannotatedReturn: bool) (p
             try kernelBodyUnits env bound body
             finally slot.Value <- saved
         if collected.Count > 0 then
-            env.Shared.FuncUnitEqualities.[funcId] <- List.ofSeq collected
+            env.Shared.FuncUnitEqualities[funcId] <- List.ofSeq collected
         // The TRANSFORM is derived for a deduced return as before. A walk that
         // recorded equations still yields one (`hyp(a, b) = sqrt(a*a + b*b)`
         // returns unit(a)): the call judges the equations before the
@@ -1424,7 +1420,7 @@ and funcUnitTransform (env: TypeEnv) (funcId: IRId) (unannotatedReturn: bool) (p
                 { n with
                     Nominal = None
                     Dims = n.Dims |> Map.filter (fun k _ -> not (k.StartsWith "__unit_probe_")) }
-            env.Shared.FuncUnitTransform.[funcId] <- (exponents, residual)
+            env.Shared.FuncUnitTransform[funcId] <- (exponents, residual)
         | _ -> ()
 
 /// ELEMENT-level sibling of `kernelBodyUnits`, for the array operands of a

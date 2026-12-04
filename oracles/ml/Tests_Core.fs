@@ -37,7 +37,7 @@ module Tests_Core =
         let sh3 = shSpec 3
         check "shSpec 3 length" (sh3.Length = 4)
         check "shSpec 3 parities alternate"
-            (sh3.[0].Ir = L0e && sh3.[1].Ir = L1o && sh3.[2].Ir = L2e && sh3.[3].Ir = L3o)
+            (sh3[0].Ir = L0e && sh3[1].Ir = L1o && sh3[2].Ir = L2e && sh3[3].Ir = L3o)
         check "shSpec 3 totalDim = 16" (totalDim sh3 = 16)
         check "shSpec mults all 1" (sh3 |> Array.forall (fun e -> e.Mult = 1))
 
@@ -47,7 +47,7 @@ module Tests_Core =
         check "extent = totalDim" (IrrepsIdx.extent spec60 = 60)
         let starts = IrrepsIdx.blockStarts spec60
         check "blockStarts = [0;16;40;60]"
-            (starts.[0] = 0 && starts.[1] = 16 && starts.[2] = 40 && starts.[3] = 60)
+            (starts[0] = 0 && starts[1] = 16 && starts[2] = 40 && starts[3] = 60)
 
         // Enumeration: exactly cardinality entries, in lex order, and the
         // storage bijection maps enumeration position i to offset i.

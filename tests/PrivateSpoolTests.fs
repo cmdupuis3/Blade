@@ -71,7 +71,7 @@ let runPrivateSpoolTests (workDirectory: string) : int =
         File.WriteAllText(file, cpp)
         match Blade.Build.compileCpp file directory with
         | Error e ->
-            File.WriteAllText(Path.Combine(directory,label + ".compile-error.log"),e)
+            File.WriteAllText(Path.Combine(directory,label + ".compile-error.log"),Blade.Build.BuildFailure.text e)
             Error e
         | Ok exe ->
             File.WriteAllText(Path.Combine(directory,label + ".compile-result.txt"),"ok " + exe)
@@ -80,7 +80,7 @@ let runPrivateSpoolTests (workDirectory: string) : int =
             | Ok (code,output) ->
                 File.WriteAllText(Path.Combine(directory,label + ".stdout-stderr.log"),output)
                 File.WriteAllText(Path.Combine(directory,label + ".exit.txt"),string code)
-            | Error e -> File.WriteAllText(Path.Combine(directory,label + ".run-error.log"),e)
+            | Error e -> File.WriteAllText(Path.Combine(directory,label + ".run-error.log"),Blade.Build.BuildFailure.text e)
             verdict
     let inject (setup: string) (cpp: string) =
         "#define BLADE_PRIVATE_SPOOL_TESTING\n" + cpp.Replace(marker, setup + "\n" + marker)
@@ -91,7 +91,7 @@ let runPrivateSpoolTests (workDirectory: string) : int =
         else
             match run label cpp with
             | Error e ->
-                check (label + ": compile/run") false e
+                check (label + ": compile/run") false (Blade.Build.BuildFailure.text e)
                 failwith "D08 stopped at the first unexpected native build/run failure"
             | Ok (code, output) ->
                 let ok = judge code output
@@ -251,7 +251,7 @@ let runPrivateSpoolTests (workDirectory: string) : int =
                     {plan.ProducerKernel with Body=mapIRExpr (function IRVar(id,_) -> IRVar(id,IRTScalar ETFloat32) | e -> e) plan.ProducerKernel.Body}
                 rejects "D08 scalar variable payload type is certified"
                     { ir with Modules = [{modul with Functions=modul.Functions |> List.map (fun f -> if f.Id=badKernel.Id then badKernel else f)}]}
-                let unitType = IRTUnitAnnotated(IRTScalar ETFloat64, unitOfDims (Map.ofList ["meters",1]))
+                let unitType = IRTUnitAnnotated(IRTScalar ETFloat64, unitOfDims (Map.ofList [("meters",1)]))
                 let unitKernel : IRCallable =
                     { plan.ProducerKernel with
                         Params = [{plan.ProducerKernel.Params.Head with Type=unitType}]
@@ -296,9 +296,11 @@ let runPrivateSpoolTests (workDirectory: string) : int =
                     { ir with Modules = [{modul with RandomInits=Map.add terminal.Id (FillModulus(IRVar(producer.Id,producer.Type))) modul.RandomInits}]}
                 rejects "D08 foreign-module demand cannot be hidden by module assembly"
                     { ir with Modules = [modul;{modul with Name="Foreign";Bindings=[alias];Functions=[];ProviderReads=Map.empty}]}
-                PoolReuseTable.recordReturn 900004 producer.Id
+                Blade.OptimizePlans.PoolReuseTable.recordReturn 900004 producer.Id
                 rejects "D08 return-donor VALUE into the region is a storage conflict" ir
-                PoolReuseTable.reset ()
+                // drop the test's donor and keep every other plan of this lowering (the emissions
+                // below read them): the pool-reuse table alone goes back to empty
+                Blade.OptimizePlans.updatePlans (fun p -> { p with PoolReuse = (Blade.OptimizePlans.newOptimizerPlans p.Probes).PoolReuse; EmitterMarks = { p.EmitterMarks with CurrentReturnDonor = None } })
                 Blade.Optimize.MemberHoistTable.record {
                     HostId = 900008
                     HostName = "outside"
@@ -309,7 +311,7 @@ let runPrivateSpoolTests (workDirectory: string) : int =
                     Admission = "test-only owner conflict"; ScanOnly = false
                 }
                 rejects "D08 foreign membership owner cannot borrow the private producer" ir
-                Blade.Optimize.MemberHoistTable.reset ()
+                Blade.OptimizePlans.updatePlans (fun p -> { p with MemberHoist = Map.empty })
                 let changedModule = {modul with Bindings=modul.Bindings |> List.map (fun b -> if b.Id=barrier.Id then changedBarrier else b)}
                 check "D08 stale certificate cannot be applied to rebuilt bindings"
                     (not (Blade.OptimizePrivateSpool.stillValid plan changedModule)) ""
@@ -327,7 +329,7 @@ let runPrivateSpoolTests (workDirectory: string) : int =
                 let reorderedCpp = emit policy reorderedIr
                 check "D08 derived-origin emission reordering cannot inherit omission authority"
                     (not (reorderedCpp.Contains marker) && reorderedCpp.Contains "Array<double, 1> p =") ""
-                for selection in [null;"p,result";"t,result";"m,result"] do
+                for selection in ([null;"p,result";"t,result";"m,result"]: (string | null) list) do
                     Environment.SetEnvironmentVariable("BLADE_PRINT", selection)
                     let kept = emit policy ir
                     check "D08 demanded intermediate/default print retains resident p"
@@ -362,7 +364,10 @@ let runPrivateSpoolTests (workDirectory: string) : int =
                 try
                     emit {policy with Root="relative"} ir |> ignore
                     check "D08 malformed policy refuses explicitly" false "unexpected success"
-                with :? ArgumentException -> check "D08 malformed policy refuses explicitly" true ""
+                // The declared grant is a setting from outside the compiler: an
+                // environment failure, BL2011 (K17; it was an ArgumentException).
+                with Blade.Diagnostics.BladeDiagnosticException d when d.Code = "BL2011" ->
+                    check "D08 malformed policy refuses explicitly" true ""
                 let failureCases : (string * float array * ZarrFill * int64 list list * bool * string) list =
                     [ ("append_then_short", [|1.0;2.0;3.0;4.0;5.0|], FillFloat 0.0, [], true, "is short");
                       ("append_then_null", [|1.0;2.0;3.0;4.0;5.0|], FillNone, [[1L]], false, "fill_value is null");
@@ -402,7 +407,7 @@ let runPrivateSpoolTests (workDirectory: string) : int =
 
                 // ---- E2 (round 4 wave 3): the declared grant, the selection, the run record ----
                 let parse = Blade.CodeGenPrivateSpool.parseKnob
-                for raw in [ null; ""; "  "; "0"; "off"; "OFF"; "false" ] do
+                for raw in ([ null; ""; "  "; "0"; "off"; "OFF"; "false" ]: (string | null) list) do
                     check (sprintf "E2 knob %A grants nothing" raw) (parse raw = Ok None) (sprintf "%A" (parse raw))
                 let rootText = ownedRoot
                 (match parse (sprintf "root=%s,mem=1M,disk=2K" rootText) with
@@ -511,8 +516,7 @@ let runPrivateSpoolTests (workDirectory: string) : int =
             if failed = 0 then check "D08 focused gate completes" false (ex.ToString())
             else printfn "  D08 stopped: %s" (ex.ToString())
     finally
-        PoolReuseTable.reset ()
-        Blade.Optimize.MemberHoistTable.reset ()
+        Blade.OptimizePlans.beginOptimization Blade.LinAlgPatterns.blasAvailable Blade.LinAlgPatterns.lapackAvailable
         setSplitTimingMode savedTiming
         setSplitTimingOnlyBinding savedTimingTarget
         for key, value in saved do Environment.SetEnvironmentVariable(key,value)
@@ -585,7 +589,7 @@ let runExternalSortTests (workDirectory: string) : int =
             None
         else
             match run label cpp with
-            | Error e -> check (label + ": compile/run") false e; None
+            | Error e -> check (label + ": compile/run") false (Blade.Build.BuildFailure.text e); None
             | Ok (code, output) ->
                 check label (judge code output) output
                 check (label + ": owned scratch retired") (rootEmpty ()) ownedRoot
@@ -669,7 +673,7 @@ let runExternalSortTests (workDirectory: string) : int =
                       "let fp = reduce(s, lambda(a, b) -> a * 31 + b, 7)"
                       "let t = sort(range<N>, lambda(i) -> iv(i))"
                       "let fq = reduce(t, lambda(a, b) -> a - b)" ]
-            let termDecided (pins: (string * string) list) (f: unit -> string) =
+            let termDecided (pins: (string * (string | null)) list) (f: unit -> string) =
                 let saved2 = pins |> List.map (fun (k, _) -> k, Environment.GetEnvironmentVariable k)
                 try
                     for (k, v) in pins do Environment.SetEnvironmentVariable(k, v)
@@ -698,7 +702,7 @@ let runExternalSortTests (workDirectory: string) : int =
             (match termRef, nativeCheck "D5_terminal_resident_selection" termResPolicy (fun code _ -> code = 0) with
              | Some r, Some e -> check "D5 the terminal fold in the resident branch equals the stored fold" (values r = values e) ""
              | _ -> ())
-            let declinedWith (pins: (string * string) list) (src: string) (needle: string) =
+            let declinedWith (pins: (string * (string | null)) list) (src: string) (needle: string) =
                 let _, ds = termDecided pins (fun () -> Blade.CodeGen.genSelfContainedProgramFromIRWithOptions {PrivateSpool=Some policy} (lower src) "D5_decl" |> fst)
                 ds |> List.exists (fun d -> match d.Outcome with Blade.Effects.Declined w -> w.Contains needle | _ -> false), sprintf "%A" ds
             let ok1, d1 = declinedWith [ ("BLADE_PRINT", null) ] terminalSrc "is printed"
@@ -803,7 +807,7 @@ let runJoinAggregateNativeTests (workDirectory: string) : int =
                         // the empty relation: the unseeded fp raises the SAME BL8003 (text, site) in both arms
                         let values (o: string) = o.Split('\n') |> Array.filter (fun l -> not (l.Contains " completed in ")) |> String.concat "\n"
                         check $"JA {label}: the same printed values gate on and off" (c1 = c2 && values o1 = values o2 && ((c1 = 0 && (values o1).Contains "total = ") || (c1 <> 0 && (values o1).Contains "BL8003"))) (o1 + "\n---\n" + o2)
-                    | Error e, _ | _, Error e -> check $"JA {label}: compile/run" false e
+                    | Error e, _ | _, Error e -> check $"JA {label}: compile/run" false (Blade.Build.BuildFailure.text e)
                 for (k, _) in env do Environment.SetEnvironmentVariable(k, null)
         with ex -> check "JA gate completes" false (ex.ToString())
     finally

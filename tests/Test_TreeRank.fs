@@ -138,11 +138,11 @@ let private verifyShape (s: Shape) : (string * bool * string) list =
     let card = naiveArr.Length
     let nodes = naiveNodeList s []
     match treeTables deg with
-    | Error e -> [ "tables build", false, $"treeTables {showDegrees deg} = Error {e}" ]
+    | Error e -> [ ("tables build", false, $"treeTables {showDegrees deg} = Error {e}") ]
     | Ok t ->
         // path -> global leaf offset, straight off the oracle's own enumeration.
         let offOf = Dictionary<int list, int>()
-        naive |> List.iteri (fun i p -> offOf.[p] <- i)
+        naive |> List.iteri (fun i p -> offOf[p] <- i)
 
         // (a) the enumeration, as a SET and as an ORDER.
         let got = treePaths t |> List.ofSeq
@@ -160,7 +160,7 @@ let private verifyShape (s: Shape) : (string * bool * string) list =
             else $"cardinality {cardinality t} / nodes {nodeCount t}, want {card} / {List.length deg}"
         for i in 0 .. card - 1 do
             if rtOk then
-                let p = naiveArr.[i]
+                let p = naiveArr[i]
                 // forward: checked and unchecked must agree, and both must be i.
                 if treeForwardChecked t p <> Ok i then
                     rtOk <- false
@@ -187,14 +187,14 @@ let private verifyShape (s: Shape) : (string * bool * string) list =
 
         // (d) every node: the derived tables and subtree contiguity.
         let nodeIdOf = Dictionary<int list, int>()
-        nodes |> List.iteri (fun i (p, _) -> nodeIdOf.[p] <- i)
+        nodes |> List.iteri (fun i (p, _) -> nodeIdOf[p] <- i)
         let mutable subOk = true
         let mutable subBad = ""
         nodes
         |> List.iteri (fun i (q, sub) ->
             if subOk then
                 let subPaths = naivePaths sub
-                let subOffs = subPaths |> List.map (fun p -> offOf.[q @ p])
+                let subOffs = subPaths |> List.map (fun p -> offOf[q @ p])
                 let want = view i (List.min subOffs) (List.length subOffs)
                 let fail (msg: string) =
                     subOk <- false
@@ -207,28 +207,28 @@ let private verifyShape (s: Shape) : (string * bool * string) list =
                     // The preorder invariant itself: the block is contiguous AND
                     // in order, not merely the right size.
                     fail $"leaf offsets are not the block [{want.LeafStart},{want.LeafStart + want.LeafCount})"
-                elif t.LeafCount.[i] <> want.LeafCount || t.LeafStart.[i] <> want.LeafStart then
+                elif t.LeafCount[i] <> want.LeafCount || t.LeafStart[i] <> want.LeafStart then
                     fail "the LeafCount/LeafStart tables disagree with treeSubtree"
-                elif t.Sizes.[i] <> naiveNodes sub then
-                    fail $"Sizes = {t.Sizes.[i]}, want {naiveNodes sub}"
-                elif t.Depth.[i] <> List.length q then
-                    fail $"Depth = {t.Depth.[i]}, want {List.length q}"
+                elif t.Sizes[i] <> naiveNodes sub then
+                    fail $"Sizes = {t.Sizes[i]}, want {naiveNodes sub}"
+                elif t.Depth[i] <> List.length q then
+                    fail $"Depth = {t.Depth[i]}, want {List.length q}"
                 elif isLeaf t i <> (naiveArity sub = 0) then
                     fail "isLeaf disagrees with the nest"
                 elif degreeOf t i <> naiveArity sub then
                     fail $"degreeOf = {degreeOf t i}, want {naiveArity sub}"
-                elif t.Parent.[i] <> (if List.isEmpty q then -1
-                                      else nodeIdOf.[List.truncate (List.length q - 1) q]) then
-                    fail $"Parent = {t.Parent.[i]}"
-                elif t.ChildIndex.[i] <> (if List.isEmpty q then 0 else List.last q) then
-                    fail $"ChildIndex = {t.ChildIndex.[i]}"
+                elif t.Parent[i] <> (if List.isEmpty q then -1
+                                      else nodeIdOf[List.truncate (List.length q - 1) q]) then
+                    fail $"Parent = {t.Parent[i]}"
+                elif t.ChildIndex[i] <> (if List.isEmpty q then 0 else List.last q) then
+                    fail $"ChildIndex = {t.ChildIndex[i]}"
                 elif (treeSubtreePaths t q |> List.ofSeq) <> subPaths then
                     fail "treeSubtreePaths disagrees with the sub-nest's own paths"
                 else
                     // the child accessor, against the oracle's own numbering
                     for k in 0 .. naiveArity sub - 1 do
                         if subOk then
-                            let wantChild = nodeIdOf.[q @ [ k ]]
+                            let wantChild = nodeIdOf[q @ [ k ]]
                             if treeChild t i k <> wantChild || treeChildChecked t i k <> Ok wantChild then
                                 fail $"child {k} = {treeChild t i k}, want {wantChild}")
 
@@ -338,7 +338,7 @@ let runTreeRankTests () : BlockResult =
            && treeForwardChecked tLeaf [] = Ok 0
            && treeBackwardChecked tLeaf 0 = Ok []
            && treeSubtreeChecked tLeaf [] = Ok(view 0 0 1)
-           && tLeaf.Parent.[0] = -1)
+           && tLeaf.Parent[0] = -1)
           "forward(()) = 0"
     let tChain = treeTablesUnchecked [ 1; 1; 1; 0 ]
     check "unary chain [1,1,1,0]: cardinality 1, the only path is (0,0,0)"

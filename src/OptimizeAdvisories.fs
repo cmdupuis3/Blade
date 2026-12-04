@@ -18,12 +18,12 @@ let private streamedReadOf (modul: IRModule) (streamed: Map<Blade.Types.IRId, Pr
     let mutable found = None
     iterIRExpr (fun e ->
         match e with
-        | IRVar (vid, _) when Map.containsKey vid streamed -> found <- Some streamed.[vid]
+        | IRVar (vid, _) when Map.containsKey vid streamed -> found <- Some (streamed[vid])
         | IRVar (fid, _) ->
             (match modul.Functions |> List.tryFind (fun f -> f.Id = fid) with
              | Some f ->
                  (match f.Captures |> List.tryFind (fun c -> Map.containsKey c.Id streamed) with
-                  | Some c -> found <- Some streamed.[c.Id]
+                  | Some c -> found <- Some (streamed[c.Id])
                   | None -> ())
              | None -> ())
         | _ -> ()) value
@@ -76,7 +76,7 @@ let internal recordSegmentStreaming (modul: IRModule) : unit =
         for b in modul.Bindings do
             match b.Value with
             | ReduceOfNamed (vid, _, _, _) when Map.containsKey vid streamed ->
-                let s = streamed.[vid]
+                let s = streamed[vid]
                 decide b.Name Blade.Effects.Applied
                     [ $"fold over the streamed variable '{s.VarName}' walks the store one block at a time, in storage order: the same operation sequence as the flat fold, so the answer is bitwise the materialized one"
                       materializedBytes s ]
@@ -104,7 +104,7 @@ let internal recordSegmentStreaming (modul: IRModule) : unit =
                 iterIRExpr (fun e ->
                     match e with
                     | IRApplyCombinator info ->
-                        (match info.Arrays |> List.tryPick (function IRVar (vid, _) when Map.containsKey vid streamed -> Some streamed.[vid] | _ -> None) with
+                        (match info.Arrays |> List.tryPick (function IRVar (vid, _) when Map.containsKey vid streamed -> Some (streamed[vid]) | _ -> None) with
                          | Some s ->
                              decide b.Name Blade.Effects.Applied
                                  [ $"the elementwise consumer of the streamed variable '{s.VarName}' runs one block of the store's chunk edge at a time (a band of rows above rank 1), each block its own window; nothing else of the variable is ever in memory"
@@ -112,7 +112,7 @@ let internal recordSegmentStreaming (modul: IRModule) : unit =
                          | None -> ())
                     | _ -> ()) value
             | IRGroupBy (IRVar (vid, _), IRVar (gid, _)) when Map.containsKey vid streamed ->
-                let s = streamed.[vid]
+                let s = streamed[vid]
                 if Set.contains gid structural then
                     decide b.Name Blade.Effects.Applied
                         [ $"group_by over the streamed variable '{s.VarName}' under a structural grouping reads one run per group straight into its row; the whole variable is never materialized"

@@ -40,11 +40,11 @@ module Streaming =
         let labelsByRank = [| for p in 2 .. r -> SymTensor.labelTable d p |]
         let entries =
             [| for p in 2 .. r ->
-                 labelsByRank.[p - 2]
+                 labelsByRank[p - 2]
                  |> Array.map (fun labels ->
                      [| for mask in 0 .. (1 <<< p) - 1 do
-                          let inK    = [| for k in 0 .. p - 1 do if (mask >>> k) &&& 1 = 1 then yield labels.[k] |]
-                          let rest   = [| for k in 0 .. p - 1 do if (mask >>> k) &&& 1 = 0 then yield labels.[k] |]
+                          let inK    = [| for k in 0 .. p - 1 do if (mask >>> k) &&& 1 = 1 then yield labels[k] |]
+                          let rest   = [| for k in 0 .. p - 1 do if (mask >>> k) &&& 1 = 0 then yield labels[k] |]
                           if rest.Length <> 1 then  // M_single = 0: prune at "compile time"
                               yield { DeltaLabels = inK
                                       SrcRank = rest.Length
@@ -56,7 +56,7 @@ module Streaming =
         | true, v -> v
         | _ ->
             let p = buildPlan d r
-            planCache.[(d, r)] <- p
+            planCache[(d, r)] <- p
             p
 
     type Acc = {
@@ -78,7 +78,7 @@ module Streaming =
     let inline private mOf (acc: Acc) (rank: int) (offset: int) : float =
         if rank = 0 then acc.N
         elif rank = 1 then 0.0
-        else acc.M.[rank - 2].Data.[offset]
+        else acc.M[rank - 2].Data[offset]
 
     /// Merge two accumulators (pure; used for chunked/parallel reduction --
     /// the streaming analogue of Blade's comm-group reduction).
@@ -88,26 +88,26 @@ module Streaming =
         if n = 0.0 then create a.Dim a.Order
         else
             let plan = getPlan a.Dim a.Order
-            let delta = Array.init a.Dim (fun i -> b.Mean.[i] - a.Mean.[i])
+            let delta = Array.init a.Dim (fun i -> b.Mean[i] - a.Mean[i])
             let cA = -b.N / n
             let cB =  a.N / n
             let out = create a.Dim a.Order
             for p in 2 .. a.Order do
-                let entries = plan.Entries.[p - 2]
-                let data = out.M.[p - 2].Data
+                let entries = plan.Entries[p - 2]
+                let data = out.M[p - 2].Data
                 for e in 0 .. entries.Length - 1 do
                     let mutable tot = 0.0
-                    for term in entries.[e] do
+                    for term in entries[e] do
                         let mutable prodA = mOf a term.SrcRank term.SrcOffset
                         let mutable prodB = mOf b term.SrcRank term.SrcOffset
                         for lbl in term.DeltaLabels do
-                            prodA <- prodA * (cA * delta.[lbl])
-                            prodB <- prodB * (cB * delta.[lbl])
+                            prodA <- prodA * (cA * delta[lbl])
+                            prodB <- prodB * (cB * delta[lbl])
                         tot <- tot + prodA + prodB
-                    data.[e] <- tot
+                    data[e] <- tot
             out.N <- n
             for i in 0 .. a.Dim - 1 do
-                out.Mean.[i] <- a.Mean.[i] + (b.N / n) * delta.[i]
+                out.Mean[i] <- a.Mean[i] + (b.N / n) * delta[i]
             out
 
     /// In-place single-observation update: the merge specialized to a
@@ -119,26 +119,26 @@ module Streaming =
         let n = acc.N + 1.0
         let cA = -1.0 / n
         let cB = acc.N / n
-        let delta = Array.init acc.Dim (fun i -> x.[i] - acc.Mean.[i])
+        let delta = Array.init acc.Dim (fun i -> x[i] - acc.Mean[i])
         for p = acc.Order downto 2 do
-            let entries = plan.Entries.[p - 2]
-            let data = acc.M.[p - 2].Data
+            let entries = plan.Entries[p - 2]
+            let data = acc.M[p - 2].Data
             for e in 0 .. entries.Length - 1 do
                 let mutable tot = 0.0
-                for term in entries.[e] do
+                for term in entries[e] do
                     let mutable prodA = mOf acc term.SrcRank term.SrcOffset
                     for lbl in term.DeltaLabels do
-                        prodA <- prodA * (cA * delta.[lbl])
+                        prodA <- prodA * (cA * delta[lbl])
                     tot <- tot + prodA
                     if term.SrcRank = 0 then      // B-side survives only at K = S
                         let mutable prodB = 1.0
                         for lbl in term.DeltaLabels do
-                            prodB <- prodB * (cB * delta.[lbl])
+                            prodB <- prodB * (cB * delta[lbl])
                         tot <- tot + prodB
-                data.[e] <- tot
+                data[e] <- tot
         acc.N <- n
         for i in 0 .. acc.Dim - 1 do
-            acc.Mean.[i] <- acc.Mean.[i] + delta.[i] / n
+            acc.Mean[i] <- acc.Mean[i] + delta[i] / n
 
     /// Freeze into a Dist: central sums / n are central moments; the partition
     /// formula with mu_1 = 0 turns central moments into cumulants of the
@@ -148,10 +148,10 @@ module Streaming =
         let centralMu =
             [| for k in 1 .. r ->
                  if k = 1 then SymTensor.create d 1
-                 else SymTensor.scale (1.0 / acc.N) acc.M.[k - 2] |]
+                 else SymTensor.scale (1.0 / acc.N) (acc.M[k - 2]) |]
         let kappa = MomentCumulant.cumulantsFromMoments centralMu
         for i in 0 .. d - 1 do
-            SymTensor.set kappa.[0] [| i |] acc.Mean.[i]
+            SymTensor.set (kappa[0]) [| i |] (acc.Mean[i])
         { Dim = d; Order = r; Kappa = kappa }
 
     /// Human-readable derived merge formula for univariate order p -- the
@@ -177,15 +177,15 @@ module Streaming =
     let naiveCentral (xs: float[]) (r: int) : float[] =
         let n = float xs.Length
         let s = Array.zeroCreate (r + 1)   // s.[k] = sum x^k
-        s.[0] <- n
+        s[0] <- n
         for x in xs do
             let mutable p = 1.0
             for k in 1 .. r do
                 p <- p * x
-                s.[k] <- s.[k] + p
-        let mean = s.[1] / n
+                s[k] <- s[k] + p
+        let mean = s[1] / n
         [| for p in 2 .. r ->
              let mutable m = 0.0
              for k in 0 .. p do
-                 m <- m + float (Combinatorics.binomial p k) * (s.[k] / n) * (-mean) ** float (p - k)
+                 m <- m + float (Combinatorics.binomial p k) * (s[k] / n) * (-mean) ** float (p - k)
              m |]

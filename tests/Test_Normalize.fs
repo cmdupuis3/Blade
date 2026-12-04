@@ -67,7 +67,7 @@ let private test_noop_on_pure_function () =
     ("noop on pure function",
      pass,
      if pass then "preserved as-is"
-     else sprintf "expected %A, got %A" func result)
+     else sprintf "expected %A, got %A" (func: IRType) result)
 
 let private test_split_array_of_functions () =
     // [SIdx; SVal] -> R with identity becomes:
@@ -223,7 +223,7 @@ let private test_empty_slots_preserved () =
     ("empty-slot arrow preserved (nullary function)",
      pass,
      if pass then "preserved"
-     else sprintf "expected %A, got %A" nullaryFn result)
+     else sprintf "expected %A, got %A" (nullaryFn: IRType) result)
 
 // ---- Runner ---------------------------------------------------------------
 

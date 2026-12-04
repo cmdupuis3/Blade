@@ -289,8 +289,8 @@ type internal Ctx = {
 /// continuation 5a8b7b7d: value 15131 full tape, 677 checkpointed).
 /// LAZY: computed on the first `fresh` of the program, so a program that
 /// mints nothing pays nothing.
-let internal mintedTaken : System.Threading.AsyncLocal<Lazy<System.Collections.Generic.HashSet<string>>> =
-    new System.Threading.AsyncLocal<Lazy<System.Collections.Generic.HashSet<string>>>()
+let internal mintedTaken : System.Threading.AsyncLocal<Lazy<System.Collections.Generic.HashSet<string>> | null> =
+    new System.Threading.AsyncLocal<Lazy<System.Collections.Generic.HashSet<string>> | null>()
 
 /// A fresh synthesized name: `prefix` plus the next counter value, skipping
 /// every value whose spelling the program already uses (hygiene: a name the
@@ -298,10 +298,11 @@ let internal mintedTaken : System.Threading.AsyncLocal<Lazy<System.Collections.G
 /// and no user binder shadows a synthesized one). A program that uses no
 /// such spelling gets exactly the names it got before (the counter sees the same values).
 let internal fresh (ctx: Ctx) (prefix: string) : string =
-    let taken = match mintedTaken.Value with null -> null | l -> l.Force ()
+    let taken : System.Collections.Generic.HashSet<string> | null = match mintedTaken.Value with null -> null | l -> l.Force ()
     ctx.Fresh.Value <- ctx.Fresh.Value + 1
-    if isNull taken then $"{prefix}{ctx.Fresh.Value}"
-    else
+    match taken with
+    | null -> $"{prefix}{ctx.Fresh.Value}"
+    | taken ->
         while taken.Contains $"{prefix}{ctx.Fresh.Value}" do
             ctx.Fresh.Value <- ctx.Fresh.Value + 1
         let n = $"{prefix}{ctx.Fresh.Value}"
@@ -312,9 +313,10 @@ let internal fresh (ctx: Ctx) (prefix: string) : string =
 /// spelled name already extends (`__in5_spare` written by the user keeps the
 /// tag `__in5` from being minted).
 let internal freshTag (ctx: Ctx) (prefix: string) : string =
-    let taken = match mintedTaken.Value with null -> null | l -> l.Force ()
-    if isNull taken then fresh ctx prefix
-    else
+    let taken : System.Collections.Generic.HashSet<string> | null = match mintedTaken.Value with null -> null | l -> l.Force ()
+    match taken with
+    | null -> fresh ctx prefix
+    | taken ->
         let clashes (t: string) = taken.Contains t || taken |> Seq.exists (fun n -> n.StartsWith (t + "_"))
         ctx.Fresh.Value <- ctx.Fresh.Value + 1
         while clashes $"{prefix}{ctx.Fresh.Value}" do
@@ -340,17 +342,17 @@ let internal moduleLetTys (ctx: Ctx) : Map<string, TypeExpr> =
 /// `declSpansCell` lesson: a default instance shared by every flow would be
 /// the old process global again); `expand` installs fresh state per program
 /// (installProgramState).
-type internal FlowCell<'T when 'T : not struct>(make: unit -> 'T) =
-    let cell = new System.Threading.AsyncLocal<'T>()
+type internal FlowCell<'T when 'T : not struct and 'T : not null>(make: unit -> 'T) =
+    let cell = new System.Threading.AsyncLocal<'T | null>()
     member _.Value
         with get () =
-            match box cell.Value with
+            match cell.Value with
             | null ->
                 let v = make ()
                 cell.Value <- v
                 v
-            | _ -> cell.Value
-        and set (v: 'T) = cell.Value <- v
+            | v -> v
+        and set (v: 'T) = cell.Value <- withNull v
     member _.Reset () = cell.Value <- make ()
 
 /// Which transform is currently synthesizing ("grad" | "jvp") -- prefixes

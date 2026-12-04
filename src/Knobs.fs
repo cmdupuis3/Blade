@@ -717,13 +717,13 @@ module Parse =
             | _ -> Other t
 
     /// Parse a raw switch value (`null` = unset).
-    let switch (raw: string) : Reading =
+    let switch (raw: string | null) : Reading =
         switchOf (match raw with null -> None | v -> Some v)
 
     /// A boolean knob: on or off as spelled, else `defaultOn` -- an unset knob
     /// AND an unrecognized value both read as the default, so a typo never
     /// flips a default-off knob on (or a default-on pass off).
-    let flag (raw: string) (defaultOn: bool) : bool =
+    let flag (raw: string | null) (defaultOn: bool) : bool =
         match switch raw with
         | On -> true
         | Off -> false
@@ -733,7 +733,7 @@ module Parse =
     /// spaces or semicolons; the first pair whose key (trimmed, any case)
     /// matches AND whose value parses as an Int64 wins; unknown keys are
     /// ignored and an unset knob or a malformed value is `dflt`.
-    let tileTune (key: string) (dflt: int64) (raw: string) : int64 =
+    let tileTune (key: string) (dflt: int64) (raw: string | null) : int64 =
         match raw with
         | null -> dflt
         | v ->
@@ -750,7 +750,7 @@ module Parse =
     /// An Int32 value, untrimmed (`Int32.TryParse`'s own rules); `None` when
     /// unset, empty or malformed. The integer knobs each add their own range
     /// rule on top.
-    let int32 (raw: string) : int option =
+    let int32 (raw: string | null) : int option =
         match raw with
         | null | "" -> None
         | s ->
@@ -771,7 +771,7 @@ module Parse =
     /// BLADE_TILE_CACHE): `1` / `on` = the default directory, `0` / `off` =
     /// none, a ROOTED path = that directory, any other text = none; unset is
     /// the default directory when `unsetIsDefault`, else none.
-    let directory (unsetIsDefault: bool) (raw: string) : Directory =
+    let directory (unsetIsDefault: bool) (raw: string | null) : Directory =
         match switch raw with
         | Unset -> if unsetIsDefault then DefaultDirectory else NoDirectory
         | On -> DefaultDirectory
@@ -784,14 +784,14 @@ module Parse =
     /// interpreter must reproduce byte for byte, so NOT the switch grammar:
     /// unset or empty = off, exactly `0` / `off` / `OFF` / `false` (untrimmed)
     /// = off, any other set value = on.
-    let printBits (raw: string) : bool =
+    let printBits (raw: string | null) : bool =
         match raw with
         | null | "" -> false
         | e -> not (e = "0" || e = "off" || e = "OFF" || e = "false")
 
     /// BLADE_FP_CONTRACT's mode: trimmed and lower-cased; unset, empty or all
     /// blanks is `fast` (g++'s `-ffp-contract=fast`, the default).
-    let fpContractMode (raw: string) : string =
+    let fpContractMode (raw: string | null) : string =
         match raw with
         | null -> "fast"
         | v ->
@@ -806,11 +806,11 @@ module Parse =
 /// The raw value of a variable named at run time (`null` when unset): the
 /// generic helpers (`Toolchain.envSwitch name`, `Toolchain.getWithOrigin key`)
 /// whose callers pass a name.
-let rawNamed (name: string) : string =
+let rawNamed (name: string) : string | null =
     Environment.GetEnvironmentVariable name
 
 /// The raw value of `k` (`null` when unset).
-let raw (k: Knob) : string =
+let raw (k: Knob) : string | null =
     Environment.GetEnvironmentVariable k.Name
 
 /// `k` read as a switch.
@@ -838,7 +838,7 @@ let word (k: Knob) : string option =
 /// The raw value of `k` at a persisted scope (the user's or the machine's
 /// environment block, not the process's): `Build.mpiexecPath` consults the
 /// scopes a fresh MS-MPI install writes before the process inherits them.
-let rawInScope (k: Knob) (scope: EnvironmentVariableTarget) : string =
+let rawInScope (k: Knob) (scope: EnvironmentVariableTarget) : string | null =
     Environment.GetEnvironmentVariable(k.Name, scope)
 
 // ---------------------------------------------------------------------------

@@ -34,7 +34,7 @@ module TestHarness =
         else
             let mutable maxDiff = 0.0
             for i in 0 .. expected.Length - 1 do
-                maxDiff <- max maxDiff (abs (expected.[i] - actual.[i]))
+                maxDiff <- max maxDiff (abs (expected[i] - actual[i]))
             check (sprintf "%s (max abs diff %.3g, tol %g)" name maxDiff tol) (maxDiff <= tol)
 
     let checkThrows (name: string) (f: unit -> unit) =

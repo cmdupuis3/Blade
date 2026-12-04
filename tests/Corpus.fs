@@ -101,7 +101,7 @@ let category (dirName: string) : (string * string) list =
 let singleFileCategories () : string list =
     Directory.GetDirectories corpusRoot.Value
     |> Array.filter (fun d -> Directory.GetFiles(d, "*.blade").Length > 0)
-    |> Array.map Path.GetFileName
+    |> Array.map Blade.Nullness.fileName
     |> Array.sortWith (fun a b -> String.CompareOrdinal(a, b))
     |> Array.toList
 
@@ -130,7 +130,7 @@ let multiFileCategory (dirName: string) : (string * (string * string) list) list
                 | None -> failwith $"corpus file {f}: multi-file test lacks '// MODULE: <name>'")
         if Array.isEmpty parts then
             failwith $"corpus test directory {testDir} has no .blade files"
-        let (testName, _) = parts.[0]
+        let (testName, _) = parts[0]
         (testName, parts |> Array.map snd |> Array.toList))
     |> Array.toList
 
@@ -142,7 +142,7 @@ let multiFileCategory (dirName: string) : (string * (string * string) list) list
 let multiFileCategories () : string list =
     Directory.GetDirectories corpusRoot.Value
     |> Array.filter (fun d -> Directory.GetFiles(d, "*.blade").Length = 0)
-    |> Array.map Path.GetFileName
+    |> Array.map Blade.Nullness.fileName
     |> Array.sortWith (fun a b -> String.CompareOrdinal(a, b))
     |> Array.toList
 
@@ -156,15 +156,15 @@ let duplicateNumbers () : (string * string * string list) list =
     [ for d in Directory.GetDirectories corpusRoot.Value |> Array.sortWith (fun a b -> String.CompareOrdinal(a, b)) do
         let entries =
             if Directory.GetFiles(d, "*.blade").Length > 0 then
-                Directory.GetFiles(d, "*.blade") |> Array.map Path.GetFileName
-            else Directory.GetDirectories d |> Array.map Path.GetFileName
+                Directory.GetFiles(d, "*.blade") |> Array.map Blade.Nullness.fileName
+            else Directory.GetDirectories d |> Array.map Blade.Nullness.fileName
         let numbered =
             entries |> Array.choose (fun n ->
                 let m = System.Text.RegularExpressions.Regex.Match(n, @"^(\d+)_")
-                if m.Success then Some (int m.Groups.[1].Value, n) else None)
+                if m.Success then Some (int (m.Groups[1].Value), n) else None)
         for (num, group) in numbered |> Array.groupBy fst |> Array.sortBy fst do
             if group.Length > 1 then
-                yield (Path.GetFileName d, sprintf "%03d" num, group |> Array.map snd |> Array.sort |> List.ofArray) ]
+                yield (Blade.Nullness.fileName d, sprintf "%03d" num, group |> Array.map snd |> Array.sort |> List.ofArray) ]
 
 /// The WHOLLY-NEGATIVE categories: every file in them is meant to be refused,
 /// and their `// TEST:` names carry no "(rejects)" marker (the marker would be
@@ -213,8 +213,8 @@ let smokeSample () : (string * (string * string) list) list =
     |> List.map (fun dir ->
         let files = bladeFiles (Path.Combine(corpusRoot.Value, dir))
         let numberOf (f: string) =
-            let m = System.Text.RegularExpressions.Regex.Match(Path.GetFileName f, @"^(\d+)_")
-            if m.Success then Some (int m.Groups.[1].Value) else None
+            let m = System.Text.RegularExpressions.Regex.Match(Blade.Nullness.fileName f, @"^(\d+)_")
+            if m.Success then Some (int (m.Groups[1].Value)) else None
         let tests =
             files
             |> Array.mapi (fun i f -> (i, f))

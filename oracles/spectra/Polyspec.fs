@@ -20,11 +20,11 @@ let polyspec (xs: float[] list) : Cplx[] =
     for flat in 0 .. outSize - 1 do
         let mutable rem = flat
         for j in (k - 2) .. -1 .. 0 do
-            fs.[j] <- rem % n
+            fs[j] <- rem % n
             rem <- rem / n
         let sm = (Array.sum fs) % n
-        let mutable a = ss.[0].[fs.[0]]
+        let mutable a = ss[0][fs[0]]
         for j in 2 .. k - 1 do
-            a <- cmul a ss.[j - 1].[fs.[j - 1]]
-        pp.[flat] <- cmul a (cconj ss.[k - 1].[sm])
+            a <- cmul a (ss[j - 1][fs[j - 1]])
+        pp[flat] <- cmul a (cconj (ss[k - 1][sm]))
     pp

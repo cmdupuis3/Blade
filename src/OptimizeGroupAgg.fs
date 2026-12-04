@@ -8,6 +8,7 @@ open Blade.IR
 open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
+open Blade.OptimizePlans
 open Blade.OptimizeStorage
 
 // --- Aggregate-only grouping (round 3 wave 3, W3-1: T3 redesigned; gap G71) -
@@ -97,64 +98,15 @@ let groupAggMode () : GroupAggMode =
     | Blade.Toolchain.SwitchOther v when v.Trim().ToLowerInvariant() = "licensed" -> GroupAggLicensed
     | _ -> GroupAggStrict
 
-/// The grouping's bucketing regime (the three kept apart).
-type GroupAggRegime =
-    | GaPositional of groups: int64
-    | GaEnum of values: int64 list
-    | GaDynamic
-
-/// One state machine.
-type GroupAggKind =
-    | GaSeeded of kernel: IRExpr * seed: IRExpr
-    | GaUnseeded of kernel: IRExpr
-    | GaProdSum
-    | GaCount
-
-/// One peel's state.
-type GroupAggState = {
-    PeelId: IRId
-    PeelLabel: string
-    Kind: GroupAggKind
-    /// The stored value sources read at each row (one for a reduce, two for
-    /// a prodsum -- the product's operand order -- none for a count).
-    Sources: IRExpr list
-    /// The state's (the peel output's) element type: Float64 or Int64.
-    Elem: ElemType
-    /// The peel kernel's frame name (the backtrace line its empty check keeps).
-    KernelFrame: string
-}
-
-type GroupAggPlan = {
-    GkId: IRId
-    Subject: string
-    FuncId: IRId
-    Regime: GroupAggRegime
-    Key: IRExpr
-    States: GroupAggState list
-    GroupBys: Set<IRId>
-    Admission: string
-    /// Placement handshakes: set by each lane's group_keys emission (true =
-    /// it emitted the one pass), read by that lane's group_by and peel
-    /// emissions, which take the planned forms only after it.
-    EmittedCpp: bool ref
-    EmittedLlvm: bool ref
-}
-
-/// AsyncLocal like CompactionTable; reset once per program in
-/// `lowerTypedProgram` (let ids restart per compile).
+/// A table of the compilation's `OptimizerPlans` (OptimizePlans.fs; let ids
+/// restart per compile).
 module GroupAggTable =
-    open System.Threading
-    type State =
-        { ByGk: Map<IRId, GroupAggPlan>
-          ByGroupBy: Map<IRId, IRId>
-          ByPeel: Map<IRId, IRId * int> }
-    let private empty = { ByGk = Map.empty; ByGroupBy = Map.empty; ByPeel = Map.empty }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> empty | _ -> cell.Value
-    let reset () = cell.Value <- empty
+    type State = GroupAggTableState
+    let private get () = (plans ()).GroupAgg
+    let private put (s: State) = updatePlans (fun p -> { p with GroupAgg = s })
     let record (p: GroupAggPlan) =
         let s = get ()
-        cell.Value <-
+        put
             { ByGk = Map.add p.GkId p s.ByGk
               ByGroupBy = p.GroupBys |> Set.fold (fun m g -> Map.add g p.GkId m) s.ByGroupBy
               ByPeel =
@@ -179,9 +131,9 @@ let groupAggRegimeText (r: GroupAggRegime) : string =
     | GaDynamic ->
         "dynamic: groups numbered by FIRST occurrence, through ONE find-or-insert per row in the C core (blade_member.h's key -> group map, both lanes; its table order never defines an output order); a negative key drops its row, exactly as today"
 
-/// Plan aggregate-only grouping over the module's function bodies. Records
-/// into `GroupAggTable` and the decision collector (`group-aggregate`); the
-/// IR is untouched.
+// Plan aggregate-only grouping over the module's function bodies. Records
+// into `GroupAggTable` and the decision collector (`group-aggregate`); the
+// IR is untouched.
 // ---- the group aggregate's admission, the named checks (cleanup K9) ---------
 // A check answers Ok or Error (the decline text: the first one is the
 // verdict); each group of checks is one `admission { }` block, in the order
@@ -277,13 +229,13 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
     // Every let value in the program (module bindings and every body let):
     // a deferred one is never a proved-stored source.
     let letValues = System.Collections.Generic.Dictionary<IRId, IRExpr>()
-    for b in modul.Bindings do letValues.[b.Id] <- b.Value
+    for b in modul.Bindings do letValues[b.Id] <- b.Value
     // the lets inside a binding's payload (a top-level block's `let x = ...`)
     for b in modul.Bindings do
         for e in bindingPayload modul b do
-            iterIRExpr (fun n -> match n with IRLet (id, v, _) -> letValues.[id] <- v | _ -> ()) e
+            iterIRExpr (fun n -> match n with IRLet (id, v, _) -> letValues[id] <- v | _ -> ()) e
     for f in allCallables do
-        iterIRExpr (fun n -> match n with IRLet (id, v, _) -> letValues.[id] <- v | _ -> ()) f.Body
+        iterIRExpr (fun n -> match n with IRLet (id, v, _) -> letValues[id] <- v | _ -> ()) f.Body
     // widened by the program's classifier (gap G98: aliases, wholly-deferred
     // tuples and their projections, let chains ending deferred)
     let isDeferredId =
@@ -353,10 +305,11 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
         iterIRExpr (fun n ->
             match n with
             | IRLet (id, IRGroupKeys _, _) | IRLet (id, IRCompute (IRGroupKeys _), _) ->
-                if seen.Add id then containing.[id] <- (match containing.TryGetValue id with | true, k -> k + 1 | _ -> 1)
+                if seen.Add id then containing[id] <- (match containing.TryGetValue id with | true, k -> k + 1 | _ -> 1)
             | _ -> ()) f.Body
     for f in modul.Functions do
         let subject = f.SourceName
+        // WALKER: spine -- a function body's top-level let chain; default = end of chain, safe because a grouping, group_by or peel off it declines and use counts are taken over the whole program (countProgram)
         let rec spineOf (e: IRExpr) (acc: (IRId * IRExpr) list) =
             match e with
             | IRLet (id, v, body) -> spineOf body ((id, v) :: acc)
@@ -478,7 +431,7 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
                 let argProof (args: IRExpr list) : Result<string, string> =
                     if pos < 0 || pos >= args.Length then Error "a call site with a different arity"
                     else
-                    match args.[pos] with
+                    match args[pos] with
                     | IRVar (aid, _) -> provenance $"argument for `{p.Name}`" aid
                     | IRArrayLit _ as lit ->
                         if wrote lit then Error $"the literal argument for `{p.Name}` may write" else Ok "an array literal argument, no write"
@@ -497,7 +450,7 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
                     let shape =
                         match stripUnits sty with
                         | ArrayElem at when at.IndexTypes.Length = 1 && not at.IsVirtual ->
-                            let ix = at.IndexTypes.[0]
+                            let ix = at.IndexTypes[0]
                             if ix.Rank = 1 && ix.Symmetry = SymNone && (ix.IxKind = IxKPlain || ix.IxKind = IxKCompound) then
                                 match scalarOf at.ElemType with
                                 | Some et -> Ok et
@@ -585,7 +538,7 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
                 let srcOf (arr: IRExpr) = match arr with IRVar (a, _) -> Map.find a gbSource | e -> e
                 let srcElem (e: IRExpr) = match stripUnits (typeOf e) with ArrayElem at -> scalarOf at.ElemType | _ -> None
                 let pIds = kc.Params |> List.map _.VarId
-                let operandOfParam (vid: IRId) = List.findIndex ((=) vid) pIds |> fun k -> srcOf info.Arrays.[k]
+                let operandOfParam (vid: IRId) = List.findIndex ((=) vid) pIds |> fun k -> srcOf (info.Arrays[k])
                 match kc.Params, kc.Body with
                 | [ r ], ReduceOfNamed (rv, _, fk, init) when rv = r.VarId ->
                     (match resolve fk with
@@ -682,7 +635,7 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
             // ---- the five parties ----
             let lastPeel = peelSites |> List.map (fun (i, _, _, _) -> i) |> List.fold max gi
             let lastUse = (groupBySites |> List.map (fun (i, _, _) -> i)) |> List.fold max lastPeel
-            let between = [ for i in gi + 1 .. lastUse -> spine.[i] ]
+            let between = [ for i in gi + 1 .. lastUse -> spine[i] ]
             let betweenWriter = between |> List.tryFind (fun (id, v) -> wrote (intervalPayloadOf modul id v))
             let foldKs = triples |> List.collect (fun (_, ks, _) -> ks)
             let seeds = triples |> List.collect (fun (_, _, ss) -> ss)

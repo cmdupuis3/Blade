@@ -775,7 +775,7 @@ and inferRandFamilyCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Chec
                         |> List.choose (fun (i, pname, dom) ->
                             if i >= parNames.Length then None
                             else
-                                let x = v parNames.[i]
+                                let x = v (parNames[i])
                                 let cond =
                                     match dom with
                                     | Blade.Rand.Elaborate.Positive -> bin OpAnd (bin OpGt x (flit 0.0)) (finite x)

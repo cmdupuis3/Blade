@@ -359,7 +359,7 @@ let private materializeRandGen (state: Core.InterpState) (root: Env) (binding: I
 /// element/index types come from the spec's VarType. Narrow element types
 /// widen into the wide store (Float32 -> SFloat, Int32 -> SInt); Print
 /// narrows back at format time, matching `cout << (float)` / `(int32_t)`.
-let private materializeProviderRead (state: Core.InterpState) (binding: IRBinding) (spec: ProviderReadSpec) : Value =
+let private materializeProviderRead (state: Core.InterpState) (_binding: IRBinding) (spec: ProviderReadSpec) : Value =
     if spec.Streamed then
         raise (Core.InterpUnsupported "streamed provider read (.stream -- per-fiber reads not interpreted)")
     elif spec.MaskName.IsSome then
@@ -377,8 +377,8 @@ let private materializeProviderRead (state: Core.InterpState) (binding: IRBindin
         let ix = spec.VarType.IndexTypes |> List.find (fun ix -> ix.Symmetry = SymWreath)
         let levels = Blade.IR.orbitLevelsOf ix
         let refuse (why: string) =
-            failwith (Blade.IR.orbitStorageUnsupported
-                          $"provider read of '{spec.VarName}' ({why})" levels)
+            Blade.Failure.unsupported (Blade.IR.orbitStorageUnsupported
+                                     $"provider read of '{spec.VarName}' ({why})" levels)
         match Blade.ProviderRegistry.tryFind spec.Provider with
         | None -> refuse $"provider '{spec.Provider}' is not registered"
         | Some pspec ->
@@ -396,7 +396,7 @@ let private materializeProviderRead (state: Core.InterpState) (binding: IRBindin
                 // Unlike the dense arm below, this is NOT a SKIP: the compiled
                 // side reads the same store from the same path, so a failure
                 // here is a real disagreement, not an un-interpreted feature.
-                failwith $"provider read of '{spec.VarName}' from '{spec.FilePath}': {e}"
+                Blade.Failure.environment (Blade.Diagnostics.ResourceStore (spec.Provider, spec.FilePath)) $"provider read of '{spec.VarName}' from '{spec.FilePath}': {e}"
             | Ok data ->
                 // The pool arrives as ONE axis of `cardinality` cells; allocWreath
                 // sizes the store from cellCountChecked (the same fold that
@@ -412,7 +412,7 @@ let private materializeProviderRead (state: Core.InterpState) (binding: IRBindin
                 let cells = ArrayOps.wreathCellCount arr
                 let got = data.DimLengths |> List.fold (*) 1
                 if got <> cells then
-                    failwith $"provider read of '{spec.VarName}': the store's pool holds {got} cells but OrbIdx{(Blade.IR.ppOrbitLevels levels)} at extent {n} has {cells}"
+                    Blade.Failure.environment (Blade.Diagnostics.ResourceStore (spec.Provider, spec.FilePath)) $"provider read of '{spec.VarName}': the store's pool holds {got} cells but OrbIdx{(Blade.IR.ppOrbitLevels levels)} at extent {n} has {cells}"
                 let put (i: int) (v: Value) = ArrayOps.wreathWriteAt arr (int64 i) v
                 (match ArrayOps.elemThrough spec.VarType.ElemType, data.Payload with
                  | Some (ETFloat64 | ETFloat32), Blade.ProviderRegistry.PFloats xs -> xs |> Array.iteri (fun i x -> put i (VFloat x))
@@ -569,7 +569,7 @@ let private execProgram (state: Core.InterpState) (merged: IRModule) (program: I
               | Some fs when not (List.isEmpty fs) ->
                   Blade.Display.Frame.replay fs
                   frameEmitters.Add b.Name |> ignore
-                  outFrames.[b.Name] <- fs
+                  outFrames[b.Name] <- fs
               | _ -> ()
               lastMemoAdopted <- lastMemoAdopted + 1
               envBind root b.Id cachedV |> ignore
@@ -636,7 +636,7 @@ let private execProgram (state: Core.InterpState) (merged: IRModule) (program: I
             envBind root b.Id v |> ignore
             if Blade.Display.Frame.emitted () > framesBefore then
                 frameEmitters.Add b.Name |> ignore
-                outFrames.[b.Name] <- Blade.Display.Frame.producedSince producedBefore
+                outFrames[b.Name] <- Blade.Display.Frame.producedSince producedBefore
 
     // Resolve a binding id to its computed value for the printer. Print decides
     // which bindings render and in what order/format (iostream parity), and

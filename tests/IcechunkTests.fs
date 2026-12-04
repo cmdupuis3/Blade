@@ -12,7 +12,7 @@
 // reuse); section 10 drives the PROVIDER'S public surface against those repos
 // (ref resolution, checkout modules, dense reads, every named refusal);
 // section 11 compiles and runs a Blade program that reads one, behind the
-// `Build.compileCpp` / `isSkipError` skip discipline ZarrTests uses.
+// `Build.compileCpp` / `BuildFailure.isSkip` skip discipline ZarrTests uses.
 //
 // The reader and the writer state the format INDEPENDENTLY -- IcechunkWrite
 // re-derives the magic bytes, the header layout and the Crockford encoder
@@ -95,7 +95,7 @@ let runIcechunkTests () =
     /// with nothing tested (the trap ZarrTests documents at its own top).
     let baselineFailed (what: string) (e: string) =
         if not icCaps.HasGpp then printfn "  SKIP %s: g++ not found (%s)" what e
-        elif isSkipError e then printfn "  SKIP %s: %s" what e
+        elif Blade.Tests.Runner.isSkipNote e then printfn "  SKIP %s: %s" what e
         else check ($"{what}: baseline builds and runs") false e
 
     // Fixture repos live under tests/fixtures/icechunk_repos/ (see the README
@@ -190,7 +190,7 @@ let runIcechunkTests () =
      check "header: an empty file is refused as too short" (isError r "39-byte") (errorText r))
 
     (let bad = mkHeader "x" 2uy 6uy 0uy
-     bad.[3] <- 0x00uy
+     bad[3] <- 0x00uy
      let r = parseHeader "test" bad
      check "header: wrong magic refuses as 'not an Icechunk metadata file'"
          (isError r "not an Icechunk metadata file") (errorText r))
@@ -573,8 +573,8 @@ let runIcechunkTests () =
          (match buildChunkTable meta [m1] with
           | Ok table ->
               check "chunks: the table has one entry per chunk-grid cell" (table.Length = 2) $"{table.Length}"
-              check "chunks: an uncovered coordinate reads as Fill" (table.[0] = Fill) (sprintf "%A" table.[0])
-              check "chunks: a covered coordinate carries its native ref" (table.[1] = native) (sprintf "%A" table.[1])
+              check "chunks: an uncovered coordinate reads as Fill" (table[0] = Fill) (sprintf "%A" (table[0]))
+              check "chunks: a covered coordinate carries its native ref" (table[1] = native) (sprintf "%A" (table[1]))
           | Error e -> check "chunks: a single-manifest table builds" false e)
          // Overlap is a refusal: §2 requires non-overlapping ChunkIndexRanges.
          let m2 = { NodeId = Array.zeroCreate 8; Refs = [ { Index = [1L; 0L]; Loc = Inline [| 1uy |] } ] }
@@ -817,7 +817,7 @@ let runIcechunkTests () =
     let filesIn (dir: string) : string list =
         if Directory.Exists dir then
             Directory.GetFiles dir
-            |> Array.map (fun (f: string) -> Path.GetFileName f)
+            |> Array.map (fun (f: string) -> Blade.Nullness.fileName f)
             |> Array.sort
             |> List.ofArray
         else []
@@ -871,16 +871,16 @@ let runIcechunkTests () =
             (Text.Encoding.UTF8.GetString(repoHead, 12, 24)
               = "blade-fixtures" + String.replicate (24 - 14) " ")
             ("[" + Text.Encoding.UTF8.GetString(repoHead, 12, 24) + "]")
-        check "writer: byte 36 is spec version 2" (repoHead.[36] = 2uy) $"{repoHead.[36]}"
-        check "writer: byte 37 is file type 6 (RepoInfo)" (repoHead.[37] = 6uy) $"{repoHead.[37]}"
+        check "writer: byte 36 is spec version 2" (repoHead[36] = 2uy) $"{repoHead[36]}"
+        check "writer: byte 37 is file type 6 (RepoInfo)" (repoHead[37] = 6uy) $"{repoHead[37]}"
         check "writer: byte 38 is compression 1 (zstd) by default"
-            (repoHead.[38] = 1uy) $"{repoHead.[38]}"
+            (repoHead[38] = 1uy) $"{repoHead[38]}"
         check "writer: Compress = false stamps compression byte 0"
-            ((head (Path.Combine(wxPlainRoot, "repo"))).[38] = 0uy) ""
+            ((head (Path.Combine(wxPlainRoot, "repo")))[38] = 0uy) ""
         check "writer: snapshot files are stamped file type 1"
-            (snapFiles |> List.forall (fun f -> (head (Path.Combine(wxRoot, "snapshots", f))).[37] = 1uy)) ""
+            (snapFiles |> List.forall (fun f -> (head (Path.Combine(wxRoot, "snapshots", f)))[37] = 1uy)) ""
         check "writer: manifest files are stamped file type 2"
-            (manFiles |> List.forall (fun f -> (head (Path.Combine(wxRoot, "manifests", f))).[37] = 2uy)) ""
+            (manFiles |> List.forall (fun f -> (head (Path.Combine(wxRoot, "manifests", f)))[37] = 2uy)) ""
         check "writer: chunk files are RAW -- no 39-byte header, no magic"
             (chunkFiles |> List.forall (fun f ->
                 let b = File.ReadAllBytes (Path.Combine(wxRoot, "chunks", f))
@@ -1013,7 +1013,7 @@ let runIcechunkTests () =
                 [ ("main", "only") ])
         check "writer: the refusal fixtures build" true ""
         check "writer: a SpecByte=1 fixture really carries spec byte 1"
-            ((Array.sub (File.ReadAllBytes (Path.Combine(spec1Root, "repo"))) 0 39).[36] = 1uy) ""
+            ((Array.sub (File.ReadAllBytes (Path.Combine(spec1Root, "repo"))) 0 39)[36] = 1uy) ""
         check "writer: the virtual-ref array writes NO chunk file for the virtual coordinate"
             (filesIn (Path.Combine(virtRoot, "chunks")) |> List.length = 1) ""
         // The writer rejects nonsense before it can produce a half-written repo.
@@ -1239,7 +1239,7 @@ let runIcechunkTests () =
         // flat indices 14, 15, 18, 19. With no ref, those read as fill (-1).
         let flExpect =
             let a = Array.copy (polData 400.0)
-            for i in [14; 15; 18; 19] do a.[i] <- -1.0
+            for i in [14; 15; 18; 19] do a[i] <- -1.0
             a
         readsAs (polRoot + "@?:main") "fl" flExpect [5; 4]
                 "policy fl -- an ABSENT chunk reads as fill_value"
@@ -1376,7 +1376,7 @@ let total = reduce(A, (+), axes = 2)
             | Error e -> check ($"e2e {label}: lowers") false e
             | Ok ir ->
                 check ($"e2e {label}: ProviderReads spec (provider=icechunk, var=temp)")
-                    (ir.Modules.[0].ProviderReads
+                    (ir.Modules[0].ProviderReads
                      |> Map.exists (fun _ s -> s.Provider = "icechunk" && s.VarName = "temp"))
                     ""
                 let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir ($"icechunk_read_e2e_{label}")
@@ -1403,8 +1403,8 @@ let total = reduce(A, (+), axes = 2)
                               runOut
                       | Ok (code, runOut) ->
                           check ($"e2e {label}: runs (exit 0)") false ($"exit {code}: {runOut}")
-                      | Error e -> check ($"e2e {label}: runs (exit 0)") false e)
-                 | Error e -> baselineFailed ($"icechunk read e2e {label}") e)
+                      | Error e -> check ($"e2e {label}: runs (exit 0)") false (Blade.Build.BuildFailure.text e))
+                 | Error e -> baselineFailed ($"icechunk read e2e {label}") (Blade.Build.BuildFailure.text e))
 
         // A repo that is gone at RUN time must die loudly, not read zeros:
         // the compiled binary holds baked paths into a directory that a GC
@@ -1422,7 +1422,7 @@ let total = reduce(A, (+), axes = 2)
                     let headOfOut = missOut.Substring(0, min 200 missOut.Length)
                     check "e2e: a repo missing at run time fails loudly (nonzero exit)"
                         (code <> 0) ($"exit {code}: " + headOfOut)
-                | Error e -> check "e2e: a repo missing at run time fails loudly" false e
+                | Error e -> check "e2e: a repo missing at run time fails loudly" false (Blade.Build.BuildFailure.text e)
             else
                 // No exe means the baseline compile above SKIPped (no g++) or
                 // failed -- either way `baselineFailed` has already said so.
@@ -1599,7 +1599,7 @@ let total = reduce(d, (+), axes = 2)
             (sprintf "%A vs %A" (axisIdsOf mainM) (axisIdsOf tagM))
         check "axis: the differencing pair's `temp` arrays carry the same index slots"
             (varIdsOf mainM "ck2" "temp" = varIdsOf tagM "ck1" "temp"
-             && (varIdsOf mainM "ck2" "temp") = Some [ (axisIdsOf mainM).["lat"]; (axisIdsOf mainM).["lon"] ])
+             && (varIdsOf mainM "ck2" "temp") = Some [ (axisIdsOf mainM)["lat"]; (axisIdsOf mainM)["lon"] ])
             (sprintf "%A vs %A" (varIdsOf mainM "ck2" "temp") (varIdsOf tagM "ck1" "temp"))
         check "axis: a shared axis records ONE identity, presented by both refs"
             (match axisIdentities wxRoot "lat" with
@@ -1653,10 +1653,10 @@ let total = reduce(B, (+), axes = 2)
         let coordMain = axisModule "ck2" (axisCoordRoot + "@branch:main")
         let coordTag = axisModule "ck1" (axisCoordRoot + "@tag:v1.0")
         check "axis: a REWRITTEN coordinate splits the identity (lat differs)"
-            ((axisIdsOf coordMain).["lat"] <> (axisIdsOf coordTag).["lat"])
+            ((axisIdsOf coordMain)["lat"] <> (axisIdsOf coordTag)["lat"])
             (sprintf "%A vs %A" (axisIdsOf coordMain) (axisIdsOf coordTag))
         check "axis: the split is PER-AXIS -- untouched lon still shares"
-            ((axisIdsOf coordMain).["lon"] = (axisIdsOf coordTag).["lon"])
+            ((axisIdsOf coordMain)["lon"] = (axisIdsOf coordTag)["lon"])
             (sprintf "%A vs %A" (axisIdsOf coordMain) (axisIdsOf coordTag))
         check "axis: the split records WHY (coordinate content, not extent)"
             (match axisIdentities axisCoordRoot "lat" with
@@ -1687,8 +1687,8 @@ let total = reduce(B, (+), axes = 2)
         let regridMain = axisModule "ck2" (axisRegridRoot + "@branch:main")
         let regridTag = axisModule "ck1" (axisRegridRoot + "@tag:v1.0")
         check "axis: a REGRID (extent 5 -> 6) splits the identity"
-            ((axisIdsOf regridMain).["lat"] <> (axisIdsOf regridTag).["lat"]
-             && (axisIdsOf regridMain).["lon"] = (axisIdsOf regridTag).["lon"])
+            ((axisIdsOf regridMain)["lat"] <> (axisIdsOf regridTag)["lat"]
+             && (axisIdsOf regridMain)["lon"] = (axisIdsOf regridTag)["lon"])
             (sprintf "%A vs %A" (axisIdsOf regridMain) (axisIdsOf regridTag))
         // Both extents in the reason, in the order the two checkouts were
         // loaded -- `main` (6) is read above before `v1.0` (5).
@@ -1723,8 +1723,8 @@ let total = reduce(B, (+), axes = 2)
         // between two repos to anchor one.
         let twinM = axisModule "ck3" (axisTwinRoot + "@branch:main")
         check "axis: two DIFFERENT repos never share, however identical"
-            ((axisIdsOf twinM).["lat"] <> (axisIdsOf mainM).["lat"]
-             && (axisIdsOf twinM).["lon"] <> (axisIdsOf mainM).["lon"]
+            ((axisIdsOf twinM)["lat"] <> (axisIdsOf mainM)["lat"]
+             && (axisIdsOf twinM)["lon"] <> (axisIdsOf mainM)["lon"]
              && (axisIdsOf twinM).Count = 2)
             (sprintf "%A vs %A" (axisIdsOf twinM) (axisIdsOf mainM))
         check "axis: the twin repo's axes are a separate mint-table entry"
@@ -1754,15 +1754,15 @@ let total = reduce(d, (+), axes = 2)
         // (g) The table is per COMPILATION. Both resets clear it, and the next
         // compilation mints identities of its own -- ids from a dead table can
         // never come back and be mistaken for live ones.
-        let beforeReset = (axisIdsOf (axisModule "ck" mainKey)).["lat"]
+        let beforeReset = (axisIdsOf (axisModule "ck" mainKey))["lat"]
         resetAxisMint ()
         check "axis: resetAxisMint clears the table" (axisIdentities wxRoot "lat" = []) ""
-        let afterReset = (axisIdsOf (axisModule "ck" mainKey)).["lat"]
+        let afterReset = (axisIdsOf (axisModule "ck" mainKey))["lat"]
         check "axis: the next compilation mints a FRESH identity (no leak)"
             (afterReset <> beforeReset) $"{beforeReset} vs {afterReset}"
         resetCaches ()
         check "axis: resetCaches clears the mint table too" (axisIdentities wxRoot "lat" = []) ""
-        let afterCaches = (axisIdsOf (axisModule "ck" mainKey)).["lat"]
+        let afterCaches = (axisIdsOf (axisModule "ck" mainKey))["lat"]
         check "axis: and that one is fresh as well"
             (afterCaches <> afterReset && afterCaches <> beforeReset)
             $"{beforeReset}, {afterReset}, {afterCaches}"
@@ -1780,10 +1780,10 @@ let total = reduce(d, (+), axes = 2)
         | Error e -> check "axis e2e: the cross-checkout difference lowers" false e
         | Ok ir ->
             check "axis e2e: both checkouts' reads reach ProviderReads"
-                ((ir.Modules.[0].ProviderReads
+                ((ir.Modules[0].ProviderReads
                   |> Map.filter (fun _ s -> s.Provider = "icechunk" && s.VarName = "temp")
                   |> Map.count) = 2)
-                (sprintf "%d icechunk temp reads" (ir.Modules.[0].ProviderReads |> Map.count))
+                (sprintf "%d icechunk temp reads" (ir.Modules[0].ProviderReads |> Map.count))
             let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "icechunk_axis_diff"
             CodeGen.deployRuntimeHeaders e2eDir
             let cppFile = Path.Combine(e2eDir, "icechunk_axis_diff.cpp")
@@ -1798,8 +1798,8 @@ let total = reduce(d, (+), axes = 2)
                            | None -> false)
                           runOut
                   | Ok (code, runOut) -> check "axis e2e: runs (exit 0)" false ($"exit {code}: {runOut}")
-                  | Error e -> check "axis e2e: runs (exit 0)" false e)
-             | Error e -> baselineFailed "icechunk axis-difference e2e" e)
+                  | Error e -> check "axis e2e: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
+             | Error e -> baselineFailed "icechunk axis-difference e2e" (Blade.Build.BuildFailure.text e))
      with ex -> check "axis e2e: cross-checkout difference" false ex.Message)
 
     // ---------------------------------------------------------------
@@ -1951,12 +1951,12 @@ let total = reduce(d, (+), axes = 2)
             let cppFile = Path.Combine(e2eDir, label + ".cpp")
             File.WriteAllText(cppFile, cpp)
             match compileCpp cppFile e2eDir with
-            | Error e -> Error e
+            | Error e -> Error (Blade.Build.BuildFailure.text e)
             | Ok exePath ->
                 match runExecutable exePath with
                 | Ok (0, out) -> Ok out
                 | Ok (code, out) -> Error $"exit {code}: {out}"
-                | Error e -> Error e
+                | Error e -> Error (Blade.Build.BuildFailure.text e)
 
     (try
         // Its OWN repo root, written to BOTH working directories: the
@@ -2041,7 +2041,7 @@ let total = reduce(A, (+), axes = 2)
                 match b.TryGetProperty "name" with
                 | true, n when n.GetString() = name ->
                     (match b.TryGetProperty "type" with
-                     | true, t -> Some (t.GetString())
+                     | true, t -> Option.ofObj (t.GetString())
                      | _ -> None)
                 | _ -> None)
         | _ -> None
@@ -2168,7 +2168,7 @@ let total = reduce(A, (+), axes = 2)
                 for line in File.ReadAllLines nbPath do
                     let t = line.TrimStart()
                     if t.StartsWith "// %%" then acc.Add((t.Contains "[markdown]", ResizeArray<string>()))
-                    elif acc.Count > 0 then (snd acc.[acc.Count - 1]).Add line
+                    elif acc.Count > 0 then (snd (acc[acc.Count - 1])).Add line
                 acc
                 |> Seq.map (fun (isMd, body) -> (isMd, String.concat "\n" (List.ofSeq body)))
                 |> List.ofSeq
@@ -2883,14 +2883,14 @@ let a: Array<Float64 like A> = b
         // The FILE-TYPE bytes. Blade's are hand-transcribed enum values that
         // nothing outside Blade had ever confirmed.
         check "golden: the file-type bytes are RepoInfo=6, Snapshot=1, Manifest=2"
-            (repoHdr.[37] = IW.ftRepoInfo && snapHdr.[37] = IW.ftSnapshot
-             && manHdr.[37] = IW.ftManifest)
-            (sprintf "repo %d, snapshot %d, manifest %d" repoHdr.[37] snapHdr.[37] manHdr.[37])
+            (repoHdr[37] = IW.ftRepoInfo && snapHdr[37] = IW.ftSnapshot
+             && manHdr[37] = IW.ftManifest)
+            (sprintf "repo %d, snapshot %d, manifest %d" (repoHdr[37]) (snapHdr[37]) (manHdr[37]))
         check "golden: the spec byte is 2, the version this reader accepts"
-            (repoHdr.[36] = 2uy && snapHdr.[36] = 2uy && manHdr.[36] = 2uy)
-            (sprintf "%d / %d / %d" repoHdr.[36] snapHdr.[36] manHdr.[36])
+            (repoHdr[36] = 2uy && snapHdr[36] = 2uy && manHdr[36] = 2uy)
+            (sprintf "%d / %d / %d" (repoHdr[36]) (snapHdr[36]) (manHdr[36]))
         check "golden: metadata is zstd-framed (compression byte 1), as real writers do"
-            (repoHdr.[38] = IW.compZstd) (sprintf "%d" repoHdr.[38])
+            (repoHdr[38] = IW.compZstd) (sprintf "%d" (repoHdr[38]))
         // ... and the reader's own header parser, over reference bytes.
         (match parseHeader "golden repo file" (File.ReadAllBytes (Path.Combine(golden, "repo"))) with
          | Error e -> check "golden: the reader's parseHeader accepts the reference header" false e
@@ -2903,7 +2903,7 @@ let a: Array<Float64 like A> = b
         check "golden: object files are named in the same 20-char Crockford base32"
             (Directory.GetFiles (Path.Combine(golden, "snapshots"))
              |> Array.forall (fun p ->
-                 let n = Path.GetFileName p
+                 let n = Blade.Nullness.fileName p
                  n.Length = 20 && n |> Seq.forall (fun c -> IW.base32Alphabet.IndexOf c >= 0)))
             (Directory.GetFiles (Path.Combine(golden, "snapshots"))
              |> Array.map Path.GetFileName |> Array.sort |> sprintf "%A")
@@ -3058,12 +3058,12 @@ let a: Array<Float64 like A> = b
                  (match a.Payload, b.Payload with
                   | Blade.ProviderRegistry.PFloats v1, Blade.ProviderRegistry.PFloats mn ->
                       check "golden read: spot cells -- v1.0 (0,0)=0, (2,3)=203, (3,4)=304"
-                          (v1.[0] = 0.0 && v1.[13] = 203.0 && v1.[19] = 304.0)
-                          (sprintf "%g / %g / %g" v1.[0] v1.[13] v1.[19])
+                          (v1[0] = 0.0 && v1[13] = 203.0 && v1[19] = 304.0)
+                          (sprintf "%g / %g / %g" (v1[0]) (v1[13]) (v1[19]))
                       check "golden read: spot cells -- main is v1.0 plus exactly 1.0 everywhere"
-                          (mn.[0] = 1.0 && mn.[13] = 204.0 && mn.[19] = 305.0
+                          (mn[0] = 1.0 && mn[13] = 204.0 && mn[19] = 305.0
                            && Array.forall2 (fun (x: float) (y: float) -> y - x = 1.0) v1 mn)
-                          (sprintf "%g / %g / %g" mn.[0] mn.[13] mn.[19])
+                          (sprintf "%g / %g / %g" (mn[0]) (mn[13]) (mn[19]))
                   | _ -> check "golden read: spot cells" false "a payload came back as int64")
              | a, b -> check "golden read: spot cells" false (errorText a + " | " + errorText b))
             // The compile-time dim-name lookup, over reference bytes.
@@ -3489,8 +3489,8 @@ let total = reduce(w, (+))
         // are therefore picked away from position 0. Crockford base32 is
         // order-preserving, so sorting the spellings sorts the ids.
         let sorted = [ "s1"; "s2"; "s3" ] |> List.sortBy (IW.snapshotId stampBase)
-        let firstTarget = sorted.[1]
-        let secondTarget = sorted.[2]
+        let firstTarget = sorted[1]
+        let secondTarget = sorted[2]
         let specOf (t: string) = { stampBase with Branches = [ ("main", t) ] }
         let snapNow () =
             match load stampKey with
@@ -3772,13 +3772,13 @@ let total = reduce(F, (+), axes = 2)
                     let cppFile = Path.Combine(e2eDir, label + ".cpp")
                     File.WriteAllText(cppFile, cpp)
                     match compileCpp cppFile e2eDir with
-                    | Error e -> Error e
+                    | Error e -> Error (Blade.Build.BuildFailure.text e)
                     | Ok exe -> Ok (exe, cpp)
             let runTiled (exe: string) : Result<string, string> =
                 match runExecutable exe with
                 | Ok (0, out) -> Ok out
                 | Ok (code, out) -> Error $"exit {code}: {out}"
-                | Error e -> Error e
+                | Error e -> Error (Blade.Build.BuildFailure.text e)
             let census (out: string) (needle: string) = out.Contains needle
             let stdoutOnly (out: string) =
                 let i = out.IndexOf "\n[stderr]:"
@@ -3807,8 +3807,8 @@ let total = reduce(F, (+), axes = 2)
                     let tiles = Directory.GetFiles(store, "*.tile", SearchOption.AllDirectories) |> Array.sort
                     let lensOf (fs: string[]) = fs |> Array.map (fun p -> FileInfo(p).Length) |> Array.sort
                     let storedLens = lensOf tiles
-                    let fullLen = FileInfo(tiles.[0]).Length
-                    (use fs = new FileStream(tiles.[0], FileMode.Open, FileAccess.Write)
+                    let fullLen = FileInfo(tiles[0]).Length
+                    (use fs = new FileStream(tiles[0], FileMode.Open, FileAccess.Write)
                      fs.SetLength(fullLen - 8L))
                     (match runTiled exeS1 with
                      | Ok healed ->
@@ -3816,7 +3816,7 @@ let total = reduce(F, (+), axes = 2)
                              (census healed "[tiles] F: computed 1/2, hit 1/2") healed
                          check "tiles: stdout over a truncated entry is byte-identical to the cold run" (stdoutOnly healed = stdoutOnly cold) ""
                          check "tiles: the truncated entry is replaced by a complete one"
-                             (File.Exists tiles.[0] && FileInfo(tiles.[0]).Length = fullLen) ""
+                             (File.Exists (tiles[0]) && FileInfo(tiles[0]).Length = fullLen) ""
                      | Error e -> check "tiles: a truncated entry does not kill the run" false e)
 
                     // Many processes storing into ONE cold store at once: each
@@ -3894,6 +3894,62 @@ let total = reduce(F, (+), axes = 2)
                         | Error e -> check "tiles: unobserved-input run" false e
                 finally
                     Environment.SetEnvironmentVariable("BLADE_PRINT", priorPrint)
+
+                // THE EXACT TASK KEY (K10 finding F2, ledger G347). The key's task
+                // part was IRPrint's text for people: a float with six decimals,
+                // a call by its callee's NAME, a module binding by its NAME -- two
+                // different kernels shared a key and the second run loaded the
+                // first's values (shown on master: `x * 1.0000002` after `x *
+                // 1.0000001` hit every tile and printed the first's total). Now:
+                // each pair below over ONE fresh store, the second program MISSES
+                // and prints its own values (the interpreter's); a renamed,
+                // renumbered twin HITS; a plain `let` read by name is not cached.
+                let keyStore = Path.Combine(store, "keyed")
+                Environment.SetEnvironmentVariable("BLADE_TILE_CACHE", keyStore)
+                try
+                    let srcK (decls: string) (kernel: string) =
+                        sprintf """
+import icechunk as ic
+
+let repo = ic.load("%s")
+let ck = repo.checkout("v1.0", ic.tag)
+let A = ck.vars.temp |> ic.read
+%s
+let F = method_for(A) <@> %s |> compute
+let total = reduce(F, (+), axes = 2)
+"""                         tileRoot decls kernel
+                    let runPair (what: string) (label: string) (srcA: string) (srcB: string) (expectB: string) =
+                        match buildTiled (label + "_a") srcA, buildTiled (label + "_b") srcB with
+                        | Ok (exeA, _), Ok (exeB, _) ->
+                            (match runTiled exeA, runTiled exeB with
+                             | Ok _, Ok outB ->
+                                 check $"tiles: exact key -- {what}: the second program {expectB}" (census outB expectB) outB
+                                 (match icInterpStdout (label + "_b_interp") srcB with
+                                  | Ok interp -> check $"tiles: exact key -- {what}: the second program prints its own values (the interpreter's)" (stdoutOnly outB = icNormOut interp) (stdoutOnly outB + "\n---\n" + icNormOut interp)
+                                  | Error e -> check $"tiles: exact key -- {what}: interpreter run" false e)
+                             | Error e, _ | _, Error e -> check $"tiles: exact key -- {what}: runs" false e)
+                        | Error e, _ | _, Error e -> check $"tiles: exact key -- {what}: builds" false e
+                    let miss = "[tiles] F: computed 2/2, hit 0/2"
+                    runPair "a float literal past six decimals" "ic_key_lit"
+                        (srcK "" "lambda(x) -> x * 1.0000001") (srcK "" "lambda(x) -> x * 1.0000002") miss
+                    runPair "a called function's body" "ic_key_callee"
+                        (srcK "function h(x: Float64) -> Float64 = x * 2.0" "lambda(x) -> h(x) + 1.0")
+                        (srcK "function h(x: Float64) -> Float64 = x * 3.0" "lambda(x) -> h(x) + 1.0") miss
+                    runPair "a `let static` read by name, keyed by its value" "ic_key_static"
+                        (srcK "let static sc: Float64 = 2.0\nfunction ks(x: Float64) -> Float64 = x * sc" "ks")
+                        (srcK "let static sc: Float64 = 3.0\nfunction ks(x: Float64) -> Float64 = x * sc" "ks") miss
+                    runPair "a twin with other names and other ids" "ic_key_twin"
+                        (srcK "" "lambda(x) -> x * 1.0000001")
+                        (srcK "let unrelated: Float64 = 5.0\nfunction pad(z: Float64) -> Float64 = z" "lambda(y) -> y * 1.0000001")
+                        "[tiles] F: computed 0/2, hit 2/2"
+                    (match lower (srcK "let sc: Float64 = 2.0\nfunction ks(x: Float64) -> Float64 = x * sc" "ks") with
+                     | Error e -> check "tiles: exact key -- a plain `let` read by name lowers" false e
+                     | Ok ir ->
+                         let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir "ic_key_plain"
+                         check "tiles: exact key -- a kernel reading a plain `let` by name is not cached (no tile code)"
+                             (not (cpp.Contains "blade_tiles")) "")
+                finally
+                    Environment.SetEnvironmentVariable("BLADE_TILE_CACHE", store)
         finally
             Environment.SetEnvironmentVariable("BLADE_TILE_CACHE", priorStore)
             Environment.SetEnvironmentVariable("BLADE_TILE_CACHE_VERBOSE", priorVerbose)

@@ -437,11 +437,11 @@ let runNetcdfTests () =
         check "load_compound: collapses to a single compound index"
             (arr.IndexTypes.Length = 1) ($"got {arr.IndexTypes.Length}")
         check "load_compound: compound index has rank 3"
-            (arr.IndexTypes.[0].Rank = 3) ($"got {arr.IndexTypes.[0].Rank}")
+            (arr.IndexTypes[0].Rank = 3) ($"got {arr.IndexTypes[0].Rank}")
         check "load_compound: tagged __compoundidx"
-            (arr.IndexTypes.[0].IxKind = IxKCompound) (sprintf "got %A" arr.IndexTypes.[0].Tag)
+            (arr.IndexTypes[0].IxKind = IxKCompound) (sprintf "got %A" (arr.IndexTypes[0].Tag))
         check "load_compound: carries the mask as the compound extent"
-            arr.IndexTypes.[0].Extent.IsIRCompoundMask ""
+            (arr.IndexTypes[0].Extent.IsIRCompoundMask) ""
         check "load_compound: element type preserved (Float32)"
             (arr.ElemType = IRTScalar ETFloat32) (sprintf "got %A" arr.ElemType)
     | Ok other -> check "load_compound: result is an array" false (sprintf "got %A" other)
@@ -462,10 +462,10 @@ let runNetcdfTests () =
          check "load_compound: partial mask -> compound + trailing slot"
              (parr.IndexTypes.Length = 2) ($"got {parr.IndexTypes.Length} slots")
          check "load_compound: partial compound index has rank 2"
-             (parr.IndexTypes.[0].Rank = 2 && parr.IndexTypes.[0].IxKind = IxKCompound)
-             (sprintf "got rank %d tag %A" parr.IndexTypes.[0].Rank parr.IndexTypes.[0].Tag)
+             (parr.IndexTypes[0].Rank = 2 && parr.IndexTypes[0].IxKind = IxKCompound)
+             (sprintf "got rank %d tag %A" (parr.IndexTypes[0].Rank) (parr.IndexTypes[0].Tag))
          check "load_compound: trailing dim preserved (3rd var dim)"
-             (parr.IndexTypes.[1].Id = cId3) ($"got Id {parr.IndexTypes.[1].Id}")
+             (parr.IndexTypes[1].Id = cId3) ($"got Id {parr.IndexTypes[1].Id}")
      | Ok other -> check "load_compound: partial result is an array" false (sprintf "got %A" other)
      | Error e -> check "load_compound: partial (leading-prefix) mask succeeds" false e)
 
@@ -489,11 +489,11 @@ let runNetcdfTests () =
          check "load_compound: rank-1 mask over rank-3 -> compound + 2 trailing slots"
              (qarr.IndexTypes.Length = 3) ($"got {qarr.IndexTypes.Length} slots")
          check "load_compound: rank-1 leading compound index has rank 1"
-             (qarr.IndexTypes.[0].Rank = 1 && qarr.IndexTypes.[0].IxKind = IxKCompound)
-             (sprintf "got rank %d tag %A" qarr.IndexTypes.[0].Rank qarr.IndexTypes.[0].Tag)
+             (qarr.IndexTypes[0].Rank = 1 && qarr.IndexTypes[0].IxKind = IxKCompound)
+             (sprintf "got rank %d tag %A" (qarr.IndexTypes[0].Rank) (qarr.IndexTypes[0].Tag))
          check "load_compound: rank-1 leading preserves trailing dims in order"
-             (qarr.IndexTypes.[1].Id = cId2 && qarr.IndexTypes.[2].Id = cId3)
-             ($"got Ids {qarr.IndexTypes.[1].Id}, {qarr.IndexTypes.[2].Id}")
+             (qarr.IndexTypes[1].Id = cId2 && qarr.IndexTypes[2].Id = cId3)
+             ($"got Ids {qarr.IndexTypes[1].Id}, {qarr.IndexTypes[2].Id}")
      | Ok other -> check "load_compound: rank-1 result is an array" false (sprintf "got %A" other)
      | Error e -> check "load_compound: rank-1 leading mask succeeds" false e)
 
@@ -525,11 +525,11 @@ let runNetcdfTests () =
     (match compoundViewType (cBuilder.FreshId()) nDense nMask cMaskIR with
      | Ok (ArrayElem narr) ->
          check "compound: matches named index types by tag (distinct Ids)"
-             (narr.IndexTypes.Length = 2 && narr.IndexTypes.[0].Rank = 2
-              && narr.IndexTypes.[0].IxKind = IxKCompound)
-             (sprintf "got %d slots, rank %d, tag %A" narr.IndexTypes.Length narr.IndexTypes.[0].Rank narr.IndexTypes.[0].Tag)
+             (narr.IndexTypes.Length = 2 && narr.IndexTypes[0].Rank = 2
+              && narr.IndexTypes[0].IxKind = IxKCompound)
+             (sprintf "got %d slots, rank %d, tag %A" narr.IndexTypes.Length (narr.IndexTypes[0].Rank) (narr.IndexTypes[0].Tag))
          check "compound: preserves the trailing named dim (Depth)"
-             (narr.IndexTypes.[1].Tag = Some "Depth") (sprintf "got %A" narr.IndexTypes.[1].Tag)
+             (narr.IndexTypes[1].Tag = Some "Depth") (sprintf "got %A" (narr.IndexTypes[1].Tag))
      | Ok other -> check "compound: named-tag result is an array" false (sprintf "got %A" other)
      | Error e -> check "compound: named index types (same tag) succeed" false e)
     // Negative (14.6): anonymous arrays of EQUAL shape but NO shared identity
@@ -559,10 +559,10 @@ let runNetcdfTests () =
          check "compound iteration: CompoundIdx slot is one loop axis (not leadRank)"
              (rawLevels.Length = 2) ($"got {rawLevels.Length} levels")
          check "compound iteration: compound level tagged __compoundidx, mask rank in SourceRank"
-             (rawLevels.Length = 2 && rawLevels.[0].IndexSpace.Tag = Some "__compoundidx" && rawLevels.[0].IndexSpace.SourceRank = 2)
+             (rawLevels.Length = 2 && rawLevels[0].IndexSpace.Tag = Some "__compoundidx" && rawLevels[0].IndexSpace.SourceRank = 2)
              ($"got {rawLevels.Length} levels")
          check "compound iteration: trailing dim stays its own dense level"
-             (rawLevels.Length = 2 && rawLevels.[1].IndexSpace.Tag = None) ""
+             (rawLevels.Length = 2 && rawLevels[1].IndexSpace.Tag = None) ""
      | Ok other -> check "compound iteration: partial compound is an array" false (sprintf "got %A" other)
      | Error e -> check "compound iteration: partial compound builds" false e)
 
@@ -615,7 +615,7 @@ let runNetcdfTests () =
     // all-dims (compound binding only) -> .data[r]; partial (one trailing) ->
     // .data[r * out.trailing_stride + t].
     let trailB : LoopIndexBinding =
-        { Level = 1; IndexName = "__i1"; Extent = IRLit (IRLitInt 4)
+        { Level = 1; IndexName = "__i1"; Extent = IRLit (IRLitInt 4L)
           ExtentArrayRef = "out"; ExtentDimRef = 1
           BoundDependencies = []; StrictOffset = 0; FusedRank = None; IsParallel = false
           State = SCNeither; Elements = [] }
@@ -633,7 +633,7 @@ let runNetcdfTests () =
     let rangeArityOf (src: string) : int option =
         match parseProgram src with
         | Ok program ->
-            program.Modules.[0].Decls
+            program.Modules[0].Decls
             |> List.map (_.Value)
             |> List.tryPick (fun d ->
                 match d with
@@ -671,10 +671,10 @@ let runNetcdfTests () =
                  (match runExecutable exe with
                   | Ok (0, _) -> check "range<I> map: runs (exit 0)" true ""
                   | Ok (c, o) -> check "range<I> map: runs (exit 0)" false ($"exit {c}: {o}")
-                  | Error e -> check "range<I> map: runs (exit 0)" false e)
+                  | Error e -> check "range<I> map: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if isSkipError e then printfn "  SKIP range<I> map compile: %s" e
-                 else check "range<I> map: compiles" false e)
+                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP range<I> map compile: %s" (Blade.Build.BuildFailure.text e)
+                 else check "range<I> map: compiles" false (Blade.Build.BuildFailure.text e))
         | Error e -> check "range<I> map: lowers" false e
      with ex -> unexpected "range<I> map" ex)
 
@@ -698,10 +698,10 @@ let runNetcdfTests () =
                  (match runExecutable exe with
                   | Ok (0, _) -> check "range<I1,I2> map: runs (exit 0)" true ""
                   | Ok (c, o) -> check "range<I1,I2> map: runs (exit 0)" false ($"exit {c}: {o}")
-                  | Error e -> check "range<I1,I2> map: runs (exit 0)" false e)
+                  | Error e -> check "range<I1,I2> map: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if isSkipError e then printfn "  SKIP range2 compile: %s" e
-                 else check "range<I1,I2> map: compiles" false e)
+                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP range2 compile: %s" (Blade.Build.BuildFailure.text e)
+                 else check "range<I1,I2> map: compiles" false (Blade.Build.BuildFailure.text e))
         | Error e -> check "range<I1,I2> map: lowers (per-slot params bind)" false e
      with ex -> unexpected "range<I1,I2> map" ex)
 
@@ -736,10 +736,10 @@ let runNetcdfTests () =
                   | Error e ->
                       check "range<SymIdx<2,N>> map: runs (multi-rank params bind)" false
                           ($"compiled, but could not be run: {e}"))
-             | Error e when isSkipError e -> printfn "  SKIP range<SymIdx> compile: %s" e
+             | Error e when Blade.Build.BuildFailure.isSkip e -> printfn "  SKIP range<SymIdx> compile: %s" (Blade.Build.BuildFailure.text e)
              // A codegen gap for a symmetric range output is a known frontier;
              // keep it a SKIP, but say so explicitly rather than by omission.
-             | Error e -> printfn "  SKIP range<SymIdx> compile (known codegen frontier): %s" e)
+             | Error e -> printfn "  SKIP range<SymIdx> compile (known codegen frontier): %s" (Blade.Build.BuildFailure.text e))
         | Error e -> printfn "  SKIP range<SymIdx> lower (known lowering frontier): %s" e
      with ex -> unexpected "range<SymIdx<2,N>>" ex)
 
@@ -784,14 +784,14 @@ let runNetcdfTests () =
     
     check "temperature and pressure share same lat index Id"
         (tempIdxIds.Length >= 1 && pressIdxIds.Length >= 1
-         && tempIdxIds.[0] = pressIdxIds.[0]) ""
+         && tempIdxIds[0] = pressIdxIds[0]) ""
     
     check "temperature and pressure share same lon index Id"
         (tempIdxIds.Length >= 2 && pressIdxIds.Length >= 2
-         && tempIdxIds.[1] = pressIdxIds.[1]) ""
+         && tempIdxIds[1] = pressIdxIds[1]) ""
 
     check "temperature is Float64, pressure is Float32"
-        (match vars2.Value.[0] |> snd, vars2.Value.[1] |> snd with
+        (match vars2.Value[0] |> snd, vars2.Value[1] |> snd with
          | ArrayElem a1, ArrayElem a2 ->
              a1.ElemType = IRTScalar ETFloat64 && a2.ElemType = IRTScalar ETFloat32
          | _ -> false) ""
@@ -836,10 +836,10 @@ let runNetcdfTests () =
     check "External map: both modules share same lat Id"
         (match vars3, vars4 with
          | Some f3, Some f4 ->
-             match f3.[0] |> snd, f4.[0] |> snd with
+             match f3[0] |> snd, f4[0] |> snd with
              | ArrayElem a1, ArrayElem a2 ->
-                 a1.IndexTypes.[0].Id = sharedLat.Id
-                 && a2.IndexTypes.[0].Id = sharedLat.Id
+                 a1.IndexTypes[0].Id = sharedLat.Id
+                 && a2.IndexTypes[0].Id = sharedLat.Id
              | _ -> false
          | _ -> false) ""
 
@@ -882,7 +882,7 @@ let runNetcdfTests () =
     let writeSpecDimNames (source: string) : Result<string list, string> =
         lower source
         |> Result.bind (fun ir ->
-            match ir.Modules.[0].ProviderWrites |> Map.toList with
+            match ir.Modules[0].ProviderWrites |> Map.toList with
             | [ (_, spec) ] -> Ok spec.DimNames
             | specs -> Error $"expected exactly one write spec, got {specs.Length}")
     let namedAxisWrite = """
@@ -1125,28 +1125,28 @@ let sample = NetCDF.load("tests/fixtures/sample.nc")
     match parseProgram bladeSource with
     | Ok program ->
         check "Parse succeeds" true ""
-        let decls = program.Modules.[0].Decls |> List.map (_.Value)
+        let decls = program.Modules[0].Decls |> List.map (_.Value)
         
         check "First decl is DeclImport"
-            decls.[0].IsDeclImport
-            (sprintf "got %A" decls.[0])
+            (decls[0].IsDeclImport)
+            (sprintf "got %A" (decls[0]))
         
         check "Import has correct qualified name"
-            (match decls.[0] with
+            (match decls[0] with
              | DeclImport (["netcdf"], ImportQualified (Some "NetCDF")) -> true
              | _ -> false)
-            (sprintf "got %A" decls.[0])
+            (sprintf "got %A" (decls[0]))
 
         check "Second decl is DeclLet"
-            decls.[1].IsDeclLet
-            (sprintf "got %A" decls.[1])
+            (decls[1].IsDeclLet)
+            (sprintf "got %A" (decls[1]))
 
         // Test lowering (requires sample.nc + libnetcdf)
         try
             match lower bladeSource with
             | Ok ir ->
                 check "Lower succeeds" true ""
-                let modul = ir.Modules.[0]
+                let modul = ir.Modules[0]
                 let names = indexNameMap modul
                 
                 printfn "\n  Lowered module: %s" modul.Name
@@ -1213,7 +1213,7 @@ let data = NetCDF.load_compound(sample.vars.B, sample.vars.B_mask) |> NetCDF.rea
     try
         match lower lcSource with
         | Ok ir ->
-            let modul = ir.Modules.[0]
+            let modul = ir.Modules[0]
             check "load_compound|>read: ProviderReads populated"
                 (not (Map.isEmpty modul.ProviderReads))
                 ($"got {modul.ProviderReads.Count} entries")
@@ -1250,10 +1250,10 @@ let data = NetCDF.load_compound(sample.vars.B, sample.vars.B_mask) |> NetCDF.rea
                  (match runExecutable exePath with
                   | Ok (0, _) -> check "load_compound e2e: runs to completion (exit 0)" true ""
                   | Ok (code, out) -> check "load_compound e2e: runs to completion (exit 0)" false ($"exit {code}: {out}")
-                  | Error e -> check "load_compound e2e: runs to completion (exit 0)" false e)
+                  | Error e -> check "load_compound e2e: runs to completion (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if isSkipError e then printfn "  SKIP load_compound e2e (compile skipped): %s" e
-                 else check "load_compound e2e: compiles and links libnetcdf" false e)
+                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP load_compound e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 else check "load_compound e2e: compiles and links libnetcdf" false (Blade.Build.BuildFailure.text e))
         | Error e ->
             // A lowering error is a FAILURE, not a skip -- except the BL2007
             // missing-LIBRARY condition, which is `unexpected`'s SKIP policy
@@ -1307,10 +1307,10 @@ let out = method_for(data) <@> lambda(x) -> x + x |> compute
                  (match runExecutable exePath with
                   | Ok (0, _) -> check "compound map e2e: runs to completion (exit 0)" true ""
                   | Ok (code, runOut) -> check "compound map e2e: runs to completion (exit 0)" false ($"exit {code}: {runOut}")
-                  | Error e -> check "compound map e2e: runs to completion (exit 0)" false e)
+                  | Error e -> check "compound map e2e: runs to completion (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if isSkipError e then printfn "  SKIP compound map e2e (compile skipped): %s" e
-                 else check "compound map e2e: compiles and links libnetcdf" false e)
+                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP compound map e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 else check "compound map e2e: compiles and links libnetcdf" false (Blade.Build.BuildFailure.text e))
         | Error e when nativeLibUnavailable e ->
             printfn "  SKIP compound map: %s" e
         | Error e ->
@@ -1344,7 +1344,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
         match lower denseReadSource with
         | Ok ir ->
             check "dense read: ProviderReads has a maskless spec for A"
-                (let modul = ir.Modules.[0]
+                (let modul = ir.Modules[0]
                  modul.ProviderReads |> Map.exists (fun _ spec -> spec.VarName = "A" && spec.MaskName = None))
                 "expected a maskless ProviderRead for A"
             let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "dense_read_e2e"
@@ -1394,13 +1394,13 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                                     // digits: at most half a unit in the 6th digit, 5e-6 relative.
                                     let mutable firstBad = -1
                                     for i in 0 .. expected.Length - 1 do
-                                        if firstBad < 0 && abs (parsed.[i] - expected.[i]) > 5e-6 * abs expected.[i] then
+                                        if firstBad < 0 && abs (parsed[i] - expected[i]) > 5e-6 * abs (expected[i]) then
                                             firstBad <- i
                                     check "dense read e2e: out values match libnetcdf ground truth (2*A)"
                                         (firstBad < 0)
                                         (if firstBad < 0 then ""
                                          else sprintf "first mismatch at flat index %d: expected %.9g, got %.9g"
-                                                  firstBad expected.[firstBad] parsed.[firstBad]))
+                                                  firstBad (expected[firstBad]) (parsed[firstBad])))
                        | Ok _ ->
                            check "dense read e2e: out values match libnetcdf ground truth (2*A)" false
                                "A did not read back as floats"
@@ -1414,7 +1414,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                       let missingDir = Path.Combine(Path.GetTempPath(), "blade_nc_missing_" + Guid.NewGuid().ToString("N"))
                       Directory.CreateDirectory missingDir |> ignore
                       (try
-                          let exeCopy = Path.Combine(missingDir, Path.GetFileName exePath)
+                          let exeCopy = Path.Combine(missingDir, Blade.Nullness.fileName exePath)
                           File.Copy(exePath, exeCopy, true)
                           (match runExecutable exeCopy with
                            | Ok (code, missOut) ->
@@ -1422,14 +1422,14 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                                    (code <> 0 && missOut.Contains "NetCDF error")
                                    ($"exit {code}: {(missOut.Substring(0, min 200 missOut.Length))}")
                            | Error e ->
-                               check "dense read e2e: missing sample.nc at runtime fails loudly (nonzero exit + NetCDF error)" false e)
+                               check "dense read e2e: missing sample.nc at runtime fails loudly (nonzero exit + NetCDF error)" false (Blade.Build.BuildFailure.text e))
                        finally
                           try Directory.Delete(missingDir, true) with _ -> ())
                   | Ok (code, runOut) -> check "dense read e2e: runs to completion (exit 0)" false ($"exit {code}: {runOut}")
-                  | Error e -> check "dense read e2e: runs to completion (exit 0)" false e)
+                  | Error e -> check "dense read e2e: runs to completion (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if isSkipError e then printfn "  SKIP dense read e2e (compile skipped): %s" e
-                 else check "dense read e2e: compiles and links libnetcdf" false e)
+                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP dense read e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 else check "dense read e2e: compiles and links libnetcdf" false (Blade.Build.BuildFailure.text e))
         | Error e when nativeLibUnavailable e ->
             printfn "  SKIP dense read: %s" e
         | Error e ->
@@ -1463,7 +1463,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
               | null | "" -> ()
               | d -> yield Path.Combine(d, "bin", "ncgen.exe")
               yield "ncgen" ]
-        let cdlPath = Path.ChangeExtension(outNc, ".cdl")
+        let cdlPath = Blade.Nullness.changeExtension outNc ".cdl"
         File.WriteAllText(cdlPath, cdl)
         let tryOne (exe: string) : Result<unit, string> option =
             try
@@ -1472,7 +1472,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                 psi.RedirectStandardError <- true
                 psi.UseShellExecute <- false
                 psi.CreateNoWindow <- true
-                use p = Process.Start(psi)
+                use p = Blade.Nullness.startProcess psi
                 let err = p.StandardError.ReadToEnd()
                 p.WaitForExit()
                 if p.ExitCode = 0 && File.Exists outNc then Some (Ok ())
@@ -1505,7 +1505,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                   | Ok (code, runOut) ->
                       check "shape guard e2e: the unchanged fixture still reads (exit 0, no false positive)" false
                           ($"exit {code}: {(runOut.Substring(0, min 300 runOut.Length))}")
-                  | Error e -> check "shape guard e2e: the unchanged fixture still reads (exit 0, no false positive)" false e)
+                  | Error e -> check "shape guard e2e: the unchanged fixture still reads (exit 0, no false positive)" false (Blade.Build.BuildFailure.text e))
                  // Negative halves: the same exe against a regenerated sample.nc.
                  let negative (label: string) (cdl: string) (wantSubstring: string) =
                      let badDir = Path.Combine(Path.GetTempPath(), "blade_nc_shape_" + Guid.NewGuid().ToString("N"))
@@ -1516,7 +1516,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                          | None -> printfn "  SKIP shape guard e2e (%s): ncgen not found (NETCDF_DIR\\bin or PATH)" label
                          | Some (Error e) -> check $"shape guard e2e ({label}): ncgen builds the mismatched fixture" false e
                          | Some (Ok ()) ->
-                             let exeCopy = Path.Combine(badDir, Path.GetFileName exePath)
+                             let exeCopy = Path.Combine(badDir, Blade.Nullness.fileName exePath)
                              File.Copy(exePath, exeCopy, true)
                              (match runExecutable exeCopy with
                               | Ok (code, badOut) ->
@@ -1528,7 +1528,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                                        && badOut.Contains wantSubstring
                                        && not (badOut.Contains "out = "))
                                       ($"exit {code}: {(badOut.Substring(0, min 400 badOut.Length))}")
-                              | Error e -> check $"shape guard e2e ({label}): aborts with BL8012 before reading, prints no data" false e)
+                              | Error e -> check $"shape guard e2e ({label}): aborts with BL8012 before reading, prints no data" false (Blade.Build.BuildFailure.text e))
                      finally
                          try Directory.Delete(badDir, true) with _ -> ()
                  // xdim 20 -> 21: A grows by 1500 floats past the baked buffer.
@@ -1540,8 +1540,8 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                      "netcdf sample {\ndimensions:\n ydim = 30 ;\n xdim = 20 ;\nvariables:\n float A(xdim, ydim) ;\n}\n"
                      "has rank 2"
              | Error e ->
-                 if isSkipError e then printfn "  SKIP shape guard e2e (compile skipped): %s" e
-                 else check "shape guard e2e: compiles and links libnetcdf" false e)
+                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP shape guard e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 else check "shape guard e2e: compiles and links libnetcdf" false (Blade.Build.BuildFailure.text e))
         | Error e when nativeLibUnavailable e ->
             printfn "  SKIP shape guard: %s" e
         | Error e ->
@@ -1626,7 +1626,7 @@ let _ = nc.write("dp_out.nc", A)
             (match compileCpp dpCppFile dpOutDir with
              | Ok exePath ->
                  check "destination passing e2e: compiles and links libnetcdf" true ""
-                 let outNc = Path.Combine(Path.GetDirectoryName exePath, "dp_out.nc")
+                 let outNc = Path.Combine((Blade.Nullness.directoryOf exePath |> Option.defaultValue ""), "dp_out.nc")
                  (try File.Delete outNc with _ -> ())
                  (match runExecutable exePath with
                   | Ok (0, _) ->
@@ -1640,10 +1640,10 @@ let _ = nc.write("dp_out.nc", A)
                        | Ok other -> check "destination passing e2e: the file holds the array in row-major order, every value intact" false (sprintf "unexpected payload %A" other.DimLengths)
                        | Error e -> check "destination passing e2e: the file holds the array in row-major order, every value intact" false e)
                   | Ok (code, runOut) -> check "destination passing e2e: the write runs to completion (exit 0)" false ($"exit {code}: {(runOut.Substring(0, min 300 runOut.Length))}")
-                  | Error e -> check "destination passing e2e: the write runs to completion (exit 0)" false e)
+                  | Error e -> check "destination passing e2e: the write runs to completion (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if isSkipError e then printfn "  SKIP destination passing e2e (compile skipped): %s" e
-                 else check "destination passing e2e: compiles and links libnetcdf" false e)
+                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP destination passing e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 else check "destination passing e2e: compiles and links libnetcdf" false (Blade.Build.BuildFailure.text e))
         | Error e when nativeLibUnavailable e -> printfn "  SKIP destination passing: %s" e
         | Error e -> check "destination passing: lowers (nc.write of a dense literal)" false ($"lower error: {e}")
     with ex -> unexpected "destination passing" ex
@@ -1668,7 +1668,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
         match lower fillRandomSource with
         | Ok ir ->
             check "fill_random: RandomInits populated"
-                (let modul = ir.Modules.[0]
+                (let modul = ir.Modules[0]
                  not (Map.isEmpty modul.RandomInits))
                 "expected a RandomInits entry for A"
             let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "fill_random_e2e"
@@ -1685,10 +1685,10 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                  (match runExecutable exePath with
                   | Ok (0, _) -> check "fill_random e2e: runs to completion (exit 0)" true ""
                   | Ok (code, runOut) -> check "fill_random e2e: runs to completion (exit 0)" false ($"exit {code}: {runOut}")
-                  | Error e -> check "fill_random e2e: runs to completion (exit 0)" false e)
+                  | Error e -> check "fill_random e2e: runs to completion (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if isSkipError e then printfn "  SKIP fill_random e2e (compile skipped): %s" e
-                 else check "fill_random e2e: compiles" false e)
+                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP fill_random e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 else check "fill_random e2e: compiles" false (Blade.Build.BuildFailure.text e))
         | Error e ->
             check "fill_random: lowers" false ($"lower error: {e}")
     // Hermetic block (no libnetcdf, no sample.nc), so there is no skip condition
@@ -1763,10 +1763,10 @@ let top = ranked(0)
                       check "relational pipeline e2e: ORDER BY desc head (top = 20)"
                           (hasLine "top = 20") ""
                   | Ok (code, runOut) -> check "relational pipeline e2e: runs to completion (exit 0)" false ($"exit {code}: {runOut}")
-                  | Error e -> check "relational pipeline e2e: runs to completion (exit 0)" false e)
+                  | Error e -> check "relational pipeline e2e: runs to completion (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if isSkipError e then printfn "  SKIP relational pipeline e2e (compile skipped): %s" e
-                 else check "relational pipeline e2e: compiles and links libnetcdf" false e)
+                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP relational pipeline e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 else check "relational pipeline e2e: compiles and links libnetcdf" false (Blade.Build.BuildFailure.text e))
         | Error e when nativeLibUnavailable e ->
             printfn "  SKIP relational pipeline: %s" e
         | Error e ->

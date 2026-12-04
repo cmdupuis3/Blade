@@ -154,9 +154,9 @@ let private concreteValueTypes (ir: Blade.IR.IRProgram) : Map<string, string> =
 let fullTierUpgrade : Blade.Ide.FullTierUpgrade =
     fun prog typed builder ->
         match (try Ok (Blade.Lowering.lowerTypedProgram typed (Some prog) builder)
-               with
-               | Blade.Diagnostics.BladeDiagnosticException d -> Error [ (d.Code, d.Message, d.Span) ]
-               | ex -> Error [ ("BL6002", ex.Message, Blade.Ast.noSpan) ]) with
+               with ex ->
+                   let d = Blade.Lowering.funnelDiagnostic "BL6002" ex
+                   Error [ (d.Code, d.Message, d.Span) ]) with
         | Error failures -> Error failures
         | Ok ir ->
             match Blade.IRValidate.validateIR ir with
@@ -224,7 +224,7 @@ let private decodeJsonStringLenient (raw: string) : string =
 
 /// The text of a JSON STRING element; never throws (see the lenient decoder).
 let private stringOf (v: JsonElement) : string =
-    try v.GetString()
+    try Blade.Nullness.jsonText v
     with :? InvalidOperationException -> decodeJsonStringLenient (v.GetRawText())
 
 let private tryStr (root: JsonElement) (name: string) : string option =
@@ -409,13 +409,13 @@ let renderPlotResponse (id: int) (format: string) (plotId: string option) (data:
 
 // The loop
 
-/// One request at a time, deliberately: `Ast.synthSpan` is a plain mutable
-/// global, and serializing is what keeps a daemon honest about it. (The
-/// parser's own per-parse state no longer needs this -- it is `[<ThreadStatic>]`
-/// as of the span-table race fix, Parser.fs -- but one shared global is enough
-/// to keep the rule.) Factored over
-/// TextReader/TextWriter so the test suite can drive a whole conversation
-/// in-process without spawning anything.
+// One request at a time, deliberately: `Ast.synthSpan` is a plain mutable
+// global, and serializing is what keeps a daemon honest about it. (The
+// parser's own per-parse state no longer needs this -- it is `[<ThreadStatic>]`
+// as of the span-table race fix, Parser.fs -- but one shared global is enough
+// to keep the rule.) Factored over
+// TextReader/TextWriter so the test suite can drive a whole conversation
+// in-process without spawning anything.
 // ---------------------------------------------------------------------------
 // THE RENDER FAST PATH
 // ---------------------------------------------------------------------------
@@ -596,9 +596,10 @@ let serveLoop (version: string) (input: TextReader) (output: TextWriter) : int =
     // path need not exist, so the move is guarded rather than trusted.
     let setCwdFor (file: string) =
         try
-            let dir = Path.GetDirectoryName(Path.GetFullPath file)
-            if not (String.IsNullOrEmpty dir) && Directory.Exists dir then
+            match Path.GetDirectoryName(Path.GetFullPath file) with
+            | Blade.Nullness.NonEmpty dir when Directory.Exists dir ->
                 Directory.SetCurrentDirectory dir
+            | _ -> ()
         with _ -> ()
     let runCheck (id: int) (tier: string) (file: string) (source: string) =
         setCwdFor file
@@ -943,7 +944,7 @@ let serveLoop (version: string) (input: TextReader) (output: TextWriter) : int =
                                  if v.ValueKind <> JsonValueKind.String then
                                      Error "\"format\" must be a string"
                                  else
-                                     match v.GetString() with
+                                     match Blade.Nullness.jsonText v with
                                      | ("png" | "svg" | "pdf") as f -> Ok f
                                      | other ->
                                          Error $"unknown format '{other}' (expected \"png\", \"svg\" or \"pdf\")"

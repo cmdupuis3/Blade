@@ -70,24 +70,24 @@ let private cppProof (early: bool) (cpp: string) : unit =
     let body = cppBody cpp
     let pools = matches @"Array<double,\s*1> (?<name>__v\d+|__ret\d+) = \{ allocate<" body
     check (pools.Count = 2) "C++ must keep exactly p and the independent required result backing"
-    let pool, result = pools.[0], pools.[1]
-    let p, dest = pool.Groups.["name"].Value, result.Groups.["name"].Value
+    let pool, result = pools[0], pools[1]
+    let p, dest = pool.Groups["name"].Value, result.Groups["name"].Value
     let frees = matches (@"deallocate<[^\n]+>\(" + escape p + @"\.data, " + escape p + @"\.extents\);") body
     check (frees.Count = 1 && (matches @"deallocate<" body).Count = 1) "C++ did not release exactly the owned p backing once"
-    let free = frees.[0].Index
+    let free = frees[0].Index
     let middle = Regex.Match(body, escape p + @"\[3(?:LL)?\]")
     check (middle.Success && middle.Index < free) "C++ middle observation must finish before release"
     check (if early then free < result.Index else free > result.Index) "C++ free is on the wrong side of result allocation"
     let writes = matches (escape ("__fp_" + dest) + @"\[[^\]]+\]\s*=") body
-    check (writes.Count = 1 && (early || writes.[0].Index < free)) "C++ baseline cleanup must follow the final result fill"
-    check (not (body.Substring(free + frees.[0].Length).Contains(p + "["))) "C++ later payload read after p release"
+    check (writes.Count = 1 && (early || writes[0].Index < free)) "C++ baseline cleanup must follow the final result fill"
+    check (not (body.Substring(free + frees[0].Length).Contains(p + "["))) "C++ later payload read after p release"
     check (not (body.Contains("deallocate<" + dest + ">")) && body.Contains("return " + dest + ";")) "C++ returned root must escape"
     check ((matches @"= release_candidate\(" cpp).Count = 2) "C++ must preserve two ordinary calls"
 
 let private llvmBody (ll: string) : string * string =
     let m = Regex.Match(ll.Replace("\r\n", "\n"), @"(?ms)^define internal ptr (?<symbol>@bl_release_candidate_\d+)\([^\n]*\)[^\n]*\{\n.*?^\}")
     check m.Success "missing ordinary LLVM release_candidate function"
-    m.Groups.["symbol"].Value, m.Value
+    m.Groups["symbol"].Value, m.Value
 
 // Compare the remaining complete instructions, including arithmetic operands,
 // spill/load edges, stores and loop structure. Only cleanup's pointer load/free
@@ -107,28 +107,28 @@ let private normalizedWithoutCleanup (cleanupLoad: string) (body: string) : stri
 let private llvmProof (early: bool) (ll: string) : string =
     let symbol, body = llvmBody ll
     let pools = matches @"(?<root>%r\d+) = call ptr @blade_alloc_cells\(i64 (?<n>\d+), i64 8\)" body
-    check (pools.Count = 2 && pools.[0].Groups.["n"].Value = "7" && pools.[1].Groups.["n"].Value = "11") "LLVM must keep exactly the original 7/11 payload allocations"
-    let root, result = pools.[0].Groups.["root"].Value, pools.[1].Groups.["root"].Value
+    check (pools.Count = 2 && pools[0].Groups["n"].Value = "7" && pools[1].Groups["n"].Value = "11") "LLVM must keep exactly the original 7/11 payload allocations"
+    let root, result = pools[0].Groups["root"].Value, pools[1].Groups["root"].Value
     let stores = matches (@"store ptr " + escape root + @", ptr (?<slot>%r\d+)(?![0-9])") body
     check (stores.Count = 1) "p root does not have exactly one tracking record"
-    let slot = stores.[0].Groups.["slot"].Value
+    let slot = stores[0].Groups["slot"].Value
     let slotWrites = matches (@"store ptr (?<value>[^,\n]+), ptr " + escape slot + @"(?![0-9])") body
-    check (slotWrites.Count = 2 && slotWrites.[0].Groups.["value"].Value = "null" &&
-           slotWrites.[0].Index < pools.[0].Index && slotWrites.[1].Groups.["value"].Value = root)
+    check (slotWrites.Count = 2 && slotWrites[0].Groups["value"].Value = "null" &&
+           slotWrites[0].Index < pools[0].Index && slotWrites[1].Groups["value"].Value = root)
           "p tracking slot must be initialized then hold only its own root, not null/another backing at cleanup"
     let loads = matches (@"(?<loaded>%r\d+) = load ptr, ptr " + escape slot + @"(?![0-9])") body
     check (loads.Count = 1) "p tracking slot must be loaded exactly once for cleanup"
-    let loaded = loads.[0].Groups.["loaded"].Value
+    let loaded = loads[0].Groups["loaded"].Value
     let frees = matches (@"call void @blade_free\(ptr " + escape loaded + @"\)") body
     check (frees.Count = 1 && (matches @"call void @blade_free\(" body).Count = 1) "cleanup must free the exact p slot once, not another root/null slot"
-    let free = frees.[0].Index
-    check (free > loads.[0].Index && loads.[0].Index > stores.[0].Index) "slot store/load/free order is broken"
-    check (if early then free < pools.[1].Index else free > pools.[1].Index) "LLVM free is on the wrong side of result allocation"
+    let free = frees[0].Index
+    check (free > loads[0].Index && loads[0].Index > stores[0].Index) "slot store/load/free order is broken"
+    check (if early then free < pools[1].Index else free > pools[1].Index) "LLVM free is on the wrong side of result allocation"
     let geps = matches (@"(?<addr>%r\d+) = getelementptr inbounds double, ptr " + escape root + @", i64 [^\n]+") body
     check (geps.Count >= 3 && (geps |> Seq.cast<Match> |> Seq.forall (fun m -> m.Index < free))) "p payload address is formed after release or observations disappeared"
     let mutable payloadLoads = 0
     for gep in geps do
-        let address = gep.Groups.["addr"].Value
+        let address = gep.Groups["addr"].Value
         let reads = matches (@"= load double, ptr " + escape address + @"(?![0-9])") body
         payloadLoads <- payloadLoads + reads.Count
         check (reads |> Seq.cast<Match> |> Seq.forall (fun m -> m.Index < free)) "p payload load follows its free"
@@ -139,17 +139,17 @@ let private llvmProof (early: bool) (ll: string) : string =
     let resultAddresses = matches (@"(?<addr>%r\d+) = getelementptr inbounds double, ptr " + escape result + @", i64 [^\n]+") body
     let resultStores =
         resultAddresses |> Seq.cast<Match> |> Seq.collect (fun gep ->
-            matches (@"store double [^,\n]+, ptr " + escape gep.Groups.["addr"].Value + @"(?![0-9])") body |> Seq.cast<Match>) |> Seq.toList
+            matches (@"store double [^,\n]+, ptr " + escape (gep.Groups["addr"].Value) + @"(?![0-9])") body |> Seq.cast<Match>) |> Seq.toList
     check (resultStores.Length = 1 && (early || resultStores.Head.Index < free)) "LLVM baseline cleanup must follow the final result fill"
-    check (not (Regex.IsMatch(body.Substring(free + frees.[0].Length), escape root + @"(?![0-9])"))) "p backing is named again after free"
+    check (not (Regex.IsMatch(body.Substring(free + frees[0].Length), escape root + @"(?![0-9])"))) "p backing is named again after free"
     check ((matches (@"call ptr " + escape symbol + @"\(") ll).Count = 2) "LLVM must preserve two ordinary calls"
     // A real free must participate in attribute resolution: its containing
     // function may never claim nofree even when its map kernels are total.
     let attr = Regex.Match(body, @"\) #(?<id>\d+) \{")
     check attr.Success "missing ordinary function attribute group"
-    let definition = Regex.Match(ll, @"(?m)^attributes #" + attr.Groups.["id"].Value + @" = \{[^\n]+")
+    let definition = Regex.Match(ll, @"(?m)^attributes #" + attr.Groups["id"].Value + @" = \{[^\n]+")
     check (definition.Success && not (definition.Value.Contains "nofree")) "function containing early release incorrectly claims nofree"
-    normalizedWithoutCleanup loads.[0].Value body
+    normalizedWithoutCleanup (loads[0].Value) body
 
 let private emission (gate: string) : IRProgram * string * string * Blade.Effects.Decision list =
     withDefaults gate (fun () ->
@@ -160,7 +160,7 @@ let private emission (gate: string) : IRProgram * string * string * Blade.Effect
         ir, cpp, ll, Effects.Decisions.drain ())
 
 let llvmCases () : (string * Result<string, string>) list =
-    [ "PM02 exact early backing cleanup before independent return", attempt (fun () ->
+    [ ("PM02 exact early backing cleanup before independent return", attempt (fun () ->
         let irOn, cppOn, on, decisions = emission "1"
         let irOff, cppOff, off, _ = emission "0"
         check (eventCount (host irOn).Body = 2 && eventCount (host irOff).Body = 0) "per-call gate did not switch the common typed lifetime schedule"
@@ -170,7 +170,7 @@ let llvmCases () : (string * Result<string, string>) list =
         cppProof true cppOn
         cppProof false cppOff
         check (llvmProof true on = llvmProof false off) "noncleanup LLVM instructions/dataflow differ after alpha-renaming"
-        "default schedulers; exact p slot freed once before 11-cell allocation; original remaining LLVM dataflow and C++ return ownership preserved") ]
+        "default schedulers; exact p slot freed once before 11-cell allocation; original remaining LLVM dataflow and C++ return ownership preserved")) ]
 
 let private replaceHost (m: IRModule) (f: IRCallable) : IRModule =
     { m with Functions = m.Functions |> List.map (fun k -> if k.Id = f.Id then f else k) }
@@ -213,7 +213,7 @@ let optimizerCases () : bool list =
         report (if foreign then "pool early release reserves unused foreign declarations" else "pool early release reserves unused local declarations")
             (attempt (fun () -> withDefaults "0" (fun () ->
                 let ir = lower (source ())
-                let f = host ir
+                host ir |> ignore
                 let m = ir.Modules.Head
                 let high = 1000000000
                 let b = { m.Bindings.Head with Id = high; Name = "unused_high"; Type = IRTUnit; Value = IRLet (high + 1, IRLit (IRLitFloat 1.0), IRLit IRLitUnit) }
@@ -312,7 +312,7 @@ let optimizerCases () : bool list =
           replaceHost m { f with RetType = IRTUnitAnnotated (f.RetType, unitDimensionless) }) empty
       refusal "unknown final input provenance" (fun m f ->
           replaceHost m (mapTail (fun info ->
-              let arrays = [IRVar (-906, f.Params.[1].Type)]
+              let arrays = [IRVar (-906, f.Params[1].Type)]
               let loop = match info.Loop with IRMethodFor loop -> IRMethodFor { loop with Arrays = arrays } | _ -> failwith "missing method"
               { info with Arrays = arrays; Loop = loop }) f)) empty
       refusal "foreign hidden index dependency" (fun m _ -> m) (fun m f ->
@@ -322,7 +322,7 @@ let optimizerCases () : bool list =
           | _ -> failwith "missing plain p type")
       refusal "donor used by another function's return plan" (fun m f ->
           let pool, _, _ = parts f
-          PoolReuseTable.recordReturn -902 pool
+          Blade.OptimizePlans.PoolReuseTable.recordReturn -902 pool
           m) empty
       refusal "kernel/value function use" (fun m f ->
           let b = m.Bindings.Head

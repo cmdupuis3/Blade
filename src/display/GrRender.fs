@@ -118,8 +118,9 @@ let mutable pingTimeoutMs = 10000
 
 /// BLADE_GR_RENDER, trimmed, when it is not blank.
 let internal explicitHelperPath () : string option =
-    let explicitPath = Blade.Knobs.raw Blade.Knobs.grRender
-    if not (String.IsNullOrWhiteSpace explicitPath) then Some (explicitPath.Trim()) else None
+    match Blade.Knobs.raw Blade.Knobs.grRender with
+    | Blade.Nullness.NonBlank explicitPath -> Some (explicitPath.Trim())
+    | Blade.Nullness.NullOrBlank -> None
 
 /// Where the helper is, or why it isn't. The order is: an explicit
 /// BLADE_GR_RENDER (a wrong explicit setting is an ERROR, never a silent
@@ -146,9 +147,11 @@ let resolveHelperFrom (baseDir: string) : Result<string, string> =
         match besideMatch with
         | Some p -> Ok p
         | None ->
-            let rec walk (dir: DirectoryInfo) (depth: int) =
-                if isNull dir || depth > MaxWalkUp then None
-                else
+            let rec walk (dir: DirectoryInfo | null) (depth: int) =
+                match dir with
+                | null -> None
+                | _ when depth > MaxWalkUp -> None
+                | dir ->
                     let hereMatch =
                         candidateLeaves
                         |> List.tryPick (fun leaf ->
@@ -172,9 +175,9 @@ type GrEnv = { GrDir: string; GrBin: string }
 /// GR's own environment, PRE-VALIDATED. Both failure modes below are silent
 /// crashes if spawned into, so they are reasons, not exceptions.
 let resolveGrEnv () : Result<GrEnv, string> =
-    let grdir = Blade.Knobs.raw Blade.Knobs.grDir
-    if String.IsNullOrWhiteSpace grdir then Error "GR unavailable: GRDIR not set"
-    else
+    match Blade.Knobs.raw Blade.Knobs.grDir with
+    | Blade.Nullness.NullOrBlank -> Error "GR unavailable: GRDIR not set"
+    | Blade.Nullness.NonBlank grdir ->
         let root = grdir.Trim()
         let bin = Path.Combine(root, "bin")
         if Directory.Exists bin then Ok { GrDir = root; GrBin = bin }
@@ -215,7 +218,7 @@ let mutable private nextId = 0
 /// such a script): .NET spawns through CreateProcess, which cannot run a .cmd
 /// or a .ps1 directly.
 let private argvFor (helper: string) : string * string list =
-    match (Path.GetExtension helper).ToLowerInvariant() with
+    match (match Path.GetExtension helper with null -> "" | e -> e.ToLowerInvariant()) with
     | ".cmd" | ".bat" -> "cmd.exe", [ "/d"; "/c"; helper; "--serve" ]
     | ".ps1" -> "powershell.exe", [ "-NoProfile"; "-ExecutionPolicy"; "Bypass"; "-File"; helper; "--serve" ]
     | _ -> helper, [ "--serve" ]
@@ -261,8 +264,8 @@ let private readLineWithin (w: Worker) (timeoutMs: int) : Result<string, string>
     else
         match (try Ok t.Result with ex -> Error ex.Message) with
         | Error msg -> Error $"gr-render worker went away: {msg}"
-        | Ok null -> Error "gr-render worker exited without answering"
-        | Ok line -> Ok line
+        | Ok Null -> Error "gr-render worker exited without answering"
+        | Ok (NonNull line) -> Ok line
 
 let private spawn (helper: string) (gr: GrEnv) : Result<Worker, string> =
     try
@@ -281,20 +284,21 @@ let private spawn (helper: string) (gr: GrEnv) : Result<Worker, string> =
         // files into the process cwd, and serve chdirs per request into
         // whatever the editor is checking.
         (try
-            let dir = Path.GetDirectoryName helper
-            if not (String.IsNullOrEmpty dir) && Directory.Exists dir then psi.WorkingDirectory <- dir
+            match Path.GetDirectoryName helper with
+            | Blade.Nullness.NonEmpty dir when Directory.Exists dir -> psi.WorkingDirectory <- dir
+            | _ -> ()
          with _ -> ())
         // The four env settings the module header calls load-bearing. The
         // dictionary starts as a copy of THIS process's environment, so
         // everything else is inherited.
-        psi.Environment.["GRDIR"] <- gr.GrDir
-        psi.Environment.["GKS_WSTYPE"] <- "100"
+        psi.Environment["GRDIR"] <- gr.GrDir
+        psi.Environment["GKS_WSTYPE"] <- "100"
         psi.Environment.Remove "GR_DISPLAY" |> ignore
         let existingPath =
             match psi.Environment.TryGetValue "PATH" with
             | true, v when not (isNull v) -> v
             | _ -> ""
-        psi.Environment.["PATH"] <-
+        psi.Environment["PATH"] <-
             if existingPath = "" then gr.GrBin
             else gr.GrBin + string Path.PathSeparator + existingPath
         let p = new Process(StartInfo = psi)
@@ -415,7 +419,7 @@ let render (spec: string) (width: int) (height: int) (format: string) : Result<s
                             match okKind with
                             | Some JsonValueKind.True ->
                                 match root.TryGetProperty "data" with
-                                | true, v when v.ValueKind = JsonValueKind.String -> Ok (v.GetString())
+                                | true, v when v.ValueKind = JsonValueKind.String -> Ok (Blade.Nullness.jsonText v)
                                 | _ -> malformed "ok:true without a \"data\" string"
                             | Some JsonValueKind.False ->
                                 // The worker is fine -- keep it.

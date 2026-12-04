@@ -171,13 +171,13 @@ let private decodeTuple (n: int) (m: int) (code: int) : int[] =
     let t = Array.zeroCreate m
     let mutable c = code
     for i in m - 1 .. -1 .. 0 do
-        t.[i] <- c % n
+        t[i] <- c % n
         c <- c / n
     t
 
 let private encodeTuple (n: int) (t: int[]) : int =
     let mutable c = 0
-    for i in 0 .. t.Length - 1 do c <- c * n + t.[i]
+    for i in 0 .. t.Length - 1 do c <- c * n + t[i]
     c
 
 /// The equality pattern of a tuple, labelled by FIRST APPEARANCE — i.e. the
@@ -192,7 +192,7 @@ let private patternRgs (t: int[]) : int[] =
         | true, k -> k
         | _ ->
             let k = seen.Count
-            seen.[v] <- k
+            seen[v] <- k
             k)
 
 /// γ ∨ π, the finest common coarsening, straight from the definition: the
@@ -203,17 +203,17 @@ let private joinRgs (a: int[]) (b: int[]) : int[] =
     let m = a.Length
     let parent = Array.init m id
     let rec find (x: int) : int =
-        if parent.[x] = x then x
+        if parent[x] = x then x
         else
-            let r = find parent.[x]
-            parent.[x] <- r
+            let r = find (parent[x])
+            parent[x] <- r
             r
     for i in 0 .. m - 1 do
         for j in i + 1 .. m - 1 do
-            if a.[i] = a.[j] || b.[i] = b.[j] then
+            if a[i] = a[j] || b[i] = b[j] then
                 let ri = find i
                 let rj = find j
-                if ri <> rj then parent.[ri] <- rj
+                if ri <> rj then parent[ri] <- rj
     patternRgs (Array.init m find)
 
 /// All N! permutations of [0..N−1] as arrays (N ≤ 4 here).
@@ -262,38 +262,38 @@ let private buildRef (n: int) (m: int) : RefCase =
     let c = Array.init d (fun _ -> Array.zeroCreate<int> d)
     for sg in perms do
         for s in 0 .. d - 1 do
-            let img = tuples.[s] |> Array.map (fun v -> sg.[v])
+            let img = tuples[s] |> Array.map (fun v -> sg[v])
             let ti = encodeTuple n img
-            c.[ti].[s] <- c.[ti].[s] + 1
+            c[ti][s] <- c[ti][s] + 1
 
     // symmetry
     let mutable sym = true
     for i in 0 .. d - 1 do
         for j in 0 .. d - 1 do
-            if c.[i].[j] <> c.[j].[i] then sym <- false
+            if c[i][j] <> c[j][i] then sym <- false
 
     // idempotence, through the row supports (≤ N! nonzeros per row)
     let rowNz =
         Array.init d (fun i ->
             [| for j in 0 .. d - 1 do
-                 if c.[i].[j] <> 0 then yield struct (j, int64 c.[i].[j]) |])
+                 if c[i][j] <> 0 then yield struct (j, int64 (c[i][j])) |])
     let mutable idem = true
     let mutable idemDetail = ""
     let acc : int64[] = Array.zeroCreate d
     for i in 0 .. d - 1 do
         System.Array.Clear(acc, 0, d)
-        for struct (k, v) in rowNz.[i] do
-            for struct (j, w) in rowNz.[k] do
-                acc.[j] <- acc.[j] + v * w
+        for struct (k, v) in rowNz[i] do
+            for struct (j, w) in rowNz[k] do
+                acc[j] <- acc[j] + v * w
         for j in 0 .. d - 1 do
-            if acc.[j] <> int64 order * int64 c.[i].[j] then
+            if acc[j] <> int64 order * int64 (c[i][j]) then
                 if idem then
-                    idemDetail <- $"(C·C)[{i}][{j}] = {acc.[j]} but N!·C = {(int64 order * int64 c.[i].[j])}"
+                    idemDetail <- $"(C·C)[{i}][{j}] = {acc[j]} but N!·C = {(int64 order * int64 (c[i][j]))}"
                 idem <- false
 
-    let p = Array.init d (fun i -> Array.init d (fun j -> Rat.make (bigint c.[i].[j]) (bigint order)))
+    let p = Array.init d (fun i -> Array.init d (fun j -> Rat.make (bigint (c[i][j])) (bigint order)))
     let mutable tr = Rat.zero
-    for i in 0 .. d - 1 do tr <- Rat.add tr p.[i].[i]
+    for i in 0 .. d - 1 do tr <- Rat.add tr (p[i][i])
     { C = c; Order = order; P = p; Trace = tr
       Symmetric = sym; Idempotent = idem; IdemDetail = idemDetail }
 
@@ -314,7 +314,7 @@ let private invertRat (g: bigint[][]) : Rat[][] option =
     let a =
         Array.init n (fun i ->
             Array.init (2 * n) (fun j ->
-                if j < n then Rat.ofBigInt g.[i].[j]
+                if j < n then Rat.ofBigInt (g[i][j])
                 elif j - n = i then Rat.one
                 else Rat.zero))
     let mutable ok = true
@@ -322,20 +322,20 @@ let private invertRat (g: bigint[][]) : Rat[][] option =
         if ok then
             let mutable piv = -1
             for r in col .. n - 1 do
-                if piv < 0 && not (Rat.isZero a.[r].[col]) then piv <- r
+                if piv < 0 && not (Rat.isZero (a[r][col])) then piv <- r
             if piv < 0 then ok <- false
             else
-                let tmp = a.[col]
-                a.[col] <- a.[piv]
-                a.[piv] <- tmp
-                let pv = a.[col].[col]
-                for j in 0 .. 2 * n - 1 do a.[col].[j] <- Rat.div a.[col].[j] pv
+                let tmp = a[col]
+                a[col] <- a[piv]
+                a[piv] <- tmp
+                let pv = a[col][col]
+                for j in 0 .. 2 * n - 1 do a[col][j] <- Rat.div (a[col][j]) pv
                 for r in 0 .. n - 1 do
-                    if r <> col && not (Rat.isZero a.[r].[col]) then
-                        let f = a.[r].[col]
+                    if r <> col && not (Rat.isZero (a[r][col])) then
+                        let f = a[r][col]
                         for j in 0 .. 2 * n - 1 do
-                            a.[r].[j] <- Rat.sub a.[r].[j] (Rat.mul f a.[col].[j])
-    if ok then Some (Array.init n (fun i -> Array.sub a.[i] n n)) else None
+                            a[r][j] <- Rat.sub (a[r][j]) (Rat.mul f (a[col][j]))
+    if ok then Some (Array.init n (fun i -> Array.sub (a[i]) n n)) else None
 
 type private BasisCase = {
     Gram: bigint[][]
@@ -346,35 +346,35 @@ type private BasisCase = {
 let private basisProjector (d: int) (colSupports: int[][]) : BasisCase option =
     let nc = colSupports.Length
     let colsOf = Array.init d (fun _ -> ResizeArray<int>())
-    colSupports |> Array.iteri (fun ci sup -> for t in sup do colsOf.[t].Add ci)
+    colSupports |> Array.iteri (fun ci sup -> for t in sup do colsOf[t].Add ci)
     // (BᵀB)[a][b] = #{t : both columns are 1 at t}
     let g = Array.init nc (fun _ -> Array.create nc BigInteger.Zero)
     for t in 0 .. d - 1 do
-        let l = colsOf.[t]
+        let l = colsOf[t]
         for a in 0 .. l.Count - 1 do
             for b in 0 .. l.Count - 1 do
-                g.[l.[a]].[l.[b]] <- g.[l.[a]].[l.[b]] + BigInteger.One
+                g[l[a]][l[b]] <- g[l[a]][l[b]] + BigInteger.One
     match invertRat g with
     | None -> None
     | Some gi ->
         // A = B·(BᵀB)⁻¹  then  P = A·Bᵀ, both through the supports.
         let a = Array.init d (fun _ -> Array.create nc Rat.zero)
         for t in 0 .. d - 1 do
-            for gm in colsOf.[t] do
-                let row = gi.[gm]
+            for gm in colsOf[t] do
+                let row = gi[gm]
                 for pi in 0 .. nc - 1 do
-                    if not (Rat.isZero row.[pi]) then a.[t].[pi] <- Rat.add a.[t].[pi] row.[pi]
+                    if not (Rat.isZero (row[pi])) then a[t][pi] <- Rat.add (a[t][pi]) (row[pi])
         let p = Array.init d (fun _ -> Array.create d Rat.zero)
         for s in 0 .. d - 1 do
-            let arow = a.[s]
-            let prow = p.[s]
+            let arow = a[s]
+            let prow = p[s]
             for t in 0 .. d - 1 do
                 let mutable v = Rat.zero
-                for pi in colsOf.[t] do
-                    if not (Rat.isZero arow.[pi]) then v <- Rat.add v arow.[pi]
-                prow.[t] <- v
+                for pi in colsOf[t] do
+                    if not (Rat.isZero (arow[pi])) then v <- Rat.add v (arow[pi])
+                prow[t] <- v
         let mutable tr = Rat.zero
-        for i in 0 .. d - 1 do tr <- Rat.add tr p.[i].[i]
+        for i in 0 .. d - 1 do tr <- Rat.add tr (p[i][i])
         Some { Gram = g; P = p; Trace = tr }
 
 /// Entrywise comparison over ℚ — zero tolerance, structural equality of
@@ -386,9 +386,9 @@ let private compareExact (a: Rat[][]) (b: Rat[][]) : int * string =
     let mutable first = ""
     for i in 0 .. d - 1 do
         for j in 0 .. d - 1 do
-            if a.[i].[j] <> b.[i].[j] then
+            if a[i][j] <> b[i][j] then
                 if diffs = 0 then
-                    first <- $"first at [{i}][{j}]: {(Rat.show a.[i].[j])} vs {(Rat.show b.[i].[j])}"
+                    first <- $"first at [{i}][{j}]: {(Rat.show (a[i][j]))} vs {(Rat.show (b[i][j]))}"
                 diffs <- diffs + 1
     (diffs, first)
 
@@ -445,7 +445,7 @@ let runPermOracleTests () : BlockResult =
         // (a) via the API under test: B_γ(t) = coarsens (pattern t) γ.
         let colVia =
             parts |> Array.map (fun g ->
-                [| for t in 0 .. d - 1 do if PS.coarsens patterns.[t] g then yield t |])
+                [| for t in 0 .. d - 1 do if PS.coarsens (patterns[t]) g then yield t |])
         // (b) definitionally: t constant on every block of γ. No MLPermSpec.
         let colDef =
             parts |> Array.map (fun g ->
@@ -454,7 +454,7 @@ let runPermOracleTests () : BlockResult =
                      let mutable ok = true
                      for i in 0 .. m - 1 do
                          for j in i + 1 .. m - 1 do
-                             if g.[i] = g.[j] && t.[i] <> t.[j] then ok <- false
+                             if g[i] = g[j] && t[i] <> t[j] then ok <- false
                      if ok then yield code |])
         let idOk = parts |> Array.forall (fun g -> patternRgs g = g)
         let colsAgree = Array.forall2 (fun (a: int[]) (b: int[]) -> a = b) colVia colDef
@@ -481,18 +481,18 @@ let runPermOracleTests () : BlockResult =
             let mutable gramBad = ""
             for a in 0 .. nPart - 1 do
                 for b in 0 .. nPart - 1 do
-                    let j = joinRgs parts.[a] parts.[b]
+                    let j = joinRgs (parts[a]) (parts[b])
                     let predicted = BigInteger.Pow(bigint n, PS.blockCount j)
-                    if bs.Gram.[a].[b] <> predicted then
+                    if bs.Gram[a][b] <> predicted then
                         if gramOk then
-                            gramBad <- sprintf "[%d][%d] = %O but N^b(join) = %O (join %A)" a b bs.Gram.[a].[b] predicted j
+                            gramBad <- sprintf "[%d][%d] = %O but N^b(join) = %O (join %A)" a b (bs.Gram[a][b]) predicted j
                         gramOk <- false
             check ($"{tag}: (B^T B)[g,p] = N^b(g v p) exactly, {nPart}^2 entries")
                   gramOk
                   (if gramOk then
                      sprintf "spot: [0][0] = %O (all-one-block), [%d][%d] = %O (finest), [0][%d] = %O"
-                         bs.Gram.[0].[0] (nPart - 1) (nPart - 1) bs.Gram.[nPart - 1].[nPart - 1]
-                         (nPart - 1) bs.Gram.[0].[nPart - 1]
+                         (bs.Gram[0][0]) (nPart - 1) (nPart - 1) (bs.Gram[nPart - 1][nPart - 1])
+                         (nPart - 1) (bs.Gram[0][nPart - 1])
                    else gramBad)
 
             // ================================================================
@@ -526,7 +526,7 @@ let runPermOracleTests () : BlockResult =
                 | Some nb ->
                     let (nd, nfirst) = compareExact nb.P rf.P
                     let trOk = nb.Trace = Rat.ofInt (nPart - 1)
-                    check (sprintf "%s: NC(a) dropping partition %A -> tr falls to %d and P_basis <> P_ref" tag parts.[nPart - 1] (nPart - 1))
+                    check (sprintf "%s: NC(a) dropping partition %A -> tr falls to %d and P_basis <> P_ref" tag (parts[nPart - 1]) (nPart - 1))
                           (trOk && nd > 0)
                           ($"tr = {(Rat.show nb.Trace)} (want {(nPart - 1)}), {nd} of {(d * d)} entries differ, {nfirst}")
                 // (b) add a spurious NON-coarsening column: the indicator of the
@@ -539,7 +539,7 @@ let runPermOracleTests () : BlockResult =
                           false "the extended Gram was singular - control inconclusive"
                 | Some nb ->
                     let (nd, nfirst) = compareExact nb.P rf.P
-                    let diag = nb.Gram.[nPart].[nPart]
+                    let diag = nb.Gram[nPart][nPart]
                     let legit =
                         [ 1 .. min n m ] |> List.map (fun b -> BigInteger.Pow(bigint n, b))
                     let closedFormBroken = diag = BigInteger.One && not (List.contains diag legit)

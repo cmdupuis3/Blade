@@ -18,7 +18,7 @@ let strides (dims: int list) : int list =
 let unfoldWeights (dims: int list) (mode: int) : int list =
     [ for k in 0 .. dims.Length - 1 ->
         if k = mode then 0
-        else prod [ for m in 0 .. k - 1 do if m <> mode then yield dims.[m] ] ]
+        else prod [ for m in 0 .. k - 1 do if m <> mode then yield dims[m] ] ]
 
 /// All multi-indices of a dims-shaped tensor, row-major order.
 let multiIndices (dims: int list) : int list seq =
@@ -37,20 +37,20 @@ let unfold (t: Tensor) (mode: int) : float[,] =
     let dims = t.Dims
     let str = strides dims
     let jw = unfoldWeights dims mode
-    let rows = dims.[mode]
+    let rows = dims[mode]
     let cols = prod dims / rows
     let m = Array2D.zeroCreate rows cols
     for ix in multiIndices dims do
         let flat = List.map2 (*) ix str |> List.sum
-        let j = List.mapi (fun k i -> if k = mode then 0 else i * jw.[k]) ix |> List.sum
-        m.[ix.[mode], j] <- t.Data.[flat]
+        let j = List.mapi (fun k i -> if k = mode then 0 else i * jw[k]) ix |> List.sum
+        m[ix[mode], j] <- t.Data[flat]
     m
 
 /// Mode-n product Y = X x_mode U with U: jxI_mode --
 /// Y(..., r, ...) = Sigma_i U(r, i) * X(..., i, ...).
 let modeProduct (t: Tensor) (u: float[,]) (mode: int) : Tensor =
     let dims = t.Dims
-    let iMode = dims.[mode]
+    let iMode = dims[mode]
     let j = Array2D.length1 u
     if Array2D.length2 u <> iMode then failwith "modeProduct: U columns must match the mode extent"
     let outDims = dims |> List.mapi (fun k d -> if k = mode then j else d)
@@ -62,9 +62,9 @@ let modeProduct (t: Tensor) (u: float[,]) (mode: int) : Tensor =
         for i in 0 .. iMode - 1 do
             let ix = ox |> List.mapi (fun k o -> if k = mode then i else o)
             let flatIn = List.map2 (*) ix strIn |> List.sum
-            acc <- acc + u.[ox.[mode], i] * t.Data.[flatIn]
+            acc <- acc + u[ox[mode], i] * t.Data[flatIn]
         let flatOut = List.map2 (*) ox strOut |> List.sum
-        data.[flatOut] <- acc
+        data[flatOut] <- acc
     { Dims = outDims; Data = data }
 
 /// Mode-n Gram: G(a,b) = Sigma_{other indices} X(..,a,..)*X(..,b,..)
@@ -77,13 +77,13 @@ let modeGram (t: Tensor) (mode: int) : float[,] =
     for a in 0 .. rows - 1 do
         for b in 0 .. rows - 1 do
             let mutable acc = 0.0
-            for c in 0 .. cols - 1 do acc <- acc + m.[a, c] * m.[b, c]
-            g.[a, b] <- acc
+            for c in 0 .. cols - 1 do acc <- acc + m[a, c] * m[b, c]
+            g[a, b] <- acc
     g
 
 /// Leading r columns of a matrix.
 let leadingCols (r: int) (q: float[,]) : float[,] =
-    Array2D.init (Array2D.length1 q) r (fun i j -> q.[i, j])
+    Array2D.init (Array2D.length1 q) r (fun i j -> q[i, j])
 
 /// (Truncated) HOSVD: per mode, U_n = leading R_n eigenvectors of the
 /// mode-n Gram (descending eigenvalues); core = X x_1 U1^T ... x_N UN^T.
@@ -93,11 +93,11 @@ let hosvd (sweeps: int) (t: Tensor) (ranks: int list) : Tensor * float[,] list =
         t.Dims |> List.mapi (fun mode _ ->
             let g = modeGram t mode
             let (q, _) = Jacobi.eigh sweeps g
-            leadingCols ranks.[mode] q)
+            leadingCols (ranks[mode]) q)
     // core: contract each mode with U^T (i.e. modeProduct with U transposed)
     let core =
         factors |> List.mapi (fun mode u -> (mode, u))
         |> List.fold (fun acc (mode, u) ->
-            let ut = Array2D.init (Array2D.length2 u) (Array2D.length1 u) (fun i j -> u.[j, i])
+            let ut = Array2D.init (Array2D.length2 u) (Array2D.length1 u) (fun i j -> u[j, i])
             modeProduct acc ut mode) t
     (core, factors)

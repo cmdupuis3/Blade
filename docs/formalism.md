@@ -2987,7 +2987,10 @@ after the write (`let f = object_for(k)`, then `f <@> x` at each use: no extra m
 cells), or SNAPSHOT before it (`let c = g |> compute`: a full copy, fresh storage that borrows nothing). The
 property it buys: in every accepted program an uncomputed value reads the same cells whether it is evaluated at
 its binding, at each use, or once at its first use, so no accepted program's values depend on where a lane
-places the evaluation (`deferred-borrow/001`-`057`).
+places the evaluation (`deferred-borrow/001`-`057`). Over a STORED array the same `x |> compute` is the
+array's copy too: a binding of it takes the decision `let b = x` takes (an assignable dense or compact array
+deep-copies), so a write through either name never reaches the other, and the compiler may share the storage
+while nothing writes either name (the read-only alias plan, `loops/957`, `loops/955`).
 
 ```blade rejects
 let mut x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]

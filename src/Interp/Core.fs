@@ -203,7 +203,7 @@ let FrameCap = 64
 let makeStateWith (reading: DeferReading) (modul: IRModule) (limits: InterpLimits) : InterpState =
     let table = buildCallablesTableForModule modul
     let dict = Dictionary<IRId, IRCallable>()
-    for kv in table do dict.[kv.Key] <- kv.Value
+    for kv in table do dict[kv.Key] <- kv.Value
     let builder = IRBuilder()
     // Keep synthetic-callable ids minted during forcing disjoint from the
     // module's own ids (same floor CodeGen uses -- see CodeGen.genMainProgram's
@@ -226,7 +226,7 @@ let makeStateWith (reading: DeferReading) (modul: IRModule) (limits: InterpLimit
         // root VDeferred must hit; a structurally-equal node elsewhere must not.
         let d = Dictionary<IRExpr, IRId>(HashIdentity.Reference)
         for b in modul.Bindings do
-            d.[b.Value] <- b.Id
+            d[b.Value] <- b.Id
             // A let-chain binding that defers holds its FINAL value as the
             // payload (evalBinding's letChainDefers arm), the node
             // peelLetChain returns by reference -- index that one too.
@@ -257,7 +257,7 @@ let makeState (modul: IRModule) (limits: InterpLimits) : InterpState =
 
 /// Push a frame (`Scope` ctor: `if (depth < 64) stack[depth] = ...; ++depth`).
 let private pushFrame (st: InterpState) (name: string) : unit =
-    if st.FrameDepth < FrameCap then st.FrameNames.[st.FrameDepth] <- name
+    if st.FrameDepth < FrameCap then st.FrameNames[st.FrameDepth] <- name
     st.FrameDepth <- st.FrameDepth + 1
 
 /// Pop a frame (`Scope` dtor: `--depth`).
@@ -268,7 +268,7 @@ let private popFrame (st: InterpState) : unit =
 /// blade_rt::panic walks them (`for (i = min(depth,64)-1; i >= 0; --i)`).
 let capturedFrames (st: InterpState) : string list =
     let d = min st.FrameDepth FrameCap
-    [ for i in (d - 1) .. -1 .. 0 -> st.FrameNames.[i] ]
+    [ for i in (d - 1) .. -1 .. 0 -> st.FrameNames[i] ]
 
 // Small value coercions (loop bounds, complex components, truthiness).
 // Numerics owns the bit-critical arithmetic coercions (private asF64/asI64);
@@ -342,7 +342,7 @@ let rec private countLeaves (v: Value) : int =
 
 let private projectStruct (v: Value) (i: int) : Value =
     match v with
-    | VTuple els when i >= 0 && i < els.Length -> els.[i]
+    | VTuple els when i >= 0 && i < els.Length -> els[i]
     | _ -> raise (InterpPanic ("BL8003", "tuple projection index out of range", None, 0))
 
 let rec private projectFlat (v: Value) (flatIdx: int) : Value =
@@ -352,10 +352,10 @@ let rec private projectFlat (v: Value) (flatIdx: int) : Value =
         let mutable result = None
         let mutable i = 0
         while result.IsNone && i < els.Length do
-            let c = countLeaves els.[i]
+            let c = countLeaves (els[i])
             if flatIdx < offset + c then
-                match els.[i] with
-                | VTuple _ -> result <- Some (projectFlat els.[i] (flatIdx - offset))
+                match els[i] with
+                | VTuple _ -> result <- Some (projectFlat (els[i]) (flatIdx - offset))
                 | leaf -> result <- Some leaf
             offset <- offset + c
             i <- i + 1
@@ -594,7 +594,7 @@ let deferredStaticExtent (v: Value) (arrExpr: IRExpr) (dim: int) : int64 option 
     match v with
     | VDeferred _ ->
         (match stripUnits (typeOf arrExpr) with
-         | ArrayElem at when dim >= 0 && dim < at.IndexTypes.Length -> Blade.IRPrint.tryEvalIntIR at.IndexTypes.[dim].Extent
+         | ArrayElem at when dim >= 0 && dim < at.IndexTypes.Length -> Blade.IRPrint.tryEvalIntIR (at.IndexTypes[dim].Extent)
          | _ -> None)
     | _ -> None
 
@@ -687,11 +687,11 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                          | SFloat data when data.Length = k -> data
                          | _ -> raise (InterpUnsupported "rand.categorical_at weights are not a dense Float64 pool of the pinned extent"))
                     | _ -> raise (InterpUnsupported "rand.categorical_at weights did not evaluate to an array")
-                VInt (RandMirror.drawsCategoricalAt kind key stream index w 1).[0]
+                VInt ((RandMirror.drawsCategoricalAt kind key stream index w 1)[0])
             | None ->
                 match (if pars.IsEmpty then RandMirror.drawAtOneUnchecked kind key stream index else None) with
                 | Some v -> VFloat v
-                | None -> VFloat (RandMirror.drawsAt kind key stream index (pars |> List.map toF64) 1).[0]
+                | None -> VFloat ((RandMirror.drawsAt kind key stream index (pars |> List.map toF64) 1)[0])
         | _ -> raise (InterpUnsupported "malformed IRRandAt")
 
     // `&&` / `||` short-circuit exactly like the emitted C++ (CodeGen.fs:782):
@@ -834,7 +834,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         // where it is -- as the compiled lanes resolve it; it used to project
         // the suspension itself (BL8003 "tuple projection index out of range").
         | VDeferred (IRTuple es, denv) when not isFlat && i >= 0 && i < es.Length ->
-            evalExpr st denv es.[i]
+            evalExpr st denv (es[i])
         | VDeferred _ ->
             let v' = forceValue st env v
             if isFlat then projectFlat v' i else projectStruct v' i
@@ -914,7 +914,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     | IRReplayRow _ ->
         // Run.fs skips every print-replay binding (IR.isRecReplayBinding):
         // the interpreter keeps the trajectory whole and prints it as written.
-        failwith "internal: a print-replay row reached the interpreter (its binding is skipped)"
+        Blade.Failure.internalError "interpreter" "a print-replay row reached the interpreter (its binding is skipped)"
 
     | IRConstraintCheck (cond, code, message, span) ->
         // `if (!(cond)) blade_rt::panic(code, message, file, line)`
@@ -1060,12 +1060,12 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                  Blade.Display.Frame.jsonNumber (Blade.Interp.CppFormat.formatFloat32Shortest x) (float x)
              let elemStr (store: Store) (i: int) : string =
                  match store with
-                 | SFloat a -> jsonF a.[i]
-                 | SFloat32 a -> jsonF32 a.[i]
-                 | SInt a -> string a.[i]
-                 | SInt32 a -> string a.[i]
+                 | SFloat a -> jsonF (a[i])
+                 | SFloat32 a -> jsonF32 (a[i])
+                 | SInt a -> string (a[i])
+                 | SInt32 a -> string (a[i])
                  | SObj vs ->
-                     (match vs.[i] with
+                     (match vs[i] with
                       | VFloat f -> jsonF f
                       | VFloat32 f -> jsonF32 f
                       | VInt n -> string n
@@ -1075,28 +1075,28 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
              let sb = System.Text.StringBuilder()
              (match rank, ba.Data with
               | 1, store ->
-                  let n = int ba.Extents.[0]
+                  let n = int (ba.Extents[0])
                   sb.Append '[' |> ignore
                   for i in 0 .. n - 1 do
                       if i > 0 then sb.Append ',' |> ignore
                       sb.Append(elemStr store i) |> ignore
                   sb.Append ']' |> ignore
               | 2, SNested rows ->
-                  let nr = int ba.Extents.[0]
-                  let nc = int ba.Extents.[1]
+                  let nr = int (ba.Extents[0])
+                  let nc = int (ba.Extents[1])
                   sb.Append '[' |> ignore
                   for i in 0 .. nr - 1 do
                       if i > 0 then sb.Append ',' |> ignore
                       sb.Append '[' |> ignore
                       for j in 0 .. nc - 1 do
                           if j > 0 then sb.Append ',' |> ignore
-                          sb.Append(elemStr rows.[i] j) |> ignore
+                          sb.Append(elemStr (rows[i]) j) |> ignore
                       sb.Append ']' |> ignore
                   sb.Append ']' |> ignore
               | 2, store ->
                   // Flat row-major backing (computed rank-2 results).
-                  let nr = int ba.Extents.[0]
-                  let nc = int ba.Extents.[1]
+                  let nr = int (ba.Extents[0])
+                  let nc = int (ba.Extents[1])
                   sb.Append '[' |> ignore
                   for i in 0 .. nr - 1 do
                       if i > 0 then sb.Append ',' |> ignore
@@ -1222,7 +1222,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                  if ba.Extents.Length > ba.IndexTypes.Length then
                      recordPhysicalAxis ba.IndexTypes dim |> Option.defaultValue dim
                  else dim
-             VInt ba.Extents.[if axis < ba.Extents.Length then axis else dim]
+             VInt (ba.Extents[if axis < ba.Extents.Length then axis else dim])
          | VCompound cv -> VInt cv.Cardinality
          | VSparse sv -> VInt sv.Cardinality
          | _ -> raise (InterpUnsupported "IRExtent"))
@@ -1574,8 +1574,8 @@ and tryMatch (env: Env) (scrut: Value) (pat: IRPattern) : bool =
             // made `h :: t` on a pair a type-lie no compiled lane could
             // reproduce. A 1-element scrutinee has no remainder at all, so
             // cons does not match it.
-            let tail = if els.Length = 2 then els.[1] else VTuple els.[1..]
-            tryMatch env els.[0] hp && tryMatch env tail tp
+            let tail = if els.Length = 2 then els[1] else VTuple (els[1..])
+            tryMatch env (els[0]) hp && tryMatch env tail tp
         | _ -> false
     | IRPatVariant (_, tag, innerOpt, _) ->
         // Dispatch by tag (= hash constructorName), matching construction above.
@@ -1599,7 +1599,7 @@ and evalAssign (st: InterpState) (env: Env) (target: IRExpr) (v: Value) : unit =
         match evalExpr st env obj with
         | VStruct (_, fields) ->
             match fields |> Array.tryFindIndex (fun (n, _) -> n = field) with
-            | Some i -> let (n, _) = fields.[i] in fields.[i] <- (n, v)
+            | Some i -> let (n, _) = fields[i] in fields[i] <- (n, v)
             | None -> raise (InterpPanic ("BL8003", $"no field '{field}' on struct", None, 0))
         | _ -> raise (InterpUnsupported "assignment to non-struct field target")
     | LVIndex (arrExpr, indices) ->
@@ -1662,18 +1662,18 @@ and private segmentsValue (offsets: int64 list) : Value =
 /// The grid grouping's value: tile-major member order, each position carrying
 /// its (i, j) coordinate (genSegmentsGridBinding's twin).
 and private segmentsGridValue (bounds: int64 list list) : Value =
-    let b0, b1 = Array.ofList bounds.[0], Array.ofList bounds.[1]
+    let b0, b1 = Array.ofList (bounds[0]), Array.ofList (bounds[1])
     let coords = ResizeArray<int64 list>()
     let offs = ResizeArray<int64>()
     offs.Add 0L
     for t0 in 0 .. b0.Length - 2 do
         for t1 in 0 .. b1.Length - 2 do
-            for i in b0.[t0] .. b0.[t0 + 1] - 1L do
-                for j in b1.[t1] .. b1.[t1 + 1] - 1L do
+            for i in b0[t0] .. b0[t0 + 1] - 1L do
+                for j in b1[t1] .. b1[t1 + 1] - 1L do
                     coords.Add [ i; j ]
             offs.Add (int64 coords.Count)
-    let n1 = b1.[b1.Length - 1]
-    let members = coords |> Seq.map (fun c -> c.[0] * n1 + c.[1]) |> Array.ofSeq
+    let n1 = b1[b1.Length - 1]
+    let members = coords |> Seq.map (fun c -> c[0] * n1 + c[1]) |> Array.ofSeq
     VGroupKeys { Offsets = offs.ToArray(); Members = members; Coords = Some (coords.ToArray()) }
 
 and private buildGroupKeysValue (st: InterpState) (env: Env) (keys: IRExpr list) (ty: IRType) : Value =
@@ -1690,9 +1690,9 @@ and private buildGroupKeysValue (st: InterpState) (env: Env) (keys: IRExpr list)
     // lanes' check before the key passes
     (match keyArrs with
      | k0 :: rest ->
-         let n0 = if k0.Extents.Length = 0 then 0L else k0.Extents.[0]
+         let n0 = if k0.Extents.Length = 0 then 0L else k0.Extents[0]
          for k in rest do
-             if k.Extents.Length = 0 || k.Extents.[0] <> n0 then
+             if k.Extents.Length = 0 || k.Extents[0] <> n0 then
                  raise (InterpPanic ("BL8011", "co-iteration extent mismatch", None, 0))
      | [] -> ())
     let gkCase =
@@ -1705,7 +1705,7 @@ and private buildGroupKeysValue (st: InterpState) (env: Env) (keys: IRExpr list)
                 match ngroupsOpt, enumValuesOpt with
                 | None, _ -> ArrayOps.GKDynamic
                 | Some ng, None -> ArrayOps.GKPositional ng
-                | Some ng, Some values -> ArrayOps.GKEnum (values |> List.map enumValueToValue |> Array.ofList)
+                | Some _, Some values -> ArrayOps.GKEnum (values |> List.map enumValueToValue |> Array.ofList)
             | _ -> ArrayOps.GKDynamic
     VGroupKeys (ArrayOps.buildGroupKeys keyArrs gkCase)
 
@@ -1752,9 +1752,9 @@ let private checkArrayLitRowExtents (varName: string) (elements: IRExpr list) (a
              | VArray row ->
                  subDims |> List.iteri (fun j dOpt ->
                      match dOpt with
-                     | Some n when j < row.Extents.Length && row.Extents.[j] <> n ->
+                     | Some n when j < row.Extents.Length && row.Extents[j] <> n ->
                          raise (InterpPanic ("BL8006",
-                                 $"array literal row {(formatPath path)} of '{varName}' has extent {row.Extents.[j]} in dim {j}, but the declared type expects {n}",
+                                 $"array literal row {(formatPath path)} of '{varName}' has extent {row.Extents[j]} in dim {j}, but the declared type expects {n}",
                                  None, 0))
                      | _ -> ())
              | _ -> ())

@@ -309,7 +309,9 @@ type EarthArray = Array<Float64 like LatIdx, LonIdx>
   while a later use may follow is BL4005 at the write. A top-level map that PRINTS (one read by
   position, captured, or passed whole at top level) is used at the end of the program, so no
   write to its inputs may follow its binding at all. Snapshot first (`let c = g |> compute`) or
-  re-apply the loop object after the write (`let f = object_for(k)`, `f <@> x` at each use). An
+  re-apply the loop object after the write (`let f = object_for(k)`, `f <@> x` at each use).
+  Over a STORED array `a |> compute` is the array's copy too: `let b = a |> compute` is the
+  binding `let b = a`, so a write through either name never reaches the other. An
   `if` VALUE selecting between
   computed arrays inside a function / lambda / loop body, or one whose arm forces a deferred map
   that nothing forced earlier, is BL6002 — force it before the `if` (formalism §10.2 has the
@@ -550,8 +552,9 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   generic descent, or carry `// WALKER: <spine|whitelist|evaluator|rule|channel> -- <reason>`
   saying what its default answers and why that is safe (name functions, not line numbers); a
   default that only "fails later" in a back end is not safe. The default suite checks it
-  (`tests/IRWalkerCensus.fs`); `docs/reference/ir-walkers.md` is the generated census
-  (`blade test ir-traversal --write`), with the open findings listed by name.
+  (`tests/IRWalkerCensus.fs`): every walker in `src/` is converted, exhaustive, marked, or a
+  finding listed by name, so a new one fails the census until it declares itself.
+  `docs/reference/ir-walkers.md` is the generated census (`blade test ir-traversal --write`).
 - **`TypeEnv` is scoped values plus one shared object.** A `{ env with ... }` copy changes a
   scoped field for a sub-term; every table all copies share lives in `env.Shared`
   (`SharedTables`, built only in `emptyEnv`), so a write reads as program-wide where it is
@@ -564,6 +567,12 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   `EmitLlvm.Ctx`, five records by lifetime (`Out`, `Mod`, `Fn` -- one frame per body --,
   `Stmt`, `Scope`). A new cell is a field there: no module-level `AsyncLocal`, `ThreadLocal`
   or `let mutable` in the generator files.
+- **The optimizer's plan tables are one object per compilation.** Every plan table is a field
+  of the immutable `OptimizePlans.OptimizerPlans`, built only by `newOptimizerPlans` and
+  installed by `beginOptimization` at the head of `Lowering.lowerTypedProgram`, the one point
+  every driver passes; both generators read it until the next lowering in the flow replaces
+  it. A table write installs a new object in the current flow (`updatePlans`). A new plan
+  table is a field there, and a test that calls a planner directly begins a compilation first.
 - **A failure is one of three kinds** (`Diagnostics.Codes.kindOf`; raising functions in
   `src/Failure.fs`): a user diagnostic; an INTERNAL failure (`Failure.internalError` /
   `unreachable`: BL9001 naming its component, recorded in StackGuard's ledger so a catch-all
@@ -571,10 +580,27 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   `StackGuard.abstainOnInternal` and says why its fallback is right); an ENVIRONMENT failure
   (`Failure.environment`: BL2011, a store or file the program names cannot be read; a
   provider's load site stays BL2008). A limit of a back end or provider is a USER diagnostic,
-  `Failure.unsupported` (BL7001). No new bare `failwith` / `invalidOp` / `invalidArg`, and no
-  `%A` in a message or a key (`StableKey.text` prints a structural key): the Diagnostics Core
-  block holds the files not yet converted to an exact table that only shrinks. A catch-all
-  lets these through: `with ex when not (Failure.mustSurface ex) -> ...`.
+  `Failure.unsupported` (BL7001). No bare `failwith` / `invalidOp` / `invalidArg` in `src/`, and
+  no `%A` in a message or a key: the Diagnostics Core block scans for both, against an exact
+  table of two justified rows. `StableKey.text` prints a structural key and FAILS CLOSED
+  (BL9001) on an object with no structural text; a class names its own key text through
+  `StableKey.IStableKey`. A catch-all lets these through:
+  `with ex when not (Failure.mustSurface ex) -> ...`. An exception out of lowering is reported
+  through `Lowering.funnelDiagnostic` (a refusal keeps its code, an exception from outside the
+  compiler keeps the funnel's, anything else is BL9001). A build or run failure is the typed
+  `Build.BuildFailure` (`Skipped` / `ToolMissing` / `CompileFailed` / `TimedOut` /
+  `ProcessError`), made only by the `BuildFailure` module's functions: classify it by its case
+  (`BuildFailure.isSkip`, `sanitizerUnavailable`), never by reading `BuildFailure.text`.
+- **Nullness is checked.** `Blade.fsproj` and the five oracle projects build with
+  `<Nullable>enable</Nullable>`: a value that can be null carries `| null` in its type from the
+  .NET API that produces it to the one place that decides what null means there, and that place
+  turns it into an F# value at once (an option, a default, a coded failure). `src/Nullness.fs`
+  holds the places that repeat: the `NullOrEmpty` / `NonEmpty` and `NullOrBlank` / `NonBlank`
+  patterns (an `if String.IsNullOrEmpty` does not narrow), `startProcess`, `fileName` /
+  `fileStem` / `changeExtension` / `directoryOf`, `jsonText`, and `boxed`, the ONE unchecked
+  assertion in `src/` -- no other `Unchecked.nonNull`, and no `#nowarn`. An environment value is
+  `string | null` (`Knobs.raw`); a flow-local cell of a reference type is `AsyncLocal<T | null>`
+  with a `match` at its read.
 - **Error-or-continue staircases** in the type checker use the `typed { }` builder
   (`src/TypedBuilder.fs`). The hand-offs earlier rounds BOUND (`let r = f x in r`) to dodge the
   slow `tail.` helper are no longer needed for speed (tail calls are off, below).
@@ -582,7 +608,10 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   `<Tailcalls>false</Tailcalls>` (no F# tail calls: `blade check` about 30 % faster),
   `<TieredPGO>false</TieredPGO>` (4 to 6 % less CPU on a short run) and
   `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>` (a default-set warning fails the build;
-  the NuGet advisories NU1900-NU1905 stay warnings). With tail calls off, a recursion ACROSS
+  the NuGet advisories NU1900-NU1905 stay warnings). The opt-in warnings fail it too: the
+  `<WarnOn>` list, with a table beside it in `Blade.fsproj` of every opt-in code -- ON, or LEFT
+  OFF with its reason and count -- and the same list in the five oracle projects; no `#nowarn`
+  and no `NoWarn` hides a site. With tail calls off, a recursion ACROSS
   functions (mutual recursion, a continuation hand-off, a closure-based loop) grows the stack per
   step; a function calling ITSELF in tail position is still a jump, and `[<TailCall>]` says nothing
   about stack use across functions. The compiler runs on a 256 MB stack (`Runtime.largeStackBytes`,
@@ -630,7 +659,8 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   `.edgi` files); `.gitattributes` only marks binary fixtures, and `core.autocrlf=true` makes
   working trees CRLF. Editing tools can silently flip a file's *stored* endings — check with
   `git ls-files --eol <path>`, and don't flip a file wholesale in an unrelated change.
-- **F# style in this code base**: `xs[i]` index notation (not `.[`), `_.Member` for a
+- **F# style in this code base**: `xs[i]` index notation (`.[` fails the build, FS3366; an
+  indexed ARGUMENT is written `f (xs[i])`, never `f xs[i]`), `_.Member` for a
   one-member lambda, `[<TailCall>]` on a module-level function that is meant to loop,
   `[<return: Struct>]` on partial active patterns, no `%A` in anything a cache key or a
   message depends on, no new module-level mutable state.

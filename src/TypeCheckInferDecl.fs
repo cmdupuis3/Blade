@@ -159,7 +159,7 @@ and checkDecl (env: TypeEnv) (decl: Decl) : TypeResult<TypedDecl * TypeEnv> =
         // `Unit q: speed`) and an unknown name (BL3015: `Unit t = 2*pii*rad`).
         registerUnit env unitDecl
         |> Result.map (fun env' -> (TDeclUnit unitDecl, env'))
-    | DeclImport (qname, style) when (not qname.IsEmpty) && qname.Head = "Providers" ->
+    | DeclImport (qname, _) when (not qname.IsEmpty) && qname.Head = "Providers" ->
         // The pre-module provider spelling (`import Providers.NetCDF as X`)
         // is a hard break: providers are ordinary modules now.
         let suggestion =
@@ -283,9 +283,11 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
                     with
                     | :? System.DllNotFoundException as dex -> parkNativeFailure dex.Message
                     | :? System.TypeInitializationException as tix when (tix.InnerException :? System.DllNotFoundException) ->
-                        parkNativeFailure tix.InnerException.Message
+                        parkNativeFailure (match tix.InnerException with null -> tix.Message | inner -> inner.Message)
                     | :? Blade.Types.ProviderResolutionError as pex -> parkStoreFailure pex.Message
-                    | ex -> parkStoreFailure ex.Message
+                    // An internal failure or a stack-guard trip is not the store's
+                    // refusal: it surfaces as itself (K17), never as BL2008.
+                    | ex when not (Blade.Failure.mustSurface ex) -> parkStoreFailure ex.Message
             | _ -> (env, tValue)
         if providerLoadError.IsSome then Error providerLoadError.Value else
         let identity = match binding.Pattern.Kind with PatternKind.PatVar n -> Some (AIDVariable n) | _ -> None
@@ -313,10 +315,10 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
          | TExprLambda info ->
              (match outerWritesOfBody env env info.Body with
               | [] -> env.Shared.FuncOuterWrites.Remove varId |> ignore
-              | ws -> env.Shared.FuncOuterWrites.[varId] <- ws)
+              | ws -> env.Shared.FuncOuterWrites[varId] <- ws)
              (match outerReadsOfBody env env info.Body with
               | [] -> env.Shared.FuncOuterReads.Remove varId |> ignore
-              | rs -> env.Shared.FuncOuterReads.[varId] <- rs)
+              | rs -> env.Shared.FuncOuterReads[varId] <- rs)
              // D12: a pure, non-recursive module-level lambda is a body
              // the comm witness may evaluate through.
              recordWitnessBody env varId (info.Params |> List.map (_.VarId)) false
@@ -334,7 +336,7 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
                  match Blade.Ppl.Elaborate.Independence.distSources name with
                  | Some s -> s
                  | None -> provenanceOfSurface env binding.Value
-             if not (Set.isEmpty prov) then env.Shared.Provenance.[varId] <- prov
+             if not (Set.isEmpty prov) then env.Shared.Provenance[varId] <- prov
          | _ -> ())
 
         // Handle destructuring at top level -- collect sub-bindings for Lowering
@@ -378,7 +380,7 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
                 |> List.fold (fun e (n, posOpt, _) ->
                     let eTy =
                         match posOpt with
-                        | Some i when i < typeList.Length -> env.Shared.Subst.Resolve(typeList.[i])
+                        | Some i when i < typeList.Length -> env.Shared.Subst.Resolve(typeList[i])
                         | _ -> env.Shared.Subst.Fresh()
                     let subId = env.Shared.Builder.FreshId()
                     subBindings <- subBindings @ [(n, subId, eTy)]
@@ -401,7 +403,7 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
                         let subId = env.Shared.Builder.FreshId()
                         subBindings <- subBindings @ [(n, subId, ty)]
                         bindVarSimple n subId ty e) env'
-            | PatternKind.PatStruct (structName, fieldPats) ->
+            | PatternKind.PatStruct (_, fieldPats) ->
                 // Look up struct field types from the type definition
                 // (shared with the expression-position PatStruct arm so
                 // both read the field list from the same place).
@@ -616,7 +618,7 @@ and checkStaticDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * T
                 |> List.fold (fun e (n, posOpt, _) ->
                     let eTy =
                         match posOpt with
-                        | Some i when i < typeList.Length -> env.Shared.Subst.Resolve(typeList.[i])
+                        | Some i when i < typeList.Length -> env.Shared.Subst.Resolve(typeList[i])
                         | _ -> env.Shared.Subst.Fresh()
                     let subId = env.Shared.Builder.FreshId()
                     subBindings <- subBindings @ [(n, subId, eTy)]
@@ -767,7 +769,7 @@ and checkImplDecl (env: TypeEnv) (implDecl: ImplDecl) : TypeResult<TypedDecl * T
                         let varId = env'.Shared.Builder.FreshId()
                         let ty =
                             if p.Name = "self" && p.Type.IsNone then selfType
-                            else paramTypes.[i]
+                            else paramTypes[i]
                         bodyEnv <- bindVarSimple p.Name varId ty bodyEnv
                         { Name = p.Name; Type = ty; Index = i; VarId = varId; Default = None; NameSpan = p.NameSpan } : TypedParam)
                     // The body must MEET the declared return: this unify's
@@ -806,13 +808,13 @@ and checkImplDecl (env: TypeEnv) (implDecl: ImplDecl) : TypeResult<TypedDecl * T
                                 declSymmetryContradiction env' $"{tName}.{method.Name}" method.NameSpan typedParams deducedPairs commGroups antisymGroups tBody
                         symErr |> Option.iter (fun e -> methodErr <- Some e)
                         let effects = effectsOfBody env' (Some funcVarId) tBody
-                        env'.Shared.FuncEffects.[funcVarId] <- effects
+                        env'.Shared.FuncEffects[funcVarId] <- effects
                         (match outerWritesOfBody env' env' tBody with
                          | [] -> env'.Shared.FuncOuterWrites.Remove funcVarId |> ignore
-                         | ws -> env'.Shared.FuncOuterWrites.[funcVarId] <- ws)
+                         | ws -> env'.Shared.FuncOuterWrites[funcVarId] <- ws)
                         (match outerReadsOfBody env' env' tBody with
                          | [] -> env'.Shared.FuncOuterReads.Remove funcVarId |> ignore
-                         | rs -> env'.Shared.FuncOuterReads.[funcVarId] <- rs)
+                         | rs -> env'.Shared.FuncOuterReads[funcVarId] <- rs)
                         let tf : TypedFunctionDecl = {
                             Name = mangledName; SourceName = mangledName; FuncId = funcVarId
                             TypeParams = method.TypeParams
@@ -1038,9 +1040,9 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
                         (v, f))
                     |> Map.ofList
                 let inst = substInferVars mapping t
-                match unify env.Shared.Subst paramTypes.[i] inst with
+                match unify env.Shared.Subst (paramTypes[i]) inst with
                 | Ok () ->
-                    fixedInst.[i] <- inst
+                    fixedInst[i] <- inst
                     None
                 | Error e -> Some e)
     // The fixed parameter IS the array: a declared array type with an
@@ -1140,7 +1142,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
     let envWithFunc = bindVarSimple funcDecl.Name funcVarId funcType env
     // Open-ended while the body is checked (a recursive call instantiates
     // whatever the declaration has minted so far); closed below.
-    env.Shared.FuncSigVarRange.[funcVarId] <- (sigVarLo, System.Int32.MaxValue)
+    env.Shared.FuncSigVarRange[funcVarId] <- (sigVarLo, System.Int32.MaxValue)
     onBound funcVarId funcType
     // ...and record the binder as a named function, so a lambda that calls it
     // does not drag it onto its capture list (see DeclaredFuncIds).
@@ -1161,7 +1163,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
         funcDecl.Params |> List.tryPick (fun p ->
             if p.Mutability = Mutable then
                 let i = funcDecl.Params |> List.findIndex (fun q -> q.Name = p.Name)
-                match env.Shared.Subst.Resolve paramTypes.[i] with
+                match env.Shared.Subst.Resolve (paramTypes[i]) with
                 | ArrayElem _ -> None
                 | _ -> Some (MutParamNotArray (shownName, p.Name))
             else None)
@@ -1194,7 +1196,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
         Error e
     | Ok mutualReturnGroup ->
     (match mutualReturnGroup with
-     | Some g -> env.Shared.MutualReturnFuncs.[funcVarId] <- g.GroupId
+     | Some g -> env.Shared.MutualReturnFuncs[funcVarId] <- g.GroupId
      | None -> env.Shared.MutualReturnFuncs.Remove funcVarId |> ignore)
 
     // Custom where-clause conjuncts (`where <name>(<args>)` for names the
@@ -1236,7 +1238,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
         Error e
     | None ->
     if not customConjuncts.IsEmpty then
-        env.Shared.FuncConstraints.[funcVarId] <- (paramNames, customConjuncts)
+        env.Shared.FuncConstraints[funcVarId] <- (paramNames, customConjuncts)
 
     let genericObligations = ResizeArray<GenericObligation>()
     env.Shared.FuncGenericObligations.Remove funcVarId |> ignore
@@ -1250,15 +1252,15 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
         let assign = match p.Mutability with
                      | Mutable -> MutPassable
                      | _ -> ReadOnly
-        bodyEnv <- bindVarFull p.Name varId paramTypes.[i] None assign None bodyEnv
+        bodyEnv <- bindVarFull p.Name varId (paramTypes[i]) None assign None bodyEnv
         // Dist-typed parameters carry their license token as provenance --
         // the `where indep` handler licenses exactly these tokens for the
         // body, and call-site discharge maps them back to actuals.
-        (match env.Shared.Subst.Resolve paramTypes.[i] with
+        (match env.Shared.Subst.Resolve (paramTypes[i]) with
          | IRTDist _ ->
-             env.Shared.Provenance.[varId] <- Set.singleton (Blade.Constraints.paramProvenanceToken (declIdentity env funcDecl.Name) p.Name)
+             env.Shared.Provenance[varId] <- Set.singleton (Blade.Constraints.paramProvenanceToken (declIdentity env funcDecl.Name) p.Name)
          | _ -> ())
-        { Name = p.Name; Type = paramTypes.[i]; Index = i; VarId = varId; Default = None; NameSpan = p.NameSpan } : TypedParam)
+        { Name = p.Name; Type = paramTypes[i]; Index = i; VarId = varId; Default = None; NameSpan = p.NameSpan } : TypedParam)
     // A SHARING INSTANCE (checkSharingVariant): each relevant parameter is
     // its partition class's array for every identity question of the body
     // (TypeCheckSupport.loopOperandIdentity), spelled as written for records.
@@ -1266,7 +1268,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
      | Some cls ->
          for tp in typedParams do
              match Map.tryFind tp.Index cls with
-             | Some c -> env.Shared.SharingParamIdentities.[tp.VarId] <- AIDAlias (AIDParameter (funcDecl.Name, c), tp.Name)
+             | Some c -> env.Shared.SharingParamIdentities[tp.VarId] <- AIDAlias (AIDParameter (funcDecl.Name, c), tp.Name)
              | None -> ()
      | None -> ())
 
@@ -1332,7 +1334,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
                         |> List.choose (fun (i, p) ->
                             match p.Default with
                             | Some _ ->
-                                (match IR.getUnits (env.Shared.Subst.Resolve paramTypes.[i]) with
+                                (match IR.getUnits (env.Shared.Subst.Resolve (paramTypes[i])) with
                                  | Some u -> u.Nominal |> Option.map (fun q -> (q, p.Name))
                                  | None -> None)
                             | None -> None)
@@ -1351,7 +1353,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
                     |> List.tryPick (fun (i, p) ->
                         match p.Default with
                         | Some d ->
-                            (match checkExpr bodyEnv paramTypes.[i] d with
+                            (match checkExpr bodyEnv (paramTypes[i]) d with
                              | Ok _ -> None
                              | Error e -> Some e)
                         | None -> None)
@@ -1364,14 +1366,14 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
     // sites can fill omitted trailing args -- BEFORE the body is checked,
     // so recursive calls inside the body may omit them too.
     if funcDecl.Params |> List.exists (_.Default.IsSome) then
-        env.Shared.FuncDefaults.[funcVarId] <- (funcDecl.Params |> List.map (fun p -> (p.Name, p.Type, p.Default)))
+        env.Shared.FuncDefaults[funcVarId] <- (funcDecl.Params |> List.map (fun p -> (p.Name, p.Type, p.Default)))
         // Binding identity of every free name the defaults read HERE, so the
         // call-site splice can tell the declaration-site `k` from a caller's
         // parameter of the same spelling (SharedTables.FuncDefaultCaptures). Own
         // parameters are excluded (they are the required args, bound at the
         // splice); a name with no binding here (a function registered
         // elsewhere, an intrinsic) records nothing and is not checked.
-        env.Shared.FuncDefaultCaptures.[funcVarId] <-
+        env.Shared.FuncDefaultCaptures[funcVarId] <-
             defaultCaptureIdentities env (funcDecl.Params |> List.map (fun p -> (p.Name, p.Default)))
 
     // Register which parameter positions are `mut`, for the call-site write
@@ -1384,7 +1386,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
         |> List.filter (fun (_, p) -> p.Mutability = Mutable)
         |> List.map fst
     if not mutPositions.IsEmpty then
-        env.Shared.MutParamPositions.[funcVarId] <- mutPositions
+        env.Shared.MutParamPositions[funcVarId] <- mutPositions
 
     // Open the license scope for the body; closed after `result` is
     // computed (both success and error paths flow past the exit below).
@@ -1499,12 +1501,12 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                         | ArrayElem at -> Some (tp.Index, at.IndexTypes.Length)
                         | _ -> None
                     else None)
-            if not decided.IsEmpty then env.Shared.FuncRankGenericParams.[funcVarId] <- Map.ofList decided)
+            if not decided.IsEmpty then env.Shared.FuncRankGenericParams[funcVarId] <- Map.ofList decided)
         env.Shared.ArrowDeclSources.Remove funcVarId |> ignore
         if env.Shared.FuncArrowObligations.ContainsKey funcVarId
            || env.Shared.FuncAxisSubscriptParams.ContainsKey funcVarId
            || env.Shared.FuncRankGenericParams.ContainsKey funcVarId then
-            env.Shared.ArrowDeclSources.[funcVarId] <- (funcDecl, envWithFunc, fixedParams, funcVarId)
+            env.Shared.ArrowDeclSources[funcVarId] <- (funcDecl, envWithFunc, fixedParams, funcVarId)
         // IDENTITY SENSITIVITY (plan 2.2): which parameters' sharing a
         // call's partition decides, and whether this declaration may be
         // specialized on it. A sharing instance is no source of its own.
@@ -1548,7 +1550,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         // onto the synthesized wrapper lambda -- otherwise `where comm` on a
         // named function is dropped and the loop emits dense storage.
         if not (List.isEmpty commGroups) then
-            env.Shared.FuncCommGroups.[funcVarId] <- commGroups
+            env.Shared.FuncCommGroups[funcVarId] <- commGroups
         // Same for `where anticomm(...)` -- its own side-channel, since a
         // where-clause attribute that no surfacing site re-attaches is
         // dropped by the kernel-position eta wrapper (silently falling
@@ -1558,7 +1560,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                 (funcDecl.Params |> List.map (fun p -> { Name = p.Name; Type = p.Type; Default = None; NameSpan = p.NameSpan } : LambdaParam))
                 funcDecl.WhereClause
         if not (List.isEmpty antisymGroups) then
-            env.Shared.FuncAntisymGroups.[funcVarId] <- antisymGroups
+            env.Shared.FuncAntisymGroups[funcVarId] <- antisymGroups
         // Which parameter positions this body CO-ITERATES. Registered for
         // the same reason as the tables above -- the callee's BODY is
         // invisible at the call site -- but for a soundness obligation
@@ -1569,7 +1571,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         let coIterObs =
             coIterObligations env (typedParams |> List.map (_.VarId)) tBody
         if not (List.isEmpty coIterObs) then
-            env.Shared.FuncCoIterObligations.[funcVarId] <- coIterObs
+            env.Shared.FuncCoIterObligations[funcVarId] <- coIterObs
         // Register the function's parallel strategies for the same reason,
         // paired with its param NAMES: an `omp(a: n)` var is resolved by
         // name against the callable's params (Lowering.extractParallelism),
@@ -1577,7 +1579,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         // originals to remap by position.
         (match funcDecl.WhereClause with
          | Some wc when not (List.isEmpty wc.Parallel) ->
-             env.Shared.FuncParallel.[funcVarId] <-
+             env.Shared.FuncParallel[funcVarId] <-
                  (funcDecl.Params |> List.map (_.Name), wc.Parallel)
          | _ -> ())
         // Fold-kernel builtin-body bit, for the parallel-fold reorder
@@ -1586,7 +1588,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         // `reduce(xs, f)` seam, which sees only a `TExprVar`.
         if isBuiltinFoldBodySurface (funcDecl.Params |> List.map (_.Name))
                                     funcDecl.Body then
-            env.Shared.FuncFoldBuiltin.[funcVarId] <- true
+            env.Shared.FuncFoldBuiltin[funcVarId] <- true
         // An `omp(v: n)` naming no parameter is silently dropped downstream.
         checkOmpVarNames env (funcDecl.Params |> List.map (_.Name))
                          funcDecl.WhereClause $"function '{shownName}'"
@@ -1619,13 +1621,13 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
             | true, ps -> Some ps
             | _ -> None
         if List.isEmpty polyParams && not (List.isEmpty typedParams) then
-            env.Shared.FuncSignParities.[funcVarId] <-
+            env.Shared.FuncSignParities[funcVarId] <-
                 Blade.Deduce.deduceSignParities signResolver typedParams tBody
         let deducedPairs =
             if not (List.isEmpty polyParams) then []
             else Blade.Deduce.deduceAdjacentPairs (witnessInlineFn env) signResolver typedParams tBody
         if not (List.isEmpty deducedPairs) then
-            env.Shared.FuncDeducedPairs.[funcVarId] <-
+            env.Shared.FuncDeducedPairs[funcVarId] <-
                 (typedParams |> List.map (_.Name), deducedPairs)
             IdeDeductions.addPairs (declIdentity env funcDecl.Name)
                 (typedParams |> List.map (_.Name)) deducedPairs
@@ -1648,7 +1650,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                          | _ -> None
                      Blade.Deduce.packParityOf resolver packP.VarId tBody
              if packSummary = Blade.Deduce.PInv then
-                 env.Shared.PackDeducedComm.[funcVarId] <- (packP.Name, packSummary)
+                 env.Shared.PackDeducedComm[funcVarId] <- (packP.Name, packSummary)
                  Blade.TypeEnv.DeducedFacts.add
                      (Blade.TypeEnv.DeducedPackComm (funcDecl.Name, packP.Name)) tBody.Span
                  IdeDeductions.addPack (declIdentity env funcDecl.Name) packP.Name packSummary
@@ -1670,7 +1672,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                && not (pairDeclared i) then
                 Blade.TypeEnv.DeducedFacts.add
                     (Blade.TypeEnv.DeducedPairSym
-                        (funcDecl.Name, typedParams.[i].Name, typedParams.[i + 1].Name, i,
+                        (funcDecl.Name, typedParams[i].Name, typedParams[i + 1].Name, i,
                          par = Blade.Deduce.PNeg))
                     tBody.Span)
         // Ranks the body FORCED on unannotated params -- read off the very
@@ -1684,7 +1686,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                  | Some k when k > 0 ->
                      Blade.TypeEnv.DeducedFacts.add
                          (Blade.TypeEnv.DeducedRank
-                             (funcDecl.Name, funcDecl.Params.[i].Name, i, k))
+                             (funcDecl.Name, funcDecl.Params[i].Name, i, k))
                          tBody.Span
                  | _ -> ())
             | _ -> ())
@@ -1746,7 +1748,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                         let names =
                             g |> List.distinct |> List.sort
                             |> List.filter (fun k -> k >= 0 && k < typedParams.Length)
-                            |> List.map (fun k -> typedParams.[k].Name)
+                            |> List.map (fun k -> typedParams[k].Name)
                         $"""{kw}({String.concat ", " names})"""
                     let recordPack (kw: string) (groups: int list list) (v: string) (r: string) =
                         for g in groups |> List.filter (List.contains packIndex) do
@@ -1791,7 +1793,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                                 if pos >= packIndex && pos < packIndex + k then $"{packP.Name}[{pos - packIndex}]"
                                 else
                                     let decl = if pos < packIndex then pos else pos - k + 1
-                                    typedParams.[decl].Name
+                                    typedParams[decl].Name
                             let (a, b) = (nameAt p, nameAt q)
                             let named =
                                 w.Fixed |> List.choose (fun (id, c) ->
@@ -1888,22 +1890,22 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         // function's own recursive calls read as pure, then published
         // for later declarations and grafted onto the IR callable.
         let effects = effectsOfBody env (Some funcVarId) tBody
-        env.Shared.FuncEffects.[funcVarId] <- effects
+        env.Shared.FuncEffects[funcVarId] <- effects
         recordWitnessBody env funcVarId (typedParams |> List.map (_.VarId))
                           (not (List.isEmpty polyParams)) effects tBody
         // A pure function with one pack parameter: its body, for the claim
         // witness of a pack function that calls it with its pack.
         (match polyParams with
          | [ packP ] when Blade.Effects.isRepeatable effects ->
-             env.Shared.FuncPackBodies.[funcVarId] <- (funcDecl.Name, packP.VarId, packP.Name, typedParams |> List.map (_.VarId), tBody)
+             env.Shared.FuncPackBodies[funcVarId] <- (funcDecl.Name, packP.VarId, packP.Name, typedParams |> List.map (_.VarId), tBody)
          | _ -> env.Shared.FuncPackBodies.Remove funcVarId |> ignore)
         (match outerWritesOfBody env env tBody with
          | [] -> env.Shared.FuncOuterWrites.Remove funcVarId |> ignore
-         | ws -> env.Shared.FuncOuterWrites.[funcVarId] <- ws)
-        env.Shared.FuncSigVarRange.[funcVarId] <- (sigVarLo, env.Shared.Subst.NextId)
+         | ws -> env.Shared.FuncOuterWrites[funcVarId] <- ws)
+        env.Shared.FuncSigVarRange[funcVarId] <- (sigVarLo, env.Shared.Subst.NextId)
         (match outerReadsOfBody env env tBody with
          | [] -> env.Shared.FuncOuterReads.Remove funcVarId |> ignore
-         | rs -> env.Shared.FuncOuterReads.[funcVarId] <- rs)
+         | rs -> env.Shared.FuncOuterReads[funcVarId] <- rs)
         // A fractional-math demand matters only when the T-typed result
         // reaches the RETURN as T: `-> T^0 = sqrt(x)` truncates at an
         // integer instance, `-> Float64 = sqrt(x) * 2.0` and
@@ -2011,7 +2013,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                     | _ -> false)
             |> List.ofSeq
         if not kept.IsEmpty then
-            env.Shared.FuncGenericObligations.[funcVarId] <- kept
+            env.Shared.FuncGenericObligations[funcVarId] <- kept
         // Bounded PARAMETERS and RETURN (`x: Sal`, `-> Float64<min=0.0>`,
         // through aliases too): runtime guards at entry and at the return,
         // the same BL8001 guards a bounded `let` gets. Wrapped LAST, after
@@ -2078,7 +2080,7 @@ and checkArrowVariant (env: TypeEnv) (fid: IRId) (arrays: Map<int, IRType>) : Ty
     let checkedR =
         checkFunctionDeclWith fixedTys
             (fun vid fty ->
-                env.Shared.ArrowVariants.[key] <- { DeclName = declName; VarId = vid; FuncType = fty; Origin = origin })
+                env.Shared.ArrowVariants[key] <- { DeclName = declName; VarId = vid; FuncType = fty; Origin = origin })
             (Some srcDecl.Name) None
             srcEnv { srcDecl with Name = declName }
     env.Shared.Warnings.RemoveRange(warnings0, env.Shared.Warnings.Count - warnings0)
@@ -2097,9 +2099,9 @@ and checkArrowVariant (env: TypeEnv) (fid: IRId) (arrays: Map<int, IRType>) : Ty
         Error e
     | Ok (decl, _) ->
         restoreSpanCells spans0
-        let v = env.Shared.ArrowVariants.[key]
+        let v = env.Shared.ArrowVariants[key]
         (match env.Shared.ArrowDeclSources.TryGetValue v.VarId with
-         | true, _ -> env.Shared.ArrowDeclSources.[v.VarId] <- (srcDecl, srcEnv, fixedTys, origin)
+         | true, _ -> env.Shared.ArrowDeclSources[v.VarId] <- (srcDecl, srcEnv, fixedTys, origin)
          | _ -> ())
         env.Shared.ArrowVariantDecls.Add((origin, decl))
         Ok (head v)
@@ -2147,7 +2149,7 @@ and checkSharingVariant (env: TypeEnv) (fid: IRId) (cls: Map<int, int>) : TypeRe
     let checkedR =
         checkFunctionDeclWith Map.empty
             (fun vid fty ->
-                env.Shared.SharingVariants.[key] <- { DeclName = declName; VarId = vid; FuncType = fty; Origin = fid })
+                env.Shared.SharingVariants[key] <- { DeclName = declName; VarId = vid; FuncType = fty; Origin = fid })
             (Some srcDecl.Name) (Some cls)
             srcEnv { srcDecl with Name = declName }
     env.Shared.Warnings.RemoveRange(warnings0, env.Shared.Warnings.Count - warnings0)
@@ -2166,7 +2168,7 @@ and checkSharingVariant (env: TypeEnv) (fid: IRId) (cls: Map<int, int>) : TypeRe
         env.Shared.SharingVariants.Remove key |> ignore
         Error e
     | Ok (decl, _) ->
-        let v = env.Shared.SharingVariants.[key]
+        let v = env.Shared.SharingVariants[key]
         env.Shared.ArrowVariantDecls.Add((fid, decl))
         sharingRecord srcDecl Blade.Effects.Applied (evidence declName)
         Ok (head v)
@@ -2319,9 +2321,9 @@ and registerAliasDecl (env: TypeEnv) (srcName: Ident) (body: TypeExpr) : TypeRes
                             // `<binding>.index.<dim>`, whose chunk edge the load
                             // site recorded (ProviderRegistry.DimChunks)
                             (match inner with
-                             | TyNamed (path, []) when path.Split('.').Length >= 3 && path.Split('.').[1] = "index" ->
+                             | TyNamed (path, []) when path.Split('.').Length >= 3 && path.Split('.')[1] = "index" ->
                                  let parts = path.Split('.')
-                                 let binding = parts.[0]
+                                 let binding = parts[0]
                                  let dim = String.concat "." (parts |> Array.skip 2)
                                  (match Blade.ProviderRegistry.DimChunks.tryFind binding dim with
                                   | Some edge when edge >= 1L && edge <= n -> Ok [ SegRegular edge ]
@@ -2339,7 +2341,7 @@ and registerAliasDecl (env: TypeEnv) (srcName: Ident) (body: TypeExpr) : TypeRes
                             // the load sites recorded; no store is re-opened.
                             let dimName =
                                 match inner with
-                                | TyNamed (path, []) when path.Split('.').Length >= 3 && path.Split('.').[1] = "index" ->
+                                | TyNamed (path, []) when path.Split('.').Length >= 3 && path.Split('.')[1] = "index" ->
                                     Ok (String.concat "." (path.Split('.') |> Array.skip 2))
                                 | _ -> Error (SegmentedDomainErr "Chunked<I, [[store, chunking], ..]>: the inner must be a store axis `<store>.index.<dim>` naming the dimension the stores tile")
                             dimName |> Result.bind (fun dim ->
@@ -2896,12 +2898,12 @@ and registerMutualGroupDecl (env: TypeEnv) (members: (Ident * TypeExpr) list) (c
                 match e.Kind with
                 | ExprKind.ExprLit _ -> Ok ()
                 | ExprKind.ExprField ({ Kind = ExprKind.ExprVar m }, f) when memberKinds.ContainsKey m ->
-                    (match memberKinds.[m] with
+                    (match memberKinds[m] with
                      | MMStruct s when (structFields s).Contains f -> Ok ()
                      | MMStruct s -> Error (MutualUnknownField (m, f, s))
                      | MMScalar _ -> Error (MutualScalarBare (m, f)))
                 | ExprKind.ExprVar m when memberKinds.ContainsKey m ->
-                    (match memberKinds.[m] with
+                    (match memberKinds[m] with
                      | MMScalar _ -> Ok ()
                      | MMStruct _ -> Error (MutualStructNeedsField m))
                 | ExprKind.ExprVar n ->

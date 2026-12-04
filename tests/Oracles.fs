@@ -36,7 +36,7 @@ let oracleAntisymReynolds (a: float[]) (r: int) (g: float[] -> float) : float li
         let mutable s = 1
         for i in 0 .. arr.Length - 1 do
             for j in i+1 .. arr.Length - 1 do
-                if arr.[i] > arr.[j] then s <- -s
+                if arr[i] > arr[j] then s <- -s
         float s
     let allPerms = perms [0 .. r-1]
     let out = System.Collections.Generic.List<float>()
@@ -47,7 +47,7 @@ let oracleAntisymReynolds (a: float[]) (r: int) (g: float[] -> float) : float li
             let mutable v = 0.0
             for sigma in allPerms do
                 let sg = List.toArray sigma
-                let vals = [| for k in 0 .. r-1 -> a.[tup.[sg.[k]]] |]
+                let vals = [| for k in 0 .. r-1 -> a[tup[sg[k]]] |]
                 v <- v + sign sigma * g vals
             out.Add v
         else
@@ -68,8 +68,8 @@ let oracleGramHermitian (re: float[,]) (im: float[,]) : (float * float) list =
             let mutable si = 0.0
             for t in 0 .. k-1 do
                 // A[i][t] * conj(A[j][t]) = (ar+i*ai)(br - i*bi)
-                let ar, ai = re.[i,t], im.[i,t]
-                let br, bi = re.[j,t], im.[j,t]
+                let ar, ai = re[i,t], im[i,t]
+                let br, bi = re[j,t], im[j,t]
                 sr <- sr + (ar*br + ai*bi)
                 si <- si + (ai*br - ar*bi)
             out.Add (sr, si)
@@ -85,7 +85,7 @@ let oracleSymReynolds2 (a: float[]) (g: float[] -> float) : Map<int*int, float> 
     for i in 0 .. n-1 do
         for j in i .. n-1 do
             // perms of (i,j): identity + swap, both unsigned
-            let v = g [| a.[i]; a.[j] |] + g [| a.[j]; a.[i] |]
+            let v = g [| a[i]; a[j] |] + g [| a[j]; a[i] |]
             m <- Map.add (i, j) v m
     m
 
@@ -97,7 +97,7 @@ let oracleAntiReynolds2 (a: float[]) (g: float[] -> float) : Map<int*int, float>
     for i in 0 .. n-1 do
         for j in i+1 .. n-1 do
             // identity (+) minus swap (-)
-            let v = g [| a.[i]; a.[j] |] - g [| a.[j]; a.[i] |]
+            let v = g [| a[i]; a[j] |] - g [| a[j]; a[i] |]
             m <- Map.add (i, j) v m
     m
 

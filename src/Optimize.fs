@@ -29,7 +29,7 @@
 // needs it DURING specialization for recursion termination), and the fusion
 // pass grew up beside the binop rewrite it runs after. `optimizeModule` is
 // the single pipeline entry over them. Since the K19 split this file holds
-// only that driver, the two probe cells and the surface other files name as
+// only that driver, the two probe hand-offs and the surface other files name as
 // `Optimize.<name>`: a new pass lands in an Optimize<Family>.fs file compiled
 // before this one (Blade.fsproj order), and a name another file needs from it
 // is re-exported at the end of this file.
@@ -44,6 +44,7 @@ open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
 open Blade.OptimizeStorage
 open Blade.OptimizeCse
+open Blade.OptimizePlans
 open Blade.OptimizeHoist
 open Blade.OptimizeAdvisories
 open Blade.OptimizeHotRow
@@ -69,23 +70,17 @@ open Blade.OptimizeRecompute
 open Blade.OptimizeSiblingMaps
 open Blade.OptimizeLateRewrites
 
-/// The C++ lane's BLAS gate (`LinAlgPatterns.blasAvailable`, which compiles
-/// after this file), installed by Lowering before the optimizer runs: the
+/// The passes that read a probe take it as a parameter: the C++ lane's BLAS
+/// gate (`LinAlgPatterns.blasAvailable`, which compiles after this file: the
 /// epilogue-legs planner keeps an inline only when the cell epilogue it rides
-/// is not left to the L1 dispatch. A FUNCTION (read per call), never a cached
-/// value; the default answers "off".
-let mutable blasGateProbe : unit -> bool = fun () -> false
-/// LinAlgPatterns.lapackAvailable, installed by Lowering beside blasGateProbe
-/// (the LU companion plan asks whether the factor takes the LAPACK route).
-let mutable lapackGateProbe : unit -> bool = fun () -> false
-
-/// The passes that read a probe live in earlier files, which cannot name the
-/// mutable cells above: each takes its probe as a parameter, read at the same
-/// point as before (the lambda reads the cell when the pass calls it).
+/// is not left to the L1 dispatch) and its LAPACK gate (the LU companion plan
+/// asks whether the factor takes the LAPACK route). Both are the compilation's
+/// `OptimizerPlans.Probes`, installed by `beginOptimization` at Lowering's
+/// entry: FUNCTIONS read per call; a flow that began nothing answers "off".
 let shareSiblingFoldsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul: IRModule) : IRModule =
-    OptimizeSiblingFolds.shareSiblingFoldsModule (fun () -> blasGateProbe ()) builder programFuncs modul
+    OptimizeSiblingFolds.shareSiblingFoldsModule (fun () -> (plans ()).Probes.BlasGate ()) builder programFuncs modul
 let planLuCompanion (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) : unit =
-    OptimizeInPlace.planLuCompanion (fun () -> lapackGateProbe ()) programFuncs foreignRefs modul
+    OptimizeInPlace.planLuCompanion (fun () -> (plans ()).Probes.LapackGate ()) programFuncs foreignRefs modul
 
 // --- Pipeline entry -------------------------------------------------------
 
@@ -198,47 +193,39 @@ let cseModule (modul: IRModule) : IRModule = OptimizeCse.cseModule modul
 let planPoolReuse (mayRetain: Set<IRId> -> Set<IRId> -> IRExpr -> bool) (modul: IRModule) : unit = OptimizePoolReuse.planPoolReuse mayRetain modul
 
 // OptimizeHoist
-type HoistDeclSource = OptimizeHoist.HoistDeclSource
+type HoistDeclSource = OptimizePlans.HoistDeclSource
 module HoistDeclTable =
-    let reset () = OptimizeHoist.HoistDeclTable.reset ()
     let record (minted: IRId) (src: HoistDeclSource) = OptimizeHoist.HoistDeclTable.record minted src
     let all () : (IRId * HoistDeclSource) list = OptimizeHoist.HoistDeclTable.all ()
 
 // OptimizeHotRow
-type CellTerm = OptimizeHotRow.CellTerm
-type HotRowForm = OptimizeHotRow.HotRowForm
-type HotRowPlan = OptimizeHotRow.HotRowPlan
+type CellTerm = OptimizePlans.CellTerm
+type HotRowForm = OptimizePlans.HotRowForm
+type HotRowPlan = OptimizePlans.HotRowPlan
 module HotRowTable =
-    let reset () = OptimizeHotRow.HotRowTable.reset ()
     let tryProducer (id: IRId) : HotRowPlan option = OptimizeHotRow.HotRowTable.tryProducer id
     let tryConsumer (id: IRId) : HotRowPlan option = OptimizeHotRow.HotRowTable.tryConsumer id
-type CellFoldEntry = OptimizeHotRow.CellFoldEntry
+type CellFoldEntry = OptimizePlans.CellFoldEntry
 module CellFoldTable =
-    let reset () = OptimizeHotRow.CellFoldTable.reset ()
     let tryLoop (id: IRId) : CellFoldEntry option = OptimizeHotRow.CellFoldTable.tryLoop id
     let tryFoldLet (id: IRId) : CellFoldEntry option = OptimizeHotRow.CellFoldTable.tryFoldLet id
-type RecStepEntry = OptimizeHotRow.RecStepEntry
+type RecStepEntry = OptimizePlans.RecStepEntry
 module RecStepTable =
-    let reset () = OptimizeHotRow.RecStepTable.reset ()
     let tryLoop (id: IRId) : RecStepEntry option = OptimizeHotRow.RecStepTable.tryLoop id
     let tryStep (id: IRId) : RecStepEntry option = OptimizeHotRow.RecStepTable.tryStep id
     let undecided () : RecStepEntry list = OptimizeHotRow.RecStepTable.undecided ()
 type RecStepFoldForm = OptimizeHotRow.RecStepFoldForm
-let recStepFoldForm (strict: bool) (lanesOff: bool) (rowVec: bool) (fold: OptimizeHotRow.RecStepFold option) : RecStepFoldForm = OptimizeHotRow.recStepFoldForm strict lanesOff rowVec fold
+let recStepFoldForm (strict: bool) (lanesOff: bool) (rowVec: bool) (fold: OptimizePlans.RecStepFold option) : RecStepFoldForm = OptimizeHotRow.recStepFoldForm strict lanesOff rowVec fold
 let (|RecRingOfStep|_|) (n: IRId) (i0: IRExpr) : int64 option = OptimizeHotRow.(|RecRingOfStep|_|) n i0
 let planHotRowFolds (builder: IRBuilder) (programFuncs: IRCallable list) (modul: IRModule) : unit = OptimizeHotRow.planHotRowFolds builder programFuncs modul
 
 // OptimizeEpilogueLegs
-type EpilogueLeg = OptimizeEpilogueLegs.EpilogueLeg
+type EpilogueLeg = OptimizePlans.EpilogueLeg
 module EpilogueLegTable =
-    let reset () = OptimizeEpilogueLegs.EpilogueLegTable.reset ()
-    let tryProducer (id: IRId) : OptimizeEpilogueLegs.EpilogueLegPlan option = OptimizeEpilogueLegs.EpilogueLegTable.tryProducer id
-    let tryJoin (id: IRId) : OptimizeEpilogueLegs.EpilogueLegPlan option = OptimizeEpilogueLegs.EpilogueLegTable.tryJoin id
+    let tryProducer (id: IRId) : OptimizePlans.EpilogueLegPlan option = OptimizeEpilogueLegs.EpilogueLegTable.tryProducer id
+    let tryJoin (id: IRId) : OptimizePlans.EpilogueLegPlan option = OptimizeEpilogueLegs.EpilogueLegTable.tryJoin id
 module CallSpanTable =
-    let reset () = OptimizeEpilogueLegs.CallSpanTable.reset ()
     let record (fid: IRId) (args: IRExpr list) (span: Blade.Ast.Span) = OptimizeEpilogueLegs.CallSpanTable.record fid args span
-module InlineEventSpans =
-    let reset () = OptimizeEpilogueLegs.InlineEventSpans.reset ()
 let noteReleaseRetained (lane: string) (pools: IRExpr list) (call: string) = OptimizeEpilogueLegs.noteReleaseRetained lane pools call
 let recordEpilogueLegs (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) = OptimizeEpilogueLegs.recordEpilogueLegs subject outcome evidence
 
@@ -250,9 +237,8 @@ let totalScalarOver (ps: IRParam list) (e: IRExpr) : bool = OptimizeStorage.tota
 let allocFreeScalar (okVar: IRExpr -> bool) (e: IRExpr) : bool = OptimizeStorage.allocFreeScalar okVar e
 
 // OptimizeMemberHoist
-type MemberHoistPlan = OptimizeMemberHoist.MemberHoistPlan
+type MemberHoistPlan = OptimizePlans.MemberHoistPlan
 module MemberHoistTable =
-    let reset () = OptimizeMemberHoist.MemberHoistTable.reset ()
     let record (p: MemberHoistPlan) = OptimizeMemberHoist.MemberHoistTable.record p
     let plansOf (hostId: IRId) : MemberHoistPlan list = OptimizeMemberHoist.MemberHoistTable.plansOf hostId
     let tryProbe (declId: IRId) (setId: IRId) : MemberHoistPlan option = OptimizeMemberHoist.MemberHoistTable.tryProbe declId setId
@@ -262,15 +248,14 @@ let memberChooseRep (m: int64) (lo: int64) (hi: int64) (forced: int) : int = Opt
 let planMembershipHoist (programFuncs: IRCallable list) (modul: IRModule) : unit = OptimizeMemberHoist.planMembershipHoist programFuncs modul
 
 // OptimizeCompaction
-type CompactionGatherCpp = OptimizeCompaction.CompactionGatherCpp
-type CompactionGatherLlvm = OptimizeCompaction.CompactionGatherLlvm
-type SharedSelectionCpp = OptimizeCompaction.SharedSelectionCpp
-type SharedSelectionLlvm = OptimizeCompaction.SharedSelectionLlvm
-type SharedSelection = OptimizeCompaction.SharedSelection
-type CompactionPlan = OptimizeCompaction.CompactionPlan
-type CompactionFoldPlan = OptimizeCompaction.CompactionFoldPlan
+type CompactionGatherCpp = OptimizePlans.CompactionGatherCpp
+type CompactionGatherLlvm = OptimizePlans.CompactionGatherLlvm
+type SharedSelectionCpp = OptimizePlans.SharedSelectionCpp
+type SharedSelectionLlvm = OptimizePlans.SharedSelectionLlvm
+type SharedSelection = OptimizePlans.SharedSelection
+type CompactionPlan = OptimizePlans.CompactionPlan
+type CompactionFoldPlan = OptimizePlans.CompactionFoldPlan
 module CompactionTable =
-    let reset () = OptimizeCompaction.CompactionTable.reset ()
     let tryMask (id: IRId) : CompactionPlan option = OptimizeCompaction.CompactionTable.tryMask id
     let tryCompound (id: IRId) : CompactionPlan option = OptimizeCompaction.CompactionTable.tryCompound id
     let tryFoldMap (id: IRId) : CompactionFoldPlan option = OptimizeCompaction.CompactionTable.tryFoldMap id
@@ -280,18 +265,16 @@ let fuseSelectedTerminalModule (builder: IRBuilder) (programFuncs: IRCallable li
 let planCompactionFusion (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) : unit = OptimizeCompaction.planCompactionFusion programFuncs foreignRefs modul
 
 // OptimizeEquiJoin
-type EquiJoinKeyRegime = OptimizeEquiJoin.EquiJoinKeyRegime
-type EquiJoinPlan = OptimizeEquiJoin.EquiJoinPlan
+type EquiJoinKeyRegime = OptimizePlans.EquiJoinKeyRegime
+type EquiJoinPlan = OptimizePlans.EquiJoinPlan
 module EquiJoinTable =
-    let reset () = OptimizeEquiJoin.EquiJoinTable.reset ()
     let tryCompound (id: IRId) : EquiJoinPlan option = OptimizeEquiJoin.EquiJoinTable.tryCompound id
 let joinChooseDirect (m: int64) (lo: int64) (hi: int64) (positional: bool) : bool = OptimizeEquiJoin.joinChooseDirect m lo hi positional
 let planEquiJoin (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) : unit = OptimizeEquiJoin.planEquiJoin programFuncs foreignRefs modul
 
 // OptimizeCompactRows
-type CompactRowPlan = OptimizeCompactRows.CompactRowPlan
+type CompactRowPlan = OptimizePlans.CompactRowPlan
 module CompactRowTable =
-    let reset () = OptimizeCompactRows.CompactRowTable.reset ()
     let tryProducer (id: IRId) : CompactRowPlan option = OptimizeCompactRows.CompactRowTable.tryProducer id
     let tryConsumer (id: IRId) : CompactRowPlan option = OptimizeCompactRows.CompactRowTable.tryConsumer id
     let bodyMayFail (body: IRExpr) : bool = OptimizeCompactRows.CompactRowTable.bodyMayFail body
@@ -300,24 +283,21 @@ let planCompactRowClasses (programFuncs: IRCallable list) (modul: IRModule) : un
 
 // OptimizeOrbit
 module OrbitPullTable =
-    let reset () = OptimizeOrbit.OrbitPullTable.reset ()
     let record (consumer: IRId) (source: IRId) (audit: Result<string list, string>) = OptimizeOrbit.OrbitPullTable.record consumer source audit
     let tryAudit (consumer: IRId) (source: IRId) : Result<string list, string> option = OptimizeOrbit.OrbitPullTable.tryAudit consumer source
 module OrbitActionTable =
     type ReadAudit = OptimizeOrbit.OrbitActionTable.ReadAudit
     type Audit = OptimizeOrbit.OrbitActionTable.Audit
-    let reset () = OptimizeOrbit.OrbitActionTable.reset ()
     let tryAudit (action: IRId) : Audit option = OptimizeOrbit.OrbitActionTable.tryAudit action
 let planOrbitPull (programFuncs: IRCallable list) (modul: IRModule) : unit = OptimizeOrbit.planOrbitPull programFuncs modul
 let planOrbitActions (programFuncs: IRCallable list) (modul: IRModule) : unit = OptimizeOrbit.planOrbitActions programFuncs modul
 
 // OptimizeGroupAgg
-type GroupAggRegime = OptimizeGroupAgg.GroupAggRegime
-type GroupAggKind = OptimizeGroupAgg.GroupAggKind
-type GroupAggState = OptimizeGroupAgg.GroupAggState
-type GroupAggPlan = OptimizeGroupAgg.GroupAggPlan
+type GroupAggRegime = OptimizePlans.GroupAggRegime
+type GroupAggKind = OptimizePlans.GroupAggKind
+type GroupAggState = OptimizePlans.GroupAggState
+type GroupAggPlan = OptimizePlans.GroupAggPlan
 module GroupAggTable =
-    let reset () = OptimizeGroupAgg.GroupAggTable.reset ()
     let tryGk (id: IRId) : GroupAggPlan option = OptimizeGroupAgg.GroupAggTable.tryGk id
     let tryGroupBy (id: IRId) : GroupAggPlan option = OptimizeGroupAgg.GroupAggTable.tryGroupBy id
     let tryPeel (id: IRId) : (GroupAggPlan * int) option = OptimizeGroupAgg.GroupAggTable.tryPeel id
@@ -349,7 +329,6 @@ let programValueRefs (modules: IRModule list) : Set<IRId> = OptimizeCallElision.
 
 // OptimizeTranspose
 module AliasElideTable =
-    let reset () = OptimizeTranspose.AliasElideTable.reset ()
     let contains (id: IRId) : bool = OptimizeTranspose.AliasElideTable.contains id
 let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (singleModule: bool) (modul: IRModule) : IRModule = OptimizeTranspose.normalizeTransposesModule builder programFuncs foreignRefs singleModule modul
 let planAliasElision (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) : unit = OptimizeTranspose.planAliasElision programFuncs foreignRefs modul
@@ -357,14 +336,12 @@ let recordAliasIdentity (programFuncs: IRCallable list) (foreignRefs: Set<IRId>)
 
 // OptimizeInPlace
 module LuCompanionTable =
-    let reset () = OptimizeInPlace.LuCompanionTable.reset ()
     let isFactor (id: IRId) : bool = OptimizeInPlace.LuCompanionTable.isFactor id
     let factorOfSolve (id: IRId) : IRId option = OptimizeInPlace.LuCompanionTable.factorOfSolve id
     let isLastSolve (id: IRId) : bool = OptimizeInPlace.LuCompanionTable.isLastSolve id
 let sinkAliasEnabled () = OptimizeInPlace.sinkAliasEnabled ()
 let recordProviderSink (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) = OptimizeInPlace.recordProviderSink subject outcome evidence
 module GroupViewTable =
-    let reset () = OptimizeInPlace.GroupViewTable.reset ()
     let tryGroup (id: IRId) = OptimizeInPlace.GroupViewTable.tryGroup id
     let tryUngroup (id: IRId) = OptimizeInPlace.GroupViewTable.tryUngroup id
     let noteEmitted (gid: IRId) (sourceCpp: string) = OptimizeInPlace.GroupViewTable.noteEmitted gid sourceCpp
@@ -372,7 +349,6 @@ module GroupViewTable =
 let recordGroupView (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) = OptimizeInPlace.recordGroupView subject outcome evidence
 let planStructuralGroupView (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) : unit = OptimizeInPlace.planStructuralGroupView programFuncs foreignRefs modul
 module GroupRowMapTable =
-    let reset () = OptimizeInPlace.GroupRowMapTable.reset ()
     let tryUngroup (id: IRId) = OptimizeInPlace.GroupRowMapTable.tryUngroup id
     let noteEmitted (hid: IRId) (cppName: string) = OptimizeInPlace.GroupRowMapTable.noteEmitted hid cppName
     let tryEmitted (hid: IRId) = OptimizeInPlace.GroupRowMapTable.tryEmitted hid
@@ -382,29 +358,25 @@ let planGroupRowMap (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (mo
 // OptimizeStreaming
 module StreamGroupFoldTable =
     type Plan = OptimizeStreaming.StreamGroupFoldTable.Plan
-    let reset () = OptimizeStreaming.StreamGroupFoldTable.reset ()
     let tryGroup (id: IRId) : Plan option = OptimizeStreaming.StreamGroupFoldTable.tryGroup id
 let recordStreamGroupFold (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) = OptimizeStreaming.recordStreamGroupFold subject outcome evidence
 let planStreamGroupFold (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (singleModule: bool) (modul: IRModule) : unit = OptimizeStreaming.planStreamGroupFold programFuncs foreignRefs singleModule modul
 let streamFoldFuseEnabled () = OptimizeStreaming.streamFoldFuseEnabled ()
 module MaskReplayTable =
     type Plan = OptimizeStreaming.MaskReplayTable.Plan
-    let reset () = OptimizeStreaming.MaskReplayTable.reset ()
     let tryMask (id: IRId) : Plan option = OptimizeStreaming.MaskReplayTable.tryMask id
     let tryCompound (id: IRId) : Plan option = OptimizeStreaming.MaskReplayTable.tryCompound id
 let planStreamMaskReplay (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (singleModule: bool) (modul: IRModule) : unit = OptimizeStreaming.planStreamMaskReplay programFuncs foreignRefs singleModule modul
 module KeyedProjectionTable =
     type Plan = OptimizeStreaming.KeyedProjectionTable.Plan
-    let reset () = OptimizeStreaming.KeyedProjectionTable.reset ()
     let tryRead (id: IRId) : Plan option = OptimizeStreaming.KeyedProjectionTable.tryRead id
     let tryCell (id: IRId) (k: int64) : string option = OptimizeStreaming.KeyedProjectionTable.tryCell id k
 let recordKeyedProjection (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) = OptimizeStreaming.recordKeyedProjection subject outcome evidence
 let planKeyedCellProjection (foreignRefs: Set<IRId>) (singleModule: bool) (modul: IRModule) : unit = OptimizeStreaming.planKeyedCellProjection foreignRefs singleModule modul
 let haloCacheEnabled () = OptimizeStreaming.haloCacheEnabled ()
 let haloCacheElementwiseEnabled () = OptimizeStreaming.haloCacheElementwiseEnabled ()
-type SinkStreamPlan = OptimizeStreaming.SinkStreamPlan
+type SinkStreamPlan = OptimizePlans.SinkStreamPlan
 module SinkStreamTable =
-    let reset () = OptimizeStreaming.SinkStreamTable.reset ()
     let record (p: SinkStreamPlan) (inputs: Set<IRId>) = OptimizeStreaming.SinkStreamTable.record p inputs
     let tryProducer (id: IRId) = OptimizeStreaming.SinkStreamTable.tryProducer id
     let tryWrite (id: IRId) = OptimizeStreaming.SinkStreamTable.tryWrite id
@@ -414,9 +386,8 @@ let recordSinkStream (subject: string) (outcome: Blade.Effects.DecisionOutcome) 
 let planProviderSinkStream (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (singleModule: bool) (modul: IRModule) : unit = OptimizeStreaming.planProviderSinkStream programFuncs foreignRefs singleModule modul
 
 // OptimizeAssemblyDest
-type AssemblyDestPlan = OptimizeAssemblyDest.AssemblyDestPlan
+type AssemblyDestPlan = OptimizePlans.AssemblyDestPlan
 module AssemblyDestTable =
-    let reset () = OptimizeAssemblyDest.AssemblyDestTable.reset ()
     let tryProducer (id: IRId) = OptimizeAssemblyDest.AssemblyDestTable.tryProducer id
     let forAssembly (id: IRId) = OptimizeAssemblyDest.AssemblyDestTable.forAssembly id
     let remove (producerId: IRId) = OptimizeAssemblyDest.AssemblyDestTable.remove producerId
@@ -425,10 +396,9 @@ let recordAssemblyDest (subject: string) (outcome: Blade.Effects.DecisionOutcome
 let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (singleModule: bool) (modul: IRModule) : unit = OptimizeAssemblyDest.planAssemblyDest programFuncs foreignRefs singleModule modul
 
 // OptimizeSiblingMaps
-type SiblingMapKind = OptimizeSiblingMaps.SiblingMapKind
-type SiblingMapGroup = OptimizeSiblingMaps.SiblingMapGroup
+type SiblingMapKind = OptimizePlans.SiblingMapKind
+type SiblingMapGroup = OptimizePlans.SiblingMapGroup
 module SiblingMapTable =
-    let reset () = OptimizeSiblingMaps.SiblingMapTable.reset ()
     let tryMember (id: IRId) : (SiblingMapGroup * int) option = OptimizeSiblingMaps.SiblingMapTable.tryMember id
     let isProtected (id: IRId) : bool = OptimizeSiblingMaps.SiblingMapTable.isProtected id
 let recordSiblingMaps (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) = OptimizeSiblingMaps.recordSiblingMaps subject outcome evidence

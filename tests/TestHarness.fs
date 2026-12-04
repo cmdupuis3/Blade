@@ -60,7 +60,7 @@ module Timings =
     /// One test's wall time, filed under the section open when it finished.
     let recordTest (name: string) (seconds: float) : unit =
         lock gate (fun () ->
-            let section = if sections.Count = 0 then "" else fst sections.[sections.Count - 1]
+            let section = if sections.Count = 0 then "" else fst (sections[sections.Count - 1])
             tests.Add((section, name, seconds)))
 
     /// One front-end pass (parse through C++ generation) took `elapsed`.
@@ -96,7 +96,7 @@ module Timings =
         let spans =
             marks
             |> Array.mapi (fun i (title, start) ->
-                let stop = if i + 1 < marks.Length then snd marks.[i + 1] else total
+                let stop = if i + 1 < marks.Length then snd (marks[i + 1]) else total
                 (title, start.TotalSeconds, (stop - start).TotalSeconds))
         let (hits, gppRuns, gppSeconds, runs, runSeconds) = Blade.Build.CompileStats.snapshot ()
         let rule = String.replicate ruleWidth "="
@@ -339,14 +339,14 @@ let private ompMacroRx =
 /// the `#pragma omp ...` line it expands to under OpenMP 4.0+.
 let ompConstructView (cpp: string) : string =
     ompMacroRx.Replace(cpp, fun (m: System.Text.RegularExpressions.Match) ->
-        let red = m.Groups.["red"]
-        let n = m.Groups.["n"]
-        let nt = m.Groups.["nt"]
+        let red = m.Groups["red"]
+        let n = m.Groups["n"]
+        let nt = m.Groups["nt"]
         if nt.Success then $"#pragma omp parallel num_threads({nt.Value})"
         elif red.Success then $"#pragma omp parallel for simd reduction({red.Value})"
         elif n.Success then $"#pragma omp parallel for collapse({n.Value})"
         else
-            match m.Groups.["k"].Value with
+            match m.Groups["k"].Value with
             | "PARALLEL_FOR_DYNAMIC" -> "#pragma omp parallel for schedule(dynamic)"
             | "PARALLEL_FOR_SIMD" -> "#pragma omp parallel for simd"
             | "PARALLEL_FOR" -> "#pragma omp parallel for"

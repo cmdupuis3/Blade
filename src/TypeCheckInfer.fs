@@ -182,13 +182,13 @@ let internal tryArityLiftCall (env: TypeEnv) (func: Expr) (args: Expr list)
                         // Re-entry infers surface syntax again: preserve the
                         // width the array just taught this literal, rather
                         // than defaulting it anew inside the lifted lambda.
-                        match literalOnlyElem env.Shared.Subst tArgs.[i] with
+                        match literalOnlyElem env.Shared.Subst (tArgs[i]) with
                         | Some et -> ascribeLiteralOnly et a
                         | None -> a)
                 let former =
                     match arrPositions with
-                    | [i] -> mkExpr sp (ExprMethodFor [args.[i]])
-                    | many -> mkExpr sp (ExprMethodFor [mkExpr sp (ExprZip (many |> List.map (fun i -> args.[i])))])
+                    | [i] -> mkExpr sp (ExprMethodFor [args[i]])
+                    | many -> mkExpr sp (ExprMethodFor [mkExpr sp (ExprZip (many |> List.map (fun i -> args[i])))])
                 let body = mkExpr sp (ExprApp (func, newArgs))
                 Some (mkExpr sp (ExprCompute (mkExpr sp (ExprBinOp (Elementwise, OpApply,
                           former, mkExpr sp (ExprLambda (lamParams, None, body)))))))
@@ -406,7 +406,7 @@ and inferExprInner (env: TypeEnv) (expr: Expr) : TypeResult<TypedExpr> =
     | ExprKind.ExprField ({ Kind = ExprKind.ExprVar n }, field)
         when (lookupVar n env).IsNone && (Map.tryFind $"{n}.{field}" env.VariantTags).IsSome ->
         let key = $"{n}.{field}"
-        let (parentName, payload) = env.VariantTags.[key]
+        let (parentName, payload) = env.VariantTags[key]
         let ident = ctorIdentityOfKey env parentName key
         let ty =
             match payload with
@@ -623,7 +623,7 @@ and inferExprInner (env: TypeEnv) (expr: Expr) : TypeResult<TypedExpr> =
     // ---- Align ----
     | ExprKind.ExprAlign (exprs, spec) ->
         exprs |> List.map (inferExpr env) |> sequenceResults |> Result.bind (fun tExprs ->
-            let ty = if tExprs.IsEmpty then IRTUnit else tExprs.[0].Type
+            let ty = if tExprs.IsEmpty then IRTUnit else tExprs[0].Type
             Ok (mkTyped (TExprAlign (tExprs, spec)) ty))
 
 // 10a. Binary Operation Inference
@@ -1045,7 +1045,7 @@ and inferVarExpr (env: TypeEnv) (name: string) : TypeResult<TypedExpr> =
             Ok (mkTyped (TExprVar (ctorIdentityOfKey env parentName name, env.Shared.Builder.FreshId(), None))
                         (mkFuncArrow [payloadTy] (IRTNamed parentName)))
         | None when env.AmbiguousCtors.ContainsKey name ->
-            Error (AmbiguousImport ("constructor", name, env.AmbiguousCtors.[name]))
+            Error (AmbiguousImport ("constructor", name, env.AmbiguousCtors[name]))
         | None -> Error (UnboundVariable name)
 
 and inferQualifiedCall (env: TypeEnv) (n: string) (field: string) (expr: Expr) (qualFuncE: Expr) (args: Expr list) : TypeResult<TypedExpr> =
@@ -1270,8 +1270,8 @@ and inferGeneralApp (env: TypeEnv) (func: Expr) (args: Expr list) (expr: Expr) :
                 // the declaration's shared return would bind the
                 // declaration itself to this one use.
                 let quantified, _ = calleeQuantifier env tFunc
-                let pinTys, _ = instantiateOpenVars env.Shared.Subst quantified [paramTys.[wildPos]; retTy]
-                unify env.Shared.Subst tLam.Type (mkFuncArrow [pinTys.[0]] pinTys.[1])
+                let pinTys, _ = instantiateOpenVars env.Shared.Subst quantified [paramTys[wildPos]; retTy]
+                unify env.Shared.Subst tLam.Type (mkFuncArrow [pinTys[0]] (pinTys[1]))
                 |> Result.map (fun () -> tLam))
     | FuncElem (paramTys, retTy) when not (hasPolyParam paramTys) && not args.IsEmpty && args.Length < paramTys.Length ->
         inferPrefixPartial env func args tFunc paramTys retTy []
@@ -1387,7 +1387,7 @@ and inferGeneralApp (env: TypeEnv) (func: Expr) (args: Expr list) (expr: Expr) :
                     | Some (true, (paramNames, conjuncts)) ->
                         let provOf (pname: string) : Set<string> =
                             match List.tryFindIndex ((=) pname) paramNames with
-                            | Some i when i < args.Length -> provenanceOfSurface env args.[i]
+                            | Some i when i < args.Length -> provenanceOfSurface env (args[i])
                             | _ -> Set.empty
                         conjuncts |> List.tryPick (fun (cname, cargs) ->
                             Blade.Constraints.lookupConstraint cname
@@ -1888,7 +1888,7 @@ and inferCompoundExpr (env: TypeEnv) (dense: Expr) (mask: Expr) : TypeResult<Typ
                      match tMask.Kind with
                      | TExprVar (name, vid, _) -> maskRoot (Set.singleton vid) name vid
                      | _ -> env.Shared.Builder.FreshId()
-                 env.Shared.CompoundMaskTokens.[cid] <- token
+                 env.Shared.CompoundMaskTokens[cid] <- token
                  Ok (mkTyped (TExprCompound (tDense, tMask)) compoundTy)
              | Error msg -> Error (BuiltinArgErr msg))
         | _ -> Error (BuiltinArgErr "compound(dense, mask) expects two array arguments: a dense array and a bool mask covering its leading dimensions")))
@@ -1978,10 +1978,10 @@ and inferSortExpr (env: TypeEnv) (array: Expr) (key: Expr) : TypeResult<TypedExp
             // the record count and was BL7001 in C++ / unsupported in the
             // interpreter. Only a rank-1 record sorts its own cells.
             elif ((match array.Kind with ExprKind.ExprRange _ -> true | _ -> false) || arrTy.IsVirtual)
-                 && (arrTy.IndexTypes.[0].Rank <> 1 || arrTy.IndexTypes.[0].Symmetry <> SymNone) then
-                Error (NotYetSupportedErr $"sort() requires a rank-1 array or a plain single-slot range; this operand is over {ppIndexType arrTy.IndexTypes.[0]}, whose cells are index tuples (sorting them is not supported)")
+                 && (arrTy.IndexTypes[0].Rank <> 1 || arrTy.IndexTypes[0].Symmetry <> SymNone) then
+                Error (NotYetSupportedErr $"sort() requires a rank-1 array or a plain single-slot range; this operand is over {ppIndexType (arrTy.IndexTypes[0])}, whose cells are index tuples (sorting them is not supported)")
             else
-                let srcIdx = arrTy.IndexTypes.[0]
+                let srcIdx = arrTy.IndexTypes[0]
                 // Fresh anonymous index, same extent as source. Sort doesn't
                 // change length, so the static extent (when known) propagates.
                 let resultIdx = {
@@ -2004,7 +2004,7 @@ and inferSortExpr (env: TypeEnv) (array: Expr) (key: Expr) : TypeResult<TypedExp
                 let unifyKeyParam =
                     match tKey.Kind with
                     | TExprLambda info when info.Params.Length = 1 ->
-                        unify env.Shared.Subst info.Params.[0].Type arrTy.ElemType
+                        unify env.Shared.Subst (info.Params[0].Type) arrTy.ElemType
                     | _ -> callableRefParamMeetsCells env tKey arrTy.ElemType
                 // THE KEY'S RESULT TYPE (gap G126; docs/features/sql.md
                 // section 9): a real, integer, Bool or String scalar --
@@ -2246,8 +2246,7 @@ and joinLegListOf (env: TypeEnv) (arr: Expr) : Expr list option =
 /// The join itself. `legs` are the SURFACE legs, in traversal order; the
 /// result is a scalar at one leg and a left-nested tuple of k scalars beyond
 /// (the fusion terminal's own convention, so destructuring projects flat).
-and inferReductionJoin (env: TypeEnv) (legs: Expr list) (site: Expr) : TypeResult<TypedExpr> =
-    let sp = site.Span
+and inferReductionJoin (env: TypeEnv) (legs: Expr list) (_site: Expr) : TypeResult<TypedExpr> =
     if legs.IsEmpty then
         Error (ReductionFormErr "a reduction join needs at least one leg: `object_for(<&!>) <@> (r1, r2, ...)` (or `reduce([r1, r2, ...], (<&!>))`) joins reductions over one traversal, and an empty join names neither an index space nor an element type.")
     else
@@ -2323,22 +2322,22 @@ and inferReductionJoin (env: TypeEnv) (legs: Expr list) (site: Expr) : TypeResul
         // Each seed has its own leg's context, just as in an ordinary fold.
         // This rebuilds literal-only arithmetic (including -0.0) at that
         // width while fixed values and explicit casts still have to match.
-        | Some e -> checkExpr env (fst shapes.[leg]) e |> Result.map Some
+        | Some e -> checkExpr env (fst (shapes[leg])) e |> Result.map Some
         | None -> Ok None)
     |> sequenceResults |> Result.bind (fun tInits ->
     // Per leg: the fold kernel's params and the seed live in that leg's OWN
     // element type (the shared-fold terminal unifies them all with one; a join
     // must not, or a complex leg would drag a real one complex).
     let seedFor (i: int) : Result<TypedExpr, TypeError> =
-        let (elem, _) = shapes.[i]
-        let tK = tKernels.[i]
+        let (elem, _) = shapes[i]
+        let tK = tKernels[i]
         (match env.Shared.Subst.Resolve tK.Type with
          | FuncElem (paramTys, _) ->
             paramTys |> List.fold (fun acc pTy -> acc |> Result.bind (fun () -> unify env.Shared.Subst pTy elem)) (Ok ())
          | _ -> Ok ())
         |> Result.map (fun () -> settleOpenProjections env tK)
         |> Result.bind (fun () ->
-        match tInits.[i] with
+        match tInits[i] with
         | Some tInit -> unify env.Shared.Subst tInit.Type elem |> Result.map (fun () -> tInit)
         | None ->
             let et = match env.Shared.Subst.Resolve elem with AnyPrimElem e -> e | _ -> ETFloat64
@@ -2353,7 +2352,7 @@ and inferReductionJoin (env: TypeEnv) (legs: Expr list) (site: Expr) : TypeResul
             // a real seed and stays unmarked (the condition is joinLegSurface's
             // prodsum arm).
             let isProdsumLeg =
-                match legs.[i].Kind with
+                match legs[i].Kind with
                 | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar "prodsum" }, args) ->
                     not args.IsEmpty && (lookupVar "prodsum" env).IsNone
                 | _ -> false
@@ -2516,7 +2515,7 @@ and inferReduceGeneral (env: TypeEnv) (array: Expr) (kernel: Expr) (init: Expr o
             // buildApplyInfo's unification. Concrete: pin to it directly.
             match env.Shared.Subst.Resolve(tKernel.Type) with
             | FuncElem (paramTys, _) when not paramTys.IsEmpty ->
-                let resolved = env.Shared.Subst.Resolve(paramTys.[0])
+                let resolved = env.Shared.Subst.Resolve(paramTys[0])
                 match resolved with
                 | IRTScalar _ -> resolved          // annotated: pin to user's type
                 | IRTInfer _ -> resolved           // unresolved: defer via the same var
@@ -2585,7 +2584,7 @@ and inferReduceGeneral (env: TypeEnv) (array: Expr) (kernel: Expr) (init: Expr o
             let ix = arrTy.IndexTypes |> List.find (fun ix -> ix.Symmetry = SymWreath)
             Error (OrbitFoldUnsupported (ppOrbitLevels (orbitLevelsOf ix), "reduce"))
         | ArrayElem arrTy when arrTy.IndexTypes.Length = 1
-                               && (match arrTy.IndexTypes.[0].Symmetry with
+                               && (match arrTy.IndexTypes[0].Symmetry with
                                    | SymSymmetric | SymAntisymmetric | SymHermitian -> true
                                    // Unreachable: the wreath arm above ran first.
                                    // Spelled out so FS0025 keeps auditing this
@@ -2601,7 +2600,7 @@ and inferReduceGeneral (env: TypeEnv) (array: Expr) (kernel: Expr) (init: Expr o
             // Static guarantee: reject if we can prove the extent is 0 AND no
             // init was supplied. With an init, the empty fold is defined (it
             // is simply init), so statically-empty inputs are legal.
-            match tryEvalIntIR arrTy.IndexTypes.[0].Extent with
+            match tryEvalIntIR (arrTy.IndexTypes[0].Extent) with
             | Some n when n <= 0L && tInitOpt.IsNone ->
                 Error (ReduceEmptyArray n)
             | _ ->
@@ -2779,7 +2778,7 @@ and inferTupleIndex (env: TypeEnv) tuple index : TypeResult<TypedExpr> =
             // (docs/plans/structural/03, defect D1). The pack case keeps the
             // fallback: its leaves are flat paths codegen resolves itself.
             let k = match tI.Kind with TExprLit (LitInt k) -> int k | _ -> 0
-            Ok (mkTyped (TExprTupleIndex (tT, tI)) ts.[k])
+            Ok (mkTyped (TExprTupleIndex (tT, tI)) (ts[k]))
         | IRTPoly (baseTy, _)
             when (match tI.Kind with TExprLit (LitInt _) -> false | _ -> true)
                  && (match env.Shared.Subst.Resolve baseTy with IRTTuple _ -> false | _ -> true) ->
@@ -2893,7 +2892,7 @@ and inferMask (env: TypeEnv) array pred : TypeResult<TypedExpr> =
             let unifyPredParam =
                 match tPred.Kind with
                 | TExprLambda info when info.Params.Length = 1 ->
-                    unify env.Shared.Subst info.Params.[0].Type arrTy.ElemType
+                    unify env.Shared.Subst (info.Params[0].Type) arrTy.ElemType
                 | _ -> callableRefParamMeetsCells env tPred arrTy.ElemType
             unifyPredParam |> Result.bind (fun () ->
                 // (F2: and its field reads / tuple projections of that
@@ -2926,17 +2925,7 @@ and inferZip (env: TypeEnv) exprs : TypeResult<TypedExpr> =
         if arrayTypes.Length = tExprs.Length && arrayTypes.Length >= 2 then
             // All inputs are arrays -- build proper zip type
             let minRank = arrayTypes |> List.map (_.IndexTypes.Length) |> List.min
-            let sharedIndices = arrayTypes.[0].IndexTypes |> List.take minRank
-            // Element types: for rank-equal arrays, the elem itself; for higher-rank, remaining slice
-            let elemTypes =
-                arrayTypes |> List.map (fun at ->
-                    let extra = at.IndexTypes |> List.skip minRank
-                    if extra.IsEmpty then at.ElemType
-                    else mkArrayLike { at with IndexTypes = extra })
-            let tupleElemType =
-                match elemTypes with
-                | [single] -> single  // degenerate: single-array zip
-                | _ -> IRTTuple elemTypes
+            let sharedIndices = arrayTypes[0].IndexTypes |> List.take minRank
             // Infer a shared ElemType tag for the IRArrayType wrapper
             // We use ETFloat64 as placeholder since the real element is a tuple
             let zipArrayType =
@@ -3382,7 +3371,7 @@ and inferBinOp env mode op left right : TypeResult<TypedExpr> =
                      // position (`(n + 1) % 5`) is typed under the outer's
                      // plain rebinding and keeps a plain type until the top.
                      | Some vi when steps.ContainsKey vi.VarId && vi.Type.IsIRTIdxTagged ->
-                         Map.add v (vi.VarId, steps.[vi.VarId]) acc
+                         Map.add v (vi.VarId, steps[vi.VarId]) acc
                      | _ -> acc)
                 | ExprKind.ExprBinOp (Elementwise, (OpAdd | OpSub | OpMul | OpDiv | OpMod), l, r) -> scan (scan acc l) r
                 | ExprKind.ExprUnaryOp (OpNeg, x) -> scan acc x
@@ -3939,7 +3928,7 @@ and inferApplySeededKernel (env: TypeEnv) (left: Expr) (right: Expr) : TypeResul
     // Unseeded, the wrapper parameter was open at the call and met R
     // only afterwards (refused at zonk, BL4003).
     | Some operands, ExprKind.ExprVar _
-            when operands |> List.exists (fun o -> (keySeedOf o).IsSome) ->
+            when operands |> List.exists (fun o -> (keySeedOf o : IRType option).IsSome) ->
         etaExpandFunctionKernelSeeded env right (operands |> List.map keySeedOf)
     | _, ExprKind.ExprLambda (parms, wc, body) when (storedLoopHints parms.Length).IsSome ->
         Some (inferLambdaHinted env parms wc body [] (storedLoopHints parms.Length).Value)
@@ -4992,7 +4981,7 @@ and inferLambdaFullHinted env parms whereClause body (seeds: IRType option list)
         // lowering. Keyed by binder id, so the matcher at buildApplyInfo reads
         // the declaration rather than the (by then already unified) type.
         declaredTupleWidth p.Type |> Option.iter (fun w ->
-            env.Shared.DeclaredTupleWidths.[varId] <- w)
+            env.Shared.DeclaredTupleWidths[varId] <- w)
         paramEnv <- bindVarSimple p.Name varId ty paramEnv
         { Name = p.Name; Type = ty; Index = i; VarId = varId; Default = None; NameSpan = p.NameSpan } : TypedParam)
     // G275 (2): this lambda is a let's whole value (SharedTables.PendingLetLambda,
@@ -6086,8 +6075,8 @@ and irTypeUnknownAxisPath (t: IRType) : string option =
 /// recorded, so no file is re-opened).
 and unknownAxisPathMessage (path: string) : string =
     let parts = path.Split('.')
-    if parts.Length >= 3 && parts.[1] = "index" then
-        let storeName = parts.[0]
+    if parts.Length >= 3 && parts[1] = "index" then
+        let storeName = parts[0]
         let dim = String.concat "." (parts |> Array.skip 2)
         let known =
             match Blade.ProviderRegistry.IdeStores.tryFind storeName with
@@ -6282,10 +6271,10 @@ and inferLetBindingValue (env: TypeEnv) (binding: Binding) : TypeResult<TypedExp
          | PatVar _, ExprKind.ExprLambda (parms, _, _), TExprLambda li
                 when parms |> List.exists (_.Default.IsSome) && not li.Params.IsEmpty ->
              let key = li.Params.Head.VarId
-             env.Shared.FuncDefaults.[key] <- (parms |> List.map (fun p -> (p.Name, p.Type, p.Default)))
+             env.Shared.FuncDefaults[key] <- (parms |> List.map (fun p -> (p.Name, p.Type, p.Default)))
              // Same identity record checkFunctionDecl keeps for a named function
              // (SharedTables.FuncDefaultCaptures): the splice compares against it.
-             env.Shared.FuncDefaultCaptures.[key] <-
+             env.Shared.FuncDefaultCaptures[key] <-
                  defaultCaptureIdentities env (parms |> List.map (fun p -> (p.Name, p.Default)))
          | _ -> ())
         tv)
@@ -6298,7 +6287,7 @@ and inferLetBindingValueCore (env: TypeEnv) (binding: Binding) : TypeResult<Type
     // typed literal (k independent scalar folds) has already dissolved.
     (match binding.Pattern.Kind, binding.Value.Kind with
      | PatVar name, ExprKind.ExprArrayLit elems when not elems.IsEmpty ->
-         env.Shared.JoinLegLists.[name] <- elems
+         env.Shared.JoinLegLists[name] <- elems
      | _ -> ())
     // A let binding is a value-forming boundary. A wildcard `_` is a hole, not a
     // value: it is only meaningful as a compound-index coordinate (consumed by
@@ -6324,7 +6313,7 @@ and inferLetBindingValueCore (env: TypeEnv) (binding: Binding) : TypeResult<Type
                      match t with
                      | TyNamed (n, []) when Map.containsKey n env.Segmentations -> Some n
                      | _ -> None)
-             if aliases |> List.exists Option.isSome then env.Shared.SlotAliases.[name] <- aliases
+             if aliases |> List.exists Option.isSome then env.Shared.SlotAliases[name] <- aliases
          | _ -> ())
         // Recursive array definition (`let rec q: T = match q with ...`).
         // Route to the dedicated desugar BEFORE the generic annotated-value
@@ -6440,7 +6429,7 @@ and inferLetBindingValueCore (env: TypeEnv) (binding: Binding) : TypeResult<Type
         // tag (IxKPlain only) or its literal static extent when untagged.
         | ExprKind.ExprZero | ExprKind.ExprCompute { Kind = ExprKind.ExprZero }
                 when (match annotTy with ArrayElem _ -> true | _ -> false) ->
-            let arrTy = match annotTy with ArrayElem a -> a | _ -> failwith "unreachable"
+            let arrTy = match annotTy with ArrayElem a -> a | _ -> Blade.Failure.unreachable "type checker" "a zero annotation its guard excluded"
             let sp = binding.Value.Span
             // The zero is spelled at the element's WIDTH (a same-class cast of a
             // literal is that literal at the cast's width, round 6), so it
@@ -6677,9 +6666,9 @@ and trialRestorePoint (env: TypeEnv) : unit -> unit =
         trimDict env.Shared.FuncParallel parallel0
         trimDict env.Shared.FuncFoldBuiltin foldBuiltin0
         env.Shared.MutualReturnFuncs.Clear()
-        for kv in mutualRet0 do env.Shared.MutualReturnFuncs.[kv.Key] <- kv.Value
+        for kv in mutualRet0 do env.Shared.MutualReturnFuncs[kv.Key] <- kv.Value
         env.Shared.JoinLegLists.Clear()
-        for kv in joinLegs0 do env.Shared.JoinLegLists.[kv.Key] <- kv.Value
+        for kv in joinLegs0 do env.Shared.JoinLegLists[kv.Key] <- kv.Value
         restoreWarnings ()
         restoreSpanCells spans0
         Blade.Effects.Decisions.rollback decisions0
@@ -6869,7 +6858,7 @@ and recArrayModuleDecision (env: TypeEnv) (importedElsewhere: string option) (bi
                 { Blade.Effects.Rule = "rec-window"; Version = 1; Span = span
                   Subject = name; Outcome = outcome; Evidence = evidence }
         let decline (why: string) = record (Blade.Effects.Declined ("module scope: " + why)) []; None
-        let mentions (o: obj) = (sprintf "%A" o).Contains ("\"" + name + "\"")
+        let mentions (o: obj) = (Blade.StableKey.text o).Contains ("\"" + name + "\"")
         if not (Blade.Optimize.recWindowEnabled ()) then decline "disabled by BLADE_REC_WINDOW"
         elif not (Blade.Optimize.recReplayEnabled ()) then decline "disabled by BLADE_REC_REPLAY"
         elif importedElsewhere.IsSome then decline importedElsewhere.Value
@@ -6896,10 +6885,10 @@ and recArrayModuleDecision (env: TypeEnv) (importedElsewhere: string option) (bi
                         | DeclFunction f ->
                             if f.Name = name || f.Params |> List.exists (fun p -> p.Name = name) then
                                 Error $"function `{f.Name}` rebinds `{name}`"
-                            elif mentions (box { f with Body = mkExpr f.Body.Span (ExprKind.ExprLit LitUnit) }) then
+                            elif mentions (Blade.Nullness.boxed { f with Body = mkExpr f.Body.Span (ExprKind.ExprLit LitUnit) }) then
                                 Error $"function `{f.Name}`'s signature mentions `{name}`"
                             else Ok (stmts @ [ StmtExpr f.Body ])
-                        | other when mentions (box other) -> Error $"a later declaration other than a `let` or a function mentions `{name}`"
+                        | other when mentions (Blade.Nullness.boxed other) -> Error $"a later declaration other than a `let` or a function mentions `{name}`"
                         | _ -> Ok stmts) (Ok [])
             match tailOrErr with
             | Error why -> decline why
@@ -7219,7 +7208,7 @@ and inferLetBinding env binding body : TypeResult<TypedExpr> =
                 path |> List.fold (fun (acc: TypedExpr) idx ->
                     let elemTy =
                         match env.Shared.Subst.Resolve acc.Type with
-                        | IRTTuple ts when idx < ts.Length -> ts.[idx]
+                        | IRTTuple ts when idx < ts.Length -> ts[idx]
                         // Unreachable: every path here was produced FROM this
                         // very type. Keeping the parent's type (rather than a
                         // fresh variable) at least leaves the node internally
@@ -7251,7 +7240,7 @@ and inferLetBinding env binding body : TypeResult<TypedExpr> =
                 |> List.choose (fun (i, p) ->
                     match p.Kind with
                     | PatternKind.PatVar n ->
-                        let (path, leafTy) = leafInfo.[i]
+                        let (path, leafTy) = leafInfo[i]
                         Some (n, env.Shared.Subst.Resolve leafTy, projectPath path)
                     | _ -> None)
             let chosen = if structural.IsSome then structural else flat
@@ -7297,7 +7286,7 @@ and inferLetBinding env binding body : TypeResult<TypedExpr> =
                                 // declared type and its value always agree.
                                 let rest =
                                     [ for j in i .. elemTys.Length - 1 ->
-                                        mkTyped (TExprTupleIndex (src, intLit j)) elemTys.[j] ]
+                                        mkTyped (TExprTupleIndex (src, intLit j)) (elemTys[j]) ]
                                 match rest with
                                 | [single] -> single
                                 | many -> mkTyped (TExprTuple many) ty
@@ -7317,7 +7306,7 @@ and inferLetBinding env binding body : TypeResult<TypedExpr> =
                     |> List.choose (fun (fieldName, p) ->
                         match p.Kind, fieldTypes |> List.tryFindIndex (fun (fn, _) -> fn = fieldName) with
                         | PatternKind.PatVar n, Some idx ->
-                            let fTy = env.Shared.Subst.Resolve (snd fieldTypes.[idx])
+                            let fTy = env.Shared.Subst.Resolve (snd (fieldTypes[idx]))
                             Some (n, fTy, fun (src: TypedExpr) ->
                                      mkTyped (TExprField (src, fieldName, idx)) fTy)
                         | _ -> None)
@@ -7700,7 +7689,7 @@ and private generalizableBlockLambdas (stmts: Stmt list) (finalExpr: Expr option
                        when not parms.IsEmpty
                             && parms |> List.forall _.Default.IsNone
                             && parms |> List.exists _.Type.IsNone ->
-                     let rest = mkExpr noSpan (ExprKind.ExprBlock (List.ofArray arr.[i + 1 ..], finalExpr))
+                     let rest = mkExpr noSpan (ExprKind.ExprBlock (List.ofArray (arr[i + 1 ..]), finalExpr))
                      let selfRef = Set.contains name (collectFreeVars (parms |> List.map (_.Name) |> Set.ofList) body)
                      if applications name rest >= 2 && not selfRef && not (usedAsValue name rest) then
                          bodies.Add body
@@ -7778,7 +7767,7 @@ and inferBlockCore env stmts finalExpr (expectedFinal: IRType option) : TypeResu
     let mutable finalExpr = finalExpr
     let mutable pos = 0
     while pos < pending.Count do
-        let rawStmt = pending.[pos]
+        let rawStmt = pending[pos]
         pos <- pos + 1
         if err.IsNone then
             // Unwrap the parser's span annotation and stamp the statement's
@@ -7812,7 +7801,7 @@ and inferBlockCore env stmts finalExpr (expectedFinal: IRType option) : TypeResu
             | StmtSpanned _ ->
                 // Unreachable: the parser emits exactly one annotation layer,
                 // stripped just above. Loud failure beats a skipped statement.
-                failwith "inferBlock: nested StmtSpanned"
+                Blade.Failure.unreachable "type checker" "inferBlock: a nested StmtSpanned (the parser emits one annotation layer)"
             | StmtLet binding ->
                 // Shared annotation handler (inferLetBindingValue): without
                 // it, block lets would call plain inferExpr and IGNORE the
@@ -7869,7 +7858,7 @@ and inferBlockCore env stmts finalExpr (expectedFinal: IRType option) : TypeResu
                 // signature); closed once the binding id is known, below.
                 (match selfInfo with
                  | Some (_, _, id) when nestedFunction ->
-                     curEnv.Shared.FuncSigVarRange.[id] <- (sigVarLo, System.Int32.MaxValue)
+                     curEnv.Shared.FuncSigVarRange[id] <- (sigVarLo, System.Int32.MaxValue)
                  | _ -> ())
                 // A NESTED FUNCTION's generic obligations (the numbers-only rule's
                 // GONumericOperand among them) are ITS OWN, judged at each call of it
@@ -7938,18 +7927,18 @@ and inferBlockCore env stmts finalExpr (expectedFinal: IRType option) : TypeResu
                      | TExprLambda info ->
                          (match outerWritesOfBody curEnv curEnv info.Body with
                           | [] -> curEnv.Shared.FuncOuterWrites.Remove varId |> ignore
-                          | ws -> curEnv.Shared.FuncOuterWrites.[varId] <- ws)
+                          | ws -> curEnv.Shared.FuncOuterWrites[varId] <- ws)
                          // N16: and the outside bindings it names, so a function
                          // calling it inherits them (the mut-argument alias check).
                          (match outerReadsOfBody curEnv curEnv info.Body with
                           | [] -> curEnv.Shared.FuncOuterReads.Remove varId |> ignore
-                          | rs -> curEnv.Shared.FuncOuterReads.[varId] <- rs)
+                          | rs -> curEnv.Shared.FuncOuterReads[varId] <- rs)
                      | _ -> ())
                     (match selfInfo with
                      | Some (_, _, id) when id <> varId -> curEnv.Shared.FuncSigVarRange.Remove id |> ignore
                      | _ -> ())
                     if nestedFunction then
-                        curEnv.Shared.FuncSigVarRange.[varId] <- (sigVarLo, curEnv.Shared.Subst.NextId)
+                        curEnv.Shared.FuncSigVarRange[varId] <- (sigVarLo, curEnv.Shared.Subst.NextId)
                         // Its own obligations, while their variable is still open
                         // (a variable the body settled decided the judgment there).
                         let kept =
@@ -7970,7 +7959,7 @@ and inferBlockCore env stmts finalExpr (expectedFinal: IRType option) : TypeResu
                                 match curEnv.Shared.FuncGenericObligations.TryGetValue varId with
                                 | true, obs -> obs
                                 | _ -> []
-                            curEnv.Shared.FuncGenericObligations.[varId] <- prior @ kept
+                            curEnv.Shared.FuncGenericObligations[varId] <- prior @ kept
                     // A destructuring binding's own name is synthesized from its leaves,
                     // `_(a,b)`: the interpreter's session memo is keyed by binding NAME,
                     // and the old placeholder `_` made every top-level destructure in a
@@ -7988,14 +7977,14 @@ and inferBlockCore env stmts finalExpr (expectedFinal: IRType option) : TypeResu
                     let identity = match binding.Pattern.Kind with PatternKind.PatVar n -> Some (AIDVariable n) | _ -> None
                     let assign = assignOfBindingMut binding.Mutability
                     (blockLocalVids ()).Add varId |> ignore   // a block let (the reduce alias chase, G60)
-                    curEnv.Shared.BinderValues.[varId] <- tValue   // R10: aliases are followed by binder id
+                    curEnv.Shared.BinderValues[varId] <- tValue   // R10: aliases are followed by binder id
                     curEnv <- bindVarFull name varId tValue.Type identity assign (Some tValue) curEnv
                     // Dist provenance: in-block dist lets (e.g. `let h =
                     // 2.0 * d` on a licensed parameter) derive from the RHS.
                     (match curEnv.Shared.Subst.Resolve tValue.Type with
                      | IRTDist _ ->
                          let prov = provenanceOfSurface curEnv binding.Value
-                         if not (Set.isEmpty prov) then curEnv.Shared.Provenance.[varId] <- prov
+                         if not (Set.isEmpty prov) then curEnv.Shared.Provenance[varId] <- prov
                      | _ -> ())
                     // Destructuring in a block: bind the leaves AND record them
                     // as SubBindings so Lowering emits their projection lets
@@ -8149,7 +8138,7 @@ and stmtDestructureBindings (env: TypeEnv) (pat: Pattern) (valueTy: IRType)
         for (n, posOpt, _) in entries do
             let eTy =
                 match posOpt with
-                | Some i when i < typeList.Length -> e.Shared.Subst.Resolve(typeList.[i])
+                | Some i when i < typeList.Length -> e.Shared.Subst.Resolve(typeList[i])
                 | _ -> e.Shared.Subst.Fresh()
             bindLeaf n eTy
         Ok (e, subs, DSTupleAt (entries |> List.map (fun (_, _, s) -> s), slots))
@@ -8206,7 +8195,7 @@ and inferForIn (env: TypeEnv) (varName: string) (rangeExpr: Expr) (bodyStmts: St
             let varTy =
                 match lo.Kind, IR.stripUnits (env.Shared.Subst.Resolve tLo.Type) with
                 | ExprKind.ExprTyped _, IRTIdxTagged (_, IRefNamed tag) when not (tag.StartsWith "__") ->
-                    env.Shared.RecStepVars.[varId] <- tag
+                    env.Shared.RecStepVars[varId] <- tag
                     IRTIdxTagged (IRTScalar ETInt64, IRefNamed tag)
                 | _ -> IRTScalar ETInt64
             let loopEnv = bindVarSimple varName varId varTy env
@@ -8223,7 +8212,7 @@ and inferForIn (env: TypeEnv) (varName: string) (rangeExpr: Expr) (bodyStmts: St
                         | s -> s
                     match bodyStmt with
                     | StmtSpanned _ ->
-                        failwith "inferForIn: nested StmtSpanned"
+                        Blade.Failure.unreachable "type checker" "inferForIn: a nested StmtSpanned (the parser emits one annotation layer)"
                     | StmtLet binding ->
                         // A synthesized loop body is still a binding scope:
                         // honor annotations and internal literal flexibility
@@ -8361,7 +8350,7 @@ and inferMethodForOperands env arrays : TypeResult<TypedExpr> =
             tZipArrays |> List.map (fun ta -> demandNamedLoopOperand env ta "method_for") |> sequenceResults
             |> Result.bind (fun _ ->
             let arrayTypes = tZipArrays |> List.mapi (fun i ta ->
-                loopOperandArrayType env (fun () -> getArrayType env zipExprs.[i]) ta.Type)
+                loopOperandArrayType env (fun () -> getArrayType env (zipExprs[i])) ta.Type)
             // Shared iteration records. Single-record operands (dense rank-1 or
             // packed symmetric) use the first-record rule unchecked.
             // MULTI-record operands (dense rank >= 2) co-iterate the FULL product
@@ -8446,7 +8435,7 @@ and inferMethodForOperands env arrays : TypeResult<TypedExpr> =
                     ArrayTypes = arrayTypes |> List.map mkArrayLike; KernelType = None
                 }
                 Ok (mkTyped (TExprMethodFor info) loopTy)
-            | _ -> failwith "unreachable"
+            | _ -> Blade.Failure.unreachable "type checker" "method_for over a zip whose resolved kind is not the zip its guard saw"
         // GUARD (the method_for twin of the object_for pack guard): a zip
         // BESIDE other operands. The two single-operand arms above are the
         // supported co-iteration form; here the zip would become one ordinary
@@ -8532,7 +8521,7 @@ and inferMethodForOperands env arrays : TypeResult<TypedExpr> =
         | Ok _ ->
         // Same stale-IRTInfer hazard as the zip arms above.
         let arrayTypes = tArrays |> List.mapi (fun i ta ->
-            loopOperandArrayType env (fun () -> getArrayType env arrays.[i]) ta.Type)
+            loopOperandArrayType env (fun () -> getArrayType env (arrays[i])) ta.Type)
         let sDimsPerArray = computeSDimsPerArray arrayTypes
         let totalSDims = List.sum sDimsPerArray
 
@@ -8610,7 +8599,7 @@ and inferStructConstruction env srcName fields (spread: Expr option) : TypeResul
         | Some (TDIStruct (ident, _, _, _)) -> ident
         | _ -> srcName
     if (lookupTypeDef srcName env).IsNone && env.AmbiguousTypes.ContainsKey srcName then
-        Error (AmbiguousImport ("type", srcName, env.AmbiguousTypes.[srcName]))
+        Error (AmbiguousImport ("type", srcName, env.AmbiguousTypes[srcName]))
     else
     match lookupTypeDef name env with
     | Some (TDIStruct (_, _, declFields, _)) ->
@@ -8733,8 +8722,8 @@ and tryMutualAnnotation (env: TypeEnv) (annot: TypeExpr) : TypeResult<MutualGrou
     let allOccurrences = mutualMemberNamesIn env annot
     if allOccurrences.IsEmpty then Ok None
     else
-        let groupId = env.MutualMembers.[List.head allOccurrences]
-        let group = env.MutualGroups.[groupId]
+        let groupId = env.MutualMembers[List.head allOccurrences]
+        let group = env.MutualGroups[groupId]
         let groupNames = group.Members |> List.map fst
         let describe = groupNames |> String.concat ", "
         match annot with
@@ -8747,7 +8736,7 @@ and tryMutualAnnotation (env: TypeEnv) (annot: TypeExpr) : TypeResult<MutualGrou
                     | _ -> None)
             if directNames.Length <> allOccurrences.Length then
                 Error (MutualDirectElementsOnly describe)
-            elif directNames |> List.exists (fun n -> env.MutualMembers.[n] <> groupId) then
+            elif directNames |> List.exists (fun n -> env.MutualMembers[n] <> groupId) then
                 Error (MutualMixedGroups ())
             elif (directNames |> List.distinct |> List.length) <> directNames.Length then
                 Error (MutualDuplicateMember describe)
@@ -8762,7 +8751,7 @@ and tryMutualAnnotation (env: TypeEnv) (annot: TypeExpr) : TypeResult<MutualGrou
 and renameMutualRefs (mapping: Map<string, string>) (e: Expr) : Expr =
     let r = renameMutualRefs mapping
     match e.Kind with
-    | ExprKind.ExprVar n when mapping.ContainsKey n -> inheritSpan e (ExprVar mapping.[n])
+    | ExprKind.ExprVar n when mapping.ContainsKey n -> inheritSpan e (ExprVar (mapping[n]))
     | ExprKind.ExprVar _ | ExprKind.ExprLit _ -> e
     | ExprKind.ExprField (o, f) -> inheritSpan e (ExprField (r o, f))
     | ExprKind.ExprApp (f, args) -> inheritSpan e (ExprApp (r f, args |> List.map r))
@@ -9084,7 +9073,7 @@ and inferForExpr env source kernelOpt : TypeResult<TypedExpr> =
             | Error e -> Error e
             | Ok _ ->
             let arrayTypes = tArrays |> List.mapi (fun i ta ->
-                loopOperandArrayType env (fun () -> getArrayType env arrays.[i]) ta.Type)
+                loopOperandArrayType env (fun () -> getArrayType env (arrays[i])) ta.Type)
             // Real per-array S-dim counts (see the zip arms: the IRTInfer
             // fallback in buildApplyInfo needs true ranks to compute the
             // kernel slice rank when this loop reaches it via inferApply).

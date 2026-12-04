@@ -262,7 +262,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
     let seedStmts, loopStart =
         match def.SeedArm with
         | Some (seedStep, seedExpr) ->
-            let seeded = Blade.Unfold.substFree (Map.ofList [seedStep, iLit 0L]) seedExpr
+            let seeded = Blade.Unfold.substFree (Map.ofList [(seedStep, iLit 0L)]) seedExpr
             sliceCopyStmts (iLit 0L) $"__seed_{def.Name}" seeded, 1L
         | None -> [], 0L
     // Implicit zero history (formalism 7.5; monadic zero 10.4): a prefix
@@ -342,7 +342,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
                     let rest = args.Tail
                     let needsLo, needsHi = guardsFor idx
                     let isPartial = args.Length <= trailing.Length
-                    let key = sprintf "%A" (args |> List.map (_.Kind))
+                    let key = Blade.StableKey.text (args |> List.map (_.Kind))
                     if not (needsLo || needsHi) then
                         // Provably inside the prefix -- unchanged (full),
                         // or redirected to its ring slot (windowed; the
@@ -406,7 +406,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
             // is left alone.
             | ExprKind.ExprLambda (ps, _, _) when ps |> List.exists (fun p -> p.Name = def.PrefixVar) -> Some x
             | ExprKind.ExprLet (b, body) when isPrefixAlias b ->
-                let sub = Blade.Unfold.substFree (Map.ofList [ aliasName b, synAt (ExprVar def.PrefixVar) ])
+                let sub = Blade.Unfold.substFree (Map.ofList [ (aliasName b, synAt (ExprVar def.PrefixVar)) ])
                 Some (inlinePrefixAliases (sub body))
             | ExprKind.ExprBlock (stmts, fin) ->
                 // Statements bind sequentially: an alias let is dropped
@@ -418,7 +418,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
                     | s :: tail ->
                         match unwrap s with
                         | StmtLet b when isPrefixAlias b ->
-                            let sub = Blade.Unfold.substFree (Map.ofList [ aliasName b, synAt (ExprVar def.PrefixVar) ])
+                            let sub = Blade.Unfold.substFree (Map.ofList [ (aliasName b, synAt (ExprVar def.PrefixVar)) ])
                             (match (sub (synAt (ExprBlock (tail, fin)))).Kind with
                              | ExprKind.ExprBlock (tail', fin') -> go acc tail' fin'
                              | _ -> go acc tail fin)
@@ -430,7 +430,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
     // (partials via hoisted row-view lets, scalars in place).
     let sliceHoisted = rewritePrefixReads (inlinePrefixAliases def.SliceExpr)
     let guardHoisted = def.Guard |> Option.map (inlinePrefixAliases >> rewritePrefixReads)
-    let substBuf = Blade.Unfold.substFree (Map.ofList [def.PrefixVar, bufVar])
+    let substBuf = Blade.Unfold.substFree (Map.ofList [(def.PrefixVar, bufVar)])
     let slice' = substBuf sliceHoisted
     let guard' = guardHoisted |> Option.map substBuf
     let lagStmts =

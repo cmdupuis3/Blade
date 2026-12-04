@@ -58,15 +58,15 @@ let runHybridTests () =
             File.WriteAllText(f, cpp)
             match compileCpp f outDir with
             // Preserve the "Skipped: ..." marker verbatim so callers can tell a
-            // toolchain skip from a genuine compile failure with isSkipError.
+            // toolchain skip from a genuine compile failure by the failure's type (BuildFailure.isSkip).
             // Wrapping it in "compile: ..." destroyed that distinction.
-            | Error e when isSkipError e -> Error e
+            | Error e when Blade.Build.BuildFailure.isSkip e -> Error (Blade.Build.BuildFailure.text e)
             | Error e -> Error ($"compile: {e}")
             | Ok exe ->
                 match runExecutable exe with
                 | Ok (0, out) -> Ok out
                 | Ok (code, out) -> Error ($"exit {code}: {(out.Substring(0, min 200 out.Length))}")
-                | Error e -> Error e
+                | Error e -> Error (Blade.Build.BuildFailure.text e)
 
     // ---------------------------------------------------------------
     // 1. Parse-level order table
@@ -189,9 +189,9 @@ let (u, v) = (method_for(A) <@> lambda(x) where %s -> x * 2.0 + 1.0) <&!> (metho
             // oracle error printed SKIP, which silently DELETED the differential:
             // the whole set of hybrid-vs-serial assertions for this case just
             // stopped running, and the block still reported all-green. The
-            // hybrid side already used isSkipError for exactly this distinction;
+            // hybrid side already used the skip test for exactly this distinction;
             // this applies the same rule to the oracle side.
-            | Error e when isSkipError e ->
+            | Error e when Blade.Tests.Runner.isSkipNote e ->
                 printfn "  SKIP hybrid %s: serial reference unavailable (%s)" label e
             | Error e ->
                 check ($"hybrid {label}: serial reference builds and runs") false e
@@ -215,8 +215,8 @@ let (u, v) = (method_for(A) <@> lambda(x) where %s -> x * 2.0 + 1.0) <&!> (metho
                             File.WriteAllText(f, cpp)
                             (match compileCpp f outDir with
                              | Error e ->
-                                 if isSkipError e then printfn "  SKIP hybrid %s (compile skipped): %s" label e
-                                 else check ($"hybrid {label}: compiles") false e
+                                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP hybrid %s (compile skipped): %s" label (Blade.Build.BuildFailure.text e)
+                                 else check ($"hybrid {label}: compiles") false (Blade.Build.BuildFailure.text e)
                              | Ok exe ->
                                  for ranks in [1; 3] do
                                      for threads in ["1"; "4"] do
@@ -231,7 +231,7 @@ let (u, v) = (method_for(A) <@> lambda(x) where %s -> x * 2.0 + 1.0) <&!> (metho
                                              | Ok (code, out) ->
                                                  check ($"hybrid {label}: -n {ranks} × OMP {threads} runs") false
                                                      ($"exit {code}: {(out.Substring(0, min 160 out.Length))}")
-                                             | Error e -> check ($"hybrid {label}: -n {ranks} × OMP {threads} runs") false e
+                                             | Error e -> check ($"hybrid {label}: -n {ranks} × OMP {threads} runs") false (Blade.Build.BuildFailure.text e)
                                           finally
                                              Environment.SetEnvironmentVariable("OMP_NUM_THREADS", prior)))
                     finally
@@ -319,7 +319,7 @@ let m2 = method_for(A, A) <@> lambda(x, y) where comm(x, y), %s -> x * y |> comp
          // Toolchain absence is already ruled out by the gates above, so a
          // failing oracle here is a real failure, not a skip. (It used to print
          // SKIP, which deleted every mpi+cuda assertion below it.)
-         | Error e when isSkipError e -> printfn "  SKIP mpi+cuda: serial reference unavailable (%s)" e
+         | Error e when Blade.Tests.Runner.isSkipNote e -> printfn "  SKIP mpi+cuda: serial reference unavailable (%s)" e
          | Error e -> check "mpi+cuda: serial reference builds and runs" false e
          | Ok refOut when String.IsNullOrWhiteSpace (normalize refOut) ->
              check "mpi+cuda: serial reference produced output" false
@@ -351,8 +351,8 @@ let m2 = method_for(A, A) <@> lambda(x, y) where comm(x, y), %s -> x * y |> comp
                              File.WriteAllText(cuFile, cu)
                              (match compileCudaMpiHybrid cuFile cppFile outDir with
                               | Error e ->
-                                  if isSkipError e then printfn "  SKIP mpi+cuda (compile skipped): %s" e
-                                  else check "mpi+cuda: hybrid build (nvcc DLL + g++ host)" false e
+                                  if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP mpi+cuda (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                                  else check "mpi+cuda: hybrid build (nvcc DLL + g++ host)" false (Blade.Build.BuildFailure.text e)
                               | Ok exe ->
                                   check "mpi+cuda: hybrid build (nvcc DLL + g++ host)" true ""
                                   for ranks in [1; 3] do
@@ -364,7 +364,7 @@ let m2 = method_for(A, A) <@> lambda(x, y) where comm(x, y), %s -> x * y |> comp
                                        | Ok (code, out) ->
                                            check ($"mpi+cuda: -n {ranks} runs") false
                                                ($"exit {code}: {(out.Substring(0, min 200 out.Length))}")
-                                       | Error e -> check ($"mpi+cuda: -n {ranks} runs") false e)
+                                       | Error e -> check ($"mpi+cuda: -n {ranks} runs") false (Blade.Build.BuildFailure.text e))
                                   // ONE FAILURE EXIT ACROSS THE DLL
                                   // (blade_dll_panic.hpp): with no visible
                                   // device every CUDA call in the kernels DLL
@@ -392,7 +392,7 @@ let m2 = method_for(A, A) <@> lambda(x, y) where comm(x, y), %s -> x * y |> comp
                                               (File.Exists recPath
                                                && (File.ReadAllText recPath).Contains "\"status\":{\"ok\":false,\"code\":\"BL8005\"")
                                               (if File.Exists recPath then File.ReadAllText recPath else $"no file at {recPath}")
-                                      | Error e -> check "mpi+cuda: no-device run" false e
+                                      | Error e -> check "mpi+cuda: no-device run" false (Blade.Build.BuildFailure.text e)
                                   finally
                                       for (k, p) in priors do Environment.SetEnvironmentVariable(k, p))
                  finally

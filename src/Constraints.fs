@@ -72,14 +72,14 @@ let paramProvenanceToken (funcName: string) (paramName: string) : string =
 // (`registerAdBody`), idempotently, before any declaration is checked.
 let adBodyConjunct = "__ad_body"
 
-let private adBodyDepth = System.Threading.AsyncLocal<int ref>()
+let private adBodyDepth = System.Threading.AsyncLocal<int ref | null>()
 let private adBodyCell () : int ref =
-    let v = adBodyDepth.Value
-    if isNull (box v) then
+    match adBodyDepth.Value with
+    | null ->
         let fresh = ref 0
         adBodyDepth.Value <- fresh
         fresh
-    else v
+    | v -> v
 
 /// Is the checker currently inside a synthesized derivative's body?
 let inAdBody () : bool = (adBodyCell ()).Value > 0

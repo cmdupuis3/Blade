@@ -105,13 +105,13 @@ let private compileAndRun (dir: string) (stem: string) (cpp: string) : Result<in
     let file = Path.Combine(dir, stem + ext)
     File.WriteAllText(file, cpp)
     match compileForBackendSource (Some cpp) capabilities.Value req file dir with
-    | Error e -> Error e
+    | Error e -> Error (Blade.Build.BuildFailure.text e)
     | Ok exe ->
         if req = RequiresCuda && not capabilities.Value.HasGpu then Error "Skipped: no GPU"
         else
             match runExecutable exe with
             | Ok (code, out) -> Ok (code, Blade.Tests.InterpDiff.normalize out)
-            | Error e -> Error e
+            | Error e -> Error (Blade.Build.BuildFailure.text e)
 
 /// `Ref` names the reference side: "OFF" (every gate off) or a KNOB-OFF
 /// MIRROR (`Optimize.optimizerGateMirrors`: the defaults with one gate at
@@ -259,11 +259,11 @@ let runOptDiffTestsWith (licensed: bool) (categories: string list) (includeMulti
                     let firstDiff =
                         Seq.zip la lb |> Seq.tryFindIndex (fun (x, y) -> x <> y)
                         |> Option.defaultValue (min la.Length lb.Length)
-                    let at (ls: string[]) = if firstDiff < ls.Length then ls.[firstDiff] else "<end of output>"
+                    let at (ls: string[]) = if firstDiff < ls.Length then ls[firstDiff] else "<end of output>"
                     printfn "    ON : %s" (at la)
                     printfn "    %s: %s" p.Ref (at lb)
-                | Error e, _ when isSkipError e -> skip p.Name e
-                | _, Error e when isSkipError e -> skip p.Name e
+                | Error e, _ when Blade.Tests.Runner.isSkipNote e -> skip p.Name e
+                | _, Error e when Blade.Tests.Runner.isSkipNote e -> skip p.Name e
                 | Error ea, Error _ when p.On.Contains "#error" && p.Off.Contains "#error" ->
                     // both refused by a codegen `#error` guard (a codegen-
                     // stage probe): the lanes agree on the refusal

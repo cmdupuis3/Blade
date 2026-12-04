@@ -56,16 +56,16 @@ let runCartesianBridgeTests () : BlockResult =
     for i in 0 .. 8 do
         for j in 0 .. 8 do
             let expect = if i = j then 1.0 else 0.0
-            if not (close (dot b9.[i] b9.[j]) expect) then orthoOk <- false
+            if not (close (dot (b9[i]) (b9[j])) expect) then orthoOk <- false
     check "bridge9 rows orthonormal (B B^T = I)" orthoOk ""
 
     // ---- exact closed forms ---------------------------------------------
     check "trace row = 1/sqrt(3) on the diagonal"
-          (close b9.[0].[0] (1.0 / sqrt 3.0) && close b9.[0].[4] (1.0 / sqrt 3.0) && close b9.[0].[8] (1.0 / sqrt 3.0)) ""
+          (close (b9[0][0]) (1.0 / sqrt 3.0) && close (b9[0][4]) (1.0 / sqrt 3.0) && close (b9[0][8]) (1.0 / sqrt 3.0)) ""
     check "vorticity a_x row = (g21 - g12)/sqrt(2) at slot 3 (Y1 order y,z,x)"
-          (close b9.[3].[7] (1.0 / sqrt 2.0) && close b9.[3].[5] (-1.0 / sqrt 2.0)) ""
+          (close (b9[3][7]) (1.0 / sqrt 2.0) && close (b9[3][5]) (-1.0 / sqrt 2.0)) ""
     check "3z^2-r^2 row = (-1,-1,2)/sqrt(6) on the diagonal"
-          (close b9.[6].[0] (-1.0 / sqrt 6.0) && close b9.[6].[4] (-1.0 / sqrt 6.0) && close b9.[6].[8] (2.0 / sqrt 6.0)) ""
+          (close (b9[6][0]) (-1.0 / sqrt 6.0) && close (b9[6][4]) (-1.0 / sqrt 6.0) && close (b9[6][8]) (2.0 / sqrt 6.0)) ""
 
     // ---- packed/dense consistency: symToIrr row k = the matching bridge9
     // row with off-diagonal packed entries DOUBLED (Frobenius weighting) ---
@@ -74,11 +74,11 @@ let runCartesianBridgeTests () : BlockResult =
     let packIdx = CB.packPairs |> List.toArray
     let mutable packOk = true
     for k in 0 .. 5 do
-        let br = b9.[b9RowFor.[k]]
+        let br = b9[b9RowFor[k]]
         for c in 0 .. 5 do
-            let (i, j) = packIdx.[c]
-            let expect = if i = j then br.[3 * i + j] else 2.0 * br.[3 * i + j]
-            if not (close s2i.[k].[c] expect) then packOk <- false
+            let (i, j) = packIdx[c]
+            let expect = if i = j then br[3 * i + j] else 2.0 * br[3 * i + j]
+            if not (close (s2i[k][c]) expect) then packOk <- false
     check "symToIrr = bridge9 restricted to Sym with doubled off-diagonals" packOk ""
 
     // ---- irrToSym is the exact inverse -----------------------------------
@@ -87,7 +87,7 @@ let runCartesianBridgeTests () : BlockResult =
         for j in 0 .. 5 do
             let mutable acc = 0.0
             for k in 0 .. 5 do
-                acc <- acc + i2s.[i].[k] * s2i.[k].[j]
+                acc <- acc + i2s[i][k] * s2i[k][j]
             if not (close acc (if i = j then 1.0 else 0.0)) then invOk <- false
     check "irrToSym . symToIrr = identity" invOk ""
 
@@ -96,11 +96,11 @@ let runCartesianBridgeTests () : BlockResult =
     // ml/ SphericalHarmonics tests): harmonic row = sqrt(15/8pi) * ours.
     let schur = sqrt (15.0 / (8.0 * System.Math.PI))
     check "xy row * sqrt(15/8pi) = 1.0925484305920792 (the y_to xy constant)"
-          (close (s2i.[1].[1] * schur) 1.0925484305920792) ""
+          (close (s2i[1][1] * schur) 1.0925484305920792) ""
     check "z2 row * sqrt(15/8pi) = 2 * 0.31539156525252005 (the y_to z2 constant)"
-          (close (s2i.[3].[5] * schur) (2.0 * 0.31539156525252005)) ""
+          (close (s2i[3][5] * schur) (2.0 * 0.31539156525252005)) ""
     check "x2y2 row * sqrt(15/8pi) = 0.5462742152960396 (the y_to x2y2 constant)"
-          (close (s2i.[5].[0] * schur) 0.5462742152960396) ""
+          (close (s2i[5][0] * schur) 0.5462742152960396) ""
 
     printFooter "Cartesian Bridge" [ $"{passed} passed"; $"{failed} failed" ]
     { Block = "Cartesian Bridge"; Passed = passed; Failed = failed; Skipped = 0; FailedNames = failedNames }

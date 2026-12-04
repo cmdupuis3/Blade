@@ -157,7 +157,7 @@ module StoredAliasIdentity =
           Root: string
           RootId: IRId
           Verdict: Result<string list, string> }
-    let private cell = new System.Threading.AsyncLocal<System.Collections.Generic.List<Entry>>()
+    let private cell = new System.Threading.AsyncLocal<System.Collections.Generic.List<Entry> | null>()
     let reset () = cell.Value <- System.Collections.Generic.List<Entry>()
     let record (e: Entry) =
         match cell.Value with
@@ -479,12 +479,12 @@ let (|HaloWinTag|_|) (tag: string) : (bool * string * int list) voption =
     if not (tag.StartsWith haloWinTagPrefix) then ValueNone
     else
         match tag.Split '|' with
-        | [| _; marked; csv |] when marked.Length >= 2 && (marked.[0] = 'd' || marked.[0] = 'c') && marked.[1] = ':' ->
+        | [| _; marked; csv |] when marked.Length >= 2 && (marked[0] = 'd' || marked[0] = 'c') && marked[1] = ':' ->
             let offs =
                 csv.Split ',' |> Array.toList
                 |> List.map (fun s -> match System.Int32.TryParse s with true, v -> Some v | _ -> None)
             if List.forall Option.isSome offs && not offs.IsEmpty then
-                ValueSome (marked.[0] = 'c', marked.Substring 2, List.map Option.get offs)
+                ValueSome (marked[0] = 'c', marked.Substring 2, List.map Option.get offs)
             else ValueNone
         | _ -> ValueNone
 
@@ -561,8 +561,8 @@ module SegmentTable =
     type Runs =
         | UniformRuns of extent: int64 * edge: int64
         | ExplicitRuns of offsets: int64 list
-    let private table = new AsyncLocal<Map<string, Runs>>()
-    let private entries () = match box table.Value with null -> Map.empty | _ -> table.Value
+    let private table = new AsyncLocal<Map<string, Runs> | null>()
+    let private entries () = match table.Value with null -> Map.empty | v -> v
     let record (alias: string) (offsets: int64 list) = table.Value <- Map.add alias (ExplicitRuns offsets) (entries ())
     let recordUniform (alias: string) (extent: int64) (edge: int64) =
         table.Value <- Map.add alias (UniformRuns (extent, edge)) (entries ())
@@ -607,7 +607,7 @@ module TypeOrigins =
         | Some m when m <> "" && not (source.StartsWith "__") -> m + "." + source
         | _ -> source
     let record (identity: string) (moduleName: string) (source: string) =
-        if identity <> source then table.[identity] <- (moduleName, source)
+        if identity <> source then table[identity] <- (moduleName, source)
     let tryFind (identity: string) : (string * string) option =
         match table.TryGetValue identity with
         | true, v -> Some v
@@ -646,38 +646,6 @@ type PrivateSpoolPolicy = {
     BlockCells: uint64
     ResidentBytes: uint64
 }
-
-/// SCRATCH REUSE ACROSS BARRIERS (plan-fortran-killer-2 section 4, gate 2):
-/// the plan `Blade.Optimize.planPoolReuse` computes per function body and
-/// codegen consumes. A let whose fresh dense pool has the same element type
-/// and literal extents as an earlier, DEAD, unaliased pool in the same body
-/// takes that pool instead of allocating -- `Donors` maps the reuser's let id
-/// to the ROOT let whose `allocate<>` it inherits; `ReturnDonors` does the
-/// same for a body's return position, keyed by the callable's id;
-/// `CurrentReturnDonor` is the one for the body codegen is emitting.
-/// Codegen applies the plan by rewriting the reuser's emitted declaration
-/// (`CodeGenLoopNest.rewritePoolAlias`) and sparing the right scope free.
-/// AsyncLocal like SegmentTable; reset once per program, in
-/// `lowerTypedProgram`, because let ids restart per compile.
-module PoolReuseTable =
-    open System.Threading
-    type State =
-        { Donors: Map<IRId, IRId>
-          ReturnDonors: Map<IRId, IRId>
-          CurrentReturnDonor: IRId option }
-    let private empty =
-        { Donors = Map.empty; ReturnDonors = Map.empty; CurrentReturnDonor = None }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> empty | _ -> cell.Value
-    let reset () = cell.Value <- empty
-    let record (reuser: IRId) (donor: IRId) = cell.Value <- { get () with Donors = Map.add reuser donor (get ()).Donors }
-    let tryDonor (reuser: IRId) : IRId option = Map.tryFind reuser (get ()).Donors
-    let donors () : Map<IRId, IRId> = (get ()).Donors
-    let recordReturn (func: IRId) (donor: IRId) = cell.Value <- { get () with ReturnDonors = Map.add func donor (get ()).ReturnDonors }
-    let tryReturnDonor (func: IRId) : IRId option = Map.tryFind func (get ()).ReturnDonors
-    let returnDonors () : Map<IRId, IRId> = (get ()).ReturnDonors
-    let setCurrentReturnDonor (d: IRId option) = cell.Value <- { get () with CurrentReturnDonor = d }
-    let currentReturnDonor () : IRId option = (get ()).CurrentReturnDonor
 
 /// The center's first valid ordinal for a halo slot (a projection of the
 /// record; kept for its call sites).
@@ -1540,7 +1508,7 @@ type DomainPlan = {
 }
 
 let domainAffineValue (f: DomainAffine) (prefix: int64[]) : int64 =
-    f.Coefs |> List.fold (fun acc (j, a) -> acc + a * prefix.[j]) f.Const
+    f.Coefs |> List.fold (fun acc (j, a) -> acc + a * prefix[j]) f.Const
 
 let domainLower (b: DomainBound) (prefix: int64[]) : int64 =
     b |> List.map (fun f -> domainAffineValue f prefix) |> List.fold max System.Int64.MinValue
@@ -1557,11 +1525,11 @@ let enumerateDomain (plan: DomainPlan) : int64[] list =
     let rec go (k: int) =
         if k = r then out.Add (Array.copy prefix)
         else
-            let lo = domainLower levels.[k].Lo prefix
-            let hi = domainUpper levels.[k].Hi prefix
+            let lo = domainLower (levels[k].Lo) prefix
+            let hi = domainUpper (levels[k].Hi) prefix
             let mutable v = lo
             while v <= hi do
-                prefix.[k] <- v
+                prefix[k] <- v
                 go (k + 1)
                 v <- v + 1L
     if r > 0 then go 0
@@ -1576,14 +1544,14 @@ let domainCardOf (levels: DomainLevel list) : int64 =
     else
     let prefix = Array.zeroCreate<int64> r
     let rec go (k: int) : int64 =
-        let lo = domainLower levels.[k].Lo prefix
-        let hi = domainUpper levels.[k].Hi prefix
+        let lo = domainLower (levels[k].Lo) prefix
+        let hi = domainUpper (levels[k].Hi) prefix
         if k = r - 1 then (if hi < lo then 0L else hi - lo + 1L)
         else
             let mutable total = 0L
             let mutable v = lo
             while v <= hi do
-                prefix.[k] <- v
+                prefix[k] <- v
                 total <- total + go (k + 1)
                 v <- v + 1L
             total
@@ -1745,7 +1713,7 @@ module LiteralDefaults =
 /// Per flow (AsyncLocal, the house pattern): a host checking two programs at
 /// once keeps two tables. An unpublished flow answers no positions.
 module MutParamTable =
-    let private slot = System.Threading.AsyncLocal<System.Collections.Generic.Dictionary<IRId, int list>>()
+    let private slot = System.Threading.AsyncLocal<System.Collections.Generic.Dictionary<IRId, int list> | null>()
     let publish (d: System.Collections.Generic.Dictionary<IRId, int list>) : unit =
         slot.Value <- System.Collections.Generic.Dictionary<IRId, int list>(d)
     let positions (id: IRId) : int list =

@@ -8,6 +8,7 @@ open Blade.IR
 open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
+open Blade.OptimizePlans
 open Blade.OptimizeStorage
 
 // --- Hash equijoin (round 3 W3-2, item T2; rule `hash-join v1`) -------------
@@ -66,51 +67,11 @@ open Blade.OptimizeStorage
 // equijoin is not built in this lane (v1.1)`. The interpreter runs the
 // as-written six-pass tree: the independent oracle of `blade test interp`.
 
-/// How the right keys are bucketed (the plan's statement; the run-time
-/// chooser in blade_member.h decides the actual form from (M, lo, hi)).
-type EquiJoinKeyRegime =
-    /// The right key's element type is a positional index type `Idx<K>`
-    /// (static K <= 2^20): the counting sort over the keys' [lo, hi] is
-    /// forced (span <= K for every well-typed cell; a cell outside [0, K)
-    /// still buckets correctly -- the span is measured, never assumed).
-    | JoinPositional of k: int64
-    /// Plain Int64 keys: the counting sort when the span is within
-    /// max(4 M, 4096) cells (and 2^26), else the open-addressing hash.
-    | JoinDynamic
-
-type EquiJoinPlan = {
-    CompoundId: IRId
-    CompoundName: string
-    /// The four stored sources as IR references: keys (a0, b0) and payloads
-    /// (a1, b1); "left" is the mask's FIRST outer-product operand (the major
-    /// axis of J's lex order), "right" its second.
-    LeftKey: IRExpr
-    RightKey: IRExpr
-    LeftPay: IRExpr
-    RightPay: IRExpr
-    LeftKeyName: string
-    RightKeyName: string
-    /// pk, the payload kernel (a callable reference), applied as pk(a1[i], b1[j]).
-    PayloadKernel: IRExpr
-    KeyRegime: EquiJoinKeyRegime
-    /// A CONJUNCTIVE key kernel (round 4 wave 4 D3, ST15: `l == r && q(l, r)`,
-    /// any conjunct order, every residual conjunct a pure total scalar of the
-    /// two key cells): the key kernel itself, re-evaluated on each MATCHED pair
-    /// (where its equality conjunct holds) in the counting pass and the probe;
-    /// None = the plain `l == r`.
-    Residual: IRExpr option
-    /// The C++ emission placed it (set by genEquiJoinBinding).
-    EmittedCpp: bool ref
-}
-
-/// AsyncLocal like CompactionTable; reset once per program in
-/// `lowerTypedProgram`, because let ids restart per compile.
+/// A table of the compilation's `OptimizerPlans` (OptimizePlans.fs; let ids
+/// restart per compile).
 module EquiJoinTable =
-    open System.Threading
-    let private cell = new AsyncLocal<Map<IRId, EquiJoinPlan>>()
-    let private get () = match box cell.Value with null -> Map.empty | _ -> cell.Value
-    let reset () = cell.Value <- Map.empty
-    let record (p: EquiJoinPlan) = cell.Value <- Map.add p.CompoundId p (get ())
+    let private get () = (plans ()).EquiJoin
+    let record (p: EquiJoinPlan) = updatePlans (fun q -> { q with EquiJoin = Map.add p.CompoundId p (get ()) })
     let tryCompound (id: IRId) : EquiJoinPlan option = Map.tryFind id (get ())
     let all () : EquiJoinPlan list = get () |> Map.toList |> List.map snd
 
@@ -160,6 +121,7 @@ let private nodeName (e: IRExpr) = (Microsoft.FSharp.Reflection.FSharpValue.GetU
 // `|> compute` the user wrote or the trivial `let t = apply; t` a lift
 // may wrap it in. Anything else (a lifted statement ahead of the apply,
 // a zip, a reynolds kernel, a rank-raising kernel) is not the shape.
+// WALKER: spine -- an outer product through \|> compute / a trivial let t = apply; t; default None, safe because ejDenseShape / ejMaskShape then return Error and the equi-join plan declines
 let rec private peelApply (e: IRExpr) : ApplyInfo option =
     match e with
     | IRCompute inner -> peelApply inner
@@ -179,14 +141,14 @@ let private outerOperands (info: ApplyInfo) : Result<IRExpr * IRExpr, string> =
         return! ejTwoNamedOperands info.Arrays }
 let private ejNameOfVar (arr: IRBinding[]) (e: IRExpr) =
     match e with
-    | IRVar (id, _) -> (match ejIndexOf arr id with Some i -> arr.[i].Name | None -> $"v{id}")
+    | IRVar (id, _) -> (match ejIndexOf arr id with Some i -> arr[i].Name | None -> $"v{id}")
     | _ -> "?"
 let private ejAxisOf (arr: IRBinding[]) (e: IRExpr) : IRIndexType option =
     match e with
     | IRVar (id, _) ->
         match ejIndexOf arr id with
         | Some i ->
-            (match stripUnits arr.[i].Type with
+            (match stripUnits (arr[i].Type) with
              | ArrayElem a when not a.IsVirtual ->
                 (match a.IndexTypes with
                  | [ ix ] when ix.IxKind = IxKPlain && ix.Rank = 1 && ix.Symmetry = SymNone -> Some ix
@@ -202,7 +164,7 @@ let private ejElemOfVar (arr: IRBinding[]) (e: IRExpr) : IRType option =
     match e with
     | IRVar (id, _) ->
         (match ejIndexOf arr id with
-         | Some i -> (match stripUnits arr.[i].Type with ArrayElem a -> Some (stripUnits a.ElemType) | _ -> None)
+         | Some i -> (match stripUnits (arr[i].Type) with ArrayElem a -> Some (stripUnits a.ElemType) | _ -> None)
          | None -> None)
     | _ -> None
 // A positional index tag's static extent, through aliases; None for an
@@ -282,6 +244,7 @@ let private ejKeyKernel (funcs: Map<IRId, IRCallable>) (facts: IRExpr -> CseFact
                 match e with
                 | IRBinOp (_, IREq, x, y, _) -> (isParamRef p0 x && isParamRef p1 y) || (isParamRef p1 x && isParamRef p0 y)
                 | _ -> false
+            // WALKER: spine -- splits an && tree; default [e] = "one conjunct", safe because ejKeyKernel then requires one conjunct to be the key equality and the whole body to pass totalScalarOver
             let rec conjuncts (e: IRExpr) =
                 match e with
                 | IRBinOp (_, IRAnd, a, b, _) -> conjuncts a @ conjuncts b
@@ -341,13 +304,13 @@ let private ejSources (modul: IRModule) (arr: IRBinding[]) (storedProof: IRBindi
             | IRVar (sid, _) ->
                 (match ejIndexOf arr sid with
                  | None -> Some $"the source `{ejNameOfVar arr s}` is not a top-level binding the write analysis can see"
-                 | Some si when si >= ji -> Some $"the source `{arr.[si].Name}` is bound after `{jName}`"
+                 | Some si when si >= ji -> Some $"the source `{arr[si].Name}` is bound after `{jName}`"
                  | Some si ->
-                    match storedProof arr.[si] with
-                    | Error why -> Some $"the source `{arr.[si].Name}` is not proved stored: {why}"
+                    match storedProof (arr[si]) with
+                    | Error why -> Some $"the source `{arr[si].Name}` is not proved stored: {why}"
                     | Ok (_, chain) ->
                         match chain |> List.tryFind (fun c -> ejAssignedAnywhere modul arr c.Id) with
-                        | Some c -> Some $"the source `{c.Name}` (an alias chain of `{arr.[si].Name}`) is assigned in the program"
+                        | Some c -> Some $"the source `{c.Name}` (an alias chain of `{arr[si].Name}`) is assigned in the program"
                         | None -> None)
             | _ -> Some "a source is not a named binding")
     match sourceWhy with
@@ -366,7 +329,7 @@ let private ejProducerParty (modul: IRModule) (arr: IRBinding[]) (storedProof: I
             match s with
             | IRVar (sid, _) ->
                 (match ejIndexOf arr sid with
-                 | Some i -> (match storedProof arr.[i] with Ok (_, ch) -> ch | Error _ -> [ arr.[i] ])
+                 | Some i -> (match storedProof (arr[i]) with Ok (_, ch) -> ch | Error _ -> [ arr[i] ])
                  | None -> [])
             | _ -> [])
         |> List.distinctBy _.Id
@@ -494,7 +457,7 @@ let planEquiJoin (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul
                 note "the compound index type of `compound(J, mask(J, p))` (its own index, built from the bits at its site)"
                 scan host where p
             | IRVar (v, _) when derivedMasks.ContainsKey v ->
-                req $"a use of the mask `{derivedMasks.[v]}` over `{jName}` the census does not certify (it shares J's index), in {where}"
+                req $"a use of the mask `{derivedMasks[v]}` over `{jName}` the census does not certify (it shares J's index), in {where}"
             | IRIndex (a, _, _) when isJ a -> req $"a keyed read of `{jName}` in {where}"
             | IRApp (_, args, _) when List.exists isJ args -> req $"`{jName}` passed as a call argument in {where}"
             | IRTuple es when List.exists isJ es -> req $"`{jName}` stored in a tuple in {where}"
@@ -549,7 +512,7 @@ let planEquiJoin (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul
             | RootType (where, ty) -> scanType where ty
             | RootSourceRef (where, id) ->
                 if id = jId then req $"{where} of `{jName}`"
-                elif derivedMasks.ContainsKey id then req $"{where} of the mask `{derivedMasks.[id]}` over `{jName}`"
+                elif derivedMasks.ContainsKey id then req $"{where} of the mask `{derivedMasks[id]}` over `{jName}`"
             | RootNameRef (where, nm) ->
                 if nm = jName then req $"{where} `{jName}`"
                 elif derivedMasks |> Map.exists (fun _ n -> n = nm) then req $"{where} `{nm}` (a mask over `{jName}`)"
@@ -564,7 +527,7 @@ let planEquiJoin (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul
             note "printing (the C++ print pass reads `size()` cells of the compact buffer)"
             Ok (List.ofSeq uses, List.ofSeq folds)
     let admit (ji: int) (dense: IRExpr) (mask: IRExpr) : Result<EquiJoinPlan * string list, string> =
-        let jb = arr.[ji]
+        let jb = arr[ji]
         let jName = jb.Name
         admission {
             // ---- the shape (both computed, then tested: the dense operand first) ----
@@ -628,6 +591,7 @@ let planEquiJoin (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul
             let formLine =
                 // (wrapping Int64 arithmetic, as membership hoisting's literal
                 // reader: `-9223372036854775807 - 1` is Int64's minimum)
+                // WALKER: evaluator -- wrapping Int64 literal arithmetic of a right key; default None = "not a literal", safe because literalKeys then gives no form and the evidence says the form is chosen at run time
                 let rec lit (e: IRExpr) =
                     match e with
                     | IRLit (IRLitInt n) -> Some n
@@ -641,7 +605,7 @@ let planEquiJoin (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul
                     | IRVar (sid, _) ->
                         (match indexOf sid with
                          | Some si ->
-                            (match storedProof arr.[si] with
+                            (match storedProof (arr[si]) with
                              | Ok (_, chain) ->
                                 (match (List.last chain).Value with
                                  | IRArrayLit (elems, _) ->
@@ -688,7 +652,7 @@ let planEquiJoin (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul
         match indexOf jId with
         | None -> ()
         | Some ji ->
-        let jb = arr.[ji]
+        let jb = arr[ji]
         let lead =
             match stripUnits jb.Type with
             | ArrayElem at ->

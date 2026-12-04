@@ -464,7 +464,7 @@ let rec bindShape (sc: Scope) (pat: Pattern) (shape: Shaped) : Scope =
 let shadowPattern (sc: Scope) (pat: Pattern) (why: string) : Scope = bindShape sc pat (Error why)
 
 let rec shapeOf (env: Env) (scope: Scope) (e: Expr) : Shaped =
-    let key = struct (box e, box scope)
+    let key = struct (Blade.Nullness.boxed e, Blade.Nullness.boxed scope)
     match env.Memo.TryGetValue key with
     | true, s -> s
     | _ ->
@@ -798,7 +798,7 @@ let newGenState (prefix: string) : GenState =
 
 /// The generated-function cache key of op over parts: injective on the values the elaborators key on
 /// (Blade.StableKey.text, which replaced a percent-A print).
-let fingerprint (op: string) (parts: obj) : string = op + "|" + Blade.StableKey.text parts
+let fingerprint (op: string) (parts: objnull) : string = op + "|" + Blade.StableKey.text parts
 
 /// The generated routine for `key`, made on first use; `op` names it in messages ("the result of the nested `op` call").
 let ensure (st: GenState) (key: string) (op: string) (make: string -> Result<FunctionDecl, string>) : Result<string, string> =

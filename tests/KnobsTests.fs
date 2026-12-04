@@ -43,8 +43,8 @@ open Blade.Tests.TestHarness
 // Formatting: the SAME text as the recorder script that produced the tables.
 // ---------------------------------------------------------------------------
 
-let private fmtStr (s: string) =
-    if isNull s then "null" else "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\""
+let private fmtStr (s: string | null) =
+    match s with null -> "null" | s -> "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\""
 let private fmtOpt (o: string option) = match o with None -> "None" | Some s -> "Some " + fmtStr s
 let private fmtBool (b: bool) = if b then "true" else "false"
 let private fmtSwitch (s: Toolchain.Switch) =
@@ -80,7 +80,7 @@ let private withRow (env: (string * string option) list) (file: (string * string
         File.WriteAllText(tcFile, "{" + body + "}")
     | None -> ()
     Environment.SetEnvironmentVariable(Knobs.toolchainFile.Name, tcFile)
-    for (k, v) in env do Environment.SetEnvironmentVariable(k, (match v with Some s -> s | None -> null))
+    for (k, v) in env do Environment.SetEnvironmentVariable(k, (Option.toObj v))
     Toolchain.refresh ()
     try
         try f () with e -> "THROWS " + e.GetType().Name
@@ -976,19 +976,19 @@ let private k16bFlags = BindingFlags.Public ||| BindingFlags.NonPublic ||| Bindi
 
 /// A result as record.fsx prints it: F# unions, records, tuples, options, sets
 /// and lists by their structure, strings quoted.
-let rec private k16bShow (ty: Type) (o: obj) : string =
+let rec private k16bShow (ty: Type) (o: objnull) : string =
     if ty = typeof<unit> then "()"
-    elif ty = typeof<string> then fmtStr (o :?> string)
+    elif ty = typeof<string> then fmtStr (unbox<string | null> o)
     elif ty = typeof<bool> then fmtBool (o :?> bool)
     elif ty.IsPrimitive then string o
     elif ty.IsGenericType && ty.GetGenericTypeDefinition() = typedefof<Set<int>> then
         let ety = ty.GetGenericArguments()[0]
-        "set[" + (o :?> Collections.IEnumerable |> Seq.cast<obj> |> Seq.map (k16bShow ety) |> String.concat "; ") + "]"
+        "set[" + (unbox<Collections.IEnumerable> o |> Seq.cast<objnull> |> Seq.map (k16bShow ety) |> String.concat "; ") + "]"
     elif ty.IsGenericType && ty.GetGenericTypeDefinition() = typedefof<int list> then
         let ety = ty.GetGenericArguments()[0]
-        "[" + (o :?> Collections.IEnumerable |> Seq.cast<obj> |> Seq.map (k16bShow ety) |> String.concat "; ") + "]"
+        "[" + (unbox<Collections.IEnumerable> o |> Seq.cast<objnull> |> Seq.map (k16bShow ety) |> String.concat "; ") + "]"
     elif FSharpType.IsTuple ty then
-        "(" + (Array.map2 k16bShow (FSharpType.GetTupleElements ty) (FSharpValue.GetTupleFields o) |> String.concat ", ") + ")"
+        match o with null -> "null" | o -> "(" + (Array.map2 k16bShow (FSharpType.GetTupleElements ty) (FSharpValue.GetTupleFields o) |> String.concat ", ") + ")"
     elif FSharpType.IsUnion(ty, true) then
         let case, fields = FSharpValue.GetUnionFields(o, ty, true)
         if fields.Length = 0 then case.Name
@@ -1022,12 +1022,15 @@ let private k16bRun (r: K16bReader) : string =
     try
         match r with
         | K16bFn (t, m, args) ->
-            let mi = typeof<Knobs.Knob>.Assembly.GetType(t, true).GetMethod(m, k16bFlags)
-            if isNull mi then $"NO METHOD {t}.{m}"
-            else k16bShow mi.ReturnType (mi.Invoke(null, args |> List.map box |> Array.ofList))
+            match typeof<Knobs.Knob>.Assembly.GetType(t, true) with
+            | null -> $"NO METHOD {t}.{m}"
+            | ty ->
+            match ty.GetMethod(m, k16bFlags) with
+            | null -> $"NO METHOD {t}.{m}"
+            | mi -> k16bShow mi.ReturnType (mi.Invoke((null: objnull), args |> List.map box |> Array.ofList))
         | K16bInline n -> k16bInlineNew n
     with
-    | :? TargetInvocationException as e -> "THROWS " + e.InnerException.GetType().Name
+    | :? TargetInvocationException as e -> "THROWS " + (match e.InnerException with null -> e.GetType().Name | i -> i.GetType().Name)
     | e -> "THROWS " + e.GetType().Name
 
 /// Run the K16b tables: every registered knob cleared and no toolchain file for
@@ -1186,8 +1189,8 @@ let private notesTableNames (notes: string) : string list =
         |> Array.takeWhile (fun l -> not (l.StartsWith "## "))
         |> Array.filter (fun l -> l.StartsWith "| `")
         |> Array.collect (fun l ->
-            let first = l.Split([| " | " |], StringSplitOptions.None).[0]
-            [| for m in Regex.Matches(first, "`([A-Z][A-Z0-9_]+)`") -> m.Groups.[1].Value |])
+            let first = l.Split([| " | " |], StringSplitOptions.None)[0]
+            [| for m in Regex.Matches(first, "`([A-Z][A-Z0-9_]+)`") -> m.Groups[1].Value |])
         |> Array.distinct
         |> Array.toList
 
@@ -1233,7 +1236,7 @@ let private runChecks (blockName: string) (stateful: bool) (suiteCleared: string
     match root with
     | Some r when List.contains "--write" args ->
         let path = Path.Combine(r, "docs", "reference", "knobs.md")
-        Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
+        Blade.Nullness.directoryOf path |> Option.iter (Directory.CreateDirectory >> ignore)
         File.WriteAllText(path, renderReference (), System.Text.UTF8Encoding(false))
         printfn "  wrote %s" path
     | _ -> ()

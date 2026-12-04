@@ -8,6 +8,7 @@ open Blade.IR
 open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
+open Blade.OptimizePlans
 open Blade.OptimizeStorage
 
 // --- The row-owned pull scatter's five-party audit (round 3, D-P3) ---------
@@ -40,25 +41,20 @@ open Blade.OptimizeStorage
 // between it and the fold is intervening. Recorded per (consumer, source); a
 // walk with no record (any other placement) DECLINES: unknown = refuse.
 module OrbitPullTable =
-    open System.Threading
-    type private State = { Audits: Map<IRId * IRId, Result<string list, string>> }
-    let private empty = { Audits = Map.empty }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> empty | _ -> cell.Value
-    let reset () = cell.Value <- empty
+    let private get () = (plans ()).Orbit.PullAudits
     let record (consumer: IRId) (source: IRId) (audit: Result<string list, string>) =
-        cell.Value <- { Audits = Map.add (consumer, source) audit (get ()).Audits }
+        updatePlans (fun p -> { p with Orbit = { p.Orbit with PullAudits = Map.add (consumer, source) audit (get ()) } })
     /// Ok (the planner's matrix lines) or Error (the first writing party);
     /// None = no audit for this (walk, pool).
     let tryAudit (consumer: IRId) (source: IRId) : Result<string list, string> option =
-        Map.tryFind (consumer, source) (get ()).Audits
+        Map.tryFind (consumer, source) (get ())
 
-/// Plan the pull scatter's audits over the same three scopes as the compact
-/// row classes: function-body let chains, the top-level binding sequence, and
-/// the let chain nested inside a top-level binding's value (comoment3's
-/// `let (checksum, input_checksum) = { let x ..; let t ..; let ss .. }`).
-/// Records facts only (no IR change, no decision record: the emitter records
-/// the outcome); no gate of its own (the emitter's BLADE_ORBIT_PULL decides).
+// Plan the pull scatter's audits over the same three scopes as the compact
+// row classes: function-body let chains, the top-level binding sequence, and
+// the let chain nested inside a top-level binding's value (comoment3's
+// `let (checksum, input_checksum) = { let x ..; let t ..; let ss .. }`).
+// Records facts only (no IR change, no decision record: the emitter records
+// the outcome); no gate of its own (the emitter's BLADE_ORBIT_PULL decides).
 // ---- the orbit pull's interval checks (cleanup K9) --------------------------
 
 /// The statement `iName` between the pool and the fold is no inline lifetime boundary.
@@ -154,21 +150,22 @@ let planOrbitPull (programFuncs: IRCallable list) (modul: IRModule) : unit =
                   (items: (IRId * string * IRExpr) list) =
         let arr = List.toArray items
         for ci in 0 .. arr.Length - 1 do
-            let (cId, _, cVal) = arr.[ci]
+            let (cId, _, cVal) = arr[ci]
             match walkOf cVal with
             | None -> ()
             | Some (comp, k, seed) ->
                 let reads = readsOf comp
                 for si in 0 .. ci - 1 do
-                    let (sId, sName, sVal) = arr.[si]
+                    let (sId, sName, sVal) = arr[si]
                     if reads.Contains sId && isSymPool (typeOfItem sId sVal) then
-                        let between = [ for i in si + 1 .. ci - 1 -> arr.[i] ]
+                        let between = [ for i in si + 1 .. ci - 1 -> arr[i] ]
                         OrbitPullTable.record cId sId
                             (audit sName (producerWhyOf sId sName sVal) stored comp k seed between)
                 for (sId, sName, pWhy, producer, ahead) in outer do
                     if reads.Contains sId then
-                        let between = ahead @ [ for i in 0 .. ci - 1 -> arr.[i] ]
+                        let between = ahead @ [ for i in 0 .. ci - 1 -> arr[i] ]
                         OrbitPullTable.record cId sId (audit sName pWhy producer comp k seed between)
+    // WALKER: spine -- collects a body's let spine as items for planChain; default [] = "end of the spine", safe because a walk off the spine gets no OrbitPullTable audit and the C++ orbit pull (CodeGenBinding) declines an unaudited walk ("unknown declines")
     let rec chain (e: IRExpr) : (IRId * string * IRExpr) list =
         match e with
         | IRLet (id, v, body) -> (id, $"__v{id}", v) :: chain body
@@ -187,9 +184,9 @@ let planOrbitPull (programFuncs: IRCallable list) (modul: IRModule) : unit =
         | IRLet _ ->
             let pools =
                 [ for j in 0 .. bi - 1 do
-                    let pb = bArr.[j]
+                    let pb = bArr[j]
                     if isSymPool pb.Type then
-                        let ahead = [ for i in j + 1 .. bi - 1 -> topArr.[i] ]
+                        let ahead = [ for i in j + 1 .. bi - 1 -> topArr[i] ]
                         yield (pb.Id, pb.Name, producerWhyOf pb.Id pb.Name pb.Value, stored, ahead) ]
             planChain pools (chain b.Value)
         | _ -> ())
@@ -227,31 +224,15 @@ let planOrbitPull (programFuncs: IRCallable list) (modul: IRModule) : unit =
 // table is not consulted; the emitters add the callback-aware codegen write
 // analysis over the term, the kernel and the seed.
 module OrbitActionTable =
-    open System.Threading
-    /// What the planner proved about one earlier top-level binding the
-    /// action reads: its producer (`Ok` how it is stored, or the first
-    /// failure) and the bindings between it and the action (`Ok` their count,
-    /// or the first writer).
-    type ReadAudit =
-        { Name: string
-          Producer: Result<string, string>
-          Between: Result<int, string> }
-    type Audit =
-        { /// The consumer / fold-kernel / seed verdicts (None = no write), in
-          /// that order of report.
-          Consumer: string option
-          Reads: Map<IRId, ReadAudit> }
-    type private State = { Audits: Map<IRId, Audit> }
-    let private empty = { Audits = Map.empty }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> empty | _ -> cell.Value
-    let reset () = cell.Value <- empty
+    type ReadAudit = OrbitActionTypes.ReadAudit
+    type Audit = OrbitActionTypes.Audit
+    let private get () = (plans ()).Orbit.ActionAudits
     let record (action: IRId) (audit: Audit) =
-        cell.Value <- { Audits = Map.add action audit (get ()).Audits }
+        updatePlans (fun p -> { p with Orbit = { p.Orbit with ActionAudits = Map.add action audit (get ()) } })
     /// The audit of a top-level action binding; None = the planner saw no
     /// top-level action there (a block-local or function-body action, or no
     /// action shape): the emitters decline.
-    let tryAudit (action: IRId) : Audit option = Map.tryFind action (get ()).Audits
+    let tryAudit (action: IRId) : Audit option = Map.tryFind action (get ())
 
 /// Plan the row orbit action's audits over the TOP-LEVEL binding sequence
 /// (v1). Facts only: no IR change, no decision record (the emitters record
@@ -298,7 +279,7 @@ let planOrbitActions (programFuncs: IRCallable list) (modul: IRModule) : unit =
                                 let reads = readsOf b.Value
                                 let audits =
                                     [ for si in 0 .. ci - 1 do
-                                        let s = arr.[si]
+                                        let s = arr[si]
                                         if reads.Contains s.Id then
                                             let pv = payloadOf s.Id s.Value
                                             let producer =
@@ -310,7 +291,7 @@ let planOrbitActions (programFuncs: IRCallable list) (modul: IRModule) : unit =
                                                     | Error why -> Error $"`{s.Name}` is not proved stored before the action ({why}): a deferred array would run its initializer inside the action"
                                                 else Ok "a scalar binding"
                                             let between =
-                                                [ for i in si + 1 .. ci - 1 -> arr.[i] ]
+                                                [ for i in si + 1 .. ci - 1 -> arr[i] ]
                                                 |> List.tryPick (fun x ->
                                                     if mayWrite (payloadOf x.Id x.Value) || providerEffect x.Id then
                                                         Some $"`{x.Name}` may write between `{s.Name}` and the action (an assignment, a mutating call or a provider write -- its side-table payload included)"

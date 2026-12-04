@@ -8,42 +8,17 @@ open Blade.IR
 open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
+open Blade.OptimizePlans
 open Blade.OptimizeStorage
 
-/// One planned membership hoist (`planMembershipHoist`, below): the structure
-/// over set `SetId` built before host `HostId`, read by the probes of `SetId`
-/// in the host's kernels `Kernels` (and in the host's own emission, where a
-/// lane inlines those kernels). Defined here, ahead of compaction fusion,
-/// which reads it: the plan is the PROOF INPUT of T4c's membership-probe
-/// certificate (`Admission` is the planner's own five-party record).
-type MemberHoistPlan = {
-    HostId: IRId
-    HostName: string
-    SetId: IRId
-    SetName: string
-    Kernels: Set<IRId>
-    /// 0 = the chooser, 1 / 2 / 3 = BLADE_MEMBER_HOIST=linear / bitmap / hash.
-    Forced: int
-    /// The admission record (`membershipAdmits`' matrix) that let it through.
-    Admission: string
-    /// G185 (b): admitted, but NOTHING is built -- a literal set of at most
-    /// 16 keys keeps the as-written scan. Only the admission readers
-    /// (`admittedOf`: compaction fusion's probe certificate) see it; every
-    /// build / probe / ownership reader (`plansOf`, `tryProbe`, `all`) skips it.
-    ScanOnly: bool
-}
-
-/// AsyncLocal like CompactionTable; reset once per program in
-/// `lowerTypedProgram` (let ids restart per compile).
+/// A table of the compilation's `OptimizerPlans` (OptimizePlans.fs; let ids
+/// restart per compile).
 module MemberHoistTable =
-    open System.Threading
-    let private cell = new AsyncLocal<Map<IRId, MemberHoistPlan list>>()
-    let private get () = match box cell.Value with null -> Map.empty | _ -> cell.Value
-    let reset () = cell.Value <- Map.empty
+    let private get () = (plans ()).MemberHoist
     let record (p: MemberHoistPlan) =
         let s = get ()
         let prev = Map.tryFind p.HostId s |> Option.defaultValue []
-        cell.Value <- Map.add p.HostId (prev @ [ p ]) s
+        updatePlans (fun q -> { q with MemberHoist = Map.add p.HostId (prev @ [ p ]) s })
     /// The structures to build before host `hostId`, in plan order.
     let plansOf (hostId: IRId) : MemberHoistPlan list =
         Map.tryFind hostId (get ()) |> Option.defaultValue [] |> List.filter (fun p -> not p.ScanOnly)
@@ -165,9 +140,9 @@ let memberChooseRep (m: int64) (lo: int64) (hi: int64) (forced: int) : int =
         elif fits then 2
         else 3
 
-/// Plan membership hoisting over the module's top-level bindings. Records
-/// into `MemberHoistTable` and the decision collector (`member-hoist`); the
-/// IR is untouched.
+// Plan membership hoisting over the module's top-level bindings. Records
+// into `MemberHoistTable` and the decision collector (`member-hoist`); the
+// IR is untouched.
 // ---- the membership hoist's admission, the named checks (cleanup K9) --------
 
 /// A binding `name` of the set's alias chain is not `let mut`.
@@ -215,7 +190,7 @@ let planMembershipHoist (programFuncs: IRCallable list) (modul: IRModule) : unit
         iterIRExpr (fun n ->
             match n with
             | IRVar (id, _) ->
-                refCount.[id] <- (match refCount.TryGetValue id with | true, k -> k + 1 | _ -> 1)
+                refCount[id] <- (match refCount.TryGetValue id with | true, k -> k + 1 | _ -> 1)
             | _ -> ()) e
     for b in arr do
         for e in bindingPayload modul b do countRefs e
@@ -260,9 +235,9 @@ let planMembershipHoist (programFuncs: IRCallable list) (modul: IRModule) : unit
             | None ->
                 match Map.tryFind id indexOf with
                 | Some i ->
-                    match resolveCallableIn funcs arr.[i].Value with
+                    match resolveCallableIn funcs (arr[i].Value) with
                     | Some c ->
-                        aliasOf.[c.Id] <- id
+                        aliasOf[c.Id] <- id
                         Some c
                     | None -> None
                 | None -> None
@@ -314,7 +289,7 @@ let planMembershipHoist (programFuncs: IRCallable list) (modul: IRModule) : unit
                 | _ -> None
             if at.IndexTypes.Length <> 1 then Error $"the set has rank {at.IndexTypes.Length} (v1: rank 1)"
             else
-            let ix = at.IndexTypes.[0]
+            let ix = at.IndexTypes[0]
             let compound = ix.IxKind = IxKCompound
             if not (ix.IxKind = IxKPlain || compound) || ix.Symmetry <> SymNone || ix.Rank <> 1 then
                 Error "the set's index is neither a plain dense axis nor a rank-1 compound (v1)"
@@ -334,6 +309,7 @@ let planMembershipHoist (programFuncs: IRCallable list) (modul: IRModule) : unit
     let literalKeys (v: IRExpr) : int64 list option =
         // integer literals and their wrapping + - * (formalism 2.4: integers
         // wrap -- `-9223372036854775807 - 1` is Int64's minimum)
+        // WALKER: evaluator -- evaluates integer literals and their wrapping + - * and negation; default None = "not a static key", safe because literalKeys then reports the run-time chooser (repLine) and staticM falls back to the static extent or a run-time M
         let rec lit (e: IRExpr) =
             match e with
             | IRLit (IRLitInt n) -> Some n
@@ -381,7 +357,7 @@ let planMembershipHoist (programFuncs: IRCallable list) (modul: IRModule) : unit
         else [ b.Value ]
     let distinctKernels (ks: (IRCallable * string) list) = ks |> List.distinctBy (fun (c, _) -> c.Id)
     for hi in 0 .. arr.Length - 1 do
-        let host = arr.[hi]
+        let host = arr[hi]
         let hostSite = hostExprs host
         let allKernels = hostSite |> List.collect kernelsOf |> distinctKernels
         let kernels = allKernels |> List.filter (fun (c, _) -> not (probesIn c).IsEmpty)
@@ -422,14 +398,14 @@ let planMembershipHoist (programFuncs: IRCallable list) (modul: IRModule) : unit
                 let kernelNames = probingKernels |> List.map (fun c -> $"`{c.SourceName}`") |> String.concat ", "
                 let setLabel =
                     match Map.tryFind sid indexOf with
-                    | Some si -> arr.[si].Name
+                    | Some si -> arr[si].Name
                     | None -> $"v{sid}"
                 let setWhy : Result<IRBinding * bool * IRBinding list * string, string> =
                     match Map.tryFind sid indexOf with
                     | None -> Error $"the set `{setLabel}` is not a top-level binding (a parameter, capture or local: v1 hoists a module set)"
                     | Some si when si >= hi -> Error $"the set `{setLabel}` is bound after the host"
                     | Some si ->
-                        let sb = arr.[si]
+                        let sb = arr[si]
                         match keyClass sb.Type with
                         | Error why -> Error why
                         | Ok compound ->

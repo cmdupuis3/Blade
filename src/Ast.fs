@@ -61,19 +61,19 @@ module DegenerateFloatLiterals =
 /// declaration's span, or at none -- is not in the table, so it can never
 /// masquerade as one the user wrote.
 module UserCasts =
-    let private table = System.Runtime.CompilerServices.ConditionalWeakTable<Span, obj>()
+    let private table = System.Runtime.CompilerServices.ConditionalWeakTable<Span, objnull>()
     let private heads = set [ "Int32"; "Int64"; "Float32"; "Float64"; "Complex64"; "Complex128" ]
     /// Mark `span` (the application node's own span object) when `head` names
     /// a numeric cast and the application has exactly one argument.
     let recordIfCast (head: string) (argCount: int) (span: Span) =
-        if argCount = 1 && heads.Contains head then table.AddOrUpdate(span, (null: obj))
+        if argCount = 1 && heads.Contains head then table.AddOrUpdate(span, (null: objnull))
     let isUserCast (span: Span) : bool =
         match table.TryGetValue span with
         | true, _ -> true
         | _ -> false
     /// The parser re-spans a node (parentheses widen it): the mark follows.
     let transfer (fromSpan: Span) (toSpan: Span) =
-        if isUserCast fromSpan then table.AddOrUpdate(toSpan, (null: obj))
+        if isUserCast fromSpan then table.AddOrUpdate(toSpan, (null: objnull))
 
 type Located<'T> = {
     Value: 'T

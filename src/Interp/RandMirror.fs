@@ -73,18 +73,18 @@ type Mt19937_64(seed: uint64) =
     let mt = Array.zeroCreate<uint64> n
     let mutable mti = n
     do
-        mt.[0] <- seed
+        mt[0] <- seed
         for i in 1 .. n - 1 do
-            mt.[i] <- 6364136223846793005UL * (mt.[i-1] ^^^ (mt.[i-1] >>> 62)) + uint64 i
+            mt[i] <- 6364136223846793005UL * (mt[i-1] ^^^ (mt[i-1] >>> 62)) + uint64 i
     member _.Next() : uint64 =
         if mti >= n then
             for i in 0 .. n - 1 do
-                let x = (mt.[i] &&& upperMask) ||| (mt.[(i + 1) % n] &&& lowerMask)
+                let x = (mt[i] &&& upperMask) ||| (mt[(i + 1) % n] &&& lowerMask)
                 let mutable xa = x >>> 1
                 if x &&& 1UL <> 0UL then xa <- xa ^^^ matrixA
-                mt.[i] <- mt.[(i + m) % n] ^^^ xa
+                mt[i] <- mt[(i + m) % n] ^^^ xa
             mti <- 0
-        let mutable y = mt.[mti]
+        let mutable y = mt[mti]
         mti <- mti + 1
         y <- y ^^^ ((y >>> 29) &&& 0x5555555555555555UL)
         y <- y ^^^ ((y <<< 17) &&& 0x71D67FFFEDA60000UL)
@@ -139,15 +139,15 @@ type PhiloxStream(key: int64, stream: uint32, sample: uint64) =
         member _.Next() =
             if left = 0 then
                 let (a, b, c, d) = philox4x32_10 (s0, s1, stream, draw) (k0, k1)
-                buf.[0] <- a
-                buf.[1] <- b
-                buf.[2] <- c
-                buf.[3] <- d
+                buf[0] <- a
+                buf[1] <- b
+                buf[2] <- c
+                buf[3] <- d
                 draw <- draw + 1u
                 left <- 2
             left <- left - 1
             let b = if left = 1 then 0 else 2
-            (uint64 buf.[b] <<< 32) ||| uint64 buf.[b + 1]
+            (uint64 (buf[b]) <<< 32) ||| uint64 (buf[b + 1])
 
 /// 2^-53 = 1.0 / 9007199254740992.0 (rand_runtime.hpp scale/floor constant).
 let private twoPow53Inv : float = 1.0 / 9007199254740992.0
@@ -254,9 +254,9 @@ let private poissonLoggam (x: float) : float =
             n <- int (7.0 - x)
             x0 <- x + float n
         let x2 = 1.0 / (x0 * x0)
-        let mutable gl0 = a.[9]
+        let mutable gl0 = a[9]
         for k in 8 .. -1 .. 0 do
-            gl0 <- gl0 * x2 + a.[k]
+            gl0 <- gl0 * x2 + a[k]
         let mutable gl = gl0 / x0 + 0.9189385332046727 + (x0 - 0.5) * log x0 - x0
         for _ in 1 .. n do
             gl <- gl - log (x0 - 1.0)
@@ -354,7 +354,7 @@ let private categoricalIndex (cum: float[]) (k: int) (u: float) : int =
     let mutable hi = k - 1
     while lo < hi do
         let mid = lo + (hi - lo) / 2
-        if u < cum.[mid] then hi <- mid else lo <- mid + 1
+        if u < cum[mid] then hi <- mid else lo <- mid + 1
     lo
 
 /// blade_rand::categorical(out, n, key, w, k): `n` indices in [0, k) with
@@ -370,12 +370,12 @@ let categorical (key: int64) (weights: float[]) (n: int) : int64[] =
     let cum = Array.zeroCreate<float> k
     let mutable acc = 0.0
     for i in 0 .. k - 1 do
-        acc <- acc + (if weights.[i] > 0.0 then weights.[i] else 0.0)
-        cum.[i] <- acc
+        acc <- acc + (if weights[i] > 0.0 then weights[i] else 0.0)
+        cum[i] <- acc
     let total = acc
     let degenerate = not (total > 0.0)
     if not degenerate then
-        for i in 0 .. k - 1 do cum.[i] <- cum.[i] / total
+        for i in 0 .. k - 1 do cum[i] <- cum[i] / total
     Array.init n (fun _ ->
         let u = nextUniform g
         if degenerate then 0L
@@ -409,14 +409,14 @@ let draws (kind: string) (key: int64) (pars: float list) (n: int) : float[] =
     | "bernoulli", [p]          -> bernoulli key p n
     | "beta", [a; b]            -> beta key a b n
     | ("uniform" | "normal" | "exponential" | "gamma" | "poisson" | "bernoulli" | "beta"), _ ->
-        failwith $"RandMirror.draws: rand kind '{kind}' got {List.length pars} parameter(s)"
+        Blade.Failure.internalError "interpreter (rand mirror)" $"draws: rand kind '{kind}' got {List.length pars} parameter(s)"
     | "categorical", _ ->
         // Not a widening oversight: categorical draws are int64 and belong to
         // `drawsCategorical`. Reaching here means a caller routed the array-
         // parameter family through the scalar-parameter dispatch.
-        failwith "RandMirror.draws: 'categorical' is an int64 fill -- use drawsCategorical"
+        Blade.Failure.internalError "interpreter (rand mirror)" "draws: 'categorical' is an int64 fill -- use drawsCategorical"
     | other, _ ->
-        failwith $"RandMirror.draws: unknown rand kind '{other}' (expected uniform | normal | exponential | gamma | poisson | bernoulli | beta)"
+        Blade.Failure.internalError "interpreter (rand mirror)" $"draws: unknown rand kind '{other}' (expected uniform | normal | exponential | gamma | poisson | bernoulli | beta)"
 
 /// Int64 counterpart of `draws` for the one array-parameter family. Kept
 /// separate rather than folded into `draws` because the return type differs
@@ -424,7 +424,7 @@ let draws (kind: string) (key: int64) (pars: float list) (n: int) : float[] =
 let drawsCategorical (kind: string) (key: int64) (weights: float[]) (n: int) : int64[] =
     match kind with
     | "categorical" -> categorical key weights n
-    | other -> failwith $"RandMirror.drawsCategorical: unknown int64 rand kind '{other}' (expected categorical)"
+    | other -> Blade.Failure.internalError "interpreter (rand mirror)" $"drawsCategorical: unknown int64 rand kind '{other}' (expected categorical)"
 
 // The `_at` families (rand_runtime.hpp `fill_at` / `categorical_at`): one
 // Philox stream per sample, sample id = offset + i, the same transforms.
@@ -460,7 +460,7 @@ let drawsAt (kind: string) (key: int64) (stream: int64) (offset: int64) (pars: f
     | "bernoulli_at", [p]       -> fillAt key stream offset n (fun g -> nextBernoulli g p)
     | "beta_at", [a; b]         -> fillAt key stream offset n (fun g -> nextBeta g a b)
     | other, _ ->
-        failwith $"RandMirror.drawsAt: unknown indexed rand kind '{other}' with {List.length pars} parameter(s)"
+        Blade.Failure.internalError "interpreter (rand mirror)" $"drawsAt: unknown indexed rand kind '{other}' with {List.length pars} parameter(s)"
 
 /// ONE sample of a PARAMETERLESS addressed family exactly as the compiled
 /// lane's `blade_rand::uniform_at_one` / `normal_at_one` (fill_at at n = 1):
@@ -480,19 +480,19 @@ let drawAtOneUnchecked (kind: string) (key: int64) (stream: int64) (index: int64
 /// sample from that sample's own stream.
 let drawsCategoricalAt (kind: string) (key: int64) (stream: int64) (offset: int64) (weights: float[]) (n: int) : int64[] =
     if kind <> "categorical_at" then
-        failwith $"RandMirror.drawsCategoricalAt: unknown int64 indexed rand kind '{kind}'"
+        Blade.Failure.internalError "interpreter (rand mirror)" $"drawsCategoricalAt: unknown int64 indexed rand kind '{kind}'"
     let s = streamWord stream
     checkOffset offset
     let k = weights.Length
     let cum = Array.zeroCreate<float> k
     let mutable acc = 0.0
     for i in 0 .. k - 1 do
-        acc <- acc + (if weights.[i] > 0.0 then weights.[i] else 0.0)
-        cum.[i] <- acc
+        acc <- acc + (if weights[i] > 0.0 then weights[i] else 0.0)
+        cum[i] <- acc
     let total = acc
     let degenerate = not (total > 0.0)
     if not degenerate then
-        for i in 0 .. k - 1 do cum.[i] <- cum.[i] / total
+        for i in 0 .. k - 1 do cum[i] <- cum[i] / total
     Array.init n (fun i ->
         let g = (PhiloxStream(key, s, uint64 offset + uint64 i) :> IRaw64)
         let u = nextUniform g

@@ -280,19 +280,19 @@ let private rref (rows: Rat[][]) : (Rat[] * int) list =
         if pivRow < nRows then
             let mutable sel = -1
             for r in pivRow .. nRows - 1 do
-                if sel < 0 && not (Rat.isZero rows.[r].[col]) then sel <- r
+                if sel < 0 && not (Rat.isZero (rows[r][col])) then sel <- r
             if sel >= 0 then
                 let tmp = rows[pivRow]
                 rows[pivRow] <- rows[sel]
                 rows[sel] <- tmp
                 let piv = rows[pivRow][col]
                 for c in 0 .. nCols - 1 do
-                    rows.[pivRow].[c] <- Rat.div rows.[pivRow].[c] piv
+                    rows[pivRow][c] <- Rat.div (rows[pivRow][c]) piv
                 for r in 0 .. nRows - 1 do
-                    if r <> pivRow && not (Rat.isZero rows.[r].[col]) then
+                    if r <> pivRow && not (Rat.isZero (rows[r][col])) then
                         let f = rows[r][col]
                         for c in 0 .. nCols - 1 do
-                            rows.[r].[c] <- Rat.sub rows.[r].[c] (Rat.mul f rows.[pivRow].[c])
+                            rows[r][c] <- Rat.sub (rows[r][c]) (Rat.mul f (rows[pivRow][c]))
                 pivots.Add col
                 pivRow <- pivRow + 1
     [ for r in 0 .. pivots.Count - 1 -> (rows[r], pivots[r]) ]
@@ -334,7 +334,7 @@ let symPowerExact (j: int) (l: int) : ExactWeightSpace list =
             let mat = Array.init rowsIdx.Length (fun _ -> Array.create cols.Length Rat.zero)
             cols |> Array.iteri (fun cPos cellIdx ->
                 for (tgt, coeff) in sp.EAct[cellIdx] do
-                    mat.[rowPos.[tgt]].[cPos] <- Rat.add mat.[rowPos.[tgt]].[cPos] (Rat.ofInt coeff))
+                    mat[rowPos[tgt]][cPos] <- Rat.add (mat[rowPos[tgt]][cPos]) (Rat.ofInt coeff))
             let canon = rref (kernelBasis mat cols.Length)
             let mult = canon.Length
             let expectedMult = expected |> Map.tryFind L |> Option.defaultValue 0

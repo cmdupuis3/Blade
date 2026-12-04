@@ -24,32 +24,32 @@ let private tiny = 1.0e-300
 let hessenberg (n: int) (h: float[,]) : unit =
     for k in 0 .. n - 3 do
         let mutable nrm2 = 0.0
-        for i in k + 1 .. n - 1 do nrm2 <- nrm2 + h.[i, k] * h.[i, k]
+        for i in k + 1 .. n - 1 do nrm2 <- nrm2 + h[i, k] * h[i, k]
         let nrm = sqrt nrm2
         if nrm > tiny then
-            let alpha = if h.[k + 1, k] >= 0.0 then -nrm else nrm
+            let alpha = if h[k + 1, k] >= 0.0 then -nrm else nrm
             let v = Array.zeroCreate n
-            v.[k + 1] <- h.[k + 1, k] - alpha
-            for i in k + 2 .. n - 1 do v.[i] <- h.[i, k]
+            v[k + 1] <- h[k + 1, k] - alpha
+            for i in k + 2 .. n - 1 do v[i] <- h[i, k]
             let mutable vv = 0.0
-            for i in k + 1 .. n - 1 do vv <- vv + v.[i] * v.[i]
+            for i in k + 1 .. n - 1 do vv <- vv + v[i] * v[i]
             let beta = if vv > tiny then 2.0 / vv else 0.0
             // H <- (I - beta v vT) H
             for j in 0 .. n - 1 do
                 let mutable s = 0.0
-                for i in k + 1 .. n - 1 do s <- s + v.[i] * h.[i, j]
-                for i in k + 1 .. n - 1 do h.[i, j] <- h.[i, j] - beta * s * v.[i]
+                for i in k + 1 .. n - 1 do s <- s + v[i] * h[i, j]
+                for i in k + 1 .. n - 1 do h[i, j] <- h[i, j] - beta * s * v[i]
             // H <- H (I - beta v vT)
             for i in 0 .. n - 1 do
                 let mutable s = 0.0
-                for j in k + 1 .. n - 1 do s <- s + v.[j] * h.[i, j]
-                for j in k + 1 .. n - 1 do h.[i, j] <- h.[i, j] - beta * s * v.[j]
+                for j in k + 1 .. n - 1 do s <- s + v[j] * h[i, j]
+                for j in k + 1 .. n - 1 do h[i, j] <- h[i, j] - beta * s * v[j]
             // exact zeros below the subdiagonal in column k
-            h.[k + 1, k] <- alpha
-            for i in k + 2 .. n - 1 do h.[i, k] <- 0.0
+            h[k + 1, k] <- alpha
+            for i in k + 2 .. n - 1 do h[i, k] <- 0.0
 
 let private subdiagSmall (h: float[,]) (k: int) : bool =
-    abs h.[k, k - 1] <= eps * (abs h.[k - 1, k - 1] + abs h.[k, k]) + tiny
+    abs (h[k, k - 1]) <= eps * (abs (h[k - 1, k - 1]) + abs (h[k, k])) + tiny
 
 /// Fixed-budget windowed Francis double-shift QR on a Hessenberg matrix.
 /// The active window is [0, hi); each iteration finds the window start l
@@ -67,12 +67,12 @@ let francis (n: int) (maxIter: int) (h: float[,]) : unit =
                 hi <- l
             else
                 let e = hi - 1
-                let s = h.[e - 1, e - 1] + h.[e, e]
-                let t = h.[e - 1, e - 1] * h.[e, e] - h.[e - 1, e] * h.[e, e - 1]
+                let s = h[e - 1, e - 1] + h[e, e]
+                let t = h[e - 1, e - 1] * h[e, e] - h[e - 1, e] * h[e, e - 1]
                 // first column of (H - aI)(H - bI) e1 on the window
-                let mutable x = h.[l, l] * h.[l, l] + h.[l, l + 1] * h.[l + 1, l] - s * h.[l, l] + t
-                let mutable y = h.[l + 1, l] * (h.[l, l] + h.[l + 1, l + 1] - s)
-                let mutable z = h.[l + 2, l + 1] * h.[l + 1, l]
+                let mutable x = h[l, l] * h[l, l] + h[l, l + 1] * h[l + 1, l] - s * h[l, l] + t
+                let mutable y = h[l + 1, l] * (h[l, l] + h[l + 1, l + 1] - s)
+                let mutable z = h[l + 2, l + 1] * h[l + 1, l]
                 for k in l .. e - 2 do
                     let nrm = sqrt (x * x + y * y + z * z)
                     if nrm > tiny then
@@ -84,39 +84,39 @@ let francis (n: int) (maxIter: int) (h: float[,]) : unit =
                         let beta = if vv > tiny then 2.0 / vv else 0.0
                         // rows k..k+2 from the left
                         for j in 0 .. n - 1 do
-                            let sm = v0 * h.[k, j] + v1 * h.[k + 1, j] + v2 * h.[k + 2, j]
-                            h.[k, j] <- h.[k, j] - beta * sm * v0
-                            h.[k + 1, j] <- h.[k + 1, j] - beta * sm * v1
-                            h.[k + 2, j] <- h.[k + 2, j] - beta * sm * v2
+                            let sm = v0 * h[k, j] + v1 * h[k + 1, j] + v2 * h[k + 2, j]
+                            h[k, j] <- h[k, j] - beta * sm * v0
+                            h[k + 1, j] <- h[k + 1, j] - beta * sm * v1
+                            h[k + 2, j] <- h[k + 2, j] - beta * sm * v2
                         // cols k..k+2 from the right
                         for i in 0 .. n - 1 do
-                            let sm = v0 * h.[i, k] + v1 * h.[i, k + 1] + v2 * h.[i, k + 2]
-                            h.[i, k] <- h.[i, k] - beta * sm * v0
-                            h.[i, k + 1] <- h.[i, k + 1] - beta * sm * v1
-                            h.[i, k + 2] <- h.[i, k + 2] - beta * sm * v2
+                            let sm = v0 * h[i, k] + v1 * h[i, k + 1] + v2 * h[i, k + 2]
+                            h[i, k] <- h[i, k] - beta * sm * v0
+                            h[i, k + 1] <- h[i, k + 1] - beta * sm * v1
+                            h[i, k + 2] <- h[i, k + 2] - beta * sm * v2
                         // restore exact Hessenberg zeros behind the bulge
                         if k > l then
-                            h.[k + 1, k - 1] <- 0.0
-                            h.[k + 2, k - 1] <- 0.0
-                    x <- h.[k + 1, k]
-                    y <- h.[k + 2, k]
-                    z <- if k < e - 2 then h.[k + 3, k] else 0.0
+                            h[k + 1, k - 1] <- 0.0
+                            h[k + 2, k - 1] <- 0.0
+                    x <- h[k + 1, k]
+                    y <- h[k + 2, k]
+                    z <- if k < e - 2 then h[k + 3, k] else 0.0
                 // final Givens on (x, y) over rows/cols e-1, e
                 let nrm = sqrt (x * x + y * y)
                 if nrm > tiny then
                     let cs = x / nrm
                     let sn = y / nrm
                     for j in 0 .. n - 1 do
-                        let tp = h.[e - 1, j]
-                        let tq = h.[e, j]
-                        h.[e - 1, j] <- cs * tp + sn * tq
-                        h.[e, j] <- -sn * tp + cs * tq
+                        let tp = h[e - 1, j]
+                        let tq = h[e, j]
+                        h[e - 1, j] <- cs * tp + sn * tq
+                        h[e, j] <- -sn * tp + cs * tq
                     for i in 0 .. n - 1 do
-                        let tp = h.[i, e - 1]
-                        let tq = h.[i, e]
-                        h.[i, e - 1] <- cs * tp + sn * tq
-                        h.[i, e] <- -sn * tp + cs * tq
-                    h.[e, e - 2] <- 0.0
+                        let tp = h[i, e - 1]
+                        let tq = h[i, e]
+                        h[i, e - 1] <- cs * tp + sn * tq
+                        h[i, e] <- -sn * tp + cs * tq
+                    h[e, e - 2] <- 0.0
 
 /// Eigenvalues from the quasi-triangular form: 1x1 blocks are real, 2x2
 /// blocks solve the quadratic (complex pair emitted +im first). Sorted by
@@ -132,32 +132,32 @@ let extract (n: int) (h: float[,]) : float[] * float[] =
             let isLast = k = n - 1
             let isReal = isLast || subdiagSmall h (k + 1)
             if isReal then
-                lre.[k] <- h.[k, k]
-                lim.[k] <- 0.0
+                lre[k] <- h[k, k]
+                lim[k] <- 0.0
             else
-                let a = h.[k, k]
-                let b = h.[k, k + 1]
-                let c = h.[k + 1, k]
-                let d = h.[k + 1, k + 1]
+                let a = h[k, k]
+                let b = h[k, k + 1]
+                let c = h[k + 1, k]
+                let d = h[k + 1, k + 1]
                 let p = 0.5 * (a + d)
                 let disc = 0.25 * (a - d) * (a - d) + b * c
                 if disc >= 0.0 then
                     let rt = sqrt disc
-                    lre.[k] <- p + rt
-                    lre.[k + 1] <- p - rt
-                    lim.[k] <- 0.0
-                    lim.[k + 1] <- 0.0
+                    lre[k] <- p + rt
+                    lre[k + 1] <- p - rt
+                    lim[k] <- 0.0
+                    lim[k + 1] <- 0.0
                 else
                     let im = sqrt (-disc)
-                    lre.[k] <- p
-                    lre.[k + 1] <- p
-                    lim.[k] <- im
-                    lim.[k + 1] <- -im
+                    lre[k] <- p
+                    lre[k + 1] <- p
+                    lim[k] <- im
+                    lim[k + 1] <- -im
                 skip <- true
     // stable descending order by modulus^2 (ties keep extraction order, so a
     // conjugate pair stays adjacent and +im first), one gather per output
-    let perm = Jacobi.stableDescPerm (Array.init n (fun j -> lre.[j] * lre.[j] + lim.[j] * lim.[j]))
-    (Array.init n (fun k -> lre.[perm.[k]]), Array.init n (fun k -> lim.[perm.[k]]))
+    let perm = Jacobi.stableDescPerm (Array.init n (fun j -> lre[j] * lre[j] + lim[j] * lim[j]))
+    (Array.init n (fun k -> lre[perm[k]]), Array.init n (fun k -> lim[perm[k]]))
 
 /// General real eigenvalues: (LRE, LIM), descending modulus, conjugate
 /// pairs adjacent with +im first. maxIter is the total Francis budget
@@ -165,7 +165,7 @@ let extract (n: int) (h: float[,]) : float[] * float[] =
 let eig (maxIter: int) (a: float[,]) : float[] * float[] =
     let n = Array2D.length1 a
     if Array2D.length2 a <> n then failwith "eig oracle: square input required"
-    let h = Array2D.init n n (fun i j -> a.[i, j])
+    let h = Array2D.init n n (fun i j -> a[i, j])
     hessenberg n h
     francis n maxIter h
     extract n h

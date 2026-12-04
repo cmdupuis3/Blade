@@ -314,7 +314,7 @@ let specGenerator (axis: Axis) (s: MLS.Spec) : Radical [][] =
                 let st = starts[bi] + copy * d
                 for i in 0 .. d - 1 do
                     for j in 0 .. d - 1 do
-                        if not (Radical.isZero g.[i].[j]) then out.[st + i].[st + j] <- g.[i].[j])
+                        if not (Radical.isZero (g[i][j])) then out[st + i][st + j] <- g[i][j])
         specCache[(axis, s)] <- out
         out
 

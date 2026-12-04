@@ -95,7 +95,7 @@ let treeTests = Blade.Tests.Corpus.category "trees"
 /// `allTests` (single-file) or `multiFileTests` (multi-file); the corpus-wiring
 /// block (CliSelfTests) holds the two lists to the directories on disk.
 let corpusOwnedElsewhere : (string * string) list =
-    [ "diagnostics", "Diagnostics Corpus (tests/Test_DiagCorpus.fs: strict code AND span pins)" ]
+    [ ("diagnostics", "Diagnostics Corpus (tests/Test_DiagCorpus.fs: strict code AND span pins)") ]
 
 /// The multi-file categories the Multi-File Modules block runs.
 let multiFileCategoriesRun = [ "multifile" ]

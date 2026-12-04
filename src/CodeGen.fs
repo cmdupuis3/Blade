@@ -299,6 +299,7 @@ let rec private genFuncBodyScoped
         // wrapper -- the nested form fell to the default arm's inline
         // rendering and its sentinel.
         let value =
+            // WALKER: spine -- strips stacked IRCompute(IRCompute ..) to one wrapper; default e = "not a stacked compute", safe because the let dispatch below then matches the value as written (one wrapper or none)
             let rec collapse e =
                 match e with
                 | IRCompute (IRCompute _ as inner) -> collapse inner
@@ -428,10 +429,10 @@ let rec private genFuncBodyScoped
             // drop: a bare combinator arriving here again means a body-lowering
             // path bypassed the force, and the symptom of the silent form is an
             // undeclared identifier hundreds of lines away.
-            failwithf "internal: a function-body let (id %d) bound a bare, unforced \
+            Blade.Failure.internalError "C++ generator" (sprintf "a function-body let (id %d) bound a bare, unforced \
 IRApplyCombinator/IRComposeApply. Lowering.forceBareCombinatorLets must wrap every \
 body-level let RHS of that shape in IRCompute; emitting nothing here would register \
-'%s' as a name with no declaration behind it." id varName
+'%s' as a name with no declaration behind it." id varName)
         | IRCompute (IRApplyCombinator info) ->
             // Function-body let-binding of `method_for(...) <@> kernel |> compute`.
             // Use the statement-form genApplyCombinator, which emits the full
@@ -450,10 +451,10 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
             // the output's NAME (it never sees the let id), for the duration
             // of this one emission.
             (match Blade.Optimize.HotRowTable.tryProducer id with
-             | Some plan -> plan.EmittedCpp.Value <- None; (hotRowPendingCell ()).[varName] <- plan
+             | Some plan -> plan.EmittedCpp.Value <- None; (hotRowPendingCell ())[varName] <- plan
              | None -> ())
             (match Blade.Optimize.CompactRowTable.tryProducer id with
-             | Some plan -> plan.EmittedCpp.Value <- None; plan.DeclinedCpp.Value <- false; (compactRowPendingCell ()).[varName] <- plan
+             | Some plan -> plan.EmittedCpp.Value <- None; plan.DeclinedCpp.Value <- false; (compactRowPendingCell ())[varName] <- plan
              | None -> ())
             let code =
                 // Aggregate-only grouping (Blade.Optimize.planGroupAggregate):
@@ -1241,7 +1242,7 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
     // its donor). Only a rewrite that MATCHED spares the free.
     let stmts =
         lets |> List.fold (fun (acc: string list) (id, _) ->
-            match Blade.Types.PoolReuseTable.tryDonor id with
+            match Blade.OptimizePlans.PoolReuseTable.tryDonor id with
             | Some d ->
                 (match Map.tryFind d currentNames with
                  | Some dn ->
@@ -1260,7 +1261,7 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
                          let rank =
                              acc' |> List.tryPick (fun l ->
                                  let m = System.Text.RegularExpressions.Regex.Match(l, @"Array<.+?, (\d+)> " + System.Text.RegularExpressions.Regex.Escape name + " = ")
-                                 if m.Success && l.Contains tag then Some (int m.Groups.[1].Value) else None)
+                                 if m.Success && l.Contains tag then Some (int (m.Groups[1].Value)) else None)
                          match rank with
                          | Some r ->
                              let cond = [ 0 .. r - 1 ] |> List.map (fun d -> $"{name}_extents[{d}] == {dn}.extents[{d}]") |> String.concat " && "
@@ -1357,7 +1358,7 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
             // free is spared exactly like the `__retN` name below -- but only
             // when the declaration actually rewrote.
             let combCode =
-                match Blade.Types.PoolReuseTable.currentReturnDonor () |> Option.bind (fun d -> Map.tryFind d currentNames) with
+                match Blade.OptimizePlans.PoolReuseTable.currentReturnDonor () |> Option.bind (fun d -> Map.tryFind d currentNames) with
                 | Some dn ->
                     let (rewritten, matched) = rewritePoolAlias combCode retVarName dn
                     if matched then suppressAllocName dn
@@ -1669,6 +1670,7 @@ and genFuncBody (ctx: CodeGenContext) (builder: IRBuilder) (names: Map<IRId, str
 and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: Map<IRId, string>) (indent: string)
                              (sameCell: SameCellCandidate option) (body: IRExpr) : string list =
     // Deep unroll: flatten all nested IRLet chains into a flat list
+    // WALKER: spine -- flattens the body's IRLet chain (and lets nested in a let VALUE) into a flat list; default ([], expr) = "end of the chain", safe because genFuncBodyWith renders that expr as the return value through the general path
     let rec deepUnroll (expr: IRExpr) : (IRId * IRExpr) list * IRExpr =
         match expr with
         | IRLet (id, value, body) ->
@@ -1722,6 +1724,7 @@ and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: 
     // IRArrayLit/IRForRange arms. Recursion stays within eager value
     // positions (apps, binops, tuples, unary, index); other shapes keep
     // their existing behavior.
+    // WALKER: whitelist -- hoists IRApp(IRObjectFor) only through eager value positions (let, app, binop, unary, tuple, index); default ([], e) = "not hoisted", safe because the node keeps source order and exprToCppCore renders it or refuses it loudly ("loop object used as value")
     let rec hoistLoopApps (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
         match e with
         | IRLet (id, v, b) ->
@@ -1901,11 +1904,11 @@ let private scanBodyCalls (peers: Set<string>) (body: string) : bool * Set<strin
     let mutable unknown = false
     let mutable callees = Set.empty
     for i in 0 .. ms.Count - 1 do
-        let m = ms.[i]
-        if m.Groups.["ind"].Success then unknown <- true
+        let m = ms[i]
+        if m.Groups["ind"].Success then unknown <- true
         else
-            let qual = m.Groups.["qual"].Value
-            let id = m.Groups.["id"].Value
+            let qual = m.Groups["qual"].Value
+            let id = m.Groups["id"].Value
             if qual <> "" then
                 if not (panicFreeNamespaces |> List.exists (fun ns -> qual.StartsWith ns)) then
                     unknown <- true
@@ -1960,7 +1963,7 @@ let private resolveShadowFrames (buckets: string list list) : string list list =
             if t.StartsWith frameMarkBegin then
                 let parts = t.Split([|' '|], 4)
                 // parts = [| marker; cppName; forcedFlag; statement |]
-                if parts.Length = 4 then current <- Some (parts.[1], parts.[2] = "1", ResizeArray())
+                if parts.Length = 4 then current <- Some (parts[1], parts[2] = "1", ResizeArray())
             elif t.StartsWith frameMarkEnd then
                 match current with
                 | Some (name, forced, acc) ->
@@ -1977,7 +1980,7 @@ let private resolveShadowFrames (buckets: string list list) : string list list =
                         match facts.TryGetValue name with
                         | true, p -> p
                         | _ -> { Forced = false; Unknown = false; Callees = Set.empty }
-                    facts.[name] <- { prev with Forced = prev.Forced || direct }
+                    facts[name] <- { prev with Forced = prev.Forced || direct }
                     current <- None
                 | None -> ()
             else
@@ -1988,10 +1991,10 @@ let private resolveShadowFrames (buckets: string list list) : string list list =
     let peers = facts.Keys |> Set.ofSeq
     for (name, body) in bodies do
         let (unknown, callees) = scanBodyCalls peers body
-        let f = facts.[name]
+        let f = facts[name]
         // Union here too, for the shared-name case (see pass 1).
-        facts.[name] <- { f with Unknown = f.Unknown || unknown
-                                 Callees = Set.union f.Callees callees }
+        facts[name] <- { f with Unknown = f.Unknown || unknown
+                                Callees = Set.union f.Callees callees }
     // Pass 3: least fixpoint of `needs(f) = forced(f) || unknown(f) ||
     // exists g in callees(f). needs(g)`. Starting from false means a function
     // that only recurses into itself does not force its own frame.
@@ -2012,8 +2015,8 @@ let private resolveShadowFrames (buckets: string list list) : string list list =
             let t = line.TrimStart()
             if t.StartsWith frameMarkBegin then
                 let parts = t.Split([|' '|], 4)
-                if parts.Length = 4 && parts.[2] <> "N" && needs.Contains parts.[1] then
-                    Some (line.Substring(0, line.Length - t.Length) + parts.[3])
+                if parts.Length = 4 && parts[2] <> "N" && needs.Contains (parts[1]) then
+                    Some (line.Substring(0, line.Length - t.Length) + parts[3])
                 else None
             elif t.StartsWith frameMarkEnd then None
             else Some line))
@@ -2100,7 +2103,7 @@ and private genFuncDefCore (ctx: CodeGenContext) (builder: IRBuilder) (funcDef: 
         | ArrayElem arr -> $"{(cppArrayTypeStr arr)} {name}"
         | _ -> $"{(irTypeToCpp ty)} {name}"
     let pnames = paramCppNames ctx funcDef
-    let regularParams = funcDef.Params |> List.map (fun p -> paramStr pnames.[p.VarId] p.Type)
+    let regularParams = funcDef.Params |> List.map (fun p -> paramStr (pnames[p.VarId]) p.Type)
     // Captures are appended after the regular params (captureParamDecls).
     let captureParams = captureParamDecls funcDef.Captures |> List.map (fun (t, n) -> $"{t} {n}")
     let paramList = (regularParams @ captureParams) |> String.concat ", "
@@ -2117,7 +2120,7 @@ and private genFuncDefCore (ctx: CodeGenContext) (builder: IRBuilder) (funcDef: 
     // C++ name the signature declared.
     let bodyNames =
         funcDef.Params
-        |> List.fold (fun m p -> Map.add p.VarId pnames.[p.VarId] m) ctx.VarNames
+        |> List.fold (fun m p -> Map.add p.VarId (pnames[p.VarId]) m) ctx.VarNames
     let bodyNames =
         withCaptureNames CapturesAreParameters funcDef.Captures bodyNames
 
@@ -2209,14 +2212,14 @@ and private genFuncDefCore (ctx: CodeGenContext) (builder: IRBuilder) (funcDef: 
     // so a codegen exception cannot leave the scope stuck on.
     // Scratch reuse: the plan's donor for THIS body's return position, read
     // by genFuncBody's return arm; cleared after so no other body sees it.
-    Blade.Types.PoolReuseTable.setCurrentReturnDonor (Blade.Types.PoolReuseTable.tryReturnDonor funcDef.Id)
+    Blade.OptimizePlans.PoolReuseTable.setCurrentReturnDonor (Blade.OptimizePlans.PoolReuseTable.tryReturnDonor funcDef.Id)
     // PM03 same-cell return (A06): the shared certificate over THIS original
     // callable, read only by this ordinary function return (every other body
     // renderer passes None). An array return with a generic return donor is
     // the generic path's; any other array return records why it declines.
     let sameCell =
         match funcDef.RetType with
-        | ArrayElem _ when (Blade.Types.PoolReuseTable.tryReturnDonor funcDef.Id).IsNone && unforwardableCaptureRefusal.IsNone ->
+        | ArrayElem _ when (Blade.OptimizePlans.PoolReuseTable.tryReturnDonor funcDef.Id).IsNone && unforwardableCaptureRefusal.IsNone ->
             let callables = (IR.currentAnalysisCtx ()).Callables
             match Blade.SameCellReturn.certify callables (Blade.SameCellReturn.reachesSelf callables) funcDef with
             | Error why ->
@@ -2241,7 +2244,7 @@ and private genFuncDefCore (ctx: CodeGenContext) (builder: IRBuilder) (funcDef: 
                     (Blade.LinAlgPatterns.reproScopeDepth ()).Value <-
                         (Blade.LinAlgPatterns.reproScopeDepth ()).Value - 1
             else genFuncBodyWith bodyCtx builder bodyNames bodyInd sameCell funcDef.Body
-        finally Blade.Types.PoolReuseTable.setCurrentReturnDonor None
+        finally Blade.OptimizePlans.PoolReuseTable.setCurrentReturnDonor None
     // a certified body whose return arm was never reached (an emitted spine
     // the frame did not render as certified) records its decline here
     (match sameCell with
@@ -2285,8 +2288,8 @@ and private genFuncDefAsLambdaCore (ctx: CodeGenContext) (builder: IRBuilder) (f
         funcDef.Params
         |> List.map (fun p ->
             match p.Type with
-            | ArrayElem arr -> $"{(cppArrayTypeStr arr)} {pnames.[p.VarId]}"
-            | _ -> $"{(irTypeToCpp p.Type)} {pnames.[p.VarId]}")
+            | ArrayElem arr -> $"{(cppArrayTypeStr arr)} {pnames[p.VarId]}"
+            | _ -> $"{(irTypeToCpp p.Type)} {pnames[p.VarId]}")
         |> String.concat ", "
 
     let retType =
@@ -2310,7 +2313,7 @@ and private genFuncDefAsLambdaCore (ctx: CodeGenContext) (builder: IRBuilder) (f
         else
             (if paramList = "" then [] else [ paramList ]) @ (captureDecls |> List.map (fun (t, n) -> $"{t} {n}"))
             |> String.concat ", "
-    let bodyNames = funcDef.Params |> List.fold (fun m p -> Map.add p.VarId pnames.[p.VarId] m) ctx.VarNames
+    let bodyNames = funcDef.Params |> List.fold (fun m p -> Map.add p.VarId (pnames[p.VarId]) m) ctx.VarNames
     // Parity with genFuncDef (which folds captures in alongside params): the
     // body's IRVar references to captures resolve to the declared names.
     let bodyNames = withCaptureNames CapturesAreParameters funcDef.Captures bodyNames
@@ -2349,7 +2352,7 @@ and private genFuncDefAsLambdaCore (ctx: CodeGenContext) (builder: IRBuilder) (f
     // never silently -- rather than refuse the whole program.
     // Scratch reuse: the plan's donor for THIS body's return position, read
     // by genFuncBody's return arm; cleared after so no other body sees it.
-    Blade.Types.PoolReuseTable.setCurrentReturnDonor (Blade.Types.PoolReuseTable.tryReturnDonor funcDef.Id)
+    Blade.OptimizePlans.PoolReuseTable.setCurrentReturnDonor (Blade.OptimizePlans.PoolReuseTable.tryReturnDonor funcDef.Id)
     let bodyStmts =
         try
             if funcDef.IsRepro then
@@ -2360,7 +2363,7 @@ and private genFuncDefAsLambdaCore (ctx: CodeGenContext) (builder: IRBuilder) (f
                     (Blade.LinAlgPatterns.reproScopeDepth ()).Value <-
                         (Blade.LinAlgPatterns.reproScopeDepth ()).Value - 1
             else genFuncBody bodyCtx builder bodyNames bodyInd funcDef.Body
-        finally Blade.Types.PoolReuseTable.setCurrentReturnDonor None
+        finally Blade.OptimizePlans.PoolReuseTable.setCurrentReturnDonor None
     let reproNote =
         if funcDef.IsRepro
         then [$"{bodyInd}// [repro] main-local emission: routing vetoed, but the contraction attribute cannot attach to a lambda -- bind this function's inputs at module level to restore the full guarantee"]
@@ -2411,6 +2414,7 @@ let private genForwardDecls (fileScopeFuncs: IRFuncDef list) : string list =
 /// "data setup" (array literals, scalar lets, plain values). Used only by the
 /// split-timing path to decide which timing phase a binding's emitted code
 /// belongs to. Walks past IRLet/IRCompute wrappers to the operative form.
+// WALKER: spine -- follows the let-body chain to the operative form and admits the combinator family; default false = "data-setup phase", safe because isComputeBinding feeds only the split-timing report's phase label
 let rec private isComputeBindingExpr (e: IRExpr) : bool =
     match e with
     | IRCompute _ -> true
@@ -2466,7 +2470,7 @@ let private computeMainLocalFuncIds (modul: IRModule) (ctx0: CodeGenContext) : S
             (f.Id, Set.difference (Set.intersect (collectVarRefsIR f.Body) funcIds) captureIds))
         |> Map.ofList
     let inheritedCaptures (funcDef: IRFuncDef) =
-        uncapturedFuncRefs.[funcDef.Id]
+        uncapturedFuncRefs[funcDef.Id]
         |> Set.fold (fun acc g ->
             Set.union acc (Map.tryFind g capturesById |> Option.defaultValue Set.empty)) Set.empty
     let capturesModuleBinding (funcDef: IRFuncDef) =
@@ -2498,7 +2502,7 @@ let private computeMainLocalFuncIds (modul: IRModule) (ctx0: CodeGenContext) : S
                     (f.Captures |> List.map (_.Id) |> Set.ofList)
             (f.Id, Set.difference (Set.intersect (inheritedCaptures f) funcIds) localBound))
         |> Map.ofList
-    let refEdges (id: IRId) = Set.union uncapturedFuncRefs.[id] inheritedFuncRefs.[id]
+    let refEdges (id: IRId) = Set.union (uncapturedFuncRefs[id]) (inheritedFuncRefs[id])
     // A callable that captures another FUNCTION'S PARAMETER can never be a
     // main-local sibling, whatever its module captures say.
     //
@@ -2852,7 +2856,7 @@ let private emissionOrderedItems (modul: IRModule) (mainLocalFuncIds: Set<IRId>)
         let rec settle (acc: Map<IRId, IRId>) (fuel: int) =
             let next =
                 funcRefs |> Map.fold (fun (a: Map<IRId, IRId>) gid callees ->
-                    let kg = a.[gid]
+                    let kg = a[gid]
                     callees |> Set.fold (fun a2 fid ->
                         match Map.tryFind fid a2 with
                         | Some cur when kg < cur -> Map.add fid kg a2
@@ -2871,14 +2875,14 @@ let private emissionOrderedItems (modul: IRModule) (mainLocalFuncIds: Set<IRId>)
                 else
                     let callees = Map.tryFind id funcRefs |> Option.defaultValue Set.empty
                     let v = 1 + (callees |> Seq.fold (fun m c -> max m (h (Set.add id visiting) c)) 0)
-                    memo.[id] <- v
+                    memo[id] <- v
                     v
         h Set.empty
     let sortKey (id: IRId, item: Choice<IRBinding, IRFuncDef>) =
         let k = orderKey id
         match item with
-        | Choice2Of2 f when Set.contains f.Id mainLocalFuncIds && earliest.[f.Id] < k ->
-            (earliest.[f.Id], 0, height f.Id)
+        | Choice2Of2 f when Set.contains f.Id mainLocalFuncIds && earliest[f.Id] < k ->
+            (earliest[f.Id], 0, height f.Id)
         | _ -> (k, 1, 0)
     bindingItems @ funcItems |> List.sortBy sortKey
 
@@ -3663,7 +3667,7 @@ let genPrintArraySymAware (name: string) (indexTypes: IRIndexType list) : string
     // walk here would emit C++ that prints a cell set nothing else agrees with.
     indexTypes |> List.iter (fun idx ->
         if idx.Symmetry = SymWreath then
-            failwith (orbitStorageUnsupported "compact print (genPrintArraySymAware)" (orbitLevelsOf idx)))
+            Blade.Failure.unsupported (orbitStorageUnsupported "compact print (genPrintArraySymAware)" (orbitLevelsOf idx)))
     let dims =
         indexTypes |> List.fold (fun (acc, dimIdx) idx ->
             let idxRank = max 1 idx.Rank
@@ -3930,6 +3934,7 @@ let genPrintStatements (modul: IRModule) : string list =
     // wrapped value itself would (an eager reduce/scalar is unchanged by
     // compute -- `let s = reduce(xs, (+)) |> compute` must echo like the
     // computeless form). Unmaterialized loop values never print.
+    // WALKER: evaluator -- decides whether a binding value prints; default true = "a value", safe because isPrintableBinding first drops deferred, unforced and streamed bindings, and the interpreter's Print mirrors the same rule
     let rec printableValue (v: IRExpr) =
         match v with
         | IRCompute (IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRVar _ | IRFunctorMap _ | IRChoice _ | IRFallback _ | IRComposeMeth _ | IRBind _ | IRGuard _ | IRSequence _) -> true
@@ -4185,6 +4190,7 @@ let genPrintStatements (modul: IRModule) : string list =
                 // Look through IRCompute wrappers (from |> compute) to find
                 // the underlying combinator. Also check |> bind continuations
                 // and other materialization wrappers as needed.
+                // WALKER: spine -- peels IRCompute wrappers; default e = "the operative form", safe because isRaggedPeelOutput then tests only for IRApplyCombinator and every other form takes the ordinary print path
                 let rec unwrapMaterialization (e: IRExpr) : IRExpr =
                     match e with
                     | IRCompute inner -> unwrapMaterialization inner
@@ -4421,18 +4427,18 @@ let checkCudaStatuses (lines: string list) : string list =
     lines |> List.collect (fun (l: string) ->
         let m = cudaStatusCallRe.Match l
         if m.Success then
-            let api = m.Groups.["api"].Value
+            let api = m.Groups["api"].Value
             let label =
                 if api <> "cudaMemcpy" then api
-                elif m.Groups.["args"].Value.Contains "cudaMemcpyHostToDevice" then "cudaMemcpy H2D"
+                elif m.Groups["args"].Value.Contains "cudaMemcpyHostToDevice" then "cudaMemcpy H2D"
                 else "cudaMemcpy D2H"
-            let pre = m.Groups.["pre"].Value
-            let call = m.Groups.["call"].Value
+            let pre = m.Groups["pre"].Value
+            let call = m.Groups["call"].Value
             [ $"{pre}blade_dll::ck({call}, \"{label}\");" ]
         else
             let k = cudaLaunchRe.Match l
             if k.Success then
-                let ind = k.Groups.["ind"].Value
+                let ind = k.Groups["ind"].Value
                 [ l; $"{ind}blade_dll::ck(cudaGetLastError(), \"kernel launch\");" ]
             else [ l ])
 

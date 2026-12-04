@@ -395,7 +395,7 @@ let compileFile (filePath: string) (verbose: bool) (strictPins: bool) : Result<s
     if not (File.Exists filePath) then
         Error $"File not found: {filePath}"
     else
-        let testName = Path.GetFileNameWithoutExtension(filePath)
+        let testName = Blade.Nullness.fileStem filePath
         let (timing, swAll, mark) = phaseTimers ()
         match frontEndToIR filePath strictPins mark with
         | Error e -> Error e
@@ -420,7 +420,7 @@ let private compileArtifactWithUnguarded (options: Blade.CodeGenState.ProgramEmi
     if not (File.Exists filePath) then
         Error $"File not found: {filePath}"
     else
-        let testName = Path.GetFileNameWithoutExtension(filePath)
+        let testName = Blade.Nullness.fileStem filePath
         let (timing, swAll, mark) = phaseTimers ()
         match frontEndToIR filePath strictPins mark with
         | Error e -> Error e
@@ -456,7 +456,7 @@ let private compileArtifactWithUnguarded (options: Blade.CodeGenState.ProgramEmi
 /// the verb's coded failure instead of an artifact.
 let compileArtifactWith (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, string> =
     Blade.StackGuard.compileUnit (fun () -> compileArtifactWithUnguarded options filePath verbose strictPins) (fun d ->
-        let sm = try Some (Blade.Diagnostics.SourceMap.ofSources [ filePath, File.ReadAllText filePath ]) with _ -> None
+        let sm = try Some (Blade.Diagnostics.SourceMap.ofSources [ (filePath, File.ReadAllText filePath) ]) with _ -> None
         Error (Blade.Diagnostics.Render.render (not Console.IsErrorRedirected) sm d))
 
 /// The default-options spelling: no private-spool grant.
@@ -508,7 +508,7 @@ let private freshBuildDir (filePath: string) : string =
         sha.ComputeHash(Text.Encoding.UTF8.GetBytes(full.ToLowerInvariant()))
         |> Array.take 4 |> Array.map _.ToString("x2") |> String.concat ""
     let nonce = Guid.NewGuid().ToString("N").Substring(0, 8)
-    let name = Build.sanitizeFileName (Path.GetFileNameWithoutExtension full)
+    let name = Build.sanitizeFileName (Blade.Nullness.fileStem full)
     let dir = Path.Combine(buildRoot (), $"{name}-{tag}-{Environment.ProcessId}-{nonce}")
     Directory.CreateDirectory dir |> ignore
     dir
@@ -530,12 +530,15 @@ let private removeBuildDir (dir: string) =
 /// e.g. the BLAS shim without its define -- is an environment mismatch whose
 /// text is the diagnosis), and a failure with no compiler error located in
 /// the generated file (a linker error, a missing library, a timeout, no g++
-/// at all) is about the toolchain, not about generated code.
-let internal backendRejection (failure: string) (srcFile: string) : string option =
-    if failure.Contains "#error" then None
-    else
-        let fileName = Path.GetFileName srcFile
-        failure.Replace("\r\n", "\n").Split('\n')
+/// at all) is about the toolchain, not about generated code. Only a CompileFailed (the tool ran and rejected its
+/// input) can qualify, and its own OUTPUT is what is read (K17: no longer the printed sentence).
+let internal backendRejection (failure: BuildFailure) (srcFile: string) : string option =
+    match BuildFailure.compilerOutput failure with
+    | None -> None
+    | Some output when output.Contains "#error" -> None
+    | Some output ->
+        let fileName = Blade.Nullness.fileName srcFile
+        output.Replace("\r\n", "\n").Split('\n')
         |> Array.tryFind (fun l ->
             l.Contains fileName && (l.Contains ": error:" || l.Contains ": error " || l.Contains ": fatal error:"))
         |> Option.map (fun l ->
@@ -571,7 +574,7 @@ let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (fi
     // The generated source keeps the SOURCE's base name: it is spliced into
     // the emitted text (program name, timing lines), so a build directory
     // must not change what is emitted.
-    let baseName = Path.GetFileNameWithoutExtension(filePath)
+    let baseName = Blade.Nullness.fileStem filePath
     match compileArtifactWith options filePath verbose strictPins with
     | Error e -> Error { Text = e; KeepBuildDir = false }
     | Ok (LlvmArtifact ll) ->
@@ -584,7 +587,7 @@ let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (fi
         if verbose then
             eprintfn "[Emit] %s" llFile
         match Build.compileLlvmProgram llFile buildDir with
-        | Error e -> Error { Text = $"Compilation failed:\n{e}"; KeepBuildDir = false }
+        | Error e -> Error { Text = $"Compilation failed:\n{BuildFailure.text e}"; KeepBuildDir = false }
         | Ok exePath -> Ok exePath
     | Ok (CppArtifact (cppCode, _warnings)) ->
         // Infer backend from generated source: device kernels -> .cu + nvcc.
@@ -622,8 +625,8 @@ let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (fi
                 |> List.choose id
                 |> List.tryPick (fun f -> backendRejection e f |> Option.map (fun first -> (first, f)))
             match rejectedIn with
-            | Some (first, f) -> Error { Text = reportBackendRejection first e f buildDir verbose; KeepBuildDir = true }
-            | None -> Error { Text = $"Compilation failed:\n{e}"; KeepBuildDir = false }
+            | Some (first, f) -> Error { Text = reportBackendRejection first (BuildFailure.text e) f buildDir verbose; KeepBuildDir = true }
+            | None -> Error { Text = $"Compilation failed:\n{BuildFailure.text e}"; KeepBuildDir = false }
         | Ok exePath -> Ok exePath
 
 
@@ -647,16 +650,16 @@ let compileToExeWith (options: Blade.CodeGenState.ProgramEmissionOptions) (fileP
                 match outputPath with
                 | Some out -> Path.GetFullPath out
                 | None ->
-                    let srcDir = Path.GetDirectoryName(Path.GetFullPath filePath)
-                    Path.Combine(srcDir, Path.GetFileName exePath)
+                    let srcDir = match Blade.Nullness.directoryOf (Path.GetFullPath filePath) with Some d -> d | None -> Blade.Failure.unreachable "cli" $"the source file {filePath} has no directory"
+                    Path.Combine(srcDir, Blade.Nullness.fileName exePath)
             try
-                let destDir = Path.GetDirectoryName dest
-                if not (String.IsNullOrEmpty destDir) then Directory.CreateDirectory destDir |> ignore
+                let destDir = Blade.Nullness.directoryOf dest
+                match destDir with Some d when d <> "" -> Directory.CreateDirectory d |> ignore | _ -> ()
                 File.Copy(exePath, dest, true)
                 // Runtime DLLs the build copied beside the executable (NetCDF,
                 // OpenBLAS: Build.copyRuntimeDllBesideExe) travel with it.
                 for dll in Directory.GetFiles(buildDir, "*.dll") do
-                    let target = Path.Combine(Path.GetDirectoryName dest, Path.GetFileName dll)
+                    let target = Path.Combine((match destDir with Some d -> d | None -> Blade.Failure.unreachable "cli compile" "the copied executable has no directory"), Blade.Nullness.fileName dll)
                     if not (File.Exists target) then
                         try File.Copy(dll, target) with _ -> ()
                 if verbose then
@@ -707,7 +710,7 @@ let private reportCrash (filePath: string) (exitCode: int) (programOutput: strin
 let runFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (verbose: bool) (mpiRanks: int option) (strictPins: bool) : int =
     if not (File.Exists filePath) then reportFailure $"File not found: {filePath}"
     else
-    let srcDir = Path.GetDirectoryName(Path.GetFullPath filePath)
+    let srcDir = match Blade.Nullness.directoryOf (Path.GetFullPath filePath) with Some d -> d | None -> Blade.Failure.unreachable "cli" $"the source file {filePath} has no directory"
     let buildDir = freshBuildDir filePath
     let mutable keep = verbose
     try
@@ -723,7 +726,7 @@ let runFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: stri
                     | Some ranks -> runExecutableMpiIn srcDir ranks exePath
                 match ran with
                 | Error e ->
-                    eprintfn "Runtime error: %s" e
+                    eprintfn "Runtime error: %s" (BuildFailure.text e)
                     1
                 | Ok (exitCode, output) ->
                     printf "%s" output
@@ -768,7 +771,7 @@ let private runExeIn (cwd: string) (exeFile: string) : Result<int * string * str
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
         psi.WorkingDirectory <- cwd
-        use proc = System.Diagnostics.Process.Start(psi)
+        use proc = Blade.Nullness.startProcess psi
         let stdoutTask = Blade.Runtime.readToEndOffPool proc.StandardOutput
         let stderrTask = Blade.Runtime.readToEndOffPool proc.StandardError
         if proc.WaitForExit(60000) then
@@ -916,7 +919,7 @@ let replLoop () : int =
             // wrapper so the mutation persists.
             let (candidate, idx, hidden, row) = engine.AssignmentCandidate trimmed
             let current : RS.Placement = { Index = idx; Prefix = $"let {hidden} = ".Length; PrefixRow = row; SubLine = 1 }
-            let root = (RS.assignRe.Match (RS.classifyTarget trimmed)).Groups.[1].Value
+            let root = (RS.assignRe.Match (RS.classifyTarget trimmed)).Groups[1].Value
             match compileRunEcho candidate current (Some root) None with
             | None -> ()                                    // static/unknown/etc -> not kept
             | Some (lines, printed, _) ->
@@ -1149,7 +1152,7 @@ let internal mergeLlvmScatterRecords (ds: Blade.Effects.Decision list) (own: Bla
                 let kind (x: Blade.Effects.Decision) = Blade.OrbitFold.isActionRecord x
                 match pending |> Seq.tryFindIndex (fun o -> o.Span = d.Span && kind o = kind d) with
                 | Some ix ->
-                    let o = pending.[ix]
+                    let o = pending[ix]
                     pending.RemoveAt ix
                     let cppVerdict =
                         match d.Outcome with
@@ -1201,7 +1204,7 @@ let internal mergeLlvmTileRecords (ds: Blade.Effects.Decision list) (own: Blade.
         ds |> List.map (fun d ->
             match claim d with
             | Some ix ->
-                let o = pending.[ix]
+                let o = pending[ix]
                 pending.RemoveAt ix
                 let cppVerdict =
                     match d.Outcome with
@@ -1253,9 +1256,12 @@ let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
                 match Blade.IRValidate.validateIR program with
                 | Ok ir ->
                     (try
-                        CodeGen.genSelfContainedProgramFromIRWithOptions options ir (Path.GetFileNameWithoutExtension filePath) |> ignore
+                        CodeGen.genSelfContainedProgramFromIRWithOptions options ir (Blade.Nullness.fileStem filePath) |> ignore
                         CodeGen.takeUnhandledIRNodeDiagnostics () |> ignore
-                     with ex -> eprintfn "plan: code generation failed (%s); emission decisions are missing" ex.Message)
+                     // A refusal is part of the plan's report; an internal failure
+                     // is not a plan outcome and surfaces as itself (K17).
+                     with ex when not (Blade.StackGuard.isInternal ex) ->
+                         eprintfn "plan: code generation failed (%s); emission decisions are missing" ex.Message)
                     Some ir
                 | Error errs ->
                     eprintfn "plan: IR validation failed (%s); emission decisions are missing" (String.concat "; " errs)
@@ -1279,8 +1285,10 @@ let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
                         | None, _ -> Error "no clang found (set BLADE_LLVM_CLANG)"
                         | _, None -> Error "IR validation failed"
                         | Some _, Some ir ->
-                            (try EmitLlvm.tryEmitProgramNamed (Path.GetFileNameWithoutExtension filePath) ir
-                             with ex -> Error ex.Message)
+                            // As `compile` does: the lane's refusal is a verdict; an
+                            // internal failure surfaces as itself (K17).
+                            (try EmitLlvm.tryEmitProgramNamed (Blade.Nullness.fileStem filePath) ir
+                             with ex when not (Blade.StackGuard.isInternal ex) -> Error ex.Message)
                     // The LLVM emitter's OWN records: only its tile-core
                     // decisions (M6) are plan material; anything a shared
                     // layer recorded while it ran is a duplicate of the C++
@@ -1366,7 +1374,7 @@ let checkFile (filePath: string) (strictPins: bool) : int =
         // pre-module behavior, including the SourceMap key.
         match Blade.Parser.parseProgramWithFile (Some filePath) source with
         | Error e ->
-            let sm = Blade.Diagnostics.SourceMap.ofSources [ filePath, source ]
+            let sm = Blade.Diagnostics.SourceMap.ofSources [ (filePath, source) ]
             let d = Blade.Parser.diagnosticOfParseError (Some filePath) e
             reportFailure (Blade.Diagnostics.Render.render useColor (Some sm) d)
         | Ok entryProgram ->
@@ -1376,7 +1384,7 @@ let checkFile (filePath: string) (strictPins: bool) : int =
             | _ -> Blade.ModuleResolve.resolveEntry filePath source
         let sources =
             match resolution.Errors, resolution.Files with
-            | [], [ _single ] -> [ filePath, source ]
+            | [], [ _single ] -> [ (filePath, source) ]
             | _, files -> Blade.ModuleResolve.sourcesOf files
         let sm = Blade.Diagnostics.SourceMap.ofSources sources
         if not (List.isEmpty resolution.Errors) then
@@ -1412,9 +1420,7 @@ let checkFile (filePath: string) (strictPins: bool) : int =
                     // lowerCheckedProgram.
                     let lowered =
                         try Ok (Blade.Lowering.lowerTypedProgram typed (Some program) builder)
-                        with
-                        | Blade.Diagnostics.BladeDiagnosticException d -> Error d
-                        | ex -> Error (Blade.Diagnostics.mkError "BL6001" Blade.Diagnostics.PhIRValidate Blade.Ast.noSpan ex.Message)
+                        with ex -> Error (Blade.Lowering.funnelDiagnostic "BL6001" ex)
                     printTypeCheckWarnings useColor (Some sm) false
                     match lowered with
                     | Error d -> reportFailure (Blade.Diagnostics.Render.render useColor (Some sm) d)
@@ -1452,7 +1458,7 @@ let emitFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
             try
                 File.WriteAllText(outPath, text)
                 let outDir = Path.GetDirectoryName(Path.GetFullPath(outPath))
-                let outDir = if String.IsNullOrEmpty outDir then "." else outDir
+                let outDir = match outDir with Blade.Nullness.NullOrEmpty -> "." | Blade.Nullness.NonEmpty d -> d
                 // Ship the runtime next to the emitted source so the file
                 // compiles as-is with no -I: the C++ headers for a .cpp,
                 // the C shim for a .ll.
@@ -1468,7 +1474,7 @@ let emitFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
             printf "%s" text
             0
 
-/// `--strict-pins` regression block. A corpus entry can't express a FLAG's
-/// behavior, so this drives checkFile and compileFile (which compile/emit/run
-/// funnel through) against a temp file in-process. Uses corpus twins
-/// functions/026 (unpinned -> suggestion) / functions/029 (pin applied), inline so the test survives corpus renumbering.
+// `--strict-pins` regression block. A corpus entry can't express a FLAG's
+// behavior, so this drives checkFile and compileFile (which compile/emit/run
+// funnel through) against a temp file in-process. Uses corpus twins
+// functions/026 (unpinned -> suggestion) / functions/029 (pin applied), inline so the test survives corpus renumbering.

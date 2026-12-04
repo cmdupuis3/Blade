@@ -17,7 +17,7 @@ open Blade
 open Blade.Tests.TestHarness
 
 /// Same use-guard idiom as LinAlgTests.pinEnv (private there).
-let private pinEnv (name: string) (value: string) =
+let private pinEnv (name: string) (value: string | null) =
     let prior = System.Environment.GetEnvironmentVariable(name)
     System.Environment.SetEnvironmentVariable(name, value)
     { new System.IDisposable with
@@ -61,7 +61,7 @@ let runDoctorTests () : BlockResult =
     // row's status is not asserted -- but it must always name the root that
     // answered, and that root must exist, or the row cannot be acted on.
     let stdlibRow = checks |> List.find (fun c -> c.Key = "stdlib")
-    let namedRoot = stdlibRow.Detail.Split([| " -- "; " answers," |], StringSplitOptions.None).[0]
+    let namedRoot = stdlibRow.Detail.Split([| " -- "; " answers," |], StringSplitOptions.None)[0]
     check "stdlib row leads with a root that exists on disk"
         (stdlibRow.Status <> Doctor.StatusError && Directory.Exists namedRoot)
         (sprintf "%A: %s" stdlibRow.Status stdlibRow.Detail)

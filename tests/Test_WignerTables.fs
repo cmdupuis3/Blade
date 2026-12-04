@@ -87,8 +87,8 @@ let runWignerTablesTests () : BlockResult =
     // convention.
     let t112 = realCGDense 1 1 2
     check "real (1,1,2) (-1,+1,-2) entry = 1/sqrt(2) (F1 witness)"
-          (close t112.[0].[2].[0] (1.0 / sqrt 2.0))
-          (sprintf "coef %.17g, want %.17g" t112.[0].[2].[0] (1.0 / sqrt 2.0))
+          (close ((t112[0][2])[0]) (1.0 / sqrt 2.0))
+          (sprintf "coef %.17g, want %.17g" ((t112[0][2])[0]) (1.0 / sqrt 2.0))
 
     // ---- exchange antisymmetry of 1x1->1 (cross product) ----------------
     let t111 = realCGDense 1 1 1
@@ -97,8 +97,8 @@ let runWignerTablesTests () : BlockResult =
     for a in 0 .. 2 do
         for b in 0 .. 2 do
             for c in 0 .. 2 do
-                if abs (t111.[a].[b].[c] + t111.[b].[a].[c]) > 1e-12 then antisym <- false
-                if a = b && abs t111.[a].[b].[c] > 1e-12 then diagZero <- false
+                if abs ((t111[a][b])[c] + (t111[b][a])[c]) > 1e-12 then antisym <- false
+                if a = b && abs ((t111[a][b])[c]) > 1e-12 then diagZero <- false
     check "real (1,1,1) exchange-antisymmetric with zero diagonal" (antisym && diagZero) ""
 
     // ---- constants frozen in the ml-e2e corpus pins ---------------------

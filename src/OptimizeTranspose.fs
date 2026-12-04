@@ -9,6 +9,7 @@ open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
 open Blade.OptimizeStorage
+open Blade.OptimizePlans
 
 // ===========================================================================
 // TRANSPOSE NORMAL FORM (P2 entry, docs/plans/plan-identity-transpose-compute.md
@@ -89,11 +90,8 @@ let transposeElideEnabled () = gateOn Blade.Knobs.transposeElide
 /// elided (X shares Y's storage). Read by CodeGenBinding.genVarAliasBinding
 /// and EmitLlvm.bindNamed; only at main's top level (each emitter re-checks).
 module AliasElideTable =
-    open System.Threading
-    let private cell = new AsyncLocal<Set<IRId>>()
-    let private get () = match box cell.Value with null -> Set.empty | _ -> cell.Value
-    let reset () = cell.Value <- Set.empty
-    let record (id: IRId) = cell.Value <- Set.add id (get ())
+    let private get () = (plans ()).AliasElide
+    let record (id: IRId) = updatePlans (fun p -> { p with AliasElide = Set.add id (get ()) })
     let contains (id: IRId) : bool = Set.contains id (get ())
 
 let private recordTransposeNF (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
@@ -107,6 +105,7 @@ let private recordTransposeNF (subject: string) (outcome: Blade.Effects.Decision
 /// forms (a deferred map is not stored; reading it re-runs its kernel on
 /// current inputs) and minus calls (a callee may hand back storage a module
 /// binding owns). None = not proved fresh.
+// WALKER: whitelist -- admits array literals and fresh-pool forms (isFreshPoolFormWith) through a let prelude; default None = "not proved fresh", safe because freshStoredChain then declines and aliasPlanChain tries callRoot or declines
 let rec private freshRootForm (v: IRExpr) : string option =
     match v with
     // Literal operands of a forced map are hoisted into a let prelude.
@@ -130,6 +129,7 @@ let rec private freshRootForm (v: IRExpr) : string option =
 let internal freshStoredChain (modul: IRModule) : IRBinding -> Result<string * IRBinding list, string> =
     let arr = List.toArray modul.Bindings
     let indexOf = arr |> Array.mapi (fun i b -> (b.Id, i)) |> Map.ofArray
+    // WALKER: whitelist -- follows earlier top-level aliases to a fresh root or provider read; defaults Error = "not proved fresh", safe because aliasPlanChain then tries callRoot, else declines (the copy stays)
     let rec go (seen: Set<IRId>) (b: IRBinding) : Result<string * IRBinding list, string> =
         let isVirtual = match stripUnits b.Type with ArrayElem at -> at.IsVirtual | _ -> false
         if isVirtual then Error $"`{b.Name}` is a virtual array (it has no stored cells)"
@@ -145,9 +145,9 @@ let internal freshStoredChain (modul: IRModule) : IRBinding -> Result<string * I
         | IRVar (aid, _) ->
             match Map.tryFind aid indexOf, Map.tryFind b.Id indexOf with
             | Some ai, Some bi when ai < bi && not (seen.Contains aid) ->
-                match go (seen.Add b.Id) arr.[ai] with
-                | Ok (how, chain) -> Ok ($"an alias of `{arr.[ai].Name}`, {how}", b :: chain)
-                | Error why -> Error $"`{b.Name}` is an alias of `{arr.[ai].Name}`, and {why}"
+                match go (seen.Add b.Id) (arr[ai]) with
+                | Ok (how, chain) -> Ok ($"an alias of `{arr[ai].Name}`, {how}", b :: chain)
+                | Error why -> Error $"`{b.Name}` is an alias of `{arr[ai].Name}`, and {why}"
             | _ -> Error $"`{b.Name}` is an alias of a value that is not an earlier top-level binding"
         | v when isDeferredForm v -> Error $"`{b.Name}` is a deferred computation (not stored)"
         | v ->
@@ -269,7 +269,7 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
             if unwalkable.Value.IsNone then unwalkable.Value <- Some $"the types of `{owner}` cannot be walked ({ex.Message})"
             []
     let payX : IRExpr list [] =
-        arr |> Array.mapi (fun i b -> pay.[i] :: closedExtents [ pay.[i] ] [ b.Type ] b.Name)
+        arr |> Array.mapi (fun i b -> pay[i] :: closedExtents [ pay[i] ] [ b.Type ] b.Name)
     let fnX (f: IRCallable) : IRExpr list =
         f.Body
         :: closedExtents [ f.Body ]
@@ -281,7 +281,7 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
     let callableX = callables |> List.map (fun f -> (f.Id, fnX f)) |> Map.ofList
     let calleeRefs =
         callables |> List.map (fun f ->
-            (f, Set.union (refsOfAll callableX.[f.Id]) (f.Captures |> List.map _.Id |> Set.ofList)))
+            (f, Set.union (refsOfAll (callableX[f.Id])) (f.Captures |> List.map _.Id |> Set.ofList)))
     let assigned =
         let mutable s = Set.empty
         let visit (e: IRExpr) =
@@ -290,7 +290,7 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
                 | IRAssign (t, _) -> s <- Set.union s (collectVarRefsIR t)
                 | _ -> ()) e
         for es in payX do List.iter visit es
-        for f in callables do List.iter visit callableX.[f.Id]
+        for f in callables do List.iter visit (callableX[f.Id])
         s
     // WRITE-FREE, syntactically (fail closed). The shared write analysis
     // (`scheduleMayWriteIn`) judges a write to provably FRESH local storage
@@ -304,6 +304,7 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
     // write-free too, transitively.
     let funcsById = callables |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let letValue = arr |> Array.map (fun b -> (b.Id, b.Value)) |> Map.ofArray
+    // WALKER: spine -- follows top-level let aliases to a callable; default None = "not a callable", safe because aliasWriteClosure's directlyWrites1 counts an unresolved call head as a write, and refsOf keeps the id's own edges
     let rec resolveId (seen: Set<IRId>) (id: IRId) : IRCallable option =
         match Map.tryFind id funcsById with
         | Some f -> Some f
@@ -336,8 +337,8 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
     // runs nothing: only deferred forms and let aliases carry their payload
     // to the use (a stored binding's own payload is judged as a statement).
     let bodyOf =
-        (callables |> List.map (fun f -> (f.Id, callableX.[f.Id])))
-        @ (arr |> Array.mapi (fun i b -> (b, payX.[i]))
+        (callables |> List.map (fun f -> (f.Id, callableX[f.Id])))
+        @ (arr |> Array.mapi (fun i b -> (b, payX[i]))
                |> Array.filter (fun (b, _) ->
                    isDeferredForm b.Value || (match b.Value with IRVar _ -> true | _ -> false)
                    // a value that may CARRY code (a closure, a loop object, a tuple
@@ -379,10 +380,10 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
         while changed do
             changed <- false
             for i in 0 .. arr.Length - 1 do
-                let b = arr.[i]
+                let b = arr[i]
                 if not (members.Contains b.Id)
                    && not (try holdsNoStorage b.Type with _ -> false)
-                   && not (Set.isEmpty (Set.intersect payRefs.[i] members)) then
+                   && not (Set.isEmpty (Set.intersect (payRefs[i]) members)) then
                     members <- members.Add b.Id
                     changed <- true
             for (f, refs) in calleeRefs do
@@ -399,12 +400,12 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
         | Ok () ->
             let writingBinding =
                 [ 0 .. arr.Length - 1 ] |> List.tryFind (fun i ->
-                    not (Set.isEmpty (Set.intersect payRefs.[i] members)) && writes payX.[i])
+                    not (Set.isEmpty (Set.intersect (payRefs[i]) members)) && writes (payX[i]))
             match writingBinding with
-            | Some i -> Error $"`{arr.[i].Name}` names {named (Set.intersect payRefs.[i] members)} and may write (an assignment, a call to a writing callable, or an unresolved call -- a write to local storage counts: the copy it relies on is the one elided)"
+            | Some i -> Error $"`{arr[i].Name}` names {named (Set.intersect (payRefs[i]) members)} and may write (an assignment, a call to a writing callable, or an unresolved call -- a write to local storage counts: the copy it relies on is the one elided)"
             | None ->
                 let writingFn =
-                    calleeRefs |> List.tryFind (fun (f, _) -> members.Contains f.Id && writes callableX.[f.Id])
+                    calleeRefs |> List.tryFind (fun (f, _) -> members.Contains f.Id && writes (callableX[f.Id]))
                 match writingFn with
                 | Some (f, refs) -> Error $"function `{f.SourceName}` names {named (Set.intersect refs members)} and may write (an assignment, a writing callee or an unresolved call)"
                 | None ->
@@ -436,7 +437,7 @@ let private composeSwaps (rank: int) (swaps: (int * int) list) : int[] =
     let p = Array.init rank id
     for (d1, d2) in swaps do
         for k in 0 .. rank - 1 do
-            p.[k] <- (if p.[k] = d1 then d2 elif p.[k] = d2 then d1 else p.[k])
+            p[k] <- (if p[k] = d1 then d2 elif p[k] = d2 then d1 else p[k])
     p
 
 /// The MINIMAL swap sequence of p (INNERMOST first), deterministic: peel the
@@ -447,12 +448,12 @@ let private minimalSwaps (p: int[]) : (int * int) list =
     let outerFirst = ResizeArray<int * int>()
     let mutable k = 0
     while k < q.Length do
-        if q.[k] = k then k <- k + 1
+        if q[k] = k then k <- k + 1
         else
-            let a, b = min k q.[k], max k q.[k]
+            let a, b = min k (q[k]), max k (q[k])
             outerFirst.Add((a, b))
             for x in 0 .. q.Length - 1 do
-                q.[x] <- (if q.[x] = a then b elif q.[x] = b then a else q.[x])
+                q[x] <- (if q[x] = a then b elif q[x] = b then a else q[x])
     outerFirst |> Seq.rev |> List.ofSeq
 
 /// One node of a transpose chain in the normal form's typed map/action
@@ -476,6 +477,7 @@ let private tnfChainText (ops: TnfOp list) = ops |> List.map tnfOpText |> String
 
 /// Peel a chain: its ops INNERMOST first, and the base under it.
 let private tnfPeel (e: IRExpr) : TnfOp list * IRExpr =
+    // WALKER: spine -- peels transpose / negate / conjugate nodes off a chain; default (ops, b) = "the chain's base", safe because tnfRebuild puts the normal form back over that same base untouched
     let rec go (acc: TnfOp list) (e: IRExpr) =
         match e with
         | IRTranspose (inner, d1, d2) -> go (TnfSwap (d1, d2) :: acc) inner
@@ -565,12 +567,12 @@ let private tnAbsorbPointwise (ctx: TnContext) (mintedKernels: ResizeArray<IRId 
             info.Arrays |> List.tryPick (fun a ->
                 match a with
                 | IRTranspose (IRVar (x, xt), d1, d2) when min d1 d2 = 0 && max d1 d2 = 1 && (rank2Dense xt).IsSome && byId.ContainsKey x ->
-                    match chainOf byId.[x] with
+                    match chainOf (byId[x]) with
                     | Error why -> Some $"the transposed operand {why}"
                     | Ok _ -> None
                 | IRTranspose _ -> Some "a transposed operand is not a rank-2 swap of a top-level array"
                 | IRVar (y, yt) when (rank2Dense yt).IsSome && byId.ContainsKey y ->
-                    match chainOf byId.[y] with
+                    match chainOf (byId[y]) with
                     | Error why -> Some $"the operand {why}"
                     | Ok _ -> None
                 | _ -> Some "an operand is not a named dense rank-2 top-level array")
@@ -596,7 +598,7 @@ let private tnAbsorbPointwise (ctx: TnContext) (mintedKernels: ResizeArray<IRId 
             let bases =
                 info.Arrays |> List.choose (function IRTranspose (IRVar (x, _), _, _) -> Some x | _ -> None) |> List.distinct
             let seeds =
-                bases |> List.collect (fun x -> match chainOf byId.[x] with Ok (_, ch) -> ch |> List.map _.Id | Error _ -> [ x ])
+                bases |> List.collect (fun x -> match chainOf (byId[x]) with Ok (_, ch) -> ch |> List.map _.Id | Error _ -> [ x ])
                 |> Set.ofList
             match closure.Force() seeds with
             | Error why -> decline $"a transposed base may be written ({why}): the copy is the snapshot that keeps the earlier cells"
@@ -684,7 +686,7 @@ let private tnAbsorbFoldCompute (ctx: TnContext) (subject: string) (inRepro: boo
     let asWritten = IRReduceCompute (comp, k, seed)
     match comp with
     | IRApplyCombinator mi when (match mi.Arrays with [ IRTranspose _ ] -> true | _ -> false) ->
-        let (x, d1, d2) = match mi.Arrays with [ IRTranspose (x, d1, d2) ] -> (x, d1, d2) | _ -> failwith "unreachable"
+        let (x, d1, d2) = match mi.Arrays with [ IRTranspose (x, d1, d2) ] -> (x, d1, d2) | _ -> Blade.Failure.unreachable "optimizer (transpose)" "an operand list its guard excluded"
         let kernel = kernelOf k
         let kname = match kernel with Some c -> $"`{c.SourceName}`" | None -> "its kernel"
         let consumer = $"the fused fold reduce(method_for(transpose({nameOfExpr x}, [{d1}, {d2}])) <@> .., {kname}, seeded)"
@@ -942,7 +944,6 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
         | Some op -> $"a builtin `{operatorFunctionName op}`" + (if c.IsOmpParallel then " under `where omp`" else "")
         | None when not c.CommGroups.IsEmpty -> "a `comm`-licensed kernel"
         | None -> "a commutative kernel"
-    let isScalarTy (t: IRType) = match stripUnits t with ArrayElem _ -> false | IRTScalar _ | IRTIdxTagged _ -> true | _ -> false
     let rank2Dense (t: IRType) : (IRIndexType * IRIndexType) option =
         match stripUnits t with
         | ArrayElem at when not at.IsVirtual ->
@@ -953,7 +954,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
     let extentTxt (ix: IRIndexType) = match ix.Extent with IRLit (IRLitInt n) -> string n | _ -> "n"
     let nameOfExpr (e: IRExpr) =
         match e with
-        | IRVar (id, _) when byId.ContainsKey id -> $"`{byId.[id].Name}`"
+        | IRVar (id, _) when byId.ContainsKey id -> $"`{byId[id].Name}`"
         | IRVar (id, _) -> $"`__v{id}`"
         | _ -> "its operand"
     // A transpose base that is STORED (a fold reads each of its cells once,
@@ -968,9 +969,9 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
     // d's division past the seed's).
     let storedBase (prms: Set<IRId>) (b: IRExpr) : Result<string, string> =
         match b with
-        | IRVar (id, t) when byId.ContainsKey id ->
-            match chainOf byId.[id] with
-            | Ok (how, _) -> Ok $"`{byId.[id].Name}` is {how}"
+        | IRVar (id, _) when byId.ContainsKey id ->
+            match chainOf (byId[id]) with
+            | Ok (how, _) -> Ok $"`{byId[id].Name}` is {how}"
             | Error why -> Error $"the transposed base is not proved stored: {why}"
         | IRVar (id, t) when prms.Contains id ->
             (match stripUnits t with
@@ -1123,7 +1124,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                 | None, _ when copyBind -> Error "the base is not a parameter of the function (a body-local base may be a staging pool the C++ lane lets the binding alias)"
                 | None, _ -> Error "inside a function body v1 admits the identity only over a fresh base or as an assignable let's whole value (a returned operand would alias the caller's argument)"
                 | Some _, IRVar (vid, _) when byId.ContainsKey vid ->
-                    match chainOf byId.[vid] with
+                    match chainOf (byId[vid]) with
                     | Error why -> Error $"the base {why}"
                     | Ok (how, chain) ->
                         if copyBind then Ok $"{copyTxt}; the base is {how}; the alias plan decides whether that copy is needed"
@@ -1162,9 +1163,9 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                 let spliced : (TnfOp list * IRExpr * string * IRId list) option =
                     match site, base1 with
                     | Some _, IRVar (cid, _) when named.ContainsKey cid ->
-                        let (opsC, rootExpr, mids) = named.[cid]
-                        let cName = byId.[cid].Name
-                        let rootName = match rootExpr with IRVar (rid, _) when byId.ContainsKey rid -> byId.[rid].Name | _ -> "?"
+                        let (opsC, rootExpr, mids) = named[cid]
+                        let cName = byId[cid].Name
+                        let rootName = match rootExpr with IRVar (rid, _) when byId.ContainsKey rid -> byId[rid].Name | _ -> "?"
                         let through = $"through `{cName}` (`{cName}` = {tnfChainText opsC} of `{rootName}`)"
                         let combined = opsC @ ops0
                         let rankOf () = dimCount (try typeOf rootExpr with _ -> IRTUnit)
@@ -1185,7 +1186,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                         else
                         match rootExpr with
                         | IRVar (rid, _) when byId.ContainsKey rid ->
-                            match chainOf byId.[rid] with
+                            match chainOf (byId[rid]) with
                             | Error why -> declineSplice $"the root {why}"; None
                             | Ok (how, chain) ->
                                 let seeds = Set.ofList (mids @ (chain |> List.map _.Id))
@@ -1296,7 +1297,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                 && (try aliasableArrayType b.Type with _ -> false)
             (match tnfPeel v' with
              | (ops, (IRVar (rid, _) as rootExpr)) when plain && not ops.IsEmpty
-                                                       && byId.ContainsKey rid && indexOf.[rid] < indexOf.[b.Id] ->
+                                                       && byId.ContainsKey rid && indexOf[rid] < indexOf[b.Id] ->
                 let entry =
                     match Map.tryFind rid named with
                     | Some (opsR, rootR, midsR) -> (opsR @ ops, rootR, midsR @ [ b.Id ])
@@ -1347,7 +1348,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                 | None -> decided <- decided.Add cid
                 | Some cb ->
                     let readers = readersOf cid
-                    let through = splicedThrough.[cid] |> List.rev |> List.distinct |> List.map (fun s -> $"`{s}`") |> String.concat ", "
+                    let through = splicedThrough[cid] |> List.rev |> List.distinct |> List.map (fun s -> $"`{s}`") |> String.concat ", "
                     let ev = $"the chain(s) of {through} spliced through `{cb.Name}` and read its root"
                     match readers, printSelection with
                     // decided below, once no further elision can free it (a
@@ -1373,7 +1374,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
             | None -> ()
             | Some cb ->
                 let readers = readersOf cid
-                let through = splicedThrough.[cid] |> List.rev |> List.distinct |> List.map (fun s -> $"`{s}`") |> String.concat ", "
+                let through = splicedThrough[cid] |> List.rev |> List.distinct |> List.map (fun s -> $"`{s}`") |> String.concat ", "
                 recordTransposeNF cb.Name (Blade.Effects.Declined $"""`{cb.Name}` is kept: it is still read by {readers |> List.distinct |> String.concat ", "} (its storage is needed there)""")
                     [ $"the chain(s) of {through} spliced through `{cb.Name}` and read its root" ]
     // Minted range-map kernels sit right after the kernel they call (the
@@ -1442,20 +1443,21 @@ let private aliasPlanChain (programFuncs: IRCallable list) (modul: IRModule) : I
         let rootLocals = localBinders root
         for r in collectVarRefsIR root do visitIn rootLocals r
         if unknown.IsEmpty then Ok seen else Error unknown
+    // WALKER: whitelist -- follows aliases to a call of a module callable or a non-fresh compute and computes its fail-closed reach; default None = "not admitted", safe because aliasPlanChain then returns freshStoredChain's Error (the copy stays)
     let rec callRoot (seen: Set<IRId>) (b: IRBinding) : Result<string * IRBinding list * Set<IRId>, string> option =
         match b.Value with
         | IRVar (aid, _) ->
             match Map.tryFind aid indexOf, Map.tryFind b.Id indexOf with
             | Some ai, Some bi when ai < bi && not (seen.Contains aid) ->
-                callRoot (seen.Add b.Id) arr.[ai]
-                |> Option.map (Result.map (fun (how, chain, reach) -> ($"an alias of `{arr.[ai].Name}`, {how}", b :: chain, reach)))
+                callRoot (seen.Add b.Id) (arr[ai])
+                |> Option.map (Result.map (fun (how, chain, reach) -> ($"an alias of `{arr[ai].Name}`, {how}", b :: chain, reach)))
             | _ -> None
         | v when not (Map.containsKey b.Id modul.ProviderReads)
                  && not (modul.CompoundInits.ContainsKey b.Id || modul.SparseInits.ContainsKey b.Id || modul.RandomInits.ContainsKey b.Id) ->
             let how =
                 match v with
                 | CallOfNamed (fid, _, _, _) when funcsById.ContainsKey fid ->
-                    Some $"a call of `{funcsById.[fid].SourceName}` (its reach is never written either)"
+                    Some $"a call of `{funcsById[fid].SourceName}` (its reach is never written either)"
                 // A `|> compute` that is no fresh pool (freshStoredChain
                 // declined it): it may be the identity on what it names.
                 | IRCompute inner when (match inner with IRVar _ -> false | _ -> true) ->
@@ -1527,11 +1529,12 @@ let planAliasElision (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (m
         | IRVar (srcId, _) when byId.ContainsKey srcId
                                && (b.IsMutable || modul.MutableArrayLets.Contains b.Id)
                                && isArray b.Type ->
-            decide b.Name b.Id b.Name b.Type byId.[srcId]
+            decide b.Name b.Id b.Name b.Type (byId[srcId])
         | _ ->
             // The binding's top-level let CHAIN (a block value: genLetChainBinding
             // emits each let at main's top level, nothing scope-freed): an
             // assignable block let over a module array copies like a binding.
+            // WALKER: spine -- collects a binding's top-level let chain; default [] = "end of the chain", safe because planAliasElision plans only lets it lists, and an unlisted let keeps its copy-on-bind
             let rec chainLets (e: IRExpr) =
                 match e with
                 | IRLet (id, v, rest) -> (id, v) :: chainLets rest
@@ -1541,7 +1544,7 @@ let planAliasElision (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (m
                 | IRVar (srcId, vty) when byId.ContainsKey srcId
                                           && modul.MutableArrayLets.Contains id
                                           && isArray vty ->
-                    decide b.Name id $"__v{id}" vty byId.[srcId]
+                    decide b.Name id $"__v{id}" vty (byId[srcId])
                 | _ -> ()
 
 // ===========================================================================
@@ -1617,7 +1620,7 @@ let recordAliasIdentity (programFuncs: IRCallable list) (foreignRefs: Set<IRId>)
                     let storage =
                         match b.Value with
                         | IRVar (srcId, _) when byId.ContainsKey srcId ->
-                            match admission b.Id b.Type byId.[srcId] with
+                            match admission b.Id b.Type (byId[srcId]) with
                             | Ok _ ->
                                 "storage: the read-only alias plan admits the same alias (it shares the pool unless BLADE_TRANSPOSE_ELIDE=0; the identity does not depend on that knob)"
                             | Error why ->
@@ -1628,6 +1631,6 @@ let recordAliasIdentity (programFuncs: IRCallable list) (foreignRefs: Set<IRId>)
                                 // decline here means it admitted a write the
                                 // plan sees, and the program's types may rest
                                 // on a false equality. Fail loudly.
-                                failwith $"internal: stored-alias identity disagreement: the checker gave `{e.Alias}` the identity of `{e.Root}` (never written), but the read-only alias plan declines the same alias: {why}"
+                                Blade.Failure.internalError "optimizer (alias identity)" $"stored-alias identity disagreement: the checker gave `{e.Alias}` the identity of `{e.Root}` (never written), but the read-only alias plan declines the same alias: {why}"
                         | _ -> "storage: after lowering the binding is no plain alias the read-only alias plan reads"
                     record Blade.Effects.Applied (ev @ [ storage ])

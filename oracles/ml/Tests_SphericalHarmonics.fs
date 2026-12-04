@@ -28,11 +28,11 @@ module Tests_SphericalHarmonics =
             let v = [| rng.NextDouble() * 2.0 - 1.0
                        rng.NextDouble() * 2.0 - 1.0
                        rng.NextDouble() * 2.0 - 1.0 |]
-            let got = SphericalHarmonics.evalUpTo 2 v.[0] v.[1] v.[2]
-            let want = specY v.[0] v.[1] v.[2]
+            let got = SphericalHarmonics.evalUpTo 2 (v[0]) (v[1]) (v[2])
+            let want = specY (v[0]) (v[1]) (v[2])
             for l in 0 .. 2 do
                 // Spec constants have 8 digits; tolerance reflects that.
-                checkArrayClose $"Y_{l} matches spec table, sample {i}" 5e-7 want.[l] got.[l]
+                checkArrayClose $"Y_{l} matches spec table, sample {i}" 5e-7 (want[l]) (got[l])
 
         section "spherical harmonics: closed-form identities"
 
@@ -40,8 +40,8 @@ module Tests_SphericalHarmonics =
         let v0 = Rotations.randomUnitVector rng
         let s = 1.7
         for l in 0 .. 4 do
-            let a = SphericalHarmonics.eval l (s * v0.[0]) (s * v0.[1]) (s * v0.[2])
-            let b = SphericalHarmonics.eval l v0.[0] v0.[1] v0.[2]
+            let a = SphericalHarmonics.eval l (s * v0[0]) (s * v0[1]) (s * v0[2])
+            let b = SphericalHarmonics.eval l (v0[0]) (v0[1]) (v0[2])
                     |> Array.map (fun t -> t * s ** float l)
             checkArrayClose $"homogeneity degree {l}" 1e-10 b a
 
@@ -49,8 +49,8 @@ module Tests_SphericalHarmonics =
         // Pins the normalization exactly, for every degree.
         for l in 0 .. 4 do
             let v = [| 0.3; -0.8; 0.6 |]
-            let r2 = v.[0] * v.[0] + v.[1] * v.[1] + v.[2] * v.[2]
-            let y = SphericalHarmonics.eval l v.[0] v.[1] v.[2]
+            let r2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+            let y = SphericalHarmonics.eval l (v[0]) (v[1]) (v[2])
             let sumSq = y |> Array.sumBy (fun t -> t * t)
             let expect = float (2 * l + 1) / (4.0 * Math.PI) * r2 ** float l
             checkClose $"addition theorem degree {l}" 1e-10 expect sumSq
@@ -60,14 +60,14 @@ module Tests_SphericalHarmonics =
             let r = Rotations.randomRotation rng
             let v = Rotations.randomUnitVector rng
             let rv = matVec r v
-            let n1 = SphericalHarmonics.eval l v.[0] v.[1] v.[2] |> Array.sumBy (fun t -> t * t)
-            let n2 = SphericalHarmonics.eval l rv.[0] rv.[1] rv.[2] |> Array.sumBy (fun t -> t * t)
+            let n1 = SphericalHarmonics.eval l (v[0]) (v[1]) (v[2]) |> Array.sumBy (fun t -> t * t)
+            let n2 = SphericalHarmonics.eval l (rv[0]) (rv[1]) (rv[2]) |> Array.sumBy (fun t -> t * t)
             checkClose $"norm invariance degree {l}" 1e-10 n1 n2
 
         // Y_to layout = concatenation of per-degree blocks = IrrepsIdx<sh_spec>.
         let vv = Rotations.randomUnitVector rng
-        let cat = SphericalHarmonics.evalUpTo 3 vv.[0] vv.[1] vv.[2] |> Array.concat
-        checkArrayClose "yTo = concatenated blocks" 0.0 cat (SphericalHarmonics.yTo 3 vv.[0] vv.[1] vv.[2])
+        let cat = SphericalHarmonics.evalUpTo 3 (vv[0]) (vv[1]) (vv[2]) |> Array.concat
+        checkArrayClose "yTo = concatenated blocks" 0.0 cat (SphericalHarmonics.yTo 3 (vv[0]) (vv[1]) (vv[2]))
         check "yTo extent = IrrepsIdx extent of shSpec"
             ((SphericalHarmonics.yTo 3 0.1 0.2 0.3).Length = IrrepsIdx.extent (Irreps.shSpec 3))
 
@@ -85,7 +85,7 @@ module Tests_SphericalHarmonics =
             for i in 0 .. 2 * l do
                 for j in 0 .. 2 * l do
                     let expect = if i = j then 1.0 else 0.0
-                    dev <- max dev (abs (ident.[i].[j] - expect))
+                    dev <- max dev (abs (ident[i][j] - expect))
             check (sprintf "D_%d orthogonal (dev %.2g)" l dev) (dev < 1e-8)
 
             // Defining property on fresh vectors.
@@ -93,8 +93,8 @@ module Tests_SphericalHarmonics =
             for _ in 1 .. 5 do
                 let v = Rotations.randomUnitVector rngD
                 let rv = matVec r v
-                let lhs = SphericalHarmonics.eval l rv.[0] rv.[1] rv.[2]
-                let rhs = matVec d (SphericalHarmonics.eval l v.[0] v.[1] v.[2])
+                let lhs = SphericalHarmonics.eval l (rv[0]) (rv[1]) (rv[2])
+                let rhs = matVec d (SphericalHarmonics.eval l (v[0]) (v[1]) (v[2]))
                 worst <- max worst (maxAbsDiff lhs rhs)
             check (sprintf "Y_%d(Rv) = D_%d Y_%d(v) on fresh vectors (dev %.2g)" l l l worst) (worst < 1e-8)
 
@@ -105,7 +105,7 @@ module Tests_SphericalHarmonics =
             let mutable hdev = 0.0
             for i in 0 .. 2 * l do
                 for j in 0 .. 2 * l do
-                    hdev <- max hdev (abs (d12.[i].[j] - d1d2.[i].[j]))
+                    hdev <- max hdev (abs (d12[i][j] - d1d2[i][j]))
             check (sprintf "D_%d homomorphism (dev %.2g)" l hdev) (hdev < 1e-7)
 
         // applyRep: scalars untouched, vector block = D_1 action.
@@ -113,7 +113,7 @@ module Tests_SphericalHarmonics =
         let r = Rotations.randomRotation rngD
         let feat = [| 3.5; -1.25; 0.4; 0.9; -0.2 |]
         let out = Rotations.applyRep spec r feat
-        check "applyRep leaves scalars fixed" (out.[0] = feat.[0] && out.[1] = feat.[1])
+        check "applyRep leaves scalars fixed" (out[0] = feat[0] && out[1] = feat[1])
         let d1 = Rotations.wignerD 1 r
         let vec = matVec d1 (Array.sub feat 2 3)
         checkArrayClose "applyRep vector block = D_1 v" 1e-12 vec (Array.sub out 2 3)

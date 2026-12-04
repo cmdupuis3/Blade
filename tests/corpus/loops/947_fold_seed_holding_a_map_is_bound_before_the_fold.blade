@@ -1,0 +1,40 @@
+// TEST: A Fold Seed Holding A Map Is Bound Before The Fold
+// ============================================================================
+// K10 finding F13 (ledger G350): a fold SEED that is a block holding a map, or
+// that is itself a fused fold, was refused by the C++ lane (BL7004: the seed
+// was rendered as one inline expression, where a map has no rendering), even
+// with `|> compute` written by hand; the LLVM lane and the interpreter ran it.
+// Such a seed is bound now -- at the seed stage, after the fold's operand
+// stage and before its traversal (the G207 order, loops/952) -- its map
+// evaluated once. The
+// function-body seed is G346's F11 shape: before F11 the interpreter ran the
+// writing map once per read (a counter of 6 for 3 cells), so each of the two
+// writing seeds below must leave exactly 3 on the counter: n = 6.
+// r1 = 6 + (12 + 12) = 30 (module seed block); r2 likewise in a function;
+// r3 = 6 + 12 = 18 (a seed that is a fused fold); r4 = (2 + 3 + 4) + 12 = 21
+// (a fused fold over a map with a block seed, the map computed by hand).
+// ============================================================================
+let mut cnt: Array<Float64 like Idx<1>> = [0.0]
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let r1 = reduce(xs, (+), {
+    let m = method_for(xs) <@> lambda(x) -> { cnt(0) = cnt(0) + 1.0; x * 2.0 }
+    reduce(m, (+)) + reduce(m, (+))
+})
+function f(s: Float64) -> Float64 = reduce(xs, (+), {
+    let m = method_for(xs) <@> lambda(x) -> { cnt(0) = cnt(0) + 1.0; x * s }
+    reduce(m, (+)) + reduce(m, (+))
+})
+let r2 = f(2.0)
+let r3 = reduce(xs, (+), reduce(method_for(xs) <@> lambda(x) -> x * 2.0, (+)))
+let r4 = reduce(method_for(xs) <@> lambda(x) -> x + 1.0, (+), {
+    let m = (method_for(xs) <@> lambda(x) -> x * 2.0) |> compute
+    reduce(m, (+))
+})
+let n = cnt(0)
+// EXPECT: cnt = [6.0]
+// EXPECT: xs = [1.0, 2.0, 3.0]
+// EXPECT: r1 = 30.0
+// EXPECT: r2 = 30.0
+// EXPECT: r3 = 18.0
+// EXPECT: r4 = 21.0
+// EXPECT: n = 6.0

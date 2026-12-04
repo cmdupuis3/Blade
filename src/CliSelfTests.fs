@@ -183,7 +183,7 @@ type internal CliCase =
       /// The verb and its arguments.
       Args: string list
       /// The CHILD environment, in `spawnWith`'s convention: a null value unsets.
-      Env: (string * string) list
+      Env: (string * (string | null)) list
       /// Every check must hold for a pass.
       Expect: CliExpect list
       Detail: CliDetail }
@@ -227,7 +227,7 @@ let rec private cliDetailText (detail: CliDetail) (passed: bool) (out: string, e
 /// `spawnWith` (environment, working directory, arguments), check, and record
 /// one result line per case under the case's name.
 let internal runCliCases
-        (spawnWith: (string * string) list -> string -> string list -> int * string * string)
+        (spawnWith: (string * (string | null)) list -> string -> string list -> int * string * string)
         (record: string -> TH.Outcome -> string -> unit)
         (dir: string) (cases: CliCase list) : unit =
     for cliCase in cases do
@@ -281,7 +281,7 @@ type internal CliSmokeContext =
     { Record: string -> TH.Outcome -> string -> unit
       RecordCase: string -> bool -> string -> unit
       Spawn: string -> string list -> int * string * string
-      SpawnWith: (string * string) list -> string -> string list -> int * string * string
+      SpawnWith: (string * (string | null)) list -> string -> string list -> int * string * string
       Beside: string -> string list
       SelfExe: string option
       ResolveTest: string list -> TestInvocation }
@@ -302,7 +302,7 @@ let private cliSmokeCompileRun (ctx: CliSmokeContext) : unit =
                 record runTest TH.Fail (e.Replace("\n", " | "))
             | Ok exePath ->
                 (match runExecutable exePath with
-                 | Error e -> record runTest TH.Fail e
+                 | Error e -> record runTest TH.Fail (BuildFailure.text e)
                  | Ok (0, output) when output.Contains "x = 7" ->
                      record runTest TH.Pass ""
                  | Ok (code, output) ->
@@ -310,7 +310,7 @@ let private cliSmokeCompileRun (ctx: CliSmokeContext) : unit =
                 // Non-verbose compiles must clean up: only source + executable remain.
                 let leftovers =
                     Directory.GetFiles(tmpDir)
-                    |> Array.map Path.GetFileName
+                    |> Array.map Blade.Nullness.fileName
                     |> Array.filter (fun f ->
                         f.EndsWith(".cpp") || f.EndsWith(".cu") || f.EndsWith(".hpp") || f.EndsWith(".h"))
                 if Array.isEmpty leftovers then
@@ -367,7 +367,7 @@ let private cliSmokePrintSelection (ctx: CliSmokeContext) : unit =
          let z = Float64([1.0, 2.0, 3.0])\n"
     let withPrint (v: string option) (f: unit -> unit) =
         let prior = System.Environment.GetEnvironmentVariable "BLADE_PRINT"
-        System.Environment.SetEnvironmentVariable("BLADE_PRINT", (match v with Some s -> s | None -> null))
+        System.Environment.SetEnvironmentVariable("BLADE_PRINT", (Option.toObj v))
         try f () finally System.Environment.SetEnvironmentVariable("BLADE_PRINT", prior)
     let cppOf (label: string) (src: string) : Result<string, string> =
         match Blade.Lowering.lower src with
@@ -520,12 +520,12 @@ let private cliSmokePrintSelection (ctx: CliSmokeContext) : unit =
                         recordCase "print: compiled run honours the selection"
                             (out.Contains "y = 14" && not (out.Contains "x = 7") && not (out.Contains "z = ")) out
                     | Ok (code, out) -> record "print: compiled run honours the selection" TH.Fail $"exit {code}: {out}"
-                    | Error e -> record "print: compiled run honours the selection" TH.Fail e)
+                    | Error e -> record "print: compiled run honours the selection" TH.Fail (BuildFailure.text e))
         finally
             try Directory.Delete(pDir, true) with _ -> ()
 
 let private cliSmokeFlagsHelpIce (ctx: CliSmokeContext) : unit =
-    let { Record = record; RecordCase = recordCase } = ctx
+    let { RecordCase = recordCase } = ctx
     // --- One flag parser for every file verb ---
     //
     // Only `run` used to parse its flags; every other verb matched an exact
@@ -575,14 +575,15 @@ let private cliSmokeFlagsHelpIce (ctx: CliSmokeContext) : unit =
 
     // --- BL9002: generated code the C++ back end rejects is a Blade bug ---
     let cppPath = Path.Combine(Path.GetTempPath(), "blade-build", "prog-1-2-3", "prog.cpp")
-    let gxx =
-        $"Compilation failed (exit 1):\n{cppPath}: In function 'int main()':\n{cppPath}:12:8: error: redeclaration of 'double scale'\n{cppPath}:10:8: note: 'double scale' previously declared here\nCommand: g++ -O3"
+    // Failures built through the same named functions Build uses (K17: a BuildFailure is constructed only there).
+    let gxxFailure = BuildFailure.gppFailed 1 $"{cppPath}: In function 'int main()':\n{cppPath}:12:8: error: redeclaration of 'double scale'\n{cppPath}:10:8: note: 'double scale' previously declared here" "-O3"
+    let gxx = BuildFailure.text gxxFailure
     recordCase "ICE: a g++ error in the generated file is a back-end rejection"
-        (backendRejection gxx cppPath = Some "error: redeclaration of 'double scale'") ""
+        (backendRejection gxxFailure cppPath = Some "error: redeclaration of 'double scale'") ""
     recordCase "ICE: an #error refusal keeps its own text (BL7004 channel / header gate)"
-        ((backendRejection $"Compilation failed (exit 1):\n{cppPath}:3:2: error: #error BLAS gate off" cppPath).IsNone) ""
+        ((backendRejection (BuildFailure.gppFailed 1 $"{cppPath}:3:2: error: #error BLAS gate off" "-O3") cppPath).IsNone) ""
     recordCase "ICE: a link failure is a toolchain problem, not generated code"
-        ((backendRejection "Compilation failed (exit 1):\nC:/msys64/ucrt64/bin/ld.exe: cannot find -lnetcdf\ncollect2.exe: error: ld returned 1 exit status" cppPath).IsNone) ""
+        ((backendRejection (BuildFailure.gppFailed 1 "C:/msys64/ucrt64/bin/ld.exe: cannot find -lnetcdf\ncollect2.exe: error: ld returned 1 exit status" "-O3") cppPath).IsNone) ""
     (let dir = Path.Combine(Path.GetTempPath(), "blade_ice_" + Guid.NewGuid().ToString("N"))
      Directory.CreateDirectory dir |> ignore
      try
@@ -601,7 +602,7 @@ let private cliVerbsUsageCases : CliCase list =
           Detail = OnFail (OutHead 200) }
       { cliCase with
           Name = "cli: `check f --verbose` is a check, not an unrecognized command"
-          Files = [ "v.blade", "let x: Int64 = 1 + 2 * 3\n" ]
+          Files = [ ("v.blade", "let x: Int64 = 1 + 2 * 3\n") ]
           Args = [ "check"; "v.blade"; "--verbose" ]
           Expect = [ ExitIs 0; OutHas "OK" ] }
       { cliCase with
@@ -618,14 +619,14 @@ let private cliVerbsUsageLaterCases : CliCase list =
       { cliCase with
           Name = "cli: `check` reports a lowering refusal as spanned BL6002"
           Files =
-            [ "cf.blade",
+            [ ("cf.blade",
               "function f(x: Array<Float64 like Idx<5>>) -> Float64 = {\n"
               + "    let m = mask(x, lambda(q) -> q > 2.0)\n"
               + "    let c = compound(x, m)\n"
               + "    reduce(c, (+))\n"
               + "}\n"
               + "let a = Float64([1.0, 2.0, 3.0, 4.0, 5.0])\n"
-              + "let s = f(a)\n" ]
+              + "let s = f(a)\n") ]
           Args = [ "check"; "cf.blade" ]
           Expect = [ ExitIsNot 0; ErrHas "BL6002"; ErrHas "cf.blade:3:13"; OutLacks "OK" ] }
       // `plan` records the decisions only code generation makes (here the
@@ -634,11 +635,11 @@ let private cliVerbsUsageLaterCases : CliCase list =
       { cliCase with
           Name = "cli: `plan` lists the storage and iteration decisions codegen makes"
           Files =
-            [ "cov.blade",
+            [ ("cov.blade",
               "type TimeIdx = Idx<2>\n"
               + "let A: Array<Float64 like Idx<2>, TimeIdx> = [[1.0, 2.0], [3.0, 4.0]]\n"
               + "let k = lambda(a: Array<Float64 like TimeIdx>, b: Array<Float64 like TimeIdx>) where comm(a, b) -> prodsum(a, b)\n"
-              + "let r = method_for(A, A) <@> k |> compute\n" ]
+              + "let r = method_for(A, A) <@> k |> compute\n") ]
           Args = [ "plan"; "cov.blade" ]
           Expect =
             [ ExitIs 0; OutHas "[symmetric-storage v1] r"; OutHas "[triangular-iteration v1] r"
@@ -658,7 +659,7 @@ let private cliVerbsUsageLaterCases : CliCase list =
       { cliCase with
           Name = "cli: `plan` prints one verdict line per declared symmetry claim"
           Files =
-            [ "claims.blade",
+            [ ("claims.blade",
               "let A: Array<Float64 like Idx<4>> = [1.0, -2.0, 3.5, 0.25]\n"
               + "let W: Array<Float64 like Idx<3>, Idx<2>> = [[1.0, 2.0], [0.5, -1.0], [3.0, 0.25]]\n"
               + "let p = method_for(W, W) <@> lambda(a: T^1, b: T^1) where comm(a, b) -> reduce(a * b + a + b, (+)) |> compute\n"
@@ -668,7 +669,7 @@ let private cliVerbsUsageLaterCases : CliCase list =
               + "let d = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> if a < b then b - a else a - b |> compute\n"
               + "let r = method_for(A, A) <@> reynolds(lambda(x, y) where comm(x, y) -> x / y) |> compute\n"
               + "let mut N: Float64 = 0.0\n"
-              + "let w = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> { N = N + 1.0; a + b } |> compute\n" ]
+              + "let w = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> { N = N + 1.0; a + b } |> compute\n") ]
           Args = [ "plan"; "claims.blade" ]
           Expect =
             [ ExitIs 0
@@ -699,15 +700,15 @@ let private cliVerbsUsageLaterCases : CliCase list =
       { cliCase with
           Name = "cli: a row claim that compact storage would serve wrongly is refused with the two rows (L12)"
           Files =
-            [ "l12.blade",
+            [ ("l12.blade",
               "type R = Idx<3>\n"
               + "let Y: Array<Float64 like R, Idx<4>> = [[0.5, -1.0, 2.0, 0.25], [1.5, 0.75, -0.5, 1.0], [-2.0, 0.5, 1.25, -0.75]]\n"
-              + "let k = method_for(Y, Y) <@> lambda(a, b) where comm(a, b) -> reduce(a * a * b, (+)) |> compute\n" ]
+              + "let k = method_for(Y, Y) <@> lambda(a, b) where comm(a, b) -> reduce(a * a * b, (+)) |> compute\n") ]
           Args = [ "check"; "l12.blade" ]
           Expect = [ ExitIsNot 0; ErrHas "BL4013"; ErrHas "at a = [2], b = [1] the body is 4" ]
           Detail = OnFail ErrText } ]
 
-let private cliVerbsPoolCases (poolEnv: string -> string -> (string * string) list) (emptyToolchain: string) (armToolchain: string) (defaultLine: string) : CliCase list =
+let private cliVerbsPoolCases (poolEnv: string -> (string | null) -> (string * (string | null)) list) (emptyToolchain: string) (armToolchain: string) (defaultLine: string) : CliCase list =
     // round 4 wave 6 (G185 (a)): `off` / `0` is the PRE-WAVE-6 limits,
     // a non-default arm restated as defines
     [ { cliCase with
@@ -783,21 +784,21 @@ let private cliVerbsLlvmPoolCases (llvmEnv: string -> (string * string) list) : 
             [ ExitIs 0; OutHas "\"lane\":\"llvm\""
               OutHas "\"budget_scope\":\"process\",\"runtime\":\"llvm-shim\""; OutLacks "per-thread" ] } ]
 
-let private cliVerbsLaneCppCases (laneEnv: string -> (string * string) list) : CliCase list =
+let private cliVerbsLaneCppCases (laneEnv: (string | null) -> (string * (string | null)) list) : CliCase list =
     [ { cliCase with
           Name = "cli: `plan` (C++ lane) reports the BLAS route and the thread pragma applied"
           Files =
-            [ "lane.blade",
+            [ ("lane.blade",
               "type V = Idx<7>\ntype S = Idx<11>\n"
               + "let x = method_for(range<V>, range<S>) <@> lambda(i, s) where omp(i: 1) -> Float64(i * 11 + s) * 0.25 |> compute\n"
-              + "let g = method_for(x, x) <@> lambda(a: Array<Float64 like S>, b: Array<Float64 like S>) where comm(a, b) -> prodsum(a, b) |> compute\n" ]
+              + "let g = method_for(x, x) <@> lambda(a: Array<Float64 like S>, b: Array<Float64 like S>) where comm(a, b) -> prodsum(a, b) |> compute\n") ]
           Args = [ "plan"; "lane.blade" ]
           Env = laneEnv null
           Expect =
             [ ExitIs 0; OutHas "[blas-routing v1] g"; OutHas ": applied [Syrk"; OutLacks "lane: "
               OutHas "[omp v1] x"; OutLacks "the LLVM lane" ] } ]
 
-let private cliVerbsLaneLlvmCases (laneEnv: string -> (string * string) list) : CliCase list =
+let private cliVerbsLaneLlvmCases (laneEnv: (string | null) -> (string * (string | null)) list) : CliCase list =
     [ { cliCase with
           Name = "cli: `plan` under BLADE_LLVM=1 reports the LLVM lane's decisions"
           Args = [ "plan"; "lane.blade" ]
@@ -812,13 +813,13 @@ let private cliVerbsLaneLlvmCases (laneEnv: string -> (string * string) list) : 
           Env = laneEnv "1"
           Expect = [ ExitIs 0; OutHas "\"lane\":\"llvm\"" ] } ]
 
-let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: string -> string -> (string * string) list) (slotEnv: string -> (string * string) list) (pullEnv: string -> string -> (string * string) list) (tileEnv: string -> (string * string) list) : CliCase list =
+let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: (string | null) -> (string | null) -> (string * (string | null)) list) (slotEnv: (string | null) -> (string * (string | null)) list) (pullEnv: (string | null) -> (string | null) -> (string * (string | null)) list) (tileEnv: (string | null) -> (string * (string | null)) list) : CliCase list =
     // THE PRECEDENCE (round 3, W2-0a): this walk is one BOTH the row
     // slots and the ordered orbit scatter admit; by default the
     // scatter is taken and the row-slot record says it yielded.
     [ { cliCase with
           Name = "cli: `plan` (C++ lane, BLADE_FP_REPRO=1) reports the ordered orbit scatter taken over the admitted row-slot form"
-          Files = [ "rowslots.blade", rowslotsSrc ]
+          Files = [ ("rowslots.blade", rowslotsSrc) ]
           Args = [ "plan"; "rowslots.blade" ]
           Env = slotEnv null
           Expect =
@@ -868,7 +869,7 @@ let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: string -> 
       // lane's form is the serial walk.
       { cliCase with
           Name = "cli: `plan` (C++ lane, BLADE_FP_REPRO=1) keeps the threaded complete-row form where the scatter declines"
-          Files = [ "rowslots_walk.blade", rowslotsSrc.Replace("g(i, j) * g(i, j)", "g(i, j) * g(j, i)") ]
+          Files = [ ("rowslots_walk.blade", rowslotsSrc.Replace("g(i, j) * g(i, j)", "g(i, j) * g(j, i)")) ]
           Args = [ "plan"; "rowslots_walk.blade" ]
           Env = slotEnv null
           Expect =
@@ -893,11 +894,11 @@ let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: string -> 
       { cliCase with
           Name = "cli: `plan` (C++ lane, BLADE_FP_REPRO=1) reports the row-owned pull applied with its team"
           Files =
-            [ "pull3.blade",
+            [ ("pull3.blade",
               "type Var = Idx<13>\ntype Obs = Idx<2>\n"
               + "let x = method_for(range<Var>, range<Obs>) <@> lambda(i, s) -> Float64((i * 3 + s * 5) % 7) - 2.0 |> compute\n"
               + "let t = method_for(x, x, x) <@> lambda(a: Array<Float64 like Obs>, b: Array<Float64 like Obs>, c: Array<Float64 like Obs>) where comm(a, b, c) -> prodsum(a, b, c) |> compute\n"
-              + "let s = reduce(method_for(range<Var>) <@> lambda(i) -> reduce(method_for(range<Var>) <@> lambda(j) -> reduce(method_for(range<Var>) <@> lambda(k) -> t(i, j, k) * t(i, j, k), (+)), (+)), lambda(u, v) where omp -> u + v, 0.0)\n" ]
+              + "let s = reduce(method_for(range<Var>) <@> lambda(i) -> reduce(method_for(range<Var>) <@> lambda(j) -> reduce(method_for(range<Var>) <@> lambda(k) -> t(i, j, k) * t(i, j, k), (+)), (+)), lambda(u, v) where omp -> u + v, 0.0)\n") ]
           Args = [ "plan"; "pull3.blade" ]
           Env = pullEnv null null
           Expect =
@@ -941,13 +942,13 @@ let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: string -> 
       { cliCase with
           Name = "cli: `plan` under BLADE_LLVM=1 scatters a captured deferred source once it is forced, as the C++ lane does"
           Files =
-            [ "scatter_unforced.blade",
+            [ ("scatter_unforced.blade",
               "type Var = Idx<5>\ntype Obs = Idx<3>\n"
               + "function radd(a: Float64, b: Float64) where repro -> Float64 = a + b\n"
               + "let x = method_for(range<Var>, range<Obs>) <@> lambda(i, s) -> Float64((i * 7 + s * 3) % 11) * 0.37 |> compute\n"
               + "let g = method_for(x, x) <@> lambda(a: Array<Float64 like Obs>, b: Array<Float64 like Obs>) where comm(a, b) -> prodsum(a, b) |> compute\n"
               + "let h = method_for(g) <@> lambda(v: Float64) -> v * 0.25 + 1.0\n"
-              + "let s = reduce(method_for(range<Var>) <@> lambda(i) -> reduce(method_for(range<Var>) <@> lambda(j) -> h(i, j), radd, 0.5), radd, 0.0)\n" ]
+              + "let s = reduce(method_for(range<Var>) <@> lambda(i) -> reduce(method_for(range<Var>) <@> lambda(j) -> h(i, j), radd, 0.5), radd, 0.0)\n") ]
           Args = [ "plan"; "scatter_unforced.blade" ]
           Env = [ ("BLADE_LLVM", "1"); ("BLADE_FP_REPRO", "1") ]
           Expect =
@@ -958,11 +959,11 @@ let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: string -> 
       { cliCase with
           Name = "cli: `plan` (C++ lane) scatters a Float32 strict walk"
           Files =
-            [ "scatter_f32.blade",
+            [ ("scatter_f32.blade",
               "type Var = Idx<5>\ntype Obs = Idx<3>\n"
               + "let x = method_for(range<Var>, range<Obs>) <@> lambda(i, s) -> Float32(Float64((i * 7 + s * 3) % 11) * 0.37) |> compute\n"
               + "let g = method_for(x, x) <@> lambda(a: Array<Float32 like Obs>, b: Array<Float32 like Obs>) where comm(a, b) -> prodsum(a, b) |> compute\n"
-              + "let s = reduce(method_for(range<Var>) <@> lambda(i) -> reduce(method_for(range<Var>) <@> lambda(j) -> g(i, j) * g(i, j), (+)), (+))\n" ]
+              + "let s = reduce(method_for(range<Var>) <@> lambda(i) -> reduce(method_for(range<Var>) <@> lambda(j) -> g(i, j) * g(i, j), (+)), (+))\n") ]
           Args = [ "plan"; "scatter_f32.blade" ]
           Env = [ ("BLADE_LLVM", null); ("BLADE_FP_REPRO", "1") ]
           Expect = [ ExitIs 0; OutHas "applied [fold form: ordered orbit scatter (rank 2, extent 5" ] }
@@ -986,10 +987,10 @@ let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: string -> 
       { cliCase with
           Name = "cli: `plan` under BLADE_LLVM=1 reports the syrk tile through the shared C core"
           Files =
-            [ "tile.blade",
+            [ ("tile.blade",
               "type V = Idx<61>\ntype S = Idx<31>\n"
               + "let x = method_for(range<V>, range<S>) <@> lambda(i, s) -> Float64(i * 11 + s) * 0.25 |> compute\n"
-              + "let g = method_for(x, x) <@> lambda(a: Array<Float64 like S>, b: Array<Float64 like S>) where comm(a, b) -> prodsum(a, b) |> compute\n" ]
+              + "let g = method_for(x, x) <@> lambda(a: Array<Float64 like S>, b: Array<Float64 like S>) where comm(a, b) -> prodsum(a, b) |> compute\n") ]
           Args = [ "plan"; "tile.blade" ]
           Env = tileEnv null
           Expect =
@@ -1006,8 +1007,8 @@ let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: string -> 
               OutHas "declined -- BLADE_SYRK_TILE=0/off: the brick nest"
               OutLacks "fold form: syrk tile (shared C core)" ] } ]
 
-let private cliVerbsRowTileCases (rowEnv: string -> string -> string -> (string * string) list) : CliCase list =
-    [ for repro in [ null; "1" ] do
+let private cliVerbsRowTileCases (rowEnv: string -> (string | null) -> (string | null) -> (string * (string | null)) list) : CliCase list =
+    [ for repro in ([ null; "1" ]: (string | null) list) do
           let build = if isNull repro then "default" else "BLADE_FP_REPRO=1"
           yield
               { cliCase with
@@ -1041,7 +1042,7 @@ let private cliVerbsRowTileCases (rowEnv: string -> string -> string -> (string 
                   OutHas "declined -- BLADE_ANTISYM_TILE=0/off: the plain per-cell nest"
                   OutLacks "fold form: antisym tile (shared C core)" ] } ]
 
-let private cliVerbsSimplexDeclineCases (rowEnv: string -> string -> string -> (string * string) list) : CliCase list =
+let private cliVerbsSimplexDeclineCases (rowEnv: string -> (string | null) -> (string | null) -> (string * (string | null)) list) : CliCase list =
     [ { cliCase with
           Name = "cli: `plan` under BLADE_LLVM=1, BLADE_SIMPLEX_TILE=0 reports the tile declined"
           Args = [ "plan"; "sym3.blade" ]
@@ -1051,8 +1052,8 @@ let private cliVerbsSimplexDeclineCases (rowEnv: string -> string -> string -> (
               OutHas "declined -- BLADE_SIMPLEX_TILE=0/off: the plain per-cell nest"
               OutLacks "fold form: simplex tile (shared C core)" ] } ]
 
-let private cliVerbsCompoundCases (compoundEnv: string -> (string * string) list) (compactionLine: string) (hashedLine: string) : CliCase list =
-    [ for llvm in [ null; "1" ] do
+let private cliVerbsCompoundCases (compoundEnv: (string | null) -> (string * (string | null)) list) (compactionLine: string) (hashedLine: string) : CliCase list =
+    [ for llvm in ([ null; "1" ]: (string | null) list) do
           let lane = if isNull llvm then "C++ lane" else "BLADE_LLVM=1"
           yield
               { cliCase with
@@ -1073,7 +1074,7 @@ let private cliVerbsCompoundCases (compoundEnv: string -> (string * string) list
                   Expect = [ ExitIs 0; OutHas "[compound v1] h @ "; OutHas hashedLine; OutLacks compactionLine ] } ]
 
 let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
-    let { Record = record; RecordCase = recordCase; SpawnWith = spawnWith; Beside = beside; SelfExe = selfExe } = ctx
+    let { Record = record; RecordCase = recordCase; SpawnWith = spawnWith; SelfExe = selfExe } = ctx
     if selfExe.IsNone then
         record "cli: bare `blade` prints usage" TH.Skip "no Blade executable beside the test assembly"
     else
@@ -1106,7 +1107,7 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
             File.WriteAllText(emptyToolchain, "{}")
             let armToolchain = Path.Combine(dir, "pool_tc_retain1.json")
             File.WriteAllText(armToolchain, "{\"BLADE_POOL_RETAIN\": \"1\"}")
-            let poolEnv (file: string) (v: string) = [ ("BLADE_TOOLCHAIN_FILE", file); ("BLADE_POOL_RETAIN", v); ("BLADE_LLVM", null) ]
+            let poolEnv (file: string) (v: string | null) : (string * (string | null)) list = [ ("BLADE_TOOLCHAIN_FILE", file); ("BLADE_POOL_RETAIN", v); ("BLADE_LLVM", null) ]
             let buildLine (out: string) = cliLineStarting "build: " out
             let defaultLine = "build: pool retention: default (32 MB / 64 MB per thread)"
             let (codeU, outU, errU) = spawnWith (poolEnv emptyToolchain null) dir [ "plan"; "cov.blade" ]
@@ -1137,7 +1138,7 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
             // and opens no thread team, so the plan must say declined for both
             // -- never `[blas-routing v1] ...: applied`. The C++ twin (same
             // knobs minus BLADE_LLVM) is the control that keeps it non-vacuous.
-            let laneEnv llvm = [ ("BLADE_BLAS", "1"); ("BLADE_LLVM", llvm); ("BLADE_OMP_THREADS", null); ("BLADE_FP_REPRO", null) ]
+            let laneEnv (llvm: string | null) : (string * (string | null)) list = [ ("BLADE_BLAS", "1"); ("BLADE_LLVM", llvm); ("BLADE_OMP_THREADS", null); ("BLADE_FP_REPRO", null) ]
             runCases (cliVerbsLaneCppCases laneEnv)
             if (Blade.Build.resolveClang ()).IsNone then
                 record "cli: `plan` under BLADE_LLVM=1 reports the LLVM lane's decisions" TH.Skip "no clang (the LLVM lane is unavailable)"
@@ -1152,10 +1153,10 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
                     + "let x = method_for(range<Var>, range<Obs>) <@> lambda(i, s) -> Float64((i * 7 + s * 3) % 11) * 0.37 |> compute\n"
                     + "let g = method_for(x, x) <@> lambda(a: Array<Float64 like Obs>, b: Array<Float64 like Obs>) where comm(a, b) -> prodsum(a, b) |> compute\n"
                     + "let s = reduce(method_for(range<Var>) <@> lambda(i) -> reduce(method_for(range<Var>) <@> lambda(j) -> g(i, j) * g(i, j), (+)), lambda(u, v) where omp -> u + v, 0.0)\n"
-                let slotEnvKnob llvm knob = [ ("BLADE_LLVM", llvm); ("BLADE_FP_REPRO", "1"); ("BLADE_OMP_THREADS", null); ("BLADE_FOLD_ROW_SLOTS", knob) ]
-                let slotEnv llvm = slotEnvKnob llvm null
-                let pullEnv llvm knob = [ ("BLADE_LLVM", llvm); ("BLADE_FP_REPRO", "1"); ("BLADE_OMP_THREADS", null); ("BLADE_TILE_TUNE", "pull_min=0"); ("BLADE_ORBIT_PULL", knob) ]
-                let tileEnv knob = [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", "1"); ("BLADE_SYRK_TILE", knob); ("BLADE_FP_REPRO", null) ]
+                let slotEnvKnob (llvm: string | null) (knob: string | null) : (string * (string | null)) list = [ ("BLADE_LLVM", llvm); ("BLADE_FP_REPRO", "1"); ("BLADE_OMP_THREADS", null); ("BLADE_FOLD_ROW_SLOTS", knob) ]
+                let slotEnv (llvm: string | null) = slotEnvKnob llvm null
+                let pullEnv (llvm: string | null) (knob: string | null) : (string * (string | null)) list = [ ("BLADE_LLVM", llvm); ("BLADE_FP_REPRO", "1"); ("BLADE_OMP_THREADS", null); ("BLADE_TILE_TUNE", "pull_min=0"); ("BLADE_ORBIT_PULL", knob) ]
+                let tileEnv (knob: string | null) : (string * (string | null)) list = [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", "1"); ("BLADE_SYRK_TILE", knob); ("BLADE_FP_REPRO", null) ]
                 runCases (cliVerbsFoldFormCases rowslotsSrc slotEnvKnob slotEnv pullEnv tileEnv)
                 // THE ROW-CONTRACTION TILE CORES (M7 / M8): the antisym pair
                 // and the rank-3 simplex through the same shared C core, in
@@ -1169,7 +1170,7 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
                     "type V = Idx<29>\ntype S = Idx<67>\nlet static n: Int64 = 67\n"
                     + "let x = method_for(range<V>, range<S>) <@> lambda(i, s) -> Float64((i * 7 + s * 3) % 5) - 2.0 |> compute\n"
                     + "let t = method_for(x, x, x) <@> lambda(a: Array<Float64 like S>, b: Array<Float64 like S>, c: Array<Float64 like S>) where comm(a, b, c) -> prodsum(a, b, c) / Float64(n) |> compute\n")
-                let rowEnv (knob: string) (value: string) (repro: string) =
+                let rowEnv (knob: string) (value: string | null) (repro: string | null) : (string * (string | null)) list =
                     [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", "1"); ("BLADE_FP_REPRO", repro)
                       ("BLADE_ANTISYM_TILE", null); ("BLADE_SIMPLEX_TILE", null); (knob, value) ]
                 runCases (cliVerbsRowTileCases rowEnv)
@@ -1188,9 +1189,9 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
                     + "}\n")
                 let values (out: string) =
                     out.Replace("\r\n", "\n").Split('\n') |> Array.filter (fun l -> l.Contains " = ") |> String.concat "; "
-                for lane in [ null; "1" ] do
+                for lane in ([ null; "1" ]: (string | null) list) do
                     let laneName = if isNull lane then "C++" else "LLVM"
-                    let env (tune: string) =
+                    let env (tune: string | null) : (string * (string | null)) list =
                         [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", lane); ("BLADE_FP_REPRO", null)
                           ("BLADE_ANTISYM_TILE", null); ("BLADE_TILE_TUNE", tune); ("BLADE_EXE_CACHE", "0") ]
                     let (c0, o0, e0) = spawnWith (env null) dir [ "run"; "anti132.blade" ]
@@ -1216,7 +1217,7 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
                     "type R = Idx<2>\ntype C = Idx<3>\n"
                     + "let g: Array<Int64 like R, C> = [[1, 2, 3], [4, 5, 6]]\n"
                     + "let h = compound(g, mask(g, lambda(v) -> v % 2 == 0))\n")
-                let compoundEnv llvm = [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", llvm); ("BLADE_FP_REPRO", null) ]
+                let compoundEnv (llvm: string | null) : (string * (string | null)) list = [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", llvm); ("BLADE_FP_REPRO", null) ]
                 // compound1's let-bound mask takes compaction fusion
                 // (Blade.Optimize.planCompactionFusion): the same
                 // representation, counted in the mask pass and gathered in one
@@ -1231,7 +1232,7 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
             try Directory.Delete(dir, true) with _ -> ()
 
 let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
-    let { Record = record; RecordCase = recordCase; SpawnWith = spawnWith; Beside = beside; SelfExe = selfExe } = ctx
+    let { Record = record; RecordCase = recordCase; SpawnWith = spawnWith; SelfExe = selfExe } = ctx
     // --- COMPACTION FUSION, run (Blade.Optimize.planCompactionFusion) ---
     // The licensed fold form and the LLVM lane's arithmetic are invisible to
     // the repro-pinned differentials, so the knob is compared here, at run
@@ -1289,13 +1290,13 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
             // the v2 default (T4b), the opt-in mask-site gather (`gather`, T4a
             // + T4b), and `gather` with the selectivity cap at 0 (its two-pass
             // fallback).
-            let settings = [ ("0", null); ("b4", null); ("1", null); ("unshared", null); ("gather", null); ("gather", "sel_cap=0") ]
-            let label (gate: string, tune: string) = if isNull tune then gate else $"{gate}+{tune}"
-            for llvm in [ null; "1" ] do
+            let settings : (string * (string | null)) list = [ ("0", null); ("b4", null); ("1", null); ("unshared", null); ("gather", null); ("gather", "sel_cap=0") ]
+            let label (gate: string, tune: string | null) = if isNull tune then gate else $"{gate}+{tune}"
+            for llvm in ([ null; "1" ]: (string | null) list) do
                 for prog in [ "full"; "b4a"; "held"; "shared" ] do
                     let lane = if isNull llvm then "C++" else "LLVM"
-                    let runWith (gate: string, tune: string) (repro: bool) =
-                        let env =
+                    let runWith (gate: string, tune: string | null) (repro: bool) =
+                        let env : (string * (string | null)) list =
                             [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", llvm); ("BLADE_COMPACTION_FUSION", gate)
                               ("BLADE_TILE_TUNE", tune)
                               ("BLADE_FP_REPRO", (if repro then "1" else null))
@@ -1362,13 +1363,13 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
                 + "let checksum = reduce(y * y, (+)) + reduce(y2 * y2, (+))\n"
                 + "let resid = checksum - floor(checksum)\n"
                 + "let m = extents(y2)\n")
-            let dynRunOf (prog: string) (gate: string, tune: string) =
-                let env =
+            let dynRunOf (prog: string) (gate: string, tune: string | null) =
+                let env : (string * (string | null)) list =
                     [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", null); ("BLADE_COMPACTION_FUSION", gate); ("BLADE_TILE_TUNE", tune)
                       ("BLADE_FP_REPRO", "1"); ("BLADE_FP_CONTRACT", "off") ]
                 let (c, o, e) = spawnWith env dir [ "run"; $"{prog}.blade"; "--print"; "checksum,resid,m" ]
                 ((gate, tune), c, valueOf "checksum" o, valueOf "resid" o, valueOf "m" o, e)
-            let dynSameOf (dyn: ((string * string) * int * string option * string option * string option * string) list) =
+            let dynSameOf (dyn: ((string * (string | null)) * int * string option * string option * string option * string) list) =
                 let (_, _, dk, dr, dm, _) = List.head dyn
                 dyn |> List.forall (fun (_, c, k, r, m, _) -> c = 0 && k = dk && r = dr && m = dm && r.IsSome && m.IsSome)
             let dyn = settings |> List.map (dynRunOf "dyn")
@@ -1405,8 +1406,8 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
                       ("hhot", "BLADE_HOT_ROW", [ true; false ], "84.0")
                       ("hcrow", "BLADE_COMPACT_ROW_CLASSES", [ false ], "24.0") ] do
                 for repro in regimes do
-                    let runK (v: string) =
-                        let env =
+                    let runK (v: string | null) =
+                        let env : (string * (string | null)) list =
                             [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", null); (knob, v)
                               ("BLADE_FP_REPRO", (if repro then "1" else null))
                               ("BLADE_FP_CONTRACT", (if repro then "off" else null)) ]
@@ -1426,8 +1427,8 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
             // under `gather` the run-time cap comparison at the mask and the
             // first companion's guarded joint pass (its false edge) -- so the
             // value twins above compare the shared route, not two private ones.
-            let emitWith (gate: string) =
-                let env = [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", null); ("BLADE_COMPACTION_FUSION", gate); ("BLADE_TILE_TUNE", null) ]
+            let emitWith (gate: string | null) =
+                let env : (string * (string | null)) list = [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", null); ("BLADE_COMPACTION_FUSION", gate); ("BLADE_TILE_TUNE", null) ]
                 let (c, o, e) = spawnWith env dir [ "emit"; "dyn2.blade" ]
                 (c, o + e)
             let (cd, od) = emitWith null
@@ -1460,20 +1461,20 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
                   ("p_alias_stored", "type I = Idx<3>\nlet x: Array<Float64 like I> = [1.0, 2.0, 3.0]\nlet col = method_for(x) <@> lambda(v) -> v + 10.0 |> compute\nlet alias_col = col\nlet keep = mask(x, lambda(v) -> v > 1.5)\nlet y1 = compound(x, keep)\nlet y2 = compound(alias_col, keep)\nlet chk = reduce(y2, (+)) + reduce(y1, (+))\n", "chk")
                   ("p_mask_src_deferred", "type Ix = Idx<13>\nlet x = method_for(range<Ix>) <@> lambda(i) -> Float64((Int64(i) * 3) % 13)\nlet c2 = method_for(range<Ix>) <@> lambda(i) -> Int64(i) * 10 |> compute\nlet c3 = method_for(range<Ix>) <@> lambda(i) -> Float64(Int64(i)) * 0.5 |> compute\nlet keep = mask(x, lambda(v) -> v > 5.5)\nlet y2 = compound(c2, keep)\nlet y3 = compound(c3, keep)\nlet chk = Float64(reduce(y2, (+))) + reduce(y3, (+))\n", "chk")
                   ("p_mask_src_stored", "type Ix = Idx<13>\nlet x = method_for(range<Ix>) <@> lambda(i) -> Float64((Int64(i) * 3) % 13) |> compute\nlet c2 = method_for(range<Ix>) <@> lambda(i) -> Int64(i) * 10 |> compute\nlet c3 = method_for(range<Ix>) <@> lambda(i) -> Float64(Int64(i)) * 0.5 |> compute\nlet keep = mask(x, lambda(v) -> v > 5.5)\nlet y2 = compound(c2, keep)\nlet y3 = compound(c3, keep)\nlet chk = Float64(reduce(y2, (+))) + reduce(y3, (+))\n", "chk") ]
-            for (prog, src, prints) in twins do
+            for (prog, src, _) in twins do
                 File.WriteAllText(Path.Combine(dir, prog + ".blade"), src)
             let firstFailure (out: string) =
                 let m = Text.RegularExpressions.Regex.Match(out, @"error\[(BL\d{4})\][^\n]*(?:\n[^\n]*?\.blade:(\d+))?")
-                if m.Success then Some (m.Groups.[1].Value + "@" + m.Groups.[2].Value) else None
-            for llvm in [ null; "1" ] do
+                if m.Success then Some (m.Groups[1].Value + "@" + m.Groups[2].Value) else None
+            for llvm in ([ null; "1" ]: (string | null) list) do
                 let lane = if isNull llvm then "C++" else "LLVM"
                 for (prog, _, prints) in twins do
-                    let runT (gate: string) =
-                        let env = [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", llvm); ("BLADE_COMPACTION_FUSION", gate); ("BLADE_TILE_TUNE", null); ("BLADE_FP_REPRO", null); ("BLADE_FP_CONTRACT", null) ]
+                    let runT (gate: string | null) =
+                        let env : (string * (string | null)) list = [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", llvm); ("BLADE_COMPACTION_FUSION", gate); ("BLADE_TILE_TUNE", null); ("BLADE_FP_REPRO", null); ("BLADE_FP_CONTRACT", null) ]
                         let (c, o, e) = spawnWith env dir [ "run"; $"{prog}.blade"; "--print"; prints ]
                         let vals = prints.Split(',') |> Array.map (fun k -> valueOf k o) |> List.ofArray
                         (gate, c, vals, firstFailure (o + "\n" + e))
-                    let rs = [ null; "0"; "unshared"; "gather" ] |> List.map runT
+                    let rs = ([ null; "0"; "unshared"; "gather" ]: (string | null) list) |> List.map runT
                     let (_, c0, v0, f0) = List.head rs
                     let fails = prog.EndsWith "_fail"
                     let same = rs |> List.forall (fun (_, c, v, f) -> c = c0 && v = v0 && f = f0)
@@ -1483,7 +1484,7 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
                     let what = if fails then "the same first failure (BL8013 at its own line)" else "the same values"
                     recordCase $"cli: T4c twins ({lane}, {prog}): default == gate off == unshared == gather -- {what}"
                         (same && shaped)
-                        (rs |> List.map (fun (g, c, v, f) -> let gn = (if isNull g then "default" else g) in $"{gn}: exit {c} {v} {f}") |> String.concat "; ")
+                        (rs |> List.map (fun (g, c, v, f) -> let gn = (match g with null -> "default" | g -> g) in $"{gn}: exit {c} {v} {f}") |> String.concat "; ")
             // The empty unseeded fold aborts BL8003 at the FOLD's own line (5),
             // after the fused compaction (line 4), gate on and off, both
             // lanes, both builds (under repro the chain was fed in the pass).
@@ -1493,13 +1494,13 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
                 + "let keep = mask(x, lambda(v) -> v > 5000.0)\n"
                 + "let y = compound(x, keep)\n"
                 + "let checksum = reduce(y * y, (+)) + Float64(extents(y))\n")
-            for llvm in [ null; "1" ] do
+            for llvm in ([ null; "1" ]: (string | null) list) do
                 for repro in [ false; true ] do
                     let lane = if isNull llvm then "C++" else "LLVM"
                     let build = if repro then "repro" else "default"
                     let ok =
                         [ "0"; "b4"; "1"; "gather" ] |> List.forall (fun gate ->
-                            let env =
+                            let env : (string * (string | null)) list =
                                 [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", llvm); ("BLADE_COMPACTION_FUSION", gate)
                                   ("BLADE_FP_REPRO", (if repro then "1" else null)) ]
                             let (code, out, err) = spawnWith env dir [ "run"; "empty.blade" ]
@@ -1524,7 +1525,7 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
                 + "} |> compute\n"
                 + "let ss = reduce(method_for(range<Pts>) <@> lambda(i) -> reduce(method_for(range<Pts>) <@> lambda(j) -> k(i, j) * k(i, j), (+)), lambda(u, v) where omp -> u + v, 0.0)\n"
                 + "let resid = ss - floor(ss)\n")
-            let rowsRun (env: (string * string) list) =
+            let rowsRun (env: (string * (string | null)) list) =
                 let (code, out, err) = spawnWith ([ ("BLADE_BLAS", "off"); ("BLADE_FP_REPRO", null); ("BLADE_LLVM", null) ] @ env) dir [ "run"; "rows.blade"; "--print"; "ss,resid" ]
                 (code, valueOf "ss" out, valueOf "resid" out, err)
             // OBSERVED teams: the omp-coverage instrumentation (codegen test
@@ -1551,7 +1552,7 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
                         let team =
                             lines |> Array.tryPick (fun l ->
                                 let m = Text.RegularExpressions.Regex.Match(l, @"^\[omp-coverage\] region=k teamsz=(\d+)")
-                                if m.Success then Some (int m.Groups.[1].Value) else None)
+                                if m.Success then Some (int (m.Groups[1].Value)) else None)
                         let values =
                             lines |> Array.filter (fun l -> not (l.StartsWith "[omp-coverage]") && not (l.Contains " completed in "))
                             |> String.concat "\n"
@@ -1602,7 +1603,7 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
                 + "let ss = reduce(method_for(range<Pts>) <@> lambda(i) -> reduce(method_for(range<Pts>) <@> lambda(j) -> k(i, j) * k(i, j), (+)), (+), 0.37)\n"
                 + "let w = method_for(pts, pts) <@> lambda(a: Array<Float64 like Dim>, b: Array<Float64 like Dim>) where anticomm(a, b) -> a((0 : Dim)) * b((1 : Dim)) - b((0 : Dim)) * a((1 : Dim)) |> compute\n"
                 + "let sa = reduce(method_for(range<Pts>) <@> lambda(i) -> reduce(method_for(range<Pts>) <@> lambda(j) -> w(i, j) * w(i, j) + w(i, j), (+)), (+))\n")
-            let runLane (llvm: string) (gate: string) =
+            let runLane (llvm: string | null) (gate: string) =
                 let (code, out, err) =
                     spawnWith [ ("BLADE_BLAS", "off"); ("BLADE_FP_REPRO", null); ("BLADE_LLVM", llvm); ("BLADE_COMPACT_ROW_CLASSES", gate) ]
                         dir [ "run"; "rows2.blade"; "--print"; "ss,sa"; "--verbose" ]
@@ -1634,13 +1635,13 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
                 record "cli: compact row classes: pairkernel p=2503 gate off vs on within 1e-12" TH.Skip "bench/kernels/pairkernel/pairkernel.blade is not beside the binary"
             else
                 File.Copy(pairSrc, Path.Combine(dir, "pairkernel.blade"), true)
-                let runPk (llvm: string) (gate: string) =
+                let runPk (llvm: string | null) (gate: string) =
                     let (code, out, err) =
                         spawnWith [ ("BLADE_BLAS", "off"); ("BLADE_FP_REPRO", null); ("BLADE_LLVM", llvm); ("BLADE_COMPACT_ROW_CLASSES", gate) ]
                             dir [ "run"; "pairkernel.blade"; "--print"; "checksum"; "--verbose" ]
                     let laneOk = isNull llvm || err.Contains ".ll" || out.Contains ".ll"
                     (code = 0 && laneOk, valueOf "checksum" out)
-                for llvm in [ null; "1" ] do
+                for llvm in ([ null; "1" ]: (string | null) list) do
                     let lane = if isNull llvm then "C++" else "LLVM"
                     let (ok1, v1) = runPk llvm "1"
                     let (ok0, v0) = runPk llvm "0"
@@ -1886,17 +1887,17 @@ let private groupAggFixtures : (string * string) list =
        + "    let s = method_for(g) <@> lambda(r: Array<Int64 like RaggedIdx<_>>) -> reduce(r, lambda(a, b) -> Float64(a) + Float64(b)) |> compute\n    (s, s)\n}\n"
        + "let keys: Array<Region like Row> = [0, 1, 1]\nlet vals: Array<Int64 like Row> = [9007199254740993, 9007199254740993, 2]\nlet (s, s2) = f(keys, vals)\n") ]
 
-let private groupAggLaneOf (llvm: string) = if isNull llvm then "C++" else "LLVM"
+let private groupAggLaneOf (llvm: string | null) = if isNull llvm then "C++" else "LLVM"
 let private groupAggRoutedLl (oe: string) = oe.Contains ".ll" && not (oe.Contains "falling back to C++")
-let private groupAggRouteOk (llvm: string) (oe: string) = if isNull llvm then not (oe.Contains ".ll") else groupAggRoutedLl oe
-let private groupAggEnv (llvm: string) (gate: string) (repro: bool) (extra: (string * string) list) =
+let private groupAggRouteOk (llvm: string | null) (oe: string) = if isNull llvm then not (oe.Contains ".ll") else groupAggRoutedLl oe
+let private groupAggEnv (llvm: string | null) (gate: string | null) (repro: bool) (extra: (string * (string | null)) list) : (string * (string | null)) list =
     [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", llvm); ("BLADE_GROUP_AGG", gate)
       ("BLADE_FP_REPRO", (if repro then "1" else null))
       ("BLADE_FP_CONTRACT", (if repro then "off" else null))
       ("BLADE_PRINT_BITS", "1") ] @ extra
 
 /// (exit, stdout, stderr) of one run, the build's `--verbose` lines stripped from stderr
-let private groupAggRun (ctx: CliSmokeContext) (dir: string) (prog: string) (env: (string * string) list) =
+let private groupAggRun (ctx: CliSmokeContext) (dir: string) (prog: string) (env: (string * (string | null)) list) =
     let (c, o, e) = ctx.SpawnWith env dir [ "run"; $"{prog}.blade"; "--verbose" ]
     let strip (s: string) =
         s.Replace("\r\n", "\n").Split('\n')
@@ -1904,7 +1905,7 @@ let private groupAggRun (ctx: CliSmokeContext) (dir: string) (prog: string) (env
         |> String.concat "\n"
     (c, strip o, strip e, o + e)
 
-let private groupAggPlanned (ctx: CliSmokeContext) (dir: string) (prog: string) (fn: string) (env: (string * string) list) =
+let private groupAggPlanned (ctx: CliSmokeContext) (dir: string) (prog: string) (fn: string) (env: (string * (string | null)) list) =
     let (_, o, e) = ctx.SpawnWith env dir [ "plan"; $"{prog}.blade" ]
     let t = o + e
     if t.Contains $"[group-aggregate v1] {fn} @ " && t.Contains $"[group-aggregate v1] {fn} @ " then
@@ -1931,7 +1932,7 @@ type private GroupAggGateCase =
 /// expected decline in both); an abort fixture also pins its
 /// expected code in BOTH gates, so a build failure (BL9002) or any
 /// other abort cannot stand in for the intended run-time one.
-let private groupAggGateIdentity (ctx: CliSmokeContext) (dir: string) (llvm: string) (row: GroupAggGateCase) : unit =
+let private groupAggGateIdentity (ctx: CliSmokeContext) (dir: string) (llvm: string | null) (row: GroupAggGateCase) : unit =
     let { Prog = prog; Fn = fn; Plan = expectPlan; Code = expectCode; What = what } = row
     let lane = groupAggLaneOf llvm
     let (c0, o0, e0, oe0) = groupAggRun ctx dir prog (groupAggEnv llvm "0" true [])
@@ -1983,8 +1984,8 @@ let private groupAggDeferredProducers (ctx: CliSmokeContext) (dir: string) : uni
             let ls = s.Replace("\r\n", "\n").Split('\n')
             match ls |> Array.tryFindIndex (fun l -> l.Contains "error[") with
             | Some i ->
-                let d = ls.[i].Substring(ls.[i].IndexOf "error[")
-                let loc = if i + 1 < ls.Length && ls.[i + 1].TrimStart().StartsWith "-->" then ls.[i + 1].Trim() else "<no location>"
+                let d = ls[i].Substring(ls[i].IndexOf "error[")
+                let loc = if i + 1 < ls.Length && ls[i + 1].TrimStart().StartsWith "-->" then ls[i + 1].Trim() else "<no location>"
                 d + " | " + loc
             | None -> "<no diagnostic>"
         let dCpp = firstDiag (o1 + "\n" + e1)
@@ -2007,14 +2008,14 @@ let private groupAggMixedTypeFold (ctx: CliSmokeContext) (dir: string) : unit =
         let ls = s.Replace("\r\n", "\n").Split('\n')
         match ls |> Array.tryFindIndex (fun l -> l.Contains "error[") with
         | Some i ->
-            let d = ls.[i].Substring(ls.[i].IndexOf "error[")
+            let d = ls[i].Substring(ls[i].IndexOf "error[")
             let code = if d.Length >= 13 then d.Substring(0, 13) else d
-            let loc = if i + 1 < ls.Length && ls.[i + 1].TrimStart().StartsWith "-->" then ls.[i + 1].Trim() else "<no location>"
+            let loc = if i + 1 < ls.Length && ls[i + 1].TrimStart().StartsWith "-->" then ls[i + 1].Trim() else "<no location>"
             code + " | " + loc
         | None -> "<no diagnostic>"
     let wtypeRuns =
-        [ for llvm in [ null; "1" ] do
-            for gate in [ "0"; null ] do
+        [ for llvm in ([ null; "1" ]: (string | null) list) do
+            for gate in ([ "0"; null ]: (string | null) list) do
                 let (c, o, e, _) = groupAggRun ctx dir "wtype" (groupAggEnv llvm gate true [])
                 yield (c, firstDiagLoc (o + "\n" + e)) ]
     let wtypeFirst = snd (List.head wtypeRuns)
@@ -2037,7 +2038,7 @@ let private groupAggInlineKeyProducer (ctx: CliSmokeContext) (dir: string) : uni
         "type One = Idx<1>\ntype Two = Idx<2>\nlet mut calls: Array<Int64 like One> = [0]\nlet rows: Array<Int64 like Two> = [0, 0]\n"
         + "function next_key(c: mut Array<Int64 like One>, x: Int64) -> Int64 = {\n    c(0) = c(0) + 1\n    c(0)\n}\n"
         + "let gk = group_keys(method_for(rows) <@> lambda(x) -> next_key(calls, x))\nlet sizes = extents(gk)\n")
-    for llvm in [ null; "1" ] do
+    for llvm in ([ null; "1" ]: (string | null) list) do
         let lane = groupAggLaneOf llvm
         let (c0, o0, e0, oe0) = groupAggRun ctx dir "winline" (groupAggEnv llvm "0" false [])
         let (c1, o1, e1, oe1) = groupAggRun ctx dir "winline" (groupAggEnv llvm null false [])
@@ -2204,8 +2205,8 @@ let private groupAggGuardLocation (ctx: CliSmokeContext) (dir: string) (row: Gua
         @ (match line with Some n -> [ $"  --> {locFileOf prog}.blade:{n}" ] | None -> [])
         @ (frames |> List.map (fun f -> "  at " + f))
     let laneLines =
-        [ for llvm in [ null; "1" ] do
-            for gate in [ null; "0" ] do
+        [ for llvm in ([ null; "1" ]: (string | null) list) do
+            for gate in ([ null; "0" ]: (string | null) list) do
                 let (c, o, e, oe) = groupAggRun ctx dir prog (groupAggEnv llvm gate false extra)
                 let tag = $"""{groupAggLaneOf llvm}, gate {(if isNull gate then "on" else "off")}"""
                 yield (tag, c <> 0 && groupAggRouteOk llvm oe, failureLines (o + "\n" + e) |> List.map normLoc) ]
@@ -2274,7 +2275,7 @@ let private groupAggGuardPlans (ctx: CliSmokeContext) (dir: string) : unit =
 /// each lane must print (with its bits) and the plan it must record.
 type private CancelArm =
     { Arm: string
-      Gate: string
+      Gate: string | null
       Repro: bool
       WantCpp: string
       WantLlvm: string
@@ -2295,7 +2296,7 @@ let private cancelArms : CancelArm list =
 
 /// THE CANCELLATION FIXTURE, every arm (review finding 6): exit 0,
 /// the route, and the exact expected value with its bits.
-let private groupAggCancellation (ctx: CliSmokeContext) (dir: string) (llvm: string) (arm: CancelArm) : unit =
+let private groupAggCancellation (ctx: CliSmokeContext) (dir: string) (llvm: string | null) (arm: CancelArm) : unit =
     let lane = groupAggLaneOf llvm
     let env = groupAggEnv llvm arm.Gate arm.Repro []
     let want = if isNull llvm then arm.WantCpp else arm.WantLlvm
@@ -2330,10 +2331,10 @@ let private cliSmokeGroupAggregate (ctx: CliSmokeContext) : unit =
             let drv = Path.Combine(dir, "gkmap_core.cpp")
             File.WriteAllText(drv, groupAggGkmapDriver)
             (match Build.compileCpp drv dir with
-             | Error e -> recordCase "group aggregate: the key -> group map (blade_member.h) driver" false e
+             | Error e -> recordCase "group aggregate: the key -> group map (blade_member.h) driver" false (BuildFailure.text e)
              | Ok exe ->
                  match runExecutable exe with
-                 | Error e -> recordCase "group aggregate: the key -> group map (blade_member.h) driver" false e
+                 | Error e -> recordCase "group aggregate: the key -> group map (blade_member.h) driver" false (BuildFailure.text e)
                  | Ok (code, out) ->
                      let summary = out.Replace("\r\n", "\n").Split('\n') |> Array.tryFind (fun l -> l.StartsWith "GKMAP CORE:") |> Option.defaultValue out
                      recordCase "group aggregate: the key -> group map numbers groups by first occurrence, zeroes new records, keeps records across growth, reports every allocation failure and frees everything"
@@ -2348,7 +2349,7 @@ let private cliSmokeGroupAggregate (ctx: CliSmokeContext) : unit =
             // `blade plan`, in the identity regime (BLADE_FP_REPRO=1
             // BLADE_FP_CONTRACT=off) unless named otherwise.
             for (file, text) in groupAggFixtures do File.WriteAllText(Path.Combine(dir, file), text)
-            for llvm in [ null; "1" ] do
+            for llvm in ([ null; "1" ]: (string | null) list) do
                 for row in groupAggGateCases do groupAggGateIdentity ctx dir llvm row
             for row in groupAggGateCppCases do groupAggGateIdentity ctx dir null row
             groupAggDeferredProducers ctx dir
@@ -2357,7 +2358,7 @@ let private cliSmokeGroupAggregate (ctx: CliSmokeContext) : unit =
             File.WriteAllText(Path.Combine(dir, "GuardLib.blade"), guardLibSource)
             for row in guardLocCases do groupAggGuardLocation ctx dir row
             groupAggGuardPlans ctx dir
-            for llvm in [ null; "1" ] do
+            for llvm in ([ null; "1" ]: (string | null) list) do
                 for arm in cancelArms do groupAggCancellation ctx dir llvm arm
         finally
             try Directory.Delete(dir, true) with _ -> ()
@@ -2495,17 +2496,17 @@ let private cliSmokeMembershipHoist (ctx: CliSmokeContext) : unit =
             let drv = Path.Combine(dir, "member_core.cpp")
             File.WriteAllText(drv, driver)
             (match Build.compileCpp drv dir with
-             | Error e -> recordCase "member hoist: the C core (blade_member.h) driver" false e
+             | Error e -> recordCase "member hoist: the C core (blade_member.h) driver" false (BuildFailure.text e)
              | Ok exe ->
                  match runExecutable exe with
-                 | Error e -> recordCase "member hoist: the C core (blade_member.h) driver" false e
+                 | Error e -> recordCase "member hoist: the C core (blade_member.h) driver" false (BuildFailure.text e)
                  | Ok (code, out) ->
                      let lines = out.Replace("\r\n", "\n").Split('\n')
                      let kinds =
                          lines |> Array.choose (fun l ->
                              let p = l.Split(' ')
-                             if p.Length = 8 && p.[0] = "K" then
-                                 Some (int64 p.[1], int p.[2], int p.[3], int64 p.[4], int64 p.[5], int p.[6], int p.[7])
+                             if p.Length = 8 && p[0] = "K" then
+                                 Some (int64 (p[1]), int (p[2]), int (p[3]), int64 (p[4]), int64 (p[5]), int (p[6]), int (p[7]))
                              else None)
                      let disagree =
                          kinds |> Array.filter (fun (m, forced, kind, lo, hi, pref, fb) ->
@@ -2531,7 +2532,7 @@ let private cliSmokeMembershipHoist (ctx: CliSmokeContext) : unit =
                          let got =
                              lines |> Array.tryPick (fun l ->
                                  let p = l.Split(' ')
-                                 if p.Length = 8 && p.[0] = "F" && p.[1] = id then Some (int p.[2], int p.[3], int p.[4], int p.[5], int p.[6], int64 p.[7]) else None)
+                                 if p.Length = 8 && p[0] = "F" && p[1] = id then Some (int (p[2]), int (p[3]), int (p[4]), int (p[5]), int (p[6]), int64 (p[7])) else None)
                          let reported =
                              lines |> Array.exists (fun l ->
                                  let t = l.Replace("[stderr]: ", "")
@@ -2579,7 +2580,7 @@ let private cliSmokeMembershipHoist (ctx: CliSmokeContext) : unit =
             // the run-time 5-key `picked` builds `none` (the as-written scan),
             // and `elig` (span 36,000,109 within the 2^26-bit cap) is a bitmap
             let hosts = [ "k_small"; "k_even"; "k_wide"; "k_none"; "k_pick"; "flags" ]
-            let expectedReps (s: string) : (string * string) list option =
+            let expectedReps (s: string | null) : (string * string) list option =
                 let all reps = Some (List.zip hosts reps)
                 match s with
                 | null -> Some [ ("k_even", "bitmap"); ("k_wide", "hash"); ("k_none", "linear"); ("k_pick", "none"); ("flags", "bitmap") ]
@@ -2587,11 +2588,11 @@ let private cliSmokeMembershipHoist (ctx: CliSmokeContext) : unit =
                 | "bitmap" -> all [ "bitmap"; "bitmap"; "hash"; "linear"; "bitmap"; "bitmap" ]
                 | "hash" -> all [ "hash"; "hash"; "hash"; "linear"; "hash"; "hash" ]
                 | _ -> None
-            let settings = [ null; "0"; "linear"; "bitmap"; "hash" ]
+            let settings : (string | null) list = [ null; "0"; "linear"; "bitmap"; "hash" ]
             let runs =
-                [ for llvm in [ null; "1" ] do
+                [ for llvm in ([ null; "1" ]: (string | null) list) do
                     for s in settings do
-                        let env = [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", llvm); ("BLADE_MEMBER_HOIST", s); ("BLADE_MEMBER_VERBOSE", "1") ]
+                        let env : (string * (string | null)) list = [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", llvm); ("BLADE_MEMBER_HOIST", s); ("BLADE_MEMBER_VERBOSE", "1") ]
                         let (c, o, e) = spawnWith env dir [ "run"; "hosts.blade"; "--verbose" ]
                         let lane = if isNull llvm then "C++" else "LLVM"
                         let laneOk = isNull llvm || e.Contains ".ll"
@@ -2603,7 +2604,7 @@ let private cliSmokeMembershipHoist (ctx: CliSmokeContext) : unit =
                                 reports.Length = reps.Length
                                 && reps |> List.forall (fun (h, r) ->
                                         reports |> List.exists (fun l -> l.StartsWith $"[member] {h}: " && l.EndsWith $"preferred {r}, actual {r}"))
-                        yield (lane, (if isNull s then "unset" else s), c, strip o, laneOk, routeOk, reports.Length) ]
+                        yield (lane, (match s with null -> "unset" | s -> s), c, strip o, laneOk, routeOk, reports.Length) ]
             let (_, _, c0, o0, _, _, _) = List.head runs
             let agree = runs |> List.forall (fun (_, _, c, o, laneOk, _, _) -> c = 0 && laneOk && o = o0)
             let routes = runs |> List.forall (fun (_, _, _, _, _, routeOk, _) -> routeOk)
@@ -2644,9 +2645,9 @@ let private cliSmokeMembershipHoist (ctx: CliSmokeContext) : unit =
                       "" ])
             for (prog, onReports) in [ ("alias_deferred", 0); ("alias_stored", 1) ] do
                 let aliasRuns =
-                    [ for llvm in [ null; "1" ] do
-                        for gate in [ null; "0" ] do
-                            let env = [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", llvm); ("BLADE_MEMBER_HOIST", gate); ("BLADE_MEMBER_VERBOSE", "1") ]
+                    [ for llvm in ([ null; "1" ]: (string | null) list) do
+                        for gate in ([ null; "0" ]: (string | null) list) do
+                            let env : (string * (string | null)) list = [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", llvm); ("BLADE_MEMBER_HOIST", gate); ("BLADE_MEMBER_VERBOSE", "1") ]
                             let (c, o, e) = spawnWith env dir [ "run"; $"{prog}.blade"; "--verbose" ]
                             let reports = (memberReports o e).Length
                             let want = if isNull gate then onReports else 0
@@ -2810,10 +2811,10 @@ let private cliSmokeHashJoin (ctx: CliSmokeContext) : unit =
             let drv = Path.Combine(dir, "join_core.cpp")
             File.WriteAllText(drv, driver)
             (match Build.compileCpp drv dir with
-             | Error e -> recordCase "hash join: the C core (blade_join_*) driver" false e
+             | Error e -> recordCase "hash join: the C core (blade_join_*) driver" false (BuildFailure.text e)
              | Ok exe ->
                  match runExecutable exe with
-                 | Error e -> recordCase "hash join: the C core (blade_join_*) driver" false e
+                 | Error e -> recordCase "hash join: the C core (blade_join_*) driver" false (BuildFailure.text e)
                  | Ok (code, out) ->
                      let summary =
                          out.Replace("\r\n", "\n").Split('\n') |> Array.tryFind (fun l -> l.StartsWith "JOIN CORE:") |> Option.defaultValue "(no summary)"
@@ -2825,7 +2826,7 @@ let private cliSmokeHashJoin (ctx: CliSmokeContext) : unit =
                      let kinds =
                          out.Replace("\r\n", "\n").Split('\n') |> Array.choose (fun l ->
                              let p = l.Split(' ')
-                             if p.Length = 6 && p.[0] = "K" then Some (int64 p.[1], p.[2] = "1", int p.[3], int64 p.[4], int64 p.[5]) else None)
+                             if p.Length = 6 && p[0] = "K" then Some (int64 (p[1]), p[2] = "1", int (p[3]), int64 (p[4]), int64 (p[5])) else None)
                      let disagree =
                          kinds |> Array.filter (fun (m, pos, kind, lo, hi) ->
                              let wantDirect = Blade.Optimize.joinChooseDirect m lo hi pos
@@ -2836,7 +2837,7 @@ let private cliSmokeHashJoin (ctx: CliSmokeContext) : unit =
                      let bounds =
                          out.Replace("\r\n", "\n").Split('\n') |> Array.choose (fun l ->
                              let p = l.Split(' ')
-                             if p.Length = 6 && p.[0] = "B" then Some (int64 p.[1], p.[2] = "1", int p.[3], int64 p.[4], int64 p.[5]) else None)
+                             if p.Length = 6 && p[0] = "B" then Some (int64 (p[1]), p[2] = "1", int (p[3]), int64 (p[4]), int64 (p[5])) else None)
                      let bDisagree =
                          bounds |> Array.filter (fun (m, pos, kind, lo, hi) -> (kind = 1) <> Blade.Optimize.joinChooseDirect m lo hi pos)
                      // the thresholds really switch: each below / at pair differs where the rule says it must
@@ -2899,24 +2900,24 @@ let private cliSmokeHashJoin (ctx: CliSmokeContext) : unit =
             // independently -- compile-on / run-off reports, compile-off /
             // run-on (BLADE_JOIN_REPORT and BLADE_MEMBER_VERBOSE both set at
             // run time) does not; the gate off builds no CSR.
-            let runExe (env: (string * string) list) (exe: string) =
+            let runExe (env: (string * (string | null)) list) (exe: string) =
                 let psi = System.Diagnostics.ProcessStartInfo(exe)
                 for (k, v) in env do
-                    if isNull v then psi.Environment.Remove k |> ignore else psi.Environment.[k] <- v
+                    if isNull v then psi.Environment.Remove k |> ignore else psi.Environment[k] <- v
                 psi.WorkingDirectory <- dir
                 psi.RedirectStandardOutput <- true
                 psi.RedirectStandardError <- true
                 psi.UseShellExecute <- false
                 psi.CreateNoWindow <- true
-                use p = System.Diagnostics.Process.Start psi
+                use p = Blade.Nullness.startProcess psi
                 let o = Blade.Runtime.readToEndOffPool p.StandardOutput
                 let e = Blade.Runtime.readToEndOffPool p.StandardError
                 if p.WaitForExit 120000 then (p.ExitCode, o.Result, e.Result) else ((try p.Kill() with _ -> ()); (-1, o.Result, "timed out"))
-            let quiet = [ ("BLADE_JOIN_REPORT", null); ("BLADE_MEMBER_VERBOSE", null) ]
+            let quiet : (string * (string | null)) list = [ ("BLADE_JOIN_REPORT", null); ("BLADE_MEMBER_VERBOSE", null) ]
             let loud = [ ("BLADE_JOIN_REPORT", "1"); ("BLADE_MEMBER_VERBOSE", "1") ]
             for (nm, lines, wantForm) in progs do
                 File.WriteAllText(Path.Combine(dir, nm + ".blade"), String.concat "\n" (lines @ [ "" ]))
-                let compileTo (tag: string) (env: (string * string) list) =
+                let compileTo (tag: string) (env: (string * (string | null)) list) =
                     let exe = Path.Combine(dir, $"{nm}_{tag}.exe")
                     let (c, _, e) = spawnWith ([ ("BLADE_BLAS", "off"); ("BLADE_EXE_CACHE", "0") ] @ env) dir [ "compile"; nm + ".blade"; "-o"; exe ]
                     if c = 0 && File.Exists exe then Ok exe else Error ($"compile {tag}: exit {c}: {e}")
@@ -3012,7 +3013,7 @@ let private cliProviderRunCases : CliCase list =
           Expect = [ ExitIs 0; OutHas "s = 10.0" ] } ]
 
 let private cliSmokeProviderPaths (ctx: CliSmokeContext) : unit =
-    let { Record = record; RecordCase = recordCase; Spawn = spawn; SpawnWith = spawnWith; Beside = beside; SelfExe = selfExe } = ctx
+    let { Record = record; RecordCase = recordCase; Spawn = spawn; SpawnWith = spawnWith; SelfExe = selfExe } = ctx
     // --- Provider store paths resolve against the SOURCE directory ---
     //
     // `blade run` executes the program with the source file's directory as its
@@ -3110,7 +3111,7 @@ let private cliNamesPlanCases : CliCase list =
     [ { cliCase with
           Name = "names: a plan decision inside an array instance names the declaration"
           Files =
-            [ "p.blade",
+            [ ("p.blade",
               "type L = Idx<3>\n"
               + "let A: Array<Float64 like L> = [1.0, 2.0, 3.0]\n"
               + "function centered(c) = {\n"
@@ -3118,7 +3119,7 @@ let private cliNamesPlanCases : CliCase list =
               + "    let m2 = (c(0) + c(1) + c(2)) / 3.0\n"
               + "    method_for(range<L>) <@> lambda(j) -> c(j) - m - m2\n"
               + "}\n"
-              + "let r = centered(A) |> compute\n" ]
+              + "let r = centered(A) |> compute\n") ]
           Args = [ "plan"; "p.blade" ]
           Expect = [ ExitIs 0; OutHas "[cse v2] centered:" ] @ List.map AnyLacks cliInternalNameMarks
           Detail = OnFail OutErr }
@@ -3129,7 +3130,7 @@ let private cliNamesPlanCases : CliCase list =
       { cliCase with
           Name = "names: plan subjects name a lambda by its binding, its scope, or its operator"
           Files =
-            [ "l.blade",
+            [ ("l.blade",
               "function mymean(row: Float64^1) -> Float64 = reduce(row, (+)) / Float64(extents(row))\n"
               + "let a = Float64([1.0, 2.0, 3.0, 4.0])\n"
               + "let c = a - mymean(a)\n"
@@ -3139,7 +3140,7 @@ let private cliNamesPlanCases : CliCase list =
               + "    let q = x * 2.0 + 1.0\n"
               + "    p + q\n"
               + "}\n"
-              + "let kk = k(1.0)\n" ]
+              + "let kk = k(1.0)\n") ]
           Args = [ "plan"; "l.blade" ]
           Expect =
             [ ExitIs 0
@@ -3155,7 +3156,7 @@ let private cliNamesPlanCases : CliCase list =
       { cliCase with
           Name = "domains: plan names the closed-form affine nest and its consumer"
           Files =
-            [ "d.blade",
+            [ ("d.blade",
               "let static n: Int64 = 13\n"
               + "let static w: Int64 = 3\n"
               + "static struct Band {\n"
@@ -3163,7 +3164,7 @@ let private cliNamesPlanCases : CliCase list =
               + "    j: Int32<min=0, max=n-1>\n"
               + "} where abs(i - j) <= w\n"
               + "let s = reduce(method_for(range<Band>) <@> lambda(i, j) -> i * j, (+))\n"
-              + "let R = method_for(range<Band>) <@> lambda(i, j) -> i + j |> compute\n" ]
+              + "let R = method_for(range<Band>) <@> lambda(i, j) -> i + j |> compute\n") ]
           Args = [ "plan"; "d.blade" ]
           Expect =
             [ ExitIs 0
@@ -3180,12 +3181,12 @@ let private cliNamesAliasCases : CliCase list =
     [ { cliCase with
           Name = "deferred alias: a fold through it forces neither name, so `--print g,g2` is refused (G60)"
           Files =
-            [ "alias.blade",
+            [ ("alias.blade",
               "type Row = Idx<3>\n"
               + "let x: Array<Float64 like Row> = [1.0, 2.0, 3.0]\n"
               + "let g = method_for(x) <@> lambda(v) -> v * 2.0\n"
               + "let g2 = g\n"
-              + "let s = reduce(g2, (+))\n" ]
+              + "let s = reduce(g2, (+))\n") ]
           Args = [ "run"; "alias.blade"; "--print"; "g,g2" ]
           Expect = [ ExitIsNot 0; AnyHas "never materialized" ]
           Detail = OnFail OutErr } ]
@@ -3335,7 +3336,7 @@ let private cliSmokeNames (ctx: CliSmokeContext) : unit =
                 |> Array.tryFindIndex (fun l ->
                     let t = l.Trim()
                     t.EndsWith "{" && (t.StartsWith $"double {fn}(" || t.Contains $" {fn} = [&]("))
-                |> Option.map (fun i -> lines.[i + 1 .. min (lines.Length - 1) (i + 4)] |> String.concat "\n")
+                |> Option.map (fun i -> lines[i + 1 .. min (lines.Length - 1) (i + 4)] |> String.concat "\n")
                 |> Option.defaultValue ""
             let phiCpp, genCpp = cppLine "phi", cppLine "gen"
             expectCase "conversion: C++ splits Float64(Int64) only in domain cell code (phi), plain cast in the scalar generator"
@@ -3345,8 +3346,8 @@ let private cliSmokeNames (ctx: CliSmokeContext) : unit =
             let (code, out, err) = spawnWith [ ("BLADE_LLVM", "1") ] dir [ "emit"; "c.blade" ]
             let llBody (fn: string) =
                 out.Split("\ndefine ")
-                |> Array.tryFind (fun d -> d.Split('\n').[0].Contains $"@bl_{fn}_")
-                |> Option.map (fun d -> d.Split("\n}").[0])
+                |> Array.tryFind (fun d -> (d.Split('\n')[0]).Contains $"@bl_{fn}_")
+                |> Option.map (fun d -> d.Split("\n}")[0])
                 |> Option.defaultValue ""
             let phiLl, genLl = llBody "phi", llBody "gen"
             expectCase "conversion: LLVM splits Float64(Int64) only in domain cell code (phi), plain sitofp in the scalar generator"
@@ -3457,20 +3458,20 @@ let internal runCliSmokeTestsWith (resolveTest: string list -> TestInvocation) (
     let rec spawn (cwd: string) (args: string list) : int * string * string = spawnWith [] cwd args
     /// `spawn` with extra environment for the CHILD only (null unsets), so a
     /// knob a case needs never leaks into this process's other blocks.
-    and spawnWith (env: (string * string) list) (cwd: string) (args: string list) : int * string * string =
+    and spawnWith (env: (string * (string | null)) list) (cwd: string) (args: string list) : int * string * string =
         match selfExe with
         | None -> (-1, "", "no Blade executable beside the test assembly")
         | Some exe ->
             let psi = System.Diagnostics.ProcessStartInfo(exe)
             for (k, v) in env do
-                if isNull v then psi.Environment.Remove k |> ignore else psi.Environment.[k] <- v
+                if isNull v then psi.Environment.Remove k |> ignore else psi.Environment[k] <- v
             for a in args do psi.ArgumentList.Add a
             psi.WorkingDirectory <- cwd
             psi.RedirectStandardOutput <- true
             psi.RedirectStandardError <- true
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
-            use p = System.Diagnostics.Process.Start psi
+            use p = Blade.Nullness.startProcess psi
             let o = Blade.Runtime.readToEndOffPool p.StandardOutput
             let e = Blade.Runtime.readToEndOffPool p.StandardError
             if p.WaitForExit 180000 then (p.ExitCode, o.Result, e.Result)
@@ -3478,7 +3479,7 @@ let internal runCliSmokeTestsWith (resolveTest: string list -> TestInvocation) (
                 (try p.Kill() with _ -> ())
                 (-1, o.Result, "timed out")
     let beside (dir: string) =
-        Directory.GetFiles dir |> Array.map Path.GetFileName |> Array.sort |> List.ofArray
+        Directory.GetFiles dir |> Array.map Blade.Nullness.fileName |> Array.sort |> List.ofArray
     let ctx = { Record = record; RecordCase = recordCase; Spawn = spawn; SpawnWith = spawnWith; Beside = beside; SelfExe = selfExe; ResolveTest = resolveTest }
     cliSmokeCompileRun ctx
     cliSmokeSuiteEnvironment ctx
@@ -3945,7 +3946,7 @@ let private runServeCases (record: string -> TH.Outcome -> string -> unit) (dir:
             | Replies n -> responses.Length = n
             | ReplyHas (i, s) -> (match reply i with Some r -> r.Contains s | None -> false)
             | ReplyLacks (i, s) -> (match reply i with Some r -> not (r.Contains s) | None -> false)
-            | ReplyHasDirName i -> (match reply i with Some r -> r.Contains (Path.GetFileName dir) | None -> false)
+            | ReplyHasDirName i -> (match reply i with Some r -> r.Contains (Blade.Nullness.fileName dir) | None -> false)
             | OneHas s -> one.Contains s
             | OneLacks s -> not (one.Contains s)
             | OneCount (s, n) -> ideServeCount s one = n
@@ -4643,7 +4644,7 @@ let private runSurfaceTests () : TH.BlockResult =
         Blade.Diagnostics.Codes.registryEntries |> List.map (fun (c, t) -> [c; t])
     let name = "diagnostics mirror registryEntries in order, with a non-empty phase each"
     let codesMatch = (diagnostics |> List.map (List.truncate 2)) = expected
-    let phasesOk = diagnostics |> List.forall (fun e -> List.length e = 3 && e.[2] <> "")
+    let phasesOk = diagnostics |> List.forall (fun e -> List.length e = 3 && e[2] <> "")
     if codesMatch && phasesOk then
         record name TH.Pass $"{diagnostics.Length} codes"
     else
@@ -4833,6 +4834,17 @@ let private runIdeEvalTests () : TH.BlockResult =
                                  && again.Contains "{\"name\":\"\",\"type\":\"Int64\",\"value\":\"3\"}" ->
             record name TH.Pass ""
         | _ -> record name TH.Fail (sprintf "exit %d, responses: %A" code responses)
+
+        // 2b. `x |> compute` of a STORED array is its copy in a session too
+        // (round K, lane k10b: the respelling runs in the lowering funnel the
+        // session shares): a write through the copy does not reach `a`.
+        let (code, responses, _) =
+            drive [ evalReq 1 "cp" "let a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\nlet mut b = a |> compute\nb(0) = 9.0"
+                    evalReq 2 "cp" "a(0) * 10.0 + b(0)"; shutdownReq ]
+        let name = "a stored array's `|> compute` is a copy in a session"
+        match responses with
+        | [_; probe] when code = 0 && probe.Contains "\"value\":\"19" -> record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
 
         // 3. THE session test. Rebinding `x` replaces the earlier snippet IN
         // PLACE, so the dependent expression recomputes rather than seeing a
@@ -5859,7 +5871,7 @@ let private runIdeCellsTests () : TH.BlockResult =
         | _ -> None
     let strProp (e: System.Text.Json.JsonElement) (name: string) =
         match e.TryGetProperty name with
-        | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String -> Some (v.GetString())
+        | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String -> Some (Blade.Nullness.jsonText v)
         | _ -> None
     /// windows[] as (startLine, endLine, wrapLine option, wrapCol option).
     let windowsOf (json: string) =
@@ -6198,9 +6210,9 @@ let private runIdeReferencesTests () : TH.BlockResult =
     let widthOk (line: string) =
         // "name kind L:C-L:C [L:C-L:C ...]"
         let parts = line.Split(' ')
-        let nameLen = parts.[0].Length
+        let nameLen = parts[0].Length
         let spans =
-            line.Substring(line.IndexOf(parts.[2]))
+            line.Substring(line.IndexOf(parts[2]))
             |> _.Replace("[", " ").Replace("]", " ").Split([|' '|], StringSplitOptions.RemoveEmptyEntries)
         spans
         |> Array.forall (fun sp ->
@@ -6284,8 +6296,8 @@ let private runIdeReferencesTests () : TH.BlockResult =
         use doc = System.Text.Json.JsonDocument.Parse json
         [ for b in doc.RootElement.GetProperty("bindings").EnumerateArray() do
             if b.GetProperty("kind").GetString() <> "param" then
-                yield (b.GetProperty("name").GetString(),
-                       b.GetProperty("type").GetString().Replace("\n", "").Replace("    ", "")) ]
+                yield (Blade.Nullness.jsonText (b.GetProperty("name")),
+                       (Blade.Nullness.jsonText (b.GetProperty("type"))).Replace("\n", "").Replace("    ", "")) ]
         |> Map.ofList
     let comomentSrc =
         String.concat "
@@ -6353,13 +6365,13 @@ let private runIdeReferencesTests () : TH.BlockResult =
     pin "ppIndexType: a compact record's tag fills its extent slot"
         (Blade.IRPrint.ppIndexType symRec) "SymIdx<2, AssetIdx>"
     pin "ppIndexTypeIn: the record's own name fills the extent slot"
-        (Blade.IRPrint.ppIndexTypeIn (Map.ofList [9001, "AssetIdx"]) symRec) "SymIdx<2, AssetIdx>"
+        (Blade.IRPrint.ppIndexTypeIn (Map.ofList [(9001, "AssetIdx")]) symRec) "SymIdx<2, AssetIdx>"
     pin "ppIndexTypeIn: a whole-class alias prints bare"
-        (Blade.IRPrint.ppIndexTypeIn (Map.ofList [9001, "MySym"]) symRec) "MySym"
+        (Blade.IRPrint.ppIndexTypeIn (Map.ofList [(9001, "MySym")]) symRec) "MySym"
     pin "ppIndexTypeIn: extent text stays in the extent slot"
-        (Blade.IRPrint.ppIndexTypeIn (Map.ofList [9001, "_"]) { symRec with Tag = None }) "SymIdx<2, _>"
+        (Blade.IRPrint.ppIndexTypeIn (Map.ofList [(9001, "_")]) { symRec with Tag = None }) "SymIdx<2, _>"
     pin "ppIndexTypeIn: extent text on a dense slot keeps the Idx<> form"
-        (Blade.IRPrint.ppIndexTypeIn (Map.ofList [9001, "4"])
+        (Blade.IRPrint.ppIndexTypeIn (Map.ofList [(9001, "4")])
             { symRec with Rank = 1; Symmetry = Blade.Types.SymNone; Tag = None }) "Idx<4>"
 
     let count o = results |> Seq.filter (fun (_, r) -> r = o) |> Seq.length
@@ -7109,7 +7121,7 @@ let rec internal dispatchTest (rest: string list) : int =
     let (timingsPath, rest) =
         match rest |> List.tryFindIndex (fun a -> a = "--timings") with
         | Some i when i + 1 < rest.Length ->
-            (Some rest.[i + 1], (rest |> List.take i) @ (rest |> List.skip (i + 2)))
+            (Some (rest[i + 1]), (rest |> List.take i) @ (rest |> List.skip (i + 2)))
         | Some i -> (None, rest |> List.take i)
         | None -> (None, rest)
     let code = withSuiteEnvironment false (fun () -> dispatchTestClean rest)
@@ -7187,4 +7199,4 @@ and internal dispatchTestClean (rest: string list) : int =
     | UnknownCategory cat -> eprintfn "Unknown test category: %s" cat; 1
     | Unrecognized -> usageFailure ($"""unrecognized test invocation: test {(String.concat " " rest)}""")
 
-/// Top-level command dispatch.
+// Top-level command dispatch.

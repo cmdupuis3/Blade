@@ -57,7 +57,7 @@ open Blade.Tests.TestHarness
 /// prior value on exit. Same use-guard idiom as `DiffOracle.pinFpContractOff`,
 /// and it works for the same reason: every gate here is read per-call, so a
 /// mid-process set takes effect immediately.
-let private pinEnv (name: string) (value: string) =
+let private pinEnv (name: string) (value: string | null) =
     let prior = System.Environment.GetEnvironmentVariable(name)
     System.Environment.SetEnvironmentVariable(name, value)
     { new System.IDisposable with
@@ -1238,7 +1238,7 @@ let runLinAlgEmissionTests () : BlockResult =
     let unitOf (et: ElemType) =
         IRTUnitAnnotated (IRTScalar et,
                           { Nominal = Some "meter"
-                            Dims = Map.ofList [ "meter", 1 ]
+                            Dims = Map.ofList [ ("meter", 1) ]
                             Scale = scaleOne })
     let precisionCases =
         [ "prec_f32_is_s",        IRTScalar ETFloat32,    Some LinAlgPatterns.PrecS
@@ -1476,7 +1476,7 @@ let runLinAlgProbeTests () : BlockResult =
           FailedNames = ["linalg_probe_tests.cpp missing"] }
     else
         let exeExt = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"
-        let exePath = Path.ChangeExtension(testSrc, exeExt)
+        let exePath = Blade.Nullness.changeExtension testSrc exeExt
         // Compile IN cppDir so the `#include "blade_linalg_views.hpp"` resolves
         // to the shipped header the codegen path deploys — a stale copy would
         // defeat the point of running this at all. No -DBLADE_HAS_BLAS and no
@@ -1488,7 +1488,7 @@ let runLinAlgProbeTests () : BlockResult =
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
         psi.WorkingDirectory <- cppDir
-        use cproc = Process.Start(psi)
+        use cproc = Blade.Nullness.startProcess psi
         let cOut = Blade.Runtime.readToEndOffPool cproc.StandardOutput
         let cErr = Blade.Runtime.readToEndOffPool cproc.StandardError
         let cExited = cproc.WaitForExit(60000)
@@ -1509,7 +1509,7 @@ let runLinAlgProbeTests () : BlockResult =
             rpsi.UseShellExecute <- false
             rpsi.CreateNoWindow <- true
             rpsi.WorkingDirectory <- cppDir
-            use rproc = Process.Start(rpsi)
+            use rproc = Blade.Nullness.startProcess rpsi
             let rOut = Blade.Runtime.readToEndOffPool rproc.StandardOutput
             let rErr = Blade.Runtime.readToEndOffPool rproc.StandardError
             let rExited = rproc.WaitForExit(30000)
@@ -1523,13 +1523,13 @@ let runLinAlgProbeTests () : BlockResult =
             let m =
                 System.Text.RegularExpressions.Regex.Match(
                     outText, @"LINALG PROBE TESTS:\s*(\d+)/(\d+)\s*passed")
-            let pPassed = if m.Success then int m.Groups.[1].Value else 0
-            let pTotal = if m.Success then int m.Groups.[2].Value else 0
+            let pPassed = if m.Success then int (m.Groups[1].Value) else 0
+            let pTotal = if m.Success then int (m.Groups[2].Value) else 0
             let failNames =
                 outText.Split('\n')
                 |> Array.choose (fun l ->
                     let fm = System.Text.RegularExpressions.Regex.Match(l, @"\[FAIL\]:\s*(.+)$")
-                    if fm.Success then Some (fm.Groups.[1].Value.Trim()) else None)
+                    if fm.Success then Some (fm.Groups[1].Value.Trim()) else None)
                 |> Array.toList
             let pFailed = if pTotal >= pPassed then pTotal - pPassed else failNames.Length
             // Same doctrine as AllocTests: the summary line must be present
@@ -1593,7 +1593,7 @@ let runSyrkTileTests () : BlockResult =
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cppDir
-            use p = Process.Start(psi)
+            use p = Blade.Nullness.startProcess psi
             let o = Blade.Runtime.readToEndOffPool p.StandardOutput
             let e = Blade.Runtime.readToEndOffPool p.StandardError
             if p.WaitForExit(timeoutMs) then (Some p.ExitCode, o.Result, e.Result)
@@ -1627,16 +1627,16 @@ let runSyrkTileTests () : BlockResult =
                     let firstFails =
                         outText.Split('\n') |> Array.filter (fun l -> l.StartsWith "[FAIL]") |> Array.truncate 5
                         |> String.concat " | "
-                    if m.Success && code = 0 && m.Groups.[1].Value = m.Groups.[2].Value then
+                    if m.Success && code = 0 && m.Groups[1].Value = m.Groups[2].Value then
                         let census =
                             outText.Split('\n') |> Array.tryFind (fun l -> l.StartsWith "tile vs the plain")
                             |> Option.defaultValue ""
                         let gramCensus =
                             outText.Split('\n') |> Array.tryFind (fun l -> l.StartsWith "gram node:")
                             |> Option.defaultValue ""
-                        pass $"raw-bit contract={mode}" ($"{m.Groups.[1].Value}/{m.Groups.[2].Value} shapes bitwise; {census.Trim()}; {gramCensus.Trim()}")
+                        pass $"raw-bit contract={mode}" ($"{m.Groups[1].Value}/{m.Groups[2].Value} shapes bitwise; {census.Trim()}; {gramCensus.Trim()}")
                     elif m.Success then
-                        fail $"raw-bit contract={mode}" ($"{m.Groups.[1].Value}/{m.Groups.[2].Value} passed: {firstFails} {err.Trim()}")
+                        fail $"raw-bit contract={mode}" ($"{m.Groups[1].Value}/{m.Groups[2].Value} passed: {firstFails} {err.Trim()}")
                     else
                         fail $"raw-bit contract={mode}" ($"no summary line (exit {code}): {err.Trim()}")
             | _, o, e -> fail $"raw-bit contract={mode}" ($"compile failed: {(o + e).Trim()}")
@@ -1697,7 +1697,7 @@ let runFoldLanesTests () : BlockResult =
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cppDir
-            use p = Process.Start(psi)
+            use p = Blade.Nullness.startProcess psi
             let o = Blade.Runtime.readToEndOffPool p.StandardOutput
             let e = Blade.Runtime.readToEndOffPool p.StandardError
             if p.WaitForExit(timeoutMs) then (Some p.ExitCode, o.Result, e.Result)
@@ -1769,13 +1769,13 @@ let runFoldLanesTests () : BlockResult =
                     let firstFails =
                         outText.Split('\n') |> Array.filter (fun l -> l.StartsWith "[FAIL]") |> Array.truncate 5
                         |> String.concat " | "
-                    if m.Success && code = 0 && m.Groups.[1].Value = m.Groups.[2].Value then
+                    if m.Success && code = 0 && m.Groups[1].Value = m.Groups[2].Value then
                         let step =
                             outText.Split('\n') |> Array.tryFind (fun l -> l.StartsWith "vector extensions")
                             |> Option.defaultValue ""
-                        pass $"raw-bit contract={mode}" ($"{m.Groups.[1].Value}/{m.Groups.[2].Value} cases bitwise; {step.Trim()}")
+                        pass $"raw-bit contract={mode}" ($"{m.Groups[1].Value}/{m.Groups[2].Value} cases bitwise; {step.Trim()}")
                     elif m.Success then
-                        fail $"raw-bit contract={mode}" ($"{m.Groups.[1].Value}/{m.Groups.[2].Value} passed: {firstFails} {err.Trim()}")
+                        fail $"raw-bit contract={mode}" ($"{m.Groups[1].Value}/{m.Groups[2].Value} passed: {firstFails} {err.Trim()}")
                     else
                         fail $"raw-bit contract={mode}" ($"no summary line (exit {code}): {err.Trim()}")
             | _, o, e -> fail $"raw-bit contract={mode}" ($"compile failed: {(o + e).Trim()}")
@@ -1792,7 +1792,7 @@ let runFoldLanesTests () : BlockResult =
                 let mutable addPs = 0
                 for l in lines do
                     let m = labelRx.Match l
-                    if m.Success && not (m.Groups.[1].Value.StartsWith ".L") then current <- m.Groups.[1].Value
+                    if m.Success && not (m.Groups[1].Value.StartsWith ".L") then current <- m.Groups[1].Value
                     elif current.Contains "10blade_fold" then
                         if l.Contains "vfmadd" || l.Contains "vfmsub" || l.Contains "vfnmadd" then fmaIn <- fmaIn + 1
                         if l.Contains "vaddpd" then addPd <- addPd + 1
@@ -1963,7 +1963,7 @@ let runRowContractionTileTests () : BlockResult =
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cppDir
-            use p = Process.Start(psi)
+            use p = Blade.Nullness.startProcess psi
             let o = Blade.Runtime.readToEndOffPool p.StandardOutput
             let e = Blade.Runtime.readToEndOffPool p.StandardError
             if p.WaitForExit(timeoutMs) then (Some p.ExitCode, o.Result, e.Result)
@@ -1985,10 +1985,10 @@ let runRowContractionTileTests () : BlockResult =
                     let firstFails =
                         outText.Split('\n') |> Array.filter (fun l -> l.StartsWith "[FAIL]") |> Array.truncate 5
                         |> String.concat " | "
-                    if m.Success && code = 0 && m.Groups.[1].Value = m.Groups.[2].Value then
-                        pass $"raw-bit contract={mode}" ($"{m.Groups.[1].Value}/{m.Groups.[2].Value} shapes bitwise (antisym 6x8 + 4x4, simplex)")
+                    if m.Success && code = 0 && m.Groups[1].Value = m.Groups[2].Value then
+                        pass $"raw-bit contract={mode}" ($"{m.Groups[1].Value}/{m.Groups[2].Value} shapes bitwise (antisym 6x8 + 4x4, simplex)")
                     elif m.Success then
-                        fail $"raw-bit contract={mode}" ($"{m.Groups.[1].Value}/{m.Groups.[2].Value} passed: {firstFails} {err.Trim()}")
+                        fail $"raw-bit contract={mode}" ($"{m.Groups[1].Value}/{m.Groups[2].Value} passed: {firstFails} {err.Trim()}")
                     else
                         fail $"raw-bit contract={mode}" ($"no summary line (exit {code}): {err.Trim()}")
             | _, o, e -> fail $"raw-bit contract={mode}" ($"compile failed: {(o + e).Trim()}")

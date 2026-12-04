@@ -59,6 +59,12 @@ let refuse (d: Diagnostic) : 'a = raise (BladeDiagnosticException d)
 /// says what, and what to write instead where there is an alternative.
 let unsupported (message: string) : 'a = refuse (Codes.backendLimit noSpan message)
 
+/// The stack guard's check, under a name a file compiled outside the compiler can also bind (src/StableKey.fs
+/// and src/ml/compiler/MLSpec.fs are compiled into the ML oracle, whose stand-in, oracles/ml/CompilerStandIns.fs,
+/// defines it as the runtime's own check). TAILCALLS-OFF: a recursion over user-sized structure calls it at its
+/// head; a trip is BL7006 (StackGuard.check), with no span.
+let checkStack (phase: string) : unit = StackGuard.check phase noSpan
+
 /// The kind of failure `ex` carries: Some for the one carrier, None for any other exception.
 let kindOfExn (ex: exn) : FailureKind option =
     match ex with

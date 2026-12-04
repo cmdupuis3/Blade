@@ -79,7 +79,7 @@ let runAllocLayoutTests () : Blade.Tests.TestHarness.BlockResult =
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cppDir
-            use cproc = Process.Start(psi)
+            use cproc = Blade.Nullness.startProcess psi
             let cOut = Blade.Runtime.readToEndOffPool cproc.StandardOutput
             let cErr = Blade.Runtime.readToEndOffPool cproc.StandardError
             // WaitForExit(ms) returns false on TIMEOUT; ExitCode is meaningless then.
@@ -100,7 +100,7 @@ let runAllocLayoutTests () : Blade.Tests.TestHarness.BlockResult =
                 rpsi.UseShellExecute <- false
                 rpsi.CreateNoWindow <- true
                 rpsi.WorkingDirectory <- cppDir
-                use rproc = Process.Start(rpsi)
+                use rproc = Blade.Nullness.startProcess rpsi
                 let rOut = Blade.Runtime.readToEndOffPool rproc.StandardOutput
                 let rErr = Blade.Runtime.readToEndOffPool rproc.StandardError
                 let rExited = rproc.WaitForExit(30000)
@@ -119,13 +119,13 @@ let runAllocLayoutTests () : Blade.Tests.TestHarness.BlockResult =
                 let mutable pTotal = 0
                 let m = System.Text.RegularExpressions.Regex.Match(outText, @"ALLOC TESTS:\s*(\d+)/(\d+)\s*passed")
                 if m.Success then
-                    pPassed <- int m.Groups.[1].Value
-                    pTotal <- int m.Groups.[2].Value
+                    pPassed <- int (m.Groups[1].Value)
+                    pTotal <- int (m.Groups[2].Value)
                 let failNames =
                     outText.Split('\n')
                     |> Array.choose (fun l ->
                         let fm = System.Text.RegularExpressions.Regex.Match(l, @"\[FAIL\]:\s*(.+)$")
-                        if fm.Success then Some (tag (fm.Groups.[1].Value.Trim())) else None)
+                        if fm.Success then Some (tag (fm.Groups[1].Value.Trim())) else None)
                     |> Array.toList
                 let pFailed = if pTotal >= pPassed then pTotal - pPassed else failNames.Length
                 // Exit code is the source of truth (0 iff all checks passed) -- but

@@ -22,7 +22,7 @@ let freezeIdiomEnabled () = gateOn Blade.Knobs.freezeIdiom
 let cseEnabled () = gateOn Blade.Knobs.cse
 
 /// BLADE_POOL_REUSE=0|off disables scratch reuse across barriers
-/// (`planPoolReuse`): nothing is written to Types.PoolReuseTable, and a body
+/// (`planPoolReuse`): nothing is written to OptimizePlans.PoolReuseTable, and a body
 /// the plan would have applied to records `pool-reuse` DECLINED ("disabled
 /// by BLADE_POOL_REUSE") with the pairs as evidence.
 let poolReuseEnabled () = gateOn Blade.Knobs.poolReuse

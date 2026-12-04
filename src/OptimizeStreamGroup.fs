@@ -41,31 +41,18 @@ module Blade.OptimizeStreamGroup
 open Blade.Types
 open Blade.IR
 open Blade.OptimizeGates
+open Blade.OptimizePlans
 
-type StreamFold = {
-    Id: IRId
-    Name: string
-    Kernel: IRExpr
-    Seed: IRExpr option
-}
-
-type StreamGroupAggPlan = {
-    GroupById: IRId
-    GroupByName: string
-    Folds: StreamFold list
-}
-
+/// A table of the compilation's `OptimizerPlans` (OptimizePlans.fs).
 module StreamGroupAggTable =
-    open System.Threading
-    let private cell = new AsyncLocal<Map<IRId, StreamGroupAggPlan>>()
-    let private get () = match box cell.Value with null -> Map.empty | _ -> cell.Value
-    // the handshake: the C++ emission of g took the state form (its folds adopt the states)
-    let private emittedCell = new AsyncLocal<Set<IRId>>()
-    let reset () = cell.Value <- Map.empty; emittedCell.Value <- Set.empty
-    let record (p: StreamGroupAggPlan) = cell.Value <- Map.add p.GroupById p (get ())
+    let private get () = (plans ()).StreamGroupAgg
+    let record (p: StreamGroupAggPlan) = updatePlans (fun q -> { q with StreamGroupAgg = Map.add p.GroupById p (get ()) })
     let tryGroupBy (id: IRId) : StreamGroupAggPlan option = Map.tryFind id (get ())
-    let markEmitted (id: IRId) = emittedCell.Value <- Set.add id (match box emittedCell.Value with null -> Set.empty | _ -> emittedCell.Value)
-    let emitted (id: IRId) = match box emittedCell.Value with null -> false | _ -> Set.contains id emittedCell.Value
+    // the handshake: the C++ emission of g took the state form (its folds adopt
+    // the states) -- an emitter mark (OptimizerPlans.EmitterMarks), lives for the compilation
+    let markEmitted (id: IRId) =
+        updatePlans (fun p -> { p with EmitterMarks = { p.EmitterMarks with StreamGroupAggEmitted = Set.add id p.EmitterMarks.StreamGroupAggEmitted } })
+    let emitted (id: IRId) = Set.contains id (plans ()).EmitterMarks.StreamGroupAggEmitted
     let tryFold (id: IRId) : (StreamGroupAggPlan * StreamFold) option =
         get () |> Map.toSeq |> Seq.map snd
         |> Seq.tryPick (fun p -> p.Folds |> List.tryFind (fun f -> f.Id = id) |> Option.map (fun f -> (p, f)))
@@ -251,7 +238,7 @@ let planStreamGroupAggregate (programFuncs: IRCallable list) (programBindingName
                 (modul.Bindings |> List.map _.Name)
                 @ programBindingNames
                 @ ((modul.Functions @ programFuncs) |> List.collect (fun f -> [ f.Name; f.SourceName ]))
-                |> List.tryFind (fun n -> not (isNull n) && n.Contains "__sga")
+                |> List.tryFind (fun n -> n.Contains "__sga")
             let why =
                 admission {
                     do! require enabled "disabled by BLADE_STREAM_GROUP_AGG"

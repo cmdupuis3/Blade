@@ -3267,7 +3267,7 @@ let rec private unrollPackBody (packFn: IRId -> (string * IRId * string * IRId l
         if budget.Value < 0 then None
         else
             unrollPackBody packFn fname declPackId declPackName declBody budget
-                (Map.ofList [ declPackId, elems ]) (Map.ofList [ declPackName, elems ]) declBody
+                (Map.ofList [ (declPackId, elems) ]) (Map.ofList [ (declPackName, elems) ]) declBody
     // A call of ANOTHER pure pack function with a view as its whole pack
     // (`comoment(a) = mean(comoment_prod(a))`): that function's body unrolled
     // over the same elements, its own self calls re-entering it.
@@ -3277,7 +3277,7 @@ let rec private unrollPackBody (packFn: IRId -> (string * IRId * string * IRId l
         match packFn gid with
         | Some (gname, gPackId, gPackName, [ onlyParam ], gBody) when onlyParam = gPackId && budget.Value >= 0 ->
             unrollPackBody packFn gname gPackId gPackName gBody budget
-                (Map.ofList [ gPackId, elems ]) (Map.ofList [ gPackName, elems ]) gBody
+                (Map.ofList [ (gPackId, elems) ]) (Map.ofList [ (gPackName, elems) ]) gBody
         | _ -> None
     | TExprMatch (scrut, cases) ->
         (match (unwrapBlock scrut).Kind with
@@ -3402,7 +3402,7 @@ let private checkPackLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                         { Kind = TExprVar ($"{packName}[{i}]", id, None); Type = elemType; Span = body.Span })
                 let budget = ref 64
                 match unrollPackBody packFn fname packId packName body budget
-                          (Map.ofList [ packId, elems ]) (Map.ofList [ packName, elems ]) body with
+                          (Map.ofList [ (packId, elems) ]) (Map.ofList [ (packName, elems) ]) body with
                 | None ->
                     note $"a pack body outside the shapes the witness unrolls (arity {k})"
                     None

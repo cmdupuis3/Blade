@@ -8,6 +8,7 @@ open Blade.IR
 open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
+open Blade.OptimizePlans
 open Blade.OptimizeStorage
 open Blade.OptimizeMemberHoist
 
@@ -88,163 +89,12 @@ open Blade.OptimizeMemberHoist
 // Gate: BLADE_COMPACTION_FUSION (`0`/`off`, `b4`, default = T4b, `gather` =
 // T4b + T4a).
 
-/// T4a's C++ handshake: what the mask pass gathered into, published by the
-/// mask's emission and read by the compound's.
-type CompactionGatherCpp = {
-    /// The value buffer (`new T[n + 1]`; nullptr until the guard holds).
-    Compact: string
-    /// The kept-position buffer, when the table is built.
-    Pos: string option
-    /// `None`: the single pass ALWAYS ran (static n within the cap). `Some
-    /// g`: a run-time test -- the compound runs B4's pass itself when `g`
-    /// is false.
-    Guard: string option
-    /// The in-pass chains (accumulator, kernel wrapper), so the compound's
-    /// fallback pass feeds the same accumulators.
-    Feeds: (string * string) list
-}
-
-/// The LLVM lane's twin: pool slots (alloca'd `ptr`), the count slot, the
-/// run-time guard (an i1 register computed before any branch), and the
-/// in-pass chain accumulators with their fold callables' plan ids.
-type CompactionGatherLlvm = {
-    DstSlot: string
-    PosSlot: string option
-    CountSlot: string
-    Guard: string option
-    Feeds: (IRId * string) list
-}
-
-/// T4c's C++ handshake: what the shared selection's ONE pass filled (at the
-/// mask under `gather`, else at the first companion), published by that site
-/// and adopted by every companion.
-type SharedSelectionCpp = {
-    /// The shared `compound_index_t<1>*` once the first companion built it.
-    Index: string option
-    /// Each companion's compact value buffer (compound id -> C++ variable).
-    Compacts: Map<IRId, string>
-    /// The kept-position buffer, when any companion demands the table.
-    Pos: string option
-    /// T4a's run-time cap guard (the first companion runs the joint B4 pass
-    /// itself when it is false).
-    Guard: string option
-    /// The in-pass chains (accumulator, kernel wrapper, the companion buffer
-    /// it reads), so a fallback pass feeds the same accumulators.
-    Feeds: (string * string * string) list
-    /// The single pass ran in the mask pass (T4a), not at the first companion.
-    AtMask: bool
-}
-
-/// The LLVM lane's twin: pool slots (alloca'd `ptr`) per companion, the
-/// position slot, the count slot, the run-time guard, the in-pass chains
-/// (fold plan id, accumulator, the companion's pool slot).
-type SharedSelectionLlvm = {
-    DstSlots: Map<IRId, string>
-    PosSlot: string option
-    CountSlot: string
-    Guard: string option
-    Feeds: (IRId * string * IRId) list
-    AtMask: bool
-    /// The first companion completed the selection (the pools are filled).
-    Ready: bool
-}
-
-/// T4c: ONE selection for every `y_j = compound(c_j, keep)` over the same
-/// let-bound rank-1 mask (each c_j over the mask source's index space). The
-/// plan OWNS the index: built once (counted in the mask pass; its kept
-/// positions, when demanded, filled by the one joint pass), shared by every
-/// companion's Compound wrapper, freed once -- every companion owns only its
-/// own compact data store (`deallocate_compound_shared_index`), the index's
-/// single index-only free is registered with the LAST companion.
-type SharedSelection = {
-    MaskId: IRId
-    MaskName: string
-    /// The companions in declaration order: (compound id, compound name,
-    /// dense source id).
-    Members: (IRId * string * IRId) list
-    /// Each companion's element type (compound id -> element).
-    ElemTypes: Map<IRId, IRType>
-    /// The union of the companions' position demands (T4b census per
-    /// companion: one keyed read anywhere keeps the shared table).
-    PositionsNeeded: bool
-    /// The joint gather runs in the mask pass (T4a, `gather`, J <= 4, every
-    /// source bound before the mask, within sel_cap).
-    GatherAtMask: bool
-    StaticN: int64 option
-    /// sel_cap as a cell count over EVERY companion buffer and the positions.
-    SelCapCells: int64
-    BuiltCpp: SharedSelectionCpp option ref
-    BuiltLlvm: SharedSelectionLlvm option ref
-}
-
-/// The fused compaction of one `let y = compound(x, keep)` over a let-bound
-/// rank-1 `keep = mask(x, pred)`.
-type CompactionPlan = {
-    MaskId: IRId
-    MaskName: string
-    CompoundId: IRId
-    CompoundName: string
-    SourceId: IRId
-    /// T4b: build the kept-position table (a consumer demands it, the census
-    /// could not prove otherwise, or the `b4` mirror).
-    PositionsNeeded: bool
-    /// T4a: the gather runs in the mask pass (subject to `SelCapCells`).
-    GatherAtMask: bool
-    /// T4a's static extent, when the source's is a literal (the cap was then
-    /// decided at plan time and the emitters take the single pass outright).
-    StaticN: int64 option
-    /// The selectivity cap as a cell count: the single pass is taken iff
-    /// n < SelCapCells, i.e. (n + 1) x (bytes per cell over every buffer)
-    /// <= sel_cap -- the product checked by division, never overflowing.
-    SelCapCells: int64
-    /// The C++ lane's handshake: the mask emitter's count variable, written
-    /// when it actually counted (its rank-1 callable arm), read by the
-    /// compound's emission to choose the fused pass. Reset by the mask's
-    /// emission, so a second emission of the same program starts clean.
-    CountCpp: string option ref
-    /// The LLVM lane's twin: the alloca slot holding the count.
-    CountLlvm: string option ref
-    /// T4a: what the mask pass gathered (reset with the count).
-    GatherCpp: CompactionGatherCpp option ref
-    GatherLlvm: CompactionGatherLlvm option ref
-    /// T4c: the shared selection this compound is a companion of (every
-    /// companion's plan carries the SAME record and the same count refs).
-    Shared: SharedSelection option
-}
-
-/// The fused fold `reduce(y * y, (+))` of one compound `y`: the lifted map
-/// let (`MapId`, the anonymous `y * y` the fold forces today) is never
-/// materialized; the fold reads `y`'s buffer.
-type CompactionFoldPlan = {
-    MapId: IRId
-    CompoundId: IRId
-    CompoundName: string
-    /// The binding hosting the fold (`checksum`).
-    HostName: string
-    FoldKernel: IRExpr
-    /// The compaction of `y` is fused and `y` is never assigned, so the
-    /// compaction pass MAY feed the serial chain (B4c); whether it does is
-    /// the emitter's call (the serial form only), published below.
-    InPass: bool
-    /// Each lane's handshake: the accumulator the compaction pass fed the
-    /// chain into (B4c), when it did. Reset by the compound's emission.
-    EmittedCpp: string option ref
-    EmittedLlvm: string option ref
-}
-
-/// AsyncLocal like HotRowTable; reset once per program in
-/// `lowerTypedProgram`, because let ids restart per compile.
+/// A table of the compilation's `OptimizerPlans` (OptimizePlans.fs; let ids
+/// restart per compile).
 module CompactionTable =
-    open System.Threading
-    type State =
-        { ByMask: Map<IRId, CompactionPlan>
-          ByCompound: Map<IRId, CompactionPlan>
-          FoldByMap: Map<IRId, CompactionFoldPlan>
-          FoldsByCompound: Map<IRId, CompactionFoldPlan list> }
-    let private empty = { ByMask = Map.empty; ByCompound = Map.empty; FoldByMap = Map.empty; FoldsByCompound = Map.empty }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> empty | _ -> cell.Value
-    let reset () = cell.Value <- empty
+    type State = CompactionTableState
+    let private get () = (plans ()).Compaction
+    let private put (s: State) = updatePlans (fun p -> { p with Compaction = s })
     /// ONE plan per mask: the FIRST recorded (a shared selection records its
     /// companions in declaration order, so the mask's plan is the first
     /// companion's, whose `Shared` names them all). A second plan over the
@@ -254,12 +104,12 @@ module CompactionTable =
     let record (p: CompactionPlan) =
         let s = get ()
         let byMask = if Map.containsKey p.MaskId s.ByMask then s.ByMask else Map.add p.MaskId p s.ByMask
-        cell.Value <- { s with ByMask = byMask; ByCompound = Map.add p.CompoundId p s.ByCompound }
+        put { s with ByMask = byMask; ByCompound = Map.add p.CompoundId p s.ByCompound }
     let recordFold (f: CompactionFoldPlan) =
         let s = get ()
         let prev = Map.tryFind f.CompoundId s.FoldsByCompound |> Option.defaultValue []
-        cell.Value <- { s with FoldByMap = Map.add f.MapId f s.FoldByMap
-                               FoldsByCompound = Map.add f.CompoundId (prev @ [ f ]) s.FoldsByCompound }
+        put { s with FoldByMap = Map.add f.MapId f s.FoldByMap
+                     FoldsByCompound = Map.add f.CompoundId (prev @ [ f ]) s.FoldsByCompound }
     let tryMask (id: IRId) : CompactionPlan option = Map.tryFind id (get ()).ByMask
     let tryCompound (id: IRId) : CompactionPlan option = Map.tryFind id (get ()).ByCompound
     let tryFoldMap (id: IRId) : CompactionFoldPlan option = Map.tryFind id (get ()).FoldByMap
@@ -340,30 +190,30 @@ let fuseSelectedTerminalModule (builder: IRBuilder) (programFuncs: IRCallable li
     for KeyValue (yid, (dense, mask)) in modul.CompoundInits do
         match indexOf yid, dense, mask with
         | Some yi, IRVar (xid, xt), IRVar (kid, _) ->
-            let y = arr.[yi]
+            let y = arr[yi]
             let candidate =
                 match indexOf xid, indexOf kid with
                 | Some xi, Some ki when xi < ki && ki < yi ->
-                    match arr.[ki].Value with
+                    match arr[ki].Value with
                     | IRMask (IRVar (src, _), pk) when src = xid -> Some (xi, ki, pk)
                     | _ -> None
                 | _ -> None
             match candidate with
             | None -> ()
             | Some (xi, ki, pk) ->
-                let x, k = arr.[xi], arr.[ki]
+                let x, k = arr[xi], arr[ki]
                 let terminals =
                     arr |> Array.mapi (fun hi b -> hi, b) |> Array.choose (fun (hi, b) ->
                         match b.Value with
                         | ReduceOfNamed (id, _, fk, Some seed) when id = yid && hi > yi ->
-                            Some (hi, b, [ fk, seed ], false)
+                            Some (hi, b, [ (fk, seed) ], false)
                         | IRTuple [ ReduceOfNamed (a, _, k1, Some s1); ReduceOfNamed (bId, _, k2, Some s2) ]
                             when a = yid && bId = yid && hi > yi -> Some (hi, b, [ k1, s1; k2, s2 ], true)
                         | _ -> None)
                 let decline why = decide y.Name (Blade.Effects.Declined why) []
                 if terminals.Length <> 1 then decline "requires exactly one direct seeded scalar terminal or one two-terminal tuple host"
                 else
-                let hi, host, legs, tupleHost = terminals.[0]
+                let hi, host, legs, tupleHost = terminals[0]
                 let privateIds = Set.ofList [ kid; yid ]
                 let mentions e = not (Set.intersect privateIds (collectVarRefsIR e)).IsEmpty
                 let exprDemand e = mentions e || (embeddedExtentExprs e |> List.exists mentions)
@@ -387,7 +237,7 @@ let fuseSelectedTerminalModule (builder: IRBuilder) (programFuncs: IRCallable li
                         | RootNameRef (where, n) when n = k.Name || n = y.Name -> Some where
                         | _ -> None)
                 let producerProof = storedArrayProof modul x
-                let betweenWrites = [ ki + 1 .. hi ] |> List.exists (fun i -> payloadWrites arr.[i])
+                let betweenWrites = [ ki + 1 .. hi ] |> List.exists (fun i -> payloadWrites (arr[i]))
                 let payloadLifetime b = bindingPayload modul b |> List.exists lifetimeBarrier
                 let tupleGeometryOk =
                     if not tupleHost then true else
@@ -455,20 +305,20 @@ let fuseSelectedTerminalModule (builder: IRBuilder) (programFuncs: IRCallable li
                         | None -> true)
                 match admission {
                           do! require enabled "disabled by BLADE_COMPACTION_FUSION (legacy mirrors keep their original storage)"
-                          do! require (not (not (Blade.Toolchain.fpReproEnabled ()) && legsLicensed)) "requires the reproducible serial fold graph (BLADE_FP_REPRO=1): the selected terminal is ONE guarded ascending chain per fold, while a licensed build folds the stored compound with its K-lane tree (blade_fold::sum<double, 8>) -- a different association; v1 does not trade the licensed tree for the pool it saves (gap G108 (3): the build-independent arm is unmeasured)"
+                          do! require (Blade.Toolchain.fpReproEnabled () || not legsLicensed) "requires the reproducible serial fold graph (BLADE_FP_REPRO=1): the selected terminal is ONE guarded ascending chain per fold, while a licensed build folds the stored compound with its K-lane tree (blade_fold::sum<double, 8>) -- a different association; v1 does not trade the licensed tree for the pool it saves (gap G108 (3): the build-independent arm is unmeasured)"
                           do! require (not (selectedNames.IsEmpty || Blade.PrintSelection.mayName selectedNames k.Name || Blade.PrintSelection.mayName selectedNames y.Name)) "the mask or selected array is printed (requires an explicit print selection excluding both)"
                           do! require (selectedNames |> Set.forall (fun n -> arr |> Array.exists (fun b -> b.Name = n))) "the print selection is not confined to this module's known binding names"
                           do! require (not (foreignRefs.Contains kid || foreignRefs.Contains yid)) "the mask or selected array is referenced by another module"
                           do! require (not (tupleHost && (ki + 1 <> yi || yi + 1 <> hi))) "the two-terminal tuple requires adjacent mask, compound and host (failure order)"
                           do! require (not (tupleHost && not tupleGeometryOk)) "the two-terminal tuple has unsupported literal-axis or selected operand/type metadata"
-                          do! require (not (not (denseFloat64 xt) || not selectedTypeOk
-                                            || host.Type <> (if tupleHost then IRTTuple [ IRTScalar ETFloat64; IRTScalar ETFloat64 ] else IRTScalar ETFloat64))) "requires a plain stored rank-1 Float64 input and scalar Float64 terminal"
-                          do! require (not (not (bindingSideOperands modul k.Id).IsEmpty || not (bindingSideOperands modul host.Id).IsEmpty
-                                            || (bindingSideOperands modul y.Id).Length <> 2)) "an unsupported side-table payload survives"
+                          do! require (denseFloat64 xt && selectedTypeOk
+                                       && host.Type = (if tupleHost then IRTTuple [ IRTScalar ETFloat64; IRTScalar ETFloat64 ] else IRTScalar ETFloat64)) "requires a plain stored rank-1 Float64 input and scalar Float64 terminal"
+                          do! require ((bindingSideOperands modul k.Id).IsEmpty && (bindingSideOperands modul host.Id).IsEmpty
+                                       && (bindingSideOperands modul y.Id).Length = 2) "an unsupported side-table payload survives"
                           do! require (not (tupleHost && ([ kid; yid; host.Id ] |> List.exists (fun id -> modul.ProviderReads.ContainsKey id || modul.ProviderWrites.ContainsKey id)))) "a tuple-region provider payload survives"
                           do! noProblem observer
                           do! require (not betweenWrites) "an intervening payload may write (source versions are not proved identical)"
-                          do! require (not (tupleHost && ([ ki .. hi ] |> List.exists (fun i -> payloadLifetime arr.[i])))) "a tuple-region payload crosses a pool lifetime event"
+                          do! require (not (tupleHost && ([ ki .. hi ] |> List.exists (fun i -> payloadLifetime (arr[i]))))) "a tuple-region payload crosses a pool lifetime event"
                           do! require (not (legs |> List.exists (fun (_, seed) -> not (total [] seed) || typeOf seed <> IRTScalar ETFloat64))) "the explicit seed is not a closed pure/total Float64 scalar" } with
                 | Error why -> decline why
                 | Ok () ->
@@ -488,7 +338,7 @@ let fuseSelectedTerminalModule (builder: IRBuilder) (programFuncs: IRCallable li
                             mapIRExpr (fun n ->
                                 List.zip old values |> List.tryPick (fun (p, v) -> if paramRef p n then Some v else None)
                                 |> Option.defaultValue n) body
-                        let acc, cell = IRVar (ps.[0].VarId, ps.[0].Type), IRVar (ps.[1].VarId, ps.[1].Type)
+                        let acc, cell = IRVar (ps[0].VarId, ps[0].Type), IRVar (ps[1].VarId, ps[1].Type)
                         let body = IRIf (substitute pred.Params [ cell ] pred.Body,
                                          substitute fold.Params [ acc; cell ] fold.Body, acc)
                         let guarded = mkCallable builder defaultLambdaOptions ps body fold.RetType [] false [] [] false false 256 false
@@ -499,7 +349,7 @@ let fuseSelectedTerminalModule (builder: IRBuilder) (programFuncs: IRCallable li
                         let guardedType = mkFuncArrow (ps |> List.map _.Type) guarded.RetType
                         IRReduce (dense, IRVar (guarded.Id, guardedType), Some seed)
                     let rewritten = List.map2 (fun fold (_, seed) -> guardedLeg (Option.get fold) seed) folds legs
-                    replacements.[host.Id] <- if tupleHost then IRTuple rewritten else rewritten.Head
+                    replacements[host.Id] <- if tupleHost then IRTuple rewritten else rewritten.Head
                     removed.Add kid |> ignore
                     removed.Add yid |> ignore
                     decide y.Name Blade.Effects.Applied
@@ -565,13 +415,13 @@ type private CfContext =
 /// reads arrive as parameters, in the order of first use.
 let private cfPositionsDemand (peelMap: IRExpr -> ApplyInfo option) (refs: IRExpr -> Set<IRId>) (arr: IRBinding[]) (allCallables: IRCallable list) (modul: IRModule) (foreignRefs: Set<IRId>) (yId: IRId) (yName: string) : Result<string list, string> =
     let tracked = System.Collections.Generic.Dictionary<IRId, string>()
-    tracked.[yId] <- yName
+    tracked[yId] <- yName
     let uses = ResizeArray<string>()
     let note (u: string) = if not (uses.Contains u) then uses.Add u
     let mutable demand : string option = None
     let req (why: string) = if demand.IsNone then demand <- Some why
     let isT (e: IRExpr) = match e with IRVar (v, _) -> tracked.ContainsKey v | _ -> false
-    let nameOf (e: IRExpr) = match e with IRVar (v, _) when tracked.ContainsKey v -> tracked.[v] | _ -> yName
+    let nameOf (e: IRExpr) = match e with IRVar (v, _) when tracked.ContainsKey v -> tracked[v] | _ -> yName
     // A CELLWISE map: every kernel input is one scalar cell (input rank
     // 0, known), the output is one scalar per cell (output rank 0) and
     // keeps the compound axis -- a kernel over the whole array (`c(0)` in
@@ -594,7 +444,7 @@ let private cfPositionsDemand (peelMap: IRExpr -> ApplyInfo option) (refs: IRExp
             init |> Option.iter (scan where)
         | IRLet (mid, v, body) when (match peelMap v with Some info -> derivedMap info | None -> false) ->
             let info = (peelMap v).Value
-            tracked.[mid] <- $"the map over `{nameOf (List.head info.Arrays)}` in {where}"
+            tracked[mid] <- $"the map over `{nameOf (List.head info.Arrays)}` in {where}"
             note "elementwise maps over it (sharing its index)"
             scanMapRest where v
             scan where body
@@ -604,7 +454,7 @@ let private cfPositionsDemand (peelMap: IRExpr -> ApplyInfo option) (refs: IRExp
         | IRTuple es when List.exists isT es -> req $"`{nameOf (List.find isT es)}` stored in a tuple in {where}"
         | IRAssign (t, _) when (refs t) |> Set.exists tracked.ContainsKey -> req $"an assignment to `{yName}` (or a map of it) in {where}"
         | IRLet (_, v, _) when isT v -> req $"an alias of `{nameOf v}` in {where}"
-        | IRVar (v, _) when tracked.ContainsKey v -> req $"a use of `{tracked.[v]}` the census does not certify, in {where}"
+        | IRVar (v, _) when tracked.ContainsKey v -> req $"a use of `{tracked[v]}` the census does not certify, in {where}"
         | _ ->
             // an operand position the census does not certify names its node
             match childrenOf e |> List.tryFind isT with
@@ -638,7 +488,7 @@ let private cfPositionsDemand (peelMap: IRExpr -> ApplyInfo option) (refs: IRExp
         if b.Id <> yId then
             match peelMap b.Value with
             | Some info when derivedMap info ->
-                tracked.[b.Id] <- b.Name
+                tracked[b.Id] <- b.Name
                 note $"the named map `{b.Name}` (sharing its index)"
             | _ -> ()
     // THE MODULE TRAVERSAL (`compactionRoots`, shared with the foreign-
@@ -649,7 +499,7 @@ let private cfPositionsDemand (peelMap: IRExpr -> ApplyInfo option) (refs: IRExp
         | RootBindingValue b ->
             let where = $"`{b.Name}`"
             (match b.Value with
-             | IRVar (v, _) when tracked.ContainsKey v -> req $"the alias `{b.Name}` of `{tracked.[v]}`"
+             | IRVar (v, _) when tracked.ContainsKey v -> req $"the alias `{b.Name}` of `{tracked[v]}`"
              | _ -> if tracked.ContainsKey b.Id then scanMapRest where b.Value else scan where b.Value)
             scanEmbedded where b.Value
         | RootSideOperand (b, _, _) when b.Id = yId -> ()
@@ -660,13 +510,13 @@ let private cfPositionsDemand (peelMap: IRExpr -> ApplyInfo option) (refs: IRExp
         | RootFunctionBody fn ->
             let where = $"`{fn.SourceName}`"
             (match fn.Captures |> List.tryFind (fun c -> tracked.ContainsKey c.Id) with
-             | Some c -> req $"`{tracked.[c.Id]}` captured by {where}"
+             | Some c -> req $"`{tracked[c.Id]}` captured by {where}"
              | None -> ())
             scan where fn.Body
             scanEmbedded where fn.Body
         | RootType (where, ty) -> scanType where ty
         | RootSourceRef (where, id) ->
-            if tracked.ContainsKey id then req $"{where} of `{tracked.[id]}`"
+            if tracked.ContainsKey id then req $"{where} of `{tracked[id]}`"
         | RootNameRef (where, nm) ->
             if tracked.Values |> Seq.contains nm then req $"{where} `{nm}`"
     // Another module naming it (an import): the census does not see
@@ -785,7 +635,7 @@ let private cfPlanCompound (ctx: CfContext) (yId: IRId) (denseExpr: IRExpr) (mas
     match indexOf yId with
     | None -> ()
     | Some yi ->
-    let yb = arr.[yi]
+    let yb = arr[yi]
     let yName = yb.Name
     match stripUnits yb.Type with
     | ArrayElem at when at.IndexTypes |> List.exists (fun ix -> ix.IxKind = IxKCompound) ->
@@ -801,12 +651,12 @@ let private cfPlanCompound (ctx: CfContext) (yId: IRId) (denseExpr: IRExpr) (mas
             | IRVar (xId, _), IRVar (kId, _) ->
                 (match indexOf kId with
                  | Some ki when ki < yi ->
-                    let kb = arr.[ki]
+                    let kb = arr[ki]
                     (match kb.Value with
                      | IRMask (IRVar (srcId, _), _) when srcId = xId ->
                         // totalScalar, or (v2) the membership-probe certificate
                         let predAdmission = predicateAdmission kb
-                        let between = [ ki + 1 .. yi - 1 ] |> List.map (fun i -> arr.[i])
+                        let between = [ ki + 1 .. yi - 1 ] |> List.map (fun i -> arr[i])
                         // B4's own motion is the COUNT (taken in the mask
                         // pass, sizing the compound's buffers): sound while
                         // nothing between can change `keep`. Each binding's
@@ -865,7 +715,7 @@ let private cfPlanCompound (ctx: CfContext) (yId: IRId) (denseExpr: IRExpr) (mas
                         | _ -> None) |> List.ofSeq
                 let last = List.max members
                 if members.Length > 1 && yId <> last then
-                    let lastName = match indexOf last with Some li -> arr.[li].Name | None -> "another compound"
+                    let lastName = match indexOf last with Some li -> arr[li].Name | None -> "another compound"
                     let t4c =
                         match groupDeclineOf yId with
                         | Some why -> $"the shared selection (T4c) declined: {why}"
@@ -889,7 +739,7 @@ let private cfPlanCompound (ctx: CfContext) (yId: IRId) (denseExpr: IRExpr) (mas
         let foldPlans = ResizeArray<CompactionFoldPlan * IRCallable>()
         let finalPlan : CompactionPlan option ref = ref None
         for hi in yi + 1 .. arr.Length - 1 do
-            let hb = arr.[hi]
+            let hb = arr[hi]
             for (mid, info, k, init) in foldSites yId hb.Value do
                 let what = $"fold of `{yName} * {yName}`"
                 let declined (why: string) = foldRecords.Add(fun () -> decide hb.Name (Blade.Effects.Declined why) [ what ])
@@ -930,7 +780,7 @@ let private cfPlanCompound (ctx: CfContext) (yId: IRId) (denseExpr: IRExpr) (mas
                     // admission, and the matrix below names it again.)
                     let inPass =
                         compaction.IsSome && not (assignedAnywhere yId)
-                        && ([ yi + 1 .. hi ] |> List.forall (fun i -> not (payloadWrites arr.[i]) && not (payloadLifetime arr.[i])))
+                        && ([ yi + 1 .. hi ] |> List.forall (fun i -> not (payloadWrites (arr[i])) && not (payloadLifetime (arr[i]))))
                     let plan =
                         { MapId = mid; CompoundId = yId; CompoundName = yName; HostName = hb.Name
                           FoldKernel = k; InPass = inPass
@@ -967,11 +817,11 @@ let private cfPlanCompound (ctx: CfContext) (yId: IRId) (denseExpr: IRExpr) (mas
                 decide yName Blade.Effects.Applied evidence
                 Some plan
             | Some plan, Ok _ when v2 ->
-                let kb = arr.[(indexOf plan.MaskId).Value]
+                let kb = arr[(indexOf plan.MaskId).Value]
                 let ki = (indexOf plan.MaskId).Value
                 let xName =
                     match indexOf plan.SourceId with
-                    | Some xi -> arr.[xi].Name
+                    | Some xi -> arr[xi].Name
                     | None -> "x"
                 // T4b
                 let census = positionsDemand yId yName
@@ -992,14 +842,14 @@ let private cfPlanCompound (ctx: CfContext) (yId: IRId) (denseExpr: IRExpr) (mas
                     | _ -> None
                 let wrote (e: IRExpr) = (facts e).MayWrite || writes e
                 let inPassFolds = foldPlans |> Seq.filter (fun (fp, _) -> fp.InPass) |> List.ofSeq
-                let between = [ ki + 1 .. yi - 1 ] |> List.map (fun i -> arr.[i])
+                let between = [ ki + 1 .. yi - 1 ] |> List.map (fun i -> arr[i])
                 let sharers =
                     modul.CompoundInits |> Seq.filter (fun (KeyValue (_, (_, m))) ->
                         match m with IRVar (v, _) -> v = plan.MaskId | _ -> false) |> Seq.length
                 let perCell =
                     elemBytes at.ElemType
                     |> Option.map (fun b -> b + (if positionsNeeded then 8L else 0L))
-                let staticN = staticExtentOf kb.Type |> Option.orElse (staticExtentOf (match indexOf plan.SourceId with Some xi -> arr.[xi].Type | None -> IRTUnit))
+                let staticN = staticExtentOf kb.Type |> Option.orElse (staticExtentOf (match indexOf plan.SourceId with Some xi -> arr[xi].Type | None -> IRTUnit))
                 let capBytes = compactionSelCapBytes ()
                 let posWord = if positionsNeeded then ", kept position" else ""
                 let posStore = if positionsNeeded then " pos[q] = i;" else ""
@@ -1007,7 +857,7 @@ let private cfPlanCompound (ctx: CfContext) (yId: IRId) (denseExpr: IRExpr) (mas
                 let posNone = " (positions elided)"
                 let producerParty =
                     match indexOf plan.SourceId with
-                    | Some xi when payloadWrites arr.[xi] -> Error $"the producer `{xName}` may write (its initializer or side-table payload, through the shared write analysis)"
+                    | Some xi when payloadWrites (arr[xi]) -> Error $"the producer `{xName}` may write (its initializer or side-table payload, through the shared write analysis)"
                     | Some _ -> Ok $"producer `{xName}`: no write"
                     | None -> Error $"the producer `{xName}` is not a module binding the write analysis can see"
                 let predicateParty =
@@ -1115,10 +965,10 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
     match indexOf kId with
     | None -> None
     | Some ki ->
-    let kb = arr.[ki]
+    let kb = arr[ki]
     match kb.Value with
     | IRMask (IRVar (srcId, _), _) when enabled && sharedOn && not ms.IsEmpty && not (streamedSrc.Contains srcId) ->
-        let dense (cid: IRId) = fst modul.CompoundInits.[cid]
+        let dense (cid: IRId) = fst (modul.CompoundInits[cid])
         let single =
             match ms with
             | [ (cid, _) ] -> (match dense cid with IRVar (d, _) -> d = srcId | _ -> false)
@@ -1126,13 +976,13 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
         if single then None
         else
         Some (
-            let (firstId, firstI) = List.head ms
-            let (lastId, lastI) = List.last ms
-            let firstName = arr.[firstI].Name
-            let lastName = arr.[lastI].Name
+            let (_, firstI) = List.head ms
+            let (_, lastI) = List.last ms
+            let firstName = arr[firstI].Name
+            let lastName = arr[lastI].Name
             let memberIds = ms |> List.map fst |> Set.ofList
-            let xName = match indexOf srcId with Some xi -> arr.[xi].Name | None -> "x"
-            let srcAxis = match indexOf srcId with Some xi -> plainAxisOf arr.[xi].Type | None -> None
+            let xName = match indexOf srcId with Some xi -> arr[xi].Name | None -> "x"
+            let srcAxis = match indexOf srcId with Some xi -> plainAxisOf (arr[xi].Type) | None -> None
             // the companions' sources, each checked; first failure wins
             // THE POSITIVE STORAGE PROOF (`storedArrayProof`, membership
             // hoisting's, through alias chains: a virtual array, a streamed
@@ -1150,7 +1000,7 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
                     | None -> Ok (how, chain)
             let memberWhy =
                 ms |> List.tryPick (fun (cid, ci) ->
-                    let yb = arr.[ci]
+                    let yb = arr[ci]
                     match admission {
                               do! cfCompanionRank1 (rank1Compound yb) yb.Name kb.Name
                               do! cfCompanionNotAssigned (assignedAnywhere cid) yb.Name } with
@@ -1161,7 +1011,7 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
                         (match indexOf cj with
                          | None -> Some $"the dense operand of `{yb.Name}` is not a top-level binding the write analysis can see"
                          | Some cjI ->
-                            let cb = arr.[cjI]
+                            let cb = arr[cjI]
                             match admission {
                                       do! cfSourceBoundBefore (cjI >= firstI) cb.Name yb.Name firstName
                                       do! cfSourceProvedStored (proveSource cb) cb.Name yb.Name
@@ -1189,9 +1039,9 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
                             | _ -> Some $"the source `{cb.Name}` of `{yb.Name}` is not provably over `{xName}`'s index space (BL3016 territory: never admitted)")
                     | _ -> Some $"the dense operand of `{yb.Name}` is computed in place (T4c gathers stored companions)")
             let sources = ms |> List.choose (fun (cid, _) -> match dense cid with IRVar (cj, _) -> Some cj | _ -> None) |> List.distinct
-            let sourceNames = sources |> List.map (fun s -> match indexOf s with Some i -> $"`{arr.[i].Name}`" | None -> "?") |> String.concat ", "
-            let names = ms |> List.map (fun (_, ci) -> $"`{arr.[ci].Name}`") |> String.concat ", "
-            let between = [ ki + 1 .. lastI ] |> List.filter (fun i -> not (memberIds.Contains arr.[i].Id)) |> List.map (fun i -> arr.[i])
+            let sourceNames = sources |> List.map (fun s -> match indexOf s with Some i -> $"`{arr[i].Name}`" | None -> "?") |> String.concat ", "
+            let names = ms |> List.map (fun (_, ci) -> $"`{arr[ci].Name}`") |> String.concat ", "
+            let between = [ ki + 1 .. lastI ] |> List.filter (fun i -> not (memberIds.Contains (arr[i].Id))) |> List.map (fun i -> arr[i])
             match admission {
                       do! cfMaskBoundBefore (ki >= firstI) kb.Name
                       do! cfMaskNotAssigned (assignedAnywhere kId) kb.Name } with
@@ -1204,7 +1054,7 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
                 match indexOf srcId with
                 | None -> Some $"the mask source of `{kb.Name}` is not a top-level binding the write analysis can see"
                 | Some xi ->
-                    match proveSource arr.[xi] with
+                    match proveSource (arr[xi]) with
                     | Error why -> Some $"the mask source `{xName}` is not proved stored: {why}"
                     | Ok _ -> None
             match maskSourceWhy with
@@ -1223,7 +1073,7 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
                 let chains =
                     (srcId :: sources) |> List.distinct |> List.collect (fun s ->
                         match indexOf s with
-                        | Some i -> (match proveSource arr.[i] with Ok (_, ch) -> ch | Error _ -> [ arr.[i] ])
+                        | Some i -> (match proveSource (arr[i]) with Ok (_, ch) -> ch | Error _ -> [ arr[i] ])
                         | None -> [])
                     |> List.distinctBy _.Id
                 match chains |> List.tryFind payloadWrites with
@@ -1243,8 +1093,8 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
             let foldSitesAll =
                 [ for (cid, ci) in ms do
                     for hi in ci + 1 .. arr.Length - 1 do
-                        for (_, _, k, init) in foldSites cid arr.[hi].Value do
-                            yield (arr.[hi], k, init) ]
+                        for (_, _, k, init) in foldSites cid (arr[hi].Value) do
+                            yield (arr[hi], k, init) ]
             let foldParty =
                 let writing =
                     foldSitesAll |> List.tryFind (fun (_, k, _) ->
@@ -1288,7 +1138,7 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
             | Some why -> Error $"{why} -- {matrix}"
             | None ->
             // ---- T4b per companion, united ----
-            let census = ms |> List.map (fun (cid, ci) -> (arr.[ci].Name, positionsDemand cid arr.[ci].Name))
+            let census = ms |> List.map (fun (cid, ci) -> (arr[ci].Name, positionsDemand cid (arr[ci].Name)))
             let demanded = census |> List.choose (fun (n, r) -> match r with Error why -> Some (n, why) | Ok _ -> None)
             let positionsNeeded = not demanded.IsEmpty
             let selection =
@@ -1298,10 +1148,10 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
             // ---- T4a for the group ----
             let perCell =
                 ms |> List.fold (fun acc (_, ci) ->
-                    match acc, elemBytes (elemOf arr.[ci].Type) with
+                    match acc, elemBytes (elemOf (arr[ci].Type)) with
                     | Some a, Some b -> Some (a + b)
                     | _ -> None) (Some (if positionsNeeded then 8L else 0L))
-            let staticN = staticExtentOf kb.Type |> Option.orElse (match indexOf srcId with Some xi -> staticExtentOf arr.[xi].Type | None -> None)
+            let staticN = staticExtentOf kb.Type |> Option.orElse (match indexOf srcId with Some xi -> staticExtentOf (arr[xi].Type) | None -> None)
             let capBytes = compactionSelCapBytes ()
             let capCells = match perCell with Some pc when pc > 0L -> capBytes / pc | _ -> 0L
             let gatherWhy : Result<string, string> =
@@ -1311,7 +1161,7 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
                 | Error why -> Error why
                 | Ok () ->
                 match sources |> List.tryFind (fun s -> match indexOf s with Some i -> i >= ki | None -> true) with
-                | Some s -> Error $"the source `{(match indexOf s with Some i -> arr.[i].Name | None -> string s)}` is bound after `{kb.Name}` (the mask pass cannot read it)"
+                | Some s -> Error $"the source `{(match indexOf s with Some i -> arr[i].Name | None -> string s)}` is bound after `{kb.Name}` (the mask pass cannot read it)"
                 | None ->
                 let andPos = if positionsNeeded then " and the positions" else ""
                 match perCell, staticN with
@@ -1325,12 +1175,12 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
                 | Ok line -> true, line
                 | Error why -> false, $"gather: declined -- {why}; the joint gather runs at the first companion `{firstName}`"
             let site = if gatherAtMask then $"`{kb.Name}`'s mask pass" else $"the first companion `{firstName}`"
-            let colsShown = ms |> List.map (fun (cid, ci) -> let s = (match dense cid with IRVar (d, _) -> (match indexOf d with Some i -> arr.[i].Name | None -> "c") | _ -> "c") in $"{arr.[ci].Name}[q] = {s}[i];") |> String.concat " "
+            let colsShown = ms |> List.map (fun (cid, ci) -> let s = (match dense cid with IRVar (d, _) -> (match indexOf d with Some i -> arr[i].Name | None -> "c") | _ -> "c") in $"{arr[ci].Name}[q] = {s}[i];") |> String.concat " "
             let posStore = if positionsNeeded then " pos[q] = i;" else ""
             let posFillNote = if positionsNeeded then ", its kept positions filled by the one joint pass in " + site else ""
             let s =
-                { MaskId = kId; MaskName = kb.Name; Members = ms |> List.map (fun (cid, ci) -> (cid, arr.[ci].Name, (match dense cid with IRVar (d, _) -> d | _ -> srcId)))
-                  ElemTypes = ms |> List.map (fun (cid, ci) -> (cid, elemOf arr.[ci].Type)) |> Map.ofList
+                { MaskId = kId; MaskName = kb.Name; Members = ms |> List.map (fun (cid, ci) -> (cid, arr[ci].Name, (match dense cid with IRVar (d, _) -> d | _ -> srcId)))
+                  ElemTypes = ms |> List.map (fun (cid, ci) -> (cid, elemOf (arr[ci].Type))) |> Map.ofList
                   PositionsNeeded = positionsNeeded; GatherAtMask = gatherAtMask; StaticN = staticN; SelCapCells = capCells
                   BuiltCpp = ref None; BuiltLlvm = ref None }
             let evidence =
@@ -1429,10 +1279,6 @@ let planCompactionFusion (programFuncs: IRCallable list) (foreignRefs: Set<IRId>
         match e with
         | IRVar (v, _) -> v = p.VarId
         | IRParam (_, i, _) -> i = p.Index
-        | _ -> false
-    let isFloatTy (t: IRType) =
-        match stripUnits t with
-        | IRTScalar (ETFloat64 | ETFloat32) -> true
         | _ -> false
     // A PURE, TOTAL scalar body over its one parameter: literals, the
     // parameter, arithmetic that cannot trap (no integer `/` `%` `^`, no
@@ -1541,12 +1387,13 @@ let planCompactionFusion (programFuncs: IRCallable list) (foreignRefs: Set<IRId>
         let used = ResizeArray<MemberHoistPlan>()
         let mutable why : string option = None
         let fail (s: string) = (if why.IsNone then why <- Some s); false
+        // WALKER: whitelist -- certified contains-probes under && \|\| ! if; default = totalScalar or fail, safe because probeCertificate then returns Error and predicateAdmission declines the shared selection
         let rec ok (e: IRExpr) =
             match e with
             | IRContains (IRVar (sid, _), t) ->
                 (match planOf sid with
                  | None ->
-                    let setName = match indexOf sid with Some si -> arr.[si].Name | None -> $"v{sid}"
+                    let setName = match indexOf sid with Some si -> arr[si].Name | None -> $"v{sid}"
                     fail $"member-hoist did not admit `{kb.Name}`'s probe of `{setName}` (its `[member-hoist v1] {kb.Name}` record says why, or BLADE_MEMBER_HOIST=0): the probe stays the per-probe scan"
                  | Some hp ->
                     if not (totalScalar p t) then fail $"the target of `{kb.Name}`'s probe of `{hp.SetName}` is not a pure, total scalar of the cell (a panic site, a call or a capture)"
@@ -1639,11 +1486,12 @@ let planCompactionFusion (programFuncs: IRCallable list) (foreignRefs: Set<IRId>
     // whose extents are their operands', down to the first binding that is
     // not one; every link never assigned. Two sources with one root have one
     // evaluated shape however their (run-time) extents are spelled.
+    // WALKER: spine -- follows never-assigned pointwise maps to their shape root; default id = "its own root", safe because two sources then share a root only when they are one binding, so G283's shape agreement stays unproved
     let rec shapeRoot (depth: int) (id: IRId) : IRId =
         let rec strip (e: IRExpr) = match e with IRCompute x -> strip x | x -> x
         match indexOf id with
         | Some i when depth < 32 && not (assignedAnywhere id) ->
-            (match strip arr.[i].Value with
+            (match strip (arr[i].Value) with
              | IRApplyCombinator info
                  when info.KernelInputRanks |> List.forall (fun r -> r = 0)
                       && info.KernelTDims.IsEmpty && not info.HasReynolds

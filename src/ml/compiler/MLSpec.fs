@@ -383,7 +383,7 @@ let private histWidth (off: int) = 2 * off + 1
 let private gradedPowerHist (kind: PowerKind) (s: Spec) (k: int) (off: int) : int[][] =
     let width = histWidth off
     let f = Array.init (k + 1) (fun _ -> Array.init 2 (fun _ -> Array.zeroCreate<int> width))
-    f.[0].[0].[off] <- 1
+    (f[0][0])[off] <- 1
     let js = match kind with PowSym -> [ 1 .. k ] | PowAlt -> [ k .. -1 .. 1 ]
     for e in s do
         for _ in 1 .. e.Mult do
@@ -587,7 +587,7 @@ let polyLabels (s: Spec) (k: int) : PolyLabel list =
         match rest with
         | [] -> [ [] ]
         | (c, j) :: tl ->
-            [ for (oi, (oL, oc)) in List.indexed occ.[c].[j] do
+            [ for (oi, (oL, oc)) in List.indexed (occ[c][j]) do
                 for restUses in occChoices tl ->
                   { Copy = c; CopyL = copies[c].L; CopyParity = copies[c].Parity
                     Degree = j; Occ = oi; OccL = oL; OccCopy = oc } :: restUses ]

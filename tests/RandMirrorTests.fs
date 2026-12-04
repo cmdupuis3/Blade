@@ -46,7 +46,7 @@ let private chunkInvariance () =
     let tail = RandMirror.drawsAt "gamma_at" 99L 3L 6L [ 2.5; 1.0 ] 4
     let sub = RandMirror.drawsAt "gamma_at" 99L 3L 2L [ 2.5; 1.0 ] 5
     let ok =
-        Array.forall2 (=) tail whole.[6..9] && Array.forall2 (=) sub whole.[2..6]
+        Array.forall2 (=) tail (whole[6..9]) && Array.forall2 (=) sub (whole[2..6])
     if ok then (resultLine Pass name "tail and subrange fills are bit-identical to the whole"; true)
     else (resultLine Fail name "a chunked gamma_at fill differs from the whole fill"; false)
 

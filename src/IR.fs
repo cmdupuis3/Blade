@@ -70,6 +70,11 @@ type SrcLoc(span: Blade.Ast.Span) =
         | _ -> if span.StartLine > 0 then $"line {span.StartLine}" else "<no location>"
     interface System.IComparable with
         member _.CompareTo(_: obj) = 0
+    // Its key text (StableKey.text) is its location, as the percent-A keys it
+    // replaced printed it: a key over-distinguishes locations (never merges two
+    // values a cache keeps apart), so the caches keyed on types dedupe as before.
+    interface Blade.StableKey.IStableKey with
+        member this.StableKeyText = "@" + Blade.StableKey.quote (this.ToString())
 
 /// Unary operations
 type IRUnaryOp =
@@ -798,10 +803,10 @@ let orbitNormalForm (levels: (int * bool) list) : OrbitNormalForm =
 let mkWreathIndexRecord (id: IRId) (levels: (int * bool) list) (baseExtent: IRExpr) : IRIndexType =
     let axes64 = levels |> List.fold (fun a (r, _) -> if a > 65536L then a else a * int64 r) 1L
     if axes64 > 65536L then
-        failwithf "OrbIdx%s: the class acts on more than 65536 raw axes (the product of its level ranks), which is \
+        Blade.Failure.unsupported (sprintf "OrbIdx%s: the class acts on more than 65536 raw axes (the product of its level ranks), which is \
 past what this compiler will build an index record for. An iterated-wreath class's cell count leaves int64 well before \
 its rank does (docs/plan-orbit-index-types.md section 7.2), so a class this wide is not storable at any extent."
-                  (ppOrbitLevels levels)
+                                (ppOrbitLevels levels))
     { Id = id; Rank = int axes64; Extent = IROrbitClass (levels, baseExtent)
       Symmetry = SymWreath; Tag = Some "__orbidx"; IxKind = IxKOrbit
       Kind = SDimension; Dependencies = [] }
@@ -1075,7 +1080,7 @@ let (|NamedElem|_|) (ty: IRType) =
 let (|FuncElem|_|) (ty: IRType) =
     match ty with
     | IRTArrow (slots, ret, _) when slots |> List.forall (function SVal _ -> true | _ -> false) ->
-        let args = slots |> List.map (function SVal t -> t | _ -> failwith "unreachable")
+        let args = slots |> List.map (function SVal t -> t | _ -> Blade.Failure.unreachable "IR types" "FuncElem: a slot its guard excluded")
         ValueSome (args, ret)
     | _ -> ValueNone
 
@@ -1135,7 +1140,7 @@ let (|ArrayElem|_|) (ty: IRType) =
                 slots |> List.map (function
                     | SIdx i -> i
                     | SIdxVirt i -> i
-                    | _ -> failwith "unreachable -- checked by guards above")
+                    | _ -> Blade.Failure.unreachable "IR types" "ArrayElem: a slot its guards excluded")
             ValueSome {
                 ElemType = result
                 IndexTypes = indexTypes
@@ -1196,7 +1201,7 @@ let zeroValueOf (structFields: string -> (string * IRType) list option) (ty: IRT
                         | [ ix ], [ n ] -> IRArrayLit (List.replicate (int n) ez, { a with IndexTypes = [ ix ] })
                         | ix :: rest, n :: nrest ->
                             IRArrayLit (List.replicate (int n) (build rest nrest), { a with IndexTypes = ix :: rest })
-                        | _ -> failwith "zeroValueOf: index/extent lists out of step"
+                        | _ -> Blade.Failure.internalError "IR" "zeroValueOf: index/extent lists out of step"
                     build a.IndexTypes ns)
             | _ -> None
     go 64 ty
@@ -1229,7 +1234,7 @@ let (|StoredArrayElem|_|) (ty: IRType) =
     | IRTArrow ([], _, _) -> ValueNone  // nullary function -- see ArrayElem
     | IRTArrow (slots, result, identity)
         when slots |> List.forall (function SIdx _ -> true | _ -> false) ->
-        let indexTypes = slots |> List.map (function SIdx i -> i | _ -> failwith "unreachable")
+        let indexTypes = slots |> List.map (function SIdx i -> i | _ -> Blade.Failure.unreachable "IR types" "StoredArrayElem: a slot its guard excluded")
         ValueSome {
             ElemType = result
             IndexTypes = indexTypes
@@ -1247,7 +1252,7 @@ let (|VirtualArrayElem|_|) (ty: IRType) =
     | IRTArrow ([], _, _) -> ValueNone  // nullary function -- see ArrayElem
     | IRTArrow (slots, result, _identity)
         when slots |> List.forall (function SIdxVirt _ -> true | _ -> false) ->
-        let indexTypes = slots |> List.map (function SIdxVirt i -> i | _ -> failwith "unreachable")
+        let indexTypes = slots |> List.map (function SIdxVirt i -> i | _ -> Blade.Failure.unreachable "IR types" "VirtualArrayElem: a slot its guard excluded")
         ValueSome {
             ElemType = result
             IndexTypes = indexTypes
@@ -1279,10 +1284,10 @@ let mkVirtualArrayArrow (indexTypes: IRIndexType list) (elemType: IRType) : IRTy
     match validateArrowShape slots elemType with
     | [] -> IRTArrow (slots, elemType, None)
     | errs ->
-        failwithf "mkVirtualArrayArrow: invalid virtual-array shape (compiler invariant violation):\n  %s\n  indexTypes count: %d, elemType: %A"
-                  (System.String.Join("\n  ", errs))
-                  indexTypes.Length
-                  elemType
+        Blade.Failure.internalErrorWith "IR types"
+            (sprintf "mkVirtualArrayArrow: invalid virtual-array shape:\n  %s\n  indexTypes count: %d"
+                     (System.String.Join("\n  ", errs)) indexTypes.Length)
+            "element type" (Blade.StableKey.text elemType)
 
 /// Smart constructor that takes an `IRArrayType` view (as returned by
 /// `ArrayElem`) and produces the appropriate `IRTArrow` form. Dispatches
@@ -1361,7 +1366,8 @@ let compoundViewType (freshId: IRId) (varArr: IRArrayType) (maskArr: IRArrayType
         | IRTScalar ETInt64 | IRTScalar ETInt32 | IRTScalar ETBool -> true
         | _ -> false
     if not isMaskElem then
-        Error (sprintf "load_compound: the mask must be an integer presence array (NetCDF stores flag/mask variables as NC_BYTE/NC_INT, read as Int; nonzero = present); got element type %A" maskArr.ElemType)
+        let got = match maskArr.ElemType with IRTScalar et -> castNameOf et | t -> Blade.StableKey.text t
+        Error (sprintf "load_compound: the mask must be an integer presence array (NetCDF stores flag/mask variables as NC_BYTE/NC_INT, read as Int; nonzero = present); got element type %s" got)
     else
         let varIdxs = varArr.IndexTypes
         let maskIdxs = maskArr.IndexTypes
@@ -1393,7 +1399,7 @@ let compoundViewType (freshId: IRId) (varArr: IRArrayType) (maskArr: IRArrayType
         if not isLeadingPrefix then
             let varIds = varIdxs |> List.map _.Id
             let maskIds = maskIdxs |> List.map _.Id
-            Error (sprintf "compound/load_compound: the mask must cover a leading prefix of the array's dimensions, sharing index-space identity (same named index type, or same provider dimension). Mask and dense leading dimensions do not correspond (mask dim Ids %A vs array dim Ids %A). Name the shared index types (e.g. `type LatIdx = Idx<n>`) so the mask and dense array refer to the same index space; reordered or non-prefix masks are not yet supported" maskIds varIds)
+            Error (sprintf "compound/load_compound: the mask must cover a leading prefix of the array's dimensions, sharing index-space identity (same named index type, or same provider dimension). Mask and dense leading dimensions do not correspond (mask dim Ids %s vs array dim Ids %s). Name the shared index types (e.g. `type LatIdx = Idx<n>`) so the mask and dense array refer to the same index space; reordered or non-prefix masks are not yet supported" (Blade.StableKey.text maskIds) (Blade.StableKey.text varIds))
         else
             let compoundIdx =
                 { Id = freshId
@@ -1535,7 +1541,7 @@ let private groupConsecutiveByKind (slots: IRArrowSlot list) : IRArrowSlot list 
 let rec normalize (mode: NormalizeMode) (ty: IRType) : IRType =
     match mode with
     | ToNested -> normalizeToNested ty
-    | ToFlat -> failwith "normalize ToFlat: not yet implemented (reserved for B-flat migration)"
+    | ToFlat -> Blade.Failure.unreachable "IR types" "normalize ToFlat (reserved for the B-flat migration; no caller asks for it)"
 
 and normalizeToNested (ty: IRType) : IRType =
     match ty with
@@ -2247,7 +2253,7 @@ type AnalysisContext = {
 }
 
 let private analysisCtxStorage =
-    System.Threading.AsyncLocal<AnalysisContext>()
+    System.Threading.AsyncLocal<AnalysisContext | null>()
 
 let private emptyAnalysisCtx : AnalysisContext =
     { Callables = Map.empty
@@ -2256,8 +2262,9 @@ let private emptyAnalysisCtx : AnalysisContext =
       ReynoldsPosts = System.Collections.Generic.HashSet<IRId>() }
 
 let internal currentAnalysisCtx () : AnalysisContext =
-    let v = analysisCtxStorage.Value
-    if isNull (box v) then emptyAnalysisCtx else v
+    match analysisCtxStorage.Value with
+    | null -> emptyAnalysisCtx
+    | v -> v
 
 /// Install the callables table. Returns the previous context for
 /// stack-style save/restore by the caller. The synthetic registry
@@ -2295,7 +2302,7 @@ let internal withVisited (fId: IRId) (action: unit -> 'T) : 'T =
 /// the registered version via the SyntheticCallables registry.
 let registerSyntheticCallable (callable: IRCallable) : IRExpr =
     let ctx = currentAnalysisCtx ()
-    ctx.SyntheticCallables.[callable.Id] <- callable
+    ctx.SyntheticCallables[callable.Id] <- callable
     let paramTypes = callable.Params |> List.map _.Type
     let funcType = mkFuncArrow paramTypes callable.RetType
     IRVar (callable.Id, funcType)
@@ -2475,7 +2482,7 @@ let splitReynoldsPost (body: IRExpr) : IRExpr * IRCallable option =
 
 /// Child-list mismatch in a rebuild -- always a walker bug, never recoverable.
 let private badChildren (ctor: string) : 'a =
-    failwith $"ExprShape.rebuild: child list does not match {ctor}'s shape"
+    Blade.Failure.internalError "IR traversal" $"ExprShape.rebuild: child list does not match {ctor}'s shape"
 
 /// The buffer-name prefix by which the let-rec desugar (TypeCheckInfer) tells
 /// Lowering that a recursive array's buffer needs NO zero fill: every cell is
@@ -2744,7 +2751,7 @@ let rec functorWrapperRetType (w: IRExpr) : IRType option =
 let betaReduceFunctorWrapper (wrapper: IRExpr) (body: IRExpr) : IRExpr =
     match resolveCallable wrapper with
     | Some c when c.Params.Length = 1 ->
-        let paramId = c.Params.[0].VarId
+        let paramId = c.Params[0].VarId
         // Every occurrence of the parameter, under ANY node (K10 finding F1: a
         // hand-written walker that stopped at a match, a fold, a sequence, ...
         // left the parameter unbound there -- BL9002 in the C++ lane).
@@ -2862,9 +2869,9 @@ let (|BinderShape|_|) (expr: IRExpr) : (IRExpr list * (Set<IRId> * IRExpr list) 
         // `value` is deliberately OUTSIDE the scope: a reference to `id`
         // inside its own value is ill-formed IR, and leaving it unscoped
         // keeps such a bug visible as a free var at the outer level.
-        ValueSome ([value], [Set.singleton id, [body]])
+        ValueSome ([value], [(Set.singleton id, [body])])
     | IRForRange (vid, lo, hi, body) ->
-        ValueSome ([lo; hi], [Set.singleton vid, [body]])
+        ValueSome ([lo; hi], [(Set.singleton vid, [body])])
     | IRMatch (scrut, cases) ->
         // Pattern bindings are visible in both the guard and the body.
         ValueSome ([scrut],
@@ -3116,7 +3123,7 @@ let rec collectVarRefsIR (expr: IRExpr) : Set<IRId> =
 /// the map are left as IRTInfer.
 let rec substTypeInIRType (bindings: Map<int, IRType>) (ty: IRType) : IRType =
     match ty with
-    | IRTInfer n when bindings.ContainsKey n -> bindings.[n]
+    | IRTInfer n when bindings.ContainsKey n -> bindings[n]
     | IRTTuple ts -> IRTTuple (ts |> List.map (substTypeInIRType bindings))
     | IRTComputation t -> IRTComputation (substTypeInIRType bindings t)
     | IRTPoly (base', var) -> IRTPoly (substTypeInIRType bindings base', var)
@@ -3218,15 +3225,15 @@ let (|CarriedType|_|) (expr: IRExpr) : IRType voption =
 /// Array Field` regression). `AsyncLocal<T>` with a fresh Dictionary per
 /// set call gives each task its own instance.
 let private structFieldsCacheStorage =
-    System.Threading.AsyncLocal<System.Collections.Generic.Dictionary<string, (string * IRType) list>>()
+    System.Threading.AsyncLocal<System.Collections.Generic.Dictionary<string, (string * IRType) list> | null>()
 
 let private getStructFieldsCache () : System.Collections.Generic.Dictionary<string, (string * IRType) list> =
-    let v = structFieldsCacheStorage.Value
-    if isNull v then
+    match structFieldsCacheStorage.Value with
+    | null ->
         let fresh = System.Collections.Generic.Dictionary<string, (string * IRType) list>()
         structFieldsCacheStorage.Value <- fresh
         fresh
-    else v
+    | v -> v
 
 // typeOf memoization (docs/plan-compile-speed.md Stage 5)
 //
@@ -3266,7 +3273,7 @@ let setStructFieldsCache (types: IRTypeDef list) =
     let cache = System.Collections.Generic.Dictionary<string, (string * IRType) list>()
     for td in types do
         match td with
-        | IRTDStruct (name, fields) -> cache.[name] <- fields
+        | IRTDStruct (name, fields) -> cache[name] <- fields
         | _ -> ()
     structFieldsCacheStorage.Value <- cache
     // A new struct-fields generation invalidates every reconstruction that
@@ -3286,15 +3293,15 @@ let setStructFieldsCache (types: IRTypeDef list) =
 // caret at the `let`/`function` the refused construct lives in, which is the
 // granularity codegen can honestly support. AsyncLocal for the parallel test
 // runner's per-task isolation, like every other cache in this file.
-let private declSpansStorage = System.Threading.AsyncLocal<Map<string, Blade.Ast.Span> ref>()
+let private declSpansStorage = System.Threading.AsyncLocal<Map<string, Blade.Ast.Span> ref | null>()
 
 let declSpansCell () : Map<string, Blade.Ast.Span> ref =
-    let v = declSpansStorage.Value
-    if isNull (box v) then
+    match declSpansStorage.Value with
+    | null ->
         let fresh = ref Map.empty
         declSpansStorage.Value <- fresh
         fresh
-    else v
+    | v -> v
 
 /// Start a program's table: install a FRESH ref for this flow, never clear
 /// the one found (#65). A child flow (Task.Run, a large-stack thread) copies
@@ -3503,7 +3510,7 @@ let classifyCompoundIndexTuple (k: int) (coords: IRExpr list) : CompoundIndexFor
 /// was edited out of sync with typeOf's coverage tail -- fail loudly rather
 /// than mistype silently.
 let private unreachableTyping (family: string) (expr: IRExpr) : 'a =
-    failwith $"typeOf: family pattern {family} no longer covers {(expr.GetType().Name)} -- coverage arm and family out of sync"
+    Blade.Failure.internalError "IR typing" $"typeOf: family pattern {family} no longer covers {(expr.GetType().Name)} -- coverage arm and family out of sync"
 
 /// The canonical expression type reconstruction. See the section comment
 /// above for how this relates to exprTypeIfKnown and CodeGen.inferExprType.
@@ -3637,10 +3644,10 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
         let parentTy = typeOf e
         if isFlat then
             let leaves = flattenTupleLeaves parentTy
-            if i < leaves.Length then leaves.[i] else IRTUnit
+            if i < leaves.Length then leaves[i] else IRTUnit
         else
             (match parentTy with
-             | IRTTuple ts when i < ts.Length -> ts.[i]
+             | IRTTuple ts when i < ts.Length -> ts[i]
              | _ -> IRTUnit)
     | IRMatch (_, []) -> IRTUnit
     | IRIndex (arr, indices, _) ->
@@ -3824,8 +3831,8 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
             let swapped =
                 a.IndexTypes
                 |> List.mapi (fun i ix ->
-                    if i = d1 then a.IndexTypes.[d2]
-                    elif i = d2 then a.IndexTypes.[d1]
+                    if i = d1 then a.IndexTypes[d2]
+                    elif i = d2 then a.IndexTypes[d1]
                     else ix)
             mkArrayLike { a with IndexTypes = swapped }
          | t -> t)
@@ -3907,8 +3914,8 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
                 | Some lu, Some ru -> IRTUnitAnnotated (outBare, unitMul lu ru)
                 | Some u, None | None, Some u -> IRTUnitAnnotated (outBare, { u with Nominal = None })
                 | None, None -> outBare
-            let mOuter = la.IndexTypes.[0]
-            let pOuter = ra.IndexTypes.[0]
+            let mOuter = la.IndexTypes[0]
+            let pOuter = ra.IndexTypes[0]
             if sameArray then
                 let sym = if isComplexElem outBare then SymHermitian else SymSymmetric
                 let grp = { mOuter with Rank = 2; Symmetry = sym }
@@ -3941,7 +3948,7 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
                 match mulU (mulU (getUnits la.ElemType) (getUnits ra.ElemType)) (getUnits xa.ElemType) with
                 | Some u -> IRTUnitAnnotated (outBare, u)
                 | None -> outBare
-            let s0 = { la.IndexTypes.[0] with Rank = 1; Symmetry = SymNone }
+            let s0 = { la.IndexTypes[0] with Rank = 1; Symmetry = SymNone }
             mkArrayLike { la with ElemType = outElem; IndexTypes = [s0] }
          | t, _, _ -> t)
     | IRMatmul (l, r) ->
@@ -3952,7 +3959,7 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
         // Float64 -- the shim's current domain).
         (match typeOf l, typeOf r with
          | ArrayElem la, ArrayElem ra when la.IndexTypes.Length >= 1 && ra.IndexTypes.Length >= 1 ->
-            let mOuter = la.IndexTypes.[0]
+            let mOuter = la.IndexTypes[0]
             let nOuter = List.last ra.IndexTypes
             let s0 = { mOuter with Rank = 1; Symmetry = SymNone }
             let s1 = { nOuter with Rank = 1; Symmetry = SymNone }
@@ -4101,7 +4108,7 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
              let dimExtents =
                  es |> List.map (fun e ->
                      match typeOf e with
-                     | ArrayElem at when dim < at.IndexTypes.Length -> Some at.IndexTypes.[dim].Extent
+                     | ArrayElem at when dim < at.IndexTypes.Length -> Some (at.IndexTypes[dim].Extent)
                      | _ -> None)
              // The literal sum when every operand's axis extent is static (the
              // common case, and what pins depend on); the runtime addition
@@ -4112,9 +4119,9 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
                      IRLit (IRLitInt (statics |> List.sumBy Option.get))
                  | _ ->
                      match dimExtents |> List.choose id with
-                     | [] -> a.IndexTypes.[dim].Extent
+                     | [] -> a.IndexTypes[dim].Extent
                      | xs -> xs |> List.reduce (fun l r -> IRBinOp (IRElementwise, IRAdd, l, r, SrcLoc.Nowhere))
-             let joined = { a.IndexTypes.[dim] with Extent = joinedExtent; Tag = None }
+             let joined = { a.IndexTypes[dim] with Extent = joinedExtent; Tag = None }
              mkArrayArrow
                  (a.IndexTypes |> List.mapi (fun d ix -> if d = dim then joined else ix))
                  a.ElemType None
@@ -4197,7 +4204,7 @@ let rec exprTypeIfKnown (expr: IRExpr) : IRType option =
     // must teach the callee its element type as a written component does.
     | IRTupleProj (e, i, false) ->
         (match exprTypeIfKnown e with
-         | Some (IRTTuple ts) when i >= 0 && i < ts.Length -> Some ts.[i]
+         | Some (IRTTuple ts) when i >= 0 && i < ts.Length -> Some (ts[i])
          | _ -> None)
     // COMPUTATION WRAPPERS erase at the type level (they are `TypeVia`
     // pass-throughs): `xs |> compute` materializes a deferred computation

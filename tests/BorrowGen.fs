@@ -93,7 +93,7 @@ let private prelude =
       "}"
       "function rd(a: Array<Float64 like I>) -> Float64 = a(1) + a(2)" ]
 
-let private pick (rng: Random) (xs: 'a list) : 'a = xs.[rng.Next xs.Length]
+let private pick (rng: Random) (xs: 'a list) : 'a = xs[rng.Next xs.Length]
 
 /// A small integer-valued Float64 literal.
 let private lit (rng: Random) : string = sprintf "%d.0" (rng.Next(0, 4))
@@ -353,7 +353,7 @@ let checkProgram (compiled: bool) (outDir: string) (name: string) (source: strin
             if not compiled then None
             else
                 match r.RunResult with
-                | Error e when isSkipError e -> Some (NotJudged e)
+                | Error e when Blade.Tests.Runner.isSkipNote e -> Some (NotJudged e)
                 // a back-end refusal (an emitted `#error`, BL7xxx) is the C++
                 // lane declining the program, not a disagreement
                 | Error _ when r.EmittedErrorGuard -> Some (NotJudged "the C++ lane refuses the program (#error guard)")
@@ -365,8 +365,8 @@ let checkProgram (compiled: bool) (outDir: string) (name: string) (source: strin
                         | Error ce ->
                             ce.Replace("\r\n", "\n").Split('\n')
                             |> Array.tryFind (fun l -> l.Contains "error")
-                            |> Option.defaultValue (ce.Split('\n').[0])
-                        | Ok _ -> e.Split('\n').[0]
+                            |> Option.defaultValue (ce.Split('\n')[0])
+                        | Ok _ -> e.Split('\n')[0]
                     Some (CompilerBug ($"BL9002, g++ rejects the generated code: {why.Trim()}"))
                 | Ok (exitCode, out) -> Some (compareCompiled exitCode out (interpToday ir name))
         GenAccepted (verdict, cv)
@@ -461,7 +461,7 @@ let runBorrowGen (seed: int) (count: int) (outDir: string) (compiled: bool) (str
         match checkProgram compiledOk tmpRoot name source with
         | GenRefused codes ->
             refused <- refused + 1
-            for c in codes do refusedCodes.[c] <- (match refusedCodes.TryGetValue c with | true, n -> n + 1 | _ -> 1)
+            for c in codes do refusedCodes[c] <- (match refusedCodes.TryGetValue c with | true, n -> n + 1 | _ -> 1)
         | GenAccepted (verdict, cv) ->
             (match verdict with
              | Agree -> agree <- agree + 1
@@ -485,7 +485,7 @@ let runBorrowGen (seed: int) (count: int) (outDir: string) (compiled: bool) (str
             match cv with
             | None -> ()
             | Some Same -> same <- same + 1
-            | Some (NotJudged d) -> notJudged <- notJudged + 1; resultLine Skip name ("C++ NOT JUDGED: " + d.Split('\n').[0])
+            | Some (NotJudged d) -> notJudged <- notJudged + 1; resultLine Skip name ("C++ NOT JUDGED: " + d.Split('\n')[0])
             | Some (PrintSetOnly d) ->
                 // counted and saved with its seed; not a failure of the block
                 // (a print-rule divergence between the lanes, not a value)

@@ -36,7 +36,7 @@
 // calls a member. A recursion over types or over a rec chain that only
 // dispatches is not a walker.
 //
-// The checks (src/ only; the files in `pendingFiles` are not judged yet):
+// The checks (src/ only):
 //   * the scanner on fixed shapes (F1's old shape is open; its generic and its
 //     marked spellings are not);
 //   * every walker is in state 2, carries a well-formed marker, or is a known
@@ -52,23 +52,36 @@ open System.Text.RegularExpressions
 open Microsoft.FSharp.Reflection
 open Blade.Tests.TestHarness
 
-/// Files whose walkers are not judged yet (round K, wave 2).
-let private pendingFiles : string list =
-    [ "src/Optimize"; "src/CodeGen"; "src/EmitLlvm.fs" ]
-
-let private isPending (rel: string) = pendingFiles |> List.exists rel.StartsWith
-
 /// Open walkers whose fail-open default is a recorded finding, not a marker:
 /// (file, function, review-page row). Each leaves this list when it is fixed.
 let private knownFindings : (string * string * string) list =
-    [ "src/IRLift.fs", "deferredTupleMembersOf/go", "K10-F3"
-      "src/IRMono.fs", "refuseEnumKeyArithModule/typeOf", "K10-F4"
-      "src/Lowering.fs", "refuseUnorderableSortKeys/callableRet", "K10-F7"
-      "src/Lowering.fs", "acCalleeOf/go", "K10-F8"
+    [ "src/IRMono.fs", "refuseEnumKeyArithModule/typeOf", "K10-F4"
       "src/Lowering.fs", "writeRulesExprHoldsStorageF", "K10-F6"
       "src/Interp/Loops.fs", "materializeApply", "K10-F9"
-      "src/Interp/Loops.fs", "evalArrayNode", "K10-F10"
-      "src/Lowering.fs", "forceReturnCombinator", "K10-F12" ]
+      "src/Interp/Loops.fs", "evalArrayNode", "K10-F10" ]
+
+/// The same for the optimizer and the generators (round K, wave 2, lane k10b).
+let private knownFindingsK10b : (string * string * string) list =
+    [ "src/CodeGenBinding.fs", "collectReduceDeferredCaptureIds/isMap", "K10b-F2"
+      "src/OptimizeSiblingFolds.fs", "sfProcessRegion/structural", "K10b-F3"
+      "src/OptimizeSiblingFolds.fs", "shareSiblingFoldsModule/sfTotal", "K10b-F4"
+      "src/OptimizeCompaction.fs", "fuseSelectedTerminalModule/total", "K10b-F4"
+      "src/OptimizeSliceWrites.fs", "fuseSliceWritesModule/isDeferredForm", "K10b-F5"
+      "src/OptimizeSort.fs", "planSortForms/valueDeferred", "K10b-F6"
+      "src/EmitLlvm.fs", "setSpine/isWrapper", "K10b-F7"
+      "src/EmitLlvm.fs", "callArgsNeedOrder/isWrapper", "K10b-F7"
+      "src/EmitLlvm.fs", "bindNamed", "K10b-F8"
+      "src/EmitLlvm.fs", "emitArr/isDeferredFrom", "K10b-F9"
+      "src/EmitLlvm.fs", "forceCopyInputs", "K10b-F10"
+      "src/EmitLlvm.fs", "forceCopyInputs/membersOf", "K10b-F10"
+      "src/EmitLlvm.fs", "emitTupleParts/leavesOf", "K10b-F10"
+      "src/EmitLlvm.fs", "forcePrivatePrereqs", "K10b-F11"
+      "src/EmitLlvm.fs", "applyToArr", "K10b-F11"
+      "src/EmitLlvm.fs", "forcePrivateOperandInputs/isMapCapture", "K10b-F12"
+      "src/EmitLlvm.fs", "forceComputeOperandsAtTop/resolve", "K10b-F14"
+      "src/EmitLlvm.fs", "deferredBindingIds/deferredValue", "K10b-F15" ]
+
+let private allKnownFindings = knownFindings @ knownFindingsK10b
 
 let private categories = [ "spine"; "whitelist"; "evaluator"; "rule"; "channel" ]
 let private categoryList = String.concat "|" categories
@@ -367,7 +380,7 @@ let census (root: string) : Walker list * (string * int) list =
 // ---------------------------------------------------------------------------
 
 let private findingOf (w: Walker) =
-    knownFindings |> List.tryFind (fun (f, n, _) -> f = w.File && n = w.Name) |> Option.map (fun (_, _, id) -> id)
+    allKnownFindings |> List.tryFind (fun (f, n, _) -> f = w.File && n = w.Name) |> Option.map (fun (_, _, id) -> id)
 
 /// Why a walker fails the census, or None.
 let private problemOf (w: Walker) : string option =
@@ -384,7 +397,6 @@ let private problemOf (w: Walker) : string option =
             Some $"{w.File}:{w.MarkerLine.Value} the marker of {w.Name} has no reason (what the default answers and why that is safe)"
         else None
     | Open _, Some _ -> None
-    | Open _, None when isPending w.File -> None
     | Open line, None ->
         Some $"{w.File}:{w.Head} {w.Name}: a hand-written IR walker whose default (line {line}) stops the descent -- hand the default to the generic descent (`| _ -> childrenOf e |> ...` / rebuildWith), list every case, or, when the default is the SAFE answer for an unknown node, say so in a `// WALKER: <category> -- <reason>` comment above it (tests/IRWalkerCensus.fs)"
 
@@ -398,7 +410,7 @@ let private staleMarkers (walkers: Walker list) (markers: (string * int) list) :
         | Some _ -> () ]
 
 let private staleFindings (walkers: Walker list) : string list =
-    [ for (f, n, id) in knownFindings do
+    [ for (f, n, id) in allKnownFindings do
         if not (walkers |> List.exists (fun w -> w.File = f && w.Name = n)) then
             yield $"knownFindings {id} names {f} {n}, which is no hand-written IR walker any more: remove it" ]
 
@@ -415,7 +427,6 @@ let private stateText (w: Walker) : string * string =
     | Generic, _ -> "2", "generic descent"
     | Marked (cat, reason), _ -> "3", $"{cat} -- {reason}"
     | Open _, Some id -> "finding", id
-    | Open _, None when isPending w.File -> "pending", "wave 2"
     | Open line, None -> "open", $"default at line {line}"
 
 let private cell (s: string) = s.Replace("|", "\\|")
@@ -423,11 +434,11 @@ let private cell (s: string) = s.Replace("|", "\\|")
 /// The generated part of docs/reference/ir-walkers.md.
 let renderTable (walkers: Walker list) : string =
     let count st = walkers |> List.filter (fun w -> fst (stateText w) = st) |> List.length
-    let n2, n3, nf, np, no = count "2", count "3", count "finding", count "pending", count "open"
+    let n2, n3, nf, no = count "2", count "3", count "finding", count "open"
     let lines =
         [ yield beginMark
           yield ""
-          yield $"{walkers.Length} hand-written IR walkers in src/: {n2} in state 2, {n3} in state 3, {nf} open findings, {np} pending (wave 2), {no} unclassified."
+          yield $"{walkers.Length} hand-written IR walkers in src/: {n2} in state 2, {n3} in state 3, {nf} open findings, {no} unclassified."
           yield ""
           yield "| file | function | lines | state | how it treats an unlisted case |"
           yield "|---|---|---|---|---|"
@@ -517,9 +528,9 @@ let private runBlock (standalone: bool) (write: bool) : BlockResult =
         // 2. every walker in a state
         let problems = walkers |> List.choose problemOf
         let st x = walkers |> List.filter (fun w -> fst (stateText w) = x) |> List.length
-        let n2, n3, nf, np = st "2", st "3", st "finding", st "pending"
+        let n2, n3, nf = st "2", st "3", st "finding"
         record problems.IsEmpty "every hand-written IR walker is in state 2, declares its default, or is a known finding"
-            (if problems.IsEmpty then $"{walkers.Length} walkers: {n2} state 2, {n3} state 3, {nf} findings, {np} pending"
+            (if problems.IsEmpty then $"{walkers.Length} walkers: {n2} state 2, {n3} state 3, {nf} findings"
              else String.concat "; " (List.truncate 8 problems) + (if problems.Length > 8 then $"; ... {problems.Length} in all" else ""))
         // 3. nothing stale
         let stale = staleMarkers walkers markers @ staleFindings walkers

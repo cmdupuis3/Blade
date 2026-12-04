@@ -412,7 +412,7 @@ let runRingProverTests () : BlockResult =
         let body, kind = if trial % 2 = 0 then Add (p0, swap01 p0), "sym" else p0, "any"
         let pts =
             Array.init 200 (fun k ->
-                let near (v: int) = if k % 2 = 0 then System.Int32.MaxValue - rng.Next 1000 else System.Int32.MinValue + rng.Next 1000
+                let near (_: int) = if k % 2 = 0 then System.Int32.MaxValue - rng.Next 1000 else System.Int32.MinValue + rng.Next 1000
                 [| (if k % 3 = 0 then near 0 else rng.Next 2001 - 1000); (if k % 5 = 0 then near 1 else rng.Next 2001 - 1000) |])
         let holds = pts |> Array.forall (fun e -> eval32 e body = eval32 [| e[1]; e[0] |] body)
         let isZero = pts |> Array.forall (fun e -> eval32 e body = 0)

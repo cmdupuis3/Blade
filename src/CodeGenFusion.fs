@@ -60,7 +60,7 @@ let internal isHostBackend = function BkSerial | BkOmp -> true | _ -> false
 let genFusedNestPragma (bindings: LoopIndexBinding list) (staggered: bool) (pragmaIndent: string) : string =
     match bindings with
     | [] -> ""
-    | outer :: rest ->
+    | _ :: rest ->
         // BUILD KNOB, same rule as genNestPragma (which the non-staggered arm
         // defers to and which is gated on its own): both spellings below open a
         // team, so a serial-emission build returns "" and the caller's marker
@@ -109,7 +109,7 @@ let checkMergeCompatible (leafCgs: LoopNestCodeGen list) : Result<LoopNestCodeGe
             cg.Bindings
             |> List.mapi (fun j b -> (j, b))
             |> List.tryPick (fun (j, b) ->
-                if boundEq primary.Bindings.[j] b then None
+                if boundEq (primary.Bindings[j]) b then None
                 else Some ($"loop level {j} of '{cg.OutputName}' does not match '{primary.OutputName}' (extent or triangular structure differs)")))
     match incompat with
     | Some reason -> Error reason
@@ -150,7 +150,7 @@ let checkJoinCompatible (leafCgs: LoopNestCodeGen list) : Result<LoopNestCodeGen
                 cg.Bindings
                 |> List.mapi (fun j b -> (j, b))
                 |> List.tryPick (fun (j, b) ->
-                    if boundOk primary.Bindings.[j] b then None
+                    if boundOk (primary.Bindings[j]) b then None
                     else Some ($"loop level {j} of '{cg.OutputName}' does not match '{primary.OutputName}' (extent or triangular structure differs)")))
     match incompat with
     | Some reason -> Error reason
@@ -307,15 +307,15 @@ let genFusedLoopNestStreamedJoined (simdFold: (string * string list) option) (jo
     let blockedRawKeys =
         seq {
             for lk in 0 .. leafCgs.Length - 1 do
-                let cgk = leafCgs.[lk]
+                let cgk = leafCgs[lk]
                 for jj in 0 .. cgk.Bindings.Length - 1 do
-                    for e2 in cgk.Bindings.[jj].Elements do
-                        if not (Set.contains (jj, e2.ArrayPosition) leafRestrictSites.[lk]) then
+                    for e2 in cgk.Bindings[jj].Elements do
+                        if not (Set.contains (jj, e2.ArrayPosition) (leafRestrictSites[lk])) then
                             yield (jj, e2.ArrayName, e2.RankComponent)
         } |> Set.ofSeq
 
     for j in 0 .. primary.Bindings.Length - 1 do
-        let pBinding = primary.Bindings.[j]
+        let pBinding = primary.Bindings[j]
         // Nest-level OpenMP pragma at the outermost level only, gated by the
         // JOINED host-parallel decision (not the primary leaf's own flag -- a
         // <&> sibling's omp configures the shared header). The outer binding's
@@ -389,9 +389,9 @@ let genFusedLoopNestStreamedJoined (simdFold: (string * string list) option) (jo
         // virtual param names, disambiguated by a per-leaf suffix.
         let mutable declaredNames : Map<string, string> = Map.empty
         for li in 0 .. leafCgs.Length - 1 do
-            let cg = leafCgs.[li]
+            let cg = leafCgs[li]
             if j < cg.Bindings.Length then
-                let binding = cg.Bindings.[j]
+                let binding = cg.Bindings[j]
                 for elem in binding.Elements do
                     match Map.tryFind elem.ArrayName streamed with
                     | Some sspec ->
@@ -424,7 +424,7 @@ let genFusedLoopNestStreamedJoined (simdFold: (string * string list) option) (jo
                             Map.tryFind (li, elem.ArrayPosition) currentNames
                             |> Option.defaultValue elem.ArrayName
                         let rawRow =
-                            Set.contains (j, elem.ArrayPosition) leafRestrictSites.[li]
+                            Set.contains (j, elem.ArrayPosition) (leafRestrictSites[li])
                             && not (Set.contains (j, elem.ArrayName, elem.RankComponent) blockedRawKeys)
                         let (code0, name0) = genElementBindingPeel rawRow binding elem cur
                         let (code, newName) =
@@ -443,7 +443,7 @@ let genFusedLoopNestStreamedJoined (simdFold: (string * string list) option) (jo
         // Assignments for the leaves whose nest ENDS at this level (all of
         // their peels are in scope here; deeper levels never see them).
         for li in 0 .. leafCgs.Length - 1 do
-            let cg = leafCgs.[li]
+            let cg = leafCgs[li]
             if cg.Bindings.Length = j + 1 then
                 let pfn = Map.find li paramFinalNames
                 let nameMap = pfn |> Map.fold (fun acc k v -> Map.add k v acc) outerNames
@@ -466,7 +466,7 @@ let genFusedLoopNestStreamedJoined (simdFold: (string * string list) option) (jo
                     match cg.FoldWrapper, simdFold with
                     // G7: the worker-private accumulator, the reduction-statement shape
                     | Some _, _ when privOf.ContainsKey cg.OutputName ->
-                        let p = privOf.[cg.OutputName]
+                        let p = privOf[cg.OutputName]
                         $"{p} = {p} {joined.Value.Op} ({rr.CppExpr});"
                     | Some _, Some (opStr, _) -> $"{cg.OutputName} = {cg.OutputName} {opStr} ({rr.CppExpr});"
                     | Some wname, None -> $"{cg.OutputName} = {wname}({cg.OutputName}, {rr.CppExpr});"
@@ -640,7 +640,7 @@ let genFusedLoopNest (leafCgs: LoopNestCodeGen list) (outerNames: Map<int, strin
 
 
 /// Generate C++ code for inline object_for application (e.g., A [+] B)
-let genObjectForApplication (ctx: CodeGenContext) (name: string) (objInfo: ObjectForInfo) (arrays: IRExpr list) (builder: IRBuilder) : string list =
+let genObjectForApplication (ctx: CodeGenContext) (name: string) (objInfo: ObjectForInfo) (arrays: IRExpr list) (_builder: IRBuilder) : string list =
     let ind = indentStr ctx
     
     // Get array names
@@ -761,6 +761,7 @@ let genObjectForApplication (ctx: CodeGenContext) (name: string) (objInfo: Objec
 
 /// Unroll an IRLet chain into a list of (varId, valueExpr) statements and a final return expression.
 /// e.g., IRLet(id1, v1, IRLet(id2, v2, body)) -> statements=[(id1,v1), (id2,v2)], return=body
+// WALKER: spine -- unrolls an IRLet chain into statements; default ([], expr) = "end of the chain, the return expression", which every caller renders through the general path
 let rec unrollLetChain (expr: IRExpr) : (IRId * IRExpr) list * IRExpr =
     match expr with
     | IRLet (id, value, body) ->
@@ -789,6 +790,7 @@ let rec unrollLetChain (expr: IRExpr) : (IRId * IRExpr) list * IRExpr =
 /// deferred captures must be forced before the traversal, as a canonical
 /// map's kernel captures are (genComputeBinding's capture prelude, G115).
 let composeStageKernels (ctx: CodeGenContext) (composition: IRExpr) : IRExpr list =
+    // WALKER: spine -- chases an IRVar alias through DeferredComputations / ObjectLoopBindings; default e = "end of the alias chain", safe because stages then classifies the resolved node
     let rec resolveDeferred (seen: Set<IRId>) (e: IRExpr) =
         match e with
         | IRVar (id, _) when not (seen.Contains id) ->
@@ -799,11 +801,15 @@ let composeStageKernels (ctx: CodeGenContext) (composition: IRExpr) : IRExpr lis
                  | Some d -> resolveDeferred (seen.Add id) d
                  | None -> e)
         | _ -> e
+    // WALKER: spine -- the stage kernels of an applied composition through IRComposeObj; default [other] = "this leaf is the stage kernel itself", as genComposeApply's stageKernelOf reads it, so its captures are forced or refused like any stage's
     let rec stages (e: IRExpr) =
         match resolveDeferred Set.empty e with
         | IRComposeObj (l, r) -> stages l @ stages r
         | IRObjectFor o -> [ o.Kernel ]
-        | _ -> []
+        // a leaf that is no object loop is the stage's kernel itself, as
+        // genComposeApply's stageKernelOf reads it (its captures are forced
+        // or refused like any stage's; round K, lane k10b)
+        | other -> [ other ]
     stages composition
 
 /// The stage kernels whose deferred captures an APPLIED composition forces in
@@ -853,6 +859,7 @@ let genComposeApply
     (stageForce: (CodeGenContext -> string -> IRId list -> string list * CodeGenContext) option)
     : string list * CodeGenContext =
     let ind = indentStr ctx
+    // WALKER: spine -- chases an IRVar through DeferredComputations / ObjectLoopBindings; default e = "end of the alias chain", safe because genComposeApply matches IRComposeObj and otherwise takes its general fallback
     let rec resolveDeferred e =
         match e with
         | IRVar (id, _) ->
@@ -926,7 +933,7 @@ or make the earlier stages' kernels total"), ctx)
                 | IRTScalar et -> (primTypeToCpp et, [])
                 | t ->
                     (elemTypeToCpp (IRTScalar ETFloat64),
-                     codegenError ctx ind (sprintf ">>@: could not determine input element type (got %A) - likely a typechecker or IR bug" t))
+                     codegenError ctx ind (sprintf ">>@: could not determine input element type (got %s) - likely a typechecker or IR bug" (Blade.IRPrint.ppIRType t)))
             | [] ->
                 (elemTypeToCpp (IRTScalar ETFloat64),
                  codegenError ctx ind ">>@: empty array list - likely an IR-builder bug")
@@ -1164,7 +1171,7 @@ expression-bodied kernel so the whole pipeline fuses into one loop"
         // Composition didn't resolve to IRComposeObj at codegen time -
         // should be impossible after the IRComposeApply split. Emit
         // codegen-time error rather than silently generating bad code.
-        let errCode = codegenError ctx ind (sprintf "IRComposeApply: Composition did not resolve to IRComposeObj (got %A) - IR-builder bug" resolvedComposition)
+        let errCode = codegenError ctx ind (sprintf "IRComposeApply: Composition did not resolve to IRComposeObj (got %s) - IR-builder bug" (Blade.IRPrint.ppIRExpr 0 resolvedComposition))
         (errCode, ctx)
 
 /// Attempt ONE merged loop nest materializing every leaf of a computation
@@ -1202,7 +1209,7 @@ let tryGenMergedCompute (ctx: CodeGenContext) (name: string) (infos: ApplyInfo l
         // extents and kernel-param element bindings both come from here.
         let leafCgs = infos |> List.mapi (fun i info ->
             // S2 routing, same rule as the single-kernel site.
-            routeKernelBodyThroughCall info (buildLoopNestCodeGen info (arrayNamesOf info) leafNames.[i] builder))
+            routeKernelBodyThroughCall info (buildLoopNestCodeGen info (arrayNamesOf info) (leafNames[i]) builder))
         // G265: EACH LEAF'S CO-ITERATION EXTENT GUARD (BL8011) -- the merged
         // nest is bounded by the leaves' shared traversal, and a leaf's OTHER
         // operands (`zip(a, b)` beside a leaf over `a`) were never compared.
@@ -1240,7 +1247,7 @@ let tryGenMergedCompute (ctx: CodeGenContext) (name: string) (infos: ApplyInfo l
         // Host output allocation -- shared by every backend (cuda/mpi restore
         // the full output on the host too).
         let declCode = leafCgs |> List.mapi (fun i cg ->
-            let lname = leafNames.[i]
+            let lname = leafNames[i]
             let symmVecName = $"{lname}_symm"
             // Pass nullptr DIRECTLY when there's no symmetry -- a function-local
             // `static constexpr const size_t* X_symm = nullptr` can't be used
@@ -1282,7 +1289,7 @@ let tryGenMergedCompute (ctx: CodeGenContext) (name: string) (infos: ApplyInfo l
              | _ -> ())
             extentDecls @ [allocDecl]) |> List.concat
         let tupleLine = $"""{ind}auto {name} = std::make_tuple({(leafNames |> String.concat ", ")});"""
-        let childrenMap = Map.ofList [name, leafNames]
+        let childrenMap = Map.ofList [(name, leafNames)]
         let wrap body =
             // declCode is genuinely emitted on this path -- see site 2 above.
             // dealloc(D): the former all-host gate here is gone. `wrap` is reached
@@ -1395,7 +1402,7 @@ let tryGenMergedCompute (ctx: CodeGenContext) (name: string) (infos: ApplyInfo l
                     // its non-outer extents), so MPI_IN_PLACE reassembles it.
                     let gathers =
                         leafCgs |> List.mapi (fun k cg ->
-                            let lname = leafNames.[k]
+                            let lname = leafNames[k]
                             let outputRank = match cg.OutputType with ArrayElem arr -> arrayRank arr | _ -> 1
                             let outElemCpp = match cg.OutputType with ArrayElem arr -> elemTypeToCpp arr.ElemType | _ -> "double"
                             let dtype =
@@ -1428,7 +1435,7 @@ let tryGenMergedCompute (ctx: CodeGenContext) (name: string) (infos: ApplyInfo l
                 let names = backends |> List.map backendName |> List.distinct |> String.concat ", "
                 Error ($"leaves request different execution backends ({names}) -- a fused nest has one backend per shared level; force the differing leaves separately with |> compute"))
 
-/// <&> SOFT JOIN over independent cuda leaves that cannot share one nest:
+/// &lt;&amp;&gt; SOFT JOIN over independent cuda leaves that cannot share one nest:
 /// each leaf keeps its OWN kernel (own block size, arity, inputs) and the
 /// launches are split into a begin pass (H2D + async launch) and an end pass
 /// (sync + D2H), with leaves assigned round-robin across visible devices
@@ -1455,7 +1462,7 @@ let tryGenCudaSoftJoin (ctx: CodeGenContext) (name: string) (infos: ApplyInfo li
     let leafNames = infos |> List.mapi (fun i _ -> $"{name}_{i}")
     let leafCgs = infos |> List.mapi (fun i info ->
         // S2 routing, same rule as the single-kernel site.
-        routeKernelBodyThroughCall info (buildLoopNestCodeGen info (arrayNamesOf info) leafNames.[i] builder))
+        routeKernelBodyThroughCall info (buildLoopNestCodeGen info (arrayNamesOf info) (leafNames[i]) builder))
     let blocks = backends |> List.map (function BkCuda b -> b | _ -> 256)
     // Per-leaf emission in split mode: simplicial first, then rectangular
     // (the single-kernel dispatch order). Each returns the host output
@@ -1484,7 +1491,7 @@ let tryGenCudaSoftJoin (ctx: CodeGenContext) (name: string) (infos: ApplyInfo li
         pieces |> List.map (fun (_, _, lname) ->
             $"    __launch_{(sanitizeCppName lname)}_end(pool_base({lname}.data));")
     let tupleLine = $"""    auto {name} = std::make_tuple({(leafNames |> String.concat ", ")});"""
-    Some (header @ allocs @ begins @ ends @ [""; tupleLine], name, Map.ofList [name, leafNames])
+    Some (header @ allocs @ begins @ ends @ [""; tupleLine], name, Map.ofList [(name, leafNames)])
 
 /// Recursively generate code for a parallel composition tree (<&>).
 /// When every leaf is an unforced loop application whose loop structures can
@@ -1497,6 +1504,7 @@ let tryGenCudaSoftJoin (ctx: CodeGenContext) (name: string) (infos: ApplyInfo li
 let rec genParallelTree (ctx: CodeGenContext) (name: string) (expr: IRExpr) (builder: IRBuilder) : string list * string * Map<string, string list> =
     let ind = indentStr ctx
     // Collect all leaf expressions from the parallel/fusion tree
+    // WALKER: spine -- splits a <&> / <&!> tree into leaves through deferred aliases; default [e] = "one leaf", safe because genParallelTree renders an unlisted leaf through genScalarBinding
     let rec collectLeaves (e: IRExpr) : IRExpr list =
         match e with
         | IRParallel (left, right, _) | IRFusion (left, right) ->
@@ -1560,10 +1568,11 @@ let rec genParallelTree (ctx: CodeGenContext) (name: string) (expr: IRExpr) (bui
                     genScalarBinding ctx leafName leaf (inferExprType leaf) @ [""])
             |> List.concat
         let tupleLine = $"""{ind}auto {name} = std::make_tuple({(leafNames |> String.concat ", ")});"""
-        let childMap = Map.ofList [name, leafNames]
+        let childMap = Map.ofList [(name, leafNames)]
         (allCode @ [tupleLine], name, childMap)
 
 /// Collect all leaf expressions from a fusion tree in left-to-right order.
+// WALKER: spine -- splits an IRFusion tree into leaves; default [expr] = "one leaf", safe because genFusionTree falls back to genParallelTree unless every leaf is an IRApplyCombinator
 let rec collectFusionLeaves (expr: IRExpr) : IRExpr list =
     match expr with
     | IRFusion (left, right) -> collectFusionLeaves left @ collectFusionLeaves right
@@ -1717,7 +1726,7 @@ let packedPoolTotal (arrTy: IRArrayType) (varName: string) : int64 =
         match lead.Symmetry with
         | SymSymmetric -> binom (n + int64 r - 1L) r
         | SymAntisymmetric -> binom n r
-        | s -> raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendLimit Blade.Ast.noSpan (sprintf "packed pool copy of '%s': %A groups are not supported" varName s)))
+        | s -> raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendLimit Blade.Ast.noSpan (sprintf "packed pool copy of '%s': %s groups are not supported" varName (Blade.StableKey.text s))))
     let trailExts = trailing |> List.map (fun ix -> litOf ix.Extent)
     let trail = trailExts |> List.fold (*) 1L
     // Linear pool copy (canonical cells x trailing block, contiguous) -- one
@@ -1746,6 +1755,7 @@ let genPackedPoolCopy (arrTy: IRArrayType) (arrayCpp: string) (flatBase: string)
 /// guard(p, m)`, of a map or of a stored array, then `reduce(g, (+))` read an
 /// undeclared `g`): no fold form reads a guard cell by cell either.
 let isDeferredWrapperOperand (ctx: CodeGenContext) (e: IRExpr) : bool =
+    // WALKER: spine -- follows deferred aliases to a named choice / fallback / guard; default false = "not a named wrapper": a non-IRVar operand is folded where it stands and a name bound to anything else is a map the fold resolves or a stored array
     let rec go (seen: Set<IRId>) (e: IRExpr) =
         match e with
         | IRVar (id, _) when not (Set.contains id seen) ->
@@ -1780,7 +1790,7 @@ let isDeferredWrapperOperand (ctx: CodeGenContext) (e: IRExpr) : bool =
 /// name (gap G234).
 let extentIsStatic (a: IRExpr) (dim: int) : bool =
     match inferExprType a with
-    | ArrayElem at when dim >= 0 && dim < at.IndexTypes.Length -> (tryEvalIntIR at.IndexTypes.[dim].Extent).IsSome
+    | ArrayElem at when dim >= 0 && dim < at.IndexTypes.Length -> (tryEvalIntIR (at.IndexTypes[dim].Extent)).IsSome
     | _ -> false
 
 let collectDeferredPositionalReads (ctx: CodeGenContext) (root: IRExpr) : IRId list =
@@ -1858,7 +1868,13 @@ let collectDeferredPositionalReads (ctx: CodeGenContext) (root: IRExpr) : IRId l
             if isDeferredWrapperOperand ctx a then note a
             walk a; walk k; Option.iter walk initOpt
         | IRReduceCompute (comp, k, init) -> walk comp; walk k; walk init
-        | _ -> ()
+        // combinator / loop-object forms force or absorb their own inputs
+        | IRObjectFor _ | IRMethodFor _ | IRComposeObj _ | IRComposeMeth _ | IRCompose _
+        | IRApplyCombinator _ | IRComposeApply _ | IRFunctorMap _ | IRChoice _ | IRFallback _
+        | IRParallel _ | IRFusion _ | IRBind _ -> ()
+        // every other node: its children (a struct literal's fields, a sort /
+        // mask / transpose / linear-algebra operand ...), round K lane k10b
+        | other -> childrenOf other |> List.iter walk
     walk root
     List.ofSeq ordered
 
@@ -1899,6 +1915,7 @@ let rewriteByNameOperands (slot: IRExpr -> IRExpr option) (value: IRExpr) : IREx
 /// name first (forceDeferredArrayInput), so a later `src |> compute` in the
 /// same statement names a declared holder.
 let forcedAliasClosure (ctx: CodeGenContext) (forced: IRId list) : Set<IRId> =
+    // WALKER: spine -- closes forced ids over DeferredAliasOf and deferred IRVar aliases; default acc = "end of the alias chain", safe because the closure only grows the excluded set namedComputeSlotOf consults
     let rec go (acc: Set<IRId>) (id: IRId) =
         if acc.Contains id then acc
         else

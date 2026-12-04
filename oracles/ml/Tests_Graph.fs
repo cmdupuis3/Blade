@@ -90,8 +90,8 @@ module Tests_Graph =
         let perm = [| 5; 2; 7; 0; 4; 6; 1; 3 |]
         let permuted =
             Conv.equivariantConv specIn specOut lmax nodeFeat nNodes
-                (perm |> Array.map (fun i -> edgeSrc.[i]))
-                (perm |> Array.map (fun i -> edgeTgt.[i]))
+                (perm |> Array.map (fun i -> edgeSrc[i]))
+                (perm |> Array.map (fun i -> edgeTgt[i]))
                 (perm |> Array.collect (fun i -> Array.sub edgeVecs (i * 3) 3))
                 weights
         checkArrayClose "conv invariant under edge relabeling" 1e-12 out permuted

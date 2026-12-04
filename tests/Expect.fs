@@ -244,9 +244,9 @@ let private tryParseQuotedString (s: string) : string option =
         let sb = System.Text.StringBuilder()
         let mutable i = 0
         while i < inner.Length do
-            let c = inner.[i]
+            let c = inner[i]
             if c = '\\' && i + 1 < inner.Length then
-                let n = inner.[i + 1]
+                let n = inner[i + 1]
                 match n with
                 | '"' -> sb.Append('"') |> ignore; i <- i + 2
                 | '\\' -> sb.Append('\\') |> ignore; i <- i + 2
@@ -553,12 +553,12 @@ let parseDiagPins (source: string) : DiagPin list * string list =
         elif t.StartsWith "// ERROR:" then
             let spec = t.Substring(9).Trim()
             let parts = spec.Split([|'@'|], 2)
-            let pin = { PinCode = parts.[0].Trim(); PinStart = None; PinEnd = None }
+            let pin = { PinCode = parts[0].Trim(); PinStart = None; PinEnd = None }
             let pin =
                 if parts.Length = 2 then
-                    let ends = parts.[1].Trim().Split([|'-'|], 2)
-                    let pin = { pin with PinStart = parseLC (ends.[0].Trim()) }
-                    if ends.Length = 2 then { pin with PinEnd = parseLC (ends.[1].Trim()) }
+                    let ends = parts[1].Trim().Split([|'-'|], 2)
+                    let pin = { pin with PinStart = parseLC (ends[0].Trim()) }
+                    if ends.Length = 2 then { pin with PinEnd = parseLC (ends[1].Trim()) }
                     else pin
                 else pin
             pins.Add pin
@@ -595,7 +595,7 @@ let parseWarnPins (source: string) : string list * string list =
             let spec = t.Substring(8).Trim()
             match spec.Split([|' '; '\t'|], StringSplitOptions.RemoveEmptyEntries) with
             | [||] -> ()
-            | parts -> codes.Add (parts.[0].Trim())
+            | parts -> codes.Add (parts[0].Trim())
     (List.ofSeq codes, List.ofSeq codegen)
 
 /// Every `name = value` pair of a program's output, IN ORDER and WITH
@@ -1069,10 +1069,10 @@ let parseMalformedDiagPinLines (source: string) : string list =
         elif t.StartsWith "// ERROR:" then
             let spec = t.Substring(9).Trim()
             let parts = spec.Split([|'@'|], 2)
-            let codeOk = codeRe.IsMatch(parts.[0].Trim())
+            let codeOk = codeRe.IsMatch(parts[0].Trim())
             let spanOk =
                 parts.Length = 1
-                || (let ends = parts.[1].Trim().Split([|'-'|], 2)
+                || (let ends = parts[1].Trim().Split([|'-'|], 2)
                     ends |> Array.forall (fun e -> lcRe.IsMatch(e.Trim())))
             if not (codeOk && spanOk) then yield t ]
 

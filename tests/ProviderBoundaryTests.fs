@@ -34,11 +34,11 @@ let stage (outDir: string) (rel: string) =
     if Directory.Exists rel then
         let rec copyDir (src: string) (dst: string) =
             Directory.CreateDirectory dst |> ignore
-            for f in Directory.GetFiles src do File.Copy(f, Path.Combine(dst, Path.GetFileName f), true)
-            for d in Directory.GetDirectories src do copyDir d (Path.Combine(dst, Path.GetFileName d))
+            for f in Directory.GetFiles src do File.Copy(f, Path.Combine(dst, Blade.Nullness.fileName f), true)
+            for d in Directory.GetDirectories src do copyDir d (Path.Combine(dst, Blade.Nullness.fileName d))
         copyDir rel dst
     elif File.Exists rel then
-        Directory.CreateDirectory(Path.GetDirectoryName dst) |> ignore
+        Blade.Nullness.directoryOf dst |> Option.iter (Directory.CreateDirectory >> ignore)
         File.Copy(rel, dst, true)
 
 /// Lower `src`, run it compiled (cwd = `outDir`, where `fixtures` are staged)
@@ -56,9 +56,9 @@ let bothLanes (outDir: string) (name: string) (fixtures: string list) (src: stri
         File.WriteAllText(file, cpp)
         let compiled =
             match compileCpp file outDir with
-            | Error e when isSkipError e -> None
+            | Error e when Blade.Build.BuildFailure.isSkip e -> None
             | Error e -> Some (Error ($"compile: {e}"))
-            | Ok exe -> Some (runExecutable exe)
+            | Ok exe -> Some (runExecutable exe |> Result.mapError Blade.Build.BuildFailure.text)
         let r = Blade.Interp.Run.runProgram ir name Blade.Interp.Value.defaultLimits
         Ok { Cpp = cpp; Compiled = compiled; InterpExit = r.ExitCode; InterpOut = r.Stdout; InterpErr = r.Stderr }
 
@@ -139,8 +139,8 @@ let predicateParity (check: string -> bool -> string -> unit) (outDir: string) =
     let file = Path.Combine(outDir, "boundary_predicate_probe.cpp")
     File.WriteAllText(file, String.concat "\n" body + "\n")
     match compileCpp file outDir with
-    | Error e when isSkipError e -> printfn "  SKIP boundary predicate parity: %s" e
-    | Error e -> check "boundary predicate parity: probe compiles" false (clip e)
+    | Error e when Blade.Build.BuildFailure.isSkip e -> printfn "  SKIP boundary predicate parity: %s" (Blade.Build.BuildFailure.text e)
+    | Error e -> check "boundary predicate parity: probe compiles" false (clip (Blade.Build.BuildFailure.text e))
     | Ok exe ->
         match runExecutable exe with
         | Ok (0, out) ->
@@ -151,7 +151,7 @@ let predicateParity (check: string -> bool -> string -> unit) (outDir: string) =
                 check ($"boundary predicate parity ({name}): isMissing = missingCpp on every sample")
                     (want = got.Trim()) ($"F# {want} vs C++ {got.Trim()}"))
         | Ok (code, out) -> check "boundary predicate parity: probe runs" false ($"exit {code}: {(clip out)}")
-        | Error e -> check "boundary predicate parity: probe runs" false e
+        | Error e -> check "boundary predicate parity: probe runs" false (Blade.Build.BuildFailure.text e)
     // INTEGER rules compare as int64 in both predicates: NC_FILL_INT64 is
     // missing, its double-rounded neighbours are not.
     let irule =
@@ -171,12 +171,12 @@ let predicateParity (check: string -> bool -> string -> unit) (outDir: string) =
     let ifile = Path.Combine(outDir, "boundary_predicate_probe_int.cpp")
     File.WriteAllText(ifile, String.concat "\n" ibody + "\n")
     match compileCpp ifile outDir with
-    | Error e when isSkipError e -> printfn "  SKIP boundary predicate parity (integer): %s" e
-    | Error e -> check "boundary predicate parity (integer): probe compiles" false (clip e)
+    | Error e when Blade.Build.BuildFailure.isSkip e -> printfn "  SKIP boundary predicate parity (integer): %s" (Blade.Build.BuildFailure.text e)
+    | Error e -> check "boundary predicate parity (integer): probe compiles" false (clip (Blade.Build.BuildFailure.text e))
     | Ok exe ->
         match runExecutable exe with
         | Ok (0, out) ->
             check "boundary predicate parity (integer, int64-exact): isMissingInt = missingCpp"
                 (out.Trim() = iwant) ($"F# {iwant} vs C++ {out.Trim()}")
         | Ok (code, out) -> check "boundary predicate parity (integer): probe runs" false ($"exit {code}: {(clip out)}")
-        | Error e -> check "boundary predicate parity (integer): probe runs" false e
+        | Error e -> check "boundary predicate parity (integer): probe runs" false (Blade.Build.BuildFailure.text e)

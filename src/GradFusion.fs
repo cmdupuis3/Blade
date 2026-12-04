@@ -196,8 +196,8 @@ let rec internal loopKey (ops: Expr list) : string option =
     let one (x: Expr) =
         match x.Kind with
         | ExprKind.ExprVar n -> Some ("v " + n)
-        | ExprKind.ExprRange tys -> Some (sprintf "r %d %A" tys.Length tys)
-        | ExprKind.ExprReverse t -> Some (sprintf "rev %A" t)
+        | ExprKind.ExprRange tys -> Some (sprintf "r %d %s" tys.Length (Blade.StableKey.text tys))
+        | ExprKind.ExprReverse t -> Some ("rev " + Blade.StableKey.text t)
         | ExprKind.ExprMethodFor inner -> loopKey inner |> Option.map (fun k -> "m " + k)
         | _ -> None
     ops |> traverseO one |> Option.map (String.concat " | ")

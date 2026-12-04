@@ -107,6 +107,7 @@ let storedArrayProof (modul: IRModule) : IRBinding -> Result<string * IRBinding 
     // streamed read and every other form are not proved stored. Returns how
     // the cells are stored and the chain (the named set first, the root
     // last).
+    // WALKER: whitelist -- storedArrayProof itself: admits literal, compute, compound, eager set op, call result, provider read, through earlier aliases; default Error = "not proved stored", every caller then declines
     let rec storageOf (seen: Set<IRId>) (b: IRBinding) : Result<string * IRBinding list, string> =
         let isVirtual =
             match stripUnits b.Type with
@@ -125,9 +126,9 @@ let storedArrayProof (modul: IRModule) : IRBinding -> Result<string * IRBinding 
         | IRVar (aid, _) ->
             match Map.tryFind aid indexOf, Map.tryFind b.Id indexOf with
             | Some ai, Some bi when ai < bi && not (seen.Contains aid) ->
-                match storageOf (seen.Add b.Id) arr.[ai] with
-                | Ok (how, chain) -> Ok ($"an alias of `{arr.[ai].Name}`, {how}", b :: chain)
-                | Error why -> Error $"`{b.Name}` is an alias of `{arr.[ai].Name}`, and {why}"
+                match storageOf (seen.Add b.Id) (arr[ai]) with
+                | Ok (how, chain) -> Ok ($"an alias of `{arr[ai].Name}`, {how}", b :: chain)
+                | Error why -> Error $"`{b.Name}` is an alias of `{arr[ai].Name}`, and {why}"
             | _ -> Error $"`{b.Name}` is an alias of a value that is not an earlier top-level binding"
         | v when isDeferredForm v -> Error $"`{b.Name}` is a deferred computation"
         | IRArrayLit _ -> Ok ("an array literal", [ b ])
@@ -154,6 +155,7 @@ let totalScalarOver (ps: IRParam list) (e: IRExpr) : bool =
         match stripUnits t with
         | IRTScalar (ETFloat64 | ETFloat32) -> true
         | _ -> false
+    // WALKER: whitelist -- admits parameters, literals, non-trapping binary ops, neg / not, if; default false = "not judged total", safe because compaction fusion's predicate admission and the hash equijoin's kernel admission then decline
     let rec go (e: IRExpr) =
         match e with
         | _ when isP e -> true
@@ -216,6 +218,7 @@ let allocFreeScalar (okVar: IRExpr -> bool) (e: IRExpr) : bool =
         match stripUnits t with
         | IRTScalar (ETFloat64 | ETFloat32) -> true
         | _ -> false
+    // WALKER: whitelist -- admits real / Bool literals, okVar names, non-trapping binary ops, neg / not, if; default false = "not allocation-free", safe because the certificate's callers then decline
     let rec go (e: IRExpr) =
         let tyOk = (try realOrBool (typeOf e) with _ -> false)
         tyOk &&

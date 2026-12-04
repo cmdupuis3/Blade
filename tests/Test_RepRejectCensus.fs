@@ -129,23 +129,23 @@ let private shadowLine (line: string) : string * int =
     let mutable n = 0
     while i < line.Length do
         let boundaryOk =
-            i = 0 || not (System.Char.IsLetterOrDigit line.[i - 1] || line.[i - 1] = '_' || line.[i - 1] = '.')
+            i = 0 || not (System.Char.IsLetterOrDigit (line[i - 1]) || line[i - 1] = '_' || line[i - 1] = '.')
         let matches =
             boundaryOk
             && i + tok.Length <= line.Length
             && System.String.CompareOrdinal(line, i, tok, 0, tok.Length) = 0
         if matches then
             let mutable j = i + tok.Length
-            while j < line.Length && line.[j] = ' ' do j <- j + 1
-            if j < line.Length && line.[j] = '(' then
+            while j < line.Length && line[j] = ' ' do j <- j + 1
+            if j < line.Length && line[j] = '(' then
                 sb.Append(shadowName) |> ignore
                 i <- i + tok.Length
                 n <- n + 1
             else
-                sb.Append(line.[i]) |> ignore
+                sb.Append(line[i]) |> ignore
                 i <- i + 1
         else
-            sb.Append(line.[i]) |> ignore
+            sb.Append(line[i]) |> ignore
             i <- i + 1
     (sb.ToString(), n)
 

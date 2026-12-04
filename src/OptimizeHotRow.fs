@@ -8,6 +8,7 @@ open Blade.IR
 open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
+open Blade.OptimizePlans
 
 // --- Hot-row fold scheduling (bench review item M13, Codex sketch S13) -----
 //
@@ -29,7 +30,7 @@ open Blade.OptimizeAnalysis
 // order (the same code on the same row, run earlier), and the outer combine
 // is the same chain over the same values. The interpreter never sees the
 // plan -- it is a SIDE TABLE both emitters consult (`HotRowTable`, the
-// Types.PoolReuseTable pattern), and the values are unchanged by
+// OptimizePlans.PoolReuseTable pattern), and the values are unchanged by
 // construction, so the differential gates hold. The gate is BLADE_HOT_ROW
 // (`blade test opt-diff` compares the two-pass form against this one).
 //
@@ -57,226 +58,43 @@ open Blade.OptimizeAnalysis
 // "BL8009 / BL8003 preserved" item (the halo extent check stays ahead of the
 // nest, and the empty-reduce check stays in the row kernel).
 
-// --- Round-2 cell epilogues: the planner types (LANE-NEUTRAL) ---------------
-//
-// These records hold IR-level facts only: no emitter type (OrbitFold,
-// CodeGenExprSupport, EmitLlvm) appears here, because this file compiles
-// before every emitter. Each lane resolves its own form at emission (which
-// licence the fold carries in THIS build, whether the producer is threaded)
-// and records the applied / declined outcome under `cell-epilogue` v1.
-
-/// The per-cell term of a cell chain: the fold of `c * c` (a self-dot:
-/// `prodsum(row, row)`, `lambda(w) -> w * w`) or of `c` itself. Seed +0 in
-/// both (the IIFE's `T __ps = 0`, blade_fold's zero lanes).
-type CellTerm =
-    | Square
-    | Plain
-
-/// The compact (orbit-class) producer kinds a row-class epilogue serves.
-type CompactKind =
-    | CompactSym       // SymIdx: inclusive simplex, weight-1 diagonal class
-    | CompactAntisym   // AntisymIdx: strict simplex, no stored diagonal
-
-/// B3's candidate (compact rank-2 producer whose logical walk the orbit-class
-/// fold would take): recorded by the planner, RESOLVED at emission -- each
-/// lane calls its own orbit recognizer on `ConsumerValue` (the C++ lane:
-/// Blade.OrbitFold.recognise) and declines when it does not answer `Orbit`.
-/// Facts only; no OrbitPlan (OrbitFold compiles after this file).
-type CompactRowsCandidate = {
-    /// The compact producer's let id.
-    ProducerId: IRId
-    Kind: CompactKind
-    /// The compact group's rank (2 in v1).
-    Rank: int
-    /// The consumer folds' let ids (outermost first).
-    ConsumerIds: IRId list
-    /// The consumer's whole value (the nested logical walk), for the
-    /// emission-time recognizer.
-    ConsumerValue: IRExpr
-    /// The fold levels' seeds (outermost first), as IR.
-    Seeds: IRExpr list
-}
-
-/// Which schedule a hot-row plan is.
-type HotRowForm =
-    /// A rank >= 2 producer whose ROW map a later fold consumes (M13): the
-    /// row's fold behind each produced row, into a rank-1 row-sum array.
-    | RowFold
-    /// A rank-1 flat producer whose CELL map a later fold consumes (B1): the
-    /// fold's lane state (licensed, P1) or ordered chain (repro, P2) fed
-    /// behind the producer's own stores -- per Path B chunk when both the
-    /// producer and the fold are threaded. `RowMap` is then the cell map
-    /// `method_for(P) <@> g`, `CellChain` g's term.
-    | ChunkFold
-    /// A compact rank-2 producer's per-row orbit-class partials (B3; the
-    /// recognition is W1-C's, at emission).
-    | CompactClassRows of CompactRowsCandidate
-
-/// One scheduled producer / row-fold pair.
-type HotRowPlan = {
-    /// The schedule (RowFold for every pre-round-2 plan).
-    Form: HotRowForm
-    /// The row kernel's / cell kernel's term when it is a +0-seeded
-    /// dot-class fold of the row's own cells (`prodsum(row, row)`, `w * w`,
-    /// `w`) AND BLADE_CELL_EPILOGUE is on: the emitters may then advance the
-    /// fold per cell inside the producer (B2r chain interleave, B1). None =
-    /// the row's fold stays one call on the finished row.
-    CellChain: CellTerm option
-    ProducerId: IRId
-    ConsumerId: IRId
-    /// The row-sum array: a FRESH id both emitters bind to a rank-1 pool of
-    /// the fold kernel's accumulator type over the producer's leading axis.
-    /// Never appears in the IR tree; the table is its only home.
-    RowSumId: IRId
-    RowSumType: IRType
-    /// The consumer's row map (`method_for(P) <@> rowKernel`), its one leaf.
-    RowMap: ApplyInfo
-    FoldKernel: IRExpr
-    Seed: IRExpr
-    ProducerName: string
-    ConsumerName: string
-    /// The C++ lane's handshake: the row-sum array's emitted name, written by
-    /// the nest emitter when it actually placed the epilogue (a dispatched,
-    /// flat, sliced or collapse-pragma nest never does), read by the
-    /// consumer's emission to choose between the row-sum fold and the
-    /// two-pass form. Cleared at each producer emission and after consumption,
-    /// so reused let ids in shape specializations cannot reuse a stale buffer.
-    EmittedCpp: string option ref
-}
-
 /// The plan, keyed both ways (the producer's emission binds the row-sum
-/// array; the consumer's emission folds it). AsyncLocal like
-/// Types.PoolReuseTable; reset once per program in `lowerTypedProgram`,
-/// because let ids restart per compile.
+/// array; the consumer's emission folds it). A table of the compilation's
+/// `OptimizerPlans` (OptimizePlans.fs; let ids restart per compile).
 module HotRowTable =
-    open System.Threading
-    type State = { ByProducer: Map<IRId, HotRowPlan>; ByConsumer: Map<IRId, HotRowPlan> }
-    let private empty = { ByProducer = Map.empty; ByConsumer = Map.empty }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> empty | _ -> cell.Value
-    let reset () = cell.Value <- empty
+    type State = HotRowTableState
+    let private get () = (plans ()).HotRow.HotRow
+    let private put (s: State) = updatePlans (fun p -> { p with HotRow = { p.HotRow with HotRow = s } })
     let record (p: HotRowPlan) =
         let s = get ()
-        cell.Value <- { ByProducer = Map.add p.ProducerId p s.ByProducer
-                        ByConsumer = Map.add p.ConsumerId p s.ByConsumer }
+        put { ByProducer = Map.add p.ProducerId p s.ByProducer
+              ByConsumer = Map.add p.ConsumerId p s.ByConsumer }
     let tryProducer (id: IRId) : HotRowPlan option = Map.tryFind id (get ()).ByProducer
     let tryConsumer (id: IRId) : HotRowPlan option = Map.tryFind id (get ()).ByConsumer
 
-/// B2r for a recursion (round-2 cell epilogues): a row-fold-fusion step whose
-/// per-row fold is `prodsum(row, row)` and whose row is written by ONE
-/// slice-write-fused cell loop. The IR is unchanged (the interpreter keeps
-/// the spec); an emitter that recognizes the loop advances the row's chain
-/// per cell inside it -- the same `+=` of the same products in the same
-/// ascending order from the same +0 -- and binds the fold let to the chain.
-type CellFoldEntry = {
-    /// The cell loop's IRForRange variable (the table key).
-    CellLoopVar: IRId
-    /// The trajectory buffer; the loop's final statement stores
-    /// `Buffer[StepVar][CellLoopVar] = StoredVar`.
-    BufferId: IRId
-    StepVar: IRId
-    /// The let the loop body stores (the cell's value, one scalar local).
-    StoredVar: IRId
-    /// The fold let `FoldLetId = prodsum(row, row)` the chain replaces, and
-    /// the row-view let before it.
-    FoldLetId: IRId
-    RowLetId: IRId
-    Term: CellTerm
-    Subject: string
-    /// Emission handshake (C++): the chain accumulator's name, set by the
-    /// cell loop when it emitted the chain, read and CLEARED by the fold let.
-    /// A loop that did not emit the chain leaves it None, and the fold let
-    /// renders its prodsum unchanged (the fallback is atomic).
-    EmittedCpp: string option ref
-    /// The LLVM lane's twin of the handshake (the chain's SSA accumulator).
-    EmittedLlvm: string option ref
-}
-
 module CellFoldTable =
-    open System.Threading
-    type State = { ByLoop: Map<IRId, CellFoldEntry>; ByFoldLet: Map<IRId, CellFoldEntry> }
-    let private empty = { ByLoop = Map.empty; ByFoldLet = Map.empty }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> empty | _ -> cell.Value
-    let reset () = cell.Value <- empty
+    type State = CellFoldTableState
+    let private get () = (plans ()).HotRow.CellFold
+    let private put (s: State) = updatePlans (fun p -> { p with HotRow = { p.HotRow with CellFold = s } })
     let record (e: CellFoldEntry) =
         let s = get ()
-        cell.Value <- { ByLoop = Map.add e.CellLoopVar e s.ByLoop
-                        ByFoldLet = Map.add e.FoldLetId e s.ByFoldLet }
+        put { ByLoop = Map.add e.CellLoopVar e s.ByLoop
+              ByFoldLet = Map.add e.FoldLetId e s.ByFoldLet }
     let tryLoop (id: IRId) : CellFoldEntry option = Map.tryFind id (get ()).ByLoop
     let tryFoldLet (id: IRId) : CellFoldEntry option = Map.tryFind id (get ()).ByFoldLet
 
-/// The row fold a threaded step carries (attached by row-fold fusion when it
-/// fuses the recursion's row consumer): the row-view let, the fold let
-/// `FoldLetId = K(row)`, the accumulator the time chain updates, the let
-/// holding that update `acc <- F(acc, p)`, and K's cell term when K is the
-/// self-dot (`prodsum(row, row)` -- the only row kernel whose licensed form
-/// a per-worker chunk partial reproduces; any other K folds complete rows).
-type RecStepFold = {
-    RowLetId: IRId
-    FoldLetId: IRId
-    AccId: IRId
-    AssignLetId: IRId
-    Term: CellTerm option
-    /// The OUTER fold kernel F carries its own `where omp`: the request that
-    /// licenses evaluating K on complete rows in PARALLEL after the team
-    /// (G35's row-slot gate); without it the post-pass folds rows serially.
-    OuterRequest: bool
-    /// K or F demands reproducible evaluation (`where repro`): the licensed
-    /// partial form is never taken for this fold.
-    StrictOnly: bool
-}
-
-/// Wave 3 (E-G5, bench gap G5): a slice-write-fused CELL loop whose root map
-/// carried a `where omp` request over the row, with the facts a persistent
-/// team over the recursion's steps needs -- the time loop's variable and
-/// start, the buffer, the row extent -- proved by `fuseSliceWritesModule`
-/// (every trajectory read is the cell being written, of a strictly earlier
-/// row). The IR is the ordinary sequential loop (the interpreter and the
-/// LLVM lane run it as is); the C++ lane's `genForRangeBinding` emits the
-/// time loop as ONE team with fixed contiguous x ownership and no per-step
-/// synchronization when it finds the entry under the time loop's variable.
-type RecStepEntry = {
-    /// The cell loop's IRForRange variable (one table key).
-    CellLoopVar: IRId
-    /// The enclosing time loop's variable (the other key) and its start.
-    StepVar: IRId
-    StepLo: int64
-    BufferId: IRId
-    /// The row extent (the cell loop runs 0..Cells).
-    Cells: int64
-    Subject: string
-    /// The requesting kernel, by the name the program wrote (for the census).
-    KernelName: string
-    /// Set by row-fold fusion when the recursion's row consumer is fused
-    /// into the loop; None = the trajectory is only stored.
-    Fold: RecStepFold option ref
-    /// Emission handshake (C++): the chunk bounds the time loop's region
-    /// hands the cell loop (`__rlo`, `__rhi`), set around the body's
-    /// rendering and cleared after; None = the plain 0..Cells loop.
-    ChunkBounds: (string * string) option ref
-    /// Set by the C++ time-loop emitter when it DECIDED the loop (threaded or
-    /// declined with its census line); an entry still unset when the program
-    /// is assembled names a request the emitters never saw (the loop reached
-    /// an emitter without the hook), and the assembly prints its census.
-    Decided: bool ref
-}
-
 module RecStepTable =
-    open System.Threading
-    type State = { ByLoop: Map<IRId, RecStepEntry>; ByStep: Map<IRId, RecStepEntry> }
-    let private empty = { ByLoop = Map.empty; ByStep = Map.empty }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> empty | _ -> cell.Value
-    let reset () = cell.Value <- empty
+    type State = RecStepTableState
+    let private get () = (plans ()).HotRow.RecStep
+    let private put (s: State) = updatePlans (fun p -> { p with HotRow = { p.HotRow with RecStep = s } })
     /// False when a time loop or a cell loop already has an entry (a second
     /// requesting slice under one time loop): the caller then declines.
     let record (e: RecStepEntry) : bool =
         let s = get ()
         if s.ByStep.ContainsKey e.StepVar || s.ByLoop.ContainsKey e.CellLoopVar then false
         else
-            cell.Value <- { ByLoop = Map.add e.CellLoopVar e s.ByLoop
-                            ByStep = Map.add e.StepVar e s.ByStep }
+            put { ByLoop = Map.add e.CellLoopVar e s.ByLoop
+                  ByStep = Map.add e.StepVar e s.ByStep }
             true
     let tryLoop (id: IRId) : RecStepEntry option = Map.tryFind id (get ()).ByLoop
     let tryStep (id: IRId) : RecStepEntry option = Map.tryFind id (get ()).ByStep
@@ -353,9 +171,9 @@ let cellKernelCellTerm (ck: IRCallable) : CellTerm option =
          | _ -> None)
     | _ -> None
 
-/// Plan the hot-row schedule over one module: function-body let chains and
-/// the top-level binding sequence alike. Records into `HotRowTable` and the
-/// decision collector (`hot-row-fold`); the IR is untouched.
+// Plan the hot-row schedule over one module: function-body let chains and
+// the top-level binding sequence alike. Records into `HotRowTable` and the
+// decision collector (`hot-row-fold`); the IR is untouched.
 // ---- the hot-row and cell-epilogue admissions, the named checks (cleanup K9) --
 // A check answers Ok or Error (the decline text: the first one is the
 // verdict); each admission runs its checks in order in one `admission { }`
@@ -463,10 +281,11 @@ let planHotRowFolds (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
         && (List.isEmpty pk.Parallelism
             || pk.Parallelism |> List.exists (fun (pi, d) -> d >= 1 && (pi = 0 || info.IsCoIteration)))
     let refs (e: IRExpr) = collectVarRefsIR e
+    // WALKER: spine -- producer / consumer pairs of a let chain; unlisted producers, consumers and fold result types decline or plan nothing, so the default is "no hot-row schedule"
     let rec planChain (items: (IRId * string * IRExpr) list) =
         let arr = List.toArray items
         for pi in 0 .. arr.Length - 1 do
-            let (pId, pName, pVal) = arr.[pi]
+            let (pId, pName, pVal) = arr[pi]
             match collapse pVal with
             | IRApplyCombinator pinfo when (match pVal with IRCompute _ -> true | _ -> false) ->
                 match producerShape pinfo with
@@ -476,7 +295,7 @@ let planHotRowFolds (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
                     let consumer =
                         [ pi + 1 .. arr.Length - 1 ]
                         |> List.tryPick (fun ci ->
-                            let (cId, cName, cVal) = arr.[ci]
+                            let (cId, cName, cVal) = arr[ci]
                             match cVal with
                             | IRReduceCompute (IRApplyCombinator cinfo, k, seed) ->
                                 (match rowMapOf pId rank cinfo with
@@ -490,7 +309,7 @@ let planHotRowFolds (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
                         let declined (why: string) = decide cName (Blade.Effects.Declined why) [ what ]
                         let captureIds = ck.Captures |> List.map _.Id |> Set.ofList
                         let kernelRefs = refs ck.Body
-                        let between = [ pi + 1 .. ci - 1 ] |> List.map (fun i -> arr.[i])
+                        let between = [ pi + 1 .. ci - 1 ] |> List.map (fun i -> arr[i])
                         // Is the row kernel MOVABLE (cannot fail)? Proved
                         // only for the whitelisted self-prodsum
                         // `prodsum(row, row)`: one operand, so no extent
@@ -522,7 +341,7 @@ let planHotRowFolds (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
                         match admission {
                                   let! fk = hrFoldKernel funcs k
                                   do! hrRowKernelOwnRow (Set.contains pId captureIds || Set.contains pId kernelRefs) pName
-                                  do! require (not (not (facts cinfo.Kernel).Repeatable || writes (IRApplyCombinator cinfo))) "the row kernel is not repeatable (an assignment, display output, or a call the module cannot judge), so running it behind each row could reorder an observable effect"
+                                  do! require ((facts cinfo.Kernel).Repeatable && not (writes (IRApplyCombinator cinfo))) "the row kernel is not repeatable (an assignment, display output, or a call the module cannot judge), so running it behind each row could reorder an observable effect"
                                   // G41 (Codex findings 14, 17): the row kernel would run
                                   // between the producer's rows and AHEAD of the outer
                                   // combine's earlier applications, so a producer, an
@@ -645,7 +464,7 @@ let planHotRowFolds (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
         let consumer =
             [ pi + 1 .. arr.Length - 1 ]
             |> List.tryPick (fun ci ->
-                let (cId, cName, cVal) = arr.[ci]
+                let (cId, cName, cVal) = arr[ci]
                 match cVal with
                 | IRReduceCompute (IRApplyCombinator cinfo, k, seed) ->
                     (match cinfo.Arrays, resolveCallableIn funcs (fst (peelReynolds cinfo.Kernel)) with
@@ -661,7 +480,7 @@ let planHotRowFolds (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
             recordCellEpilogue cName (Blade.Effects.Declined why)
                 [ $"`{cName}` folds the cells of `{pName}` after the producer has stored them all (two passes)" ]
         let captureIds = ck.Captures |> List.map _.Id |> Set.ofList
-        let between = [ pi + 1 .. ci - 1 ] |> List.map (fun i -> arr.[i])
+        let between = [ pi + 1 .. ci - 1 ] |> List.map (fun i -> arr[i])
         let offending =
             between |> List.tryPick (fun (iId, iName, iVal0) ->
                 // the statement's complete payload (finding 7)
@@ -719,6 +538,7 @@ let planHotRowFolds (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
     // chain NESTED inside a top-level binding's value (`let (a, b) = { let
     // k = ..; let s = ..; (..) }` -- pairkernel's shape; the C++ lane names
     // those lets `__v<id>` exactly as a function body's).
+    // WALKER: spine -- a let chain's statements; default [] = "end of chain", safe because planChain pairs a producer only with a later let of the same chain and audits every let between them
     let rec chain (e: IRExpr) : (IRId * string * IRExpr) list =
         match e with
         | IRLet (id, v, body) -> (id, $"__v{id}", v) :: chain body

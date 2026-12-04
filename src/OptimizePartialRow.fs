@@ -9,6 +9,7 @@ open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
 open Blade.OptimizeStorage
+open Blade.OptimizePlans
 open Blade.OptimizeHotRow
 open Blade.OptimizeEpilogueLegs
 open Blade.OptimizeMemberHoist
@@ -134,8 +135,8 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
         | Some _ ->
             match arrayOf 2 sourceType, arrayOf 1 consumer.OutputType, consumer.Arrays, rowFold consumer, sourceIndex with
             | Some input, Some output, [IRVar (p, privateType)], Some (row, foldExpr, seed), Some si when p = pid && si < hostIndex ->
-                let source = modul.Bindings.[si]
-                let transposed = { input with IndexTypes = [input.IndexTypes.[1]; input.IndexTypes.[0]] }
+                let source = modul.Bindings[si]
+                let transposed = { input with IndexTypes = [input.IndexTypes[1]; input.IndexTypes[0]] }
                 let storedRoles (a: IRArrayType) = a.IndexTypes |> List.forall (fun ix -> ix.Kind = SDimension)
                 let knownArray roles expected ty =
                     match arrayOf 2 ty with
@@ -152,7 +153,7 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
                     && knownArray [SDimension; SDimension] transposed privateType
                     && source.Type = sourceType && storedRoles input && storedRoles output
                     && (match arrayOf 1 host.Type with Some h -> sameAxes h output && storedRoles h | None -> false)
-                    && IRTotality.sameIndex output.IndexTypes.Head input.IndexTypes.[1]
+                    && IRTotality.sameIndex output.IndexTypes.Head (input.IndexTypes[1])
                     && (match consumer.Kernel with
                         | IRVar (id, ty) -> id = row.Id && ty = mkFuncArrow [row.Params.Head.Type] scalar64
                         | _ -> false)
@@ -166,7 +167,7 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
                 let payloadUnsafe b = bindingPayload modul b |> List.exists (fun e -> writes e || lifetimeBarrier e)
                 match admission {
                           do! require metadataKnown "the transpose/consumer/index metadata is outside the known plain column geometry"
-                          do! require (not (not (literalSeed seed) || typeOf seed <> scalar64)) "requires an explicit literal Float64 seed per column"
+                          do! require (literalSeed seed && typeOf seed = scalar64) "requires an explicit literal Float64 seed per column"
                           do! require (modul.Functions |> List.exists (fun f -> f.Id = row.Id)) "the row callable is not owned by this module"
                           do! require (not (payloadUnsafe host)) "a host payload may write or cross a pool lifetime event" } with
                 | Error why -> unchanged why
@@ -184,8 +185,8 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
                     match closedTotal fold with
                     | Error why -> unchanged $"the fold is not closed pure/total: {why}"
                     | Ok () ->
-                        let rAxis = { input.IndexTypes.[0] with Kind = SDimension }
-                        let cAxis = { input.IndexTypes.[1] with Kind = SDimension }
+                        let rAxis = { input.IndexTypes[0] with Kind = SDimension }
+                        let cAxis = { input.IndexTypes[1] with Kind = SDimension }
                         let coordinateType (ix: IRIndexType) =
                             let tag = match ix.Tag with Some n -> IRefNamed n | None -> IRefAnon (ix.Id, ix.Extent)
                             IRTIdxTagged (IRTScalar ETInt64, tag)
@@ -294,7 +295,7 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
                 match arrayOf 2 sourceType, arrayOf 2 producer.OutputType, arrayOf 1 consumer.OutputType,
                       resolve producer.Kernel, resolve foldExpr, sourceBinding with
                 | Some input, Some mapped, Some result, Some map, Some fold, Some si when si < hostIndex ->
-                    let sourceB = modul.Bindings.[si]
+                    let sourceB = modul.Bindings[si]
                     let proof = storedArrayProof modul sourceB
                     // Every omitted metadata payload is either the known
                     // source/row role or a static, identical plain axis. In
@@ -324,9 +325,9 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
                         && loopMetadata producer input && loopMetadata consumer mapped
                         && (match arrayOf 2 privateType with Some at -> sameAxes at mapped && storedRoles at | None -> false)
                     match admission {
-                              do! require (not (not (sameAxes input mapped) || not (IRTotality.sameIndex result.IndexTypes.Head input.IndexTypes.Head))) "source/map/result index provenance disagrees"
-                              do! require (not (not (bindingSideOperands modul host.Id).IsEmpty
-                                                || modul.ProviderReads.ContainsKey host.Id || modul.ProviderWrites.ContainsKey host.Id)) "the host has an additional execution payload"
+                              do! require (sameAxes input mapped && IRTotality.sameIndex result.IndexTypes.Head input.IndexTypes.Head) "source/map/result index provenance disagrees"
+                              do! require ((bindingSideOperands modul host.Id).IsEmpty
+                                           && not (modul.ProviderReads.ContainsKey host.Id) && not (modul.ProviderWrites.ContainsKey host.Id)) "the host has an additional execution payload"
                               do! require metadataKnown "the apply/method_for metadata is outside the known plain row geometry"
                               do! require (not (map.Params.Length <> 1 || map.Params.Head.Type <> scalar64 || map.RetType <> scalar64
                                                 || fold.Params.Length <> 2 || (fold.Params |> List.exists (fun p -> p.Type <> scalar64))
@@ -344,7 +345,7 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
                         // The old row param may carry __reduce_inferred_n.
                         // Build its real C axis from the stored source, never
                         // from that abstract signature. Keep output R EXACTLY.
-                        let column = { input.IndexTypes.[1] with Kind = SDimension }
+                        let column = { input.IndexTypes[1] with Kind = SDimension }
                         let rowAt = { ElemType = scalar64; IndexTypes = [column]; IsVirtual = false; Identity = None }
                         let rowType = mkArrayLike rowAt
                         let rid = builder.FreshId ()
@@ -364,8 +365,8 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
                         let fresh = mkCallable builder defaultLambdaOptions [rp] body scalar64 [] false [] [] false false 256 false
                         let fresh = { fresh with Name = $"__partial_rows_{fresh.Id}"; SourceName = row.SourceName }
                         let outerAt =
-                            { input with IndexTypes = [ { input.IndexTypes.[0] with Kind = SDimension }
-                                                        { input.IndexTypes.[1] with Kind = TDimension } ] }
+                            { input with IndexTypes = [ { input.IndexTypes[0] with Kind = SDimension }
+                                                        { input.IndexTypes[1] with Kind = TDimension } ] }
                         let outer =
                             { consumer with
                                 Loop = IRMethodFor { Arrays = [source]; Identities = producer.Identities; ArrayTypes = [input]
@@ -439,7 +440,7 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
                 let definitions = System.Collections.Generic.Dictionary<IRId, int>()
                 let add id =
                     let n = match definitions.TryGetValue id with true, n -> n | _ -> 0
-                    definitions.[id] <- n + 1
+                    definitions[id] <- n + 1
                 let note e =
                     iterIRExpr (function
                         | BinderShape (_, scopes) -> for ids, _ in scopes do for id in ids do add id
@@ -523,8 +524,8 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
                             || (CompactRowTable.tryProducer id).IsSome || (CompactRowTable.tryConsumer id).IsSome
                         let ownerConflict =
                             (ownerIds |> Set.exists planned)
-                            || (PoolReuseTable.donors () |> Map.exists (fun a b -> ownerIds.Contains a || ownerIds.Contains b))
-                            || (PoolReuseTable.returnDonors () |> Map.exists (fun a b -> ownerIds.Contains a || ownerIds.Contains b))
+                            || (Blade.OptimizePlans.PoolReuseTable.donors () |> Map.exists (fun a b -> ownerIds.Contains a || ownerIds.Contains b))
+                            || (Blade.OptimizePlans.PoolReuseTable.returnDonors () |> Map.exists (fun a b -> ownerIds.Contains a || ownerIds.Contains b))
                             || (MemberHoistTable.all () |> List.exists (fun p -> ownerIds.Contains p.HostId || ownerIds.Contains p.SetId || not (Set.intersect ownerIds p.Kernels).IsEmpty))
                         let hiddenExecution =
                             (modul.SparseInits |> Map.exists (fun id _ -> removed.Contains id))
@@ -538,12 +539,12 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
                         let sourceIdentity =
                             match info.Identities with [AIDVariable name] -> name = source.Name | _ -> false
                         match admission {
-                                  do! require (not (not (gateOn Blade.Knobs.fusion) || not (Blade.Toolchain.fpReproEnabled ()))) "requires FUSION and reproducible serial folding"
-                                  do! require (not (not unique || not dominates)) "nonunique local identities or source does not dominate"
-                                  do! require (not (not (literalSeed seed) || typeOf seed <> scalar64)) "requires a literal Float64 seed"
+                                  do! require (gateOn Blade.Knobs.fusion && Blade.Toolchain.fpReproEnabled ()) "requires FUSION and reproducible serial folding"
+                                  do! require (unique && dominates) "nonunique local identities or source does not dominate"
+                                  do! require (literalSeed seed && typeOf seed = scalar64) "requires a literal Float64 seed"
                                   do! require (metadata input output && sourceIdentity && signature 1 map info.Kernel && signature 2 fold foldExpr) "unsupported map/loop/fold metadata or index provenance"
                                   do! require (serialGraph Set.empty map && serialGraph Set.empty fold) "a callable has effect/strategy metadata"
-                                  do! require (not (not (Set.intersect owned foreign).IsEmpty || extraDemand)) "additional local/source/foreign demand"
+                                  do! require ((Set.intersect owned foreign).IsEmpty && not extraDemand) "additional local/source/foreign demand"
                                   do! require (not (unsafeRoots || (chain |> List.exists (fun b -> modul.ProviderReads.ContainsKey b.Id)))) "a source/payload may write or cross a lifetime/provider boundary"
                                   do! require (not (hiddenExecution || not (bindingSideOperands modul host.Id).IsEmpty || modul.ProviderReads.ContainsKey host.Id || modul.ProviderWrites.ContainsKey host.Id)) "host/local execution side payload"
                                   do! require (not (ownerConflict || (Set.intersect removed modul.MutableArrayLets |> Set.exists ((<>) pid))
@@ -626,9 +627,9 @@ let certifySparseWildcardFold (wholeProgram: IRModule option) (binding: IRBindin
                           do! require (not (Set.contains f.Id visiting)) "a recursive fold/callee"
                           do! require (not (f.IsStatic || f.IsArityPoly || f.IsOmpParallel || not f.Parallelism.IsEmpty
                                             || f.IsCudaKernel || f.IsMpiParallel || not f.Captures.IsEmpty)) "a captured or strategized fold/callee"
-                          do! require (not (not (scalarType f.RetType) || (f.Params |> List.exists (fun p -> not (scalarType p.Type)))
-                                            || (f.Params |> List.mapi (fun i p -> p.Index <> i) |> List.exists id)
-                                            || (f.Params |> List.map _.VarId |> Set.ofList |> Set.count) <> f.Params.Length)) "a non-scalar or malformed fold/callee signature"
+                          do! require (scalarType f.RetType && (f.Params |> List.forall (fun p -> scalarType p.Type))
+                                       && (f.Params |> List.mapi (fun i p -> p.Index = i) |> List.forall id)
+                                       && (f.Params |> List.map _.VarId |> Set.ofList |> Set.count) = f.Params.Length) "a non-scalar or malformed fold/callee signature"
                           do! require (not (writes f.Body || lifetime f.Body)) "a writing/resource fold/callee"
                           // the deferred-value predicate (gap G98); the closed-graph
                           // rule below refuses every non-callable free reference too
@@ -650,10 +651,10 @@ let certifySparseWildcardFold (wholeProgram: IRModule option) (binding: IRBindin
                         check refs
             audit Set.empty root
         match admission {
-                  do! require (not (not ordinary || (m.Bindings |> List.map _.Id |> Set.ofList |> Set.count) <> m.Bindings.Length
-                                    || funcs.Count <> m.Functions.Length)) "requires the exact ordinary host and unique binding/callable identities"
-                  do! require (not (not m.ProviderReads.IsEmpty || not m.ProviderWrites.IsEmpty || not m.RandomInits.IsEmpty
-                                    || not m.CompoundInits.IsEmpty || not m.MutableArrayLets.IsEmpty)) "additional execution/ownership side payloads" } with
+                  do! require (ordinary && (m.Bindings |> List.map _.Id |> Set.ofList |> Set.count) = m.Bindings.Length
+                               && funcs.Count = m.Functions.Length) "requires the exact ordinary host and unique binding/callable identities"
+                  do! require (m.ProviderReads.IsEmpty && m.ProviderWrites.IsEmpty && m.RandomInits.IsEmpty
+                               && m.CompoundInits.IsEmpty && m.MutableArrayLets.IsEmpty) "additional execution/ownership side payloads" } with
         | Error why -> Error why
         | Ok () ->
         match operand, resolve kernel, seed with
@@ -693,7 +694,7 @@ let certifySparseWildcardFold (wholeProgram: IRModule option) (binding: IRBindin
                 let signature =
                     fold.Params.Length = 2 && fold.RetType = scalar64
                     && (fold.Params |> List.mapi (fun i p -> p.Index = i && p.Type = scalar64) |> List.forall id)
-                    && fold.Params.[0].VarId <> fold.Params.[1].VarId
+                    && fold.Params[0].VarId <> fold.Params[1].VarId
                     && typeOf kernel = IRTArrow ([SVal scalar64; SVal scalar64], scalar64, None)
                 let residualType =
                     match typeOf operand with
@@ -712,8 +713,8 @@ let certifySparseWildcardFold (wholeProgram: IRModule option) (binding: IRBindin
                     || (CompactRowTable.tryProducer id).IsSome || (CompactRowTable.tryConsumer id).IsSome
                 let ownerConflict =
                     (ids |> Set.exists planned)
-                    || (PoolReuseTable.donors () |> Map.exists (fun a b -> ids.Contains a || ids.Contains b))
-                    || (PoolReuseTable.returnDonors () |> Map.exists (fun a b -> ids.Contains a || ids.Contains b))
+                    || (Blade.OptimizePlans.PoolReuseTable.donors () |> Map.exists (fun a b -> ids.Contains a || ids.Contains b))
+                    || (Blade.OptimizePlans.PoolReuseTable.returnDonors () |> Map.exists (fun a b -> ids.Contains a || ids.Contains b))
                     || (MemberHoistTable.all () |> List.exists (fun p -> ids.Contains p.HostId || ids.Contains p.SetId || not (Set.intersect ids p.Kernels).IsEmpty))
                 let demand e =
                     let mutable found = false
@@ -749,7 +750,7 @@ let certifySparseWildcardFold (wholeProgram: IRModule option) (binding: IRBindin
                             embeddedExtentExprs e |> List.exists (fun x -> writes x || lifetime x)
                         | _ -> false))
                 admission {
-                    do! require (not (not dominates || not geometry || not signature || not residualType)) "unsupported source/operand/fold geometry or provenance"
+                    do! require (dominates && geometry && signature && residualType) "unsupported source/operand/fold geometry or provenance"
                     do! require (not ownerConflict) "overlapping storage/schedule owner"
                     do! require (not extraDemand) "additional residual/alias/capture/type/side-payload demand"
                     do! require (not effect) "a whole-program payload may write or cross a resource boundary"

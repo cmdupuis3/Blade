@@ -22,7 +22,7 @@ open System.IO
 open Blade
 open Blade.Tests.TestHarness
 
-let private pinEnv (name: string) (value: string) =
+let private pinEnv (name: string) (value: string | null) =
     let prior = Environment.GetEnvironmentVariable(name)
     Environment.SetEnvironmentVariable(name, value)
     { new IDisposable with
@@ -34,7 +34,7 @@ let private runProc (exe: string) (timeoutMs: int) =
     psi.RedirectStandardError <- true
     psi.UseShellExecute <- false
     psi.CreateNoWindow <- true
-    use proc = Process.Start(psi)
+    use proc = Blade.Nullness.startProcess psi
     let o = Blade.Runtime.readToEndOffPool proc.StandardOutput
     let e = Blade.Runtime.readToEndOffPool proc.StandardError
     if proc.WaitForExit(timeoutMs) then Ok (proc.ExitCode, o.Result, e.Result)
@@ -186,7 +186,7 @@ let runPrintFormTests () : BlockResult =
         skipped <- skipped + 1
         resultLine Skip name why
     let emitWith (form: string option) (src: string) (label: string) : Result<string, string> =
-        use _f = pinEnv PrintForm.envVar (match form with Some f -> f | None -> null)
+        use _f = pinEnv PrintForm.envVar (Option.toObj form)
         match Lowering.lower src with
         | Error e -> Error e
         | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir label))
@@ -276,7 +276,7 @@ let runPrintFormTests () : BlockResult =
                           let file = Path.Combine(work, stem + "_c.cpp")
                           File.WriteAllText(file, code)
                           match Build.compileCpp file work with
-                          | Error e -> Error ("compile: " + e)
+                          | Error e -> Error ("compile: " + Blade.Build.BuildFailure.text e)
                           | Ok exe ->
                               match runProc exe 120000 with
                               | Ok (0, out, _) -> Ok (bindingLines out)
@@ -297,7 +297,7 @@ let runPrintFormTests () : BlockResult =
                                   let llFile = Path.Combine(work, stem + "_l.ll")
                                   File.WriteAllText(llFile, ll)
                                   match Build.compileLlvmProgram llFile work with
-                                  | Error e -> Error ("llvm compile: " + e)
+                                  | Error e -> Error ("llvm compile: " + Blade.Build.BuildFailure.text e)
                                   | Ok exe ->
                                       match runProc exe 120000 with
                                       | Ok (0, out, _) -> Ok (bindingLines out)

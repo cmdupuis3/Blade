@@ -9,6 +9,7 @@ open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
 open Blade.OptimizeStorage
+open Blade.OptimizePlans
 open Blade.OptimizeTranspose
 
 /// BLADE_LU_COMPANION=0|off keeps the per-solve column-major rebuild
@@ -18,22 +19,16 @@ let luCompanionEnabled () = gateOn Blade.Knobs.luCompanion
 /// The admitted LU factors and solves (rule `lu-companion v1`). Read by
 /// CodeGenBinding.genLuBinding / genLuSolveBinding (main's top level only).
 module LuCompanionTable =
-    open System.Threading
-    let private factors = new AsyncLocal<Set<IRId>>()
-    let private solves = new AsyncLocal<Map<IRId, IRId>>()
-    let private lasts = new AsyncLocal<Set<IRId>>()
-    let private getF () = match box factors.Value with null -> Set.empty | _ -> factors.Value
-    let private getS () = match box solves.Value with null -> Map.empty | _ -> solves.Value
-    let private getL () = match box lasts.Value with null -> Set.empty | _ -> lasts.Value
-    let reset () =
-        factors.Value <- Set.empty
-        solves.Value <- Map.empty
-        lasts.Value <- Set.empty
+    let private get () = (plans ()).InPlace.LuCompanion
+    let private put (s: LuCompanionTableState) = updatePlans (fun p -> { p with InPlace = { p.InPlace with LuCompanion = s } })
+    let private getF () = (get ()).Factors
+    let private getS () = (get ()).Solves
+    let private getL () = (get ()).Lasts
     let recordFactor (fid: IRId) (solveIds: IRId list) =
-        factors.Value <- Set.add fid (getF ())
-        solves.Value <- solveIds |> List.fold (fun m sid -> Map.add sid fid m) (getS ())
+        put { get () with Factors = Set.add fid (getF ()) }
+        put { get () with Solves = solveIds |> List.fold (fun m sid -> Map.add sid fid m) (getS ()) }
         match List.tryLast solveIds with
-        | Some last -> lasts.Value <- Set.add last (getL ())
+        | Some last -> put { get () with Lasts = Set.add last (getL ()) }
         | None -> ()
     let isFactor (id: IRId) : bool = Set.contains id (getF ())
     let factorOfSolve (id: IRId) : IRId option = Map.tryFind id (getS ())
@@ -156,24 +151,19 @@ let groupViewEnabled () = gateOn Blade.Knobs.groupView
 /// ungroup binding id -> (its group's id, verdict); and, written by the
 /// emitter, the C++ name of the storage an emitted view reads (D1b needs it).
 module GroupViewTable =
-    open System.Threading
-    type State =
-        { Groups: Map<IRId, Result<string list, string>>
-          Ungroups: Map<IRId, IRId * Result<string list, string>>
-          Emitted: Map<IRId, string> }
-    let private empty = { Groups = Map.empty; Ungroups = Map.empty; Emitted = Map.empty }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> empty | _ -> cell.Value
-    let reset () = cell.Value <- empty
+    type State = GroupViewTableState
+    let private get () = (plans ()).InPlace.GroupView
+    let private put (s: State) = updatePlans (fun p -> { p with InPlace = { p.InPlace with GroupView = s } })
     let recordGroup (id: IRId) (v: Result<string list, string>) =
-        let s = get () in cell.Value <- { s with Groups = Map.add id v s.Groups }
+        let s = get () in put { s with Groups = Map.add id v s.Groups }
     let recordUngroup (id: IRId) (gid: IRId) (v: Result<string list, string>) =
-        let s = get () in cell.Value <- { s with Ungroups = Map.add id (gid, v) s.Ungroups }
+        let s = get () in put { s with Ungroups = Map.add id (gid, v) s.Ungroups }
     let tryGroup (id: IRId) = Map.tryFind id (get ()).Groups
     let tryUngroup (id: IRId) = Map.tryFind id (get ()).Ungroups
+    /// An emitter mark (OptimizerPlans.EmitterMarks): lives for the compilation.
     let noteEmitted (gid: IRId) (sourceCpp: string) =
-        let s = get () in cell.Value <- { s with Emitted = Map.add gid sourceCpp s.Emitted }
-    let tryEmitted (gid: IRId) = Map.tryFind gid (get ()).Emitted
+        updatePlans (fun p -> { p with EmitterMarks = { p.EmitterMarks with GroupViewEmitted = Map.add gid sourceCpp p.EmitterMarks.GroupViewEmitted } })
+    let tryEmitted (gid: IRId) = Map.tryFind gid (plans ()).EmitterMarks.GroupViewEmitted
 
 /// The decision record of the rule (written by the C++ emitter, which knows
 /// whether the view was emitted).
@@ -365,27 +355,22 @@ let groupRowMapEnabled () = gateOn Blade.Knobs.groupRowmap
 /// ungroup binding id -> (its row map's id, verdict); and, written by the
 /// emitter, the C++ name of each emitted row map (its pool is `<name>__pool`).
 module GroupRowMapTable =
-    open System.Threading
-    type State =
-        { Ungroups: Map<IRId, IRId * Result<string list, string>>
-          Maps: Set<IRId>
-          Emitted: Map<IRId, string> }
-    let private empty = { Ungroups = Map.empty; Maps = Set.empty; Emitted = Map.empty }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> empty | _ -> cell.Value
-    let reset () = cell.Value <- empty
+    type State = GroupRowMapTableState
+    let private get () = (plans ()).InPlace.GroupRowMap
+    let private put (s: State) = updatePlans (fun p -> { p with InPlace = { p.InPlace with GroupRowMap = s } })
     let recordUngroup (id: IRId) (hid: IRId) (v: Result<string list, string>) =
         let s = get ()
-        cell.Value <- { s with Ungroups = Map.add id (hid, v) s.Ungroups
-                               Maps = (match v with Ok _ -> Set.add hid s.Maps | Error _ -> s.Maps) }
+        put { s with Ungroups = Map.add id (hid, v) s.Ungroups
+                     Maps = (match v with Ok _ -> Set.add hid s.Maps | Error _ -> s.Maps) }
     let tryUngroup (id: IRId) = Map.tryFind id (get ()).Ungroups
     /// A binding this plan owns (an admitted row map or ungroup).
     let contains (id: IRId) =
         let s = get ()
         s.Maps.Contains id || (match Map.tryFind id s.Ungroups with Some (_, Ok _) -> true | _ -> false)
+    /// An emitter mark (OptimizerPlans.EmitterMarks): lives for the compilation.
     let noteEmitted (hid: IRId) (cppName: string) =
-        let s = get () in cell.Value <- { s with Emitted = Map.add hid cppName s.Emitted }
-    let tryEmitted (hid: IRId) = Map.tryFind hid (get ()).Emitted
+        updatePlans (fun p -> { p with EmitterMarks = { p.EmitterMarks with GroupRowMapEmitted = Map.add hid cppName p.EmitterMarks.GroupRowMapEmitted } })
+    let tryEmitted (hid: IRId) = Map.tryFind hid (plans ()).EmitterMarks.GroupRowMapEmitted
 
 /// The decision record of the rule (written by the C++ emitter, which knows
 /// whether the row map was emitted as a grouped pool).

@@ -83,8 +83,10 @@ type DocBlock =
 let tryDocRoot () : string option =
     let isRoot (d: string) =
         File.Exists(Path.Combine(d, "docs", "formalism.md")) && File.Exists(Path.Combine(d, "CLAUDE.md"))
-    let rec ancestors (d: DirectoryInfo) =
-        seq { if not (isNull d) then
+    let rec ancestors (d: DirectoryInfo | null) =
+        seq { match d with
+              | null -> ()
+              | d ->
                 yield d.FullName
                 yield! ancestors d.Parent }
     Seq.append [ Directory.GetCurrentDirectory() ] (ancestors (DirectoryInfo AppContext.BaseDirectory))
@@ -120,7 +122,7 @@ let extractBlocks (page: string) (text: string) : DocBlock list =
     let mutable chain = ""
     let mutable i = 0
     while i < lines.Length do
-        let line = lines.[i]
+        let line = lines[i]
         let trimmed = line.TrimStart(' ')
         let indent = line.Length - trimmed.Length
         if indent <= 3 && trimmed.StartsWith "```" then
@@ -132,13 +134,13 @@ let extractBlocks (page: string) (text: string) : DocBlock list =
             let isClose (l: string) =
                 let t = l.Trim()
                 t.Length >= ticks && t.TrimStart('`').Length = 0
-            while j < lines.Length && not (isClose lines.[j]) do
-                let l = lines.[j]
+            while j < lines.Length && not (isClose (lines[j])) do
+                let l = lines[j]
                 let lead = l.Length - l.TrimStart(' ').Length
                 body.Add(if lead >= indent then l.Substring(indent) else l.TrimStart(' '))
                 j <- j + 1
             let words = info.Split([| ' '; '\t' |], StringSplitOptions.RemoveEmptyEntries)
-            if words.Length > 0 && words.[0] = "blade" then
+            if words.Length > 0 && words[0] = "blade" then
                 let flags = words |> Array.skip 1 |> Set.ofArray
                 let src = String.Join("\n", body) + "\n"
                 let firstLine =
@@ -205,11 +207,11 @@ let linkProblems (root: string) (pages: string list) : (string * string) list =
     pages |> List.collect (fun page ->
         let text = File.ReadAllText(Path.Combine(root, page)).Replace("\r\n", "\n")
         let prose = inlineRx.Replace(fenceRx.Replace(text, ""), "")
-        let pageDir = Path.GetDirectoryName(Path.Combine(root, page))
+        let pageDir = Blade.Nullness.directoryOf (Path.Combine(root, page)) |> Option.defaultValue root
         let badLinks =
             [ for m in linkRx.Matches prose do
-                let target = m.Groups.[1].Value
-                let path = target.Split('#').[0]
+                let target = m.Groups[1].Value
+                let path = target.Split('#')[0]
                 let isUrl = Text.RegularExpressions.Regex.IsMatch(target, @"^[a-zA-Z][a-zA-Z0-9+.-]*:")
                 if not isUrl && path <> "" then
                     let full = Path.GetFullPath(Path.Combine(pageDir, path))
@@ -260,7 +262,7 @@ let private judge (outputDir: string) (gpp: bool) (b: DocBlock) : Outcome * stri
                 let why =
                     match r.IRResult, r.CompileResult with
                     | Error e, _ -> firstLineOf e
-                    | Ok _, Error e when not (isSkipError e) ->
+                    | Ok _, Error e when not (Blade.Tests.Runner.isSkipNote e) ->
                         e.Split([| '\r'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries)
                         |> Array.tryFind (fun l -> l.Contains "error")
                         |> Option.map firstLineOf

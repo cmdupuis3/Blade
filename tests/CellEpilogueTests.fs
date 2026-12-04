@@ -31,7 +31,7 @@ open Blade
 open Blade.Lowering
 open Blade.Tests.TestHarness
 
-let private pinEnv (name: string) (value: string) =
+let private pinEnv (name: string) (value: string | null) =
     let prior = Environment.GetEnvironmentVariable(name)
     Environment.SetEnvironmentVariable(name, value)
     { new IDisposable with
@@ -140,7 +140,7 @@ let private programs = [ saxpySq; saxpyPlain; stencil; recur ]
 /// unset), threads emitted, repro, bitwise, the ACTUAL Path B team the
 /// threaded saxpy forms must observe (None = no team asserted).
 type private Regime = {
-    RName: string; Contract: string; Threads: string; Limit: string
+    RName: string; Contract: string; Threads: string; Limit: string | null
     ThreadsOn: bool; Repro: bool; Bitwise: bool; Team: int option }
 
 let private regimes =
@@ -177,7 +177,7 @@ let private injectProbe (p: Program) (cpp0: string) : string option =
             let defAt = cpp.IndexOf("{\n", fAt)
             let m = System.Text.RegularExpressions.Regex.Match(cpp.Substring(defAt), @"Array<double, 2> (__v\d+) = \{ allocate")
             if not m.Success then None else
-            let buf = m.Groups.[1].Value
+            let buf = m.Groups[1].Value
             let freeLine = $"    deallocate<typename promote<double, 2>::type, nullptr>({buf}.data, {buf}.extents);"
             let freeAt = cpp.IndexOf(freeLine, defAt)
             if freeAt < 0 then None else
@@ -209,7 +209,7 @@ let private runProc (exe: string) (timeoutMs: int) =
     psi.RedirectStandardError <- true
     psi.UseShellExecute <- false
     psi.CreateNoWindow <- true
-    use proc = Process.Start(psi)
+    use proc = Blade.Nullness.startProcess psi
     let o = Blade.Runtime.readToEndOffPool proc.StandardOutput
     let e = Blade.Runtime.readToEndOffPool proc.StandardError
     if proc.WaitForExit(timeoutMs) then Ok (proc.ExitCode, o.Result, e.Result)
@@ -225,6 +225,30 @@ let private valueLines (out: string) =
     out.Replace("\r\n", "\n").Split('\n')
     |> Array.filter (fun l -> l.Contains " = " && not (l.StartsWith "RAW ") && not (l.Contains "completed in"))
     |> List.ofArray
+
+/// Why a build-and-run step of this block stopped (K17): its detail, and whether the block SKIPS on it. A
+/// build failure's skip is decided by its TYPE at the Build boundary (`buildStop`), never by its text; every
+/// other stop (a lowering error, a refusal, a run that failed) is not a skip.
+type private Stop = { Skip: bool; Text: string }
+
+let private halt (text: string) : Stop = { Skip = false; Text = text }
+
+/// A build failure as a Stop: `skipOn` is the block's rule for that build, the text is its sentence under
+/// `prefix`, cut at `cut` characters when `cut` > 0 (as the block printed it before).
+let private buildStop (skipOn: Build.BuildFailure -> bool) (prefix: string) (cut: int) (f: Build.BuildFailure) : Stop =
+    let t = Build.BuildFailure.text f
+    { Skip = skipOn f; Text = prefix + (if cut > 0 && t.Length > cut then t.Substring(0, cut) else t) }
+
+/// The skip rules the block applied by text before K17, by producer:
+///   a plain build: the build was not attempted (Skipped: no g++ / clang, a memcheck-unsupported program);
+let private plainSkip (f: Build.BuildFailure) = Build.BuildFailure.isSkip f
+///   a memcheck build of the release fixtures ("Skipped" or "sanitize" in its text): that, or the SANITIZER
+///   toolchain rejecting the build (BuildFailure.sanitizerUnavailable: the tool's own output names the
+///   sanitizer). Any other compile failure of a memcheck build is a rejection of the generated code and FAILS;
+let private memcheckRunSkip (f: Build.BuildFailure) = Build.BuildFailure.isSkip f || Build.BuildFailure.sanitizerUnavailable f
+///   a memcheck build of the G54 fixtures ("Skipped", "sanitize" or "vcvars"): that, or the memcheck
+///   toolchain missing (the ToolMissing sentences that name vcvars64).
+let private memcheckBuildSkip (f: Build.BuildFailure) = Build.BuildFailure.isSkipOrToolMissing f || Build.BuildFailure.sanitizerUnavailable f
 
 let runCellEpilogueTests () : BlockResult =
     let blockName = "Cell Epilogue"
@@ -266,18 +290,18 @@ let runCellEpilogueTests () : BlockResult =
                 CodeGen.takeUnhandledIRNodeDiagnostics () |> ignore
                 Ok cpp
         with ex -> Error ("codegen raised: " + ex.Message)
-    let buildRunLim (stem: string) (cpp: string) (threads: string) (limit: string) : Result<string, string> =
+    let buildRunLim (stem: string) (cpp: string) (threads: string) (limit: string | null) : Result<string, Stop> =
         let file = Path.Combine(work, stem + ".cpp")
         File.WriteAllText(file, cpp)
         match Build.compileCpp file work with
-        | Error e -> Error ("compile: " + (if e.Length > 400 then e.Substring(0, 400) else e))
+        | Error e -> Error (buildStop plainSkip "compile: " 400 e)
         | Ok exe ->
             use _t = pinEnv "OMP_NUM_THREADS" threads
             use _l = pinEnv "OMP_THREAD_LIMIT" limit
             use _d = pinEnv "OMP_DYNAMIC" "FALSE"
             match runProc exe 120000 with
-            | Error e -> Error e
-            | Ok (code, out, err) when code <> 0 -> Error ($"exit {code}: {err.Trim()}")
+            | Error e -> Error (halt e)
+            | Ok (code, _, err) when code <> 0 -> Error (halt $"exit {code}: {err.Trim()}")
             | Ok (_, out, _) -> Ok out
     let buildRun (stem: string) (cpp: string) (threads: string) = buildRunLim stem cpp threads null
     let mutable stemN = 0
@@ -289,7 +313,7 @@ let runCellEpilogueTests () : BlockResult =
             use _c = pinEnv "BLADE_FP_CONTRACT" contract
             use _r = pinEnv "BLADE_FP_REPRO" (if repro then "1" else null)
             use _o = pinEnv "BLADE_OMP_THREADS" (if threadsOn then null else "1")
-            let emitWith (gate: string) =
+            let emitWith (gate: string | null) =
                 use _g = pinEnv "BLADE_CELL_EPILOGUE" gate
                 stemN <- stemN + 1
                 let stem = $"cep_{p.Name}_{stemN}"
@@ -318,9 +342,9 @@ let runCellEpilogueTests () : BlockResult =
             | None, _ | _, None -> fail name "could not place the raw-bit probe in main"
             | Some pNew, Some pOld ->
             match buildRunLim sNew pNew threads rg.Limit, buildRunLim sOld pOld threads rg.Limit with
-            | Error e, _ | _, Error e when e.StartsWith "compile: Skipped" -> skip name e
-            | Error e, _ -> fail name ("NEW: " + e)
-            | _, Error e -> fail name ("CTRL: " + e)
+            | Error e, _ | _, Error e when e.Skip -> skip name e.Text
+            | Error e, _ -> fail name ("NEW: " + e.Text)
+            | _, Error e -> fail name ("CTRL: " + e.Text)
             | Ok oNew, Ok oOld ->
                 let rNew, rOld = rawLines oNew, rawLines oOld
                 let expected = p.Scalars.Length + p.Pools.Length + (if p.LocalPool.IsSome then 1 else 0) + 1
@@ -356,7 +380,7 @@ let runCellEpilogueTests () : BlockResult =
       | None -> skip "llvm lane parity" "no clang (BLADE_LLVM_CLANG)"
       | Some _ ->
       for p in programs do
-        for gate in [ null; "0" ] do
+        for gate in ([ null; "0" ]: (string | null) list) do
             let gname = if isNull gate then "on" else "off"
             let name = $"{p.Name} llvm == cpp (REPRO, contract=off, serial, gate {gname})"
             use _c = pinEnv "BLADE_FP_CONTRACT" "off"
@@ -376,14 +400,14 @@ let runCellEpilogueTests () : BlockResult =
             let llFile = Path.Combine(work, stem + ".ll")
             File.WriteAllText(llFile, ll)
             match Build.compileLlvmProgram llFile work with
-            | Error e when Blade.Build.isSkipError e -> skip name e
-            | Error e -> fail name ("llvm compile: " + (if e.Length > 300 then e.Substring(0, 300) else e))
+            | Error e when plainSkip e -> skip name (Build.BuildFailure.text e)
+            | Error e -> fail name (buildStop plainSkip "llvm compile: " 300 e).Text
             | Ok llExe ->
             match emitCpp p (stem + "_cpp") with
             | Error e -> fail name e
             | Ok cpp ->
             match buildRun (stem + "_cpp") cpp "1" with
-            | Error e -> fail name ("C++: " + e)
+            | Error e -> fail name ("C++: " + e.Text)
             | Ok cOut ->
             use _t = pinEnv "OMP_NUM_THREADS" "1"
             match runProc llExe 120000 with
@@ -409,29 +433,29 @@ let runCellEpilogueTests () : BlockResult =
         use _c = pinEnv "BLADE_FP_CONTRACT" null
         use _r = pinEnv "BLADE_FP_REPRO" null
         use _o = pinEnv "BLADE_OMP_THREADS" "1"
-        let runWith (gate: string) =
+        let runWith (gate: string | null) =
             use _g = pinEnv "BLADE_CELL_EPILOGUE" gate
             stemN <- stemN + 1
             let stem = $"cep_lic_{p.Name}_{stemN}"
             match lower p.Source with
-            | Error e -> Error ("lower: " + e)
+            | Error e -> Error (halt ("lower: " + e))
             | Ok ir ->
             match (try EmitLlvm.tryEmitProgramNamed stem ir with ex -> Error ("raised: " + ex.Message)) with
-            | Error why -> Error ($"the llvm lane refused a pinned supported program: {why}")
+            | Error why -> Error (halt $"the llvm lane refused a pinned supported program: {why}")
             | Ok ll ->
             let llFile = Path.Combine(work, stem + ".ll")
             File.WriteAllText(llFile, ll)
             match Build.compileLlvmProgram llFile work with
-            | Error e -> Error ("llvm compile: " + (if e.Length > 300 then e.Substring(0, 300) else e))
+            | Error e -> Error (buildStop plainSkip "llvm compile: " 300 e)
             | Ok exe ->
             use _t = pinEnv "OMP_NUM_THREADS" "1"
             match runProc exe 120000 with
             | Ok (0, out, _) -> Ok (ll, out)
-            | Ok (code, _, err) -> Error ($"llvm exit {code}: {err.Trim()}")
-            | Error e -> Error e
+            | Ok (code, _, err) -> Error (halt $"llvm exit {code}: {err.Trim()}")
+            | Error e -> Error (halt e)
         match runWith null, runWith "0" with
-        | Error e, _ | _, Error e when e.StartsWith "llvm compile: Skipped" -> skip name e
-        | Error e, _ | _, Error e -> fail name e
+        | Error e, _ | _, Error e when e.Skip -> skip name e.Text
+        | Error e, _ | _, Error e -> fail name e.Text
         | Ok (llOn, oOn), Ok (llOff, oOff) ->
             let loops (s: string) = s.Replace("\r\n", "\n").Split('\n') |> Array.filter (fun l -> l.StartsWith "loop.cond") |> Array.length
             let vals (o: string) =
@@ -454,7 +478,7 @@ let runCellEpilogueTests () : BlockResult =
         let name = $"{p.Name} llvm arm fires (REPRO, serial: gate on != gate off)"
         use _r = pinEnv "BLADE_FP_REPRO" "1"
         use _o = pinEnv "BLADE_OMP_THREADS" "1"
-        let llWith (gate: string) =
+        let llWith (gate: string | null) =
             use _g = pinEnv "BLADE_CELL_EPILOGUE" gate
             match lower p.Source with
             | Error e -> Error e
@@ -542,7 +566,7 @@ let runCellEpilogueTests () : BlockResult =
         use _c = pinEnv "BLADE_FP_CONTRACT" contract
         use _r = pinEnv "BLADE_FP_REPRO" (if repro then "1" else null)
         use _o = pinEnv "BLADE_OMP_THREADS" "1"
-        let emitWith (gate: string) =
+        let emitWith (gate: string | null) =
             use _g = pinEnv "BLADE_EPILOGUE_LEGS" (if isNull gate then "1" else gate)
             stemN <- stemN + 1
             let stem = $"epl_{p.Name}_{stemN}"
@@ -558,9 +582,9 @@ let runCellEpilogueTests () : BlockResult =
         | None, _ | _, None -> fail name "could not place the raw-bit probe in main"
         | Some pNew, Some pOld ->
         match buildRun sNew pNew "1", buildRun sOld pOld "1" with
-        | Error e, _ | _, Error e when e.StartsWith "compile: Skipped" -> skip name e
-        | Error e, _ -> fail name ("NEW: " + e)
-        | _, Error e -> fail name ("CTRL: " + e)
+        | Error e, _ | _, Error e when e.Skip -> skip name e.Text
+        | Error e, _ -> fail name ("NEW: " + e.Text)
+        | _, Error e -> fail name ("CTRL: " + e.Text)
         | Ok oNew, Ok oOld ->
             let rNew, rOld = rawLines oNew, rawLines oOld
             if rNew.Length <> p.Scalars.Length + 1 || rOld.Length <> rNew.Length then
@@ -586,20 +610,20 @@ let runCellEpilogueTests () : BlockResult =
         use _c = pinEnv "BLADE_FP_CONTRACT" "off"
         use _r = pinEnv "BLADE_FP_REPRO" "1"
         use _o = pinEnv "BLADE_OMP_THREADS" "1"
-        let runWith (gate: string) =
+        let runWith (gate: string | null) =
             use _g = pinEnv "BLADE_EPILOGUE_LEGS" (if isNull gate then "1" else gate)
             stemN <- stemN + 1
             let stem = $"epl_ll_{p.Name}_{stemN}"
             match lower p.Source with
-            | Error e -> Error ("lower: " + e)
+            | Error e -> Error (halt ("lower: " + e))
             | Ok ir ->
             match (try EmitLlvm.tryEmitProgramNamed stem ir with ex -> Error ("raised: " + ex.Message)) with
-            | Error why -> Error ($"the llvm lane refused a pinned supported program: {why}")
+            | Error why -> Error (halt $"the llvm lane refused a pinned supported program: {why}")
             | Ok ll ->
             let llFile = Path.Combine(work, stem + ".ll")
             File.WriteAllText(llFile, ll)
             match Build.compileLlvmProgram llFile work with
-            | Error e -> Error ("llvm compile: " + (if e.Length > 300 then e.Substring(0, 300) else e))
+            | Error e -> Error (buildStop plainSkip "llvm compile: " 300 e)
             | Ok exe ->
             use _t = pinEnv "OMP_NUM_THREADS" "1"
             // RAW BITS (W2-3's instrument): every printed Float64 carries its
@@ -607,11 +631,11 @@ let runCellEpilogueTests () : BlockResult =
             use _b = pinEnv "BLADE_PRINT_BITS" "1"
             match runProc exe 120000 with
             | Ok (0, out, _) -> Ok (ll, out)
-            | Ok (code, _, err) -> Error ($"llvm exit {code}: {err.Trim()}")
-            | Error e -> Error e
+            | Ok (code, _, err) -> Error (halt $"llvm exit {code}: {err.Trim()}")
+            | Error e -> Error (halt e)
         match runWith null, runWith "0" with
-        | Error e, _ | _, Error e when e.StartsWith "llvm compile: Skipped" -> skip name e
-        | Error e, _ | _, Error e -> fail name e
+        | Error e, _ | _, Error e when e.Skip -> skip name e.Text
+        | Error e, _ | _, Error e -> fail name e.Text
         | Ok (llOn, oOn), Ok (llOff, oOff) ->
             let loops (s: string) = s.Replace("\r\n", "\n").Split('\n') |> Array.filter (fun l -> l.StartsWith "loop.cond") |> Array.length
             let a, b = valueLines oOn, valueLines oOff
@@ -647,38 +671,38 @@ let runCellEpilogueTests () : BlockResult =
         let src = File.ReadAllText path
         let src = src.Substring(src.IndexOf '\n' + 1)
         use _o = pinEnv "BLADE_OMP_THREADS" "1"
-        let runWith (gate: string) : Result<int * string, string> =
+        let runWith (gate: string | null) : Result<int * string, Stop> =
             use _g = pinEnv "BLADE_EPILOGUE_LEGS" (if isNull gate then "1" else gate)
             stemN <- stemN + 1
             let stem = $"epl_fault_{lane}_{stemN}"
             match lower src with
-            | Error e -> Error ("lower: " + e)
+            | Error e -> Error (halt ("lower: " + e))
             | Ok ir ->
             let exeR =
                 if lane = "cpp" then
                     match (try Ok (fst (CodeGen.genSelfContainedProgramFromIR ir stem)) with ex -> Error ex.Message) with
-                    | Error e -> Error e
+                    | Error e -> Error (halt e)
                     | Ok cpp ->
                         let file = Path.Combine(work, stem + ".cpp")
                         File.WriteAllText(file, cpp)
-                        Build.compileCpp file work
+                        Build.compileCpp file work |> Result.mapError (buildStop plainSkip "" 0)
                 else
                     match (try EmitLlvm.tryEmitProgramNamed stem ir with ex -> Error ("raised: " + ex.Message)) with
-                    | Error why -> Error ("the llvm lane refused: " + why)
+                    | Error why -> Error (halt ("the llvm lane refused: " + why))
                     | Ok ll ->
                         let llFile = Path.Combine(work, stem + ".ll")
                         File.WriteAllText(llFile, ll)
-                        Build.compileLlvmProgram llFile work
+                        Build.compileLlvmProgram llFile work |> Result.mapError (buildStop plainSkip "" 0)
             match exeR with
             | Error e -> Error e
             | Ok exe ->
                 use _t = pinEnv "OMP_NUM_THREADS" "1"
                 match runProc exe 120000 with
                 | Ok (code, out, err) -> Ok (code, (out + "\n" + err).Replace("\r\n", "\n").Trim())
-                | Error e -> Error e
+                | Error e -> Error (halt e)
         match runWith null, runWith "0" with
-        | Error e, _ | _, Error e when e.Contains "Skipped" -> skip name e
-        | Error e, _ | _, Error e -> fail name e
+        | Error e, _ | _, Error e when e.Skip -> skip name e.Text
+        | Error e, _ | _, Error e -> fail name e.Text
         | Ok (cOn, tOn), Ok (cOff, tOff) ->
             let frameOk = match frame with Some f -> tOn.Contains f | None -> true
             if cOn <> 0 && cOn = cOff && tOn = tOff && tOn.Contains "BL8013" && frameOk then
@@ -720,31 +744,31 @@ let runCellEpilogueTests () : BlockResult =
         // round-4 merge.
         let lifetimeFixture = rel.Contains "_lifetime_"
         use _pr = pinEnv "BLADE_POOL_REUSE" (if rel.Contains "035_input_legs" || lifetimeFixture then null else "off")
-        let runWith (gate: string) (memcheck: bool) : Result<int * string, string> =
+        let runWith (gate: string | null) (memcheck: bool) : Result<int * string, Stop> =
             use _g = pinEnv "BLADE_EPILOGUE_LEGS" (if isNull gate then "1" else gate)
             use _m = pinEnv "BLADE_MEMCHECK" (if memcheck then "1" else null)
             stemN <- stemN + 1
             let stem = $"epl_rel_{stemN}"
             match emitCpp { saxpySq with Name = stem; Source = src } stem with
-            | Error e -> Error e
+            | Error e -> Error (halt e)
             | Ok cpp ->
             let file = Path.Combine(work, stem + ".cpp")
             File.WriteAllText(file, cpp)
             match Build.compileCpp file work with
-            | Error e -> Error ("compile: " + (if e.Length > 300 then e.Substring(0, 300) else e))
+            | Error e -> Error (buildStop (if memcheck then memcheckRunSkip else plainSkip) "compile: " 300 e)
             | Ok exe ->
                 use _t = pinEnv "OMP_NUM_THREADS" "1"
                 match runProc exe 120000 with
                 | Ok (code, out, err) -> Ok (code, (out + "\n" + err).Replace("\r\n", "\n"))
-                | Error e -> Error e
+                | Error e -> Error (halt e)
         let census (t: string) =
             t.Split('\n') |> Array.tryFind (fun l -> l.Contains "BLADE-MEMCHECK:")
             |> Option.map (fun l ->
-                let num (k: string) = let m = Text.RegularExpressions.Regex.Match(l, k + @"=(\d+)") in if m.Success then int64 m.Groups.[1].Value else -1L
+                let num (k: string) = let m = Text.RegularExpressions.Regex.Match(l, k + @"=(\d+)") in if m.Success then int64 (m.Groups[1].Value) else -1L
                 (num "allocs", num "frees", num "outstanding_bytes"))
         match runWith null true, runWith "0" true, runWith null false, runWith "0" false with
-        | Error e, _, _, _ | _, Error e, _, _ when e.Contains "Skipped" || e.Contains "sanitize" -> skip name e
-        | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ | _, _, _, Error e -> fail name e
+        | Error e, _, _, _ | _, Error e, _, _ when e.Skip -> skip name e.Text
+        | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ | _, _, _, Error e -> fail name e.Text
         | Ok (aOn, tOn), Ok (aOff, tOff), Ok (nOn, vOn), Ok (nOff, vOff) ->
             let asanClean (t: string) = not (t.Contains "ERROR: AddressSanitizer") && not (t.Contains "double-free") && not (t.Contains "heap-use-after-free")
             let values (t: string) = t.Split('\n') |> Array.filter (fun l -> l.Contains " = " && not (l.Contains "completed in")) |> List.ofArray
@@ -799,22 +823,22 @@ let runCellEpilogueTests () : BlockResult =
          corpusFile rel |> Option.map (fun path ->
              let src = File.ReadAllText path
              src.Substring(src.IndexOf '\n' + 1))
-     let build (src: string) (memcheck: bool) : Result<string * string, string> =
+     let build (src: string) (memcheck: bool) : Result<string * string, Stop> =
          use _m = pinEnv "BLADE_MEMCHECK" (if memcheck then "1" else null)
          stemN <- stemN + 1
          let stem = $"g54_free_{stemN}"
          match emitCpp { saxpySq with Name = stem; Source = src } stem with
-         | Error e -> Error e
+         | Error e -> Error (halt e)
          | Ok cpp ->
          let file = Path.Combine(work, stem + ".cpp")
          File.WriteAllText(file, cpp)
          match Build.compileCpp file work with
-         | Error e -> Error ("compile: " + (if e.Length > 300 then e.Substring(0, 300) else e))
+         | Error e -> Error (buildStop (if memcheck then memcheckBuildSkip else plainSkip) "compile: " 300 e)
          | Ok exe ->
              match runProc exe 120000 with
              | Ok (code, out, err) when code = 0 -> Ok (cpp.Replace("\r\n", "\n"), (out + "\n" + err).Replace("\r\n", "\n"))
-             | Ok (code, out, err) -> Error ($"exit {code}: {out} {err}")
-             | Error e -> Error e
+             | Ok (code, out, err) -> Error (halt $"exit {code}: {out} {err}")
+             | Error e -> Error (halt e)
      // the DEFINITION (`<ret> name(...) {`), not the forward declaration
      let defBody (cpp: string) (fname: string) =
          let dm = Text.RegularExpressions.Regex.Match(cpp, "\n[^\n;]* " + fname + @"\([^;{]*\) \{\n")
@@ -825,14 +849,14 @@ let runCellEpilogueTests () : BlockResult =
          t.Split('\n') |> Array.tryFind (fun l -> l.Contains "BLADE-MEMCHECK:")
      let num (l: string) (k: string) =
          let m = Text.RegularExpressions.Regex.Match(l, k + @"=(\d+)")
-         if m.Success then int64 m.Groups.[1].Value else -1L
+         if m.Success then int64 (m.Groups[1].Value) else -1L
      // ---- memfree/027 ----
      (let name = "memfree/027 (G54): fold-captured function local freed at scope exit; C++ frees, LLVM frees + order, ASan census"
       match srcOf "memfree/027_fold_captured_function_local_freed.blade" with
       | None -> fail name "corpus file not found"
       | Some src ->
       match build src false with
-      | Error e -> fail name e
+      | Error e -> fail name e.Text
       | Ok (cpp, plain) ->
       let valuesOk (t: string) = t.Contains "k2 = 57155.0" && t.Contains "total = 2834895.0"
       match defBody cpp "kernel" with
@@ -859,10 +883,10 @@ let runCellEpilogueTests () : BlockResult =
           let fb = ll.Substring(fm.Index, fEnd - fm.Index)
           let slots =
               Text.RegularExpressions.Regex.Matches(fb, @"(%r\d+) = call ptr @blade_alloc_cells\([^\n]*\n\s*store ptr \1, ptr (%r\d+)")
-              |> Seq.map (fun m -> m.Groups.[2].Value) |> List.ofSeq
+              |> Seq.map (fun m -> m.Groups[2].Value) |> List.ofSeq
           let freed =
               Text.RegularExpressions.Regex.Matches(fb, @"(%r\d+) = load ptr, ptr (%r\d+)\n\s*call void @blade_free\(ptr \1\)")
-              |> Seq.map (fun m -> m.Groups.[2].Value) |> List.ofSeq
+              |> Seq.map (fun m -> m.Groups[2].Value) |> List.ofSeq
           let retAt = fb.LastIndexOf "\n  ret double"
           let lastFree = fb.LastIndexOf "call void @blade_free"
           if slots.Length <> 2 then Error ($"LLVM kernel allocates {slots.Length} pools (want 2): {slots}")
@@ -873,8 +897,8 @@ let runCellEpilogueTests () : BlockResult =
       | Error e -> fail name e
       | Ok llvmNote ->
       match build src true with
-      | Error e when e.Contains "Skipped" || e.Contains "sanitize" || e.Contains "vcvars" -> skip name e
-      | Error e -> fail name e
+      | Error e when e.Skip -> skip name e.Text
+      | Error e -> fail name e.Text
       | Ok (_, t) ->
           match census t with
           | None -> fail name ($"no BLADE-MEMCHECK census line: {t}")
@@ -891,7 +915,7 @@ let runCellEpilogueTests () : BlockResult =
       | None -> fail name "corpus file not found"
       | Some src ->
       match build src false with
-      | Error e -> fail name e
+      | Error e -> fail name e.Text
       | Ok (cpp, plain) ->
       let want = [ "v1 = 60.0"; "v2 = 31.0"; "v3 = 38.0"; "v4 = 100.0" ]
       let freesIn =
@@ -902,8 +926,8 @@ let runCellEpilogueTests () : BlockResult =
       | None ->
       if want |> List.exists (fun w -> not (plain.Contains w)) then fail name ($"values: {plain}") else
       match build src true with
-      | Error e when e.Contains "Skipped" || e.Contains "sanitize" || e.Contains "vcvars" -> skip name e
-      | Error e -> fail name e
+      | Error e when e.Skip -> skip name e.Text
+      | Error e -> fail name e.Text
       | Ok (_, t) ->
           if t.Contains "ERROR: AddressSanitizer" then fail name ($"ASan reported: {t}")
           elif want |> List.exists (fun w -> not (t.Contains w)) then fail name ($"ASan build values: {t}")
@@ -954,7 +978,7 @@ let runCellEpilogueTests () : BlockResult =
          | None -> fail name "corpus file not found"
          | Some src ->
          match build src false with
-         | Error e -> fail name e
+         | Error e -> fail name e.Text
          | Ok (cpp, plain) ->
          match defBody cpp fname with
          | None -> fail name ($"no `{fname}(...)` definition in the emission")
@@ -966,8 +990,8 @@ let runCellEpilogueTests () : BlockResult =
          elif want |> List.exists (fun w -> not (plain.Contains w)) then fail name ($"values: {plain}")
          else
          match build src true with
-         | Error e when e.Contains "Skipped" || e.Contains "sanitize" || e.Contains "vcvars" -> skip name e
-         | Error e -> fail name e
+         | Error e when e.Skip -> skip name e.Text
+         | Error e -> fail name e.Text
          | Ok (_, t) ->
              if t.Contains "ERROR: AddressSanitizer" then fail name ($"ASan reported: {t}")
              elif want |> List.exists (fun w -> not (t.Contains w)) then fail name ($"ASan build values: {t}")
@@ -991,25 +1015,25 @@ let runCellEpilogueTests () : BlockResult =
      let outstanding (tag: string) (src: string) =
          use _m = pinEnv "BLADE_MEMCHECK" "1"
          match emitCpp { saxpySq with Name = tag; Source = src } tag with
-         | Error e -> Error e
+         | Error e -> Error (halt e)
          | Ok cpp ->
          let file = Path.Combine(work, tag + ".cpp")
          File.WriteAllText(file, cpp)
          match Build.compileCpp file work with
-         | Error e -> Error ("compile: " + e)
+         | Error e -> Error (buildStop memcheckBuildSkip "compile: " 0 e)
          | Ok exe ->
          match runProc exe 120000 with
          | Ok (0, out, err) ->
              let t = out + "\n" + err
              let m = Text.RegularExpressions.Regex.Match(t, @"outstanding_bytes=(\d+) outstanding_blocks=(\d+)")
-             if t.Contains "ERROR: AddressSanitizer" then Error ("ASan: " + t)
-             elif m.Success then Ok ((int64 m.Groups.[1].Value, int64 m.Groups.[2].Value), t) else Error ("no census: " + t)
-         | Ok (code, out, err) -> Error ($"exit {code}: {out} {err}")
-         | Error e -> Error e
+             if t.Contains "ERROR: AddressSanitizer" then Error (halt ("ASan: " + t))
+             elif m.Success then Ok ((int64 (m.Groups[1].Value), int64 (m.Groups[2].Value)), t) else Error (halt ("no census: " + t))
+         | Ok (code, out, err) -> Error (halt $"exit {code}: {out} {err}")
+         | Error e -> Error (halt e)
      let stem = rel.Substring(rel.IndexOf('/') + 1, 3)
      match outstanding $"g54_{stem}_40" src40, outstanding $"g54_{stem}_4" src4 with
-     | Error e, _ | _, Error e when e.Contains "Skipped" || e.Contains "sanitize" || e.Contains "vcvars" -> skip name e
-     | Error e, _ | _, Error e -> fail name e
+     | Error e, _ | _, Error e when e.Skip -> skip name e.Text
+     | Error e, _ | _, Error e -> fail name e.Text
      | Ok ((o40, b40), t40), Ok ((o4, b4), _) ->
          if b40 <> b4 || o40 - o4 <> 288L then fail name ($"outstanding {o40} bytes / {b40} blocks after 40 steps vs {o4} / {b4} after 4 (want equal blocks, +288 bytes): a per-call pool survives")
          elif not (t40.Contains wantTotal) then fail name ($"values: {t40}")
@@ -1083,7 +1107,7 @@ let runCellEpilogueTests () : BlockResult =
              match Build.compileCpp file work with
              | Error e ->
                  let first =
-                     e.Replace("\r\n", "\n").Split('\n')
+                     (Build.BuildFailure.text e).Replace("\r\n", "\n").Split('\n')
                      |> Array.tryFind (fun l -> l.Contains "was not declared")
                      |> Option.map (fun l -> l.Substring(l.IndexOf "error:"))
                  Ok (true, [ "C++ COMPILE REFUSED: " + defaultArg first "(other)" ])
@@ -1098,7 +1122,7 @@ let runCellEpilogueTests () : BlockResult =
                  let llFile = Path.Combine(work, stem + "_l.ll")
                  File.WriteAllText(llFile, ll)
                  match Build.compileLlvmProgram llFile work with
-                 | Error e -> Error ("llvm compile: " + e)
+                 | Error e -> Error ("llvm compile: " + Build.BuildFailure.text e)
                  | Ok exe -> run exe
          let interp =
              match lowerIt () with

@@ -40,8 +40,12 @@ let private parseFile (path: string) : Map<string, string> =
             else
                 doc.RootElement.EnumerateObject()
                 |> Seq.choose (fun p ->
-                    if p.Value.ValueKind = JsonValueKind.String
-                    then Some (p.Name, p.Value.GetString())
+                    // GetString THROWS on a non-string element, so it stays inside the kind test (a match on
+                    // GetString first would empty the whole map through the catch-all below).
+                    if p.Value.ValueKind = JsonValueKind.String then
+                        match p.Value.GetString() with
+                        | null -> None   // a String element's text is never null
+                        | s -> Some (p.Name, s)
                     else None)
                 |> Map.ofSeq
     with _ -> Map.empty
@@ -163,11 +167,13 @@ let joinThreadsEnabled () : bool =
 /// `Blade.CodeGenState.ompThreadEmissionEnabled` re-exports it (its doc
 /// comment states the policy). Per call, never cached.
 let ompThreadEmissionEnabled () : bool =
-    match Knobs.switch Knobs.ompThreads with
+    // ONE read: the switch and the count test see the same value (a second read could find it unset).
+    let raw = Knobs.raw Knobs.ompThreads
+    match Knobs.Parse.switch raw with
     | Knobs.Parse.Off -> false
     | Knobs.Parse.On ->
-        // `1` reads as On in the shared grammar; here it is the count 1.
-        (Knobs.raw Knobs.ompThreads).Trim() <> "1"
+        // `1` reads as On in the shared grammar; here it is the count 1. (On means set: never null here.)
+        (match raw with null -> true | v -> v.Trim() <> "1")
     | _ -> true
 
 /// BLADE_POOL_RETAIN -- the RUNTIME allocator's retention policy (round-3 A4,
@@ -323,10 +329,14 @@ let describePoolRetention (lane: PoolLane) (p: PoolRetention) : string =
 
 /// Coverage mode is shared by admission and rendering. A retained inline
 /// must not be admitted when the instrumentation renderer owns its nest.
-let private ompCoverageMode = System.Threading.AsyncLocal<bool ref>()
+let private ompCoverageMode = System.Threading.AsyncLocal<bool ref | null>()
 let ompCoverageModeCell () =
-    if isNull (box ompCoverageMode.Value) then ompCoverageMode.Value <- ref false
-    ompCoverageMode.Value
+    match ompCoverageMode.Value with
+    | null ->
+        let fresh = ref false
+        ompCoverageMode.Value <- fresh
+        fresh
+    | v -> v
 let setOmpCoverageMode on = ompCoverageMode.Value <- ref on
 
 let private poolRetentionWarned = System.Collections.Concurrent.ConcurrentDictionary<string, bool>()

@@ -27,11 +27,11 @@ open Blade.Zonk
 /// (defined near typeCheck below); lives at the file head because its writer
 /// (buildApplyInfo) precedes typeCheck in the compilation order.
 module PinSuggestions =
-    let internal slot = new System.Threading.AsyncLocal<(string * Span) list>()
+    let internal slot = new System.Threading.AsyncLocal<(string * Span) list | null>()
     let reset () = slot.Value <- []
-    let add (msg: string) (span: Span) = slot.Value <- (msg, span) :: slot.Value
+    let add (msg: string) (span: Span) = slot.Value <- (msg, span) :: (match slot.Value with null -> [] | v -> v)
     let get () : (string * Span) list =
-        match box slot.Value with null -> [] | _ -> List.rev slot.Value
+        match slot.Value with null -> [] | v -> List.rev v
 
 /// The TOP-LEVEL WIDTH of a parameter's WRITTEN type annotation, in nodes of
 /// the pack's spine (docs/plan-tuples-vs-arg-packs.md 6c). `Tuple<k>` is the
@@ -118,9 +118,9 @@ module IdeDeductions =
         KDeclared: string list
         KRanks: (string * int) list
     }
-    let internal pairs = new System.Threading.AsyncLocal<(string * (string list * Blade.Deduce.Parity list)) list>()
-    let internal packs = new System.Threading.AsyncLocal<(string * (string * Blade.Deduce.Parity)) list>()
-    let internal kernels = new System.Threading.AsyncLocal<KernelInfo list>()
+    let internal pairs = new System.Threading.AsyncLocal<(string * (string list * Blade.Deduce.Parity list)) list | null>()
+    let internal packs = new System.Threading.AsyncLocal<(string * (string * Blade.Deduce.Parity)) list | null>()
+    let internal kernels = new System.Threading.AsyncLocal<KernelInfo list | null>()
     /// One declared symmetry claim and its verdict (see ClaimVerdicts below).
     type ClaimInfo = {
         CSpan: Span
@@ -132,25 +132,25 @@ module IdeDeductions =
         CVerdict: string
         CReason: string
     }
-    let internal claims = new System.Threading.AsyncLocal<ClaimInfo list>()
+    let internal claims = new System.Threading.AsyncLocal<ClaimInfo list | null>()
     let reset () =
         pairs.Value <- []
         packs.Value <- []
         kernels.Value <- []
         claims.Value <- []
     let addPairs (funcName: string) (paramNames: string list) (ps: Blade.Deduce.Parity list) =
-        pairs.Value <- (funcName, (paramNames, ps)) :: pairs.Value
+        pairs.Value <- (funcName, (paramNames, ps)) :: (match pairs.Value with null -> [] | v -> v)
     let addPack (funcName: string) (packParam: string) (p: Blade.Deduce.Parity) =
-        packs.Value <- (funcName, (packParam, p)) :: packs.Value
+        packs.Value <- (funcName, (packParam, p)) :: (match packs.Value with null -> [] | v -> v)
     let addKernel (info: KernelInfo) =
-        kernels.Value <- info :: kernels.Value
-    let internal read (slot: System.Threading.AsyncLocal<'a list>) =
-        match box slot.Value with null -> [] | _ -> List.rev slot.Value
+        kernels.Value <- info :: (match kernels.Value with null -> [] | v -> v)
+    let internal read (slot: System.Threading.AsyncLocal<'a list | null>) =
+        match slot.Value with null -> [] | v -> List.rev v
     let getPairs () = read pairs
     let getPacks () = read packs
     let getKernels () = read kernels
     let addClaim (info: ClaimInfo) =
-        claims.Value <- info :: (match box claims.Value with null -> [] | _ -> claims.Value)
+        claims.Value <- info :: (match claims.Value with null -> [] | v -> v)
     let getClaims () = read claims
 
 /// The VERDICT on each declared symmetry claim (`where comm(...)` /

@@ -3828,7 +3828,7 @@ let private elabDistMap (closed: bool) (ctx: Ctx) (span: Span) (dName: string)
                         arrLitE
                             [ for (a, tower) in List.indexed towers do
                                 for t in canonicalTuples dim k do
-                                    yield (if k <= sPer.[a] then atMean tower.[k - 1].[t] else fLit 0.0) ] ]
+                                    yield (if k <= sPer[a] then atMean (tower[k - 1][t]) else fLit 0.0) ] ]
                 (g0, dArgs)
         elabDistJet closed former ctx span dName dists (v dn :: qExpr :: g0 :: dArgs)
         |> Result.map (fun (nds, outInfo) -> (muDecls @ nds, outInfo))))))
@@ -3917,13 +3917,13 @@ let private elabFreeCumulants (ctx: Ctx) (span: Span) (binding: Binding) (args: 
 module Independence =
     open System.Threading
 
-    let private declaredStore = new AsyncLocal<Set<string * string>>()
-    let private licenseStore = new AsyncLocal<(string * string) list>()
-    let private sourcesStore = new AsyncLocal<Map<string, Set<string>>>()
+    let private declaredStore = new AsyncLocal<Set<string * string> | null>()
+    let private licenseStore = new AsyncLocal<(string * string) list | null>()
+    let private sourcesStore = new AsyncLocal<Map<string, Set<string>> | null>()
 
-    let private declared () = match box declaredStore.Value with null -> Set.empty | _ -> declaredStore.Value
-    let private licenses () = match box licenseStore.Value with null -> [] | _ -> licenseStore.Value
-    let private sources () = match box sourcesStore.Value with null -> Map.empty | _ -> sourcesStore.Value
+    let private declared () = match declaredStore.Value with null -> Set.empty | v -> v
+    let private licenses () = match licenseStore.Value with null -> [] | v -> v
+    let private sources () = match sourcesStore.Value with null -> Map.empty | v -> v
 
     let key (a: string) (b: string) = if a <= b then (a, b) else (b, a)
 
@@ -4022,8 +4022,8 @@ module Independence =
 module IdeDists =
     open System.Threading
 
-    let private store = new AsyncLocal<Map<string, int * string list>>()
-    let private dists () = match box store.Value with null -> Map.empty | _ -> store.Value
+    let private store = new AsyncLocal<Map<string, int * string list> | null>()
+    let private dists () = match store.Value with null -> Map.empty | v -> v
 
     /// Fresh compilation: expand() calls this once per program.
     let reset () = store.Value <- Map.empty

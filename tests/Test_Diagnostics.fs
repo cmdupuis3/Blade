@@ -86,7 +86,7 @@ let runDiagnosticsCoreTests () : BlockResult =
     // from Diagnostics.fs, so this is a real cross-check of phaseOfCode (and
     // of every code's placement) rather than a restatement of the source.
     let expectedPhase (code: string) : Phase option =
-        match code.[2] with
+        match code[2] with
         | '0' -> Some PhLex
         | '1' -> Some PhParse
         | '2' -> Some PhResolve
@@ -159,16 +159,16 @@ let runDiagnosticsCoreTests () : BlockResult =
         ($"got: {(Render.renderShort d3)}")
 
     // -- render: header, arrow line, snippet, underline -------------------
-    let sm = SourceMap.ofSources [ "a.blade", "let a: Int64 = 1\nlet b = zz + 1\nlet c: Int64 = 2" ]
+    let sm = SourceMap.ofSources [ ("a.blade", "let a: Int64 = 1\nlet b = zz + 1\nlet c: Int64 = 2") ]
     let d4 = mkError "BL2001" PhResolve (span (Some "a.blade") 2 9 2 11) "Unbound variable: zz"
     let rendered = Render.render false (Some sm) d4
     let lines = rendered.Split '\n'
     check "render: header line is error[CODE]: message"
-        (lines.[0] = "error[BL2001]: Unbound variable: zz")
-        ($"got: {lines.[0]}")
+        (lines[0] = "error[BL2001]: Unbound variable: zz")
+        ($"got: {lines[0]}")
     check "render: arrow line carries file:line:col"
-        (lines.[1].Trim() = "--> a.blade:2:9")
-        ($"got: {lines.[1]}")
+        (lines[1].Trim() = "--> a.blade:2:9")
+        ($"got: {lines[1]}")
     check "render: snippet shows the offending source line"
         (rendered.Contains "2 | let b = zz + 1")
         ($"got:\n{rendered}")
@@ -259,7 +259,7 @@ let runDiagnosticsCoreTests () : BlockResult =
         let sources =
             Directory.GetFiles root
             |> Array.filter (fun p ->
-                match (Path.GetExtension p).ToLowerInvariant() with
+                match (match Path.GetExtension p with null -> "" | e -> e.ToLowerInvariant()) with
                 | ".hpp" | ".h" | ".cpp" | ".cu" | ".cuh" -> true
                 | _ -> false)
             |> Array.sort
@@ -436,62 +436,48 @@ let runDiagnosticsCoreTests () : BlockResult =
          && key (box ()) = "()" && key (box (1, [ 2; 3 ])) = "(1, [2; 3])"
          && key (box (Some 2L)) = "Some(2)" && key (box [| "x" |]) = "[\"x\"]")
         (key (box (1, [ 2; 3 ])))
+    // FAIL CLOSED (K17, second half): a Map's pairs are keyed by their own
+    // text (a KeyValuePair's ToString printed the string "a, b" => "c" and
+    // "a" => "b, c" alike), a class keys through IStableKey (SrcLoc: its
+    // location), and any other object is an internal failure, never its
+    // ToString.
+    check "failure channel: StableKey.text keys a Map's pairs, bigints and an IStableKey class by their own text"
+        (key (box (Map.ofList [ ("a, b", "c") ])) <> key (box (Map.ofList [ ("a", "b, c") ]))
+         && key (box (Map.ofList [ ("x", 1) ])) = "[(\"x\" => 1)]"
+         && key (box (set [ 2; 1 ])) = "[1; 2]"
+         && key (box 12I) = "12I"
+         && key (box (Blade.IR.SrcLoc.Nowhere)) = "@\"<no location>\"")
+        (key (box (Map.ofList [ ("x", 1) ])))
+    let unknownKey =
+        Blade.StackGuard.abstainOnInternal
+            (fun () -> key (box (System.Collections.Generic.List<int>([ 1 ]))))
+            (fun d -> $"{d.Code}: {d.Message}")
+    check "failure channel: StableKey.text refuses an object it has no structural text for (internal, BL9001), never its ToString"
+        (unknownKey.StartsWith "BL9001: internal compiler error (stable key)") unknownKey
 
     // -- the failure-channel ratchet (K17) ----------------------------------------
     // A source scan of src: no bare `failwith` / `failwithf` / `invalidOp` /
     // `invalidArg` / `nullArg` and no percent-A format (an F# debugging print,
     // unstable and truncating) in code -- every failure goes through
     // Blade.Failure (internal / environment / unsupported) and every message or
-    // key through a project printer. The table below is what wave 2 of K17 still
-    // has to convert (the pipeline core), plus CliSelfTests' test-failure details
-    // and Grad's debug dump behind its knob. It is EXACT: a file whose count
-    // changes fails until its row is lowered (or removed), so it only shrinks.
+    // key through a project printer. The table below holds the two rows that
+    // stay, each for a stated reason: CliSelfTests' percent-A lines are test-failure
+    // details (the text reaches only a failing check's report, never a user, a
+    // message or a key), and Grad's is the BLADE_GRAD_DUMP debug dump (stderr,
+    // behind its knob: the structural view IS the purpose). It is EXACT: a file
+    // whose count changes fails until its row is lowered (or removed), so it only
+    // shrinks.
     let failureChannelAllowance : (string * int * int) list =
       [ "CliSelfTests.fs", 0, 73
-        "CodeGen.fs", 2, 0
-        "CodeGenBinding.fs", 6, 6
-        "CodeGenCuda.fs", 3, 1
-        "CodeGenExpr.fs", 3, 0
-        "CodeGenExprSupport.fs", 0, 2
-        "CodeGenFusion.fs", 0, 3
-        "CodeGenLoopNest.fs", 15, 1
-        "CodeGenPrivateSpool.fs", 1, 0
-        "CodeGenState.fs", 1, 1
-        "CodeGenTiles.fs", 0, 1
-        "EmitLlvm.fs", 3, 2
-        "Grad.fs", 0, 1
-        "GradFusion.fs", 0, 2
-        "Interp/ArrayOps.fs", 5, 3
-        "Interp/Core.fs", 1, 0
-        "Interp/Loops.fs", 3, 0
-        "Interp/Print.fs", 0, 1
-        "Interp/RandMirror.fs", 6, 0
-        "Interp/Run.fs", 3, 0
-        "IR.fs", 10, 3
-        "IRLoopStructure.fs", 2, 0
-        "IRMono.fs", 0, 2
-        "IRPrint.fs", 1, 2
-        "IRStorage.fs", 5, 0
-        "IRValidate.fs", 0, 1
-        "Lowering.fs", 1, 0
-        "OptimizeAssemblyDest.fs", 1, 0
-        "OptimizeEpilogueLegs.fs", 0, 1
-        "OptimizeRecompute.fs", 1, 0
-        "OptimizeSiblingFolds.fs", 0, 1
-        "OptimizeSiblingMaps.fs", 1, 0
-        "OptimizeTranspose.fs", 2, 0
-        "OrbitFold.fs", 1, 0
-        "StaticEval.fs", 0, 8
-        "TypeCheckInfer.fs", 4, 1
-        "TypeCheckInferRecArray.fs", 0, 1
-        "TypeCheckSupport.fs", 1, 2
-        "Zonk.fs", 2, 0 ]
+        "Grad.fs", 0, 1 ]
     let checkoutRoot =
         [ Directory.GetCurrentDirectory(); AppContext.BaseDirectory ]
         |> List.tryPick (fun start ->
-            let rec up (d: DirectoryInfo) =
-                if isNull d then None
-                elif File.Exists(Path.Combine(d.FullName, "src", "Failure.fs")) && File.Exists(Path.Combine(d.FullName, "Blade.fsproj")) then Some d.FullName
+            let rec up (d: DirectoryInfo | null) =
+                match d with
+                | null -> None
+                | d ->
+                if File.Exists(Path.Combine(d.FullName, "src", "Failure.fs")) && File.Exists(Path.Combine(d.FullName, "Blade.fsproj")) then Some d.FullName
                 else up d.Parent
             up (DirectoryInfo start))
     let mutable skipped = 0

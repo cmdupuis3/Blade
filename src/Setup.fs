@@ -142,7 +142,7 @@ let private toolsRoot (opts: SetupOptions) : string =
 
 /// The OpenBLAS git url + tag from deps.json. Setup reads the manifest so
 /// there is exactly one copy of the pin.
-let private openblasPin () : Result<string * string, string> =
+let private openblasPin () : Result<(string | null) * (string | null), string> =
     let path = Path.Combine(AppContext.BaseDirectory, "deps.json")
     try
         if not (File.Exists path) then Error $"deps.json not found beside the binary ({path})"
@@ -172,7 +172,7 @@ let private readToolchainFile (path: string) : Map<string, string> =
                 doc.RootElement.EnumerateObject()
                 |> Seq.choose (fun p ->
                     if p.Value.ValueKind = System.Text.Json.JsonValueKind.String
-                    then Some (p.Name, p.Value.GetString())
+                    then Some (p.Name, Blade.Nullness.jsonText p.Value)
                     else None)
                 |> Map.ofSeq
     with _ -> Map.empty
@@ -211,7 +211,7 @@ let private runLive (dir: string option) (exe: string) (args: string) : Result<u
         psi.UseShellExecute <- false
         match dir with Some d -> psi.WorkingDirectory <- d | None -> ()
         printfn "  > %s %s%s" exe args (match dir with Some d -> $"   (in {d})" | None -> "")
-        use proc = Process.Start(psi)
+        use proc = Blade.Nullness.startProcess psi
         proc.WaitForExit()
         if proc.ExitCode = 0 then Ok ()
         else Error $"{exe} exited with {proc.ExitCode}"
@@ -245,7 +245,7 @@ let private verifyAndPersist (updates: (string * string option) list) (persistKe
         Path.Combine(Path.GetTempPath(), $"blade_setup_candidate_{Process.GetCurrentProcess().Id}.json")
     writeMapTo candidatePath (applyUpdates (readToolchainFile realPath) updates)
     for (k, v) in updates do
-        Environment.SetEnvironmentVariable(k, (match v with Some s -> s | None -> null))
+        Environment.SetEnvironmentVariable(k, (Option.toObj v))
     Environment.SetEnvironmentVariable("BLADE_TOOLCHAIN_FILE", candidatePath)
     Toolchain.refresh ()
     let checks = Doctor.collectChecks ()
@@ -314,7 +314,7 @@ let private setupSystem () : int =
     let code =
         verifyAndPersist
             [ "BLADE_BLAS", Some "1"; "BLADE_BLAS_LINK", None; "OPENBLAS_DIR", None ]
-            [ "BLADE_BLAS", Some "1" ]
+            [ ("BLADE_BLAS", Some "1") ]
     if code <> 0 then
         printfn "install it with:  %s" (packageHint "openblas")
     code
@@ -329,7 +329,7 @@ let private setupPrebuilt (opts: SetupOptions) : int =
         else
             verifyAndPersist
                 [ "OPENBLAS_DIR", Some dir; "BLADE_BLAS_LINK", None; "BLADE_BLAS", None ]
-                [ "OPENBLAS_DIR", Some dir ]
+                [ ("OPENBLAS_DIR", Some dir) ]
     | None, Some link ->
         // Fully explicit: the vendor-neutral tier (MKL, BLIS, ...).
         let sets =
@@ -357,7 +357,7 @@ let private setupSource (opts: SetupOptions) : int =
             printfn "OpenBLAS already installed at %s (--force to rebuild); verifying..." prefix
             verifyAndPersist
                 [ "OPENBLAS_DIR", Some prefix; "BLADE_BLAS_LINK", None; "BLADE_BLAS", None ]
-                [ "OPENBLAS_DIR", Some prefix ]
+                [ ("OPENBLAS_DIR", Some prefix) ]
         else
         // Tool preconditions, reported all at once with install hints.
         let missing =
@@ -395,7 +395,7 @@ let private setupSource (opts: SetupOptions) : int =
         | Ok () ->
             verifyAndPersist
                 [ "OPENBLAS_DIR", Some prefix; "BLADE_BLAS_LINK", None; "BLADE_BLAS", None ]
-                [ "OPENBLAS_DIR", Some prefix ]
+                [ ("OPENBLAS_DIR", Some prefix) ]
 
 let printSetupUsage () =
     printfn "Usage: blade setup [--blas=source|prebuilt|system|none] [options]"

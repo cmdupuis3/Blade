@@ -1,0 +1,20 @@
+// TEST: A Seed Holding A Map Runs After The Fold's Operand Stage (aborts)
+// ============================================================================
+// K10 finding F13 (ledger G350), the lead's order ruling (the G207 rule):
+// `reduce(A, k, s)` evaluates its arguments left to right -- the fold's
+// OPERAND STAGE (here: forcing the deferred operand p, whose input g divides
+// by zero at cell 1) comes BEFORE the seed, in every lane, whatever the seed
+// is. The seed below holds a map that fails too (a modulo by zero); the
+// operand's division must be reported, not the seed's modulo. (61ca0fed bound
+// such a seed BEFORE the fold, so the seed failed first; the C++ lane now
+// binds it at the seed stage.)
+// ============================================================================
+let d: Array<Int64 like Idx<3>> = [1, 0, 2]
+let g = method_for(d) <@> lambda(a) -> 100 / a
+let p = method_for(g) <@> lambda(a) -> a + 1
+let r = reduce(method_for(p) <@> lambda(a) -> a * 2, (+), {
+    let m = method_for(d) <@> lambda(a) -> 7 % (a - 1)
+    reduce(m, (+))
+})
+// ABORT: BL8013
+// ABORT: integer division by zero

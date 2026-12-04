@@ -15,12 +15,12 @@ module Tests_Ops =
 
     /// Reorder helper for the cross-product check: cartesian (x,y,z) ->
     /// real-SH degree-1 component order (y, z, x).
-    let private toShOrder (v: float[]) : float[] = [| v.[1]; v.[2]; v.[0] |]
+    let private toShOrder (v: float[]) : float[] = [| v[1]; v[2]; v[0] |]
 
     let private cross (a: float[]) (b: float[]) : float[] =
-        [| a.[1] * b.[2] - a.[2] * b.[1]
-           a.[2] * b.[0] - a.[0] * b.[2]
-           a.[0] * b.[1] - a.[1] * b.[0] |]
+        [| a[1] * b[2] - a[2] * b[1]
+           a[2] * b[0] - a[0] * b[2]
+           a[0] * b[1] - a[1] * b[0] |]
 
     let run () =
         section "tensor product: paths and weights (ml-spec section 12 config)"
@@ -47,9 +47,9 @@ module Tests_Ops =
         // Selection rules hold on every path.
         let rulesOk =
             ps |> Array.forall (fun p ->
-                let i1 = cfg.Spec1.[p.B1].Ir
-                let i2 = cfg.Spec2.[p.B2].Ir
-                let io = cfg.SpecOut.[p.BOut].Ir
+                let i1 = cfg.Spec1[p.B1].Ir
+                let i2 = cfg.Spec2[p.B2].Ir
+                let io = cfg.SpecOut[p.BOut].Ir
                 io.L >= abs (i1.L - i2.L) && io.L <= i1.L + i2.L
                 && io.P = parityMul i1.P i2.P)
         check "all paths satisfy CG selection rules" rulesOk
@@ -161,18 +161,18 @@ module Tests_Ops =
             for cc in 0 .. 2 do
                 let mutable acc = 0.0
                 for muI in 0 .. 2 do
-                    acc <- acc + lw.[offs.[1] + muO * 3 + muI] * lx.[sIn.[1] + muI * 3 + cc]
-                if abs (acc - lOut.[sOut.[1] + muO * 3 + cc]) > 1e-12 then manualOk <- false
+                    acc <- acc + lw[offs[1] + muO * 3 + muI] * lx[sIn[1] + muI * 3 + cc]
+                if abs (acc - lOut[sOut[1] + muO * 3 + cc]) > 1e-12 then manualOk <- false
         check "linear = per-block multiplicity matmul shared across m" manualOk
 
         // Block isolation: weights nonzero only for the L1o block leave all
         // other output blocks at exactly zero.
         let isoW = Array.zeroCreate 27
-        for i in offs.[1] .. offs.[2] - 1 do
-            isoW.[i] <- rng.NextDouble() + 0.5
+        for i in offs[1] .. offs[2] - 1 do
+            isoW[i] <- rng.NextDouble() + 0.5
         let isoOut = Linear.linear lSpecIn lSpecOut isoW lx
         let scalarsZero = Array.sub isoOut 0 2 |> Array.forall (fun t -> t = 0.0)
-        let l2Zero = Array.sub isoOut (sOut.[2]) 10 |> Array.forall (fun t -> t = 0.0)
+        let l2Zero = Array.sub isoOut (sOut[2]) 10 |> Array.forall (fun t -> t = 0.0)
         check "linear never mixes across irrep blocks" (scalarsZero && l2Zero)
 
         section "derive_linear reference: complete Schur basis (homLinear)"
@@ -198,14 +198,14 @@ module Tests_Ops =
             (Linear.homLinear hIn hOut hw (Rotations.applyRep hIn rH hx))
         let hStarts = IrrepsIdx.blockStarts hOut
         check "homLinear zero-fills the unmatched output block"
-            ([ 0 .. 4 ] |> List.forall (fun c -> hOutV.[hStarts.[1] + c] = 0.0))
+            ([ 0 .. 4 ] |> List.forall (fun c -> hOutV[hStarts[1] + c] = 0.0))
         // Second input copy of 1o genuinely reaches the output: zero the
         // first copy's weights, keep the second's -- output must be nonzero.
         let dupW = Array.copy hw
-        for i in 0 .. 1 do dupW.[i] <- 0.0   // pair (bi=1, bo=0) weights (mult 2x1)
+        for i in 0 .. 1 do dupW[i] <- 0.0   // pair (bi=1, bo=0) weights (mult 2x1)
         let dupOut = Linear.homLinear hIn hOut dupW hx
         check "duplicate input irrep is reachable (unlike linear)"
-            (Array.sub dupOut (hStarts.[0]) 6 |> Array.exists (fun t -> abs t > 1e-12))
+            (Array.sub dupOut (hStarts[0]) 6 |> Array.exists (fun t -> abs t > 1e-12))
 
         section "activations"
 
@@ -235,7 +235,7 @@ module Tests_Ops =
         let sOutInv = Activations.scalars aSpec af
         check "scalars: length = l=0 multiplicity" (sOutInv.Length = 4)
         check "scalars: copies block-0 entries verbatim"
-            (sOutInv |> Array.mapi (fun i s -> s = af.[i]) |> Array.forall id)
+            (sOutInv |> Array.mapi (fun i s -> s = af[i]) |> Array.forall id)
         checkArrayClose "scalars rotation-invariant" 1e-8
             sOutInv (Activations.scalars aSpec (Rotations.applyRep aSpec rA af))
 
@@ -245,14 +245,14 @@ module Tests_Ops =
         check "norms: one slot per (block, mu)" (nOutInv.Length = 4 + 3 + 2)
         let starts0 = IrrepsIdx.blockStarts aSpec
         let hand =
-            sqrt (af.[starts0.[1]] * af.[starts0.[1]]
-                  + af.[starts0.[1] + 1] * af.[starts0.[1] + 1]
-                  + af.[starts0.[1] + 2] * af.[starts0.[1] + 2])
-        checkClose "norms: block-1 copy-0 = hand 2-norm" 1e-12 hand nOutInv.[4]
+            sqrt (af[starts0[1]] * af[starts0[1]]
+                  + af[starts0[1] + 1] * af[starts0[1] + 1]
+                  + af[starts0[1] + 2] * af[starts0[1] + 2])
+        checkClose "norms: block-1 copy-0 = hand 2-norm" 1e-12 hand (nOutInv[4])
         checkArrayClose "norms rotation-invariant" 1e-8
             nOutInv (Activations.norms aSpec (Rotations.applyRep aSpec rA af))
         check "norms: scalar slots = |value|"
-            ([ 0 .. 3 ] |> List.forall (fun i -> abs (nOutInv.[i] - abs af.[i]) < 1e-12))
+            ([ 0 .. 3 ] |> List.forall (fun i -> abs (nOutInv[i] - abs (af[i])) < 1e-12))
 
         section "O(3): improper-element equivariance (the equiv(O3) claims)"
 
@@ -303,24 +303,24 @@ module Tests_Ops =
         let vv = Rotations.randomUnitVector rng
         let idR = [| [| 1.0; 0.0; 0.0 |]; [| 0.0; 1.0; 0.0 |]; [| 0.0; 0.0; 1.0 |] |]
         checkArrayClose "y_to O(3): Y(-v) = improper-rep Y(v)" 1e-10
-            (SphericalHarmonics.evalUpTo 2 (-vv.[0]) (-vv.[1]) (-vv.[2]) |> Array.concat)
+            (SphericalHarmonics.evalUpTo 2 (-vv[0]) (-vv[1]) (-vv[2]) |> Array.concat)
             (Rotations.applyRepImproper (shSpec 2) idR
-                (SphericalHarmonics.evalUpTo 2 vv.[0] vv.[1] vv.[2] |> Array.concat))
+                (SphericalHarmonics.evalUpTo 2 (vv[0]) (vv[1]) (vv[2]) |> Array.concat))
 
         // Scalar blocks: plain silu.
         let gOut = Activations.gated aSpec af
         let siluOk =
-            [ 0 .. 3 ] |> List.forall (fun i -> abs (gOut.[i] - Activations.silu af.[i]) < 1e-15)
+            [ 0 .. 3 ] |> List.forall (fun i -> abs (gOut[i] - Activations.silu (af[i])) < 1e-15)
         check "gated: scalars get silu directly" siluOk
 
         // Gate wiring: L1o copy mu uses sigmoid(scalar mu % 4).
         let starts = IrrepsIdx.blockStarts aSpec
         let mutable gateOk = true
         for mu in 0 .. 2 do
-            let g = Activations.sigmoid af.[mu % 4]
+            let g = Activations.sigmoid (af[mu % 4])
             for cc in 0 .. 2 do
-                let i = starts.[1] + mu * 3 + cc
-                if abs (gOut.[i] - g * af.[i]) > 1e-15 then gateOk <- false
+                let i = starts[1] + mu * 3 + cc
+                if abs (gOut[i] - g * af[i]) > 1e-15 then gateOk <- false
         check "gated: higher-L copies scaled by sigmoid of their gate scalar" gateOk
 
         checkThrows "gated requires scalar first block" (fun () ->

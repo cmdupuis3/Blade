@@ -151,10 +151,10 @@ let certify (callables: Map<IRId, IRCallable>) (selfRecursive: IRId -> bool) (cl
         (Blade.Optimize.CompactRowTable.tryProducer id).IsSome || (Blade.Optimize.CompactRowTable.tryConsumer id).IsSome ||
         not (Blade.Optimize.MemberHoistTable.plansOf id).IsEmpty
     let generic =
-        (Blade.Types.PoolReuseTable.tryReturnDonor cl.Id).IsSome ||
-        (Blade.Types.PoolReuseTable.currentReturnDonor ()).IsSome ||
-        (Blade.Types.PoolReuseTable.returnDonors () |> Map.exists (fun id donor -> ids.Contains id || ids.Contains donor)) ||
-        (Blade.Types.PoolReuseTable.donors () |> Map.exists (fun a b -> ids.Contains a || ids.Contains b))
+        (Blade.OptimizePlans.PoolReuseTable.tryReturnDonor cl.Id).IsSome ||
+        (Blade.OptimizePlans.PoolReuseTable.currentReturnDonor ()).IsSome ||
+        (Blade.OptimizePlans.PoolReuseTable.returnDonors () |> Map.exists (fun id donor -> ids.Contains id || ids.Contains donor)) ||
+        (Blade.OptimizePlans.PoolReuseTable.donors () |> Map.exists (fun a b -> ids.Contains a || ids.Contains b))
     let memberOwner = Blade.Optimize.MemberHoistTable.all () |> List.exists (fun p -> ids.Contains p.HostId || ids.Contains p.SetId || not (Set.intersect ids p.Kernels).IsEmpty)
     require (not generic && not memberOwner && not (ids |> Set.exists owns) &&
              not (ids |> Set.exists (fun a -> ids |> Set.exists (fun b -> (Blade.Optimize.OrbitPullTable.tryAudit a b).IsSome))))

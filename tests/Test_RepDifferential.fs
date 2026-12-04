@@ -179,8 +179,8 @@ let parseDirectives (source: string) : Directives =
         elif t.StartsWith(suggestTok, System.StringComparison.Ordinal) then
             let v = t.Substring(suggestTok.Length).Trim()
             let parts = v.Split('|') |> Array.map (fun (s: string) -> s.Trim())
-            if parts.Length = 2 && parts.[0] <> "" && parts.[1] <> "" then
-                pins <- pins @ [ (parts.[0], parts.[1]) ]
+            if parts.Length = 2 && parts[0] <> "" && parts[1] <> "" then
+                pins <- pins @ [ (parts[0], parts[1]) ]
             else malformed <- malformed @ [ t ]
     { Exempt = exempt; Pins = pins; Malformed = malformed }
 

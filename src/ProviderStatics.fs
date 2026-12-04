@@ -113,7 +113,7 @@ let private foldHashes =
 /// programs in one process attributes each fold to its own program. A cache
 /// hit logs too: the fold IS an input of this program whether or not the
 /// bytes were re-read. Async-local like Effects.Decisions.
-let private foldLog = System.Threading.AsyncLocal<ResizeArray<string * string * string * string>>()
+let private foldLog = System.Threading.AsyncLocal<ResizeArray<string * string * string * string> | null>()
 let resetFoldLog () = foldLog.Value <- ResizeArray()
 let drainFoldLog () : (string * string * string * string) list =
     match foldLog.Value with
@@ -123,10 +123,11 @@ let drainFoldLog () : (string * string * string * string) list =
         l.Clear()
         xs
 let private logFold (entry: string * string * string * string) =
-    (match foldLog.Value with
-     | null -> foldLog.Value <- ResizeArray()
-     | _ -> ())
-    if not (foldLog.Value.Contains entry) then foldLog.Value.Add entry
+    let log =
+        match foldLog.Value with
+        | null -> let l = ResizeArray() in foldLog.Value <- l; l
+        | l -> l
+    if not (log.Contains entry) then log.Add entry
 
 let private readAndFoldUncached (provider: string) (path: string) (varName: string) (key: string * string * string * int64) : Result<StaticValue, string> =
     match Blade.ProviderRegistry.tryFind provider with

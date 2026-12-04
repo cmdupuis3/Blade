@@ -8,6 +8,7 @@ open Blade.IR
 open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
+open Blade.OptimizePlans
 open Blade.OptimizeStorage
 open Blade.OptimizeHotRow
 open Blade.OptimizeEpilogueLegs
@@ -42,35 +43,18 @@ open Blade.OptimizeStreaming
 /// on. Read per call.
 let assemblyDestEnabled () = gateOn Blade.Knobs.assemblyDest
 
-type AssemblyDestPlan =
-    { ProducerId: IRId
-      ProducerName: string
-      AssemblyId: IRId
-      AssemblyName: string
-      /// The producer's operands (named stored arrays of the producer's shape)
-      /// and its resolved cellwise kernel.
-      Operands: IRExpr list
-      Kernel: IRCallable
-      Evidence: string list
-      /// Set by the C++ emitter at the producer's site when it omitted the
-      /// temporary (it re-checks renderability there); the assembly fuses only then.
-      Taken: bool ref }
-
 module AssemblyDestTable =
-    open System.Threading
-    type State = { Producers: Map<IRId, AssemblyDestPlan>; Inputs: Set<IRId> }
-    let private empty = { Producers = Map.empty; Inputs = Set.empty }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> empty | _ -> cell.Value
-    let reset () = cell.Value <- empty
+    type State = AssemblyDestTableState
+    let private get () = (plans ()).AssemblyDest
+    let private put (s: State) = updatePlans (fun p -> { p with AssemblyDest = s })
     let record (p: AssemblyDestPlan) (inputs: Set<IRId>) =
         let s = get ()
-        cell.Value <- { Producers = Map.add p.ProducerId p s.Producers; Inputs = Set.union inputs s.Inputs }
+        put { Producers = Map.add p.ProducerId p s.Producers; Inputs = Set.union inputs s.Inputs }
     let tryProducer (id: IRId) = Map.tryFind id (get ()).Producers
     /// The plans whose assembly is `id`, by producer id.
     let forAssembly (id: IRId) = (get ()).Producers |> Map.filter (fun _ p -> p.AssemblyId = id)
     let remove (producerId: IRId) =
-        let s = get () in cell.Value <- { s with Producers = Map.remove producerId s.Producers }
+        let s = get () in put { s with Producers = Map.remove producerId s.Producers }
     let contains (id: IRId) =
         let s = get ()
         s.Producers.ContainsKey id || s.Inputs.Contains id
@@ -112,6 +96,7 @@ let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
     // TAIL of a binding's let spine, and a producer is a let of that spine or
     // an earlier module binding.
     let spine (e: IRExpr) =
+        // WALKER: spine -- a binding's let spine to its tail; default (lets, tail) = "end of spine", safe because planAssemblyDest plans only a tail that is a transpose / stack / join and ignores any other
         let rec go e acc =
             match e with
             | IRLet (id, v, rest) -> go rest ((id, v) :: acc)
@@ -165,12 +150,12 @@ let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
         elif AliasElideTable.contains id then Some "the read-only alias plan"
         elif (GroupViewTable.tryGroup id).IsSome || (GroupViewTable.tryUngroup id).IsSome then Some "the structural group view"
         elif GroupRowMapTable.contains id then Some "the group-rowmap plan"
-        elif (Blade.Types.PoolReuseTable.tryDonor id).IsSome
-             || (Blade.Types.PoolReuseTable.donors () |> Map.exists (fun k v -> k = id || v = id))
-             || (Blade.Types.PoolReuseTable.returnDonors () |> Map.exists (fun k v -> k = id || v = id)) then Some "scratch pool reuse"
+        elif (Blade.OptimizePlans.PoolReuseTable.tryDonor id).IsSome
+             || (Blade.OptimizePlans.PoolReuseTable.donors () |> Map.exists (fun k v -> k = id || v = id))
+             || (Blade.OptimizePlans.PoolReuseTable.returnDonors () |> Map.exists (fun k v -> k = id || v = id)) then Some "scratch pool reuse"
         else None
     for (a, lets, tail) in assemblies do
-        let ai = indexOf.[a.Id]
+        let ai = indexOf[a.Id]
         let chainIdx = lets |> List.mapi (fun i (id, _) -> (id, i)) |> Map.ofList
         let chainVal = lets |> Map.ofList
         let operands =
@@ -195,14 +180,14 @@ let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
             // (name, value, local chain position or module index)
             let producer : (string * IRExpr * Choice<int, int>) option =
                 match Map.tryFind yid chainIdx with
-                | Some ci -> Some ($"__v{yid}", chainVal.[yid], Choice1Of2 ci)
+                | Some ci -> Some ($"__v{yid}", chainVal[yid], Choice1Of2 ci)
                 | None ->
                     match Map.tryFind yid byId, Map.tryFind yid indexOf with
                     | Some y, Some yi -> Some (y.Name, y.Value, Choice2Of2 yi)
                     | _ -> None
             match producer with
             | Some (yName, yValue, pos) when (match yValue with IRCompute (IRApplyCombinator _) | IRApplyCombinator _ -> true | _ -> false) ->
-                let h = match yValue with IRCompute (IRApplyCombinator h) | IRApplyCombinator h -> h | _ -> failwith "unreachable"
+                let h = match yValue with IRCompute (IRApplyCombinator h) | IRApplyCombinator h -> h | _ -> Blade.Failure.unreachable "optimizer (assembly destination)" "a producer its guard excluded"
                 let yType = match operandType yid with Some t -> t | None -> typeOf yValue
                 // the module index before which the producer's inputs must be bound
                 let inputBound = match pos with Choice1Of2 _ -> ai | Choice2Of2 yi -> yi
@@ -349,7 +334,7 @@ let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
                     let between =
                         match pos with
                         | Choice1Of2 _ -> []
-                        | Choice2Of2 yi -> [ yi + 1 .. ai - 1 ] |> List.map (fun i -> arr.[i])
+                        | Choice2Of2 yi -> [ yi + 1 .. ai - 1 ] |> List.map (fun i -> arr[i])
                     let writer =
                         between |> List.tryFind (fun b ->
                             let p = payloadOf b.Id b.Value

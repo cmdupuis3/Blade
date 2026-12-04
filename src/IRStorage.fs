@@ -484,15 +484,15 @@ let bufferGroupCardinality (g: BufferDimGroup) : IRExpr =
              (match Blade.OrbRank.cellCountChecked (orbRankLevels levels) n with
               | Ok cells -> IRLit (IRLitInt cells)
               | Error detail ->
-                  failwithf "OrbIdx<%s, %d>: the class's cell count cannot be computed -- %s. \
+                  Blade.Failure.unsupported (sprintf "OrbIdx<%s, %d>: the class's cell count cannot be computed -- %s. \
 An iterated-wreath class grows one binomial per level, so a deep class over a large extent leaves \
 int64 well before its rank does (docs/plan-orbit-index-types.md section 7.2); reduce the extent or the depth."
-                            (ppOrbitLevels levels) n detail)
+                                               (ppOrbitLevels levels) n detail))
          | _ ->
-             failwithf "OrbIdx<%s, ?>: a wreath class needs a COMPILE-TIME extent. Its cell count is \
+             Blade.Failure.unsupported (sprintf "OrbIdx<%s, ?>: a wreath class needs a COMPILE-TIME extent. Its cell count is \
 the iterated binomial fold over the level list starting from the extent, and each level's output is \
 the next level's ground set, so a runtime extent has no closed-form cell count to allocate against."
-                       (ppOrbitLevels levels))
+                                          (ppOrbitLevels levels)))
     | IRLit (IRLitInt n) ->
         let r = int64 g.Rank
         let count =
@@ -513,9 +513,9 @@ the next level's ground set, so a runtime extent has no closed-form cell count t
             // into `PlaceCombinatorial _` so the wildcard below stays honestly
             // "sym or hermitian".)
             | PlaceCombinatorial SymWreath ->
-                failwithf "OrbIdx group of rank %d at extent %d has no level list: a wreath record's \
+                Blade.Failure.internalError "IR storage" (sprintf "OrbIdx group of rank %d at extent %d has no level list: a wreath record's \
 Extent must be the IROrbitClass marker carrying [(r,s), ...]. This record was built without it."
-                          g.Rank n
+                                                           g.Rank n)
             | PlaceCombinatorial _ -> binomI64 (n + r - 1L) r
             // Unreachable: placementClassOf yields only Dense/Combinatorial, and a
             // compound carries an IRCompoundMask extent (taken by `| other` below,
@@ -569,7 +569,7 @@ let buildSymmVec (outputType: IRType) : int list =
             // symmVec that describes a different array than the one the type
             // names, so refuse.
             if idx.Symmetry = SymWreath then
-                failwith (orbitStorageUnsupported "storage allocation (buildSymmVec)" (orbitLevelsOf idx))
+                Blade.Failure.unsupported (orbitStorageUnsupported "storage allocation (buildSymmVec)" (orbitLevelsOf idx))
             for compIdx in 0 .. idx.Rank - 1 do
                 // Hermitian shares the symmetric storage layout: the upper
                 // triangle is stored compactly (same {1,1,..} mask as SymIdx),
@@ -621,8 +621,8 @@ let buildSymmVecWithStrict (outputType: IRType) : (int list * int list) =
                  // `strict = 0` here would allocate an inclusive triangle over
                  // prod(ri) axes -- a plausible-looking pool of the wrong size.
                  | SymWreath ->
-                     failwith (orbitStorageUnsupported "storage allocation (buildSymmVecWithStrict)"
-                                                       (orbitLevelsOf idx))
+                     Blade.Failure.unsupported (orbitStorageUnsupported "storage allocation (buildSymmVecWithStrict)"
+                                                                  (orbitLevelsOf idx))
                  | SymNone -> false) && idx.Rank > 1
             let isStrict = idx.Symmetry = SymAntisymmetric && idx.Rank > 1
             for compIdx in 0 .. idx.Rank - 1 do

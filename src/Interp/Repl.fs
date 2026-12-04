@@ -75,7 +75,7 @@ let private lowerSessionDiagUnguarded (fileName: string option) (source: string)
         match resolution with
         | Some r when not (List.isEmpty r.Errors) -> Blade.ModuleResolve.sourcesOf r.Files
         | Some r when r.Files.Length > 1 -> Blade.ModuleResolve.sourcesOf r.Files
-        | _ -> [ key, source ]
+        | _ -> [ (key, source) ]
     let sm = Blade.Diagnostics.SourceMap.ofSources sources
     let reject (ds: Blade.Diagnostics.Diagnostic list) = Error (ds, sm)
     let parsed =
@@ -101,9 +101,7 @@ let private lowerSessionDiagUnguarded (fileName: string option) (source: string)
             // it here so the REPL surfaces a diagnostic instead of an
             // unhandled exception killing the session.
             match (try Ok (Blade.Lowering.lowerTypedProgram tp (Some prog) builder)
-                   with
-                   | Blade.Diagnostics.BladeDiagnosticException d -> Error d
-                   | ex -> Error (Blade.Diagnostics.mkError "BL6002" Blade.Diagnostics.PhIRValidate Blade.Ast.noSpan ex.Message)) with
+                   with ex -> Error (Blade.Lowering.funnelDiagnostic "BL6002" ex)) with
             | Error d ->
                 reject [ d ]
             | Ok ir ->
@@ -120,7 +118,7 @@ let private lowerSessionDiagUnguarded (fileName: string option) (source: string)
 let lowerSessionDiag (fileName: string option) (source: string)
     : Result<LoweredSession, Blade.Diagnostics.Diagnostic list * Blade.Diagnostics.SourceMap> =
     Blade.StackGuard.compileUnit (fun () -> lowerSessionDiagUnguarded fileName source)
-        (fun d -> Error ([ d ], Blade.Diagnostics.SourceMap.ofSources [ defaultArg fileName "<input>", source ]))
+        (fun d -> Error ([ d ], Blade.Diagnostics.SourceMap.ofSources [ (defaultArg fileName "<input>", source) ]))
 
 /// `lowerSessionDiag` plus the render: a rejection comes back as the
 /// rustc-style diagnostics string, identical to what compileFile prints.

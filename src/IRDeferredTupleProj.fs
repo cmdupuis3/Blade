@@ -20,7 +20,10 @@ open Blade.IRLift
 /// projection is replaced by that binder: a fold over it fuses, a subscript
 /// forces it under its own name, a call argument or a map operand reads it,
 /// exactly as the member written there would -- same failure position, same
-/// print set (R5, R6). Anything else is left alone: a member written inline in
+/// print set (R5, R6). A k-th member that is a NAMED deferred TUPLE is
+/// replaced by its name too, and a let whose whole value is a projection has
+/// its base canonicalized to the named tuple (K10 finding F3, below). Anything
+/// else is left alone: a member written inline in
 /// the tuple (an anonymous map), a value tuple's projection (a copy of a member
 /// evaluated at construction), a projection of a block- or body-local tuple,
 /// another module's tuple.
@@ -36,26 +39,84 @@ open Blade.IRLift
 /// generic ExprShape children: types and the extents they carry, module side
 /// tables and match patterns are not rewritten (none holds a projection of a
 /// deferred tuple a lane evaluates).
-let private rewriteWith (dv: DeferredView) (isMember: IRId -> bool) (value: IRExpr) : IRExpr =
-    // WALKER: spine -- follows nested structural projections `t[i][j]`; default delegates to IRLift.deferredTupleMembersOf (None = left as written); inherits that function's open gap (finding K10-F3)
-    let rec membersOf (e: IRExpr) : IRExpr list option =
-        match e with
-        | IRTupleProj (b, k, false) ->
-            (match membersOf b with
-             | Some ms when k >= 0 && k < ms.Length -> membersOf ms[k]
+// WALKER: spine -- follows nested structural projections `t[i][j]`; default delegates to IRLift.deferredTupleMembersOf (None = left as written), which follows a binder's value through aliases, tuples and projections
+let rec private membersOfWith (dv: DeferredView) (e: IRExpr) : IRExpr list option =
+    match e with
+    | IRTupleProj (b, k, false) ->
+        (match membersOfWith dv b with
+         | Some ms when k >= 0 && k < ms.Length -> membersOfWith dv ms[k]
+         | _ -> None)
+    | _ -> deferredTupleMembersOf dv e
+
+/// The NAMED deferred tuple a projection's base denotes, when the base is not
+/// already that name: `t[0]` whose member 0 is the binder p, or a name q
+/// bound to such a projection (`let q = t[0]`). K10 finding F3 (ledger G348):
+/// a let whose whole value is a projection is the member's alias in every
+/// lane only when its base NAMES the tuple (`let v = p[1]`); `let w =
+/// t[0][1]` and `let v = q[1]` were BL9002 in the C++ lane (the LLVM lane
+/// evaluated w at its binding and printed it). Their base is canonicalized to
+/// the name (`p[1]`), so they are that alias. None when the base already
+/// names the tuple, or the member is not a named deferred tuple.
+// WALKER: spine -- follows a projection's base through projections and projection-valued names to the named tuple it denotes; default None = "the base is as written", safe because the projection is then left exactly as before
+let rec private namedTupleBase (dv: DeferredView) (seen: Set<IRId>) (b: IRExpr) : IRExpr option =
+    match b with
+    | IRTupleProj (inner, k, false) ->
+        (match membersOfWith dv inner with
+         | Some ms when k >= 0 && k < ms.Length ->
+             (match ms[k] with
+              | IRVar (m, _) as mv when (deferredTupleMembersOf dv mv).IsSome && not (seen.Contains m) ->
+                  Some (namedTupleBase dv (seen.Add m) mv |> Option.defaultValue mv)
+              | _ -> None)
+         | _ -> None)
+    | IRVar (id, _) when dv.IsDeferred id && not (seen.Contains id) ->
+        (match dv.ValueOf id with
+         | Some (IRTupleProj (_, _, false) as v) -> namedTupleBase dv (seen.Add id) v
+         | _ -> None)
+    | _ -> None
+
+/// A let's whole value that is a structural projection: when the projected
+/// member is itself a NAMED deferred tuple (`let q = t[0]`, member p), the
+/// value is that name -- q is p's alias, as `let q = p` is (the interpreter
+/// could not build `(q, 1.0)` from the projection: "an array component holds
+/// no array value"); otherwise its base canonicalized to the named tuple
+/// (namedTupleBase); the same value when neither applies.
+let private canonicalProjection (dv: DeferredView) (v: IRExpr) : IRExpr =
+    let namedTupleMember (b: IRExpr) (k: int) : IRExpr option =
+        match membersOfWith dv b with
+        | Some ms when k >= 0 && k < ms.Length ->
+            (match ms[k] with
+             | IRVar _ as mv when (deferredTupleMembersOf dv mv).IsSome -> Some mv
              | _ -> None)
-        | _ -> deferredTupleMembersOf dv e
+        | _ -> None
+    match v with
+    | IRTupleProj (b, k, false) when (namedTupleMember b k).IsSome -> (namedTupleMember b k).Value
+    | IRTupleProj (b, k, false) ->
+        (match namedTupleBase dv Set.empty b with
+         | Some nb -> IRTupleProj (nb, k, false)
+         | None -> v)
+    | _ -> v
+
+let private rewriteWith (dv: DeferredView) (isMember: IRId -> bool) (value: IRExpr) : IRExpr =
+    let membersOf = membersOfWith dv
     let mutable changed = false
     let rec f (e: IRExpr) : IRExpr voption =
         match e with
-        // the whole value of a let: the member's alias already
+        // the whole value of a let: the member's alias already (its base
+        // canonicalized to the named tuple, F3)
         | IRLet (id, (IRTupleProj _ as v), body) ->
-            ValueSome (IRLet (id, v, rewriteTopDown f body))
+            let v' = canonicalProjection dv v
+            if not (obj.ReferenceEquals (v', v)) then changed <- true
+            ValueSome (IRLet (id, v', rewriteTopDown f body))
         | IRTupleProj (b, k, false) ->
             (match membersOf b with
              | Some ms when k >= 0 && k < ms.Length ->
                  (match ms[k] with
                   | IRVar (src, _) as m when isMember src ->
+                      changed <- true
+                      ValueSome m
+                  // a member that is itself a NAMED deferred tuple is that name
+                  // (`(t[0], 1.0)` is `(p, 1.0)`, F3; it was BL9002 in C++)
+                  | IRVar _ as m when (deferredTupleMembersOf dv m).IsSome ->
                       changed <- true
                       ValueSome m
                   | _ -> ValueNone)
@@ -88,7 +149,9 @@ let substituteModule (m: IRModule) : IRModule =
     let bindings =
         m.Bindings |> List.map (fun b ->
             match b.Value with
-            | IRTupleProj _ -> b
+            | IRTupleProj _ ->
+                let v' = canonicalProjection dv b.Value
+                if obj.ReferenceEquals (v', b.Value) then b else { b with Value = v' }
             | v ->
                 let v' = rewriteWith dv isMember v
                 if obj.ReferenceEquals (v', v) then b else { b with Value = v' })

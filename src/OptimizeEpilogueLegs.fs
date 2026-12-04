@@ -8,6 +8,7 @@ open Blade.IR
 open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
+open Blade.OptimizePlans
 
 // --- Producer-input legs (round 3 A7c, rule `epilogue-legs` v1, gap G69) -----
 //
@@ -38,63 +39,17 @@ open Blade.OptimizeAnalysis
 // the producer sits in a callee the legs' statement calls (saxpy's
 // `kernel(x, y)`) -- inlines that call one level ONLY for an admitted plan.
 
-/// One input leg riding a producer's loop.
-type EpilogueLeg = {
-    /// The leg's position among the join's leaves (its tuple slot).
-    Slot: int
-    /// The producer operand the leg folds: its position in the producer's
-    /// `Arrays` (its pool in the flat sweep) and its id.
-    OperandPos: int
-    OperandId: IRId
-    /// The leg's fold kernel and seed, as the join carries them.
-    Kernel: IRExpr
-    Seed: IRExpr
-    /// The leg's accumulator (result) type and the operand's element type.
-    ElemType: IRType
-    OperandElem: IRType
-    /// The leg's OWN reorder licence in this build (planning view; each
-    /// emitter re-derives it from its own predicate).
-    Licensed: bool
-    Name: string
-    /// The LLVM lane's handshake: a fresh id the producer binds in its slot
-    /// table and the join reads (never in the IR tree).
-    SlotId: IRId
-}
-
-type EpilogueLegPlan = {
-    ProducerId: IRId
-    JoinId: IRId
-    Legs: EpilogueLeg list
-    ProducerName: string
-    Subject: string
-    /// The call the sibling pass inlined one level FOR this plan (`kernel(x,
-    /// y)`), None when the producer was already in the region.
-    InlinedCall: string option
-
-    /// C++ handshake: per leg (slot order) the published name and whether it
-    /// is a lane partial (true: the join applies seed + combine) or the
-    /// finished chain (false). Set by the producer's flat sweep when it
-    /// carried the legs, read and CLEARED by the join.
-    EmittedCpp: (string * bool) list option ref
-    /// An emitter recorded this plan's per-lane outcome already.
-    DecidedCpp: bool ref
-    DecidedLlvm: bool ref
-}
-
 module EpilogueLegTable =
-    open System.Threading
-    type State = { ByProducer: Map<IRId, EpilogueLegPlan>; ByJoin: Map<IRId, EpilogueLegPlan> }
-    let private empty = { ByProducer = Map.empty; ByJoin = Map.empty }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> empty | _ -> cell.Value
-    let reset () = cell.Value <- empty
+    type State = EpilogueLegTableState
+    let private get () = (plans ()).EpilogueLegs.EpilogueLeg
+    let private put (s: State) = updatePlans (fun p -> { p with EpilogueLegs = { p.EpilogueLegs with EpilogueLeg = s } })
     /// False when the producer already carries another join's legs.
     let record (p: EpilogueLegPlan) : bool =
         let s = get ()
         if s.ByProducer.ContainsKey p.ProducerId || s.ByJoin.ContainsKey p.JoinId then false
         else
-            cell.Value <- { ByProducer = Map.add p.ProducerId p s.ByProducer
-                            ByJoin = Map.add p.JoinId p s.ByJoin }
+            put { ByProducer = Map.add p.ProducerId p s.ByProducer
+                  ByJoin = Map.add p.JoinId p s.ByJoin }
             true
     let tryProducer (id: IRId) : EpilogueLegPlan option = Map.tryFind id (get ()).ByProducer
     let tryJoin (id: IRId) : EpilogueLegPlan option = Map.tryFind id (get ()).ByJoin
@@ -105,15 +60,14 @@ module EpilogueLegTable =
 /// legs. A lookup that does not resolve to exactly one span gives noSpan (the
 /// warning then still names the call by its text). Per async flow.
 module CallSpanTable =
-    open System.Threading
-    let private cell = new AsyncLocal<Map<IRId * string list, Blade.Ast.Span list>>()
-    let private get () = match box cell.Value with null -> Map.empty | _ -> cell.Value
-    let reset () = cell.Value <- Map.empty
-    let argKey (a: IRExpr) = match a with IRVar (id, _) -> $"v{id}" | IRLit l -> sprintf "l%A" l | _ -> "?"
+    let private get () = (plans ()).EpilogueLegs.CallSpans
+    let private put (m: Map<IRId * string list, Blade.Ast.Span list>) =
+        updatePlans (fun p -> { p with EpilogueLegs = { p.EpilogueLegs with CallSpans = m } })
+    let argKey (a: IRExpr) = match a with IRVar (id, _) -> $"v{id}" | IRLit l -> "l" + Blade.StableKey.text l | _ -> "?"
     let record (fid: IRId) (args: IRExpr list) (span: Blade.Ast.Span) =
         let k = (fid, args |> List.map argKey)
         let m = get ()
-        cell.Value <- Map.add k (span :: (match Map.tryFind k m with Some l -> l | None -> [])) m
+        put (Map.add k (span :: (match Map.tryFind k m with Some l -> l | None -> [])) m)
     /// The call's span: its exact key's one span, else the callee's only span.
     let tryFind (call: IRExpr) : Blade.Ast.Span option =
         match call with
@@ -131,11 +85,9 @@ module CallSpanTable =
 /// recorded exactly one. Only these regions warn BL7005; the older
 /// join-driven inline regions and the early-release regions never do.
 module InlineEventSpans =
-    open System.Threading
-    let private cell = new AsyncLocal<Map<IRId, Blade.Ast.Span option>>()
-    let private get () = match box cell.Value with null -> Map.empty | _ -> cell.Value
-    let reset () = cell.Value <- Map.empty
-    let record (start: IRId) (span: Blade.Ast.Span option) = cell.Value <- Map.add start span (get ())
+    let private get () = (plans ()).EpilogueLegs.InlineEventSpans
+    let record (start: IRId) (span: Blade.Ast.Span option) =
+        updatePlans (fun p -> { p with EpilogueLegs = { p.EpilogueLegs with InlineEventSpans = Map.add start span (get ()) } })
     let isKept (start: IRId) = Map.containsKey start (get ())
     let tryFind (start: IRId) = Map.tryFind start (get ()) |> Option.flatten
 
@@ -406,7 +358,7 @@ let producerEpilogueLegAdmission (facts: EpilogueLegFacts) (r: EpilogueLegRegion
             admission {
                 do! elLegFoldsProducerOperand opIds r l
                 let pos = opIds |> List.findIndex (fun id -> id = l.OperandId)
-                do! elLegOverProducerAxis (plainAxis (typeOf pinfo.Arrays.[pos])) pn pix r l
+                do! elLegOverProducerAxis (plainAxis (typeOf (pinfo.Arrays[pos]))) pn pix r l
                 do! elLegOperandNotAssigned (facts.AssignedAnywhere l.OperandId) l
                 do! elLegOperandFresh (facts.OperandNotFresh l.OperandId) l
                 let! kc = elLegFoldKernel facts l
@@ -420,7 +372,7 @@ let producerEpilogueLegAdmission (facts: EpilogueLegFacts) (r: EpilogueLegRegion
     // ---- party 3: the seeds (and the captures) dominate the producer -----
     let insideIds =
         [ r.ProducerAt .. r.JoinAt - 1 ]
-        |> List.choose (fun i -> let (b, n, _) = r.Stmts.[i] in b |> Option.map (fun id -> (id, n)))
+        |> List.choose (fun i -> let (b, n, _) = r.Stmts[i] in b |> Option.map (fun id -> (id, n)))
     let kernelFree (k: IRExpr) =
         match facts.Resolve k with
         | Some kc -> Set.union (refs kc.Body) (kc.Captures |> List.map _.Id |> Set.ofList)
@@ -446,7 +398,7 @@ let producerEpilogueLegAdmission (facts: EpilogueLegFacts) (r: EpilogueLegRegion
     let between = [ r.ProducerAt + 1 .. r.JoinAt - 1 ] @ r.MemberAts |> List.distinct |> List.sort
     let stmtProblem =
         between |> List.tryPick (fun i ->
-            let (b, n, v0) = r.Stmts.[i]
+            let (b, n, v0) = r.Stmts[i]
             let v = match b with Some id -> facts.PayloadOf id v0 | None -> v0
             let isMember = List.contains i r.MemberAts
             let what = if isMember then $"the legs' own statement `{n}` (their outer combine)" else $"`{n}`"
@@ -458,10 +410,10 @@ let producerEpilogueLegAdmission (facts: EpilogueLegFacts) (r: EpilogueLegRegion
     match stmtProblem with
     | Some why -> fail why
     | None ->
-    let memberNames = r.MemberAts |> List.map (fun i -> let (_, n, _) = r.Stmts.[i] in $"`{n}`") |> String.concat ", "
+    let memberNames = r.MemberAts |> List.map (fun i -> let (_, n, _) = r.Stmts[i] in $"`{n}`") |> String.concat ", "
     rows.Add $"outer kernel ({memberNames}: the combine of the legs' results): no write; it stays at its original point"
     let interNames =
-        [ r.ProducerAt + 1 .. r.JoinAt - 1 ] |> List.map (fun i -> let (_, n, _) = r.Stmts.[i] in $"`{n}`")
+        [ r.ProducerAt + 1 .. r.JoinAt - 1 ] |> List.map (fun i -> let (_, n, _) = r.Stmts[i] in $"`{n}`")
     let interTxt = if interNames.IsEmpty then "none" else String.concat ", " interNames
     rows.Add $"intervening ({interTxt}; the legs' statements included): no write (by complete payload), no provider effect, repeatable"
     Ok (List.ofSeq rows)

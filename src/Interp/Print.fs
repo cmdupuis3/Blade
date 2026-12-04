@@ -91,8 +91,8 @@ let private formatScalar (name: string) (et: ElemType) (v: Value) : string =
         // it (observed as a runaway-memory process kill). The runtime case name
         // is diagnostic enough.
         raise (PrintUnsupported
-                (sprintf "binding '%s': value case %s not printable as scalar %A"
-                         name (v.GetType().Name) et))
+                (sprintf "binding '%s': value case %s not printable as scalar %s"
+                         name (v.GetType().Name) (castNameOf et)))
     match et with
     | ETFloat64 ->
         match v with
@@ -212,9 +212,9 @@ let rec private formatAggregate (name: string) (types: IRTypeDef list) (ap: Blad
                     hash c = tag || hash (Blade.CodeGen.variantCtorDisplayName c) = tag)
             match hit, declared with
             | Some k, Some vs ->
-                let (c, p) = ctors.[k]
+                let (c, p) = ctors[k]
                 let nm = Blade.CodeGen.variantCtorDisplayName c
-                match p, payload, snd vs.[k] with
+                match p, payload, snd (vs[k]) with
                 | None, _, _ -> nm
                 | Some pp, Some pv, Some pt -> nm + "(" + formatAggregate name types pp pt pv + ")"
                 | _ -> bad $"variant '{vn}': constructor '{c}' has no payload value"
@@ -327,8 +327,8 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
                 | _ -> None)
         let key (keys: int64[]) (v: Value) =
             match v with
-            | VInt p when p >= 0L && p < int64 keys.Length -> VInt keys.[int p]
-            | VInt32 p when p >= 0 && p < keys.Length -> VInt keys.[p]
+            | VInt p when p >= 0L && p < int64 keys.Length -> VInt (keys[int p])
+            | VInt32 p when p >= 0 && p < keys.Length -> VInt (keys[p])
             | _ -> v
         // (cycle-detecting over NAMED types, not depth-limited: a key under any
         // number of struct / variant / tuple / array levels is a key -- Codex
@@ -353,11 +353,11 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
                     match st with
                     | SInt a ->
                         (match keysOf at.ElemType with
-                         | Some keys -> SInt (a |> Array.map (fun p -> if p >= 0L && p < int64 keys.Length then keys.[int p] else p))
+                         | Some keys -> SInt (a |> Array.map (fun p -> if p >= 0L && p < int64 keys.Length then keys[int p] else p))
                          | None -> st)
                     | SInt32 a ->
                         (match keysOf at.ElemType with
-                         | Some keys -> SInt (a |> Array.map (fun p -> if p >= 0 && p < keys.Length then keys.[int p] else int64 p))
+                         | Some keys -> SInt (a |> Array.map (fun p -> if p >= 0 && p < keys.Length then keys[int p] else int64 p))
                          | None -> st)
                     | SObj a -> SObj (a |> Array.map (mapValue (fuel - 1) at.ElemType))
                     | SNested a -> SNested (a |> Array.map mapStore)
@@ -371,8 +371,8 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
                 let keys = (keysOf at.ElemType).Value
                 let mapFlat (st: Store) =
                     match st with
-                    | SInt a -> SInt (a |> Array.map (fun p -> if p >= 0L && p < int64 keys.Length then keys.[int p] else p))
-                    | SInt32 a -> SInt (a |> Array.map (fun p -> if p >= 0 && p < keys.Length then keys.[p] else int64 p))
+                    | SInt a -> SInt (a |> Array.map (fun p -> if p >= 0L && p < int64 keys.Length then keys[int p] else p))
+                    | SInt32 a -> SInt (a |> Array.map (fun p -> if p >= 0 && p < keys.Length then keys[p] else int64 p))
                     | _ -> st
                 (match v with
                  | VCompound cv -> VCompound { cv with Data = mapFlat cv.Data }
@@ -483,7 +483,7 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
             | Some ap when rank = 1 ->
                 match lookup b.Id with
                 | Some (VArray ba) ->
-                    let n = if ba.Extents.Length = 0 then 0L else ba.Extents.[0]
+                    let n = if ba.Extents.Length = 0 then 0L else ba.Extents[0]
                     // Render every element FIRST: an element this printer
                     // cannot render defers the whole program before any byte
                     // of the line is written.

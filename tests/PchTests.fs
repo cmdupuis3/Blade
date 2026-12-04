@@ -22,7 +22,7 @@ open Blade
 open Blade.Lowering
 open Blade.Tests.TestHarness
 
-let private pinEnv (name: string) (value: string) =
+let private pinEnv (name: string) (value: string | null) =
     let prior = Environment.GetEnvironmentVariable(name)
     Environment.SetEnvironmentVariable(name, value)
     { new IDisposable with
@@ -34,7 +34,7 @@ let private runProc (exe: string) (timeoutMs: int) =
     psi.RedirectStandardError <- true
     psi.UseShellExecute <- false
     psi.CreateNoWindow <- true
-    use proc = Process.Start(psi)
+    use proc = Blade.Nullness.startProcess psi
     let o = Blade.Runtime.readToEndOffPool proc.StandardOutput
     let e = Blade.Runtime.readToEndOffPool proc.StandardError
     if proc.WaitForExit(timeoutMs) then Ok (proc.ExitCode, o.Result, e.Result)
@@ -88,7 +88,7 @@ let runPchTests () : BlockResult =
                 File.WriteAllText(file, cpp)
                 let (u0, b0, _, r0) = Build.CompileStats.pchSnapshot ()
                 match Build.compileCppSource (Some cpp) file work with
-                | Error e -> Error ("compile: " + (if e.Length > 400 then e.Substring(0, 400) else e))
+                | Error e -> Error ("compile: " + (let e = Build.BuildFailure.text e in if e.Length > 400 then e.Substring(0, 400) else e))
                 | Ok exe ->
                     let (u1, b1, _, r1) = Build.CompileStats.pchSnapshot ()
                     match runProc exe 120000 with

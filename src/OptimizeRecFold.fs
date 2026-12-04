@@ -9,6 +9,7 @@ open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
 open Blade.OptimizeStorage
+open Blade.OptimizePlans
 open Blade.OptimizeHotRow
 
 // --- Folds riding a windowed recurrence (PM35, rule `rec-fold-ring` v1) -------
@@ -492,9 +493,9 @@ let private wrAuditRegion (staticExt: IRIndexType -> int64 option) (clampOf: IRI
              | _ -> fail "a trajectory read at a leading index the ring audit cannot bound (not `n - c`, a guarded lag, the current row or a seed row)")
         | IRVar (b, _) when b = bufId -> fail "the trajectory is used whole inside the recursion (an alias, an argument or a view of the whole buffer)"
         | IRVar (r, _) when raws.ContainsKey r ->
-            if not (raws.[r] |> List.forall (fun c -> List.contains c ctx)) then
+            if not (raws[r] |> List.forall (fun c -> List.contains c ctx)) then
                 fail "a guarded row view used outside its guard (the clamp's slot could hold another row)"
-        | IRLet (id, (IndexOfNamed (b, _, (IRIf _ as i0) :: rest, _) as v), body) when b = bufId ->
+        | IRLet (id, IndexOfNamed (b, _, (IRIf _ as i0) :: rest, _), body) when b = bufId ->
             // A hoisted guarded row view: forming it is safe (an in-range
             // slot); every USE must sit under the guard.
             rest |> List.iter (walk phase ctx raws)
@@ -769,6 +770,7 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
             // recursion and never assigned. No call, no callable, no
             // array form (a lambda's body could read a later binding).
             let seedOk (s: IRExpr) =
+                // WALKER: whitelist -- admits a seed of literals, scalar names bound before the recursion and never assigned, arithmetic and if; default false = "not closed", safe because seedOk then fails and wrTryRegion's admit declines the fold
                 let rec closed (x: IRExpr) =
                     match x with
                     | IRLit _ -> true
@@ -955,7 +957,7 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
                                 let first = IRBinOp (IRElementwise, IREq, IRUnaryOp (IRCast (ETInt64, SrcLoc.Nowhere), row), IRLit (IRLitInt 0L), SrcLoc.Nowhere)
                                 IRAssign (accV, IRIf (first, rowRead row, IRApp (fk, [ accV; rowRead row ], accT)))
                             else IRAssign (accV, IRApp (fk, [ accV; rowRead row ], accT))
-                        ([ accId, initV ], upd, (node, accV))
+                        ([ (accId, initV) ], upd, (node, accV))
                     | "C2", IRReduceCompute (IRApplyCombinator info, fk, init) ->
                         let f = (resolveE fk).Value
                         let accId = builder.FreshId ()
@@ -964,7 +966,7 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
                         let kc = (resolveE info.Kernel).Value
                         let upd (row: IRExpr) (_: bool) =
                             applyRowKernel info.Kernel kc row (fun pV -> IRAssign (accV, IRApp (fk, [ accV; pV ], accT)))
-                        ([ accId, init ], upd, (node, accV))
+                        ([ (accId, init) ], upd, (node, accV))
                     | "C3", IRCompute (IRApplyCombinator info) ->
                         let kc = (resolveE info.Kernel).Value
                         let outId = builder.FreshId ()
@@ -972,7 +974,7 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
                         let outV = IRVar (outId, outT)
                         let upd (row: IRExpr) (_: bool) =
                             applyRowKernel info.Kernel kc row (fun pV -> IRAssign (IRIndex (outV, [ row ], None), pV))
-                        ([ outId, IRUninit outT ], upd, (node, outV))
+                        ([ (outId, IRUninit outT) ], upd, (node, outV))
                     | _ ->
                         let (accId, seed, _, bv, comb, cont) = (gridNest node).Value
                         let accT = (match comb with IRBinOp _ | IRApp _ -> (try typeOf comb with _ -> elem) | _ -> elem)
@@ -986,7 +988,7 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
                                     | _ -> x) comb
                             IRForRange (j, IRLit (IRLitInt 0L), IRLit (IRLitInt rowCells),
                                         unitLet (IRAssign (IRVar (accId, accT), comb')) (IRLit IRLitUnit))
-                        ([ accId, seed ], upd, (node, cont)))
+                        ([ (accId, seed) ], upd, (node, cont)))
             // Spliced into the spine (a let chain, never a block value).
             let updatesAt (row: IRExpr) (isSeed: bool) (tail: IRExpr) =
                 List.foldBack (fun (_, upd, _) acc ->
@@ -997,7 +999,7 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
             let pre' =
                 if lo = 1L then pre @ fst (chainOf (updatesAt (IRLit (IRLitInt 0L)) true (IRLit IRLitUnit)))
                 else pre
-            let chain' = rebuild (pre' @ [ loopId, IRForRange (nId, IRLit (IRLitInt lo), IRLit (IRLitInt hi), step') ]) (IRVar (bufId, ringT))
+            let chain' = rebuild (pre' @ [ (loopId, IRForRange (nId, IRLit (IRLitInt lo), IRLit (IRLitInt hi), step')) ]) (IRVar (bufId, ringT))
             // the ring: every leading subscript of BUF, every BUF type
             let ringed =
                 mapIRExpr (fun x ->
@@ -1033,14 +1035,15 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
 let windowRecFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: IRCallable list) (foreign: Set<IRId> option) (singleModule: bool) : IRModule =
     let writes = scheduleMayWriteIn programFuncs modul
     let callables = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in programFuncs do callables.[f.Id] <- f
-    for f in modul.Functions do callables.[f.Id] <- f
+    for f in programFuncs do callables[f.Id] <- f
+    for f in modul.Functions do callables[f.Id] <- f
     let resolveE (e: IRExpr) = match e with IRVar (kid, _) -> (match callables.TryGetValue kid with | true, c -> Some c | _ -> None) | _ -> None
     let mentions = recFoldMentions
     let count (vid: IRId) (e: IRExpr) =
         let mutable n = 0
         iterIRExpr (fun x -> match x with IRVar (id, _) when id = vid -> n <- n + 1 | _ -> ()) e
         n
+    // WALKER: spine -- splits a let chain into (statements, final value); default ([], e) = "end of the chain", safe because each caller (wrTryRegion, wrAuditRegion, the interval upTo) matches the final value's shape or includes it, else declines
     let rec chainOf (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
         match e with
         | IRLet (id, v, b) -> let s, fin = chainOf b in (id, v) :: s, fin
@@ -1055,6 +1058,7 @@ let windowRecFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: I
     // and scalar arithmetic) runs at its type's materialization, outside what
     // the shared write analysis walks: its effects are unaudited.
     let typeCarriedSimple (e: IRExpr) =
+        // WALKER: whitelist -- admits type-carried extents of literals, names and scalar arithmetic; default false = "computes", safe because typeCarriedSimple then fails and wrTryRegion's typesQuiet declines the ring
         let rec simple (x: IRExpr) =
             match x with
             | IRLit _ | IRVar _ | IRParam _ -> true
@@ -1095,7 +1099,6 @@ let windowRecFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: I
                     | _ -> ()) x
         roots |> List.iter visit
         List.ofSeq out, List.ofSeq payloads
-    let reachableCallables (roots: IRExpr list) : IRCallable list = fst (reachableFrom roots)
     // A DEFERRED value a moved kernel could force (B1 review, fable round 1:
     // a fold kernel reading `d(i)` of a deferred module map ran d's kernel --
     // and its panic -- inside the sweep): every let value of the program
@@ -1267,6 +1270,7 @@ let windowRecFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: I
              | Some (Ok e', ev) ->
                 record subject Blade.Effects.Applied ev
                 // the rewritten region's tail may hold further regions
+                // WALKER: spine -- after a ring rewrite, follows the new prefix lets to the trajectory's own let to keep rewriting its tail; default x = "not found", safe because windowRecFoldsModule then leaves that tail as written (no further ring)
                 let rec descend (x: IRExpr) =
                     match x with
                     | IRLet (t, b, rest) when t = tId -> IRLet (t, b, rw rest)

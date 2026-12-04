@@ -1227,7 +1227,7 @@ type Subst() =
     /// is NOT rolled back -- ids minted by the discarded attempt stay unused,
     /// so nothing it built can collide with what is minted next.
     member _.Snapshot() : obj =
-        box (map, typeVarScope, arityConstraints, literalDefaults, wideDefaultVars, knownTypeVarNames, polymorphicIds,
+        Blade.Nullness.boxed (map, typeVarScope, arityConstraints, literalDefaults, wideDefaultVars, knownTypeVarNames, polymorphicIds,
              rankLowerBounds, indexDefaults, paramDefaults,
              (elemCasts, elemCastMemo, elemCastPartner, elemCastDropUnits, elemBoolMemo, scalarPins), elemHints)
 

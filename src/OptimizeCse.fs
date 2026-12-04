@@ -35,7 +35,7 @@ let cseModule (modul: IRModule) : IRModule =
         let body =
             mapIRExpr (fun e ->
                 match e with
-                | IRVar (id, t) when Map.containsKey id subst -> IRVar (subst.[id], t)
+                | IRVar (id, t) when Map.containsKey id subst -> IRVar (subst[id], t)
                 | _ -> floatBitsLit e) f.Body
         { f with
             Id = 0
@@ -53,8 +53,8 @@ let cseModule (modul: IRModule) : IRModule =
             let r =
                 match byKey.TryGetValue k with
                 | true, first -> first
-                | _ -> byKey.[k] <- f.Id; f.Id
-            repOf.[f.Id] <- r
+                | _ -> byKey[k] <- f.Id; f.Id
+            repOf[f.Id] <- r
             r
     let canon (e: IRExpr) : IRExpr =
         mapIRExpr (fun n ->
@@ -64,6 +64,7 @@ let cseModule (modul: IRModule) : IRModule =
                  | Some f -> IRVar (representative f, t)
                  | None -> n)
             | _ -> floatBitsLit n) e
+    // WALKER: spine -- a body's let spine, nested let values flattened in order; default ([], e) = "the return value", safe because rewriteBody shares values only among the listed lets and rebuilds them in front of the return
     let rec unroll (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
         match e with
         | IRLet (id, v, body) ->
@@ -93,7 +94,7 @@ let cseModule (modul: IRModule) : IRModule =
                 else
                     mapIRExpr (fun n ->
                         match n with
-                        | IRVar (id, t) when subst.ContainsKey id -> IRVar (subst.[id], t)
+                        | IRVar (id, t) when subst.ContainsKey id -> IRVar (subst[id], t)
                         | _ -> n) e
             let kept = ResizeArray<IRId * IRExpr>()
             let pairs = ResizeArray<IRId * IRId>()
@@ -120,7 +121,7 @@ let cseModule (modul: IRModule) : IRModule =
                             | true, d -> d
                             | _ ->
                                 let d = factsIn (Set.add x visiting) dv
-                                deferredFacts.[x] <- d
+                                deferredFacts[x] <- d
                                 d
                         r <- { MayWrite = r.MayWrite || d.MayWrite; Repeatable = r.Repeatable && d.Repeatable }
                     | _ -> ()
@@ -160,10 +161,10 @@ let cseModule (modul: IRModule) : IRModule =
                         let cv = canon v
                         match available.TryGetValue cv with
                         | true, earlier -> Some earlier
-                        | _ -> available.[cv] <- id; None
+                        | _ -> available[cv] <- id; None
                 match dup with
                 | Some earlier ->
-                    subst.[id] <- earlier
+                    subst[id] <- earlier
                     pairs.Add((id, earlier))
                 | None -> kept.Add((id, v))
                 if vf.MayWrite then available.Clear()
@@ -182,7 +183,7 @@ let cseModule (modul: IRModule) : IRModule =
                 // this body: that callable's capture list and body name the
                 // dropped id, and codegen forwards captures by name, so both
                 // are rewritten too (ids are program-global, so this is exact).
-                for (j, i) in pairs do moduleSubst.[j] <- i
+                for (j, i) in pairs do moduleSubst[j] <- i
                 Blade.Effects.Decisions.record
                     { Blade.Effects.Rule = "cse"; Version = 2
                       Span = Blade.Ast.noSpan; Subject = f.SourceName
@@ -195,11 +196,11 @@ let cseModule (modul: IRModule) : IRModule =
         let fix (e: IRExpr) =
             mapIRExpr (fun n ->
                 match n with
-                | IRVar (id, t) when moduleSubst.ContainsKey id -> IRVar (moduleSubst.[id], t)
+                | IRVar (id, t) when moduleSubst.ContainsKey id -> IRVar (moduleSubst[id], t)
                 | _ -> n) e
         { modul with
             Functions =
                 rewritten |> List.map (fun g ->
                     { g with
                         Body = fix g.Body
-                        Captures = g.Captures |> List.map (fun c -> if moduleSubst.ContainsKey c.Id then { c with Id = moduleSubst.[c.Id] } else c) }) }
+                        Captures = g.Captures |> List.map (fun c -> if moduleSubst.ContainsKey c.Id then { c with Id = moduleSubst[c.Id] } else c) }) }

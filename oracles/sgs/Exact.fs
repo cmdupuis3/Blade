@@ -83,5 +83,5 @@ module Exact =
         let ma, mb = mean a, mean b
         let mutable acc = zero
         for t in 0 .. n - 1 do
-            acc <- add acc (mul (sub (ofFloat a.[t]) ma) (sub (ofFloat b.[t]) mb))
+            acc <- add acc (mul (sub (ofFloat (a[t])) ma) (sub (ofFloat (b[t])) mb))
         toFloat (divInt acc n)

@@ -17,7 +17,7 @@ module MomentCumulant =
     /// the number of blocks differs between the two directions.
     let private convolve (weight: int -> float) (source: SymTensor.T[]) : SymTensor.T[] =
         let r = source.Length
-        let d = source.[0].Dim
+        let d = source[0].Dim
         [| for k in 1 .. r ->
              let out = SymTensor.create d k
              for labels in SymTensor.enumerate d k do
@@ -25,8 +25,8 @@ module MomentCumulant =
                  for partition in Combinatorics.setPartitions k do
                      let mutable prod = weight partition.Length
                      for block in partition do
-                         let sub = block |> Array.map (fun pos -> labels.[pos])
-                         prod <- prod * SymTensor.get source.[sub.Length - 1] sub
+                         let sub = block |> Array.map (fun pos -> labels[pos])
+                         prod <- prod * SymTensor.get (source[sub.Length - 1]) sub
                      total <- total + prod
                  SymTensor.set out labels total
              out |]

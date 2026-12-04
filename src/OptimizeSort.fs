@@ -37,24 +37,12 @@ module Blade.OptimizeSort
 open Blade.Types
 open Blade.IR
 open Blade.OptimizeGates
+open Blade.OptimizePlans
 
-type SortFormPlan = {
-    /// The key callable's id (the side-table key).
-    KeyId: IRId
-    /// The operand is a single-slot plain rank-1 range and the identity form
-    /// is admitted.
-    Identity: bool
-    /// The key cache is admitted.
-    KeyCache: bool
-}
-
-/// AsyncLocal like EquiJoinTable; reset once per program in Lowering.
+/// A table of the compilation's `OptimizerPlans` (OptimizePlans.fs).
 module SortFormTable =
-    open System.Threading
-    let private cell = new AsyncLocal<Map<IRId, SortFormPlan>>()
-    let private get () = match box cell.Value with null -> Map.empty | _ -> cell.Value
-    let reset () = cell.Value <- Map.empty
-    let record (p: SortFormPlan) = cell.Value <- Map.add p.KeyId p (get ())
+    let private get () = (plans ()).Sort.SortForm
+    let record (p: SortFormPlan) = updatePlans (fun q -> { q with Sort = { q.Sort with SortForm = Map.add p.KeyId p (get ()) } })
     let tryKey (id: IRId) : SortFormPlan option = Map.tryFind id (get ())
 
 /// BLADE_SORT_FORM=0|off: every sort keeps the general form (a range operand
@@ -97,12 +85,12 @@ let planSortForms (programFuncs: IRCallable list) (modul: IRModule) : unit =
     // The deferred predicate (G98's lesson: the program's classifier plus the
     // same let rules, and unknown binders fail closed).
     let letValues = System.Collections.Generic.Dictionary<IRId, IRExpr>()
-    for b in modul.Bindings do letValues.[b.Id] <- b.Value
+    for b in modul.Bindings do letValues[b.Id] <- b.Value
     for b in modul.Bindings do
         for e in Blade.Optimize.bindingPayload modul b do
-            iterIRExpr (fun n -> match n with IRLet (id, v, _) -> letValues.[id] <- v | _ -> ()) e
+            iterIRExpr (fun n -> match n with IRLet (id, v, _) -> letValues[id] <- v | _ -> ()) e
     for f in modul.Functions do
-        iterIRExpr (fun n -> match n with IRLet (id, v, _) -> letValues.[id] <- v | _ -> ()) f.Body
+        iterIRExpr (fun n -> match n with IRLet (id, v, _) -> letValues[id] <- v | _ -> ()) f.Body
     let known = System.Collections.Generic.HashSet<IRId>(letValues.Keys)
     for f in modul.Functions do
         known.Add f.Id |> ignore
@@ -225,27 +213,12 @@ let planSortForms (programFuncs: IRCallable list) (modul: IRModule) : unit =
 /// BLADE_SORT_TERMINAL=0|off keeps the sorted output stored. Unset = on.
 let sortTerminalEnabled () = Blade.Toolchain.envFlag Blade.Knobs.sortTerminal true
 
-type SortTerminalPlan = {
-    SortId: IRId
-    FoldId: IRId
-    FoldName: string
-    Kernel: IRExpr
-    Seed: IRExpr option
-    Evidence: string list
-    /// The sort site's handshake: the accumulator's C++ name, published only
-    /// when the terminal form was emitted (reset at every sort emission).
-    Fed: string option ref
-}
-
 module SortTerminalTable =
-    open System.Threading
-    type private State = { BySort: Map<IRId, SortTerminalPlan>; ByFold: Map<IRId, SortTerminalPlan> }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> { BySort = Map.empty; ByFold = Map.empty } | _ -> cell.Value
-    let reset () = cell.Value <- { BySort = Map.empty; ByFold = Map.empty }
+    let private get () = (plans ()).Sort.SortTerminal
+    let private put (s: SortTerminalTableState) = updatePlans (fun p -> { p with Sort = { p.Sort with SortTerminal = s } })
     let record (p: SortTerminalPlan) =
         let s = get ()
-        cell.Value <- { BySort = Map.add p.SortId p s.BySort; ByFold = Map.add p.FoldId p s.ByFold }
+        put { BySort = Map.add p.SortId p s.BySort; ByFold = Map.add p.FoldId p s.ByFold }
     let trySort (id: IRId) : SortTerminalPlan option = Map.tryFind id (get ()).BySort
     let tryFold (id: IRId) : SortTerminalPlan option = Map.tryFind id (get ()).ByFold
 
@@ -368,7 +341,7 @@ let planSortTerminal (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
                                  match seedOk with
                                  | Error why -> Error why
                                  | Ok seedLine ->
-                                 let between = arr.[si + 1 .. fi - 1]
+                                 let between = arr[si + 1 .. fi - 1]
                                  match between |> Array.tryFind (fun b ->
                                          let ps = Blade.Optimize.bindingPayload modul b
                                          (ps @ (ps |> List.collect Blade.Optimize.embeddedExtentExprs) @ Blade.Optimize.irTypeExtentExprs b.Type) |> List.exists writes) with

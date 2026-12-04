@@ -35,7 +35,7 @@ module Oracle =
         0.7 * cos (y + 1.1) + 0.6 * cos (x + 3.0 * y + 2.0) + 0.5 * cos (z + 0.7)
     let u1 (x: float) (y: float) (z: float) : float =
         0.8 * cos (x + 0.3) + 0.6 * cos (x + 3.0 * y + 2.0) - 0.6 * cos (z + 0.7)
-    let u2 (x: float) (y: float) (z: float) : float =
+    let u2 (x: float) (y: float) (_z: float) : float =
         -0.5 * cos (x + 0.3) + 0.4 * cos (y + 1.1) - 0.9 * cos (x + 3.0 * y + 2.0)
 
     let private fieldAt (c: int) (i: int) (j: int) (k: int) : float =
@@ -68,17 +68,17 @@ module Oracle =
     /// formula the compiler emits. The raw second moments and means are the
     /// float ascending-sum values the userland route of sgs/005 pins.
     let private tau (rows: float[][]) : float[] * float[] * float[] =
-        let t = float rows.[0].Length
+        let t = float (rows[0].Length)
         let mean (r: float[]) = Array.sum r / t
         let mu = rows |> Array.map mean
         let prodsum (a: float[]) (b: float[]) =
             let mutable acc = 0.0
             for i in 0 .. a.Length - 1 do
-                acc <- acc + a.[i] * b.[i]
+                acc <- acc + a[i] * b[i]
             acc
         let pairs = [| (0, 0); (0, 1); (0, 2); (1, 1); (1, 2); (2, 2) |]
-        let raw = pairs |> Array.map (fun (a, b) -> prodsum rows.[a] rows.[b] / t)
-        let cen = pairs |> Array.map (fun (a, b) -> Exact.centralComoment rows.[a] rows.[b])
+        let raw = pairs |> Array.map (fun (a, b) -> prodsum (rows[a]) (rows[b]) / t)
+        let cen = pairs |> Array.map (fun (a, b) -> Exact.centralComoment (rows[a]) (rows[b]))
         raw, mu, cen
 
     let dump () =
@@ -102,13 +102,13 @@ module Oracle =
         // is +-*/ and pins bit-exactly), both stress routes, Galilean shift ----
         let rows = tileRows ()
         let u0shift = [| 0.3; -0.2; 0.5 |]
-        let rowsShift = rows |> Array.mapi (fun c r -> r |> Array.map (fun v -> v + u0shift.[c]))
-        arr "tile_u0" rows.[0]
-        arr "tile_u1" rows.[1]
-        arr "tile_u2" rows.[2]
-        arr "tile_v0" rowsShift.[0]
-        arr "tile_v1" rowsShift.[1]
-        arr "tile_v2" rowsShift.[2]
+        let rowsShift = rows |> Array.mapi (fun c r -> r |> Array.map (fun v -> v + u0shift[c]))
+        arr "tile_u0" (rows[0])
+        arr "tile_u1" (rows[1])
+        arr "tile_u2" (rows[2])
+        arr "tile_v0" (rowsShift[0])
+        arr "tile_v1" (rowsShift[1])
+        arr "tile_v2" (rowsShift[2])
         let raw, mu, cen = tau rows
         let rawS, muS, cenS = tau rowsShift
         arr "m2_raw" raw
@@ -148,7 +148,7 @@ module Oracle =
             let g = fdGradAt i j k
             for c in 0 .. 2 do
                 for d in 0 .. 2 do
-                    printfn "g%d%d_%d%d%d = %s" c d i j k (f2s g.[c].[d])
+                    printfn "g%d%d_%d%d%d = %s" c d i j k (f2s (g[c][d]))
         // box_filter: all 24 tile means (W = 2)
         for c in 0 .. 2 do
             for ti in 0 .. 1 do

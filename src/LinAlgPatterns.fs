@@ -180,14 +180,14 @@ let resolveBlasTier () : BlasTier =
 /// one pipeline's repro body switch every other pipeline's routes off. Lives
 /// HERE (not CodeGenState) because this module compiles first and owns the
 /// gates.
-let private reproScopeStorage = System.Threading.AsyncLocal<int ref>()
+let private reproScopeStorage = System.Threading.AsyncLocal<int ref | null>()
 let reproScopeDepth () : int ref =
-    let v = reproScopeStorage.Value
-    if isNull (box v) then
+    match reproScopeStorage.Value with
+    | null ->
         let fresh = ref 0
         reproScopeStorage.Value <- fresh
         fresh
-    else v
+    | v -> v
 let reproScopeActive () = (reproScopeDepth ()).Value > 0
 /// A fresh per-flow depth (never a mutation of an inherited ref): called at
 /// every program-assembly entry, beside CodeGenState.beginEmission.

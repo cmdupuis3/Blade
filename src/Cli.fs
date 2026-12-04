@@ -169,7 +169,7 @@ let private dispatchInner (args: string[]) : int =
             // program runs there): see ProviderRegistry.SourceBase.
             let inSourceDir (f: string) (body: unit -> int) : int =
                 let dir =
-                    try Some (System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath f))
+                    try Blade.Nullness.directoryOf (System.IO.Path.GetFullPath f)
                     with _ -> None
                 // ...and these five whole-program verbs are the ones that share
                 // one hidden raw read among a module's masked reads of one
@@ -243,7 +243,7 @@ let private escapedSourceMap (args: string[]) (d: Blade.Diagnostics.Diagnostic) 
     let file = match d.Span.File with Some f when File.Exists f -> Some f | _ -> fileArg
     match file with
     | Some f when d.Span.StartLine > 0 && d.Code = Blade.StackGuard.Code ->
-        (try Some (Blade.Diagnostics.SourceMap.ofSources [ f, File.ReadAllText f ]) with _ -> None)
+        (try Some (Blade.Diagnostics.SourceMap.ofSources [ (f, File.ReadAllText f) ]) with _ -> None)
     | _ -> None
 
 /// Top-level error boundary: turns any escaping exception into a rendered
@@ -266,7 +266,7 @@ let dispatch (args: string[]) : int =
         // keeps the ICE from reading as "internal compiler error: " with
         // nothing after the colon.
         let detail =
-            if System.String.IsNullOrWhiteSpace ex.Message then ex.GetType().FullName
+            if System.String.IsNullOrWhiteSpace ex.Message then (match ex.GetType().FullName with null -> ex.GetType().Name | n -> n)
             else ex.Message
         let d = Blade.Diagnostics.Codes.ice detail
         let useColor = not System.Console.IsErrorRedirected

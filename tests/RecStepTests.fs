@@ -32,7 +32,7 @@ open Blade
 open Blade.Lowering
 open Blade.Tests.TestHarness
 
-let private pinEnv (name: string) (value: string) =
+let private pinEnv (name: string) (value: string | null) =
     let prior = Environment.GetEnvironmentVariable(name)
     Environment.SetEnvironmentVariable(name, value)
     { new IDisposable with
@@ -115,7 +115,7 @@ let private programs = [ square; outer; plain; stored ]
 
 /// One regime: name, repro, contraction, OMP_NUM_THREADS, OMP_THREAD_LIMIT
 /// (null = unset), the actual team expected, bitwise on the scalar.
-type private Regime = { RName: string; Repro: bool; Contract: string; Threads: string; Limit: string; Team: int; Bitwise: bool }
+type private Regime = { RName: string; Repro: bool; Contract: string; Threads: string; Limit: string | null; Team: int; Bitwise: bool }
 
 let private regimes =
     let r n rp c t l team bw = { RName = n; Repro = rp; Contract = c; Threads = t; Limit = l; Team = team; Bitwise = bw }
@@ -142,7 +142,7 @@ let private injectProbe (p: Program) (cpp0: string) : string option =
     let defAt = cpp.IndexOf("{\n", fAt)
     let m = System.Text.RegularExpressions.Regex.Match(cpp.Substring(defAt), @"Array<double, 2> (__v\d+) = \{ allocate")
     if not m.Success then None else
-    let buf = m.Groups.[1].Value
+    let buf = m.Groups[1].Value
     let freeLine = $"    deallocate<typename promote<double, 2>::type, nullptr>({buf}.data, {buf}.extents);"
     let freeAt = cpp.IndexOf(freeLine, defAt)
     if freeAt < 0 then None else
@@ -164,7 +164,7 @@ let private runProc (exe: string) (timeoutMs: int) =
     psi.RedirectStandardError <- true
     psi.UseShellExecute <- false
     psi.CreateNoWindow <- true
-    use proc = Process.Start(psi)
+    use proc = Blade.Nullness.startProcess psi
     let o = Blade.Runtime.readToEndOffPool proc.StandardOutput
     let e = Blade.Runtime.readToEndOffPool proc.StandardError
     if proc.WaitForExit(timeoutMs) then Ok (proc.ExitCode, o.Result, e.Result)
@@ -232,11 +232,11 @@ let runRecStepTests () : BlockResult =
                 CodeGen.takeUnhandledIRNodeDiagnostics () |> ignore
                 Ok cpp
         with ex -> Error ("codegen raised: " + ex.Message)
-    let buildRun (stem: string) (cpp: string) (threads: string) (limit: string) : Result<string, string> =
+    let buildRun (stem: string) (cpp: string) (threads: string) (limit: string | null) : Result<string, string> =
         let file = Path.Combine(work, stem + ".cpp")
         File.WriteAllText(file, cpp)
         match Build.compileCpp file work with
-        | Error e -> Error ("compile: " + (if e.Length > 400 then e.Substring(0, 400) else e))
+        | Error e -> Error ("compile: " + (let e = Build.BuildFailure.text e in if e.Length > 400 then e.Substring(0, 400) else e))
         | Ok exe ->
             use _t = pinEnv "OMP_NUM_THREADS" threads
             use _l = pinEnv "OMP_THREAD_LIMIT" limit

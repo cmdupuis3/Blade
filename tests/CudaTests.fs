@@ -171,10 +171,10 @@ let runCudaTests () : Blade.Tests.TestHarness.BlockResult =
         // Compile a plain host .cpp (the oracle) without MinGW on Windows: there
         // we use nvcc to drive cl.exe (single MSVC toolchain, consistent with the
         // cuda variant's host half). On Linux, g++ via compileCpp.
-        let compileHost (cppFile: string) : Result<string, string> =
+        let compileHost (cppFile: string) : Result<string, BuildFailure> =
             if onWindows then
                 let cppFull = Path.GetFullPath(cppFile)
-                let exeFull = Path.ChangeExtension(cppFull, ".exe")
+                let exeFull = Blade.Nullness.changeExtension cppFull ".exe"
                 // Stays at -O2, NOT Build.optFlags: this is an nvcc invocation
                 // (cl.exe host), and nvcc's host-flag translation does not take
                 // -march cleanly on Windows. Same rule as Build.fs's CUDA paths.
@@ -1261,7 +1261,7 @@ let runCublasSwapTests () : Blade.Tests.TestHarness.BlockResult =
           FailedNames = ["cublas_swap_tests.cu missing"] }
     else
         let exeExt = if onWindows then ".exe" else ".out"
-        let exePath = Path.ChangeExtension(testSrc, exeExt)
+        let exePath = Blade.Nullness.changeExtension testSrc exeExt
         // Compiled IN cppDir so `#include "blade_linalg_cuda.hpp"` (and the
         // views header it pulls in) resolve to the SHIPPED headers the codegen
         // path deploys — testing a stale copy would defeat the point. nvcc stays
@@ -1278,7 +1278,7 @@ let runCublasSwapTests () : Blade.Tests.TestHarness.BlockResult =
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cppDir
-            use p = Process.Start(psi)
+            use p = Blade.Nullness.startProcess psi
             let o = Blade.Runtime.readToEndOffPool p.StandardOutput
             let e = Blade.Runtime.readToEndOffPool p.StandardError
             let exited = p.WaitForExit(timeoutMs)
@@ -1302,13 +1302,13 @@ let runCublasSwapTests () : Blade.Tests.TestHarness.BlockResult =
             let m =
                 System.Text.RegularExpressions.Regex.Match(
                     outText, @"CUBLAS SWAP TESTS:\s*(\d+)/(\d+)\s*passed")
-            let pPassed = if m.Success then int m.Groups.[1].Value else 0
-            let pTotal = if m.Success then int m.Groups.[2].Value else 0
+            let pPassed = if m.Success then int (m.Groups[1].Value) else 0
+            let pTotal = if m.Success then int (m.Groups[2].Value) else 0
             let failNames =
                 outText.Split('\n')
                 |> Array.choose (fun l ->
                     let fm = System.Text.RegularExpressions.Regex.Match(l, @"\[FAIL\]:\s*(.+)$")
-                    if fm.Success then Some (fm.Groups.[1].Value.Trim()) else None)
+                    if fm.Success then Some (fm.Groups[1].Value.Trim()) else None)
                 |> Array.toList
             // Same doctrine as the linalg probe: the summary line must be
             // present before an exit 0 counts as a pass, so a binary that
@@ -1379,21 +1379,21 @@ let runCublasFailureExitTests () : Blade.Tests.TestHarness.BlockResult =
     let built =
         withEnv [ ("BLADE_CUBLAS", "1"); ("BLADE_BLAS", "0") ] (fun () ->
             match lower src with
-            | Error e -> Error ($"lower: {e}")
+            | Error e -> Error (false, $"lower: {e}")
             | Ok ir ->
                 let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir "cublas_failure_exit"
                 if not (cpp.Contains "blade_cuda_bind_panic(&blade_rt::dll_panic)") then
-                    Error "the host does not bind its panic into the shim (emission)"
+                    Error (false, "the host does not bind its panic into the shim (emission)")
                 else
                     CodeGen.deployRuntimeHeaders outDir
                     let cppFile = Path.Combine(outDir, "cublas_failure_exit.cpp")
                     File.WriteAllText(cppFile, cpp)
-                    compileCpp cppFile outDir)
+                    compileCpp cppFile outDir |> Result.mapError (fun f -> (BuildFailure.isSkip f, BuildFailure.text f)))
     match built with
-    | Error e when isSkipError e ->
+    | Error (true, e) ->
         printfn "Skipped: %s" e
         { Block = blockName; Passed = 0; Failed = 0; Skipped = 1; FailedNames = [] }
-    | Error e ->
+    | Error (_, e) ->
         check "cuBLAS-routed program builds (nvcc shim DLL + g++ host)" false e
         printFooter blockName ["FAILED"]
         { Block = blockName; Passed = passed; Failed = failedNames.Count; Skipped = 0; FailedNames = List.ofSeq failedNames }
@@ -1414,12 +1414,12 @@ let runCublasFailureExitTests () : Blade.Tests.TestHarness.BlockResult =
                     let cppFile = Path.Combine(outDir, "cublas_failure_exit_ref.cpp")
                     File.WriteAllText(cppFile, cpp)
                     match compileCpp cppFile outDir with
-                    | Error e -> Error e
+                    | Error e -> Error (BuildFailure.text e)
                     | Ok refExe ->
                         match runExecutable refExe with
                         | Ok (0, out) -> (match gLine out with Some l -> Ok l | None -> Error ($"no `G = ` line: {out}"))
                         | Ok (code, out) -> Error ($"exit {code}: {out}")
-                        | Error e -> Error e)
+                        | Error e -> Error (BuildFailure.text e))
         (match withEnv [ ("BLADE_RUN_RECORD", recPath) ] (fun () -> runExecutable exe) with
          | Ok (0, out) ->
              (match reference with
@@ -1430,7 +1430,7 @@ let runCublasFailureExitTests () : Blade.Tests.TestHarness.BlockResult =
              check "device run: the record reports ok"
                  (File.Exists recPath && (File.ReadAllText recPath).Contains "\"status\":{\"ok\":true}") recPath
          | Ok (code, out) -> check "device run exits 0" false ($"exit {code}: {out}")
-         | Error e -> check "device run" false e)
+         | Error e -> check "device run" false (BuildFailure.text e))
         if File.Exists recPath then File.Delete recPath
         // No device: the shim's first CUDA call fails INSIDE the DLL.
         (match withEnv [ ("BLADE_RUN_RECORD", recPath); ("CUDA_VISIBLE_DEVICES", "-1") ] (fun () -> runExecutable exe) with
@@ -1444,6 +1444,6 @@ let runCublasFailureExitTests () : Blade.Tests.TestHarness.BlockResult =
                  let js = File.ReadAllText recPath
                  check "no device: the run record is written on the DLL-side failure, carrying BL8005"
                      (js.Contains "\"status\":{\"ok\":false,\"code\":\"BL8005\"") js
-         | Error e -> check "no-device run" false e)
+         | Error e -> check "no-device run" false (BuildFailure.text e))
         printFooter blockName [ $"{passed} passed"; $"{failedNames.Count} failed" ]
         { Block = blockName; Passed = passed; Failed = failedNames.Count; Skipped = 0; FailedNames = List.ofSeq failedNames }

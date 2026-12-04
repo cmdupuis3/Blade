@@ -32,6 +32,7 @@ let private literal64 = function
 /// Deliberately smaller than IRTotality: no calls, effects, reads, casts or
 /// implicit prelude. Unknown effect summaries and mutable capture *flags* are
 /// not evidence of mutation; the actual closed bodies and all assignments are.
+// WALKER: whitelist -- admits Float64 literals, listed Float64 vars and + - * / and negation of them; default false = "not admitted", safe because tryPlan's kernel pattern then fails and the private spool plan is not formed
 let rec private scalarBody (ids: Set<IRId>) = function
     | IRLit (IRLitFloat _) -> true
     | IRVar (id, ty) -> ids.Contains id && scalar64 ty
@@ -54,13 +55,13 @@ let ownerConflict (ids: Set<IRId>) =
         || (CompactionTable.tryMask id).IsSome || (CompactionTable.tryCompound id).IsSome
         || (CompactionTable.tryFoldMap id).IsSome || not (CompactionTable.foldsOf id).IsEmpty
         || (CompactRowTable.tryProducer id).IsSome || (CompactRowTable.tryConsumer id).IsSome
-        || (PoolReuseTable.tryReturnDonor id).IsSome
+        || (Blade.OptimizePlans.PoolReuseTable.tryReturnDonor id).IsSome
         // a sibling-map member's loop may move (round 4 wave 4, E1): fail closed
         || (SiblingMapTable.tryMember id).IsSome
         || (ids |> Set.exists (fun source -> (OrbitPullTable.tryAudit id source).IsSome))))
-    || (PoolReuseTable.donors () |> Map.exists (fun k v -> ids.Contains k || ids.Contains v))
-    || (PoolReuseTable.returnDonors () |> Map.exists (fun k v -> ids.Contains k || ids.Contains v))
-    || (PoolReuseTable.currentReturnDonor () |> Option.exists ids.Contains)
+    || (Blade.OptimizePlans.PoolReuseTable.donors () |> Map.exists (fun k v -> ids.Contains k || ids.Contains v))
+    || (Blade.OptimizePlans.PoolReuseTable.returnDonors () |> Map.exists (fun k v -> ids.Contains k || ids.Contains v))
+    || (Blade.OptimizePlans.PoolReuseTable.currentReturnDonor () |> Option.exists ids.Contains)
     || (MemberHoistTable.all () |> List.exists (fun p ->
             ids.Contains p.HostId || ids.Contains p.SetId || not (Set.intersect ids p.Kernels).IsEmpty))
 
@@ -152,8 +153,8 @@ let tryPlan (policy: PrivateSpoolPolicy) (printDemand: Set<string> option) (prog
                 flags f && f.Captures.IsEmpty && f.Params.Length = 2
                 && (match f.Body with
                     | IRBinOp (IRElementwise, IRAdd, IRVar (a, at), IRVar (b, bt), _) ->
-                        a = f.Params.[0].VarId && b = f.Params.[1].VarId && scalar64 at && scalar64 bt
-                        && a <> b && f.Params.[0].Index = 0 && f.Params.[1].Index = 1
+                        a = f.Params[0].VarId && b = f.Params[1].VarId && scalar64 at && scalar64 bt
+                        && a <> b && f.Params[0].Index = 0 && f.Params[1].Index = 1
                     | _ -> false))
         let candidates =
             m.Bindings |> List.windowed 4 |> List.choose (function
@@ -173,10 +174,10 @@ let tryPlan (policy: PrivateSpoolPolicy) (printDemand: Set<string> option) (prog
                                 | [ix] ->
                                     match ix.Extent with
                                     | IRLit (IRLitInt n) when n >= 0L && plain n spec.VarType
-                                                                         && unaryMap n m.Bindings.[si] pi && unaryMap n p ri
+                                                                         && unaryMap n (m.Bindings[si]) pi && unaryMap n p ri
                                                                          && p.Type = pi.OutputType && pt = p.Type && ept = p.Type
-                                                                         && m.Bindings.[si].Type = mkArrayLike spec.VarType
-                                                                         && m.Bindings.[si].Value = IRLit IRLitUnit
+                                                                         && m.Bindings[si].Type = mkArrayLike spec.VarType
+                                                                         && m.Bindings[si].Value = IRLit IRLitUnit
                                                                          && flags pk && flags rk && pk.Params.Length = 1 && rk.Params.Length = 1
                                                                          && pk.Captures.IsEmpty && rk.Captures.Length = 1
                                                                          && rk.Captures.Head.Id = b.Id && scalar64 rk.Captures.Head.Type
@@ -187,7 +188,7 @@ let tryPlan (policy: PrivateSpoolPolicy) (printDemand: Set<string> option) (prog
                                                                          && scalarBody (Set.ofList [rk.Params.Head.VarId;b.Id]) rk.Body ->
                                         Some {
                                             Module = m
-                                            Source = m.Bindings.[si]
+                                            Source = m.Bindings[si]
                                             Producer = p
                                             Statistic = t
                                             Barrier = b

@@ -76,7 +76,7 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
         |> List.distinct
     let slotElemIs (pred: IRType -> bool) (slots: int list) =
         if ps.Length = arrayTypes.Length then
-            slots |> List.exists (fun k -> k >= 0 && k < arrayTypes.Length && pred arrayTypes.[k].ElemType)
+            slots |> List.exists (fun k -> k >= 0 && k < arrayTypes.Length && pred (arrayTypes[k].ElemType))
         else
             arrayTypes |> List.exists (fun at -> pred at.ElemType)
     let rec complexElemT (t: IRType) =
@@ -97,7 +97,7 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
     let (body, written) = claimValueApartFromWrites env body
     let writeNote = claimWriteNote written
     let groupText (kw: string) (g: int list) =
-        let names = g |> List.distinct |> List.sort |> List.filter (fun k -> k >= 0 && k < ps.Length) |> List.map (fun k -> ps.[k].Name)
+        let names = g |> List.distinct |> List.sort |> List.filter (fun k -> k >= 0 && k < ps.Length) |> List.map (fun k -> ps[k].Name)
         $"""{kw}({String.concat ", " names})"""
     // One pair's outcome: Error = the refusal (it stops the walk), Ok =
     // (verdict, reason) for the group's record.
@@ -127,20 +127,20 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
         // Every deductive prover on the claimed pair, adjacent or not
         // (Deduce.provePair); an adjacent pair stage 3 proved keeps that proof.
         let proof =
-            if q = p + 1 && p < stage3Pairs.Length && stage3Pairs.[p] = provedLaw then
-                if Blade.Deduce.tablesPairLaw resolver ps.[p].VarId ps.[q].VarId body = provedLaw then Some Blade.Deduce.ProofMirror
+            if q = p + 1 && p < stage3Pairs.Length && stage3Pairs[p] = provedLaw then
+                if Blade.Deduce.tablesPairLaw resolver (ps[p].VarId) (ps[q].VarId) body = provedLaw then Some Blade.Deduce.ProofMirror
                 else Some Blade.Deduce.ProofRing
             else
                 Blade.Deduce.provePair (witnessInlineFn env) (witnessArrayKey env) env.Shared.Subst.Resolve resolver rankOf scalarParams
-                    ps.[p].VarId ps.[q].VarId negate body
+                    (ps[p].VarId) (ps[q].VarId) negate body
         // Complexity is judged per pair (an operand slot of the pair, or any
         // operand when rows and params are not 1:1); integer semantics likewise.
         let isComplex =
             if ps.Length = arrayTypes.Length then slotElemIs complexElemT [ p; q ]
             else slotElemIs complexElemT []
-        let (a, b) = (ps.[p], ps.[q])
+        let (a, b) = (ps[p], ps[q])
         let others = ps |> List.indexed |> List.filter (fun (k, _) -> k <> p && k <> q) |> List.map snd
-        let isInt = [ p; q ] |> List.exists (fun k -> k < arrayTypes.Length && intElemT arrayTypes.[k].ElemType)
+        let isInt = [ p; q ] |> List.exists (fun k -> k < arrayTypes.Length && intElemT (arrayTypes[k].ElemType))
         // The evaluator runs on EVERY claimed pair, proved or not, in the pass
         // that records and reports (`recordable`, rows as rows): its
         // counterexample outranks a proof (ClaimVerdicts.decide). The scalar-
@@ -194,7 +194,7 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
                         let mine =
                             results |> List.choose (fun ((p, q), (v, r)) ->
                                 if List.contains p members && List.contains q members then
-                                    Some ($"{ps.[p].Name}, {ps.[q].Name}", v, r)
+                                    Some ($"{ps[p].Name}, {ps[q].Name}", v, r)
                                 else None)
                         let (v, r) = ClaimVerdicts.combine mine
                         ClaimVerdicts.record kernelSpan "<kernel>" (groupText kw g) v (r + writeNote)
@@ -416,7 +416,7 @@ and isOpenElemType (env: TypeEnv) (t: IRType) : bool =
     | IRTInfer _ | IRTUnitAnnotated (IRTInfer _, _) -> true
     | _ -> false
 
-and zeroLitForElem (env: TypeEnv) (et: ElemType) : TypedExprKind =
+and zeroLitForElem (_env: TypeEnv) (et: ElemType) : TypedExprKind =
     match et with
     | ETInt32 | ETInt64 -> TExprLit (LitInt 0L)
     | ETBool -> TExprLit (LitBool false)
@@ -882,11 +882,11 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
         |> List.iter (fun (i, par) ->
             if (par = Blade.Deduce.PInv || par = Blade.Deduce.PNeg)
                && i + 1 < stage3Names.Length
-               && not (stage3Names.[i].StartsWith "__")
-               && not (stage3Names.[i + 1].StartsWith "__") then
+               && not (stage3Names[i].StartsWith "__")
+               && not (stage3Names[i + 1].StartsWith "__") then
                 Blade.TypeEnv.DeducedFacts.add
                     (Blade.TypeEnv.DeducedPairSym
-                        ("<kernel>", stage3Names.[i], stage3Names.[i + 1], i,
+                        ("<kernel>", stage3Names[i], stage3Names[i + 1], i,
                          par = Blade.Deduce.PNeg))
                     (if tKernel.Span = noSpan then tLoop.Span else tKernel.Span))
 
@@ -901,7 +901,7 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
         let renderGroups kw (groups: int list list) =
             groups |> List.choose (fun g ->
                 let names = g |> List.choose (fun i ->
-                    if i >= 0 && i < kParams.Length then Some kParams.[i] else None)
+                    if i >= 0 && i < kParams.Length then Some (kParams[i]) else None)
                 if List.isEmpty names then None
                 else Some ($"""{kw}({(String.concat ", " names)})"""))
         IdeDeductions.addKernel {
@@ -941,20 +941,11 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
         if lambdaInfo.Params.Length = arrayTypes.Length then
             // One param per operand: the pair's own operands decide.
             [i; i + 1] |> List.exists (fun k ->
-                k >= 0 && k < arrayTypes.Length && complexElem arrayTypes.[k].ElemType)
+                k >= 0 && k < arrayTypes.Length && complexElem (arrayTypes[k].ElemType))
         else
             // Rows and params are not 1:1 (virtual expansion, index-param
             // co-iteration, defaults): any complex operand keeps the refusal armed.
             arrayTypes |> List.exists (fun at -> complexElem at.ElemType)
-    let pairElemIsInt (i: int) =
-        let rec intElem (t: IRType) =
-            match IR.stripUnits (env.Shared.Subst.Resolve t) with
-            | IRTIdxTagged (inner, _) -> intElem inner
-            | IRTScalar (ETInt32 | ETInt64) -> true
-            | ArrayElem arr -> intElem arr.ElemType
-            | _ -> false
-        [i; i + 1] |> List.exists (fun k ->
-            k >= 0 && k < arrayTypes.Length && intElem arrayTypes.[k].ElemType)
     // WITNESSED LAW FAILURE, every claimed pair at every arity (kernelClaimCheck,
     // above the stage chain). Here every parameter is sampled as a SCALAR: the
     // kernel's input ranks are known only at buildApplyKernelGrid, which runs
@@ -973,7 +964,7 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
                    && (not needsComplexPair || pairElemIsComplex i)
                    && groups |> List.exists (fun g ->
                           List.contains i g && List.contains (i + 1) g) then
-                    Some (mk stage3Names.[i] stage3Names.[i + 1])
+                    Some (mk (stage3Names[i]) (stage3Names[i + 1]))
                 else None)
     let stage3Err =
         [ commGroups, Blade.Deduce.PNeg, false, (fun a b -> CommContradictsBody (a, b))
@@ -1019,15 +1010,15 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
         |> List.iter (fun (i, par) ->
             if (par = Blade.Deduce.PInv || par = Blade.Deduce.PNeg)
                && i + 1 < identities.Length
-               && sameIdentity identities.[i] identities.[i + 1]
+               && sameIdentity (identities[i]) (identities[i + 1])
                // Synthesized wrapper params (`__of13_0`, `__k13_0`) are not
                // names a user can write in a pin -- suppress; the pack-level
                // suggestion at the deferred-former seam names the REAL pack
                // param for exactly these kernels (and under --strict-pins an
                // unactionable suggestion would be an unfixable build break).
-               && not (stage3Names.[i].StartsWith "__")
-               && not (stage3Names.[i + 1].StartsWith "__") then
-                let (n1, n2) = (stage3Names.[i], stage3Names.[i + 1])
+               && not (stage3Names[i].StartsWith "__")
+               && not (stage3Names[i + 1].StartsWith "__") then
+                let (n1, n2) = (stage3Names[i], stage3Names[i + 1])
                 let msg =
                     if par = Blade.Deduce.PInv then
                         $"kernel deduces commutative in ({n1}, {n2}) and both positions receive the same array: output storage is DENSE today. Pin `where comm({n1}, {n2})` on the kernel to opt into compact symmetric (triangular) storage."
@@ -1082,16 +1073,16 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
     if not isReynolds && not isCoIterApply
         && lambdaInfo.Params.Length = identities.Length then
         let nameOf i =
-            if i >= 0 && i < lambdaInfo.Params.Length then lambdaInfo.Params.[i].Name
+            if i >= 0 && i < lambdaInfo.Params.Length then lambdaInfo.Params[i].Name
             else $"#{i}"
         let inertGroup (g: int list) =
             let slots = g |> List.filter (fun k -> k >= 0 && k < identities.Length)
             if slots.Length < 2 then None
             elif slots |> List.exists (fun k ->
                      slots |> List.exists (fun q ->
-                         q <> k && sameIdentity identities.[k] identities.[q])) then None
+                         q <> k && sameIdentity (identities[k]) (identities[q]))) then None
             elif slots |> List.exists (fun k ->
-                     k < arrayTypes.Length && arrayTypes.[k].IsVirtual) then Some slots
+                     k < arrayTypes.Length && arrayTypes[k].IsVirtual) then Some slots
             else None
         let report (kw: string) (idxTy: string) (pool: string) (g: int list) =
             match inertGroup g with
@@ -1123,18 +1114,18 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
     if not isReynolds && not isCoIterApply
         && lambdaInfo.Params.Length = identities.Length then
         let nameOf i =
-            if i >= 0 && i < lambdaInfo.Params.Length then lambdaInfo.Params.[i].Name
+            if i >= 0 && i < lambdaInfo.Params.Length then lambdaInfo.Params[i].Name
             else $"#{i}"
         let operandName i =
             if i < 0 || i >= identities.Length then $"#{i + 1}"
             else
-                match identities.[i] with
+                match identities[i] with
                 | AIDVariable n -> n
                 | AIDAlias (_, n) -> n
                 | AIDParameter (n, _) -> n
                 | _ -> $"operand {i + 1}"
         let real k = k >= 0 && k < identities.Length
-                     && not (k < arrayTypes.Length && arrayTypes.[k].IsVirtual)
+                     && not (k < arrayTypes.Length && arrayTypes[k].IsVirtual)
         // p and q (p < q) merge iff every step p..q-1 is an adjacent pair of
         // identical operands inside the same comm group -- the chain
         // rawAxisGroups.mergesWith.acrossArray builds.
@@ -1142,12 +1133,12 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
         let chained (g: int list) p q =
             [ p .. q - 1 ] |> List.forall (fun i ->
                 inSameGroup g i (i + 1) && real i && real (i + 1)
-                && sameIdentity identities.[i] identities.[i + 1])
+                && sameIdentity (identities[i]) (identities[i + 1]))
         let splitPair (g: int list) =
             let slots = g |> List.filter real |> List.distinct |> List.sort
             slots |> List.tryPick (fun p ->
                 slots |> List.tryPick (fun q ->
-                    if p < q && sameIdentity identities.[p] identities.[q] && not (chained g p q)
+                    if p < q && sameIdentity (identities[p]) (identities[q]) && not (chained g p q)
                     then Some (p, q) else None))
         match commGroups |> List.tryPick splitPair with
         | None -> ()
@@ -1158,7 +1149,7 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
             // The suggested order: move operand q to right after operand p;
             // the kernel's parameters follow the same move.
             let moved (xs: string list) =
-                let x = xs.[q]
+                let x = xs[q]
                 let without = xs |> List.indexed |> List.filter (fun (i, _) -> i <> q) |> List.map snd
                 let before, after = List.splitAt (p + 1) without
                 before @ [ x ] @ after
@@ -1241,7 +1232,6 @@ and buildApplyKernelShape (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups:
           ApplyOperands.ArrayTypes = arrayTypes; ApplyOperands.SharedIndexTypes = sharedIndexTypes
           ApplyOperands.LambdaInfo = lambdaInfo; ApplyOperands.Loop = tLoop; ApplyOperands.Kernel = tKernel
           ApplyOperands.IsReynolds = isReynolds; ApplyOperands.IsReynoldsAntisym = isReynoldsAntisym } = applyOps
-    let { ApplyGroups.IterGroups = iterGroups; ApplyGroups.AntisymStorageGroups = antisymStorageGroups } = applyGroups
     // Co-iteration INDEX-PARAM form: a co-iterated kernel may declare
     // N + R parameters -- one value per co-iterated array plus the R shared
     // iteration indices -- e.g. `for (uq, ph) in range<Y, X> <@>
@@ -1397,7 +1387,7 @@ and buildApplyKernelShape (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups:
                              // single pack param's element rank.
                              let pIdx = if i < paramTys.Length then i else paramTys.Length - 1
                              if pIdx >= 0 then
-                                 match rankOfCalleeParam paramTys.[pIdx] with
+                                 match rankOfCalleeParam (paramTys[pIdx]) with
                                  | Some r -> found <- Some r
                                  | None -> ())
                  | _ -> ()
@@ -1418,13 +1408,13 @@ and buildApplyKernelShape (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups:
             match t with
             | ArrayElem arr -> arr.IndexTypes.Length
             | IRTInfer _ when
-                (let pn = if i < lambdaInfo.Params.Length then lambdaInfo.Params.[i].Name else ""
+                (let pn = if i < lambdaInfo.Params.Length then lambdaInfo.Params[i].Name else ""
                  (paramRankFromFuncArg pn lambdaInfo.Body).IsSome) ->
-                let pn = lambdaInfo.Params.[i].Name
+                let pn = lambdaInfo.Params[i].Name
                 (paramRankFromFuncArg pn lambdaInfo.Body).Value
             | IRTInfer id when i < arrayTypes.Length && i < sDimsPerArray.Length ->
-                let arrTy = arrayTypes.[i]
-                let sDims = sDimsPerArray.[i]
+                let arrTy = arrayTypes[i]
+                let sDims = sDimsPerArray[i]
                 let raggedInnerCount =
                     arrTy.IndexTypes
                     |> List.filter (fun idx -> isRaggedInnerKind idx.IxKind)
@@ -1449,7 +1439,7 @@ and buildApplyKernelShape (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups:
                     | Some k when k > 0 -> Some k
                     | _ -> None
                 let pname =
-                    if i < lambdaInfo.Params.Length then lambdaInfo.Params.[i].Name else ""
+                    if i < lambdaInfo.Params.Length then lambdaInfo.Params[i].Name else ""
                 if raggedInnerCount > 0 && annotatedRank.IsNone
                    && not (paramUsedAsArray pname lambdaInfo.Body) then
                     0
@@ -1569,8 +1559,8 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                 |> List.mapi (fun i p ->
                     match IR.stripUnits (env.Shared.Subst.Resolve p.Type) with
                     | ArrayElem pArr when i < arrayTypes.Length && i < kernelInputRanks.Length ->
-                        let irank = kernelInputRanks.[i]
-                        let at = arrayTypes.[i]
+                        let irank = kernelInputRanks[i]
+                        let at = arrayTypes[i]
                         if irank > 0 && pArr.IndexTypes.Length = irank && at.IndexTypes.Length >= irank then
                             let fiber = at.IndexTypes |> List.skip (at.IndexTypes.Length - irank)
                             List.zip pArr.IndexTypes fiber
@@ -1597,8 +1587,8 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                 |> List.tryFindIndex (fun p -> p.Name = pname)
                 |> Option.bind (fun i ->
                     if i < arrayTypes.Length && i < kernelInputRanks.Length then
-                        let irank = kernelInputRanks.[i]
-                        let at = arrayTypes.[i]
+                        let irank = kernelInputRanks[i]
+                        let at = arrayTypes[i]
                         if irank > 0 && axis < irank && at.IndexTypes.Length >= irank then
                             List.tryItem (at.IndexTypes.Length - irank + axis) at.IndexTypes
                         else None
@@ -1613,7 +1603,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
             let capturedAxis (e: TypedExpr) (axis: int) : IRIndexType option =
                 match IR.stripUnits (env.Shared.Subst.Resolve e.Type) with
                 | ArrayElem a when axis < a.IndexTypes.Length ->
-                    let ix = a.IndexTypes.[axis]
+                    let ix = a.IndexTypes[axis]
                     (match ix.Extent with
                      | IRLit (IRLitInt _) -> Some ix
                      | _ -> None)
@@ -1632,7 +1622,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                      | FuncElem (paramTys, retTy) ->
                          (match IR.stripUnits (env.Shared.Subst.Resolve retTy) with
                           | ArrayElem rArr when axis < rArr.IndexTypes.Length ->
-                              let rec_ = rArr.IndexTypes.[axis]
+                              let rec_ = rArr.IndexTypes[axis]
                               if not (isMintedPlaceholder rec_.Extent) then None
                               else
                                   paramTys
@@ -1642,7 +1632,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                                       | ArrayElem pArr when pi < args.Length ->
                                           pArr.IndexTypes
                                           |> List.tryFindIndex (fun ix -> ix.Extent = rec_.Extent)
-                                          |> Option.bind (fun pAxis -> spineFiber args.[pi] pAxis (depth + 1))
+                                          |> Option.bind (fun pAxis -> spineFiber (args[pi]) pAxis (depth + 1))
                                       | _ -> None)
                           | _ -> None)
                      | _ -> None)
@@ -1651,7 +1641,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                 arr.IndexTypes |> List.mapi (fun j idx -> (j, idx)) |> List.map (fun (j, idx) ->
                     match placeholderKey idx.Extent with
                     | Some key when placeholderFibers.ContainsKey key ->
-                        { placeholderFibers.[key] with Kind = TDimension }
+                        { placeholderFibers[key] with Kind = TDimension }
                     | Some _ ->
                         (match spineFiber lambdaInfo.Body j 0 with
                          | Some f -> { f with Kind = TDimension }
@@ -1701,8 +1691,8 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                         match IR.stripUnits (env.Shared.Subst.Resolve pt) with
                         | IRTInfer pid when pid = id
                                             && i < kernelInputRanks.Length
-                                            && kernelInputRanks.[i] >= 1 ->
-                            Some (kernelInputRanks.[i], i)
+                                            && kernelInputRanks[i] >= 1 ->
+                            Some (kernelInputRanks[i], i)
                         | _ -> None)
                 | _ -> None
             let abstractRank =
@@ -1722,7 +1712,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                 // operand first.
                 let fiberAt (i: int) (at: IRArrayType) =
                     let irank =
-                        if i < kernelInputRanks.Length then kernelInputRanks.[i] else 0
+                        if i < kernelInputRanks.Length then kernelInputRanks[i] else 0
                     if irank >= k && at.IndexTypes.Length >= k then
                         Some (at.IndexTypes
                               |> List.skip (at.IndexTypes.Length - k)
@@ -1731,7 +1721,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                 let fiberOf =
                     let preferred =
                         match returnIsParam with
-                        | Some (_, i) when i < arrayTypes.Length -> fiberAt i arrayTypes.[i]
+                        | Some (_, i) when i < arrayTypes.Length -> fiberAt i (arrayTypes[i])
                         | _ -> None
                     match preferred with
                     | Some _ -> preferred
@@ -1755,7 +1745,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
     // irank = 0, so nothing is re-tagged and behavior is unchanged.
     let gridArrayTypes =
         arrayTypes |> List.mapi (fun i at ->
-            let irank = if i < kernelInputRanks.Length then kernelInputRanks.[i] else 0
+            let irank = if i < kernelInputRanks.Length then kernelInputRanks[i] else 0
             if irank <= 0 then at
             else
                 // The fiber is the innermost irank dims; mark them TDimension.
@@ -1902,7 +1892,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                 // tests/corpus/loops/170-175.
                 at.IndexTypes |> List.collect (fun idx -> List.replicate idx.Rank (elemTypeForIterationIndex idx))
             else
-                let kRank = if i < kernelInputRanks.Length then kernelInputRanks.[i] else 0
+                let kRank = if i < kernelInputRanks.Length then kernelInputRanks[i] else 0
                 [perRowType at kRank])
         |> List.concat
 
@@ -2082,7 +2072,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
     let claimShapes =
         lambdaInfo.Params
         |> List.mapi (fun i (p: TypedParam) ->
-            (p.VarId, witnessShapeOf env p.Type (if i < kernelInputRanks.Length then Some kernelInputRanks.[i] else None)))
+            (p.VarId, witnessShapeOf env p.Type (if i < kernelInputRanks.Length then Some (kernelInputRanks[i]) else None)))
         |> Map.ofList
     do! requireNone
             (if List.isEmpty lambdaInfo.CommGroups && List.isEmpty lambdaInfo.AntisymGroups then None
@@ -2111,7 +2101,6 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
           ApplyOperands.ArrayTypes = arrayTypes; ApplyOperands.SharedIndexTypes = sharedIndexTypes
           ApplyOperands.LambdaInfo = lambdaInfo; ApplyOperands.Loop = tLoop; ApplyOperands.Kernel = tKernel
           ApplyOperands.IsReynolds = isReynolds; ApplyOperands.IsReynoldsAntisym = isReynoldsAntisym } = applyOps
-    let { ApplyGroups.IterGroups = iterGroups; ApplyGroups.AntisymStorageGroups = antisymStorageGroups } = applyGroups
     let { ApplyKernelShape.KernelInputRanks = kernelInputRanks
           ApplyKernelShape.GridArrayTypes = gridArrayTypes; ApplyKernelShape.KernelTDims = kernelTDims
           ApplyKernelShape.KernelSignParities = kernelSignParities; ApplyKernelShape.States = states
@@ -2451,6 +2440,29 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                 | [ n ] -> Some (tag, n)
                 | _ -> None)
             |> Map.ofList
+        // THE SLOT OF A WINDOW (K10 finding F9, ledger G351): a tag the map
+        // above dropped (two anonymous halos with the same offsets and
+        // different extents) is resolved by the window's PARAMETER instead --
+        // when the kernel takes one scalar parameter per slot, in slot order
+        // (an outer product or zip of rank-1 halos), the read `B(v(1))` names
+        // v, so it is judged against v's own slot. Before, both reads went
+        // unchecked: an oversized one read past its array (BL8006 at run
+        // time) and an undersized one silently emitted fewer windows. Only a
+        // tag the map dropped is resolved this way, so every program the map
+        // judged is judged exactly as before.
+        let slotDeclaredByParam : Map<int, int64> =
+            let slots = arrayTypes |> List.collect (_.IndexTypes)
+            if slots.Length <> lambdaInfo.Params.Length then Map.empty
+            else
+                List.zip lambdaInfo.Params slots
+                |> List.choose (fun (prm, ix) ->
+                    match ix.Tag with
+                    | Some tag when tag.StartsWith (haloWinTagPrefix + "d:") && not (haloDeclared.ContainsKey tag) ->
+                        (match tryEvalIntIR ix.Extent, haloAccessOfTag tag with
+                         | Some shrunk, Some h -> Some (prm.VarId, snd (haloDemand h (0L, shrunk)))
+                         | _ -> None)
+                    | _ -> None)
+                |> Map.ofList
         if not anyHalo then None
         else
             // A window read's tag and, when the offset is a literal
@@ -2462,7 +2474,7 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
             // exactly as the dense one runs off the pool. The two
             // literal shapes are the ones Lowering recognizes
             // (src/Lowering.fs, the window-read arm).
-            let haloReadOfArg (arg: TypedExpr) : (string * int option) option =
+            let haloReadOfArg (arg: TypedExpr) : (string * int option * int option) option =
                 match arg.Kind with
                 | TExprApp (f, offArgs) ->
                     (match env.Shared.Subst.Resolve f.Type with
@@ -2472,7 +2484,12 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                              | [ { Kind = TExprLit (LitInt k) } ] -> Some (int k)
                              | [ { Kind = TNegIntLit k } ] -> Some (int -k)
                              | _ -> None
-                         Some (t, lit)
+                         // the window parameter the read names, if it is one
+                         let windowParam =
+                             match f.Kind with
+                             | TExprVar (_, vid, _) when slotDeclaredByParam.ContainsKey vid -> Some vid
+                             | _ -> None
+                         Some (t, lit, windowParam)
                      | _ -> None)
                 | _ -> None
             let checkSite (arr: TypedExpr) (args: TypedExpr list) : TypeError option =
@@ -2487,7 +2504,7 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                     |> List.tryPick (fun (d, a) ->
                         match haloReadOfArg a with
                         | None -> None
-                        | Some (tag, lit) ->
+                        | Some (tag, lit, windowParam) ->
                             // BL4019 first: a literal offset outside the
                             // declared REACH reads past the pool whatever
                             // the extents say. The reach is [min, max]
@@ -2518,9 +2535,13 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                             match outside with
                             | Some e -> Some e
                             | None ->
-                                match Map.tryFind tag haloDeclared with
+                                let declaredOpt =
+                                    match Map.tryFind tag haloDeclared with
+                                    | Some declared -> Some declared
+                                    | None -> windowParam |> Option.bind (fun vid -> Map.tryFind vid slotDeclaredByParam)
+                                match declaredOpt with
                                 | Some declared ->
-                                    (match tryEvalIntIR at.IndexTypes.[d].Extent with
+                                    (match tryEvalIntIR (at.IndexTypes[d].Extent) with
                                      | Some actual when actual <> declared ->
                                          Some (HaloExtentMismatch (declared, d + 1, targetName, actual))
                                      | _ -> None)
@@ -2695,7 +2716,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         let rec walk (t: TypedExpr) : TypedExpr =
             match t.Kind with
             | TExprVar (_, vid, _) when restampedLets.ContainsKey vid ->
-                maybeUpgrade t (Some restampedLets.[vid])
+                maybeUpgrade t (Some (restampedLets[vid]))
             | TExprBinOp (bmode, ((OpAdd | OpSub | OpMul | OpDiv | OpCaret) as bop), l, r) ->
                 let l2, r2 = walk l, walk r
                 let node = { t with Kind = TExprBinOp (bmode, bop, l2, r2) }
@@ -2796,7 +2817,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
                 // R18: a value the walk re-stamped (an intrinsic over an
                 // integer operand) is read at its new element below.
                 (match elemOfType value.Type, elemOfType v2.Type with
-                 | Some (ETInt32 | ETInt64), Some ((ETFloat32 | ETFloat64) as fe) -> restampedLets.[vid] <- fe
+                 | Some (ETInt32 | ETInt64), Some ((ETFloat32 | ETFloat64) as fe) -> restampedLets[vid] <- fe
                  | _ -> ())
                 let b2 = walk body
                 let node = { t with Kind = TExprLet (name, vid, v2, b2) }
@@ -2817,7 +2838,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
                             let v2 = walk tb.Value
                             (match elemOfType tb.Value.Type, elemOfType v2.Type with
                              | Some (ETInt32 | ETInt64), Some ((ETFloat32 | ETFloat64) as fe) ->
-                                 restampedLets.[tb.VarId] <- fe
+                                 restampedLets[tb.VarId] <- fe
                                  TStmtLet { tb with Value = v2; Type = (withElem { v2 with Type = tb.Type } fe).Type }
                              | _ -> st)
                         | other -> other)
@@ -3031,7 +3052,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
     return applied
 }
 
-and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: ApplyKernelShape) (restampedBody: TypedExpr) (adoptBodyElem: IRType -> IRType) (outputType: IRType) (outputElemType: IRType) (paramIds: Set<IRId>) : TypeResult<TypedExpr> = typed {
+and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: ApplyKernelShape) (restampedBody: TypedExpr) (adoptBodyElem: IRType -> IRType) (outputType: IRType) (outputElemType: IRType) (_paramIds: Set<IRId>) : TypeResult<TypedExpr> = typed {
     let { ApplyOperands.Arrays = arrays; ApplyOperands.Identities = identities
           ApplyOperands.ArrayTypes = arrayTypes; ApplyOperands.SharedIndexTypes = sharedIndexTypes
           ApplyOperands.LambdaInfo = lambdaInfo; ApplyOperands.Loop = tLoop; ApplyOperands.Kernel = tKernel
@@ -3173,8 +3194,8 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
             not ps.IsEmpty
             && List.isEmpty resolvedLambdaInfo.Captures
             && ms |> List.forall _.Success
-            && (ms |> List.map (fun m -> m.Groups.[1].Value) |> List.distinct |> List.length) = 1
-            && (ms |> List.mapi (fun i m -> m.Groups.[2].Value = string i) |> List.forall id)
+            && (ms |> List.map (fun m -> m.Groups[1].Value) |> List.distinct |> List.length) = 1
+            && (ms |> List.mapi (fun i m -> m.Groups[2].Value = string i) |> List.forall id)
         let callee =
             let paramIds = resolvedLambdaInfo.Params |> List.map _.VarId
             match resolvedLambdaInfo.Body.Kind with
@@ -3234,7 +3255,7 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
             | _ -> None
         match arrayTypes, groupShapedOut with
         | [ at ], Some outOuter when isGroupedOperand at && not isCoIter && resolvedLambdaInfo.Params.Length = 1 ->
-            let pid = resolvedLambdaInfo.Params.[0].VarId
+            let pid = resolvedLambdaInfo.Params[0].VarId
             // A SCALAR operand, judged STRUCTURALLY: a literal's type is
             // unified with its partner's (the literal-width rule), so beside
             // the row a literal -- and arithmetic over one -- can carry the
@@ -3310,12 +3331,12 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
                 Some (IndexSpaceErr "a per-group row map over a group_by result must return a row exactly as long as its group (G90, group-rowmap v1): its kernel takes one ELEMENT, or takes the ROW and returns an elementwise expression of that row and scalars, after scalar lets (`lambda(r) -> r - reduce(r, (+)) / Float64(extents(r))`). This kernel's result keeps the group-member axis without that proof (an `if` choosing a row, a row of a captured grouped array, a call or a nested map returning a row); reduce the row to a scalar, or map the values before grouping")
             else
                 let srcOuter = at.IndexTypes.Head.Id
-                env.Shared.GroupRowMapOuters.[outOuter.Id] <- srcOuter
+                env.Shared.GroupRowMapOuters[outOuter.Id] <- srcOuter
                 (match env.Shared.SegmentedOuters.TryGetValue srcOuter with
-                 | true, a -> env.Shared.SegmentedOuters.[outOuter.Id] <- a
+                 | true, a -> env.Shared.SegmentedOuters[outOuter.Id] <- a
                  | _ -> ())
                 (match env.Shared.GroupOuters.TryGetValue srcOuter with
-                 | true, gk -> env.Shared.GroupOuters.[outOuter.Id] <- gk
+                 | true, gk -> env.Shared.GroupOuters[outOuter.Id] <- gk
                  | _ -> ())
                 None
         | _ -> None

@@ -100,7 +100,7 @@ let rec ppIRType = function
             let indices =
                 slots |> List.map (function
                     | SIdx i | SIdxVirt i -> ppIndexType i
-                    | _ -> failwith "unreachable")
+                    | _ -> Blade.Failure.unreachable "IR printer" "a slot the stored/virtual guard excluded")
                 |> String.concat ", "
             $"Array<{ppIRType result} like {indices}>"
         elif not slots.IsEmpty && identity.IsNone
@@ -377,8 +377,8 @@ let rec ppIRExprWithNames (names: Map<int, string>) indent (expr: IRExpr) =
         $"method_for({arrs}) [sdims=[{sdims}], total={info.TotalSDims}]"
     | IRObjectFor info ->
         let iranks = info.InputRanks |> List.map string |> String.concat ","
-        sprintf "object_for(%s) [comm=%A, iranks=[%s], orank=%d]" 
-            (pp info.Kernel) info.CommGroups iranks info.OutputRank
+        sprintf "object_for(%s) [comm=%s, iranks=[%s], orank=%d]"
+            (pp info.Kernel) (Blade.StableKey.text info.CommGroups) iranks info.OutputRank
     | IRApplyCombinator info ->
         let states = info.SymcomStates |> List.map ppSymcomState |> String.concat ", "
         let triLevels = info.TriangularLevels |> List.map string |> String.concat ","
@@ -403,7 +403,7 @@ let rec ppIRExprWithNames (names: Map<int, string>) indent (expr: IRExpr) =
     | IRPure e ->
         $"pure({pp e})"
     | IRParallel (a, b, depth) ->
-        sprintf "(%s <&> %s) [fusion=%A]" (pp a) (pp b) depth
+        sprintf "(%s <&> %s) [fusion=%s]" (pp a) (pp b) (match depth with Some d -> string d | None -> "none")
     | IRFusion (a, b) ->
         $"({pp a} <&!> {pp b})"
     | IRBind (c, k) ->
@@ -556,7 +556,7 @@ let buildCallablesTableForModule (modul: IRModule) : CallablesTable =
     let visitor (e: IRExpr) : unit =
         match e with
         | IRLet (bindingId, IRVar (targetId, _), _) ->
-            aliases.[bindingId] <- targetId
+            aliases[bindingId] <- targetId
         | _ -> ()
     let walk (e: IRExpr) : unit = iterIRExpr visitor e
     // Walk top-level binding values; also record alias if a top-level
@@ -564,7 +564,7 @@ let buildCallablesTableForModule (modul: IRModule) : CallablesTable =
     // at module scope).
     modul.Bindings |> List.iter (fun b ->
         (match b.Value with
-         | IRVar (targetId, _) -> aliases.[b.Id] <- targetId
+         | IRVar (targetId, _) -> aliases[b.Id] <- targetId
          | _ -> ())
         walk b.Value)
     // Walk function bodies (nested IRLets there too).
@@ -576,7 +576,7 @@ let buildCallablesTableForModule (modul: IRModule) : CallablesTable =
         let mutable curr = startId
         let mutable steps = 0
         while steps < 32 && aliases.ContainsKey(curr) do
-            curr <- aliases.[curr]
+            curr <- aliases[curr]
             steps <- steps + 1
         curr
     // For each alias, follow transitively; if the final target is a

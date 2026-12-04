@@ -20,7 +20,7 @@ open Blade.OptimizeAnalysis
 /// the same literal extents can take it instead of allocating: the values
 /// are untouched (a dead pool's bits are never read again), only the
 /// allocation count and the peak live bytes change -- the optimizer's
-/// charter. The plan is keyed by let id in `Types.PoolReuseTable`; codegen
+/// charter. The plan is keyed by let id in `OptimizePlans.PoolReuseTable`; codegen
 /// renders the reuser's declaration as `{ donor.data, extents }`, skips its
 /// scope free, and treats an escaping reuser as an escaping donor.
 ///
@@ -93,6 +93,7 @@ let private isFreshForm (e: IRExpr) : bool = isFreshPoolFormWith (fun _ -> false
 /// ordinary IRApp of a declared callable, so `callsCallable` alone missed it.
 let planPoolReuse (mayRetain: Set<IRId> -> Set<IRId> -> IRExpr -> bool) (modul: IRModule) : unit =
     let funcs = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+    // WALKER: spine -- flattens the body's let spine (inner let chains hoisted) into positions; default ([], e) = "end of the spine", safe because planPoolReuse adds the tail as a position and refsOf reads each position's whole tree, extents and captures
     let rec unroll (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
         match e with
         | IRLet (id, v, body) ->
@@ -210,7 +211,7 @@ let planPoolReuse (mayRetain: Set<IRId> -> Set<IRId> -> IRExpr -> bool) (modul: 
                     let keyOf (op: IRExpr) =
                         match op with
                         | IRVar (id, _) when paramIds.Contains id && immutable id -> Some $"extents(param v{id})"
-                        | IRVar (id, _) when runtimeKeys.ContainsKey id && immutable id -> Some runtimeKeys.[id]
+                        | IRVar (id, _) when runtimeKeys.ContainsKey id && immutable id -> Some (runtimeKeys[id])
                         | _ -> None
                     match info.Arrays |> List.map keyOf with
                     | [] -> Error "the producer has no operand"
@@ -220,7 +221,7 @@ let planPoolReuse (mayRetain: Set<IRId> -> Set<IRId> -> IRExpr -> bool) (modul: 
             | _ -> Error "the value is not a map"
         // Candidate pools: (position, let id option, shape, bytes).
         let candidateAt (k: int) =
-            let (idOpt, v) = positions.[k]
+            let (idOpt, v) = positions[k]
             // A body-level `let` is reassignable in its own scope, so the
             // MutableArrayLets side table names every array let; what matters
             // here is whether an ASSIGNMENT ever names the pool (assignedIds).
@@ -240,7 +241,7 @@ let planPoolReuse (mayRetain: Set<IRId> -> Set<IRId> -> IRExpr -> bool) (modul: 
                     | Some (elem, rank) ->
                         match provenanceKey v rank with
                         | Ok key ->
-                            (match idOpt with Some id -> runtimeKeys.[id] <- key | None -> ())
+                            (match idOpt with Some id -> runtimeKeys[id] <- key | None -> ())
                             // a PROVED run-time shape: no static byte count (not priced)
                             Some (elem, [ key ], 0L, true)
                         | Error why ->
@@ -307,21 +308,21 @@ let planPoolReuse (mayRetain: Set<IRId> -> Set<IRId> -> IRExpr -> bool) (modul: 
                 not (Set.contains a assignedIds)
                 && [ 0 .. n ] |> List.forall (fun p ->
                     p = k
-                    || not (Set.contains a refsAt.[p])
-                    || (match positions.[p] with
+                    || not (Set.contains a (refsAt[p]))
+                    || (match positions[p] with
                         | (Some _, pv) when deferred pv -> true      // reads attributed to its consumers
                         | (_, pv) -> not (callsCallable pv) && ((isFreshForm pv && plainContents pv) || scalarValued pv)))
             // Greedy in program order. `pools`: root position -> members
             // (positions) sharing its storage; `owner`: position -> root.
             let pools = System.Collections.Generic.Dictionary<int, int list>()
             let owner = System.Collections.Generic.Dictionary<int, int>()
-            let idAt (p: int) = fst positions.[p]
+            let idAt (p: int) = fst (positions[p])
             let deadFrom (members: int list) (j: int) =
                 // no member is read at or after position j
                 [ j .. n ] |> List.forall (fun p ->
                     members |> List.forall (fun m ->
                         match idAt m with
-                        | Some mid -> not (Set.contains mid refsAt.[p])
+                        | Some mid -> not (Set.contains mid (refsAt[p]))
                         | None -> true))
             let pairs = ResizeArray<int * int>()
             let runtimeDeclines = ResizeArray<string>()
@@ -337,7 +338,7 @@ let planPoolReuse (mayRetain: Set<IRId> -> Set<IRId> -> IRExpr -> bool) (modul: 
                 | Some rid when not (unaliased k rid) -> Error $"__v{rid} is aliased, captured, assigned or passed to a call"
                 | Some _ ->
                     // a SCALAR return that calls no callable only reads the cells
-                    let retEscapes (mid: IRId) = Set.contains mid refsAt.[n] && (callsCallable valueAt.[n] || not (scalarValued valueAt.[n]))
+                    let retEscapes (mid: IRId) = Set.contains mid (refsAt[n]) && (callsCallable (valueAt[n]) || not (scalarValued (valueAt[n])))
                     if (k :: members) |> List.exists (fun m -> match idAt m with Some mid -> retEscapes mid | None -> true) then
                         Error "a member of the shared pool is read by a non-scalar or calling return expression (it could escape the frame)"
                     else Ok ()
@@ -348,9 +349,9 @@ let planPoolReuse (mayRetain: Set<IRId> -> Set<IRId> -> IRExpr -> bool) (modul: 
                         r < k && relem = elem && rexts = exts
                         && pools.ContainsKey r
                         && (match idAt r with Some a -> unaliased r a | None -> false)
-                        && deadFrom pools.[r] k
+                        && deadFrom (pools[r]) k
                         && (not runtime
-                            || (match runtimeOk k pools.[r] with
+                            || (match runtimeOk k (pools[r]) with
                                 | Ok () -> true
                                 | Error why ->
                                     let who = match idAt k with Some id -> "__v" + string id | None -> "the return"
@@ -360,12 +361,12 @@ let planPoolReuse (mayRetain: Set<IRId> -> Set<IRId> -> IRExpr -> bool) (modul: 
                     |> List.tryHead
                 match donor with
                 | Some (r, _) ->
-                    pools.[r] <- pools.[r] @ [ k ]
-                    owner.[k] <- r
+                    pools[r] <- pools[r] @ [ k ]
+                    owner[k] <- r
                     pairs.Add((k, r))
                 | None ->
-                    pools.[k] <- [ k ]
-                    owner.[k] <- k
+                    pools[k] <- [ k ]
+                    owner[k] <- k
             let nameOf (p: int) = match idAt p with Some id -> $"__v{id}" | None -> "the return"
             let bytesOf (p: int) = candidates |> List.tryPick (fun (q, (_, _, b, _)) -> if q = p then Some b else None) |> Option.defaultValue 0L
             let runtimeAt (p: int) = candidates |> List.exists (fun (q, (_, _, _, rt)) -> q = p && rt)
@@ -384,7 +385,7 @@ let planPoolReuse (mayRetain: Set<IRId> -> Set<IRId> -> IRExpr -> bool) (modul: 
             let lastRead (p: int) =
                 match idAt p with
                 | None -> n
-                | Some id -> [ p .. n ] |> List.filter (fun q -> Set.contains id refsAt.[q]) |> List.fold max p
+                | Some id -> [ p .. n ] |> List.filter (fun q -> Set.contains id (refsAt[q])) |> List.fold max p
             let peakOf (groups: (int * int list) list) =
                 let intervals = groups |> List.map (fun (root, members) -> (root, members |> List.map lastRead |> List.fold max root, bytesOf root))
                 [ 0 .. n ] |> List.map (fun pos -> intervals |> List.sumBy (fun (lo, hi, b) -> if lo <= pos && pos <= hi then b else 0L)) |> List.fold max 0L
@@ -398,8 +399,8 @@ let planPoolReuse (mayRetain: Set<IRId> -> Set<IRId> -> IRExpr -> bool) (modul: 
             elif pairs.Count > 0 then
                 for (k, r) in pairs do
                     match idAt k with
-                    | Some id -> Blade.Types.PoolReuseTable.record id (idAt r).Value
-                    | None -> Blade.Types.PoolReuseTable.recordReturn f.Id (idAt r).Value
+                    | Some id -> Blade.OptimizePlans.PoolReuseTable.record id (idAt r).Value
+                    | None -> Blade.OptimizePlans.PoolReuseTable.recordReturn f.Id (idAt r).Value
                 decide f.SourceName Blade.Effects.Applied
                     ((pairs |> List.ofSeq |> List.map (fun (k, r) -> pairText "takes" k r))
                      @ [ $"pools {candidates.Length} -> {pools.Count}; peak live pool bytes {before} -> {after} (literal extents only)" ]

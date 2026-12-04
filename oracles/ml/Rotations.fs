@@ -43,7 +43,7 @@ module Rotations =
         [| s * cos phi; s * sin phi; z |]
 
     let private evalAt (l: int) (v: float[]) : float[] =
-        SphericalHarmonics.eval l v.[0] v.[1] v.[2]
+        SphericalHarmonics.eval l (v[0]) (v[1]) (v[2])
 
     /// Real Wigner D matrix for degree l: Y_l(R v) = D_l(R) Y_l(v).
     /// Solved from generic samples with residual verification on fresh
@@ -88,7 +88,7 @@ module Rotations =
         let out = Array.zeroCreate feat.Length
         let cache = Dictionary<int, float[][]>()
         for b in 0 .. spec.Length - 1 do
-            let e = spec.[b]
+            let e = spec[b]
             let l = e.Ir.L
             let d = 2 * l + 1
             let dm =
@@ -96,15 +96,15 @@ module Rotations =
                 | true, v -> v
                 | _ ->
                     let v = wignerD l r
-                    cache.[l] <- v
+                    cache[l] <- v
                     v
             for mu in 0 .. e.Mult - 1 do
-                let s = starts.[b] + mu * d
+                let s = starts[b] + mu * d
                 for i in 0 .. d - 1 do
                     let mutable acc = 0.0
                     for j in 0 .. d - 1 do
-                        acc <- acc + dm.[i].[j] * feat.[s + j]
-                    out.[s + i] <- acc
+                        acc <- acc + dm[i][j] * feat[s + j]
+                    out[s + i] <- acc
         out
 
     /// Apply an IMPROPER O(3) element (inversion . R, R proper) to an
@@ -115,10 +115,10 @@ module Rotations =
         let starts = IrrepsIdx.blockStarts spec
         let out = applyRep spec r feat
         for b in 0 .. spec.Length - 1 do
-            let e = spec.[b]
+            let e = spec[b]
             if e.Ir.P = Odd then
-                for i in starts.[b] .. starts.[b] + Irreps.blockDim e - 1 do
-                    out.[i] <- -out.[i]
+                for i in starts[b] .. starts[b] + Irreps.blockDim e - 1 do
+                    out[i] <- -out[i]
         out
 
     /// Dense (totalDim x totalDim) block-diagonal matrix of the PROPER
@@ -131,18 +131,18 @@ module Rotations =
         let m = Array.zeroCreate (n * n)
         let cache = Dictionary<int, float[][]>()
         for b in 0 .. spec.Length - 1 do
-            let e = spec.[b]
+            let e = spec[b]
             let d = 2 * e.Ir.L + 1
             let dm =
                 match cache.TryGetValue e.Ir.L with
                 | true, v -> v
                 | _ ->
                     let v = wignerD e.Ir.L r
-                    cache.[e.Ir.L] <- v
+                    cache[e.Ir.L] <- v
                     v
             for mu in 0 .. e.Mult - 1 do
-                let s = starts.[b] + mu * d
+                let s = starts[b] + mu * d
                 for i in 0 .. d - 1 do
                     for j in 0 .. d - 1 do
-                        m.[(s + i) * n + (s + j)] <- dm.[i].[j]
+                        m[(s + i) * n + (s + j)] <- dm[i][j]
         m

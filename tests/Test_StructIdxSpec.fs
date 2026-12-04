@@ -170,10 +170,10 @@ let runStructIdxSpecTests () : BlockResult =
 
     // ---- 1. closed forms: unconstrained card = box volume ------------------
     let volumeCases =
-        [ [ "a", 0L, 2L ]                                   // 3
-          [ "a", -1L, 1L ]                                  // 3, negative offset
+        [ [ ("a", 0L, 2L) ]                                   // 3
+          [ ("a", -1L, 1L) ]                                  // 3, negative offset
           [ "a", -1L, 1L; "b", -1L, 1L; "c", -1L, 1L ]      // 27
-          [ "a", 5L, 5L ]                                   // 1, degenerate
+          [ ("a", 5L, 5L) ]                                   // 1, degenerate
           [ "a", 0L, 3L; "b", -2L, 4L ]                     // 4 * 7 = 28
           [ "a", -3L, -1L; "b", 10L, 11L ] ]                // 3 * 2 = 6, all-negative
     let volumeOk =
@@ -377,8 +377,8 @@ let runStructIdxSpecTests () : BlockResult =
            m.Contains "1000000" && m.Contains "100000" && m.Contains "cap" && m.Contains "a: 0 .. 999")
           (msgOf bigBox)
     check "the cap is on the BOX, not the solution count: 100000 cells passes, 100001 does not"
-          ((match enumerateBox "At" (box3 [ "a", 1L, 100000L ]) always with Ok r -> r.Card = 100000 | Error _ -> false)
-           && isErr (enumerateBox "Over" (box3 [ "a", 0L, 100000L ]) always))
+          ((match enumerateBox "At" (box3 [ ("a", 1L, 100000L) ]) always with Ok r -> r.Card = 100000 | Error _ -> false)
+           && isErr (enumerateBox "Over" (box3 [ ("a", 0L, 100000L) ]) always))
           ""
 
     // (b) a NON-INT field.

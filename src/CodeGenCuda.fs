@@ -308,6 +308,7 @@ let rec internal cudaInlineCalls (fuel: int) (expr: IRExpr) : IRExpr =
 /// Nodes a device SCALAR expression may contain once calls are inlined and
 /// folds hoisted. A whitelist, not a blacklist: an unrecognized node means the
 /// emitter has no evidence it renders as valid device code, so it refuses.
+// WALKER: whitelist -- admits the scalar node forms a device expression renders (lit, var, elementwise binop, unary, complex, fma, if); default false = "no device form", safe because planCudaDeviceBody then refuses the device body
 let rec internal cudaScalarNodeOk (e: IRExpr) : bool =
     match e with
     | IRLit _ | IRVar _ -> true
@@ -513,11 +514,13 @@ with a compile-time shape are forwarded to the device)" hostName)
     and emitJoin (comp: IRExpr) (kernels: IRExpr list) (seeds: IRExpr list) : (string * IRType) list option =
         // Peel any binders the traversal carries (`peelCompLets`'s device twin)
         // so a let-wrapped fusion tree reaches the leaf walk.
+        // WALKER: spine -- peels let binders (bindLet) and IRCompute off a join traversal; default other = "the traversal itself", safe because leavesOf then hands each leaf to resolveArray, which fails the join unless it is a pointwise device map
         let rec peel (e: IRExpr) =
             match e with
             | IRLet (id, rhs, body) -> bindLet id rhs; (if err.IsSome then e else peel body)
             | IRCompute inner -> peel inner
             | other -> other
+        // WALKER: spine -- splits an IRFusion tree into legs; default [other] = "one leg", safe because emitJoin checks the leg count against the fold kernels and resolveArray fails any leg that is not a pointwise device map
         let rec leavesOf (e: IRExpr) =
             match peel e with
             | IRFusion (l, r) -> leavesOf l @ leavesOf r
@@ -548,6 +551,7 @@ with a compile-time shape are forwarded to the device)" hostName)
         // arbitrary reference is not. One level deep, matching the host rule
         // (a deferred map reading another deferred map shares the OUTER one,
         // whose text inlines the inner one once anyway).
+        // WALKER: spine -- names the deferred producers a join leg reads in its OPERAND slot (one level, by design); default [] = "nothing to share", safe because emitJoin then renders the producer inline per leg (pure pointwise kernel: same value, no share local)
         let rec operandIds (e: IRExpr) : IRId list =
             match e with
             | IRLet (_, _, body) -> operandIds body
@@ -574,10 +578,10 @@ with a compile-time shape are forwarded to the device)" hostName)
         // said -- the loop would declare a shared value nothing reads, which is
         // exactly the "compiles, right answer, wrong loop" failure the CPU side
         // had to be caught doing (plan section 3 of the differential findings).
-        let saved = shares |> List.map (fun sid -> (sid, arrays.[sid]))
+        let saved = shares |> List.map (fun sid -> (sid, arrays[sid]))
         let shareLines =
             shares |> List.map (fun sid ->
-                let d = arrays.[sid]
+                let d = arrays[sid]
                 let nm = fresh "shr"
                 let text = d.At k
                 // Rebind AFTER rendering this one: a producer must not read its
@@ -633,6 +637,7 @@ with a compile-time shape are forwarded to the device)" hostName)
     /// materializing body nests its whole chain inside the OUTER let's rhs
     /// (`let c = (let w' = w in let u = ... in cos <@> u)`), so the same binder
     /// has to be understood in both positions.
+    // WALKER: evaluator -- binds a device kernel-local let by its type (join tuple, one-leg fold, pointwise array, device scalar); non-scalar types fail via fail, and the scalar arm renders through renderScalar, which refuses unknown nodes
     and bindLet (id: IRId) (rhs: IRExpr) : unit =
         match rhs with
         // A REDUCTION JOIN's tuple is k device scalars, not one -- so it is
@@ -678,6 +683,7 @@ with a compile-time shape are forwarded to the device)" hostName)
 
     /// Resolve an array-valued expression to its device form: a forwarded
     /// capture, or a pointwise producer over one (never materialized).
+    // WALKER: whitelist -- admits a forwarded capture, a let chain, compute, and a rank-0 single-axis object_for / co-iterated map; default None = "not a device array", safe because bindLet, emitJoin and pointwise then fail the device body
     and resolveArray (e: IRExpr) : DevArray option =
         match e with
         | IRVar (id, _) -> Map.tryFind id arrays
@@ -727,6 +733,7 @@ with a compile-time shape are forwarded to the device)" hostName)
                 | _ -> None
 
     // --- walk the body's let-chain ------------------------------------------
+    // WALKER: spine -- follows the kernel body's let chain through bindLet; default renderScalar tail = "the body's scalar value", safe because renderScalar is the device evaluator (it refuses unlisted nodes through err)
     let rec walk (e: IRExpr) : string =
         if err.IsSome then "" else
         match e with
@@ -1470,7 +1477,7 @@ wrappers stage only the leaf's own operands)"
         [ yield "    size_t __blade_g = __blade_i;"
           for i in (nDims - 1) .. -1 .. 0 do
             let e = dimText i
-            let b = bindings.[i]
+            let b = bindings[i]
             yield sprintf "    size_t %s = __blade_g %% %s;" b.IndexName e
             if i > 0 then yield $"    __blade_g /= {e};" ]
     let kernelParams =
@@ -1509,7 +1516,7 @@ wrappers stage only the leaf's own operands)"
                 $"    size_t __blade_card = {cardinalityText};" ]
             @ [ for (i, n) in List.mapi (fun i n -> (i, n)) codeGen.InputArrayNames do
                   let sz = inputCellsText i |> Option.defaultValue cardinalityText
-                  let et = inputDevCpp.[i]
+                  let et = inputDevCpp[i]
                   yield $"    cudaMalloc(&{sdPrefix}_d_{n}, {sz} * sizeof({et}));"
                   yield $"    cudaMemcpy({sdPrefix}_d_{n}, {n}, {sz} * sizeof({et}), cudaMemcpyHostToDevice);" ]
             @ [ $"    cudaMalloc(&{sdPrefix}_d_out, __blade_card * sizeof({devElemCpp}));"
@@ -1529,7 +1536,7 @@ wrappers stage only the leaf's own operands)"
           $"    size_t __blade_card = {cardinalityText};" ]
         @ [ for (i, n) in List.mapi (fun i n -> (i, n)) codeGen.InputArrayNames do
               let sz = inputCellsText i |> Option.defaultValue cardinalityText
-              let et = inputDevCpp.[i]
+              let et = inputDevCpp[i]
               yield $"    {et}* {(cudaDevicePtr n)}; cudaMalloc(&{(cudaDevicePtr n)}, {sz} * sizeof({et}));"
               yield $"    cudaMemcpy({(cudaDevicePtr n)}, {n}, {sz} * sizeof({et}), cudaMemcpyHostToDevice);" ]
         // Forwarded captures travel exactly as the operands do: an array capture
@@ -1658,7 +1665,7 @@ let genCudaCoFusion (leafCgs: LoopNestCodeGen list) (leafNames: string list) (na
     // host .cpp as a prototype); device (thrust::) spelling for the kernel
     // signature and the device buffers.
     let inputElemTys =
-        primary.InputArrayNames |> List.mapi (fun pos _ ->
+        primary.InputArrayNames |> List.mapi (fun pos _inputName ->
             primary.Bindings
             |> List.collect (_.Elements)
             |> List.tryFind (fun e -> e.ArrayPosition = pos)
@@ -1673,8 +1680,8 @@ let genCudaCoFusion (leafCgs: LoopNestCodeGen list) (leafNames: string list) (na
     let recover =
         [ yield "    size_t __blade_g = __blade_i;"
           for i in (nDims - 1) .. -1 .. 0 do
-            let e = extentLits.[i]
-            let b = bindings.[i]
+            let e = extentLits[i]
+            let b = bindings[i]
             yield sprintf "    size_t %s = __blade_g %% %dUL;" b.IndexName e
             if i > 0 then yield $"    __blade_g /= {e}UL;" ]
     // Shared input peels (identical across leaves -- bound once). Also records
@@ -1733,11 +1740,11 @@ let genCudaCoFusion (leafCgs: LoopNestCodeGen list) (leafNames: string list) (na
           $"    size_t __blade_card = {cardinality}UL;" ]
         @ [ for (i, n) in List.mapi (fun i n -> (i, n)) primary.InputArrayNames do
               let sz = extentLits |> List.fold (fun a n -> a * n) 1L  // inputs span the same grid cardinality
-              let et = inputDevCpp.[i]
+              let et = inputDevCpp[i]
               yield $"    {et}* {(cudaDevicePtr n)}; cudaMalloc(&{(cudaDevicePtr n)}, {sz}UL * sizeof({et}));"
               yield $"    cudaMemcpy({(cudaDevicePtr n)}, {n}, {sz}UL * sizeof({et}), cudaMemcpyHostToDevice);" ]
         @ [ for k in 0 .. leafCgs.Length - 1 do
-              let et = (outElemOpt leafCgs.[k]).Value |> cudaDevElemTypeToCpp
+              let et = (outElemOpt (leafCgs[k])).Value |> cudaDevElemTypeToCpp
               yield $"    {et}* __blade_d_out_{k}; cudaMalloc(&__blade_d_out_{k}, __blade_card * sizeof({et}));" ]
         @ [ $"    size_t __blade_blocks = (__blade_card + {blockSize}UL - 1UL) / {blockSize}UL;"
             sprintf "    %s<<<(unsigned)__blade_blocks, %d>>>(%s, %s, __blade_card);"
@@ -1746,7 +1753,7 @@ let genCudaCoFusion (leafCgs: LoopNestCodeGen list) (leafNames: string list) (na
                 (List.init leafCgs.Length (sprintf "__blade_d_out_%d") |> String.concat ", ")
             "    cudaDeviceSynchronize();" ]
         @ [ for k in 0 .. leafCgs.Length - 1 do
-              let et = (outElemOpt leafCgs.[k]).Value |> cudaDevElemTypeToCpp
+              let et = (outElemOpt (leafCgs[k])).Value |> cudaDevElemTypeToCpp
               yield $"    cudaMemcpy(__blade_host_out_{k}, __blade_d_out_{k}, __blade_card * sizeof({et}), cudaMemcpyDeviceToHost);" ]
         @ [ for n in primary.InputArrayNames -> $"    cudaFree({(cudaDevicePtr n)});" ]
         @ [ for k in 0 .. leafCgs.Length - 1 -> $"    cudaFree(__blade_d_out_{k});" ]
@@ -1761,7 +1768,7 @@ let genCudaCoFusion (leafCgs: LoopNestCodeGen list) (leafNames: string list) (na
     // positionally parallel to leafNames for the registrations below.
     let leafExtentsOwned =
         leafCgs |> List.mapi (fun k cg ->
-            let extentsName = $"{leafNames.[k]}_extents"
+            let extentsName = $"{leafNames[k]}_extents"
             let dims =
                 cg.Bindings |> List.map (fun b ->
                     match b.Extent with
@@ -1770,10 +1777,10 @@ let genCudaCoFusion (leafCgs: LoopNestCodeGen list) (leafNames: string list) (na
             emitExtentsTable "    " extentsName nDims dims)
     let inlineLines =
         (leafCgs |> List.mapi (fun k cg ->
-            let lname = leafNames.[k]
+            let lname = leafNames[k]
             let et = (outElemOpt cg).Value |> elemTypeToCpp
             let extentsName = $"{lname}_extents"
-            let (extentDecls, _) = leafExtentsOwned.[k]
+            let (extentDecls, _) = leafExtentsOwned[k]
             extentDecls
             @ [ $"    Array<{et}, {nDims}> {lname} = {{ allocate<typename promote<{et}, {nDims}>::type, nullptr>({extentsName}), {extentsName} }};" ]) |> List.concat)
         @ [ sprintf "    %s(%s, %s);"
@@ -1785,9 +1792,9 @@ let genCudaCoFusion (leafCgs: LoopNestCodeGen list) (leafNames: string list) (na
     // `declCode` (hazard H7) -- so these, not the fused leafRegs, are the
     // allocations that actually appear on the all-cuda arm.
     for k in 0 .. leafCgs.Length - 1 do
-        let et = (outElemOpt leafCgs.[k]).Value |> elemTypeToCpp
-        registerArrayAlloc leafNames.[k] et nDims "nullptr" None
-            (snd leafExtentsOwned.[k])
+        let et = (outElemOpt (leafCgs[k])).Value |> elemTypeToCpp
+        registerArrayAlloc (leafNames[k]) et nDims "nullptr" None
+            (snd (leafExtentsOwned[k]))
     Some inlineLines
 
 /// Classification of a loop nest for MPI decomposition (`where mpi`).
@@ -1838,7 +1845,7 @@ let classifyMpiShape (codeGen: LoopNestCodeGen) : MpiShape =
             | _ -> MpiIneligible "element type has no native MPI datatype"
         | _ -> MpiIneligible "output shape is not a plain array"
 
-/// Generate the complete code for a combinator application (L <@> f)
+// Generate the complete code for a combinator application (L <@> f)
 //  Deduced OrbIdx (iterated-wreath) output -- allocation + the traversal nest
 //  (docs/plan-orbit-index-types.md section 9 step 4; plan-orbidx-bijections.md section 2).
 //
@@ -1933,10 +1940,10 @@ let internal genWreathApply
     let binds =
         tie.Positions |> List.mapi (fun j p ->
             let arrName =
-                if p < arrayNames.Length then arrayNames.[p] else $"arr{p}"
+                if p < arrayNames.Length then arrayNames[p] else $"arr{p}"
             let local = $"__orb_{(sanitizeCppName name)}_{j}"
             let readExpr = wreathArgRead arrName tie.InnerLevels n coordBuf (j * innerAxes)
-            let vid = if p < kparams.Length then Some kparams.[p].VarId else None
+            let vid = if p < kparams.Length then Some (kparams[p].VarId) else None
             (local, readExpr, vid))
     // Captures are a FALLBACK, never an override -- same precedence rule as the
     // generic nest's nameMap (the emitted spelling in ctx.VarNames wins over the
@@ -2021,7 +2028,7 @@ let private recordApplyStructure (name: string) (info: ApplyInfo) : unit =
              ids |> List.indexed |> List.exists (fun (i, a) ->
                  ids |> List.indexed |> List.exists (fun (j, b) ->
                      j > i + 1 && sameIdentity a b &&
-                     not ([ i .. j - 1 ] |> List.forall (fun k -> sameIdentity ids.[k] ids.[k + 1])))))
+                     not ([ i .. j - 1 ] |> List.forall (fun k -> sameIdentity (ids[k]) (ids[k + 1]))))))
         match packed with
         | _ :: _ ->
             recordCodegenDecision "symmetric-storage" name Blade.Effects.Applied
@@ -2320,7 +2327,7 @@ let attachEpilogueLegs (producerId: IRId) (producer: LoopNestCodeGen) (names: Ma
     match results |> List.tryPick (function Error why -> Some why | Ok _ -> None) with
     | Some why -> decline why
     | None ->
-    let legs = results |> List.map (function Ok (fl, _) -> fl | Error _ -> failwith "unreachable")
+    let legs = results |> List.map (function Ok (fl, _) -> fl | Error _ -> Blade.Failure.unreachable "C++ generator (epilogue legs)" "a leg the decline above excluded")
     let forms = results |> List.map (function Ok (_, f) -> f | Error _ -> "")
     let where =
         match ep.Form with
@@ -2331,7 +2338,7 @@ let attachEpilogueLegs (producerId: IRId) (producer: LoopNestCodeGen) (names: Ma
         OnEmitted = (fun () ->
             ep.OnEmitted ()
             lp.DecidedCpp.Value <- true
-            lp.EmittedCpp.Value <- Some (List.map2 (fun (fl: FlatLeg) (l: Blade.Optimize.EpilogueLeg) -> (fl.PartName, fl.LaneK.IsSome)) legs lp.Legs)
+            lp.EmittedCpp.Value <- Some (List.map2 (fun (fl: FlatLeg) (_: Blade.Optimize.EpilogueLeg) -> (fl.PartName, fl.LaneK.IsSome)) legs lp.Legs)
             Blade.Optimize.recordEpilogueLegs lp.Subject Blade.Effects.Applied
                 ([ $"C++ lane: legs {legNames} fed inside `{lp.ProducerName}`'s producer loop ({where}); the joined pass over the operands is gone" ]
                  @ forms
@@ -2730,7 +2737,7 @@ let private genGroupRowMapPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: st
         match Map.tryFind arrName ctx.GroupedArrays with
         | Some gk -> gk
         | None -> ""
-    let param = callable.Params.[0]
+    let param = callable.Params[0]
     let inElemStr = elemTypeToCpp arrType.ElemType
     let outElem =
         match info.OutputType with
@@ -2827,7 +2834,7 @@ let private genRaggedElementwisePeel (ctx: CodeGenContext) (info: ApplyInfo) (na
     // (offsets[n] = total element count) with its own
     // row-pointer table. Kernel applies per element; the
     // param binds each element value.
-    let param = callable.Params.[0]
+    let param = callable.Params[0]
     let inElemStr = elemTypeToCpp arrType.ElemType
     let outElem =
         match info.OutputType with
@@ -2888,7 +2895,7 @@ let private genRaggedRowPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: stri
         (arrType: IRArrayType) (arrExpr: IRExpr) (arrName: string) (isGroupedOuter: bool) (ngroupsExpr: string) (perRowLenExpr: string)
         (streamRun: (Blade.Optimize.StreamGroupFoldTable.Plan * string * ProviderReadSpec * string * (string -> string -> string -> string -> string -> string -> IRArrayType -> string list)) option)
         (outputHasDenseTrailing: bool) (callable: IRCallable) : string list option =
-    let param = callable.Params.[0]
+    let param = callable.Params[0]
     // Rewrites `g(args)` to `g[args]` in the kernel
     // body. Lowering's dispatch already emits IRIndex
     // rather than IRApp(IRVar(g)), so this is a no-op
@@ -2970,7 +2977,7 @@ let private genRaggedRowPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: stri
             plan.Extra |> List.choose (fun (bJ, infoJ) ->
                 match resolveCallable infoJ.Kernel with
                 | Some cJ when cJ.Params.Length = 1 ->
-                    let pJ = cJ.Params.[0]
+                    let pJ = cJ.Params[0]
                     let nameJ = if bJ.Name.StartsWith "_(" then $"__tup_{bJ.Id}" else sanitizeCppName bJ.Name
                     let outJ =
                         match infoJ.OutputType with
@@ -3082,7 +3089,7 @@ let private tryApplyRaggedPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: st
         (emitRowValuedPeel: string -> string -> string -> string list -> IRExpr -> string -> string -> int -> string list) : string list option =
     if info.Arrays.Length <> 1 then None
     else
-        let arrType = info.ArrayTypes.[0]
+        let arrType = info.ArrayTypes[0]
         let isGroupedOuter =
             match arrType.IndexTypes with
             | outer :: _ -> outer.IxKind = IxKGroupOuter
@@ -3101,7 +3108,7 @@ let private tryApplyRaggedPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: st
                 isRaggedFamilyKind idx.IxKind || idx.IxKind = IxKDepInner)
         if not isGroupedOuter && not isRaggedLiteral then None
         else
-            let arrExpr = info.Arrays.[0]
+            let arrExpr = info.Arrays[0]
             let arrName = exprToCppCtx ctx arrExpr
             // Resolve "lengths source" -- where to read each row's length
             // and offset. For group_by, this is the group_keys metadata
@@ -3246,7 +3253,7 @@ let private tryApplyGroupedZipPeel (ctx: CodeGenContext) (info: ApplyInfo) (name
             let rowDecls =
                 List.mapi2 (fun i (param: IRParam) (at: IRArrayType) ->
                     let subName = $"{name}__sub{i}"
-                    let arrName = exprToCppCtx ctx info.Arrays.[i]
+                    let arrName = exprToCppCtx ctx (info.Arrays[i])
                     let elemStr = elemTypeToCpp at.ElemType
                     let paramIsRaggedRow =
                         match param.Type with
@@ -3711,7 +3718,7 @@ let private planApplySegmentRun (ctx: CodeGenContext) (info: ApplyInfo) (codeGen
                            |> List.distinctBy (fun (vn, _, _) -> vn)
                        (match streamedReads with
                         | [ (vn, spec, 1) ] when spec.VarType.IndexTypes.Length = 1 ->
-                            let n = (match spec.VarType.IndexTypes.[0].Extent with IRLit (IRLitInt n) when n >= 0L -> n | _ -> windowRefusal "requires a static nonnegative source extent")
+                            let n = (match spec.VarType.IndexTypes[0].Extent with IRLit (IRLitInt n) when n >= 0L -> n | _ -> windowRefusal "requires a static nonnegative source extent")
                             let reach = Blade.Types.haloReach h
                             // haloAccessOf uses int arithmetic; verify its
                             // result against wide arithmetic before using it.
@@ -3750,7 +3757,7 @@ let private planApplySegmentRun (ctx: CodeGenContext) (info: ApplyInfo) (codeGen
             // index-safe: a multi-slot range is one operand feeding several parameters
             let ranks = info.KernelInputRanks
             info.Arrays
-            |> List.mapi (fun i a -> (a, (if i < ranks.Length then ranks.[i] else 0)))
+            |> List.mapi (fun i a -> (a, (if i < ranks.Length then ranks[i] else 0)))
             |> List.exists (fun (a, kr) -> (streamedOf a).IsSome && kr > 0)
         match sources with
         | [] -> None
@@ -3760,7 +3767,7 @@ let private planApplySegmentRun (ctx: CodeGenContext) (info: ApplyInfo) (codeGen
                 "an elementwise consumer streams rank-1 and rank-2 variables today; bind a higher-rank streamed variable with .read"))
         | (_, s0) :: _ ->
             let n =
-                match s0.VarType.IndexTypes.[0].Extent with
+                match s0.VarType.IndexTypes[0].Extent with
                 | IRLit (IRLitInt n) when n >= 0L -> n
                 | _ when sources |> List.exists (fun (_, s) -> s.VarType.IndexTypes.Length = 1) ->
                     windowRefusal "requires a static nonnegative source extent"
@@ -4023,7 +4030,7 @@ let private genApplySegmentLoop (name: string) (ind: string) (loopCode: string l
                 match rank2BandPlan with
                 | Some plan ->
                     if not (rank2BandOwnsWindows plan name sources maxWin) then
-                        invalidOp "rank-two renderer/window-owner certificate disagreement"
+                        Blade.Failure.internalError "C++ generator (streamed band)" "rank-two renderer/window-owner certificate disagreement"
                     true
                 | None -> false
             // scratch names are per OUTPUT and per source: two
@@ -4190,7 +4197,7 @@ let private genApplySegmentLoop (name: string) (ind: string) (loopCode: string l
                         @ alias
                     (decl @ ioDecl, read, fun (site: string) -> ioClose site @ [ $"{ind}delete[] {win};" ] @ (if rank = 2 && not directRows then [ $"{ind}delete[] {rows};" ] else [])))
             let what = sources |> List.map (fun (_, s) -> $"'{s.VarName}'") |> String.concat ", "
-            let lastN = sources |> List.map (fun (_, s) -> match s.VarType.IndexTypes.[0].Extent with IRLit (IRLitInt n) -> n | _ -> runExtent) |> List.min
+            let lastN = sources |> List.map (fun (_, s) -> match s.VarType.IndexTypes[0].Extent with IRLit (IRLitInt n) -> n | _ -> runExtent) |> List.min
             // this member's per-run body: its slab bounds and its kernel
             // loop (scoped when it shares the run loop with siblings)
             let memberBody (scoped: bool) =
@@ -4233,7 +4240,7 @@ let private genApplySegmentLoop (name: string) (ind: string) (loopCode: string l
                 | SegmentTable.UniformRuns _, [ (vn, spec) ]
                     when rank1WindowPlan.IsSome && kind = "stencil" && spec.Provider = "zarr"
                          && spec.VarType.IndexTypes.Length = 1 && not directRows ->
-                    Ok (sprintf "%A|%d|%d|%d|%d|%d|%s|%s|%s|%d|%s" runShape cMin cMax rLo rHi start vn spec.FilePath spec.VarName maxWin (elemTypeToCpp spec.VarType.ElemType))
+                    Ok (sprintf "%s|%d|%d|%d|%d|%d|%s|%s|%s|%d|%s" (Blade.StableKey.text runShape) cMin cMax rLo rHi start vn spec.FilePath spec.VarName maxWin (elemTypeToCpp spec.VarType.ElemType))
                 | _ -> Error "the member's run loop is not the certified uniform rank-1 Zarr single-source halo route"
             match siblingSegHook name certified (memberBody true) $"{name}__win0" (fun () -> render [] name) ind with
             | SegNormal -> render [] name
@@ -4380,7 +4387,7 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
         match segmentRun with
         | Some (SegmentTable.ExplicitRuns offsets, 0L, cMax, 0L, 0L, 0L, sources, "elementwise")
             when not mpiRequested && tilePlan.IsNone && rank1WindowPlan.IsNone
-                 && (sources |> List.forall (fun (_, s) ->
+                 && (sources |> List.forall (fun (_source, s) ->
                      s.VarType.IndexTypes.Length = 2
                      && s.VarType.IndexTypes.Head.Extent = IRLit (IRLitInt cMax)
                      && (Blade.ProviderRegistry.tryFind s.Provider
@@ -4884,10 +4891,10 @@ let genApplyCombinator (ctx: CodeGenContext) (name: string) (info: ApplyInfo) (b
             // Unreachable: the typecheck seam runs the same call with the same
             // arguments (SignParities is the summary it recorded) and refuses
             // the program before codegen exists. Loud, not a silent fallback.
-            failwith (sprintf "internal: codegen reached a wreath tie whose kernel is not \
+            Blade.Failure.internalError "C++ generator" (sprintf "codegen reached a wreath tie whose kernel is not \
 provably sign-odd in tied argument %d; typecheck should have refused this application" argPos)
     match wreathTie with
-    | Some tie when mpiRequested ->
+    | Some _ when mpiRequested ->
         mpiError "an OrbIdx (iterated-wreath) output is not decomposed (pool slicing by rank ranges is not implemented)"
     | Some tie ->
         (match genWreathApply ctx ind name info arrayNames tie with

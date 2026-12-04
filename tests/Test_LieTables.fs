@@ -78,8 +78,8 @@ module MLS = Blade.ML.Spec
 
 let private factF : float [] =
     let f = Array.zeroCreate 32
-    f.[0] <- 1.0
-    for n in 1 .. 31 do f.[n] <- f.[n - 1] * float n
+    f[0] <- 1.0
+    for n in 1 .. 31 do f[n] <- f[n - 1] * float n
     f
 
 let private shEvalUpTo (lmax: int) (x: float) (y: float) (z: float) : float [][] =
@@ -87,33 +87,33 @@ let private shEvalUpTo (lmax: int) (x: float) (y: float) (z: float) : float [][]
     // A.[m] + i·B.[m] = (x + iy)^m
     let a = Array.zeroCreate (lmax + 1)
     let b = Array.zeroCreate (lmax + 1)
-    a.[0] <- 1.0
+    a[0] <- 1.0
     for m in 1 .. lmax do
-        a.[m] <- x * a.[m - 1] - y * b.[m - 1]
-        b.[m] <- x * b.[m - 1] + y * a.[m - 1]
+        a[m] <- x * a[m - 1] - y * b[m - 1]
+        b[m] <- x * b[m - 1] + y * a[m - 1]
     // Homogenized sin-free associated Legendre (no Condon–Shortley phase —
     // that is exactly what `uMatrix` compensates for on the complex side).
     let p = Array.init (lmax + 1) (fun l -> Array.zeroCreate (l + 1))
-    p.[0].[0] <- 1.0
+    p[0][0] <- 1.0
     for m in 0 .. lmax - 1 do
-        p.[m + 1].[m + 1] <- float (2 * m + 1) * p.[m].[m]
-        p.[m + 1].[m] <- float (2 * m + 1) * z * p.[m].[m]
+        p[m + 1][m + 1] <- float (2 * m + 1) * p[m][m]
+        p[m + 1][m] <- float (2 * m + 1) * z * p[m][m]
     for m in 0 .. lmax do
         for l in m + 2 .. lmax do
-            p.[l].[m] <-
-                (float (2 * l - 1) * z * p.[l - 1].[m] - float (l + m - 1) * r2 * p.[l - 2].[m])
+            p[l][m] <-
+                (float (2 * l - 1) * z * p[l - 1][m] - float (l + m - 1) * r2 * p[l - 2][m])
                 / float (l - m)
     let fourPi = 4.0 * Math.PI
     Array.init (lmax + 1) (fun l ->
         let out = Array.zeroCreate (2 * l + 1)
-        out.[l] <- sqrt (float (2 * l + 1) / fourPi) * p.[l].[0]
+        out[l] <- sqrt (float (2 * l + 1) / fourPi) * p[l][0]
         for m in 1 .. l do
-            let n = sqrt (float (2 * l + 1) / (2.0 * Math.PI) * factF.[l - m] / factF.[l + m])
-            out.[l + m] <- n * p.[l].[m] * a.[m]
-            out.[l - m] <- n * p.[l].[m] * b.[m]
+            let n = sqrt (float (2 * l + 1) / (2.0 * Math.PI) * factF[l - m] / factF[l + m])
+            out[l + m] <- n * p[l][m] * a[m]
+            out[l - m] <- n * p[l][m] * b[m]
         out)
 
-let private shEval (l: int) (v: float []) : float [] = (shEvalUpTo l v.[0] v.[1] v.[2]).[l]
+let private shEval (l: int) (v: float []) : float [] = (shEvalUpTo l (v[0]) (v[1]) (v[2]))[l]
 
 // ---------------------------------------------------------------------------
 // Small dense float linear algebra (local: the compiler assembly has none)
@@ -121,12 +121,12 @@ let private shEval (l: int) (v: float []) : float [] = (shEvalUpTo l v.[0] v.[1]
 
 let private matMul (a: float [][]) (b: float [][]) : float [][] =
     let n = a.Length
-    let m = b.[0].Length
+    let m = b[0].Length
     let k = b.Length
     Array.init n (fun i ->
         Array.init m (fun j ->
             let mutable acc = 0.0
-            for t in 0 .. k - 1 do acc <- acc + a.[i].[t] * b.[t].[j]
+            for t in 0 .. k - 1 do acc <- acc + a[i][t] * b[t][j]
             acc))
 
 let private matVec (a: float [][]) (v: float []) : float [] =
@@ -136,7 +136,7 @@ let private ident (n: int) : float [][] =
     Array.init n (fun i -> Array.init n (fun j -> if i = j then 1.0 else 0.0))
 
 let private matAdd (a: float [][]) (b: float [][]) =
-    Array.init a.Length (fun i -> Array.init a.[0].Length (fun j -> a.[i].[j] + b.[i].[j]))
+    Array.init a.Length (fun i -> Array.init (a[0].Length) (fun j -> a[i][j] + b[i][j]))
 
 let private matScale (c: float) (a: float [][]) =
     a |> Array.map (Array.map (fun x -> c * x))
@@ -144,8 +144,8 @@ let private matScale (c: float) (a: float [][]) =
 let private maxAbsDiff (a: float [][]) (b: float [][]) =
     let mutable d = 0.0
     for i in 0 .. a.Length - 1 do
-        for j in 0 .. a.[i].Length - 1 do
-            d <- max d (abs (a.[i].[j] - b.[i].[j]))
+        for j in 0 .. a[i].Length - 1 do
+            d <- max d (abs (a[i][j] - b[i][j]))
     d
 
 /// Gauss–Jordan inverse with partial pivoting. `None` when the pivot collapses
@@ -159,21 +159,21 @@ let private inverse (m0: float [][]) : float [][] option =
         if ok then
             let mutable piv = col
             for r in col .. n - 1 do
-                if abs a.[r].[col] > abs a.[piv].[col] then piv <- r
-            if abs a.[piv].[col] < 1e-9 then ok <- false
+                if abs (a[r][col]) > abs (a[piv][col]) then piv <- r
+            if abs (a[piv][col]) < 1e-9 then ok <- false
             else
-                let t = a.[col] in a.[col] <- a.[piv]; a.[piv] <- t
-                let t2 = inv.[col] in inv.[col] <- inv.[piv]; inv.[piv] <- t2
-                let d = a.[col].[col]
+                let t = a[col] in a[col] <- a[piv]; a[piv] <- t
+                let t2 = inv[col] in inv[col] <- inv[piv]; inv[piv] <- t2
+                let d = a[col][col]
                 for j in 0 .. n - 1 do
-                    a.[col].[j] <- a.[col].[j] / d
-                    inv.[col].[j] <- inv.[col].[j] / d
+                    a[col][j] <- a[col][j] / d
+                    inv[col][j] <- inv[col][j] / d
                 for r in 0 .. n - 1 do
-                    if r <> col && abs a.[r].[col] > 0.0 then
-                        let f = a.[r].[col]
+                    if r <> col && abs (a[r][col]) > 0.0 then
+                        let f = a[r][col]
                         for j in 0 .. n - 1 do
-                            a.[r].[j] <- a.[r].[j] - f * a.[col].[j]
-                            inv.[r].[j] <- inv.[r].[j] - f * inv.[col].[j]
+                            a[r][j] <- a[r][j] - f * a[col][j]
+                            inv[r][j] <- inv[r][j] - f * inv[col][j]
     if ok then Some inv else None
 
 /// exp(A) by scaling-and-squaring with a degree-20 Taylor core. At the norms
@@ -211,7 +211,7 @@ let private wignerDLocal (l: int) (r: float [][]) : float [][] =
     if l = 0 then [| [| 1.0 |] |]
     else
         let n = 2 * l + 1
-        let mutable result : float [][] = null
+        let mutable result : float [][] | null = null
         let mutable attempt = 0
         while isNull (box result) && attempt < 12 do
             let rng = Random(4177 + 31 * l + attempt)
@@ -222,8 +222,8 @@ let private wignerDLocal (l: int) (r: float [][]) : float [][] =
                 [| s * cos phi; s * sin phi; z |]
             let pts = Array.init n (fun _ -> unit ())
             // Columns are the sample harmonic vectors: Mr = D·M.
-            let m = Array.init n (fun i -> Array.init n (fun j -> (shEval l pts.[j]).[i]))
-            let mr = Array.init n (fun i -> Array.init n (fun j -> (shEval l (matVec r pts.[j])).[i]))
+            let m = Array.init n (fun i -> Array.init n (fun j -> (shEval l (pts[j]))[i]))
+            let mr = Array.init n (fun i -> Array.init n (fun j -> (shEval l (matVec r (pts[j])))[i]))
             match inverse m with
             | None -> ()
             | Some minv ->
@@ -233,11 +233,12 @@ let private wignerDLocal (l: int) (r: float [][]) : float [][] =
                     let v = unit ()
                     let lhs = shEval l (matVec r v)
                     let rhs = matVec d (shEval l v)
-                    for i in 0 .. n - 1 do resid <- max resid (abs (lhs.[i] - rhs.[i]))
+                    for i in 0 .. n - 1 do resid <- max resid (abs (lhs[i] - rhs[i]))
                 if resid < 1e-9 then result <- d
             attempt <- attempt + 1
-        if isNull (box result) then failwith $"Test_LieTables: could not fit D for l = {l}"
-        result
+        match result with
+        | null -> failwith $"Test_LieTables: could not fit D for l = {l}"
+        | result -> result
 
 // ---------------------------------------------------------------------------
 // Radical matrix helpers — THE PIN LAYER (this is what `Radical.mul` is for)
@@ -251,15 +252,15 @@ let private rMatMul (a: LD.Radical [][]) (b: LD.Radical [][]) : LD.Radical [][] 
         Array.init n (fun j ->
             let mutable acc = LD.Radical.zero
             for k in 0 .. n - 1 do
-                if not (LD.Radical.isZero a.[i].[k]) && not (LD.Radical.isZero b.[k].[j]) then
-                    acc <- LD.Radical.add acc (LD.Radical.mul a.[i].[k] b.[k].[j])
+                if not (LD.Radical.isZero (a[i][k])) && not (LD.Radical.isZero (b[k][j])) then
+                    acc <- LD.Radical.add acc (LD.Radical.mul (a[i][k]) (b[k][j]))
             acc))
 
 let private rMatSub (a: LD.Radical [][]) (b: LD.Radical [][]) : LD.Radical [][] =
-    Array.init a.Length (fun i -> Array.init a.[i].Length (fun j -> LD.Radical.sub a.[i].[j] b.[i].[j]))
+    Array.init a.Length (fun i -> Array.init (a[i].Length) (fun j -> LD.Radical.sub (a[i][j]) (b[i][j])))
 
 let private rMatAdd (a: LD.Radical [][]) (b: LD.Radical [][]) : LD.Radical [][] =
-    Array.init a.Length (fun i -> Array.init a.[i].Length (fun j -> LD.Radical.add a.[i].[j] b.[i].[j]))
+    Array.init a.Length (fun i -> Array.init (a[i].Length) (fun j -> LD.Radical.add (a[i][j]) (b[i][j])))
 
 let private rMatIsZero (a: LD.Radical [][]) =
     a |> Array.forall (Array.forall LD.Radical.isZero)
@@ -447,9 +448,9 @@ let runLieTablesTests () : BlockResult =
             let d = wignerDLocal e.L rHouse
             let dim = 2 * e.L + 1
             for copy in 0 .. e.Mult - 1 do
-                let st = starts.[bi] + copy * dim
+                let st = starts[bi] + copy * dim
                 for i in 0 .. dim - 1 do
-                    for j in 0 .. dim - 1 do out.[st + i].[st + j] <- d.[i].[j])
+                    for j in 0 .. dim - 1 do out[st + i][st + j] <- d[i][j])
         out
     let eBlock =
         matMul (matExp (matScale 0.7 (rMatFloat (LD.specGenerator LD.Lz specMix))))
@@ -474,7 +475,7 @@ let runLieTablesTests () : BlockResult =
             [ gx; gy; gz ]
             |> List.forall (fun g ->
                 Seq.forall (fun i ->
-                    Seq.forall (fun j -> g.[i].[j] = LD.Radical.neg g.[j].[i]) (seq { 0 .. d - 1 }))
+                    Seq.forall (fun j -> g[i][j] = LD.Radical.neg (g[j][i])) (seq { 0 .. d - 1 }))
                     (seq { 0 .. d - 1 }))
         check ($"l={l}: all three generators exactly skew-symmetric (componentwise)") skew ""
         // The so(3) brackets, exactly — this is where Radical.mul earns its
@@ -493,15 +494,15 @@ let runLieTablesTests () : BlockResult =
     // confront them: L_z integer, L_x/L_y at l = 2 carrying sqrt(3) and 1.
     let gz1 = LD.blockGenerator LD.Lz 1
     check "l=1 Lz is the integer block [[0,-m],[m,0]]: A[2][0] = -1, A[0][2] = +1, m=0 row zero"
-          (gz1.[2].[0] = LD.Radical.ofInt -1 && gz1.[0].[2] = LD.Radical.ofInt 1
-           && gz1.[1] |> Array.forall LD.Radical.isZero) ""
+          (gz1[2][0] = LD.Radical.ofInt -1 && gz1[0][2] = LD.Radical.ofInt 1
+           && gz1[1] |> Array.forall LD.Radical.isZero) ""
     let gy2 = LD.blockGenerator LD.Ly 2
     check "l=2 Ly: the m=0 seam carries sqrt(3) = (1/2)sqrt(2·l(l+1)) and the rest is integral"
-          (gy2.[2].[3] = LD.Radical.ofSqrt (PX.Rat.ofInt -1) 3
-           && gy2.[3].[2] = LD.Radical.ofSqrt PX.Rat.one 3
-           && gy2.[3].[4] = LD.Radical.ofInt -1
-           && gy2.[4].[3] = LD.Radical.ofInt 1)
-          ($"A[2][3] = {(LD.Radical.render gy2.[2].[3])}")
+          (gy2[2][3] = LD.Radical.ofSqrt (PX.Rat.ofInt -1) 3
+           && gy2[3][2] = LD.Radical.ofSqrt PX.Rat.one 3
+           && gy2[3][4] = LD.Radical.ofInt -1
+           && gy2[4][3] = LD.Radical.ofInt 1)
+          ($"A[2][3] = {(LD.Radical.render (gy2[2][3]))}")
     // Parity is separate from the algebra — the whole reason O(3) is 3 + 1.
     // [(0,e,2),(1,o,1),(2,e,2)] = 2 + 3 + 10 = 15 components; only the l=1
     // block is odd, and the parity is per COMPONENT, not per block.

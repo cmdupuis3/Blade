@@ -80,7 +80,7 @@ let staticEnvOf (env: TypeEnv) : StaticEval.StaticEnv =
                 src
                 |> Map.map (fun _ (fd: FunctionDecl) ->
                     StaticEval.staticFuncDefOf fd)
-            staticFuncProjCache <- Some (box src, p)
+            staticFuncProjCache <- Some (Blade.Nullness.boxed src, p)
             p
     { Values = env.StaticValues
       Globals = env.StaticValues

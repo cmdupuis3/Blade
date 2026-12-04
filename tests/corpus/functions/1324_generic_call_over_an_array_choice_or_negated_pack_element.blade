@@ -1,0 +1,26 @@
+// TEST: A Generic Call Over An Array Choice Or A Negated Array Pack Element
+// ============================================================================
+// K10, ledger G351 (the marked walkers IRMono.rawBinOpOperandType and
+// abOperandType): a raw array operator over pack elements is typed only once
+// the instance makes them arrays. An operand that is an `if` choosing between
+// two array elements, or a NEGATED element, had no type there: as a generic
+// call's argument it taught the callee nothing and the caller was refused
+// (BL3009, "a rank only its instance decides"); with the return declared the
+// raw `Array + Array` reached g++ (BL9002) in both compiled lanes. The
+// interpreter ran them. Both operands are typed now.
+// r1 = tot(x + y) = 21; r2 = tot(-x + y) = 9; r3 likewise, return declared.
+// ============================================================================
+function tot(a: T^1) -> T^0 = reduce(a, (+))
+function s1(c: Bool, args: Poly<T^1>) = tot((if c then args[0] else args[1]) + args[1])
+function s2(args: Poly<T^1>) = tot(-args[0] + args[1])
+function s3(args: Poly<T^1>) -> Float64 = tot(-args[0] + args[1])
+let x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let y: Array<Float64 like Idx<3>> = [4.0, 5.0, 6.0]
+let r1 = s1(true, x, y)
+let r2 = s2(x, y)
+let r3 = s3(x, y)
+// EXPECT: x = [1.0, 2.0, 3.0]
+// EXPECT: y = [4.0, 5.0, 6.0]
+// EXPECT: r1 = 21.0
+// EXPECT: r2 = 9.0
+// EXPECT: r3 = 9.0

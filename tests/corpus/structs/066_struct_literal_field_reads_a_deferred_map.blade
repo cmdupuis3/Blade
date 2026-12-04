@@ -1,0 +1,16 @@
+// TEST: Struct Literal Field Reads A Deferred Map
+// A scalar binding reads a field of a struct literal whose field reads a cell
+// of an uncomputed map (`m(0)`). The statement pre-pass that forces the
+// deferred maps a statement reads by name
+// (CodeGenFusion.collectDeferredPositionalReads, and its LLVM twin) stopped
+// at every node it did not list, a struct literal among them, so `m` was
+// never materialized and the C++ named it undeclared (BL9002; round K, lane
+// k10b). It now walks the children of every node but the combinator and
+// loop-object forms, which force their own inputs.
+struct P {
+    x: Float64
+}
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let m = method_for(xs) <@> lambda(x: Float64) -> x * 2.0
+let r = (P { x = m(0) }).x
+// EXPECT: r = 2.0

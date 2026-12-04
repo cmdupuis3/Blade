@@ -99,7 +99,7 @@ let private upwardStdlibCandidates (start: string) : string list =
         else
             let acc = Path.Combine(d, "stdlib") :: acc
             let parent = try Path.GetDirectoryName d with _ -> null
-            if isNull parent || parent = d then List.rev acc else go parent (n - 1) acc
+            match parent with null -> List.rev acc | parent when parent = d -> List.rev acc | parent -> go parent (n - 1) acc
     go start probeDepth []
 
 /// The same probe, narrowed to candidates whose PARENT is a Blade CHECKOUT --
@@ -272,7 +272,7 @@ let resolveEntryWith (preScanned: Map<string, string * ModuleDecl>)
     let entryFull = try Path.GetFullPath entryPath with _ -> entryPath
     let dirOf (p: string) =
         let d = try Path.GetDirectoryName p with _ -> null
-        if String.IsNullOrEmpty d then "." else d
+        match d with Blade.Nullness.NullOrEmpty -> "." | Blade.Nullness.NonEmpty d -> d
     let entryDir = dirOf entryFull
 
     let errors = ResizeArray<Diagnostic>()
@@ -344,7 +344,7 @@ let resolveEntryWith (preScanned: Map<string, string * ModuleDecl>)
             ordered.Add { Path = path; Stamp = stamp; Source = source
                           Declared = declared; Parsed = parsed }
 
-    visit entryFull (Path.GetFileName entryFull) noSpan
+    visit entryFull (Blade.Nullness.fileName entryFull) noSpan
     { Files = List.ofSeq ordered; Errors = errors |> List.ofSeq |> List.distinct }
 
 /// The ordinary entry point: parse everything, including the entry file.
@@ -358,7 +358,7 @@ let resolveEntry (entryPath: string) (entrySource: string) : Resolution =
 /// single-file path, where the caller's parse is the only one there is.
 let resolveParsedEntry (entryPath: string) (entrySource: string) (entry: ModuleDecl) : Resolution =
     let key = try Path.GetFullPath entryPath with _ -> entryPath
-    resolveEntryWith (Map.ofList [ key, (entryPath, entry) ]) entryPath entrySource
+    resolveEntryWith (Map.ofList [ (key, (entryPath, entry)) ]) entryPath entrySource
 
 /// The (stamp, source) pairs the lowering entry points consume: keyed on the
 /// path each file's SPANS carry, which is what a SourceMap lookup matches on.

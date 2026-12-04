@@ -50,10 +50,10 @@ let rec unifyParamWithArg (paramTy: IRType) (argTy: IRType) (acc: Map<int, IRTyp
     // open type ahead of a concrete scalar teaching the same variable).
     | IRTInfer _, IRTInfer _ -> acc
     | IRTInfer n, t when not (acc.ContainsKey n) -> Map.add n t acc
-    | IRTInfer n, t when acc.[n] = t -> acc  // Consistent reuse -- fine
+    | IRTInfer n, t when acc[n] = t -> acc  // Consistent reuse -- fine
     // The same array at two extents: generalize the extents (mergeArrayExtents).
-    | IRTInfer n, t when (mergeArrayExtents n acc.[n] t).IsSome ->
-        Map.add n (mergeArrayExtents n acc.[n] t).Value acc
+    | IRTInfer n, t when (mergeArrayExtents n (acc[n]) t).IsSome ->
+        Map.add n (mergeArrayExtents n (acc[n]) t).Value acc
     | IRTInfer _, _ -> acc  // Inconsistent -- leave as-is; the IR validator will catch it
     | ArrayElem pa, ArrayElem aa ->
         unifyParamWithArg pa.ElemType aa.ElemType acc
@@ -197,6 +197,16 @@ let rec private rawBinOpOperandType (e: IRExpr) : IRType option =
     match e with
     | IRCompute inner -> rawBinOpOperandType inner
     | IRLet (_, _, body) -> rawBinOpOperandType body
+    // An ARRAY choice between operands of one type, and a negation or
+    // conjugation of an array operand (K10, ledger G351: `tot((if c then
+    // args[0] else args[1]) + args[1])` and `tot(-args[0] + args[1])` taught
+    // `tot` nothing and the caller was refused BL3009; the bottom-up rewrite
+    // gives them exactly these types). Arrays only: scalars keep None.
+    | IRIf (_, a, b) when (match rawBinOpOperandType a, rawBinOpOperandType b with
+                           | Some (ArrayElem _ as ta), Some tb -> ta = tb
+                           | _ -> false) -> rawBinOpOperandType a
+    | IRUnaryOp ((IRNeg | IRConj), x) | IRArrayNegate x | IRArrayConjugate x
+        when (match rawBinOpOperandType x with Some (ArrayElem _) -> true | _ -> false) -> rawBinOpOperandType x
     | CarriedType ty -> Some ty
     | IRBinOp (IRElementwise, op, l, r, _) ->
         match rawBinOpOperandType l, rawBinOpOperandType r with
@@ -248,7 +258,7 @@ let collectHMCallSites (hmFuncMap: Map<IRId, IRFuncDef>) (expr: IRExpr) : (IRId 
     let walk e =
         match e with
         | CallOfNamed (funcId, _, args, _) when hmFuncMap.ContainsKey funcId ->
-            let func = hmFuncMap.[funcId]
+            let func = hmFuncMap[funcId]
             // Pair each param with its corresponding arg, unifying types
             let bindings =
                 if args.Length <> func.Params.Length then Map.empty
@@ -294,7 +304,7 @@ let collectHMCallSiteReturnBindings
     let walk e =
         match e with
         | CallOfNamed (funcId, _, args, retTy) when hmFuncMap.ContainsKey funcId ->
-            let func = hmFuncMap.[funcId]
+            let func = hmFuncMap[funcId]
             if args.Length = func.Params.Length then
                 let calleeBindings =
                     List.zip func.Params args
@@ -396,7 +406,7 @@ let hmValueRefRewrite (hmFuncMap: Map<IRId, IRFuncDef>)
         let paramTys : IRType list option =
             match head with
             | IRVar (hid, _) when hmFuncMap.ContainsKey hid ->
-                let hf = hmFuncMap.[hid]
+                let hf = hmFuncMap[hid]
                 if hf.Params.Length <> args.Length then None
                 else
                     let hb =
@@ -419,12 +429,12 @@ let hmValueRefRewrite (hmFuncMap: Map<IRId, IRFuncDef>)
                     match a with
                     | IRVar (id, ownTy) when hmFuncMap.ContainsKey id ->
                         (match pTy, ownTy with
-                         | FuncElem _, _ -> onRef id (learn hmFuncMap.[id] pTy) |> Option.defaultValue a
+                         | FuncElem _, _ -> onRef id (learn (hmFuncMap[id]) pTy) |> Option.defaultValue a
                          // A parameter that does not NAME a function type
                          // (`function keep(f) = f`'s open `T`): the checker
                          // typed the reference at an instantiated copy its
                          // result's uses fixed, so its own type is the use.
-                         | _, FuncElem _ -> onRef id (learn hmFuncMap.[id] ownTy) |> Option.defaultValue a
+                         | _, FuncElem _ -> onRef id (learn (hmFuncMap[id]) ownTy) |> Option.defaultValue a
                          | _ -> a)
                     | _ -> a)
             if List.forall2 (fun (x: IRExpr) y -> obj.ReferenceEquals (x, y)) args args' then e
@@ -437,7 +447,7 @@ let hmValueRefRewrite (hmFuncMap: Map<IRId, IRFuncDef>)
             | IRVar (rid, _) when hmFuncMap.ContainsKey rid ->
                 (match exprTypeIfKnown l with
                  | Some (FuncElem (_, lRet)) ->
-                     let hm = hmFuncMap.[rid]
+                     let hm = hmFuncMap[rid]
                      let b = unifyParamWithArg (single (hm.Params |> List.map _.Type)) lRet Map.empty
                      onRef rid b |> Option.defaultValue r
                  | _ -> r)
@@ -447,7 +457,7 @@ let hmValueRefRewrite (hmFuncMap: Map<IRId, IRFuncDef>)
             | IRVar (lid, _) when hmFuncMap.ContainsKey lid ->
                 (match exprTypeIfKnown r' with
                  | Some (FuncElem (rps, _)) ->
-                     let hm = hmFuncMap.[lid]
+                     let hm = hmFuncMap[lid]
                      let b = unifyParamWithArg hm.RetType (single rps) Map.empty
                      onRef lid b |> Option.defaultValue l
                  | _ -> l)
@@ -459,11 +469,11 @@ let hmValueRefRewrite (hmFuncMap: Map<IRId, IRFuncDef>)
     // type. Inside a still-generic body that type is open and the bindings
     // learned are not concrete; the fixpoint revisits the substituted spec body.
     | IRReduce (arr, IRVar (kid, (FuncElem _ as kTy)), init) when hmFuncMap.ContainsKey kid ->
-        (match onRef kid (learn hmFuncMap.[kid] kTy) with
+        (match onRef kid (learn (hmFuncMap[kid]) kTy) with
          | Some k' -> IRReduce (arr, k', init)
          | None -> e)
     | IRReduceCompute (comp, IRVar (kid, (FuncElem _ as kTy)), seed) when hmFuncMap.ContainsKey kid ->
-        (match onRef kid (learn hmFuncMap.[kid] kTy) with
+        (match onRef kid (learn (hmFuncMap[kid]) kTy) with
          | Some k' -> IRReduceCompute (comp, k', seed)
          | None -> e)
     | _ -> e
@@ -518,7 +528,7 @@ let eliminateGenericAliases (modules: IRModule list) : IRModule list =
         // made transparent from inside a body.
         let localIds = localLets |> List.map fst |> Set.ofList
         let declaredTarget (t: IRId) =
-            let f = hmIds.[t]
+            let f = hmIds[t]
             f.Captures.IsEmpty && not (f.Name.StartsWith "__")
         let aliases =
             direct |> Map.toList
@@ -530,7 +540,7 @@ let eliminateGenericAliases (modules: IRModule list) : IRModule list =
             let redirect (e: IRExpr) =
                 match e with
                 | IRVar (id, _) when aliases.ContainsKey id ->
-                    let f = hmIds.[aliases.[id]]
+                    let f = hmIds[aliases[id]]
                     IRVar (f.Id, mkFuncArrow (f.Params |> List.map _.Type) f.RetType)
                 // A body-local alias: its references were redirected (the walk
                 // is bottom-up, so the body is done), and the let goes.
@@ -659,9 +669,9 @@ let rec private learnFromInnerCallsAt (memo: System.Collections.Generic.Dictiona
                                  match memo.TryGetValue key with
                                  | true, l -> l
                                  | _ ->
-                                     memo.[key] <- cb
+                                     memo[key] <- cb
                                      let l = learnFromInnerCallsAt memo (depth + 1) callee callables cb
-                                     memo.[key] <- l
+                                     memo[key] <- l
                                      l
                              substTypeInIRType learned callee.RetType
                      if concrete ret then
@@ -920,7 +930,7 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
         mapIRExpr (fun e ->
             (match e with
              | IRVar (id, _) when callables.ContainsKey id && not (lambdaClones.ContainsKey id) ->
-                 let lam = callables.[id]
+                 let lam = callables[id]
                  if needsClone appliedIds valueRefIds enclosingRemap lam then
                      let cloneId = builder.FreshId()
                      let newCaps =
@@ -941,7 +951,7 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
                          lam.Params |> List.map (fun p -> (p.VarId, builder.FreshId())) |> Map.ofList
                      let newParams' =
                          lam.Params |> List.map (fun p ->
-                             { p with VarId = paramRemap.[p.VarId]
+                             { p with VarId = paramRemap[p.VarId]
                                       Type = substTypeInIRType bindings p.Type })
                      // `addAll acc m`: m's entries win. This callable's own
                      // params win over the enclosing clones'; the function's
@@ -957,7 +967,7 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
                          |> mapIRExpr (fun e2 ->
                              match e2 with
                              | IRVar (id2, ty) when combinedRemap.ContainsKey id2 ->
-                                 IRVar (combinedRemap.[id2], ty)
+                                 IRVar (combinedRemap[id2], ty)
                              | _ -> e2)
                      let newRet = substTypeInIRType bindings lam.RetType
                      let clone =
@@ -968,7 +978,7 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
                              Captures = newCaps
                              Body = newBody
                              RetType = newRet }
-                     lambdaClones.[id] <- clone
+                     lambdaClones[id] <- clone
                      pendingBodies.Enqueue ((newBody, innerRemap))
              | _ -> ())
             e) scanBody |> ignore
@@ -981,17 +991,17 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
     let redirectToClones (e: IRExpr) =
         match e with
         | IRVar (id, _) when lambdaClones.ContainsKey id ->
-            let clone = lambdaClones.[id]
+            let clone = lambdaClones[id]
             let funcTy = mkFuncArrow (clone.Params |> List.map _.Type) clone.RetType
             IRVar (clone.Id, funcTy)
         | _ -> e
     let bodyRewritten =
         mapIRExpr (fun e ->
             match e with
-            | IRVar (id, ty) when varIdRemap.ContainsKey id -> IRVar (varIdRemap.[id], ty)
+            | IRVar (id, ty) when varIdRemap.ContainsKey id -> IRVar (varIdRemap[id], ty)
             | _ -> redirectToClones e) bodyWithTypes
     for kv in lambdaClones |> Seq.toList do
-        lambdaClones.[kv.Key] <- { kv.Value with Body = mapIRExpr redirectToClones kv.Value.Body }
+        lambdaClones[kv.Key] <- { kv.Value with Body = mapIRExpr redirectToClones kv.Value.Body }
     // Name-mangle by binding signature, using the occurrence-id-independent
     // canonTypeKey so the emitted name matches the HM dedup key exactly (arrays
     // don't collapse to a colliding "T"; see canonTypeKey).
@@ -1178,7 +1188,7 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
             // call sits inside a still-abstract enclosing function (e.g. a
             // pack element's not-yet-concrete type); the fixpoint revisits
             // once the enclosing function is specialized.
-            let origFunc = hmFuncMap.[funcId]
+            let origFunc = hmFuncMap[funcId]
             let paramVarIds =
                 origFunc.Params
                 |> List.fold (fun s p -> Set.union s (collectInferIds p.Type)) Set.empty
@@ -1210,7 +1220,7 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
     let rewriteCallSite e =
         match e with
         | CallOfNamed (funcId, _, args, _) when hmFuncMap.ContainsKey funcId ->
-            let func = hmFuncMap.[funcId]
+            let func = hmFuncMap[funcId]
             let bindings =
                 if args.Length <> func.Params.Length then Map.empty
                 else
@@ -1261,7 +1271,7 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
             iterIRExpr (fun e ->
                 match e with
                 | CallOfNamed (funcId, _, args, retTy) when hmFuncMap.ContainsKey funcId ->
-                    let func = hmFuncMap.[funcId]
+                    let func = hmFuncMap[funcId]
                     if args.Length = func.Params.Length then
                         let b =
                             List.zip func.Params args
@@ -1366,7 +1376,7 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
                 | Some ty when Set.isEmpty (collectInferIds ty) -> unifyParamWithArg newType ty Map.empty
                 | _ -> Map.empty
             let finalType = substTypeInIRType resultBindings newType
-            if Set.isEmpty (collectInferIds finalType) then boundTypes.[b.Id] <- finalType
+            if Set.isEmpty (collectInferIds finalType) then boundTypes[b.Id] <- finalType
             { b with Type = finalType; Value = substTypeInIRExpr resultBindings value })
     // A BINDING OF AN ARITY-DECIDED RESULT APPLIED AT TYPE CHECKING (D4):
     // `let o = outer(x, y)` then `o(1)`. Its rank was unknown when `o(1)` was
@@ -1376,7 +1386,7 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
     // types it up front (arityResultClash names the other half).
     (let decidedSpecs =
         specMap |> Map.toList |> List.choose (fun ((fid, _), spec) ->
-            let f = hmFuncMap.[fid]
+            let f = hmFuncMap[fid]
             let paramIds = f.Params |> List.fold (fun s p -> Set.union s (collectInferIds p.Type)) Set.empty
             if f.Name.Contains "_arity_"
                && (collectInferIds f.RetType |> Set.exists (fun v -> not (paramIds.Contains v))) then
@@ -1386,12 +1396,12 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
      // An instance whose result nothing learned is refused here whether or
      // not a call site was rewritten to it.
      for ((fid, _), spec) in Map.toList specMap do
-        if decidedSpecs.ContainsKey spec.Id then arityResultClash (IR.declSpanOf hmFuncMap.[fid].SourceName) hmFuncMap.[fid] spec spec.RetType
+        if decidedSpecs.ContainsKey spec.Id then arityResultClash (IR.declSpanOf (hmFuncMap[fid].SourceName)) (hmFuncMap[fid]) spec spec.RetType
      if not decidedSpecs.IsEmpty then
         let holders =
             newBindings |> List.choose (fun b ->
                 match b.Value with
-                | CallOfNamed (sid, _, _, _) when decidedSpecs.ContainsKey sid -> Some (b.Id, (b.Name, decidedSpecs.[sid]))
+                | CallOfNamed (sid, _, _, _) when decidedSpecs.ContainsKey sid -> Some (b.Id, (b.Name, decidedSpecs[sid]))
                 | _ -> None)
             |> Map.ofList
         if not holders.IsEmpty then
@@ -1399,7 +1409,7 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
                 iterIRExpr (fun n ->
                     match n with
                     | CallOfNamed (id, ArrayElem _, _, _) when holders.ContainsKey id ->
-                        let (name, f) = holders.[id]
+                        let (name, f) = holders[id]
                         raise (Blade.Diagnostics.BladeDiagnosticException (
                                 Blade.Diagnostics.mkError "BL3009" Blade.Diagnostics.PhTypes (IR.declSpanOf name)
                                     ($"`{name}` holds the result of `{f.SourceName}`, whose rank only its instance "
@@ -1852,11 +1862,11 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
         let rec typeOf (e: IRExpr) : IRType option =
             let structural =
                 match e with
-                | IRVar (id, _) when paramTypes.ContainsKey id -> Some paramTypes.[id]
+                | IRVar (id, _) when paramTypes.ContainsKey id -> Some (paramTypes[id])
                 // A let-bound local of the body (a match's scrutinee temp):
                 // the type of the value it is bound to, through the same rules.
                 | IRVar (id, _) when letValues.ContainsKey id && letVisiting.Add id ->
-                    let r = typeOf letValues.[id]
+                    let r = typeOf (letValues[id])
                     letVisiting.Remove id |> ignore
                     r
                 // `t[0]` over a generic `t: T` (a pack read, or an index the
@@ -1930,7 +1940,7 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
             | IRPatTuple ps, IRTTuple ts when ps.Length = ts.Length ->
                 List.zip ps ts |> List.tryPick (fun (q, u) -> litAtKey q u)
             | IRPatStruct (_, flds), IRTNamed sn when structFields.ContainsKey sn ->
-                let fs = structFields.[sn]
+                let fs = structFields[sn]
                 flds |> List.tryPick (fun (n, q) ->
                     match fs |> List.tryFind (fun (fn, _) -> fn = n) with
                     | Some (_, u) -> litAtKey q u
@@ -1939,11 +1949,11 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
         let checkSpecialized (f: IRCallable) =
             let fname = f.SourceName
             paramTypes.Clear()
-            f.Params |> List.iter (fun p -> paramTypes.[p.VarId] <- p.Type)
+            f.Params |> List.iter (fun p -> paramTypes[p.VarId] <- p.Type)
             letValues.Clear()
             iterIRExpr (fun e ->
                 match e with
-                | IRLet (id, v, _) -> letValues.[id] <- v
+                | IRLet (id, v, _) -> letValues[id] <- v
                 | _ -> ()) f.Body
             let judge (e: IRExpr) =
                 let (ExprShape (children, _)) = e
@@ -2017,7 +2027,7 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
                         refuseIn fname span tag $"the operator {op}"
                     | IRUnaryOp (op, _) -> refuseIn fname Blade.Ast.noSpan tag $"the operation {op}"
                     | _ ->
-                        let kind = (sprintf "%A" e).Split([| ' '; '\n'; '\r'; '(' |], System.StringSplitOptions.RemoveEmptyEntries).[0]
+                        let kind = (Microsoft.FSharp.Reflection.FSharpValue.GetUnionFields(e, typeof<IRExpr>) |> fst).Name
                         refuseIn fname Blade.Ast.noSpan tag $"the operation {kind}"
             iterIRExpr judge f.Body
         modul.Functions |> List.filter (fun f -> f.Name.Contains "_HM") |> List.iter checkSpecialized
@@ -2337,7 +2347,7 @@ let internal rebindThroughClosuresWith
         (builder: IRBuilder) (resolve: IRId -> IRCallable option)
         (renames: Map<IRId, IRId * string>) (body: IRExpr) : IRExpr * IRCallable list =
     let env = System.Collections.Generic.Dictionary<IRId, IRId * string>()
-    for KeyValue (k, v) in renames do env.[k] <- v
+    for KeyValue (k, v) in renames do env[k] <- v
     let cloneOf = System.Collections.Generic.Dictionary<IRId, IRCallable>()
     let clones = System.Collections.Generic.List<IRCallable>()
     let callablesIn (e: IRExpr) = collectVarRefsIR e |> Set.toList |> List.choose resolve
@@ -2369,14 +2379,14 @@ let internal rebindThroughClosuresWith
             let ps =
                 c.Params |> List.map (fun p ->
                     let nid = builder.FreshId()
-                    env.[p.VarId] <- (nid, $"__fz{nid}")
+                    env[p.VarId] <- (nid, $"__fz{nid}")
                     onFresh nid p.VarId
                     { p with VarId = nid; Name = $"__fz{nid}" })
             iterIRExpr (fun x ->
                 match x with
                 | IRLet (id, _, _) when not (env.ContainsKey id) ->
                     let nid = builder.FreshId()
-                    env.[id] <- (nid, $"__v{nid}")
+                    env[id] <- (nid, $"__v{nid}")
                     onFresh nid id
                 | _ -> ()) c.Body
             let caps =
@@ -2387,9 +2397,9 @@ let internal rebindThroughClosuresWith
             // registered BEFORE its body is rewritten, so a self-reference
             // (or a cycle back to it) names the clone
             let shell = { c with Id = cid; Name = $"__lambda_{cid}"; Params = ps; Captures = caps }
-            cloneOf.[c.Id] <- shell
+            cloneOf[c.Id] <- shell
             let k = { shell with Body = rewrite c.Body }
-            cloneOf.[c.Id] <- k
+            cloneOf[c.Id] <- k
             clones.Add k
             k
     let body' = rewrite body
@@ -2422,7 +2432,7 @@ let internal freshenCallableWith (builder: IRBuilder) (resolve: IRId -> IRCallab
             @ (letBinders |> List.map (fun (o, n) -> (o, (n, $"__v{n}")))))
     let params' =
         ik.Params |> List.map (fun p ->
-            let (nid, nm) = renames.[p.VarId]
+            let (nid, nm) = renames[p.VarId]
             { p with VarId = nid; Name = nm })
     let (body', clones) = rebindThroughClosures builder resolve renames ik.Body
     params', body', clones
@@ -2482,6 +2492,22 @@ let rec private abOperandType e =
     // See through a let (e.g. the scalar-materialization wrapper a nested
     // array-scalar broadcast produces) to the value it ultimately yields.
     | IRLet (_, _, body) -> abOperandType body
+    // An `if` / `match` choosing between ARRAY operands of one type (`(if c
+    // then args[0] else args[1]) + args[1]` over an array pack; K10 finding
+    // G351): its arms' type. It answered None, the op stayed raw and reached
+    // g++ (BL9002, "no match for 'operator+'") in both compiled lanes. Arrays
+    // only: a scalar choice keeps the default's answer, as before.
+    | IRIf (_, a, b) when (match abOperandType a, abOperandType b with
+                           | Some (ArrayElem _ as ta), Some tb -> ta = tb
+                           | _ -> false) -> abOperandType a
+    | IRMatch (_, (c0 :: _ as cases)) when (match abOperandType c0.Body with
+                                            | Some (ArrayElem _ as t0) -> cases |> List.forall (fun c -> abOperandType c.Body = Some t0)
+                                            | _ -> false) -> abOperandType c0.Body
+    // The whole-array negation / conjugation the unary lift below makes of
+    // `-args[0]` (type-preserving): `-args[0] + args[1]` reached g++ the
+    // same way (BL9002).
+    | IRArrayNegate x | IRArrayConjugate x when (match abOperandType x with Some (ArrayElem _) -> true | _ -> false) ->
+        abOperandType x
     | CarriedType ty -> Some ty
     // A SCALAR operand that is a construction over known operands rather
     // than a node carrying a type -- `sqrt(lmean(v * v))` (a math
@@ -2555,7 +2581,7 @@ let private abIsArrayBinOpTrigger (e: IRExpr) : bool =
 // the pack forms), which only renders in the scope it was written in.
 let private abIsIdent (n: string) =
     n <> "" && n <> "__bx"
-    && (System.Char.IsLetter n.[0] || n.[0] = '_')
+    && (System.Char.IsLetter (n[0]) || n[0] = '_')
     && n |> Seq.forall (fun ch -> System.Char.IsLetterOrDigit ch || ch = '_')
 let private abCapturesOf (ab: ArrayBinOps) (e: IRExpr) : CaptureInfo list option =
     let mutable ok = true
@@ -2641,7 +2667,7 @@ let private abBroadcastScalar (ab: ArrayBinOps) op (arr: IRExpr) (arrTy: IRType)
     let lam = mkLambdaCallable ab.Builder parms kbody kernelRet caps false [] [] false false 256 false
               |> abShownAs ab (operatorFunctionName op)
     ab.NewLambdas.Add lam
-    ab.CallableOf.[lam.Id] <- lam
+    ab.CallableOf[lam.Id] <- lam
     let kernelFuncType = IRTArrow ([SVal (IRTScalar arrElem)], kernelRet, None)
     let outputType =
         match arrTy with
@@ -2690,7 +2716,7 @@ let private abRebuildLoweredBroadcast (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
                     let lam = { mkLambdaCallable ab.Builder parms body k.RetType caps false [] [] false false 256 false
                                   with SourceName = k.SourceName }
                     ab.NewLambdas.Add lam
-                    ab.CallableOf.[lam.Id] <- lam
+                    ab.CallableOf[lam.Id] <- lam
                     abMapOneArray ab.Builder arr la (IRVar (lam.Id, kty)) resTy
                  | _ -> e)
              | _ -> e)
@@ -2717,7 +2743,7 @@ and private abLiftUnaryKernel (ab: ArrayBinOps) (uop: IRUnaryOp) (mkBody: IRExpr
         let lam = mkLambdaCallable ab.Builder parms kbody kernelRet [] false [] [] false false 256 false
                   |> abShownAs ab (unaryFunctionName uop)
         ab.NewLambdas.Add lam
-        ab.CallableOf.[lam.Id] <- lam
+        ab.CallableOf[lam.Id] <- lam
         let kernelFuncType = IRTArrow ([SVal (IRTScalar elem)], kernelRet, None)
         let outputType =
             match xt with
@@ -2745,7 +2771,7 @@ let private abCoIterationMap (ab: ArrayBinOps) op (l: IRExpr) (r: IRExpr) (loc: 
         mkLambdaCallable ab.Builder parms kbody kernelRet [] false [] [] false false 256 false
         |> abShownAs ab (operatorFunctionName op)
     ab.NewLambdas.Add lam
-    ab.CallableOf.[lam.Id] <- lam
+    ab.CallableOf[lam.Id] <- lam
     let kernelFuncType =
         IRTArrow ([SVal (IRTScalar elemTypeL); SVal (IRTScalar elemTypeR)], kernelRet, None)
     // Materialize non-variable operands into let-bindings so the loop
@@ -2816,7 +2842,7 @@ let private abOuterMixClash (ab: ArrayBinOps) (loc: SrcLoc) (le: ElemType) (re: 
     match cls le, cls re with
     | Some a, Some b when a <> b && (a = 0 || b = 0) ->
         let span = if isNull loc then Blade.Ast.noSpan else loc.Span
-        let name (e: ElemType) = (sprintf "%A" e).Substring 2
+        let name (e: ElemType) = castNameOf e
         let inFn = match ab.Scope.Value with Some s -> $" in `{s}`" | None -> ""
         raise (Blade.Diagnostics.BladeDiagnosticException (
                 Blade.Diagnostics.mkError "BL3020" Blade.Diagnostics.PhTypes span
@@ -2845,7 +2871,7 @@ let private abOuterProductMap (ab: ArrayBinOps) op (l: IRExpr) (r: IRExpr) (loc:
         mkLambdaCallable ab.Builder parms kbody kernelRet [] false [] [] false false 256 false
         |> abShownAs ab (operatorFunctionName op)
     ab.NewLambdas.Add lam
-    ab.CallableOf.[lam.Id] <- lam
+    ab.CallableOf[lam.Id] <- lam
     let kernelFuncType =
         IRTArrow ([SVal (IRTScalar elemTypeL); SVal (IRTScalar elemTypeR)], kernelRet, None)
     // Named operands, as the co-iteration arm above binds them.
@@ -2995,8 +3021,8 @@ let lowerArrayBinOpsModule (modul: IRModule) (builder: IRBuilder) (programFuncs:
     if not hasArrayBinOp then modul
     else
     let callableOf = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in programFuncs do callableOf.[f.Id] <- f
-    for f in modul.Functions do callableOf.[f.Id] <- f
+    for f in programFuncs do callableOf[f.Id] <- f
+    for f in modul.Functions do callableOf[f.Id] <- f
     let sourceNames = System.Collections.Generic.Dictionary<IRId, string>()
     let localLets = System.Collections.Generic.HashSet<IRId>()
     let noteLets (b: IRExpr) =
@@ -3005,11 +3031,11 @@ let lowerArrayBinOpsModule (modul: IRModule) (builder: IRBuilder) (programFuncs:
             | IRLet (id, _, _) -> localLets.Add id |> ignore
             | _ -> ()) b
     for f in modul.Functions do
-        for p in f.Params do sourceNames.[p.VarId] <- p.Name
-        for c in f.Captures do sourceNames.[c.Id] <- c.Name
+        for p in f.Params do sourceNames[p.VarId] <- p.Name
+        for c in f.Captures do sourceNames[c.Id] <- c.Name
         noteLets f.Body
     for b in modul.Bindings do
-        sourceNames.[b.Id] <- b.Name
+        sourceNames[b.Id] <- b.Name
         noteLets b.Value
     let ab : ArrayBinOps =
         { Builder = builder; NewLambdas = newLambdas; Scope = ref None
@@ -3192,15 +3218,15 @@ let internal tileKernelOf (callables: System.Collections.Generic.Dictionary<IRId
 let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: IRCallable list) : IRModule =
     if not (fusionEnabled ()) then modul else
     let callables = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in modul.Functions do callables.[f.Id] <- f
+    for f in modul.Functions do callables[f.Id] <- f
     // What a kernel CALLS is judged against the whole program: a generic
     // defined in another module (`from stats import mean`) is not in this
     // module's table, and reading it as unresolvable declined every chain
     // that named one. Kernels themselves still resolve module-locally
     // (`kernelOf`): only this module's lambdas are spliced.
     let resolver = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in programFuncs do resolver.[f.Id] <- f
-    for f in modul.Functions do resolver.[f.Id] <- f
+    for f in programFuncs do resolver[f.Id] <- f
+    for f in modul.Functions do resolver[f.Id] <- f
     let newLambdas = System.Collections.Generic.List<IRCallable>()
 
     // Fan-in cap: register pressure grows with fused operand count; beyond
@@ -3232,11 +3258,6 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
     // IRApp arm cannot be used here. Anything unresolvable declines.
     let pureBody (visited: Set<IRId>) (e: IRExpr) : bool = tilePureBody resolver visited e
 
-    let plainIx (ix: IRIndexType) =
-        ix.IxKind = IxKPlain && ix.Symmetry = SymNone
-    let plainArrayTypes (ats: IRArrayType list) =
-        ats |> List.forall (fun at -> at.IndexTypes |> List.forall plainIx)
-
     // A combinator this pass may touch (as host or inner): a plain dense
     // elementwise map/co-iteration with a scalar kernel and none of the
     // structure-exploiting metadata populated.
@@ -3266,8 +3287,8 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
     let registerClones (clones: IRCallable list) =
         for k in clones do
             newLambdas.Add k
-            callables.[k.Id] <- k
-            resolver.[k.Id] <- k
+            callables[k.Id] <- k
+            resolver[k.Id] <- k
     let freshen (ik: IRCallable) : IRParam list * IRExpr =
         let (ps, body, clones) = freshenCallableWith builder resolveId ik
         registerClones clones
@@ -3322,20 +3343,20 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
         let spliced =
             List.mapi (fun i (a: IRExpr) ->
                 let keep () =
-                    ([a], [host.Identities.[i]], [host.ArrayTypes.[i]],
-                     [host.SDimsPerArray.[i]], [host.SymcomStates.[i]],
-                     [host.TriangularLevels.[i]], [host.KernelInputRanks.[i]],
-                     [hk.Params.[i]])
+                    ([a], [host.Identities[i]], [host.ArrayTypes[i]],
+                     [host.SDimsPerArray[i]], [host.SymcomStates[i]],
+                     [host.TriangularLevels[i]], [host.KernelInputRanks[i]],
+                     [hk.Params[i]])
                 match a with
                 | IRCompute (IRApplyCombinator inner) when
                         not (total + inner.Arrays.Length - 1 <= maxFusedOperands
-                             && occurrences hk.Params.[i].VarId hk.Body <= maxParamOccurrences) ->
+                             && occurrences (hk.Params[i].VarId) hk.Body <= maxParamOccurrences) ->
                     declineWhy <- $"the fan-in cap ({maxFusedOperands} operands) or the parameter-occurrence cap ({maxParamOccurrences}) would be exceeded"
                     keep ()
                 | IRCompute (IRApplyCombinator inner) ->
                     (match innerEligible inner with
                      | Some ik when tileMayAbort resolver Set.empty ik.Body
-                                    && not (occursOnlyUnconditionally hk.Params.[i].VarId body) ->
+                                    && not (occursOnlyUnconditionally (hk.Params[i].VarId) body) ->
                          // Repeatable is not enough to MOVE an evaluation:
                          // an inner kernel that may abort (a checked read,
                          // lgamma, a fold) must stay evaluated for every
@@ -3344,7 +3365,7 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
                          keep ()
                      | Some ik ->
                          let ps', innerBody = freshen ik
-                         let pid = hk.Params.[i].VarId
+                         let pid = hk.Params[i].VarId
                          // A host reading the parameter more than once would
                          // evaluate the spliced body once PER OCCURRENCE
                          // (P3-16: `method_for(exp(x) * 3.0) <@> lambda(e) ->
@@ -3369,7 +3390,7 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
                              | IRVar _ | IRLit _ -> substVar pid innerBody body
                              | _ when occurrences pid body > 1 ->
                                  let nid = builder.FreshId()
-                                 IRLet (nid, innerBody, substVar pid (IRVar (nid, hk.Params.[i].Type)) body)
+                                 IRLet (nid, innerBody, substVar pid (IRVar (nid, hk.Params[i].Type)) body)
                              | _ -> substVar pid innerBody body
                          total <- total + inner.Arrays.Length - 1
                          fusedAny <- true
@@ -3416,8 +3437,8 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
                                false [] [] false false 256 false
                 with SourceName = hk.SourceName }
         newLambdas.Add lam
-        callables.[lam.Id] <- lam
-        resolver.[lam.Id] <- lam
+        callables[lam.Id] <- lam
+        resolver[lam.Id] <- lam
         let funcTy =
             IRTArrow (newParams |> List.map (fun p -> SVal p.Type), hk.RetType, None)
         let kernelVar = IRVar (lam.Id, funcTy)
@@ -3654,7 +3675,7 @@ let computePolyArity (func: IRFuncDef) (args: IRExpr list) : int list option =
     else
     match polyIndices with
     | [] -> None
-    | [pidx] when func.Params.Length = 1 ->
+    | [_] when func.Params.Length = 1 ->
         // Variadic -- args are the pack elements directly
         Some [args.Length]
     | [pidx] ->
@@ -3729,7 +3750,7 @@ let collectPolyCallSites (polyFuncMap: Map<IRId, IRFuncDef>) (expr: IRExpr) : (I
     let walk e =
         match e with
         | CallOfNamed (funcId, _, args, _) when Map.containsKey funcId polyFuncMap ->
-            let func = polyFuncMap.[funcId]
+            let func = polyFuncMap[funcId]
             match computePolyArity func args with
             | Some arities -> results.Add((funcId, arities))
             | None -> ()
@@ -3755,14 +3776,14 @@ let packHeadLinks (spec: IRFuncDef) : Map<int, IRType> =
     let headLets = System.Collections.Generic.Dictionary<IRId, IRType>()
     iterIRExpr (fun e ->
         match e with
-        | IRLet (id, IRVar (pid, _), _) when paramTy.ContainsKey pid -> headLets.[id] <- paramTy.[pid]
+        | IRLet (id, IRVar (pid, _), _) when paramTy.ContainsKey pid -> headLets[id] <- paramTy[pid]
         | _ -> ()) spec.Body
     let mutable link : Map<int, IRType> = Map.empty
     if headLets.Count > 0 then
         iterIRExpr (fun e ->
             match e with
             | IRVar (id, useTy) when headLets.ContainsKey id ->
-                let bt = headLets.[id]
+                let bt = headLets[id]
                 if useTy <> bt && Set.isEmpty (collectInferIds bt) then
                     (match useTy with
                      | IRTInfer h -> Map.ofList [ (h, bt) ]
@@ -3808,9 +3829,9 @@ let private psPackAliasInfo (slotInfo: (int * IRParam * IRType * IRParam list) l
             | IRLet (id, value, _) ->
                 (match value with
                  | IRVar (srcId, _) when Map.containsKey srcId info ->
-                     info <- Map.add id info.[srcId] info
+                     info <- Map.add id (info[srcId]) info
                  | IRPolyTail (IRVar (srcId, _), drop) when Map.containsKey srcId info ->
-                     let (slot, off) = info.[srcId]
+                     let (slot, off) = info[srcId]
                      info <- Map.add id (slot, off + drop) info
                  | _ -> ())
                 true
@@ -3820,7 +3841,7 @@ let private psPackAliasInfo (slotInfo: (int * IRParam * IRType * IRParam list) l
 // Draw expanded param `idx` of `slot` as an IRVar (used for reads and for
 // spreading a pack argument at a call site).
 let private psSlotParamVar (ps: PackSpec) slot idx =
-    IRVar (ps.NewParamsBySlot.[slot].[idx].VarId, ps.BaseTypeBySlot.[slot])
+    IRVar ((ps.NewParamsBySlot[slot][idx]).VarId, ps.BaseTypeBySlot[slot])
 // Rewrite body: resolve IRPolyIndex reads to the expanded param,
 // IRArity to a literal, and spread any pack-view argument at a call
 // site into its trailing params (`f(tail)` becomes
@@ -3829,9 +3850,9 @@ let private psSlotParamVar (ps: PackSpec) slot idx =
 let private psRewrite (ps: PackSpec) (e: IRExpr) =
     match e with
     | IRPolyIndex (IRVar (id, _), IRLit (IRLitInt k)) when Map.containsKey id ps.AliasInfo ->
-        let (slotIdx, off) = ps.AliasInfo.[id]
+        let (slotIdx, off) = ps.AliasInfo[id]
         let idx = off + int k
-        let slotArity = ps.Arities.[slotIdx]
+        let slotArity = ps.Arities[slotIdx]
         if idx >= 0 && idx < slotArity then psSlotParamVar ps slotIdx idx
         else e
     // A COMPUTED index that is a constant in this specialization --
@@ -3862,14 +3883,14 @@ let private psRewrite (ps: PackSpec) (e: IRExpr) =
         match constInt idxE with
         | Some k ->
             let lit = IRPolyIndex (IRVar (id, t), IRLit (IRLitInt k))
-            let (slotIdx, off) = ps.AliasInfo.[id]
+            let (slotIdx, off) = ps.AliasInfo[id]
             let idx = off + int k
-            if idx >= 0 && idx < ps.Arities.[slotIdx] then psSlotParamVar ps slotIdx idx
+            if idx >= 0 && idx < ps.Arities[slotIdx] then psSlotParamVar ps slotIdx idx
             else lit
         | None -> e  // Dynamic index -- can't monomorphize, leave as-is
     | IRArity (_, name) when Map.containsKey name ps.ParamNameToSlot ->
-        let slotIdx = ps.ParamNameToSlot.[name]
-        IRLit (IRLitInt (int64 ps.Arities.[slotIdx]))
+        let slotIdx = ps.ParamNameToSlot[name]
+        IRLit (IRLitInt (int64 (ps.Arities[slotIdx])))
     | IRApp (callee, args, rty)
         when args |> List.exists (fun a ->
                 match a with IRVar (id, _) -> Map.containsKey id ps.AliasInfo | _ -> false) ->
@@ -3896,9 +3917,9 @@ let private psRewrite (ps: PackSpec) (e: IRExpr) =
             args |> List.collect (fun a ->
                 match a with
                 | IRVar (id, _) when Map.containsKey id ps.AliasInfo ->
-                    let (slot, off) = ps.AliasInfo.[id]
+                    let (slot, off) = ps.AliasInfo[id]
                     let elems =
-                        [ for j in off .. ps.Arities.[slot] - 1 -> psSlotParamVar ps slot j ]
+                        [ for j in off .. ps.Arities[slot] - 1 -> psSlotParamVar ps slot j ]
                     if calleeIsVariadic then elems else [IRTuple elems]
                 | _ -> [a])
         withAppParts e (callee, expandedArgs, rty)
@@ -3921,13 +3942,13 @@ let private psRefusePastEndRead (ps: PackSpec) (newBody: IRExpr) =
     let rec pastEndRead e =
         match e with
         | IRPolyIndex (IRVar (id, _), IRLit (IRLitInt k)) when Map.containsKey id ps.AliasInfo ->
-            let (slotIdx, off) = ps.AliasInfo.[id]
+            let (slotIdx, off) = ps.AliasInfo[id]
             let idx = off + int k
-            if idx < 0 || idx >= ps.Arities.[slotIdx] then Some (slotIdx, idx) else None
+            if idx < 0 || idx >= ps.Arities[slotIdx] then Some (slotIdx, idx) else None
         | ExprShape (children, _) -> children |> List.tryPick pastEndRead
     match pastEndRead newBody with
     | Some (slotIdx, idx) ->
-        let n = ps.Arities.[slotIdx]
+        let n = ps.Arities[slotIdx]
         let elems = if n = 0 then "the pack is empty" else $"elements 0 .. {n - 1}"
         raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
             $"'{ps.Func.SourceName}' reads element {idx} of a {n}-element pack ({elems}). If the read is recursion over the pack, the recursion reaches arity {n} with no arm for it (recursion without a base case is planned, not built): add a base arm, e.g. `| {n} -> <the identity>` in the `match arity(...)`; otherwise the index itself is out of range at this call's arity.")))
@@ -3965,7 +3986,7 @@ let private psLoopVarCaptured (funcMap: Map<IRId, IRFuncDef>) (vid: IRId) (body:
 // WALKER: spine -- follows the let chain to literal-bound IRForRange nodes; default expr = "not unrolled here", safe because the loop stays a valid loop and any pack read left dynamic is refused by psRefuseDynamicSubscripts
 let rec private psUnrollForRanges (ps: PackSpec) (rewrite: IRExpr -> IRExpr) expr =
     match expr with
-    | IRLet (id, IRForRange (vid, IRLit (IRLitInt lo), IRLit (IRLitInt hi), body), rest)
+    | IRLet (_, IRForRange (vid, IRLit (IRLitInt lo), IRLit (IRLitInt hi), body), rest)
             when not (psContainsBreakIf body) && not (psLoopVarCaptured ps.FuncMap vid body) ->
         let restUnrolled = psUnrollForRanges ps rewrite rest
         let indices = [ int lo .. int hi - 1 ] |> List.rev
@@ -3995,7 +4016,7 @@ let rec private psUnrollForRanges (ps: PackSpec) (rewrite: IRExpr -> IRExpr) exp
 let private psFormerPackIds (ps: PackSpec) =
     Set.union
         (ps.AliasToSlot |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
-        (ps.PolyIndices |> List.map (fun pi -> ps.Func.Params.[pi].VarId) |> Set.ofList)
+        (ps.PolyIndices |> List.map (fun pi -> ps.Func.Params[pi].VarId) |> Set.ofList)
 // a LET-BOUND lambda (`let h = lambda ..` in the
 // function body, the kernel naming `h`) resolves
 // through its binding to the lifted callable
@@ -4004,7 +4025,7 @@ let private psFormerLetCallables (ps: PackSpec) (expr: IRExpr) (lam: IRFuncDef) 
     let note (b: IRExpr) =
         iterIRExpr (fun e ->
             match e with
-            | IRLet (id, IRVar (lid, _), _) -> acc.[id] <- lid
+            | IRLet (id, IRVar (lid, _), _) -> acc[id] <- lid
             | _ -> ()) b
     note expr
     // and the lets inside the kernel and the
@@ -4102,12 +4123,12 @@ let private psFormerLetValues (ps: PackSpec) (expr: IRExpr) (lam: IRFuncDef) =
     let note (b: IRExpr) =
         iterIRExpr (fun e ->
             match e with
-            | IRLet (id, v, _) -> acc.[id] <- v
+            | IRLet (id, v, _) -> acc[id] <- v
             // a MATCH binder stands for (a part of) its
             // scrutinee (`match h with | f -> f(k)`)
             | IRMatch (scr, cases) ->
                 for c in cases do
-                    for id in patternBoundIds c.Pattern do acc.[id] <- scr
+                    for id in patternBoundIds c.Pattern do acc[id] <- scr
             | _ -> ()) b
     note expr
     note lam.Body
@@ -4166,7 +4187,7 @@ let private psRefuseNested (func: IRFuncDef) () =
 // One rewritten copy of the kernel per pack element: the former as an array literal.
 let private psUnrollFormerCopies (ps: PackSpec) (rewrite: IRExpr -> IRExpr) (info: ApplyInfo) (lam: IRFuncDef) (ordinalParam: IRParam)
                                  (packIds: Set<IRId>) (reachable: IRFuncDef list) (slotIdx: int) : IRExpr option =
-    let n = ps.Arities.[slotIdx]
+    let n = ps.Arities[slotIdx]
     // G223 (Codex diff review round 2): the copies are
     // one per PACK element, so the former's range must
     // be the pack's own index -- zero-based, of the
@@ -4199,7 +4220,7 @@ let private psUnrollFormerCopies (ps: PackSpec) (rewrite: IRExpr -> IRExpr) (inf
                Extent = IRLit (IRLitInt (int64 n))
                Symmetry = SymNone; Tag = None
                Kind = SDimension; IxKind = IxKPlain
-               Dependencies = [] }, ps.BaseTypeBySlot.[slotIdx])
+               Dependencies = [] }, ps.BaseTypeBySlot[slotIdx])
     let arrTy : IRArrayTypeG<IRExpr> =
         { ElemType = elemTy
           IndexTypes = [ { idxRec with Extent = IRLit (IRLitInt (int64 n)) } ]
@@ -4260,7 +4281,7 @@ let private psUnrollFormerCopies (ps: PackSpec) (rewrite: IRExpr -> IRExpr) (inf
                 | Some d when d.Id <> lam.Id && seen.Add d.Id ->
                     d.Captures |> List.exists (fun cap ->
                         Map.containsKey cap.Id ps.AliasToSlot || Map.containsKey cap.Id ps.AliasInfo
-                        || ps.PolyIndices |> List.exists (fun pi -> ps.Func.Params.[pi].VarId = cap.Id)
+                        || ps.PolyIndices |> List.exists (fun pi -> ps.Func.Params[pi].VarId = cap.Id)
                         || (match cap.Type with IRTPoly _ -> true | _ -> false))
                     || reach d.Body
                 | _ -> false)
@@ -4281,11 +4302,11 @@ let private psUnrollFormerCopies (ps: PackSpec) (rewrite: IRExpr -> IRExpr) (inf
     if reachable |> List.exists (fun d -> psDynamicRead ps ordinalParam false d.Body) then psRefuseNested ps.Func ()
     let renameSites (fresh: Map<IRId, IRId>) (e: IRExpr) =
         match e with
-        | IRForRange (vid, lo, hi, b) when fresh.ContainsKey vid -> IRForRange (fresh.[vid], lo, hi, b)
+        | IRForRange (vid, lo, hi, b) when fresh.ContainsKey vid -> IRForRange (fresh[vid], lo, hi, b)
         | IRMatch (s, cases) ->
             let rec renamePat (p: IRPattern) =
                 match p with
-                | IRPatVar id when fresh.ContainsKey id -> IRPatVar fresh.[id]
+                | IRPatVar id when fresh.ContainsKey id -> IRPatVar (fresh[id])
                 | IRPatTuple ps -> IRPatTuple (ps |> List.map renamePat)
                 | IRPatCons (h, t) -> IRPatCons (renamePat h, renamePat t)
                 | IRPatVariant (a, b, Some q, c) -> IRPatVariant (a, b, Some (renamePat q), c)
@@ -4296,7 +4317,7 @@ let private psUnrollFormerCopies (ps: PackSpec) (rewrite: IRExpr -> IRExpr) (inf
     let elems =
         [ for k in 0 .. n - 1 ->
             let fresh = bodyLets |> List.map (fun id -> id, ps.Builder.FreshId()) |> Map.ofList
-            for KeyValue (o, nn) in fresh do ps.FreshOut.[nn] <- o
+            for KeyValue (o, nn) in fresh do ps.FreshOut[nn] <- o
             if capturedOwn then
                 let ordId = ps.Builder.FreshId()
                 let renames =
@@ -4307,7 +4328,7 @@ let private psUnrollFormerCopies (ps: PackSpec) (rewrite: IRExpr -> IRExpr) (inf
                     // (the clones' freshened binders are
                     // recorded too: a `let mut` in a
                     // cloned lambda stays `let mut`, R12)
-                    rebindThroughClosuresWith (fun nn o -> ps.FreshOut.[nn] <- o) ps.Builder (fun id -> Map.tryFind id ps.FuncMap) renames lam.Body
+                    rebindThroughClosuresWith (fun nn o -> ps.FreshOut[nn] <- o) ps.Builder (fun id -> Map.tryFind id ps.FuncMap) renames lam.Body
                 ps.ClonesOut.AddRange clones
                 let body2 =
                     mapIRExpr (fun e ->
@@ -4325,13 +4346,13 @@ let private psUnrollFormerCopies (ps: PackSpec) (rewrite: IRExpr -> IRExpr) (inf
                         match e with
                         | IRVar (vid, _) when vid = ordinalParam.VarId ->
                             IRLit (IRLitInt (int64 k))
-                        | IRVar (vid, t) when fresh.ContainsKey vid -> IRVar (fresh.[vid], t)
-                        | IRLet (id, v, b) when fresh.ContainsKey id -> IRLet (fresh.[id], v, b)
-                        | IRForRange (vid, lo, hi, b) when fresh.ContainsKey vid -> IRForRange (fresh.[vid], lo, hi, b)
+                        | IRVar (vid, t) when fresh.ContainsKey vid -> IRVar (fresh[vid], t)
+                        | IRLet (id, v, b) when fresh.ContainsKey id -> IRLet (fresh[id], v, b)
+                        | IRForRange (vid, lo, hi, b) when fresh.ContainsKey vid -> IRForRange (fresh[vid], lo, hi, b)
                         | IRMatch (s, cases) ->
                             let rec renamePat (p: IRPattern) =
                                 match p with
-                                | IRPatVar id when fresh.ContainsKey id -> IRPatVar fresh.[id]
+                                | IRPatVar id when fresh.ContainsKey id -> IRPatVar (fresh[id])
                                 | IRPatTuple ps -> IRPatTuple (ps |> List.map renamePat)
                                 | IRPatCons (h, t) -> IRPatCons (renamePat h, renamePat t)
                                 | IRPatVariant (a, b, Some q, c) -> IRPatVariant (a, b, Some (renamePat q), c)
@@ -4379,7 +4400,7 @@ let private psTryUnrollFormer (ps: PackSpec) (rewrite: IRExpr -> IRExpr) (expr: 
         | _ -> false
     match info.Kernel with
     | IRVar (lamId, _) when pureRange && Map.containsKey lamId ps.FuncMap ->
-        let lam = ps.FuncMap.[lamId]
+        let lam = ps.FuncMap[lamId]
         match lam.Params with
         | [ordinalParam] ->
             // Which pack slot (if any) does the lambda body read?
@@ -4387,7 +4408,7 @@ let private psTryUnrollFormer (ps: PackSpec) (rewrite: IRExpr -> IRExpr) (expr: 
             iterIRExpr (fun e ->
                 match e with
                 | IRPolyIndex (IRVar (pid, _), _) when Map.containsKey pid ps.AliasToSlot ->
-                    packSlot <- Some ps.AliasToSlot.[pid]
+                    packSlot <- Some (ps.AliasToSlot[pid])
                 | _ -> ()) lam.Body
             let packIds = psFormerPackIds ps
             let letCallables = psFormerLetCallables ps expr lam
@@ -4427,18 +4448,18 @@ let private psRefuseInlineFormers (ps: PackSpec) (expr: IRExpr) =
      iterIRExpr (fun e ->
         match e with
         | IRLet (_, IRCompute (IRApplyCombinator info), _)
-        | IRLet (_, IRApplyCombinator info, _) -> letBound.Add (box info) |> ignore
+        | IRLet (_, IRApplyCombinator info, _) -> letBound.Add (Blade.Nullness.boxed info) |> ignore
         | _ -> ()) expr
      let packIdsAll =
         Set.union
             (ps.AliasToSlot |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
-            (ps.PolyIndices |> List.map (fun pi -> ps.Func.Params.[pi].VarId) |> Set.ofList)
+            (ps.PolyIndices |> List.map (fun pi -> ps.Func.Params[pi].VarId) |> Set.ofList)
      iterIRExpr (fun e ->
         match e with
-        | IRApplyCombinator info when not (letBound.Contains (box info)) ->
+        | IRApplyCombinator info when not (letBound.Contains (Blade.Nullness.boxed info)) ->
             (match info.Arrays, info.Kernel with
              | [ IRRange _ ], IRVar (lamId, _) when Map.containsKey lamId ps.FuncMap ->
-                 let lam = ps.FuncMap.[lamId]
+                 let lam = ps.FuncMap[lamId]
                  // every value the kernel depends on: a lifted lambda
                  // body, a local let initializer, a match binder's
                  // scrutinee -- transitively (Codex review round 3)
@@ -4446,10 +4467,10 @@ let private psRefuseInlineFormers (ps: PackSpec) (expr: IRExpr) =
                  let note (b: IRExpr) =
                      iterIRExpr (fun y ->
                          match y with
-                         | IRLet (id, v, _) -> deps.[id] <- v
+                         | IRLet (id, v, _) -> deps[id] <- v
                          | IRMatch (scr, cases) ->
                              for c in cases do
-                                 for id in patternBoundIds c.Pattern do deps.[id] <- scr
+                                 for id in patternBoundIds c.Pattern do deps[id] <- scr
                          | _ -> ()) b
                  note expr
                  for KeyValue (_, d) in ps.FuncMap do
@@ -4517,7 +4538,7 @@ let private psRefuseDynamicSubscripts (ps: PackSpec) (newBody: IRExpr) =
     (let pids =
         Set.union
             (ps.AliasInfo |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
-            (ps.PolyIndices |> List.map (fun pi -> ps.Func.Params.[pi].VarId) |> Set.ofList)
+            (ps.PolyIndices |> List.map (fun pi -> ps.Func.Params[pi].VarId) |> Set.ofList)
      iterIRExpr (fun e ->
         match e with
         | IRPolyIndex (b, idx) when (match idx with IRLit _ -> false | _ -> true)
@@ -4555,7 +4576,7 @@ let private psOrigToNew (func: IRFuncDef) (polyIndices: int list) (polySet: Set<
                 // Look up this slot's arity. polyIndices is in order,
                 // so its position in the list is the slot index.
                 let slotIdx = polyIndices |> List.findIndex (fun x -> x = i)
-                aritiesArr.[slotIdx]
+                aritiesArr[slotIdx]
             else 1
         acc <- (i, (cur, span)) :: acc
         cur <- cur + span
@@ -4591,7 +4612,7 @@ let specializeFunction (func: IRFuncDef) (arities: int list) (funcMap: Map<IRId,
         let slotInfo =
             List.zip polyIndices arities
             |> List.map (fun (pidx, slotArity) ->
-                let polyParam = func.Params.[pidx]
+                let polyParam = func.Params[pidx]
                 let baseType =
                     match polyParam.Type with
                     | IRTPoly (bt, _) -> bt
@@ -4611,7 +4632,7 @@ let specializeFunction (func: IRFuncDef) (arities: int list) (funcMap: Map<IRId,
         let expandedParams =
             func.Params
             |> List.mapi (fun i p ->
-                if Set.contains i polySet then slotByIdx.[i]
+                if Set.contains i polySet then slotByIdx[i]
                 else [p])
             |> List.concat
             |> List.mapi (fun newIdx p -> { p with Index = newIdx })
@@ -4820,7 +4841,7 @@ let monomorphizeModule (modul: IRModule) (builder: IRBuilder) : IRModule =
         guard <- guard + 1
         let (funcId, arity) = queue.Dequeue()
         if not (Map.containsKey (funcId, arity) specMap) then
-            let origFunc = polyFuncMap.[funcId]
+            let origFunc = polyFuncMap[funcId]
             let spec = specializeFunction origFunc arity funcMap builder packClones freshOrigins
             specMap <- Map.add (funcId, arity) spec specMap
             for site in collectPolyCallSites polyFuncMap spec.Body do
@@ -4852,7 +4873,7 @@ let monomorphizeModule (modul: IRModule) (builder: IRBuilder) : IRModule =
     let rewriteCallSiteWith (keepOpenCallerType: bool) e =
         match e with
         | CallOfNamed (funcId, fty, args, origRetTy) when polyFuncIds.Contains funcId ->
-            let func = polyFuncMap.[funcId]
+            let func = polyFuncMap[funcId]
             match computePolyArity func args with
             | Some arity ->
                 match Map.tryFind (funcId, arity) specMap with
@@ -4942,7 +4963,7 @@ let monomorphizeModule (modul: IRModule) (builder: IRBuilder) : IRModule =
                 decided
                 |> List.sortBy (_.Params.Length)
                 |> List.map (fun s ->
-                    let s = cm.[s.Id]
+                    let s = cm[s.Id]
                     let b = learnFromInnerCalls s cm Map.empty
                     let s' = { s with Body = substTypeInIRExpr b s.Body; RetType = substTypeInIRType b s.RetType }
                     cm <- Map.add s.Id s' cm
@@ -4953,7 +4974,7 @@ let monomorphizeModule (modul: IRModule) (builder: IRBuilder) : IRModule =
                 iterIRExpr (fun n ->
                     match n with
                     | CallOfNamed (sid, fty, _, retTy) when learnedById.ContainsKey sid ->
-                        let spec = learnedById.[sid]
+                        let spec = learnedById[sid]
                         arityResultClash Blade.Ast.noSpan (decided |> List.find (fun d -> d.Id = sid)) spec retTy
                         // ...and the head's arrow, which still names the
                         // declaration's result.
@@ -5079,7 +5100,7 @@ let internal (|ShapeLiteralExtent|_|) (e: IRExpr) =
 // WALKER: whitelist -- bakes a symbolic placeholder through + - * / unary / orbit class; default e = "runtime extent, left alone", safe because codegen (CodeGenExprSupport.literalOrRuntimeExtent) then reads the runtime .extents[]
 let rec internal shapeRewriteExtent (subst: Map<string, int64>) (e: IRExpr) : IRExpr =
     match e with
-    | IRParam (name, _, _) when subst.ContainsKey name -> IRLit (IRLitInt subst.[name])
+    | IRParam (name, _, _) when subst.ContainsKey name -> IRLit (IRLitInt (subst[name]))
     | IRBinOp (mode, op, l, r, loc) ->
         IRBinOp (mode, op, shapeRewriteExtent subst l, shapeRewriteExtent subst r, loc)
     | IRUnaryOp (op, x) -> IRUnaryOp (op, shapeRewriteExtent subst x)
@@ -5171,7 +5192,7 @@ let internal shapeRewriteExpr (subst: Map<string, int64>) (expr: IRExpr) : IRExp
 let internal shapeSymbolicOccurrences (paramTys: IRType list) : Map<string, int> =
     let acc = System.Collections.Generic.Dictionary<string, int>()
     let bump name =
-        acc.[name] <- (match acc.TryGetValue name with | true, v -> v | _ -> 0) + 1
+        acc[name] <- (match acc.TryGetValue name with | true, v -> v | _ -> 0) + 1
     let rec goIx (ix: IRIndexType) =
         match ix.Extent with
         | ShapeSymbolicExtent name -> bump name
@@ -5329,7 +5350,7 @@ let internal shapeSpecNamesAreOwn
                      | None -> Map.empty
                  for nm in intro do
                      match Map.tryFind nm pinned with
-                     | Some v when v = subst.[nm] -> ()
+                     | Some v when v = subst[nm] -> ()
                      | _ -> ok <- false
          | IRVar (vid, ty) when Set.contains vid bindingIds ->
              if not (Set.isEmpty (Set.intersect dom (shapeSymbolicNames ty))) then ok <- false
@@ -5531,7 +5552,7 @@ let shapeMonomorphizeModules (modules: IRModule list) (builder: IRBuilder) : IRM
                                     shapeCallForwardsExtents callerNames
                                         (callee.Params |> List.map _.Type) args
                                 | None -> false))
-            admittedCycles.[id] <- ok
+            admittedCycles[id] <- ok
             ok
 
     let candidates =
@@ -5668,7 +5689,7 @@ let shapeMonomorphizeModules (modules: IRModule list) (builder: IRBuilder) : IRM
         mapIRExpr (fun e ->
             match e with
             | CallOfNamed (fid, fty, args, retTy) when candMap.ContainsKey fid ->
-                let sign = shapeSignatureAt candMap.[fid] args
+                let sign = shapeSignatureAt (candMap[fid]) args
                 if List.isEmpty sign then e
                 else
                     match Map.tryFind (fid, sign) specMap with
@@ -5744,7 +5765,7 @@ let shapeMonomorphizeModules (modules: IRModule list) (builder: IRBuilder) : IRM
                         let existing =
                             lamMap.Keys |> Seq.filter (fun (k, _) -> k = lid) |> Seq.length
                         if not vacuous && existing < cap then
-                            lamMap.[(lid, sign)] <-
+                            lamMap[(lid, sign)] <-
                                 { LOrig = lam
                                   LSubst = subst
                                   LCloneId = builder.FreshId()
@@ -5782,14 +5803,14 @@ let shapeMonomorphizeModules (modules: IRModule list) (builder: IRBuilder) : IRM
                 iterIRExpr (fun e ->
                     match e with
                     | CallOfNamed (fid, _, args, _) when candMap.ContainsKey fid ->
-                        let sign = shapeSignatureAt candMap.[fid] args
+                        let sign = shapeSignatureAt (candMap[fid]) args
                         if not (List.isEmpty sign) then found <- (fid, sign) :: found
                     | _ -> ()) (rewriteCallSites b)
                 found)
             |> List.distinct
         for (fid, sign) in sites do
             if not (Map.containsKey (fid, sign) specMap) then
-                let orig = candMap.[fid]
+                let orig = candMap[fid]
                 // Provenance gate: refuse a signature whose literals would be
                 // baked into a name this body did not own (see
                 // `shapeSpecNamesAreOwn`). Checked per (function, signature)

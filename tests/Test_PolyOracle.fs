@@ -91,16 +91,16 @@ let private cellAlphaFact (cell: int list) : float =
 
 /// Exact integer matrix product (the Casimir/Lagrange arithmetic).
 let private matMulB (a: bigint[][]) (b: bigint[][]) : bigint[][] =
-    let m = if b.Length = 0 then 0 else b.[0].Length
+    let m = if b.Length = 0 then 0 else b[0].Length
     Array.init a.Length (fun i ->
-        let ai = a.[i]
+        let ai = a[i]
         let row = Array.create m BigInteger.Zero
         for t in 0 .. b.Length - 1 do
-            let v = ai.[t]
+            let v = ai[t]
             if not v.IsZero then
-                let bt = b.[t]
+                let bt = b[t]
                 for j in 0 .. m - 1 do
-                    if not bt.[j].IsZero then row.[j] <- row.[j] + v * bt.[j]
+                    if not (bt[j].IsZero) then row[j] <- row[j] + v * bt[j]
         row)
 
 // ---------------------------------------------------------------------------
@@ -114,7 +114,7 @@ let private copyInfos (s: MLS.Spec) : CopyInfo[] =
     MLS.polyCopies s
     |> List.map (fun c ->
         { Copy = c.Copy; L = c.L; Parity = c.Parity
-          Off = starts.[c.Block] + c.MultIdx * (2 * c.L + 1) })
+          Off = starts[c.Block] + c.MultIdx * (2 * c.L + 1) })
     |> List.toArray
 
 // ---------------------------------------------------------------------------
@@ -146,8 +146,8 @@ let private couple (l1: int) (l2: int) (l3: int) (a: PolyV[]) (b: PolyV[]) : Pol
         let mutable acc : PolyV = Map.empty
         for c1 in 0 .. 2 * l1 do
             for c2 in 0 .. 2 * l2 do
-                let v = cg.[c1].[c2].[c3]
-                if v <> 0.0 then acc <- polyAddMul acc v a.[c1] b.[c2]
+                let v = (cg[c1][c2])[c3]
+                if v <> 0.0 then acc <- polyAddMul acc v (a[c1]) (b[c2])
         acc)
 
 /// The per-copy feature of one used copy: the T_{j,l} occurrence rows read as
@@ -160,7 +160,7 @@ let private copyFeature (u: MLS.PolyCopyUse) (off: int) : PolyV[] =
     Array.init (2 * occ.L + 1) (fun c ->
         let mutable m : PolyV = Map.empty
         tbl.Cells |> Array.iteri (fun ci cell ->
-            let v = occ.Rows.[c].[ci]
+            let v = occ.Rows[c][ci]
             if v <> 0.0 then m <- Map.add (cell |> List.map (fun i -> i + off)) v m)
         m)
 
@@ -172,12 +172,12 @@ let private labelPoly (cis: CopyInfo[]) (lb: MLS.PolyLabel) : PolyV[] =
     | [] -> [| Map.ofList [ ([], 1.0) ] |]
     | u0 :: rest ->
         let mutable accL = u0.OccL
-        let mutable acc = copyFeature u0 cis.[u0.Copy].Off
+        let mutable acc = copyFeature u0 (cis[u0.Copy].Off)
         let mutable ch = lb.Chain
         for u in rest do
             let mid = List.head ch
             ch <- List.tail ch
-            acc <- couple accL u.OccL mid acc (copyFeature u cis.[u.Copy].Off)
+            acc <- couple accL u.OccL mid acc (copyFeature u (cis[u.Copy].Off))
             accL <- mid
         if accL <> lb.L then
             failwith $"PolyOracle: chain ended at L={accL} but the label says L={lb.L}"
@@ -189,7 +189,7 @@ let private toFrame (k: int) (cells: int list []) (cidx: Map<int list, int>) (p:
     let y = Array.zeroCreate cells.Length
     for KeyValue (key, v) in p do
         match Map.tryFind key cidx with
-        | Some i -> y.[i] <- v / sqrt (float (cellN k cells.[i]))
+        | Some i -> y[i] <- v / sqrt (float (cellN k (cells[i])))
         | None -> failwithf "PolyOracle: monomial %A is not a Sym^%d cell" key k
     y
 
@@ -258,28 +258,28 @@ let private buildRef (s: MLS.Spec) (k: int) : RefCase =
     let parOf = Array.zeroCreate n
     for ci in cis do
         for a in 0 .. 2 * ci.L do
-            copyOf.[ci.Off + a] <- ci.Copy
-            lOf.[ci.Off + a] <- ci.L
-            aOf.[ci.Off + a] <- a
-            parOf.[ci.Off + a] <- ci.Parity
-    let cellPar = cells |> Array.map (fun c -> (c |> Array.sumBy (fun i -> parOf.[i])) % 2)
-    let cellW = cells |> Array.map (fun c -> c |> Array.sumBy (fun i -> aOf.[i] - lOf.[i]))
+            copyOf[ci.Off + a] <- ci.Copy
+            lOf[ci.Off + a] <- ci.L
+            aOf[ci.Off + a] <- a
+            parOf[ci.Off + a] <- ci.Parity
+    let cellPar = cells |> Array.map (fun c -> (c |> Array.sumBy (fun i -> parOf[i])) % 2)
+    let cellW = cells |> Array.map (fun c -> c |> Array.sumBy (fun i -> aOf[i] - lOf[i]))
 
     // the derivation action, as (target cell, integer coefficient) pairs
     let act (raising: bool) (ci: int) : (int * int) list =
-        let cellList = List.ofArray cells.[ci]
+        let cellList = List.ofArray (cells[ci])
         cellList
         |> List.countBy id
         |> List.choose (fun (i, alpha) ->
             if raising then
-                if aOf.[i] < 2 * lOf.[i] then
-                    Some (cidx.[List.sort ((i + 1) :: removeFirst i cellList)],
-                          alpha * (2 * lOf.[i] - aOf.[i]))
+                if aOf[i] < 2 * lOf[i] then
+                    Some (cidx[List.sort ((i + 1) :: removeFirst i cellList)],
+                          alpha * (2 * lOf[i] - aOf[i]))
                 else None
             else
-                if aOf.[i] > 0 then
-                    Some (cidx.[List.sort ((i - 1) :: removeFirst i cellList)],
-                          alpha * aOf.[i])
+                if aOf[i] > 0 then
+                    Some (cidx[List.sort ((i - 1) :: removeFirst i cellList)],
+                          alpha * aOf[i])
                 else None)
 
     // ---- the frame transform G (unitary) and the scaling D (positive) -----
@@ -287,40 +287,40 @@ let private buildRef (s: MLS.Spec) (k: int) : RefCase =
     let uM (l: int) =
         match uCache.TryGetValue l with
         | true, v -> v
-        | _ -> let v = WT.uMatrix l in uCache.[l] <- v; v
+        | _ -> let v = WT.uMatrix l in uCache[l] <- v; v
     let uEntry (i: int) (j: int) : Complex =
-        if copyOf.[i] <> copyOf.[j] then Complex.Zero
-        else (uM lOf.[i]).[aOf.[i]].[aOf.[j]]
+        if copyOf[i] <> copyOf[j] then Complex.Zero
+        else ((uM (lOf[i]))[aOf[i]])[aOf[j]]
     let nArr = cellsL |> Array.map (cellN k)
     let arrsOf = cellsL |> Array.map (fun c -> arrangements c |> List.map List.toArray |> List.toArray)
     // G[I][A] = ⟨ŝ^R_I, ŝ^C_A⟩ = √(N_I/N_A)·Σ_{arr(A)} ∏_a ⟨e_{I_a}, f_{A_a}⟩
     // (the arrangement sum over I contributes the factor N_I by symmetry).
     let g = Array.init nC (fun _ -> Array.zeroCreate<Complex> nC)
     for iI in 0 .. nC - 1 do
-        let arrI = cells.[iI]
+        let arrI = cells[iI]
         for iA in 0 .. nC - 1 do
             let mutable acc = Complex.Zero
-            for arrA in arrsOf.[iA] do
+            for arrA in arrsOf[iA] do
                 let mutable pr = Complex.One
                 let mutable a = 0
                 while a < k && pr <> Complex.Zero do
-                    pr <- pr * uEntry arrI.[a] arrA.[a]
+                    pr <- pr * uEntry (arrI[a]) (arrA[a])
                     a <- a + 1
                 acc <- acc + pr
             if acc <> Complex.Zero then
-                g.[iI].[iA] <- acc * Complex(sqrt (float nArr.[iI] / float nArr.[iA]), 0.0)
+                g[iI][iA] <- acc * Complex(sqrt (float (nArr[iI]) / float (nArr[iA])), 0.0)
     let mutable udev = 0.0
     for i in 0 .. nC - 1 do
         for j in 0 .. nC - 1 do
             let mutable acc = Complex.Zero
-            for a in 0 .. nC - 1 do acc <- acc + g.[i].[a] * Complex.Conjugate g.[j].[a]
+            for a in 0 .. nC - 1 do acc <- acc + g[i][a] * Complex.Conjugate (g[j][a])
             udev <- max udev (Complex.Abs (acc - (if i = j then Complex.One else Complex.Zero)))
 
     let cCoef (i: int) =
-        sqrt (float (factB aOf.[i]) * float (factB (2 * lOf.[i] - aOf.[i])) / float (factB (2 * lOf.[i])))
+        sqrt (float (factB (aOf[i])) * float (factB (2 * lOf[i] - aOf[i])) / float (factB (2 * lOf[i])))
     let dDiag =
         cellsL |> Array.mapi (fun idx c ->
-            cellAlphaFact c * (c |> List.fold (fun acc i -> acc * cCoef i) 1.0) * sqrt (float nArr.[idx]))
+            cellAlphaFact c * (c |> List.fold (fun acc i -> acc * cCoef i) 1.0) * sqrt (float (nArr[idx])))
 
     // ---- Casimir–Lagrange, per parity sector ------------------------------
     let expected = MLS.symPowerSpec s k |> List.map (fun e -> ((e.L, e.Parity), e.Mult)) |> Map.ofList
@@ -333,7 +333,7 @@ let private buildRef (s: MLS.Spec) (k: int) : RefCase =
     let mutable maxImag = 0.0
 
     for par in 0 .. 1 do
-        let idxs = [| for i in 0 .. nC - 1 do if cellPar.[i] = par then yield i |]
+        let idxs = [| for i in 0 .. nC - 1 do if cellPar[i] = par then yield i |]
         if idxs.Length > 0 then
             let pos = idxs |> Array.mapi (fun p i -> (i, p)) |> Map.ofArray
             let m = idxs.Length
@@ -341,15 +341,15 @@ let private buildRef (s: MLS.Spec) (k: int) : RefCase =
             let fmat = Array.init m (fun _ -> Array.create m BigInteger.Zero)
             idxs |> Array.iteri (fun c ci ->
                 for (tgt, coef) in act true ci do
-                    emat.[pos.[tgt]].[c] <- emat.[pos.[tgt]].[c] + bigint coef
+                    emat[pos[tgt]][c] <- emat[pos[tgt]][c] + bigint coef
                 for (tgt, coef) in act false ci do
-                    fmat.[pos.[tgt]].[c] <- fmat.[pos.[tgt]].[c] + bigint coef)
+                    fmat[pos[tgt]][c] <- fmat[pos[tgt]][c] + bigint coef)
             let fe = matMulB fmat emat
             let cas =
                 Array.init m (fun i ->
                     Array.init m (fun j ->
-                        if i = j then fe.[i].[j] + bigint (cellW.[idxs.[i]] * (cellW.[idxs.[i]] + 1))
-                        else fe.[i].[j]))
+                        if i = j then fe[i][j] + bigint (cellW[idxs[i]] * (cellW[idxs[i]] + 1))
+                        else fe[i][j]))
             for L in 0 .. lmaxK do
                 let mutable num =
                     Array.init m (fun i -> Array.init m (fun j -> if i = j then BigInteger.One else BigInteger.Zero))
@@ -359,7 +359,7 @@ let private buildRef (s: MLS.Spec) (k: int) : RefCase =
                         let shift = bigint (l2 * (l2 + 1))
                         let sh =
                             Array.init m (fun i ->
-                                Array.init m (fun j -> if i = j then cas.[i].[j] - shift else cas.[i].[j]))
+                                Array.init m (fun j -> if i = j then cas[i][j] - shift else cas[i][j]))
                         num <- matMulB num sh
                         den <- den * bigint (L * (L + 1) - l2 * (l2 + 1))
                 let mult = defaultArg (Map.tryFind (L, par) expected) 0
@@ -369,7 +369,7 @@ let private buildRef (s: MLS.Spec) (k: int) : RefCase =
                         zeroDetail <- $"L={L} P={par} numerator nonzero"
                 else
                     let mutable tr = BigInteger.Zero
-                    for i in 0 .. m - 1 do tr <- tr + num.[i].[i]
+                    for i in 0 .. m - 1 do tr <- tr + num[i][i]
                     if not (BigInteger.Remainder(tr, den)).IsZero
                        || BigInteger.Divide(tr, den) <> bigint ((2 * L + 1) * mult) then
                         traceOk <- false
@@ -379,28 +379,28 @@ let private buildRef (s: MLS.Spec) (k: int) : RefCase =
                     let m1 = Array.init nC (fun _ -> Array.zeroCreate<float> nC)
                     for r in 0 .. m - 1 do
                         for c in 0 .. m - 1 do
-                            if not num.[r].[c].IsZero then
-                                let ir = idxs.[r]
-                                let ic = idxs.[c]
-                                m1.[ir].[ic] <- float num.[r].[c] * scale * dDiag.[ir] / dDiag.[ic]
+                            if not ((num[r][c]).IsZero) then
+                                let ir = idxs[r]
+                                let ic = idxs[c]
+                                m1[ir][ic] <- float (num[r][c]) * scale * dDiag[ir] / dDiag[ic]
                     let t = Array.init nC (fun _ -> Array.zeroCreate<Complex> nC)
                     for i in 0 .. nC - 1 do
                         for a in 0 .. nC - 1 do
-                            let gv = g.[i].[a]
+                            let gv = g[i][a]
                             if gv <> Complex.Zero then
-                                let row = m1.[a]
+                                let row = m1[a]
                                 for j in 0 .. nC - 1 do
-                                    if row.[j] <> 0.0 then t.[i].[j] <- t.[i].[j] + gv * Complex(row.[j], 0.0)
+                                    if row[j] <> 0.0 then t[i][j] <- t[i][j] + gv * Complex(row[j], 0.0)
                     let pr = Array.init nC (fun _ -> Array.zeroCreate<float> nC)
                     for i in 0 .. nC - 1 do
                         for j in 0 .. nC - 1 do
                             let mutable acc = Complex.Zero
                             for b in 0 .. nC - 1 do
-                                let tv = t.[i].[b]
-                                if tv <> Complex.Zero then acc <- acc + tv * Complex.Conjugate g.[j].[b]
+                                let tv = t[i][b]
+                                if tv <> Complex.Zero then acc <- acc + tv * Complex.Conjugate (g[j][b])
                             maxImag <- max maxImag (abs acc.Imaginary)
-                            pr.[i].[j] <- acc.Real
-                    projs.[(L, par)] <- pr
+                            pr[i][j] <- acc.Real
+                    projs[(L, par)] <- pr
 
     { Cells = cellsL; CellIdx = cidx; Proj = projs
       TraceOk = traceOk; TraceDetail = traceDetail
@@ -421,40 +421,40 @@ let private denseQuadratic (s: MLS.Spec) (d: float[]) : Dictionary<int * int, Po
     let sA = List.toArray s
     let oA = cfg.SpecOut |> List.toArray
     let sIn = MLS.blockStarts s |> List.toArray
-    let multO = paths |> Array.map (fun (_, _, bo) -> oA.[bo].Mult)
-    let m1s = paths |> Array.map (fun (b1, _, _) -> sA.[b1].Mult)
-    let m2s = paths |> Array.map (fun (_, b2, _) -> sA.[b2].Mult)
+    let multO = paths |> Array.map (fun (_, _, bo) -> oA[bo].Mult)
+    let m1s = paths |> Array.map (fun (b1, _, _) -> sA[b1].Mult)
+    let m2s = paths |> Array.map (fun (_, b2, _) -> sA[b2].Mult)
     let wOff = Array.zeroCreate (paths.Length + 1)
     for p in 0 .. paths.Length - 1 do
-        wOff.[p + 1] <- wOff.[p] + multO.[p] * m1s.[p] * m2s.[p]
+        wOff[p + 1] <- wOff[p] + multO[p] * m1s[p] * m2s[p]
     let res = Dictionary<int * int, PolyV[]>()
     for p in 0 .. paths.Length - 1 do
-        let (b1, b2, bo) = paths.[p]
-        let l1, l2, lo = sA.[b1].L, sA.[b2].L, oA.[bo].L
+        let (b1, b2, bo) = paths[p]
+        let l1, l2, lo = sA[b1].L, sA[b2].L, oA[bo].L
         let cg = WT.realCGDense l1 l2 lo
         let d1, d2 = 2 * l1 + 1, 2 * l2 + 1
-        for mo in 0 .. multO.[p] - 1 do
-            for u1 in 0 .. m1s.[p] - 1 do
-                for u2 in 0 .. m2s.[p] - 1 do
-                    let w = d.[wOff.[p] + (mo * m1s.[p] + u1) * m2s.[p] + u2]
+        for mo in 0 .. multO[p] - 1 do
+            for u1 in 0 .. m1s[p] - 1 do
+                for u2 in 0 .. m2s[p] - 1 do
+                    let w = d[wOff[p] + (mo * m1s[p] + u1) * m2s[p] + u2]
                     if w <> 0.0 then
-                        let offA = sIn.[b1] + u1 * d1
-                        let offB = sIn.[b2] + u2 * d2
+                        let offA = sIn[b1] + u1 * d1
+                        let offB = sIn[b2] + u2 * d2
                         let arr =
                             match res.TryGetValue ((bo, mo)) with
                             | true, a -> a
                             | _ ->
                                 let a = Array.create (2 * lo + 1) (Map.empty : PolyV)
-                                res.[(bo, mo)] <- a
+                                res[(bo, mo)] <- a
                                 a
                         for c1 in 0 .. d1 - 1 do
                             for c2 in 0 .. d2 - 1 do
                                 for c3 in 0 .. 2 * lo do
-                                    let v = w * cg.[c1].[c2].[c3]
+                                    let v = w * (cg[c1][c2])[c3]
                                     if v <> 0.0 then
                                         let cell = List.sort [ offA + c1; offB + c2 ]
-                                        arr.[c3] <-
-                                            arr.[c3]
+                                        arr[c3] <-
+                                            arr[c3]
                                             |> Map.change cell (fun cur -> Some (defaultArg cur 0.0 + v))
     res
 
@@ -514,7 +514,7 @@ let runPolyOracleTests () : BlockResult =
         for a in 0 .. flat.Length - 1 do
             for b in a .. flat.Length - 1 do
                 let mutable acc = 0.0
-                for i in 0 .. nC - 1 do acc <- acc + flat.[a].[i] * flat.[b].[i]
+                for i in 0 .. nC - 1 do acc <- acc + flat[a][i] * flat[b][i]
                 gramDev <- max gramDev (abs (acc - (if a = b then 1.0 else 0.0)))
         check ($"{tag}: label basis orthonormal, {labels.Length} labels / {flat.Length} vectors (1e-12)")
               (flat.Length = nC && gramDev < 1e-12)
@@ -529,20 +529,20 @@ let runPolyOracleTests () : BlockResult =
                 | true, a -> a
                 | _ ->
                     let a = Array.init nC (fun _ -> Array.zeroCreate<float> nC)
-                    conv.[key] <- a
+                    conv[key] <- a
                     a
             for v in vs do
                 for i in 0 .. nC - 1 do
-                    if v.[i] <> 0.0 then
+                    if v[i] <> 0.0 then
                         for j in 0 .. nC - 1 do
-                            if v.[j] <> 0.0 then p.[i].[j] <- p.[i].[j] + v.[i] * v.[j]
+                            if v[j] <> 0.0 then p[i][j] <- p[i][j] + v[i] * v[j]
 
         // completeness of the convention side alone: Σ_(L,P) P_conv = I
         let mutable compDev = 0.0
         for i in 0 .. nC - 1 do
             for j in 0 .. nC - 1 do
                 let mutable acc = 0.0
-                for KeyValue (_, p) in conv do acc <- acc + p.[i].[j]
+                for KeyValue (_, p) in conv do acc <- acc + p[i][j]
                 compDev <- max compDev (abs (acc - (if i = j then 1.0 else 0.0)))
         check ($"{tag}: Σ_(L,P) P_conv = I (1e-12)") (compDev < 1e-12)
               (sprintf "max dev %.3g" compDev)
@@ -561,12 +561,12 @@ let runPolyOracleTests () : BlockResult =
         let mutable worstAt = ""
         if keysRef = keysConv then
             for key in keysRef do
-                let a = rf.Proj.[key]
-                let b = conv.[key]
+                let a = rf.Proj[key]
+                let b = conv[key]
                 let mutable w = 0.0
                 for i in 0 .. nC - 1 do
                     for j in 0 .. nC - 1 do
-                        w <- max w (abs (a.[i].[j] - b.[i].[j]))
+                        w <- max w (abs (a[i][j] - b[i][j]))
                 if w > worst then
                     worst <- w
                     worstAt <- $" (worst at L={(fst key)} P={(snd key)})"
@@ -621,14 +621,14 @@ let runPolyOracleTests () : BlockResult =
             s2cells |> Array.map (fun c ->
                 let d = Array.zeroCreate denseDim
                 for (ds, ps, sg) in embed do
-                    if ps = c.WBase then d.[ds] <- sg
+                    if ps = c.WBase then d[ds] <- sg
                 let q = denseQuadratic s d
-                let (_, _, bo) = paths.[c.Path]
+                let (_, _, bo) = paths[c.Path]
                 if q.Count <> 1 || not (q.ContainsKey ((bo, 0))) then
                     buildOk <- false
                     buildDetail <- $"packed slot {c.WBase} hit {q.Count} (block, mo) targets"
-                let arr = if q.ContainsKey ((bo, 0)) then q.[(bo, 0)] else [| |]
-                (c, oA.[bo].L, arr |> Array.map (toFrame 2 cells cidx)))
+                let arr = if q.ContainsKey ((bo, 0)) then q[(bo, 0)] else [| |]
+                (c, oA[bo].L, arr |> Array.map (toFrame 2 cells cidx)))
         check ($"M-pin {nm}: each packed slot (mo=0) writes exactly one output copy")
               buildOk buildDetail
 
@@ -642,8 +642,8 @@ let runPolyOracleTests () : BlockResult =
         // cell  ↦ (sorted copy pair of its two multiplicity slots, output L)
         // label ↦ (its sector multiset, its L)
         let cellKey (c: MLS.S2TpCell) =
-            let (_, _, bo) = paths.[c.Path]
-            (List.sort [ copyOfOff.[c.OffA]; copyOfOff.[c.OffB] ], oA.[bo].L)
+            let (_, _, bo) = paths[c.Path]
+            (List.sort [ copyOfOff[c.OffA]; copyOfOff[c.OffB] ], oA[bo].L)
         let labKey (lb: MLS.PolyLabel) = (lb.Sector, lb.L)
         let cellKeys = s2cells |> Array.map cellKey
         let labKeys = labelVecs |> Array.map (fst >> labKey)
@@ -665,33 +665,33 @@ let runPolyOracleTests () : BlockResult =
             // ---- M = the full change of basis over Sym²(V) ---------------
             // Rows = (kept cell, output component); columns = (label, M).
             // Both index a basis of Sym²(V), so M is square.
-            let rows = [| for (c, l, vs) in cellVecs do for ci in 0 .. 2 * l do yield (c, ci, vs.[ci]) |]
-            let cols = [| for (lb, vs) in labelVecs do for ci in 0 .. 2 * lb.L do yield (lb, ci, vs.[ci]) |]
+            let rows = [| for (c, l, vs) in cellVecs do for ci in 0 .. 2 * l do yield (c, ci, vs[ci]) |]
+            let cols = [| for (lb, vs) in labelVecs do for ci in 0 .. 2 * lb.L do yield (lb, ci, vs[ci]) |]
             let sq = rows.Length = nC && cols.Length = nC
             let dot (a: float[]) (b: float[]) =
                 let mutable acc = 0.0
-                for i in 0 .. nC - 1 do acc <- acc + a.[i] * b.[i]
+                for i in 0 .. nC - 1 do acc <- acc + a[i] * b[i]
                 acc
             // per aligned pair: the ratio (averaged over the 2L+1 components)
             let ratios =
                 cellVecs |> Array.map (fun (c, l, vs) ->
-                    let j = labPos.[cellKey c]
-                    let (_, lvs) = labelVecs.[j]
+                    let j = labPos[cellKey c]
+                    let (_, lvs) = labelVecs[j]
                     let mutable acc = 0.0
-                    for ci in 0 .. 2 * l do acc <- acc + dot vs.[ci] lvs.[ci]
+                    for ci in 0 .. 2 * l do acc <- acc + dot (vs[ci]) (lvs[ci])
                     acc / float (2 * l + 1))
             let ratioOf = Dictionary<int, float>()
-            s2cells |> Array.iteri (fun i c -> ratioOf.[c.WBase] <- ratios.[i])
+            s2cells |> Array.iteri (fun i c -> ratioOf[c.WBase] <- ratios[i])
             let mutable worstAligned = 0.0
             let mutable worstCross = 0.0
             for r in 0 .. rows.Length - 1 do
-                let (rc, rci, rv) = rows.[r]
-                let rj = labPos.[cellKey rc]
+                let (rc, rci, rv) = rows[r]
+                let rj = labPos[cellKey rc]
                 for cix in 0 .. cols.Length - 1 do
-                    let (lb, lci, lv) = cols.[cix]
+                    let (lb, lci, lv) = cols[cix]
                     let v = dot rv lv
-                    let aligned = (labPos.[labKey lb] = rj) && (lci = rci)
-                    if aligned then worstAligned <- max worstAligned (abs (v - ratioOf.[rc.WBase]))
+                    let aligned = (labPos[labKey lb] = rj) && (lci = rci)
+                    if aligned then worstAligned <- max worstAligned (abs (v - ratioOf[rc.WBase]))
                     else worstCross <- max worstCross (abs v)
             check ($"M-pin {nm}: M is a label-aligned scaled permutation ({nC}x{nC}, 1e-12)")
                   (sq && worstAligned < 1e-12 && worstCross < 1e-12)
@@ -701,12 +701,12 @@ let runPolyOracleTests () : BlockResult =
             let mutable ratioOk = true
             let mutable bad = ""
             for i in 0 .. s2cells.Length - 1 do
-                let c = s2cells.[i]
-                let (lb, _) = labelVecs.[labPos.[cellKey c]]
+                let c = s2cells[i]
+                let (lb, _) = labelVecs[labPos[cellKey c]]
                 let want = if lb.Uses.Length = 2 then sqrt 2.0 else 1.0
-                if abs (abs ratios.[i] - want) > 1e-12 then
+                if abs (abs (ratios[i]) - want) > 1e-12 then
                     ratioOk <- false
-                    bad <- sprintf "cell WBase=%d: |ratio| %.17g, predicted %.17g" c.WBase (abs ratios.[i]) want
+                    bad <- sprintf "cell WBase=%d: |ratio| %.17g, predicted %.17g" c.WBase (abs (ratios[i])) want
             let multiset =
                 ratios
                 |> Array.map (fun r -> sprintf "%+.4f" r)

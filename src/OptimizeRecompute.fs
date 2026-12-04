@@ -119,8 +119,8 @@ let private rcProducerCheap (resolve: IRExpr -> IRCallable option) (stored: IREx
 
 /// A map consumer reads `xn`'s cell exactly once.
 let private rcConsumerReadsCellOnce (refsOf: IRId -> IRExpr -> int) (hk: IRCallable) (pos: int) (xn: string) : Result<unit, string> =
-    if refsOf hk.Params.[pos].VarId hk.Body <> 1 then
-        Error $"a consumer kernel reads `{xn}`'s cell {refsOf hk.Params.[pos].VarId hk.Body} times (exactly once is required)"
+    if refsOf (hk.Params[pos].VarId) hk.Body <> 1 then
+        Error $"a consumer kernel reads `{xn}`'s cell {refsOf (hk.Params[pos].VarId) hk.Body} times (exactly once is required)"
     else Ok ()
 
 /// The cost model's selection recomputes (else the pool is materialized).
@@ -134,10 +134,10 @@ let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IR
     let own = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let funcs = programFuncs |> List.fold (fun m f -> if Map.containsKey f.Id m then m else Map.add f.Id f m) own
     let localCallables = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in modul.Functions do localCallables.[f.Id] <- f
+    for f in modul.Functions do localCallables[f.Id] <- f
     let resolver = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in programFuncs do resolver.[f.Id] <- f
-    for f in modul.Functions do resolver.[f.Id] <- f
+    for f in programFuncs do resolver[f.Id] <- f
+    for f in modul.Functions do resolver[f.Id] <- f
     let resolve (k: IRExpr) = resolveCallableIn funcs k
     let mayWrite = scheduleMayWriteIn programFuncs modul
     let payloadOf = intervalPayloadOf modul
@@ -148,6 +148,7 @@ let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IR
     // the census widened by the program's deferred-value classifier (gap G98
     // class audit) for the totality audits below
     let deferredW = widenDeferred modul (modul.Functions @ programFuncs) deferredIds.Contains
+    // WALKER: spine -- follows an assignment target through index, field and projection to its named root; default None = "no root", safe because selectRecomputeModule's reference census (rcReadOnlyInBlock, classify) still counts that target's IRVar and declines, and the interval write check runs
     let rec rootVar (t: IRExpr) =
         match t with
         | IRIndex (b, _, _) | IRFieldAccess (b, _) | IRTupleProj (b, _, _) -> rootVar b
@@ -171,10 +172,12 @@ let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IR
     let isX (x: IRId) (e: IRExpr) = match e with IRVar (id, _) -> id = x | _ -> false
     /// The leaves a fused nest reads for one operand: a computed (or
     /// deferred) map operand is spliced, so its own operands count.
+    // WALKER: evaluator -- counts the leaves a fused nest reads per operand, splicing computed maps; default 1 = "one unspliced leaf", safe because it only sizes the fan-in cap, fusion applies its own cap and recordRecomputeMapOutcomes checks the realized form
     let rec fusedLeaves (a: IRExpr) : int =
         match a with
         | IRCompute (IRApplyCombinator q) | IRApplyCombinator q -> q.Arrays |> List.sumBy fusedLeaves
         | _ -> 1
+    // WALKER: whitelist -- admits extents of literals, non-deferred scalar names, extent reads and + - * of them; default false = "not plain", safe because selectRecomputeModule's producer admission then declines the recompute
     let rec plainExtent (e: IRExpr) : bool =
         match e with
         | IRLit _ -> true
@@ -188,10 +191,10 @@ let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IR
     let staticExtents (at: IRArrayType) =
         at.IndexTypes |> List.map (fun ix -> match ix.Extent with IRLit (IRLitInt n) -> Some n | _ -> None)
     let costNames = System.Collections.Generic.Dictionary<IRId, string>()
-    for b in modul.Bindings do costNames.[b.Id] <- b.Name
+    for b in modul.Bindings do costNames[b.Id] <- b.Name
     for KeyValue (_, f) in funcs do
         for pp in f.Params do
-            if not (costNames.ContainsKey pp.VarId) then costNames.[pp.VarId] <- pp.Name
+            if not (costNames.ContainsKey pp.VarId) then costNames[pp.VarId] <- pp.Name
     let costNameOf (id: IRId) = match costNames.TryGetValue id with | true, n -> n | _ -> $"__v{id}"
     let nameOfLet (xid: IRId) (p: ApplyInfo) =
         match resolve p.Kernel with
@@ -201,13 +204,16 @@ let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IR
         Blade.CostModel.legalityLine "recompute per consumer (snapshot: no write or provider effect from the let through the last consumer; failure site: an IRTotality-total producer over plain extents; once-only effects: a write-free producer, so a second evaluation is unobservable; evaluation count: each consumer reads each cell once; empty input: each fold's seed by elidedFoldSeed, an unseeded fold only over a literal extent >= 1)"
     let regionRepro = ref false
 
+    // WALKER: spine -- follows let spines and if / match arms to plan recomputes; default e = "no spine here", returned unchanged, safe because selectRecomputeModule only rewrites spines it planned (no plan = as written)
     let rec descend (subject: string) (root: IRExpr) (e: IRExpr) : IRExpr =
         match e with
         | IRLet _ -> processSpine subject root e
         | IRIf (c, t, f) -> IRIf (c, descend subject root t, descend subject root f)
         | IRMatch (s, cases) -> IRMatch (s, cases |> List.map (fun c -> { c with Body = descend subject root c.Body }))
         | _ -> e
+    // WALKER: spine -- plans each computed let of a spine against its later readers; default arms decline a reader that is not a fold or pointwise map (classify) and skip a non-candidate let, safe because selectRecomputeModule then keeps the pool
     and processSpine (subject: string) (root: IRExpr) (e: IRExpr) : IRExpr =
+        // WALKER: spine -- splits the spine into lets and tail; default (lets, t) = "end of the spine", safe because processSpine adds the tail to the readers and to the interval the write check audits
         let rec flatten acc e =
             match e with
             | IRLet (id, v, b) -> flatten ((id, v) :: acc) b
@@ -217,7 +223,7 @@ let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IR
         let mutable tail = descend subject root tail0
         let dropped = System.Collections.Generic.HashSet<int>()
         for i in 0 .. lets.Length - 1 do
-            let (xid, xv) = lets.[i]
+            let (xid, xv) = lets[i]
             match xv with
             | IRCompute (IRApplyCombinator p) when refsOf xid root >= 2 ->
                 let xn = nameOfLet xid p
@@ -226,7 +232,7 @@ let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IR
                 let total = refsOf xid root
                 // the statements of x's spine after it that read it (a map
                 // consumer names x twice: its operand and its loop's copy)
-                let later = [ for j in i + 1 .. lets.Length - 1 -> (Some j, snd lets.[j]) ] @ [ (None, tail) ]
+                let later = [ for j in i + 1 .. lets.Length - 1 -> (Some j, snd (lets[j])) ] @ [ (None, tail) ]
                 let readers = later |> List.filter (fun (_, v) -> refsOf xid v > 0)
                 let here = readers |> List.sumBy (fun (_, v) -> refsOf xid v)
                 // one reading statement is compute elision's domain: silent
@@ -255,7 +261,7 @@ let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IR
                 match kinds |> List.tryPick (fun (_, r) -> match r with Error why -> Some why | Ok _ -> None) with
                 | Some why -> decline why []
                 | None ->
-                let kinds = kinds |> List.map (fun (at, r) -> match r with Ok c -> (at, c) | Error _ -> failwith "unreachable")
+                let kinds = kinds |> List.map (fun (at, r) -> match r with Ok c -> (at, c) | Error _ -> Blade.Failure.unreachable "optimizer (recompute)" "a reader the decline above excluded")
                 // ---- the producer ------------------------------------------
                 let stored (e: IRExpr) = match e with IRVar (id, _) when id = xid -> Some xn | _ -> Blade.CostModel.storedArrayName costNameOf e
                 let producerProblem =
@@ -283,7 +289,7 @@ let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IR
                 let lastIdx = match fst (List.last readers) with Some j -> j | None -> lets.Length
                 let interval =
                     [ for j in i + 1 .. lastIdx do
-                        if j < lets.Length then yield (Some (fst lets.[j]), payloadOf (fst lets.[j]) (snd lets.[j]))
+                        if j < lets.Length then yield (Some (fst (lets[j])), payloadOf (fst (lets[j])) (snd (lets[j])))
                         else yield (None, tail) ]
                 let writer =
                     interval |> List.exists (fun (idOpt, v) ->
@@ -324,7 +330,7 @@ let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IR
                             | Some why -> Error why
                             | None ->
                                 let h' = { h with Arrays = h.Arrays |> List.map subst; Loop = subst h.Loop }
-                                let out = match at with Some j -> costNameOf (fst lets.[j]) | None -> "the returned value"
+                                let out = match at with Some j -> costNameOf (fst (lets[j])) | None -> "the returned value"
                                 let hk = match h.Kernel with IRVar (kid, _) -> Some kid | _ -> None
                                 Ok (at, IRCompute (IRApplyCombinator h'), Blade.CostModel.RcMap (h, h', out), "a pointwise map consumer, realized by elementwise fusion (no pool for it)", hk))
                 match prepared |> List.tryPick (function Error why -> Some why | Ok _ -> None) with
@@ -353,7 +359,7 @@ let selectRecomputeModule (programFuncs: IRCallable list) (modul: IRModule) : IR
                     dropped.Add i |> ignore
                     for (at, v', _, _, _) in prepared do
                         match at with
-                        | Some j -> lets.[j] <- (fst lets.[j], v')
+                        | Some j -> lets[j] <- (fst (lets[j]), v')
                         | None -> tail <- v'
                     let hasMap = prepared |> List.exists (fun (_, _, _, _, hk) -> hk.IsSome)
                     if not hasMap then recordRecompute subj Blade.Effects.Applied ev

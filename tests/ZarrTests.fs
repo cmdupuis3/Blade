@@ -3,7 +3,7 @@
 // ZarrProvider.ZarrWrite (pure .NET file writes — no external library, no
 // committed binary fixture; contrast NetcdfTests' sample.nc + libnetcdf).
 // Only the e2e compile+run blocks need g++, and they skip gracefully
-// without it (Build.isSkipError), mirroring NetcdfTests' discipline.
+// without it (Build.BuildFailure.isSkip), mirroring NetcdfTests' discipline.
 module Blade.Tests.ZarrTests
 
 open System
@@ -128,15 +128,15 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
             let file = Path.Combine(directory,label + ".cpp")
             match compileCpp file directory with
             | Error e ->
-                File.WriteAllText(Path.Combine(directory,label + ".compile-error.txt"),e)
-                if isSkipError e then
+                File.WriteAllText(Path.Combine(directory,label + ".compile-error.txt"),Blade.Build.BuildFailure.text e)
+                if Blade.Build.BuildFailure.isSkip e then
                     skipped <- skipped + 1
-                    printfn "  SKIP: %s -- %s" label e
-                else check (label + ": compile") false e
+                    printfn "  SKIP: %s -- %s" label (Blade.Build.BuildFailure.text e)
+                else check (label + ": compile") false (Blade.Build.BuildFailure.text e)
             | Ok exe ->
                 File.WriteAllText(Path.Combine(directory,label + ".executable.txt"),exe)
                 match runExecutable exe with
-                | Error e -> check (label + ": run") false e
+                | Error e -> check (label + ": run") false (Blade.Build.BuildFailure.text e)
                 | Ok (code, output) ->
                     File.WriteAllText(Path.Combine(directory,label + ".output.txt"),output)
                     File.WriteAllText(Path.Combine(directory,label + ".exit.txt"),string code)
@@ -198,7 +198,7 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
                 let bindingsById = modul.Bindings |> List.map (fun b -> b.Id, b) |> Map.ofList
                 let operands =
                     info.Arrays |> List.map (function
-                        | IRVar (id, _) -> id, bindingsById.[id].Name, modul.ProviderReads.[id]
+                        | IRVar (id, _) -> id, bindingsById[id].Name, modul.ProviderReads[id]
                         | _ -> failwith "direct source fixture changed")
                 let names = operands |> List.map (fun (id, vn, _) -> id, vn) |> Map.ofList
                 let evidence = operands |> List.mapi (fun k (id, vn, spec) -> id, vn, spec, $"__cert__win{k}")
@@ -221,12 +221,12 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
                     stale "kernel" { cg with KernelExpr = IRUnaryOp(IRNeg,cg.KernelExpr) } names Map.empty
                     stale "bindings" { cg with Bindings = cg.Bindings |> List.map (fun b -> { b with StrictOffset = 1 }) } names Map.empty
                     let changedInner =
-                        { cg.Bindings.[1] with
-                            Elements = cg.Bindings.[1].Elements |> List.map (fun e -> { e with ParamVarId = e.ParamVarId + 1000 }) }
+                        { cg.Bindings[1] with
+                            Elements = cg.Bindings[1].Elements |> List.map (fun e -> { e with ParamVarId = e.ParamVarId + 1000 }) }
                     stale "inner peel" { cg with Bindings = [cg.Bindings.Head; changedInner] } names Map.empty
                     stale "name context" cg (names |> Map.map (fun _ vn -> vn + "_changed")) Map.empty
                     let _, vn, spec, _ = evidence.Head
-                    stale "fiber path" cg names (Map.ofList [vn, spec])
+                    stale "fiber path" cg names (Map.ofList [(vn, spec)])
                     check "I2 owner contract rejects changed capacity and source order"
                         (Blade.CodeGenLoopNest.rank2BandOwnsWindows cert "__cert" (operands |> List.map (fun (_, vn, s) -> vn, s)) 2L
                          && not (Blade.CodeGenLoopNest.rank2BandOwnsWindows cert "__cert" (operands |> List.map (fun (_, vn, s) -> vn, s)) 1L)
@@ -275,8 +275,8 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
                      | Ok _ -> false) ""
                 let metadataPath = Path.Combine(good,"A",".zarray")
                 let savedMetadata = File.ReadAllText metadataPath
-                let malformed = System.Text.Json.Nodes.JsonNode.Parse savedMetadata
-                malformed.["chunks"] <- System.Text.Json.Nodes.JsonNode.Parse "[2147483647,2]"
+                let malformed = match System.Text.Json.Nodes.JsonNode.Parse savedMetadata with null -> failwith "I2: .zarray is the JSON null" | n -> n
+                malformed["chunks"] <- System.Text.Json.Nodes.JsonNode.Parse "[2147483647,2]"
                 try
                     File.WriteAllText(metadataPath,malformed.ToJsonString())
                     check "I2 padded chunk bytes/strides reject before provider int narrowing"
@@ -311,7 +311,7 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
                 code=0 && correct)
             let residentCases : (string * string * float array) list =
                 [ ("read_gather", "a + B(0, 0)", aData |> Array.map (fun x -> x+100.0));
-                  ("read_escape", "B", Array.init 225 (fun i -> bData.[i%15])) ]
+                  ("read_escape", "B", Array.init 225 (fun i -> bData[i%15])) ]
             for label, body, expected in residentCases do
                 let text = source good "read" (map body)
                 let result = accepted label "out" (lowerCase label "out" text)
@@ -327,8 +327,8 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
             fallbackTable "literal" literal
             let literalExpected =
                 [| for i in 0..14 do
-                       yield aData.[i]
-                       yield bData.[i] |]
+                       yield aData[i]
+                       yield bData[i] |]
             native "literal" literal (values literalExpected)
             let pureHelper = source good "stream"
                                  ("function combine(a: Float64, b: Float64) -> Float64 = { a + 2.0 * b }\n"
@@ -364,7 +364,7 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
             let unary = accepted "unary" "out" (lowerCase "unary" "out" unaryText)
             fallbackTable "unary" unary
             native "unary" unary (values (aData |> Array.map (fun a -> a+1.0)))
-            let smallStore = fixtureShape "n1" 1L 2L aData.[0..2] bData.[0..2] (FillFloat 0.0) [] (FillFloat 0.0) []
+            let smallStore = fixtureShape "n1" 1L 2L (aData[0..2]) (bData[0..2]) (FillFloat 0.0) [] (FillFloat 0.0) []
             let smallText = source smallStore "stream" (map "a + 2.0 * b")
             let small = accepted "n1" "out" (lowerCase "n1" "out" smallText)
             directRows "n1" small
@@ -381,7 +381,7 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
             check "N7/K3: independent bands [0,3),[3,6),[6,7) and nine-cell capacity"
                 (seven.Contains "out__win0 = new double[9]" && seven.Contains "0UL, 3UL, 6UL, 7UL") ""
             native "n7k3" seven (values [| for i in 0..6 do for j in 0..2 -> float (200+30*i+3*j) |])
-            let hugeStore = fixtureShape "derived_nonfinite" 1L 2L [|1e200;2.0;3.0|] bData.[0..2] (FillFloat 0.0) [] (FillFloat 0.0) []
+            let hugeStore = fixtureShape "derived_nonfinite" 1L 2L [|1e200;2.0;3.0|] (bData[0..2]) (FillFloat 0.0) [] (FillFloat 0.0) []
             let hugeText = source hugeStore "stream" (map "a * a + 2.0 * b")
             let huge = accepted "derived_nonfinite" "out" (lowerCase "derived_nonfinite" "out" hugeText)
             directRows "derived_nonfinite" huge
@@ -391,9 +391,9 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
                 let correct =
                     printed |> Option.exists (fun line ->
                         let cells = line.Substring(line.IndexOf('[')).Replace("[","").Replace("]","").Split(',')
-                        cells.Length = 3 && cells.[0].Trim().ToLowerInvariant() = "inf"
-                        && Double.Parse(cells.[1],System.Globalization.CultureInfo.InvariantCulture) = 206.0
-                        && Double.Parse(cells.[2],System.Globalization.CultureInfo.InvariantCulture) = 213.0)
+                        cells.Length = 3 && cells[0].Trim().ToLowerInvariant() = "inf"
+                        && Double.Parse(cells[1],System.Globalization.CultureInfo.InvariantCulture) = 206.0
+                        && Double.Parse(cells[2],System.Globalization.CultureInfo.InvariantCulture) = 213.0)
                 code=0 && correct && not (output.Contains "BL8015"))
             let captureTail =
                 "function from_b(x: Float64) -> Float64 = { x + B(0, 0) }\n"
@@ -447,7 +447,7 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
                   ("global_location", "", "", 13, false, false) ]
             for label, badSource, badChunk, missingAt, nullFill, reversed in failures do
                 let missing = Array.copy aData
-                missing.[missingAt] <- nan
+                missing[missingAt] <- nan
                 let omitted = if nullFill then [[0L;1L]] else []
                 let store = fixture label missing bData (if nullFill then FillNone else FillFloat 0.0) omitted (FillFloat 0.0) []
                 let text = source store "stream" ((map "a + 2.0 * b").Replace("zip(A, B)", if reversed then "zip(B, A)" else "zip(A, B)"))
@@ -510,7 +510,7 @@ let runZarrTests () =
     /// depend on the baseline -- the block stayed green with nothing tested.
     let baselineFailed (what: string) (e: string) =
         if not zCaps.HasGpp then printfn "  SKIP %s: g++ not found (%s)" what e
-        elif isSkipError e then printfn "  SKIP %s: %s" what e
+        elif Blade.Tests.Runner.isSkipNote e then printfn "  SKIP %s: %s" what e
         else check ($"{what}: baseline builds and runs") false e
 
     // Fixture stores live under tests/fixtures/zarr_stores/ (not the repo root).
@@ -678,7 +678,7 @@ let runZarrTests () =
     check "mock module: conflicting dim extents rejected"
         (try
             let bad = { mockStore with
-                          Arrays = mockStore.Arrays @ [ { mockStore.Arrays.[0] with Name = "C"; Shape = [9L; 3L] } ] }
+                          Arrays = mockStore.Arrays @ [ { mockStore.Arrays[0] with Name = "C"; Shape = [9L; 3L] } ] }
             zarrStoreToModule (IRBuilder()) "s" bad None |> ignore
             false
          with ex -> ex.Message.Contains "conflicting extents") ""
@@ -1048,7 +1048,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
             match lower readSource with
             | Ok ir ->
                 check ($"e2e v{version}: ProviderReads spec (provider=zarr, maskless)")
-                    (ir.Modules.[0].ProviderReads |> Map.exists (fun _ s -> s.Provider = "zarr" && s.VarName = "A" && s.MaskName = None))
+                    (ir.Modules[0].ProviderReads |> Map.exists (fun _ s -> s.Provider = "zarr" && s.VarName = "A" && s.MaskName = None))
                     ""
                 let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir ($"zarr_read_e2e_v{version}")
                 check ($"e2e v{version}: emits fstream reads, no netcdf dependency")
@@ -1085,21 +1085,21 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                               let missingDir = Path.Combine(Path.GetTempPath(), "blade_zarr_missing_" + Guid.NewGuid().ToString("N"))
                               Directory.CreateDirectory missingDir |> ignore
                               (try
-                                  let exeCopy = Path.Combine(missingDir, Path.GetFileName exePath)
+                                  let exeCopy = Path.Combine(missingDir, Blade.Nullness.fileName exePath)
                                   File.Copy(exePath, exeCopy, true)
                                   (match runExecutable exeCopy with
                                    | Ok (code, missOut) ->
                                        check "e2e: missing store at runtime fails loudly (nonzero + Zarr error)"
                                            (code <> 0 && missOut.Contains "Zarr error")
                                            ($"exit {code}: {(missOut.Substring(0, min 200 missOut.Length))}")
-                                   | Error e -> check "e2e: missing store fails loudly" false e)
+                                   | Error e -> check "e2e: missing store fails loudly" false (Blade.Build.BuildFailure.text e))
                                finally
                                   try Directory.Delete(missingDir, true) with _ -> ())
                       | Ok (code, runOut) -> check ($"e2e v{version}: runs (exit 0)") false ($"exit {code}: {runOut}")
-                      | Error e -> check ($"e2e v{version}: runs (exit 0)") false e)
+                      | Error e -> check ($"e2e v{version}: runs (exit 0)") false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP zarr read e2e v%d (compile skipped): %s" version e
-                     else check ($"e2e v{version}: compiles") false e)
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP zarr read e2e v%d (compile skipped): %s" version (Blade.Build.BuildFailure.text e)
+                     else check ($"e2e v{version}: compiles") false (Blade.Build.BuildFailure.text e))
             | Error e -> check ($"e2e v{version}: lowers") false e
         with ex -> check ($"e2e v{version}") false ex.Message
 
@@ -1153,10 +1153,10 @@ let back = ungroup(g)
                           check "inherited segmentation: per-segment sums" (has "sums = [10.0, 26.0, 19.0]") runOut
                           check "inherited segmentation: ungroup restores the axis" (has "back = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]") runOut
                       | Ok (code, out) -> check "inherited segmentation: runs" false ($"exit {code}: {out}")
-                      | Error e -> check "inherited segmentation: runs" false e)
+                      | Error e -> check "inherited segmentation: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP inherited segmentation (compile skipped): %s" e
-                     else check "inherited segmentation: compiles" false e)
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP inherited segmentation (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     else check "inherited segmentation: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e -> check "inherited segmentation: lowers" false e
         with ex -> check "inherited segmentation" false ex.Message
         // the refusal: two variables chunk x differently
@@ -1195,7 +1195,7 @@ type CX = Chunked<sample.index.x, store>
     let fileLevelE2E () =
         let st1 = fixStore "zarr_tile_a"
         let st2 = fixStore "zarr_tile_b"
-        let mk (name: string) (n: int) (lo: int) (edge: int64) : ZarrWrite.WriteVar list =
+        let mk (_name: string) (n: int) (lo: int) (edge: int64) : ZarrWrite.WriteVar list =
             [ { Name = "A"; DimNames = Some ["x"]; Shape = [int64 n]; Chunks = [edge]
                 FillValue = FillFloat 0.0; Data = ZarrWrite.WF64 [| for i in lo .. lo + n - 1 -> float i |]; OmitChunks = []; Blade = None } ]
         for (store, vars) in [ (st1, mk "A" 6 1 3L); (st2, mk "A" 4 7 2L) ] do
@@ -1243,10 +1243,10 @@ let back = ungroup(gs)
                           check "file level: per-chunk sums" (has "ssums = [6.0, 15.0, 15.0, 19.0]") runOut
                           check "file level: ungroup of the chunk grouping restores the axis" (has "back = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]") runOut
                       | Ok (code, out) -> check "file level: runs" false ($"exit {code}: {out}")
-                      | Error e -> check "file level: runs" false e)
+                      | Error e -> check "file level: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP file level (compile skipped): %s" e
-                     else check "file level: compiles" false e)
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP file level (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     else check "file level: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e -> check "file level: lowers" false e
         with ex -> check "file level" false ex.Message
         // refusals: a wrong row count, and a store without the dimension
@@ -1321,10 +1321,10 @@ let counts = method_for(g) <@> lambda(r) -> extents(r) |> compute
                           check "per-segment stream: per-run sums" (has "sums = [10.0, 26.0, 19.0]") runOut
                           check "per-segment stream: per-run counts" (has "counts = [4, 4, 2]") runOut
                       | Ok (code, out) -> check "per-segment stream: runs" false ($"exit {code}: {out}")
-                      | Error e -> check "per-segment stream: runs" false e)
+                      | Error e -> check "per-segment stream: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP per-segment stream (compile skipped): %s" e
-                     else check "per-segment stream: compiles" false e)
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP per-segment stream (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     else check "per-segment stream: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e -> check "per-segment stream: lowers" false e
         with ex -> check "per-segment stream" false ex.Message
         // A KEY grouping over a streamed variable (round 4 wave 4 lane H,
@@ -1399,10 +1399,10 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                                  for line in expected do
                                      check $"streamed key grouping ({label}): {line}" (runOut.Contains line) runOut
                              | Ok (code, out) -> check $"streamed key grouping ({label}): runs" false ($"exit {code}: {out}")
-                             | Error e -> check $"streamed key grouping ({label}): runs" false e)
+                             | Error e -> check $"streamed key grouping ({label}): runs" false (Blade.Build.BuildFailure.text e))
                         | Error e ->
-                            if isSkipError e then printfn "  SKIP streamed key grouping (compile skipped): %s" e
-                            else check $"streamed key grouping ({label}): compiles" false e
+                            if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP streamed key grouping (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                            else check $"streamed key grouping ({label}): compiles" false (Blade.Build.BuildFailure.text e)
                 with ex -> check $"streamed key grouping ({label})" false ex.Message
             finally
                 Environment.SetEnvironmentVariable("BLADE_TILE_TUNE", savedTune)
@@ -1447,8 +1447,8 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                     let cppFile = Path.Combine(e2eDir, stem + ".cpp")
                     File.WriteAllText(cppFile, cppCode)
                     match compileCpp cppFile e2eDir with
-                    | Error e when isSkipError e -> Error e
-                    | Error e -> Error ("compile: " + e)
+                    | Error e when Blade.Build.BuildFailure.isSkip e -> Error (Blade.Build.BuildFailure.text e)
+                    | Error e -> Error ("compile: " + Blade.Build.BuildFailure.text e)
                     | Ok exe ->
                         match runExecutable exe with
                         | Ok (0, out) ->
@@ -1456,12 +1456,12 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                             if out.Contains "ERROR: AddressSanitizer" then Error ("ASan reported: " + out)
                             elif not m.Success then Error ("no census line: " + out)
                             elif not (out.Contains "asan=1") then Error ("not an ASan build: " + out)
-                            else Ok (out, int64 m.Groups.[1].Value)
+                            else Ok (out, int64 (m.Groups[1].Value))
                         | Ok (code, out) -> Error ($"exit {code}: {out}")
-                        | Error e -> Error e
+                        | Error e -> Error (Blade.Build.BuildFailure.text e)
             finally for (k, v) in saved do Environment.SetEnvironmentVariable(k, v)
          let name = "stream-group-aggregate state form (G188): ASan census clean, values, bytes at exit <= the pool form"
-         let unavailable (e: string) = isSkipError e
+         let unavailable (e: string) = Blade.Tests.Runner.isSkipNote e
          match census true, census false with
          | Error e, _ | _, Error e when unavailable e -> printfn "  SKIP %s: %s" name e
          | Error e, _ | _, Error e -> check name false e
@@ -1544,15 +1544,15 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                  let cppFile = Path.Combine(e2eDir, "zarr_sga_importer_name_hygiene.cpp")
                  File.WriteAllText(cppFile, cppCode)
                  match compileCpp cppFile e2eDir with
-                 | Error e when isSkipError e -> printfn "  SKIP %s: %s" name e
-                 | Error e -> check name false ("compile: " + e)
+                 | Error e when Blade.Build.BuildFailure.isSkip e -> printfn "  SKIP %s: %s" name (Blade.Build.BuildFailure.text e)
+                 | Error e -> check name false ("compile: " + Blade.Build.BuildFailure.text e)
                  | Ok exe ->
                      match runExecutable exe with
                      // sums(0) = 20.0 over the keyed fixture (the imported cases
                      // below print it), so q = 20.0 + 42.0
                      | Ok (0, out) -> check name (out.Contains "q = 62.0") out
                      | Ok (code, out) -> check name false ($"exit {code}: {out}")
-                     | Error e -> check name false e
+                     | Error e -> check name false (Blade.Build.BuildFailure.text e)
          finally for (k, v) in saved do Environment.SetEnvironmentVariable(k, v))
         // G200 (round 4 wave 7 lane B): the print selection is QUALIFIED for an
         // imported module (`Lib.g`), the plan runs before qualification on `g`.
@@ -1583,13 +1583,13 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                  let cppFile = Path.Combine(e2eDir, "zarr_sga_qualified_print.cpp")
                  File.WriteAllText(cppFile, cppCode)
                  match compileCpp cppFile e2eDir with
-                 | Error e when isSkipError e -> printfn "  SKIP %s: %s" name e
-                 | Error e -> check name false ("compile: " + e)
+                 | Error e when Blade.Build.BuildFailure.isSkip e -> printfn "  SKIP %s: %s" name (Blade.Build.BuildFailure.text e)
+                 | Error e -> check name false ("compile: " + Blade.Build.BuildFailure.text e)
                  | Ok exe ->
                      match runExecutable exe with
                      | Ok (0, out) -> check name (out.Contains "Lib.g = " && out.Contains "total = 1") out
                      | Ok (code, out) -> check name false ($"exit {code}: {out}")
-                     | Error e -> check name false e
+                     | Error e -> check name false (Blade.Build.BuildFailure.text e)
          finally for (k, v) in saved do Environment.SetEnvironmentVariable(k, v))
         // wave 6 lane b, the R0 class-closure round (Codex 19d5e4b8): a FLOATING
         // dynamic key may be NaN, which never equals itself, so the CSR can hold
@@ -1668,9 +1668,9 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                           | Ok (0, out) ->
                               check $"stream-group-aggregate ({label}): compiles, runs, q = 20.0" (out.Contains "q = 20.0") out
                           | Ok (code, out) -> check $"stream-group-aggregate ({label}): runs" false ($"exit {code}: {out}")
-                          | Error e -> check $"stream-group-aggregate ({label}): runs" false e)
-                     | Error e when isSkipError e -> printfn "  SKIP stream-group-aggregate (%s): %s" label e
-                     | Error e -> check $"stream-group-aggregate ({label}): compiles (g++ accepts the emitted names)" false e
+                          | Error e -> check $"stream-group-aggregate ({label}): runs" false (Blade.Build.BuildFailure.text e))
+                     | Error e when Blade.Build.BuildFailure.isSkip e -> printfn "  SKIP stream-group-aggregate (%s): %s" label (Blade.Build.BuildFailure.text e)
+                     | Error e -> check $"stream-group-aggregate ({label}): compiles (g++ accepts the emitted names)" false (Blade.Build.BuildFailure.text e)
              finally for (k, v) in saved do Environment.SetEnvironmentVariable(k, v))
         // the resident twin prints the same values
         (match lower (keyed "read") with
@@ -1686,8 +1686,8 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                       | Ok (0, runOut) ->
                           for line in expected do check $"resident key grouping twin: {line}" (runOut.Contains line) runOut
                       | Ok (code, out) -> check "resident key grouping twin: runs" false ($"exit {code}: {out}")
-                      | Error e -> check "resident key grouping twin: runs" false e)
-                 | Error e -> if isSkipError e then printfn "  SKIP resident twin: %s" e else check "resident key grouping twin: compiles" false e
+                      | Error e -> check "resident key grouping twin: runs" false (Blade.Build.BuildFailure.text e))
+                 | Error e -> if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP resident twin: %s" (Blade.Build.BuildFailure.text e) else check "resident key grouping twin: compiles" false (Blade.Build.BuildFailure.text e)
               with ex -> check "resident key grouping twin" false ex.Message)
          | Error e -> check "resident key grouping twin: lowers" false e)
         // Codex review of ST08 (a), round 1 (wave 5): (1) the scatter reads a
@@ -1721,10 +1721,10 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                         | Ok exePath ->
                             (match runExecutable exePath with
                              | Ok (code, out) -> Some (sprintf "exit %d\n%s" code out)
-                             | Error e -> check $"{label}: runs" false e; None)
+                             | Error e -> check $"{label}: runs" false (Blade.Build.BuildFailure.text e); None)
                         | Error e ->
-                            if isSkipError e then printfn "  SKIP %s: %s" label e
-                            else check $"{label}: compiles" false e
+                            if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP %s: %s" label (Blade.Build.BuildFailure.text e)
+                            else check $"{label}: compiles" false (Blade.Build.BuildFailure.text e)
                             None
                 with ex -> check label false ex.Message; None
             finally for (k, v) in saved do Environment.SetEnvironmentVariable(k, v)
@@ -1866,7 +1866,7 @@ let total = run_sums(0)
                     if marker < 0 then ""
                     else
                         System.Text.RegularExpressions.Regex.Match(
-                            cppCode.Substring marker, @"Array<double\*, 1> (\w+) = \{ new double\*\[").Groups.[1].Value
+                            cppCode.Substring marker, @"Array<double\*, 1> (\w+) = \{ new double\*\[").Groups[1].Value
                 check "per-segment stream in a function body: the row table and its pool are freed at scope exit"
                     (table <> ""
                      && cppCode.Contains $"nested_array_utilities::deallocate_ragged_storage({table}.data, {table}__pool);")
@@ -1881,10 +1881,10 @@ let total = run_sums(0)
                           check "per-segment stream in a function body: total of the per-run sums"
                               (runOut.Contains "total = 55.0") runOut
                       | Ok (code, out) -> check "per-segment stream in a function body: runs" false ($"exit {code}: {out}")
-                      | Error e -> check "per-segment stream in a function body: runs" false e)
+                      | Error e -> check "per-segment stream in a function body: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP per-segment stream in a function body (compile skipped): %s" e
-                     else check "per-segment stream in a function body: compiles" false e)
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP per-segment stream in a function body (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     else check "per-segment stream in a function body: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e -> check "per-segment stream in a function body: lowers" false e
         with ex -> check "per-segment stream in a function body" false ex.Message
         // The same group_by inside a KERNEL body is different: the kernel is
@@ -1955,10 +1955,10 @@ let totals = method_for(range<K>) <@> lambda(k) -> {
                           check "per-segment stream, grouped outside a kernel: per-iteration totals"
                               (runOut.Contains "totals = [55.0, 56.0, 57.0]") runOut
                       | Ok (code, out) -> check "per-segment stream, grouped outside a kernel: runs" false ($"exit {code}: {out}")
-                      | Error e -> check "per-segment stream, grouped outside a kernel: runs" false e)
+                      | Error e -> check "per-segment stream, grouped outside a kernel: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP per-segment stream grouped outside a kernel (compile skipped): %s" e
-                     else check "per-segment stream, grouped outside a kernel: compiles" false e)
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP per-segment stream grouped outside a kernel (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     else check "per-segment stream, grouped outside a kernel: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e -> check "per-segment stream, grouped outside a kernel: lowers" false e
         with ex -> check "per-segment stream, grouped outside a kernel" false ex.Message
         // A streamed variable used as a plain ARRAY anywhere else. `A` is
@@ -2016,10 +2016,10 @@ let totals = method_for(range<K>) <@> lambda(k) -> t + Float64(k) |> compute
                           check "streamed fold at top level, used in a kernel: totals"
                               (runOut.Contains "totals = [55.0, 56.0, 57.0]") runOut
                       | Ok (code, out) -> check "streamed fold at top level, used in a kernel: runs" false ($"exit {code}: {out}")
-                      | Error e -> check "streamed fold at top level, used in a kernel: runs" false e)
+                      | Error e -> check "streamed fold at top level, used in a kernel: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP streamed fold at top level (compile skipped): %s" e
-                     else check "streamed fold at top level, used in a kernel: compiles" false e)
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP streamed fold at top level (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     else check "streamed fold at top level, used in a kernel: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e -> check "streamed fold at top level, used in a kernel: lowers" false e
         with ex -> check "streamed fold at top level, used in a kernel" false ex.Message
     streamedSegmentsE2E ()
@@ -2074,10 +2074,10 @@ let sizes = extents(seg)
                           check "streamed fold: seeded (+) = 155" (has "shifted = 155.0") runOut
                           check "streamed fold: segments(A) off the annotation" (has "sizes = [4, 4, 2]") runOut
                       | Ok (code, out) -> check "streamed fold: runs" false ($"exit {code}: {out}")
-                      | Error e -> check "streamed fold: runs" false e)
+                      | Error e -> check "streamed fold: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP streamed fold (compile skipped): %s" e
-                     else check "streamed fold: compiles" false e)
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP streamed fold (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     else check "streamed fold: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e ->
                 Blade.Effects.Decisions.drain () |> ignore
                 check "streamed fold: lowers" false e
@@ -2202,8 +2202,8 @@ let sizes = extents(seg)
                                 (normal expected = normal actual && normal actual <> "") ($"read: {expected}; stream: {actual}")
                             check ($"{label}: independent sum/sumsq including both seeds")
                                 (normal actual = known) ($"expected {known}; actual {actual}")
-                        | Error e, _ -> baselineFailed label e
-                        | _, Error e -> check ($"{label}: streamed build/run") false e
+                        | Error e, _ -> baselineFailed label (Blade.Build.BuildFailure.text e)
+                        | _, Error e -> check ($"{label}: streamed build/run") false (Blade.Build.BuildFailure.text e)
                         | a, b -> check ($"{label}: both runs succeed") false (sprintf "%A / %A" a b)
                 | _ -> ()
             let store = fixture "refusals" 2 11 false
@@ -2249,7 +2249,7 @@ let sizes = extents(seg)
                                     else output.Contains "2 cell(s) hold a missing value" && output.Contains "first at [0]"
                                 check ($"{label}: {mode} preserves whole-read failure order")
                                     (code <> 0 && expected && normal output = "") output
-                            | Error e -> check ($"{label}: {mode} builds/runs") false e
+                            | Error e -> check ($"{label}: {mode} builds/runs") false (Blade.Build.BuildFailure.text e)
                 | _ -> ()
         with ex -> check "rank1 streamed joined scalars" false ex.Message
         for key, value in saved do Environment.SetEnvironmentVariable(key, value)
@@ -2286,7 +2286,7 @@ let sizes = extents(seg)
                 let cpp, _ = CodeGen.genSelfContainedProgramFromIR ir label
                 let specId, spec = ir.Modules |> List.collect (fun m -> Map.toList m.ProviderReads) |> List.exactlyOne
                 let binding = ir.Modules |> List.collect (_.Bindings) |> List.find (fun b -> b.Id = specId)
-                let ctx = { Blade.CodeGenState.emptyContext () with ProviderReads = Map.ofList [ specId, spec ] }
+                let ctx = { Blade.CodeGenState.emptyContext () with ProviderReads = Map.ofList [ (specId, spec) ] }
                 let builder = IRBuilder()
                 builder.EnsureAtLeast(0x40000000)
                 let legacyLines, returned = Blade.CodeGenBinding.genBinding ctx binding builder
@@ -2368,8 +2368,8 @@ let sizes = extents(seg)
                             | Ok (0, reference), Ok (0, actual) ->
                                 check ($"{label}: exact unchanged-reader reference and independently known printed A")
                                     (printed actual = expected && printed reference = expected) ($"reference: {reference}; actual: {actual}")
-                            | Error e, _ -> baselineFailed label e
-                            | _, Error e -> check ($"{label}: direct reader builds/runs") false e
+                            | Error e, _ -> baselineFailed label (Blade.Build.BuildFailure.text e)
+                            | _, Error e -> check ($"{label}: direct reader builds/runs") false (Blade.Build.BuildFailure.text e)
                             | a, b -> check ($"{label}: both readers succeed") false (sprintf "%A / %A" a b)
                         if tag = "f64_v2_odd" then
                             // Metadata-only oversized padded chunk: do not allocate
@@ -2403,7 +2403,7 @@ let sizes = extents(seg)
                                         | _ -> output.Contains "2 cell(s) hold a missing value" && output.Contains "first at [0]"
                                     check ($"{label}: {lane} preserves diagnostic priority and publishes no Array")
                                         (code <> 0 && diagnostic && printed output = "") output
-                                | Error e -> check ($"{label}: {lane} builds/runs") false e
+                                | Error e -> check ($"{label}: {lane} builds/runs") false (Blade.Build.BuildFailure.text e)
                 let rank2 = fixture "rank2_control" 2 (ZarrWrite.WF64 [| for i in 1 .. 15 -> float i |]) [ 3L; 5L ] [ 2L; 3L ] (FillFloat 0.0) []
                 match lower (source rank2) with
                 | Error e -> check "resident destination: rank2 fallback lowers" false e
@@ -2469,10 +2469,10 @@ let (p, q) = {
                       | Ok (0, runOut) ->
                           check "streamed siblings: p = 55, q = 56" (runOut.Contains "p = 55.0" && runOut.Contains "q = 56.0") runOut
                       | Ok (code, out) -> check "streamed siblings: runs" false ($"exit {code}: {out}")
-                      | Error e -> check "streamed siblings: runs" false e)
+                      | Error e -> check "streamed siblings: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP streamed siblings (compile skipped): %s" e
-                     else check "streamed siblings: compiles" false e)
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP streamed siblings (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     else check "streamed siblings: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e ->
                 Blade.Effects.Decisions.drain () |> ignore
                 check "streamed siblings: lowers" false e
@@ -2526,10 +2526,10 @@ let d2 = method_for(halo<CX, [-2, 0, 2]>) <@> lambda(w) -> A(w(2)) * A(w(-2)) - 
                           check "stencil over segments: central difference" (has "d = [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]") runOut
                           check "stencil over segments: reach-2 kernel" (has "d2 = [-4.0, -4.0, -4.0, -4.0, -4.0, -4.0]") runOut
                       | Ok (code, out) -> check "stencil over segments: runs" false ($"exit {code}: {out}")
-                      | Error e -> check "stencil over segments: runs" false e)
+                      | Error e -> check "stencil over segments: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP stencil over segments (compile skipped): %s" e
-                     else check "stencil over segments: compiles" false e)
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP stencil over segments (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     else check "stencil over segments: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e ->
                 Blade.Effects.Decisions.drain () |> ignore
                 check "stencil over segments: lowers" false e
@@ -2590,10 +2590,10 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
                           check "elementwise stream: scalar broadcast" (has "shifted = [2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]") runOut
                           check "elementwise stream: zip with a materialized array" (has "scaled = [0.5, 1.0, 1.5, 2.0, 2.5, 12.0, 14.0, 16.0, 18.0, 20.0]") runOut
                       | Ok (code, out) -> check "elementwise stream: runs" false ($"exit {code}: {out}")
-                      | Error e -> check "elementwise stream: runs" false e)
+                      | Error e -> check "elementwise stream: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP elementwise stream (compile skipped): %s" e
-                     else check "elementwise stream: compiles" false e)
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP elementwise stream (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     else check "elementwise stream: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e ->
                 Blade.Effects.Decisions.drain () |> ignore
                 check "elementwise stream: lowers" false e
@@ -2675,7 +2675,7 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
                                         check ($"{label}: kernel coordinates remain global across windows")
                                             (output.Contains "coords = [5.0, 11.0, 19.0, 29.0, 41.0, 55.0, 71.0, 89.0, 109.0]") output
                                 | Ok (code, output) -> check ($"{label}: runs") false ($"exit {code}: {output}")
-                                | Error e -> baselineFailed label e
+                                | Error e -> baselineFailed label (Blade.Build.BuildFailure.text e)
                 // Finite omitted chunk fills are real neighbor values, not
                 // invented boundary ghosts. Expected values computed by hand.
                 Environment.SetEnvironmentVariable("BLADE_PRINT", "d")
@@ -2727,7 +2727,7 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
                                          && not (output.Contains "is short") && not (output.Contains "fill_value is null")
                                 check ($"rank1 local windows: {label} preserves per-window failure order/global location")
                                     (code <> 0 && expected && not (output.Contains "d = ")) output
-                            | Error e -> baselineFailed label e
+                            | Error e -> baselineFailed label (Blade.Build.BuildFailure.text e)
                 // Mutate otherwise-positive lowered IR to isolate backend
                 // refusal boundaries even when the front end rules them out.
                 let store = fixture "refusal" 2 (ZarrWrite.WF64 [| 1.0 .. 11.0 |]) 11L (FillFloat 0.0) []
@@ -2826,14 +2826,21 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
                         match Blade.CodeGenLoopNest.certifyRank1WindowReads cg "stencil" [(sourceId,"A",spec,"__cert_win")] (-1L) 1L 1L [] with
                         | Error why -> check "rank1 local windows: stale-proof fixture obtains a certificate" false why
                         | Ok cert ->
+                            // A stale certificate is an INTERNAL failure (BL9001, K17: the generator's own
+                            // contradiction, no longer a bare InvalidOperationException). The test answers it
+                            // (abstainOnInternal), so the emission below starts with nothing unanswered.
                             let stale label changed =
-                                try
-                                    Blade.CodeGenLoopNest.genLoopNestWindowed cert Map.empty changed Map.empty 0 |> ignore
-                                    check ($"rank1 local windows: changed {label} rejects stale certificate before rendering") false "unexpected render"
-                                with
-                                | :? InvalidOperationException as ex ->
-                                    check ($"rank1 local windows: changed {label} rejects stale certificate before rendering")
-                                        (ex.Message.Contains "certificate belongs to a different kernel") ex.Message
+                                let name = $"rank1 local windows: changed {label} rejects stale certificate before rendering"
+                                let refusal =
+                                    Blade.StackGuard.abstainOnInternal
+                                        (fun () ->
+                                            Blade.CodeGenLoopNest.genLoopNestWindowed cert Map.empty changed Map.empty 0 |> ignore
+                                            None)
+                                        (fun d -> Some $"{d.Code}: {d.Message}")
+                                match refusal with
+                                | None -> check name false "unexpected render"
+                                | Some msg ->
+                                    check name (msg.StartsWith "BL9001" && msg.Contains "certificate belongs to a different kernel") msg
                             stale "kernel" {cg with KernelExpr = IRUnaryOp(IRNeg,cg.KernelExpr)}
                             stale "bindings" {cg with Bindings = cg.Bindings |> List.map (fun b -> {b with Extent = IRLit(IRLitInt 1L)})}
                     finally
@@ -2932,7 +2939,7 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
                       (0L,1L,0L,0L,0L,0L); (10L,4L,0L,9L,Int64.MinValue,1L) ]
                 for n,k,a,b,lo,hi in badGeometry do
                     check "uniform cursor: malformed/overflowing geometry refuses without enumeration"
-                        ((Blade.CodeGenCuda.uniformHaloWindowCapacity n k a b lo hi).IsError) ""
+                        (Result.isError (Blade.CodeGenCuda.uniformHaloWindowCapacity n k a b lo hi)) ""
                 let valueCases : (string * int * string * int * int64 * string) list =
                     [ ("store",11,"store",1,6L,"d = [8.0, 12.0, 16.0, 20.0, 24.0, 28.0, 32.0, 36.0, 40.0]");
                       ("literal3",10,"3",1,5L,"d = [8.0, 12.0, 16.0, 20.0, 24.0, 28.0, 32.0, 36.0]");
@@ -3037,7 +3044,7 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
                                         else output.Contains "is short (expected 32 bytes)" && not (output.Contains "error[BL8015]")
                                     check ($"uniform cursor: {label} preserves authored-grid failure order")
                                         (code <> 0 && correct && not (output.Contains "d = ")) output
-                                | Error e -> baselineFailed label e
+                                | Error e -> baselineFailed label (Blade.Build.BuildFailure.text e)
             with ex -> check "uniform Zarr halo cursor" false ex.Message
         finally
             Environment.SetEnvironmentVariable("BLADE_PRINT", savedPrint)
@@ -3125,10 +3132,10 @@ let dev = reduce(back - T, (+), axes = 2)
                           check "rank-2 stream: elementwise by row bands" (has "doubled = [[0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0], [20.0, 22.0, 24.0, 26.0, 28.0, 30.0, 32.0, 34.0]") runOut
                           check "rank-2 stream: ungroup of the tiles restores the variable (zip with the stream)" (has "dev = 0.0") runOut
                       | Ok (code, out) -> check "rank-2 stream: runs" false ($"exit {code}: {out}")
-                      | Error e -> check "rank-2 stream: runs" false e)
+                      | Error e -> check "rank-2 stream: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP rank-2 stream (compile skipped): %s" e
-                     else check "rank-2 stream: compiles" false e)
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP rank-2 stream (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     else check "rank-2 stream: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e ->
                 Blade.Effects.Decisions.drain () |> ignore
                 check "rank-2 stream: lowers" false e
@@ -3221,10 +3228,10 @@ let tsum = reduce(ts, (+))
                            | None -> false)
                           runOut
                   | Ok (code, runOut) -> check "reserved dims: runs (exit 0)" false ($"exit {code}: {runOut}")
-                  | Error e -> check "reserved dims: runs (exit 0)" false e)
+                  | Error e -> check "reserved dims: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if isSkipError e then printfn "  SKIP zarr reserved-dim e2e (compile skipped): %s" e
-                 else check "reserved dims: compiles" false e)
+                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP zarr reserved-dim e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 else check "reserved dims: compiles" false (Blade.Build.BuildFailure.text e))
         | Error e ->
             // Names the Blade-side half of the invariant: mangling happens at
             // EMISSION, so `sample.dims.time` must still resolve in source.
@@ -3259,8 +3266,8 @@ let w = z.write("%s", A)
         match lower writeSource with
         | Ok ir ->
             check "write e2e: ProviderWrites spec recorded (provider=zarr)"
-                (ir.Modules.[0].ProviderWrites |> Map.exists (fun _ s -> s.Provider = "zarr" && s.VarName = "A" && s.FilePath = outStore))
-                ($"{(Map.count ir.Modules.[0].ProviderWrites)} write specs")
+                (ir.Modules[0].ProviderWrites |> Map.exists (fun _ s -> s.Provider = "zarr" && s.VarName = "A" && s.FilePath = outStore))
+                ($"{(Map.count (ir.Modules[0].ProviderWrites))} write specs")
             let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_write_e2e"
             check "write e2e: emits flatten + filesystem writer"
                 (cppCode.Contains "create_directories" && cppCode.Contains ".zarray") ""
@@ -3289,10 +3296,10 @@ let w = z.write("%s", A)
                                ""
                        | Error _ -> ())
                   | Ok (code, runOut) -> check "write e2e: runs (exit 0)" false ($"exit {code}: {runOut}")
-                  | Error e -> check "write e2e: runs (exit 0)" false e)
+                  | Error e -> check "write e2e: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if isSkipError e then printfn "  SKIP zarr write e2e (compile skipped): %s" e
-                 else check "write e2e: compiles" false e)
+                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP zarr write e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 else check "write e2e: compiles" false (Blade.Build.BuildFailure.text e))
         | Error e -> check "write e2e: lowers" false e
      with ex -> check "write e2e" false ex.Message)
 
@@ -3307,7 +3314,7 @@ let w = z.write("%s", A)
     (let sdir = Path.GetFullPath(Path.Combine(e2eDir, "sinkstream")) // absolute: the exe runs in its own directory
      Directory.CreateDirectory sdir |> ignore
      let storeOf (tag: string) = Path.Combine(sdir, tag).Replace("\\", "/")
-     let withEnv (pins: (string * string) list) (f: unit -> 'a) : 'a =
+     let withEnv (pins: (string * (string | null)) list) (f: unit -> 'a) : 'a =
          let prior = pins |> List.map (fun (k, _) -> (k, Environment.GetEnvironmentVariable k))
          for (k, v) in pins do Environment.SetEnvironmentVariable(k, v)
          try f () finally for (k, v) in prior do Environment.SetEnvironmentVariable(k, v)
@@ -3321,12 +3328,12 @@ let w = z.write("%s", A)
              let file = Path.Combine(sdir, label + ".cpp")
              File.WriteAllText(file, cpp)
              match compileCpp file sdir with
-             | Error e when isSkipError e -> Ok (cpp, None)
-             | Error e -> Error ("compile: " + e)
+             | Error e when Blade.Build.BuildFailure.isSkip e -> Ok (cpp, None)
+             | Error e -> Error ("compile: " + Blade.Build.BuildFailure.text e)
              | Ok exe ->
                  match runExecutable exe with
                  | Ok r -> Ok (cpp, Some r)
-                 | Error e -> Error ("run: " + e)
+                 | Error e -> Error ("run: " + Blade.Build.BuildFailure.text e)
      let fresh (store: string) = (try Directory.Delete(store, true) with _ -> ())
      let bytesOf (p: string) = if File.Exists p then Some (File.ReadAllBytes p) else None
      // both arms of one program: the streamed one (BLADE_SINK_STREAM as given)
@@ -3456,7 +3463,7 @@ let w = z.write("%s", A)
     printfn "\n--- halo-chunk-cache v1: fetch counts, values and failure order, on vs off ---"
     (let hdir = Path.GetFullPath(Path.Combine(e2eDir, "halocache")) // absolute: the exe runs in its own directory
      Directory.CreateDirectory hdir |> ignore
-     let withEnv (pins: (string * string) list) (f: unit -> 'a) : 'a =
+     let withEnv (pins: (string * (string | null)) list) (f: unit -> 'a) : 'a =
          let prior = pins |> List.map (fun (k, _) -> (k, Environment.GetEnvironmentVariable k))
          for (k, v) in pins do Environment.SetEnvironmentVariable(k, v)
          try f () finally for (k, v) in prior do Environment.SetEnvironmentVariable(k, v)
@@ -3471,14 +3478,14 @@ let w = z.write("%s", A)
                  let file = Path.Combine(hdir, label + ".cpp")
                  File.WriteAllText(file, cpp)
                  match compileCpp file hdir with
-                 | Error e when isSkipError e -> Ok (cpp, None)
-                 | Error e -> Error ("compile: " + e)
+                 | Error e when Blade.Build.BuildFailure.isSkip e -> Ok (cpp, None)
+                 | Error e -> Error ("compile: " + Blade.Build.BuildFailure.text e)
                  | Ok exe ->
                      let rr = Path.Combine(hdir, label + ".record.json")
                      (try File.Delete rr with _ -> ())
                      match withEnv [ ("BLADE_RUN_RECORD", rr) ] (fun () -> runExecutable exe) with
                      | Ok (code, out) -> Ok (cpp, Some (code, out, (if File.Exists rr then File.ReadAllText rr else "")))
-                     | Error e -> Error ("run: " + e))
+                     | Error e -> Error ("run: " + Blade.Build.BuildFailure.text e))
      let strip (out: string) =
          out.Replace("\r\n", "\n").Split('\n') |> Array.filter (fun l -> not (l.Contains "completed in")) |> String.concat "\n"
      let stencil (store: string) =
@@ -3545,7 +3552,7 @@ let w = z.write("%s", A)
         // the streamed kind is DEFAULT ON since round 4 wave 7 (lane c);
         // BLADE_SIBLING_MAPS=streamed reads as on, =nostream is the old
         // default (one run loop per binding, like =0)
-        let runSib (label: string) (sib: string) (cache: string) (src: string) =
+        let runSib (label: string) (sib: string | null) (cache: string) (src: string) =
             withEnv [ ("BLADE_SIBLING_MAPS", sib) ] (fun () -> runArm label cache src)
         (match runSib "halo-cache two FIRs_on" "streamed" "1" (twoFir seg), runSib "halo-cache two FIRs_off" "streamed" "0" (twoFir seg),
                runSib "halo-cache two FIRs_unfused_on" "0" "1" (twoFir seg), runSib "halo-cache two FIRs_unfused_off" "0" "0" (twoFir seg) with
@@ -3647,7 +3654,7 @@ let w = z.write("%s", A)
         // the default build (round 4 wave 7, lane c: the streamed kind flipped
         // DEFAULT ON) fuses; =nostream is the old default and keeps one run
         // loop per binding, its decline named
-        let recUnder (v: string) =
+        let recUnder (v: string | null) =
             withEnv [ ("BLADE_SIBLING_MAPS", v) ] (fun () ->
                 Blade.Effects.Decisions.start ()
                 (match lower (twoFir seg) with Ok _ -> () | Error e -> failwithf "lowers: %s" e)
@@ -3850,7 +3857,7 @@ let w = z.write("%s", A)
          | Ok (_, Some (c, out, _)) -> check "D1 replayed mask over a short chunk: fails in the count sweep with the provider's message" (c <> 0 && out.Contains "is short") (sprintf "%d %s" c out)
          | Ok (_, None) -> printfn "  SKIP D1 short A: toolchain unavailable"
          | Error e -> check "D1 short A: builds" false e)
-        (let recs (pins: (string * string) list) (src: string) =
+        (let recs (pins: (string * (string | null)) list) (src: string) =
             withEnv pins (fun () ->
                 Blade.Effects.Decisions.start ()
                 (match lower src with Ok _ -> () | Error e -> failwithf "lowers: %s" e)
@@ -3874,7 +3881,7 @@ let w = z.write("%s", A)
         (match withEnv [ ("BLADE_PRINT", "rs,t"); ("BLADE_STREAM_GROUP_FOLD", "1") ] (fun () -> runArm "G4 stream group fold_cpp" "1" grp) with
          | Ok (cpp, _) -> check "G4: no grouped pool is built" (not (cpp.Contains "g__pool")) ""
          | Error e -> check "G4: builds" false e)
-        let groupRecs (pins: (string * string) list) (src: string) =
+        let groupRecs (pins: (string * (string | null)) list) (src: string) =
             withEnv pins (fun () ->
                 Blade.Effects.Decisions.start ()
                 (match lower src with
@@ -3946,7 +3953,7 @@ let w = z.write("%s", A)
         let zaShort2 = mkStore2 "zip_a13_short2" (wv2 "A" [| for j in 0 .. 12 -> (if j = 1 then nan else float (j + 1)) |] 4L)
         File.WriteAllBytes(zaShort2 + "/A/2", Array.zeroCreate 8)
         pmPair "PM44 a short later chunk beats an earlier NaN" zaShort2 (fun c out _ _ -> check "PM44 short beats NaN: the plain Zarr error" (c <> 0 && out.Contains "is short" && not (out.Contains "BL8015")) out)
-        (let recs (pins: (string * string) list) (src: string) =
+        (let recs (pins: (string * (string | null)) list) (src: string) =
             withEnv pins (fun () ->
                 Blade.Effects.Decisions.start ()
                 (match lower src with
@@ -4042,7 +4049,7 @@ let data = z.load_compound(sample.vars.A, sample.vars.M) |> z.read
     check "blade parse: v3 attributes carry the layout too"
         (match parseArrayMetaV3 "C" "d" """{"zarr_format":3,"node_type":"array","shape":[10],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[5]}},"fill_value":0,"codecs":[{"name":"bytes"}],"attributes":{"blade":{"spec_version":1,"layout":"packed","order":"ascending-lex","index_types":[{"kind":"sym","rank":2,"extent":4}]}}}""" with
          | Ok m -> (match m.Blade with Some l -> l.Group.Rank = 2 && l.Group.Extent = 4L | None -> false)
-         | Error e -> false) ""
+         | Error _ -> false) ""
     check "binom/packedCardinality: sym(2,4)=10, antisym(2,4)=6, sym(3,3)=10"
         (packedCardinality { Sym = SymSymmetric; Rank = 2; Extent = 4L; Levels = [] } = 10L
          && packedCardinality { Sym = SymAntisymmetric; Rank = 2; Extent = 4L; Levels = [] } = 6L
@@ -4070,10 +4077,10 @@ let data = z.load_compound(sample.vars.A, sample.vars.M) |> z.read
          (match cType with
           | Some at ->
               at.IndexTypes.Length = 1
-              && at.IndexTypes.[0].Symmetry = SymSymmetric
-              && at.IndexTypes.[0].Rank = 2
-              && (match at.IndexTypes.[0].Extent with IRLit (IRLitInt 4L) -> true | _ -> false)
-              && at.IndexTypes.[0].IxKind = IxKPlain
+              && at.IndexTypes[0].Symmetry = SymSymmetric
+              && at.IndexTypes[0].Rank = 2
+              && (match at.IndexTypes[0].Extent with IRLit (IRLitInt 4L) -> true | _ -> false)
+              && at.IndexTypes[0].IxKind = IxKPlain
           | None -> false)
          (sprintf "%A" cType))
 
@@ -4131,7 +4138,7 @@ let w = z.write("%s", C)
             match lower triSource with
             | Ok ir ->
                 check ($"packed {kind}: read spec is packed (provider=zarr)")
-                    (ir.Modules.[0].ProviderReads |> Map.exists (fun _ s ->
+                    (ir.Modules[0].ProviderReads |> Map.exists (fun _ s ->
                         s.Provider = "zarr" && s.VarType.IndexTypes |> List.exists (fun ix -> ix.Symmetry = sym && ix.Rank = 2)))
                     ""
                 let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir ($"zarr_tri_{kind}_e2e")
@@ -4213,10 +4220,10 @@ let w = z.write("%s", C)
                                    | None -> false) ""
                            with ex -> check ($"packed {kind}: written store loads") false ex.Message)
                       | Ok (code, runOut) -> check ($"packed {kind}: runs (exit 0)") false ($"exit {code}: {runOut}")
-                      | Error e -> check ($"packed {kind}: runs (exit 0)") false e)
+                      | Error e -> check ($"packed {kind}: runs (exit 0)") false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP packed %s e2e (compile skipped): %s" kind e
-                     else check ($"packed {kind}: compiles") false e)
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP packed %s e2e (compile skipped): %s" kind (Blade.Build.BuildFailure.text e)
+                     else check ($"packed {kind}: compiles") false (Blade.Build.BuildFailure.text e))
             | Error e -> check ($"packed {kind}: lowers") false e
         with ex -> check ($"packed {kind} e2e") false ex.Message
 
@@ -4239,7 +4246,7 @@ let w = z.write("%s", C)
         let mutable s = 0
         for i in 0 .. a.Length - 1 do
             for j in i + 1 .. a.Length - 1 do
-                if a.[i] > a.[j] then s <- s + 1
+                if a[i] > a[j] then s <- s + 1
         if s % 2 = 0 then 1.0 else -1.0
     let rec perms (xs: int list) =
         match xs with
@@ -4251,11 +4258,11 @@ let w = z.write("%s", C)
     // permutation with the group's sign — an enumeration written here, not
     // shared with any compiler code.
     let kernelWrites =
-        [ "sym2",     4, 2, "p0 * 10.0 + p1",  (fun (v: float list) -> v.[0] * 10.0 + v.[1]),  "Symmetric",     SymSymmetric
-          "antisym2", 4, 2, "p0 * 10.0 + p1",  (fun (v: float list) -> v.[0] * 10.0 + v.[1]),  "Antisymmetric", SymAntisymmetric
+        [ "sym2",     4, 2, "p0 * 10.0 + p1",  (fun (v: float list) -> v[0] * 10.0 + v[1]),  "Symmetric",     SymSymmetric
+          "antisym2", 4, 2, "p0 * 10.0 + p1",  (fun (v: float list) -> v[0] * 10.0 + v[1]),  "Antisymmetric", SymAntisymmetric
           // Rank 3 compounds the per-level strict shift: the retired formula
           // was wrong at every level beyond the first, not just the last.
-          "antisym3", 5, 3, "p0 * p0 * p1",    (fun (v: float list) -> v.[0] * v.[0] * v.[1]), "Antisymmetric", SymAntisymmetric ]
+          "antisym3", 5, 3, "p0 * p0 * p1",    (fun (v: float list) -> v[0] * v[0] * v[1]), "Antisymmetric", SymAntisymmetric ]
     for (label, n, rank, body, scalarF, symKw, sym) in kernelWrites do
         let strict = (sym = SymAntisymmetric)
         let avals = [ for i in 0 .. n - 1 -> float (i + 1) ]
@@ -4269,7 +4276,7 @@ let w = z.write("%s", C)
             [| for c in cells 0 rank ->
                  perms [ 0 .. rank - 1 ]
                  |> List.sumBy (fun p ->
-                     let vs = p |> List.map (fun q -> avals.[c.[q]])
+                     let vs = p |> List.map (fun q -> avals[c[q]])
                      (if strict then sign p else 1.0) * scalarF vs) |]
         let ps = [ 0 .. rank - 1 ] |> List.map (sprintf "p%d") |> String.concat ", "
         let outStore = fixStore ($"zarr_kw_{label}_out")
@@ -4325,10 +4332,10 @@ let w = z.write("%s", C)
                                    (got = oracle) (sprintf "got %A expected %A" got oracle)
                            | None -> check ($"kernel-write {label}: printed pool") false "no parseable C = [...] line")
                       | Ok (code, runOut) -> check ($"kernel-write {label}: runs (exit 0)") false ($"exit {code}: {runOut}")
-                      | Error e -> check ($"kernel-write {label}: runs (exit 0)") false e)
+                      | Error e -> check ($"kernel-write {label}: runs (exit 0)") false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP kernel-write %s e2e (compile skipped): %s" label e
-                     else check ($"kernel-write {label}: compiles") false e)
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP kernel-write %s e2e (compile skipped): %s" label (Blade.Build.BuildFailure.text e)
+                     else check ($"kernel-write {label}: compiles") false (Blade.Build.BuildFailure.text e))
             | Error e -> check ($"kernel-write {label}: lowers") false e
         with ex -> check ($"kernel-write {label} e2e") false ex.Message
 
@@ -4383,10 +4390,10 @@ let w = z.write("%s", D)
                        | Ok _ -> check "packed mixed: roundtrip" false "not floats"
                        | Error e -> check "packed mixed: roundtrip" false e)
                   | Ok (code, out) -> check "packed mixed: runs (exit 0)" false ($"exit {code}: {out}")
-                  | Error e -> check "packed mixed: runs (exit 0)" false e)
+                  | Error e -> check "packed mixed: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if isSkipError e then printfn "  SKIP packed mixed e2e (compile skipped): %s" e
-                 else check "packed mixed: compiles" false e)
+                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP packed mixed e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 else check "packed mixed: compiles" false (Blade.Build.BuildFailure.text e))
         | Error e -> check "packed mixed: lowers" false e
      with ex -> check "packed mixed e2e" false ex.Message)
 
@@ -4544,12 +4551,12 @@ let w = z.write("%s", D)
             let cppFile = Path.Combine(e2eDir, label + ".cpp")
             File.WriteAllText(cppFile, cpp)
             match compileCpp cppFile e2eDir with
-            | Error e -> Error e
+            | Error e -> Error (Blade.Build.BuildFailure.text e)
             | Ok exePath ->
                 match runExecutable exePath with
                 | Ok (0, out) -> Ok out
                 | Ok (code, out) -> Error ($"exit {code}: {out}")
-                | Error e -> Error e
+                | Error e -> Error (Blade.Build.BuildFailure.text e)
     /// Normalized stdout comparison, mirroring InterpDiff.normalize (timing
     /// lines out, CRLF -> LF, trimmed).
     let normOut (s: string) =
@@ -4652,13 +4659,13 @@ let w = z.write("%s", W)
                 File.WriteAllText(cppFile, cppCode)
                 (match compileCpp cppFile e2eDir with
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP %s e2e (compile skipped): %s" label e
-                     else check ($"{label}: write compiles") false e
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP %s e2e (compile skipped): %s" label (Blade.Build.BuildFailure.text e)
+                     else check ($"{label}: write compiles") false (Blade.Build.BuildFailure.text e)
                  | Ok exePath ->
                  match runExecutable exePath with
                  | Ok (code, out) when code <> 0 ->
                      check ($"{label}: write runs (exit 0)") false ($"exit {code}: {out}")
-                 | Error e -> check ($"{label}: write runs (exit 0)") false e
+                 | Error e -> check ($"{label}: write runs (exit 0)") false (Blade.Build.BuildFailure.text e)
                  | Ok (_, writeOut) ->
                      check ($"{label}: write runs (exit 0)") true ""
                      let written = Path.Combine(e2eDir, outStore)
@@ -4698,7 +4705,7 @@ let w = z.write("%s", W)
                          for f in Directory.GetFiles(src, "*", SearchOption.AllDirectories) do
                              let rel = Path.GetRelativePath(src, f)
                              let target = Path.Combine(dst, rel)
-                             Directory.CreateDirectory (Path.GetDirectoryName target) |> ignore
+                             Blade.Nullness.directoryOf target |> Option.iter (Directory.CreateDirectory >> ignore)
                              File.Copy(f, target, true)
                      // Compiler cwd copy (metadata + the interpreter's read)
                      // beside the exe-dir copy the binary reads: the same
@@ -4717,7 +4724,7 @@ let W = s.vars.W |> z.read
                                  outStore probeLines
                      match compiledStdout ($"{label}_read") readSrc with
                      | Error e ->
-                         if isSkipError e then printfn "  SKIP %s read e2e: %s" label e
+                         if Blade.Tests.Runner.isSkipNote e then printfn "  SKIP %s read e2e: %s" label e
                          else check ($"{label}: read compiles and runs") false e
                      | Ok readOut ->
                          check ($"{label}: read compiles and runs") true ""
@@ -4791,8 +4798,8 @@ let w = z.write("%s", C)
                 File.WriteAllText(cppFile, cpp)
                 (match compileCpp cppFile e2eDir with
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP orbit depth-1 %s e2e: %s" kindStr e
-                     else check ($"orbit depth-1 {kindStr}: compiles") false e
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP orbit depth-1 %s e2e: %s" kindStr (Blade.Build.BuildFailure.text e)
+                     else check ($"orbit depth-1 {kindStr}: compiles") false (Blade.Build.BuildFailure.text e)
                  | Ok exePath ->
                      match runExecutable exePath with
                      | Ok (0, _) ->
@@ -4807,7 +4814,7 @@ let w = z.write("%s", C)
                                    | None -> false)
                               | None -> false) ""
                      | Ok (code, out) -> check ($"orbit depth-1 {kindStr}: runs") false ($"exit {code}: {out}")
-                     | Error e -> check ($"orbit depth-1 {kindStr}: runs") false e)
+                     | Error e -> check ($"orbit depth-1 {kindStr}: runs") false (Blade.Build.BuildFailure.text e))
         with ex -> check ($"orbit depth-1 {kindStr}") false ex.Message
 
     // ---------------------------------------------------------------
@@ -4913,7 +4920,7 @@ let w = %s.write("generated_cpp_tests/orb_refuse_out", W)
          |> Seq.forall (fun b ->
              let tiles = SimplexBlocks.unrankToCoords false 4L 2 b
              let cells = SimplexBlocks.blockCellCount true 4L 1L tiles
-             if tiles.[0] = tiles.[1] then cells = 0L else cells = 1L)) ""
+             if tiles[0] = tiles[1] then cells = 0L else cells = 1L)) ""
     check "maxBlockCells bounds every block (sym + antisym, n=7 B=3 r=3)"
         (let T = 3L
          seq { 0L .. SimplexBlocks.blockCount 3 T - 1L }
@@ -4928,7 +4935,7 @@ let w = %s.write("generated_cpp_tests/orb_refuse_out", W)
              let tiles = SimplexBlocks.unrankToCoords false T 2 b
              let cells = SimplexBlocks.enumBlockCells false 5L 2L tiles |> List.ofSeq
              int64 cells.Length = SimplexBlocks.blockCellCount false 5L 2L tiles
-             && cells |> List.forall (fun c -> c.[0] <= c.[1]))) ""
+             && cells |> List.forall (fun c -> c[0] <= c[1]))) ""
     (let bijective strict n B r order =
         let map = SimplexBlocks.blocksCellMap strict n B r order
         let hits = map |> Array.filter (fun p -> p >= 0)
@@ -4951,7 +4958,7 @@ let w = %s.write("generated_cpp_tests/orb_refuse_out", W)
     // 20. Simplex-blocks: store I/O (Phase 1)
     // ---------------------------------------------------------------
     printfn "\n--- simplex-blocks: store write -> load -> pool roundtrip ---"
-    let sbLayout sym strict rank n tile order : BladeLayout =
+    let sbLayout sym _strict rank n tile order : BladeLayout =
         let T = (n + tile - 1L) / tile
         { Group = { Sym = sym; Rank = rank; Extent = n; Levels = [] }
           DenseDims = []
@@ -5090,10 +5097,10 @@ let w = z.write("%s", C)
                            | Ok _ -> check ($"sb e2e {name}: pool matches") false "not floats"
                            | Error e -> check ($"sb e2e {name}: pool matches") false e)
                       | Ok (code, out) -> check ($"sb e2e {name}: runs (exit 0)") false ($"exit {code}: {out}")
-                      | Error e -> check ($"sb e2e {name}: runs (exit 0)") false e)
+                      | Error e -> check ($"sb e2e {name}: runs (exit 0)") false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP sb e2e %s (compile skipped): %s" name e
-                     else check ($"sb e2e {name}: compiles") false e)
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP sb e2e %s (compile skipped): %s" name (Blade.Build.BuildFailure.text e)
+                     else check ($"sb e2e {name}: compiles") false (Blade.Build.BuildFailure.text e))
             | Error e -> check ($"sb e2e {name}: lowers") false e
         with ex -> check ($"sb e2e {name}") false ex.Message
     sbE2E "sym" (SymSymmetric, false) 5L 2L OrderLex
@@ -5135,7 +5142,7 @@ let w = z.write("%s", W)
             match lower src with
             | Ok ir ->
                 check ($"window {label}: spec carries Window=(2,6) and the WINDOW type (extent 4)")
-                    (ir.Modules.[0].ProviderReads |> Map.exists (fun _ s ->
+                    (ir.Modules[0].ProviderReads |> Map.exists (fun _ s ->
                         s.Window = Some (2L, 6L)
                         && (match s.VarType.IndexTypes with
                             | lead :: _ -> (match lead.Extent with IRLit (IRLitInt 4L) -> lead.Symmetry = SymSymmetric | _ -> false)
@@ -5166,10 +5173,10 @@ let w = z.write("%s", W)
                                    | None -> false) ""
                            with ex -> check ($"window {label}: out store loads") false ex.Message)
                       | Ok (code, out) -> check ($"window {label}: runs (exit 0)") false ($"exit {code}: {out}")
-                      | Error e -> check ($"window {label}: runs (exit 0)") false e)
+                      | Error e -> check ($"window {label}: runs (exit 0)") false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if isSkipError e then printfn "  SKIP window %s e2e (compile skipped): %s" label e
-                     else check ($"window {label}: compiles") false e)
+                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP window %s e2e (compile skipped): %s" label (Blade.Build.BuildFailure.text e)
+                     else check ($"window {label}: compiles") false (Blade.Build.BuildFailure.text e))
             | Error e -> check ($"window {label}: lowers") false e
         with ex -> check ($"window {label} e2e") false ex.Message)
     check "window: out-of-range bounds rejected at typecheck"
@@ -5208,6 +5215,10 @@ let bad = store.dims.A
     check "window: dense variables rejected with steering"
         ((typeErrOf "import zarr as z\nlet s = z.load(\"tests/fixtures/zarr_stores/zarr_e2e_v2\")\nlet W = z.read_window(s.vars.A, 0, 2)\n").Contains "PACKED")
         (typeErrOf "import zarr as z\nlet s = z.load(\"tests/fixtures/zarr_stores/zarr_e2e_v2\")\nlet W = z.read_window(s.vars.A, 0, 2)\n")
+    // K15 finding: a v2 _ARRAY_DIMENSIONS entry that is the JSON null names no dimension (the array's
+    // names are synthesized, as for a v3 null name); it used to end in a null dereference (BL2008).
+    let nullDimSrc = "import zarr as z\nlet s = z.load(\"tests/fixtures/zarr_stores/zarr_null_dim_v2\")\nlet a = s.vars.A\n"
+    check "a null v2 dimension name: the store loads, its dimension names synthesized" (typeErrOf nullDimSrc = "") (typeErrOf nullDimSrc)
 
     // ---------------------------------------------------------------
     // 23. MPI-distributed packed read (Phase 3a; needs mpiexec, skips
@@ -5271,14 +5282,14 @@ let w = z.write("%s", C)
                     let f = Path.Combine(e2eDir, "zarr_mpi_ref.cpp")
                     File.WriteAllText(f, cpp)
                     (match compileCpp f e2eDir with
-                     | Error e when isSkipError e -> Error e
+                     | Error e when Blade.Build.BuildFailure.isSkip e -> Error (Blade.Build.BuildFailure.text e)
                      | Error e -> Error ($"compile: {e}")
                      | Ok exe ->
                          (try Directory.Delete(outFull, true) with _ -> ())
                          (match runExecutable exe with
                           | Ok (0, out) -> Ok out
                           | Ok (code, out) -> Error ($"exit {code}: {(out.Substring(0, min 300 out.Length))}")
-                          | Error e -> Error e))
+                          | Error e -> Error (Blade.Build.BuildFailure.text e)))
             match serialOut with
             | Error e -> baselineFailed "zarr mpi differential" e
             | Ok refOut ->
@@ -5327,10 +5338,10 @@ let w = z.write("%s", C)
                                            (got = mpiPool) ""
                                    | _ -> check ($"zarr mpi -n {ranks}: gathered pool == oracle") false "read-back failed")
                               | Ok (code, out) -> check ($"zarr mpi -n {ranks}: runs (exit 0)") false ($"exit {code}: {(out.Substring(0, min 200 out.Length))}")
-                              | Error e -> check ($"zarr mpi -n {ranks}: runs (exit 0)") false e)
+                              | Error e -> check ($"zarr mpi -n {ranks}: runs (exit 0)") false (Blade.Build.BuildFailure.text e))
                      | Error e ->
-                         if isSkipError e then printfn "  SKIP zarr mpi e2e (compile skipped): %s" e
-                         else check "zarr mpi: compiles" false e)
+                         if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP zarr mpi e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                         else check "zarr mpi: compiles" false (Blade.Build.BuildFailure.text e))
         finally
             CodeGen.setMpiEmitMode false
      with ex -> check "zarr mpi differential" false ex.Message)
@@ -5413,13 +5424,13 @@ let w = z.write("%s", C)
              match compileCpp f e2eDir with
              // Preserve the skip marker so baselineFailed can tell a toolchain
              // skip from a genuine compile failure.
-             | Error e when isSkipError e -> Error e
+             | Error e when Blade.Build.BuildFailure.isSkip e -> Error (Blade.Build.BuildFailure.text e)
              | Error e -> Error ($"compile: {e}")
              | Ok exe ->
                  match runExecutable exe with
                  | Ok (0, out) -> Ok (out, cpp)
                  | Ok (code, out) -> Error ($"exit {code}: {(out.Substring(0, min 300 out.Length))}")
-                 | Error e -> Error e
+                 | Error e -> Error (Blade.Build.BuildFailure.text e)
      let differential (label: string) (mkSrc: string -> string) =
          match compileRun ($"strm_{label}_read") (mkSrc "read") with
          | Error e ->

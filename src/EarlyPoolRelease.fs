@@ -191,9 +191,9 @@ let private scheduleModule (builder: IRBuilder) (modules: IRModule list) (modul:
             require (f.Params.Length = 2 && (f.Params |> List.forall (fun p -> (plain p.Type).IsSome))) "requires two stored plain array formals"
             let ids = Set.ofList (f.Id :: declared) |> Set.union (collectVarRefsIR f.Body)
             let generic =
-                (PoolReuseTable.currentReturnDonor ()).IsSome ||
-                (PoolReuseTable.donors () |> Map.exists (fun a b -> ids.Contains a || ids.Contains b)) ||
-                (PoolReuseTable.returnDonors () |> Map.exists (fun a b -> ids.Contains a || ids.Contains b))
+                (Blade.OptimizePlans.PoolReuseTable.currentReturnDonor ()).IsSome ||
+                (Blade.OptimizePlans.PoolReuseTable.donors () |> Map.exists (fun a b -> ids.Contains a || ids.Contains b)) ||
+                (Blade.OptimizePlans.PoolReuseTable.returnDonors () |> Map.exists (fun a b -> ids.Contains a || ids.Contains b))
             let memberOwner = Blade.Optimize.MemberHoistTable.all () |> List.exists (fun p -> ids.Contains p.HostId || ids.Contains p.SetId || not (Set.intersect ids p.Kernels).IsEmpty)
             require (not generic && not memberOwner && not (ids |> Set.exists owns) &&
                      not (ids |> Set.exists (fun a -> ids |> Set.exists (fun b -> (Blade.Optimize.OrbitPullTable.tryAudit a b).IsSome)))) "another planner owns this body"

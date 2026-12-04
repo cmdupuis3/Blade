@@ -9,6 +9,7 @@ open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
 open Blade.OptimizeStorage
+open Blade.OptimizePlans
 open Blade.OptimizeHotRow
 open Blade.OptimizeSiblingFolds
 
@@ -165,12 +166,11 @@ let gatherTerminalCertificate (resolve: IRExpr -> IRCallable option) (isDeferred
 /// some module's bindings or some function body names outside the head of a
 /// call (`programValueRefs`); None (not installed: a caller that optimizes a
 /// lone module) makes every foreign callee decline, fail closed.
+/// A table of the compilation's `OptimizerPlans` (OptimizePlans.fs): None at
+/// every begin, until Lowering installs the census.
 module CallElideProgram =
-    open System.Threading
-    let private cell = new AsyncLocal<Set<IRId> option>()
-    let install (ids: Set<IRId>) = cell.Value <- Some ids
-    let reset () = cell.Value <- None
-    let valueRefs () : Set<IRId> option = match box cell.Value with null -> None | _ -> cell.Value
+    let install (ids: Set<IRId>) = updatePlans (fun p -> { p with CallElideRefs = Some ids })
+    let valueRefs () : Set<IRId> option = (plans ()).CallElideRefs
 
 let recordComputeElision (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
     Blade.Effects.Decisions.record
@@ -228,8 +228,8 @@ let private ceProducerTotal (resolve: IRExpr -> IRCallable option) (deferredW: I
 
 /// The map consumer reads `xn`'s cell once or twice.
 let private ceConsumerReadsCell (refsOf: IRId -> IRExpr -> int) (hk: IRCallable) (pos: int) (xn: string) : Result<unit, string> =
-    if (let occ = refsOf hk.Params.[pos].VarId hk.Body in occ < 1 || occ > 2) then
-        Error $"the consumer kernel reads `{xn}`'s cell {refsOf hk.Params.[pos].VarId hk.Body} times (once or twice is required: fusion binds a twice-read operand once per cell)"
+    if (let occ = refsOf (hk.Params[pos].VarId) hk.Body in occ < 1 || occ > 2) then
+        Error $"the consumer kernel reads `{xn}`'s cell {refsOf (hk.Params[pos].VarId) hk.Body} times (once or twice is required: fusion binds a twice-read operand once per cell)"
     else Ok ()
 
 /// The fold's (collapsed) map kernel reads `xn`'s cell once or twice.
@@ -303,10 +303,10 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
     // IRMono's fusion predicates resolve kernels module-locally and purity
     // program-wide, exactly as fuseElementwiseChainsModule does.
     let localCallables = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in modul.Functions do localCallables.[f.Id] <- f
+    for f in modul.Functions do localCallables[f.Id] <- f
     let resolver = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in programFuncs do resolver.[f.Id] <- f
-    for f in modul.Functions do resolver.[f.Id] <- f
+    for f in programFuncs do resolver[f.Id] <- f
+    for f in modul.Functions do resolver[f.Id] <- f
     let resolve (k: IRExpr) = resolveCallableIn funcs k
     let mayWrite = scheduleMayWriteIn programFuncs modul
     let payloadOf = intervalPayloadOf modul
@@ -318,6 +318,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
     // the census widened by the program's deferred-value classifier (gap G98
     // class audit) for the totality audits below
     let deferredW = widenDeferred modul (modul.Functions @ programFuncs) deferredIds.Contains
+    // WALKER: spine -- assignment target's root id for the assigned census; default None = "no id of this module", safe because only an IRVar root can name a let ceNotAssigned asks about
     let rec rootVar (t: IRExpr) =
         match t with
         | IRIndex (b, _, _) | IRFieldAccess (b, _) | IRTupleProj (b, _, _) -> rootVar b
@@ -345,6 +346,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
     /// An extent expression that cannot fail or write: a literal, a name (not
     /// a callable, not deferred), an extent read of a name, and wrapping
     /// integer `+ - *` / negation of those.
+    // WALKER: whitelist -- extent forms that cannot fail or write (literals, non-callable non-deferred names, extent reads, + - * and negation); default false, safe because the producer admission (and innerProducerOk) then declines
     let rec plainExtent (e: IRExpr) : bool =
         match e with
         | IRLit _ -> true
@@ -379,7 +381,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                         | IRProdSum _ -> "is a prodsum operand (v1 elides into a reduce or a pointwise map only)"
                         | IRAssign _ -> "is assigned"
                         | _ -> "")) sv
-            if found.Count = 1 && found.[0] <> "" then Some found.[0] else None
+            if found.Count = 1 && found[0] <> "" then Some (found[0]) else None
     // ---- FOLD-OF-MAP (round 4 wave 2, PM12; BLADE_FOLD_MAP_ELIDE) -----------
     // The operand MAP of a fold node: `reduce(<map>, k[, s])` or the fused
     // terminal `IRReduceCompute(<map>, k, s)`.
@@ -400,7 +402,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
             | _ -> ()) sv
         if found.Count <> 1 then None
         else
-            let h = found.[0]
+            let h = found[0]
             // every read is a DIRECT operand position (not inside a nested map
             // operand, whose own evaluation would then repeat the producer)
             let direct = h.Arrays |> List.filter (isX x) |> List.length
@@ -433,16 +435,16 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
         match admission {
                   do! require lengthsOk "the fold's map carries positional records of another length than its operands"
                   do! require (not (rest |> List.exists (fun j ->
-                                   h.ArrayTypes.[j] <> h.ArrayTypes.[keep] || h.SDimsPerArray.[j] <> h.SDimsPerArray.[keep]
-                                   || h.KernelInputRanks.[j] <> 0 || h.KernelInputRanks.[keep] <> 0
-                                   || hk.Params.[j].Type <> hk.Params.[keep].Type))) "the duplicate operand positions do not read the same cell the same way (types, peels or parameter types differ)" } with
+                                   h.ArrayTypes[j] <> h.ArrayTypes[keep] || h.SDimsPerArray[j] <> h.SDimsPerArray[keep]
+                                   || h.KernelInputRanks[j] <> 0 || h.KernelInputRanks[keep] <> 0
+                                   || hk.Params[j].Type <> hk.Params[keep].Type))) "the duplicate operand positions do not read the same cell the same way (types, peels or parameter types differ)" } with
         | Error why -> Error why
         | Ok () ->
         let keepIdx (l: 'a list) = l |> List.indexed |> List.filter (fun (i, _) -> not (drop.Contains i)) |> List.map snd
-        let kp = hk.Params.[keep]
+        let kp = hk.Params[keep]
         let body =
             rest |> List.fold (fun b j ->
-                let dv = hk.Params.[j].VarId
+                let dv = hk.Params[j].VarId
                 mapIRExpr (fun e -> match e with IRVar (id, _) when id = dv -> IRVar (kp.VarId, kp.Type) | e -> e) b) hk.Body
         let ps = keepIdx hk.Params |> List.mapi (fun i p -> { p with Index = i })
         let lam =
@@ -483,10 +485,10 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
     // P5 step 2: the names a record's cost line spells (module bindings, the
     // callables' parameters; x itself by nameOfLet), and its legality clause.
     let costNames = System.Collections.Generic.Dictionary<IRId, string>()
-    for b in modul.Bindings do costNames.[b.Id] <- b.Name
+    for b in modul.Bindings do costNames[b.Id] <- b.Name
     for KeyValue (_, f) in funcs do
         for pp in f.Params do
-            if not (costNames.ContainsKey pp.VarId) then costNames.[pp.VarId] <- pp.Name
+            if not (costNames.ContainsKey pp.VarId) then costNames[pp.VarId] <- pp.Name
     let costNameOf (id: IRId) = match costNames.TryGetValue id with | true, n -> n | _ -> $"__v{id}"
     let ceLegality =
         Blade.CostModel.legalityLine "single-consumer compute elision (snapshot: no write or provider effect from the let through its consumer; failure site: an IRTotality-total producer over plain extents; once-only effects: a write-free producer; evaluation count: one reader, each cell once; empty input: the fused fold's seed by W4-3's route rule)"
@@ -530,13 +532,16 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
         && (match Blade.IRTotality.auditApply resolve (fun _ -> None) deferredW q with Ok () -> true | Error _ -> false)
         && not (mayWrite (IRApplyCombinator q))
     // ---- one statement spine -----------------------------------------------
+    // WALKER: spine -- enters nested spines (let, if arms, match arms); default e unchanged = "no spine", safe because compute elision is optional: an unvisited \|> compute stays materialized
     let rec descend (subject: string) (root: IRExpr) (e: IRExpr) : IRExpr =
         match e with
         | IRLet _ -> processSpine subject root e
         | IRIf (c, t, f) -> IRIf (c, descend subject root t, descend subject root f)
         | IRMatch (s, cases) -> IRMatch (s, cases |> List.map (fun c -> { c with Body = descend subject root c.Body }))
         | _ -> e
+    // WALKER: spine -- one let spine's compute-to-consumer candidates; every unlisted let value, consumer or operand shape declines or keeps the statement as written, so the default is "no elision"
     and processSpine (subject: string) (root: IRExpr) (e: IRExpr) : IRExpr =
+        // WALKER: spine -- a let spine to its tail; default (lets, t) = "the tail", safe because processSpine drops only a let it proved, rewrites the tail only as that let's consumer and rebuilds the chain on it
         let rec flatten acc e =
             match e with
             | IRLet (id, v, b) -> flatten ((id, v) :: acc) b
@@ -549,13 +554,13 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
         let mutable tail = nested tail0
         let dropped = System.Collections.Generic.HashSet<int>()
         for i in 0 .. lets.Length - 1 do
-            let (xid, xv) = lets.[i]
+            let (xid, xv) = lets[i]
             match xv with
             | IRCompute (IRApplyCombinator p) when refsOf xid root > 0 && topCandidate xid ->
                 let xn = nameOfLet xid p
                 let subj = $"{subject}.{xn}"
                 // the statement after x that first reads it (index or tail)
-                let later = [ for j in i + 1 .. lets.Length - 1 -> (Some j, snd lets.[j]) ] @ [ (None, tail) ]
+                let later = [ for j in i + 1 .. lets.Length - 1 -> (Some j, snd (lets[j])) ] @ [ (None, tail) ]
                 match later |> List.tryFind (fun (_, v) -> refsOf xid v > 0) with
                 | None when topMode.Value.IsSome && (modul.ProviderWrites |> Map.exists (fun _ w -> w.SourceId = xid)) ->
                     recordComputeElision subj (Blade.Effects.Declined $"`{xn}` is the source of a provider write (the write reads its stored cells)") []
@@ -567,7 +572,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                 let total = refsOf xid root
                 let here = refsOf xid sv
                 let isTail = at.IsNone
-                let between = [ for j in i + 1 .. (match at with Some j -> j - 1 | None -> lets.Length - 1) -> lets.[j] ]
+                let between = [ for j in i + 1 .. (match at with Some j -> j - 1 | None -> lets.Length - 1) -> lets[j] ]
                 let decline (why: string) (ev: string list) = recordComputeElision subj (Blade.Effects.Declined why) ev
                 // ---- readers ---------------------------------------------------
                 match admission {
@@ -647,8 +652,8 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                 // ---- the interval: nothing may write ---------------------------
                 let interval =
                     (between |> List.map (fun (id, v) -> ("an intervening statement", Some id, payloadOf id v)))
-                    @ [ ("the consumer statement", at |> Option.map (fun j -> fst lets.[j]),
-                         (match at with Some j -> payloadOf (fst lets.[j]) sv | None -> sv)) ]
+                    @ [ ("the consumer statement", at |> Option.map (fun j -> fst (lets[j])),
+                         (match at with Some j -> payloadOf (fst (lets[j])) sv | None -> sv)) ]
                 let writer =
                     interval |> List.tryPick (fun (who, idOpt, v) ->
                         let prov = match idOpt with Some id -> intervalHasProviderEffect modul id | None -> false
@@ -696,14 +701,14 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                         let ev = [ "single consumer fold `reduce` (the whole value of its statement)" ] @ common @ gatherNotes @ [ seedNote; "the fold reads the map in place: no pool, no separate loop"; ceLegality; costLine ]
                         match admission {
                                   do! require enabled "disabled by BLADE_COMPUTE_ELIDE"
-                                  do! require (not (not gatherNotes.IsEmpty && not (gatherElideEnabled ()))) "disabled by BLADE_GATHER_ELIDE" } with
+                                  do! require (gatherNotes.IsEmpty || gatherElideEnabled ()) "disabled by BLADE_GATHER_ELIDE" } with
                         | Error why -> decline why ev
                         | Ok () ->
                             recordComputeElision subj Blade.Effects.Applied ev
                             let folded = IRReduceCompute (IRApplyCombinator p, k, seed)
                             dropped.Add i |> ignore
                             match at with
-                            | Some j -> lets.[j] <- (fst lets.[j], folded)
+                            | Some j -> lets[j] <- (fst (lets[j]), folded)
                             | None -> tail <- folded
                 | Choice2Of3 h ->
                     // ---- MAP (realized by elementwise fusion) ---------------
@@ -736,7 +741,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                         let subst (e: IRExpr) = mapIRExpr (fun n -> match n with IRVar (y, _) when y = xid -> repl | n -> n) e
                         let h' = { h with Arrays = h.Arrays |> List.map subst; Loop = subst h.Loop }
                         let stored (e: IRExpr) = match e with IRVar (id, _) when id = xid -> Some xn | _ -> Blade.CostModel.storedArrayName costNameOf e
-                        let outName = match at with Some j -> costNameOf (fst lets.[j]) | None -> "the returned value"
+                        let outName = match at with Some j -> costNameOf (fst (lets[j])) | None -> "the returned value"
                         let costLine = Blade.CostModel.mapElisionLine resolve costNameOf stored stored xn outName [] p h h'
                         let ev = [ "single consumer pointwise map (it reads the cell once, at its own coordinate)" ] @ common @ [ "realized by elementwise fusion: the producer is spliced into the consumer's nest, no pool for it"; ceLegality; costLine ]
                         if not enabled then decline "disabled by BLADE_COMPUTE_ELIDE" ev
@@ -746,7 +751,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                             dropped.Add i |> ignore
                             let v' = IRCompute (IRApplyCombinator h')
                             match at with
-                            | Some j -> lets.[j] <- (fst lets.[j], v')
+                            | Some j -> lets[j] <- (fst (lets[j]), v')
                             | None -> tail <- v'
                 | Choice3Of3 h ->
                     // ---- FOLD-OF-MAP (realized by elementwise fusion) -------
@@ -776,7 +781,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                                 do! require (not (match pk with Some pkc -> not (tilePureBody resolver Set.empty pkc.Body) | None -> true)) "the producer kernel is not repeatable"
                                 let! (h1, hk1, minted) = collapseOperand xid h hk
                                 let pos = h1.Arrays |> List.findIndex (isX xid)
-                                let occ = refsOf hk1.Params.[pos].VarId hk1.Body
+                                let occ = refsOf (hk1.Params[pos].VarId) hk1.Body
                                 do! ceFoldMapReadsCell occ xn
                                 // fusion splices left to right under one fan-in cap: v1 admits
                                 // a fold map whose ONLY computed operand is x's producer (another
@@ -835,7 +840,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                                     | IRReduceCompute (op, fk, seed) when isTarget op -> IRReduceCompute (rebuild op, fk, seed)
                                     | n -> n) sv
                             match at with
-                            | Some j -> lets.[j] <- (fst lets.[j], v')
+                            | Some j -> lets[j] <- (fst (lets[j]), v')
                             | None -> tail <- v'
             | _ -> ()
         let kept = lets |> Array.indexed |> Array.filter (fun (i, _) -> not (dropped.Contains i)) |> Array.map snd
@@ -876,6 +881,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
             topMode.Value <- Some sel
             let spine' = processSpine "top level" root spine
             topMode.Value <- None
+            // WALKER: spine -- the rebuilt top-level spine's lets; default [] = "the IRLit false sentinel tail", safe because the spine is built over that sentinel and processSpine never rewrites a tail that reads nothing
             let rec flatten (e: IRExpr) =
                 match e with
                 | IRLet (id, v, rest) -> (id, v) :: flatten rest

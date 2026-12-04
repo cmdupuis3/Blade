@@ -27,12 +27,14 @@ let blockFloatEnabled () = gateOn Blade.Knobs.blockFloat
 /// its lifetime) and the block's value is a computed map; nothing else moves.
 let floatComputedBlocksModule (modul: IRModule) : IRModule =
     if not (blockFloatEnabled ()) then modul else
+    // WALKER: spine -- splits a let chain into (lets, final value); default ([], fin) = "end of the chain", safe because floatComputedBlocksModule.spine floats only when fin is a computed map and every let holds no storage, else keeps the block
     let rec chain (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
         match e with
         | IRLet (id, v, body) -> let (ls, fin) = chain body in ((id, v) :: ls, fin)
         | fin -> ([], fin)
     let scalarLet (_, v: IRExpr) = (try holdsNoStorage (typeOf v) with _ -> false)
     let floated = ResizeArray<string>()
+    // WALKER: spine -- follows a callable body's let spine looking for let u = <block>; default other = "end of the spine", returned unchanged, safe because floatComputedBlocksModule only moves statements it matched (no float = as written)
     let rec spine (name: string) (e: IRExpr) : IRExpr =
         match e with
         | IRLet (u, (IRLet _ as blk), rest) ->
@@ -145,10 +147,10 @@ let spliceDeferredFoldChainsModule (programFuncs: IRCallable list) (modul: IRMod
     let funcs = programFuncs |> List.fold (fun m f -> if Map.containsKey f.Id m then m else Map.add f.Id f m) own
     let resolve (k: IRExpr) = resolveCallableIn funcs k
     let localCallables = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in modul.Functions do localCallables.[f.Id] <- f
+    for f in modul.Functions do localCallables[f.Id] <- f
     let resolver = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in programFuncs do resolver.[f.Id] <- f
-    for f in modul.Functions do resolver.[f.Id] <- f
+    for f in programFuncs do resolver[f.Id] <- f
+    for f in modul.Functions do resolver[f.Id] <- f
     let mayWrite = scheduleMayWriteIn programFuncs modul
     let deferredIds = IRLift.computeDeferredIds modul.Bindings
     // the totality audits' DEFERRED-VALUE predicate: the program classifier,
@@ -214,8 +216,8 @@ let spliceDeferredFoldChainsModule (programFuncs: IRCallable list) (modul: IRMod
     let rewriteFold (subject: string) (hostName: string) (hostId: IRId) (v: IRExpr) : IRExpr =
         let candidate =
             match v with
-            | ReduceOfNamed (q, _, k, init) when deferredValue.ContainsKey q -> Some (deferredValue.[q], k, init)
-            | IRReduceCompute (IRVar (q, _), (IRVar _ as k), s) when deferredValue.ContainsKey q -> Some (deferredValue.[q], k, Some s)
+            | ReduceOfNamed (q, _, k, init) when deferredValue.ContainsKey q -> Some (deferredValue[q], k, init)
+            | IRReduceCompute (IRVar (q, _), (IRVar _ as k), s) when deferredValue.ContainsKey q -> Some (deferredValue[q], k, Some s)
             // Lowering's spelling: the fused terminal over the deferred map's
             // own apply (its seed already the lowered one), named after the
             // deferred binding it came from when one matches
@@ -240,7 +242,7 @@ let spliceDeferredFoldChainsModule (programFuncs: IRCallable list) (modul: IRMod
             v
         if inner.Length > 1 then decline "more than one operand of the folded map is a deferred map (v1 splices one)" else
         let p = inner.Head
-        let (pName, pinfo) = deferredValue.[p]
+        let (pName, pinfo) = deferredValue[p]
         // q: the folded map's own deferred binding. Lowering inlines it into the
         // fold with a cloned kernel, so it is found as THE deferred binding (not
         // the host) whose map reads p as an operand -- exactly one, else decline.
@@ -254,7 +256,7 @@ let spliceDeferredFoldChainsModule (programFuncs: IRCallable list) (modul: IRMod
                 match readers with
                 | [ (q, _) ] -> Some q
                 | _ -> None
-        let qName = match qId with Some q -> fst deferredValue.[q] | None -> qName
+        let qName = match qId with Some q -> fst (deferredValue[q]) | None -> qName
         let subj = $"{subject}.{qName}"
         let decline (why: string) =
             recordComputeElision subj (Blade.Effects.Declined $"deferred chain to fold: {why}") []
@@ -306,7 +308,7 @@ let spliceDeferredFoldChainsModule (programFuncs: IRCallable list) (modul: IRMod
         | Ok () ->
         let pos = qinfo.Arrays |> List.findIndex (function IRVar (id, _) -> id = p | _ -> false)
         let qk = (tileKernelOf localCallables qinfo).Value
-        let occ = refsOf qk.Params.[pos].VarId qk.Body
+        let occ = refsOf (qk.Params[pos].VarId) qk.Body
         match admission {
                   do! lrReadAtOnePosition ((qinfo.Arrays |> List.filter (function IRVar (id, _) -> id = p | _ -> false)).Length <> 1) pName qName
                   do! lrCellReadOnceOrTwice occ pName qName
@@ -474,6 +476,7 @@ let elideJoinProducersModule (programFuncs: IRCallable list) (modul: IRModule) :
         c
     let processBody (note: string option) (region: string) (body: IRExpr) : IRExpr =
         let recordJoinProducer subject outcome (ev: string list) = recordJoinProducer subject outcome (ev @ Option.toList note)
+        // WALKER: spine -- collects the body's let spine as statements; default (stmts, tail) = "end of the spine", safe because processBody counts every reference over the whole body (countRefs, embeddedExtentExprs) and declines a join read in the tail
         let rec spine (e: IRExpr) acc =
             match e with
             | IRLet (id, v, rest) -> spine rest ((id, v) :: acc)
@@ -485,7 +488,7 @@ let elideJoinProducersModule (programFuncs: IRCallable list) (modul: IRModule) :
         let rewrites = System.Collections.Generic.Dictionary<IRId, IRExpr>()
         let extentExprs = lazy (embeddedExtentExprs body)
         for i in 0 .. stmts.Length - 1 do
-            match stmts.[i] with
+            match stmts[i] with
             | (p, IRCompute (IRApplyCombinator info)) ->
                 let outAt = match stripUnits info.OutputType with ArrayElem at -> Some at | _ -> None
                 let literalRank1 =
@@ -509,7 +512,7 @@ let elideJoinProducersModule (programFuncs: IRCallable list) (modul: IRModule) :
                 let total = countRefs p body - releaseRefs
                 let joins =
                     [ for j in i + 1 .. stmts.Length - 1 do
-                        let (jid, jv) = stmts.[j]
+                        let (jid, jv) = stmts[j]
                         let (r, legs) = joinRefs literalRank1 p jv
                         if r > 0 then yield (j, jid, r, legs) ]
                 let (tailJoinRefs, _) = joinRefs literalRank1 p tail
@@ -572,8 +575,8 @@ let elideJoinProducersModule (programFuncs: IRCallable list) (modul: IRModule) :
                     // the extents an intervening statement's TYPES carry run too
                     // (`method_for(0..bump(x))`: a mutating call in a range bound;
                     // Codex diff review of G186) -- audited like its payload
-                    match interval |> List.tryFind (fun t -> let (tid, tv) = stmts.[t] in writes (payloadOf tid tv) || (embeddedExtentExprs tv |> List.exists writes) || intervalHasProviderEffect modul tid) with
-                    | Some t -> decline $"__v{fst stmts.[t]} between the producer and the join (or the join) may write or has a provider effect (the snapshot)"
+                    match interval |> List.tryFind (fun t -> let (tid, tv) = stmts[t] in writes (payloadOf tid tv) || (embeddedExtentExprs tv |> List.exists writes) || intervalHasProviderEffect modul tid) with
+                    | Some t -> decline $"__v{fst (stmts[t])} between the producer and the join (or the join) may write or has a provider effect (the snapshot)"
                     | None ->
                     let n = literalRank1.Value
                     let elemBytes = match outAt with Some at -> (match stripUnits at.ElemType with IRTScalar (ETFloat32 | ETInt32) -> 4L | _ -> 8L) | None -> 8L
@@ -587,10 +590,11 @@ let elideJoinProducersModule (programFuncs: IRCallable list) (modul: IRModule) :
                     if not enabled then recordJoinProducer subject (Blade.Effects.Declined "disabled by BLADE_JOIN_PRODUCER") ev
                     else
                         recordJoinProducer subject Blade.Effects.Applied ev
-                        rewrites.[p] <- IRApplyCombinator info
+                        rewrites[p] <- IRApplyCombinator info
             | _ -> ()
         if rewrites.Count = 0 then body
         else
+            // WALKER: spine -- rewrites lets keyed in rewrites along the same let spine processBody's spine walked; default tail = "end of the spine", safe because every key was taken from that spine's statements, so none lies beyond the tail
             let rec rebuild (e: IRExpr) =
                 match e with
                 | IRLet (id, v, rest) ->

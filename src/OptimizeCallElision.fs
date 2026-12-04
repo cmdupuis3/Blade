@@ -107,7 +107,7 @@ let programValueRefs (modules: IRModule list) : Set<IRId> =
     let heads = System.Collections.Generic.Dictionary<IRId, int>()
     let vars = System.Collections.Generic.Dictionary<IRId, int>()
     let bump (d: System.Collections.Generic.Dictionary<IRId, int>) (id: IRId) =
-        d.[id] <- (match d.TryGetValue id with | true, n -> n + 1 | _ -> 1)
+        d[id] <- (match d.TryGetValue id with | true, n -> n + 1 | _ -> 1)
     let countOne (e: IRExpr) =
         iterIRExpr (fun n ->
             match n with
@@ -168,8 +168,8 @@ type private EcContext =
 
 /// The map consumer reads the call's cell exactly once.
 let private ecReadsCallCellOnce (refsOf: IRId -> IRExpr -> int) (hk: IRCallable) (pos: int) : Result<unit, string> =
-    if refsOf hk.Params.[pos].VarId hk.Body <> 1 then
-        Error $"the consumer kernel reads the call's cell {refsOf hk.Params.[pos].VarId hk.Body} times (exactly once is required)"
+    if refsOf (hk.Params[pos].VarId) hk.Body <> 1 then
+        Error $"the consumer kernel reads the call's cell {refsOf (hk.Params[pos].VarId) hk.Body} times (exactly once is required)"
     else Ok ()
 
 /// The callee is called, never referenced as a value.
@@ -214,7 +214,7 @@ let private ecMapTotal (resolve: IRExpr -> IRCallable option) (deferredW: IRId -
 /// A foreign callee names no callable of a third module.
 let private ecForeignNamesOwn (funcs: Map<IRId, IRCallable>) (foreignNamed: IRId option) : Result<unit, string> =
     if foreignNamed.IsSome then
-        Error $"the callee is defined in another module and its body or map kernel names another callable (`{funcs.[foreignNamed.Value].SourceName}`) of a module other than the caller's (a cross-module reference from the inlined copy is not audited in v1)"
+        Error $"the callee is defined in another module and its body or map kernel names another callable (`{funcs[foreignNamed.Value].SourceName}`) of a module other than the caller's (a cross-module reference from the inlined copy is not audited in v1)"
     else Ok ()
 
 /// A let-bound call's result `xn` is captured by no kernel or closure.
@@ -346,7 +346,7 @@ let private ecTryElideCore (ctx: EcContext) (regionKernel: bool ref) (regionPara
                 { h with Arrays = setAt h.Arrays repl
                          ArrayTypes = (match outAt with Some at -> setAt h.ArrayTypes at | None -> h.ArrayTypes)
                          Loop = loop' }
-            let callOperand = h.Arrays.[pos]
+            let callOperand = h.Arrays[pos]
             let storedBefore (e: IRExpr) = if e = callOperand then Some clPool else clStored e
             let outName = match stmtId with Some id -> nameOfId id | None -> "the returned value"
             let costLine = Blade.CostModel.mapElisionLine resolve nameOfId storedBefore clStored clPool outName clLets p' h h'
@@ -401,7 +401,7 @@ let private ecJudge (ctx: EcContext) (callerRepro: bool) (c: IRCallable) (args: 
         // applied in a scalar let) would carry its captures of the
         // callee's names into the caller unremapped (Codex review)
         do! require (not (collectVarRefsIR c.Body
-                          |> Set.exists (fun id -> id <> mapKernelId && Map.containsKey id funcs && not funcs.[id].Captures.IsEmpty))) "the callee body names a capturing callable outside its map kernel"
+                          |> Set.exists (fun id -> id <> mapKernelId && Map.containsKey id funcs && not (funcs[id].Captures.IsEmpty)))) "the callee body names a capturing callable outside its map kernel"
         do! noProblem (ecLetProblem resolve deferredW c pset lets0)
         let! pkc = ecMapKernel resolve p
         do! require (tilePlainInfo p) "the callee's map is not a plain dense map or co-iteration (structured storage, symmetry, or a non-scalar kernel)"
@@ -429,7 +429,7 @@ let private ecJudge (ctx: EcContext) (callerRepro: bool) (c: IRCallable) (args: 
                             binderIds pkc.Body
                             pkc.Captures |> List.map _.Id |> Set.ofList ]
         do! ecForeignNamesOwn funcs foreignNamed
-        do! require (not (kernelRefs |> Set.exists (fun id -> id <> pkc.Id && Map.containsKey id funcs && not funcs.[id].Captures.IsEmpty))) "the callee's map kernel names a capturing callable"
+        do! require (not (kernelRefs |> Set.exists (fun id -> id <> pkc.Id && Map.containsKey id funcs && not (funcs[id].Captures.IsEmpty)))) "the callee's map kernel names a capturing callable"
         do! require (not (pkc.Captures |> List.exists (fun cap -> not (localIds.Contains cap.Id)))) "the callee's map kernel captures a value the callee does not bind"
         do! require (not (kernelRefs |> Set.exists (fun id -> not (kAllowed.Contains id) && not (Map.containsKey id funcs)))) "the callee's map kernel reads a name it neither binds nor captures"
         // ---- the joint lowering ----------------------------------------
@@ -450,7 +450,7 @@ let private ecJudge (ctx: EcContext) (callerRepro: bool) (c: IRCallable) (args: 
                      | Some nid -> IRLet (nid, v, b)
                      | None -> n)
                 | _ -> n) e
-        let lets' = lets0 |> List.map (fun (id, v) -> (fresh.[id], substIn v))
+        let lets' = lets0 |> List.map (fun (id, v) -> (fresh[id], substIn v))
         // a capturing kernel follows the inline: a CLONE whose captures
         // name the fresh copies (or the argument itself; a literal
         // argument is substituted and captured by nobody)
@@ -469,12 +469,12 @@ let private ecJudge (ctx: EcContext) (callerRepro: bool) (c: IRCallable) (args: 
                             (addCap { cap with Id = aid; Name = $"__v{aid}"; Type = aty }, Map.add cap.Id (IRVar (aid, aty)) m)
                         | Some a -> (cs, Map.add cap.Id a m)
                         | None ->
-                            let nid = fresh.[cap.Id]
+                            let nid = fresh[cap.Id]
                             (addCap { cap with Id = nid; Name = $"__v{nid}" }, Map.add cap.Id (IRVar (nid, cap.Type)) m)) ([], Map.empty)
                 let body'' =
                     mapIRExpr (fun n ->
                         match n with
-                        | IRVar (id, _) when Map.containsKey id capSubst -> capSubst.[id]
+                        | IRVar (id, _) when Map.containsKey id capSubst -> capSubst[id]
                         | _ -> n) body'
                 Some { pkc with Id = kid; Name = $"__lambda_{kid}"; Params = ps'; Body = body''; Captures = caps }
         let p1 = match substIn (IRApplyCombinator p) with IRApplyCombinator q -> q | _ -> p
@@ -503,10 +503,10 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
     let own = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let funcs = programFuncs |> List.fold (fun m f -> if Map.containsKey f.Id m then m else Map.add f.Id f m) own
     let localCallables = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in modul.Functions do localCallables.[f.Id] <- f
+    for f in modul.Functions do localCallables[f.Id] <- f
     let resolver = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in programFuncs do resolver.[f.Id] <- f
-    for f in modul.Functions do resolver.[f.Id] <- f
+    for f in programFuncs do resolver[f.Id] <- f
+    for f in modul.Functions do resolver[f.Id] <- f
     let resolve (k: IRExpr) = resolveCallableIn funcs k
     let mayWrite = scheduleMayWriteIn programFuncs modul
     let payloadOf = intervalPayloadOf modul
@@ -516,6 +516,7 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
     // the census widened by the program's deferred-value classifier (gap G98
     // class audit) for the totality audits below
     let deferredW = widenDeferred modul (modul.Functions @ programFuncs) deferredIds.Contains
+    // WALKER: spine -- assignment target's root id for the assigned census; default None = "no id of this module", safe because only an IRVar root can name a binding the mutArg and ecResultNotAssigned checks ask about
     let rec rootVar (t: IRExpr) =
         match t with
         | IRIndex (b, _, _) | IRFieldAccess (b, _) | IRTupleProj (b, _, _) -> rootVar b
@@ -545,7 +546,7 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
     let callHeads = System.Collections.Generic.Dictionary<IRId, int>()
     let varRefs = System.Collections.Generic.Dictionary<IRId, int>()
     let bump (d: System.Collections.Generic.Dictionary<IRId, int>) (id: IRId) =
-        d.[id] <- (match d.TryGetValue id with | true, n -> n + 1 | _ -> 1)
+        d[id] <- (match d.TryGetValue id with | true, n -> n + 1 | _ -> 1)
     let countRefs (e: IRExpr) =
         iterIRExpr (fun n ->
             match n with
@@ -570,10 +571,10 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
             (g.Id = c.Id || (g.SourceName = c.SourceName && not (g.Name.StartsWith "__lambda_")))
             && (countOf varRefs g.Id > countOf callHeads g.Id || progRefs.Contains g.Id))
     let names = System.Collections.Generic.Dictionary<IRId, string>()
-    for b in modul.Bindings do names.[b.Id] <- b.Name
+    for b in modul.Bindings do names[b.Id] <- b.Name
     for KeyValue (_, f) in funcs do
         for p in f.Params do
-            if not (names.ContainsKey p.VarId) then names.[p.VarId] <- p.Name
+            if not (names.ContainsKey p.VarId) then names[p.VarId] <- p.Name
     let nameOfId (id: IRId) =
         match names.TryGetValue id with
         | true, n -> n
@@ -592,6 +593,7 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
         iterIRExpr (fun m -> match m with IRVar (id, _) when id = x -> n <- n + 1 | _ -> ()) e
         n
     /// An extent expression that cannot fail or write (compute elision's rule).
+    // WALKER: whitelist -- extent forms that cannot fail or write (literals, non-callable non-deferred names, extent reads, + - * and negation); default false, safe because ecJudge then declines the callee's map
     let rec plainExtent (e: IRExpr) : bool =
         match e with
         | IRLit _ -> true
@@ -632,6 +634,7 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
         let acc = System.Collections.Generic.HashSet<IRId>()
         iterIRExpr (fun n -> match n with IRLet (id, _, _) -> acc.Add id |> ignore | _ -> ()) e
         acc |> Set.ofSeq
+    // WALKER: spine -- a body's let spine; default ([], t) = "the tail", safe because ecJudge requires the tail to be a map (ecSpineMap) and audits every peeled let (ecLetProblem); processSpine reaches other tails through nest
     let rec unroll (e: IRExpr) =
         match e with
         | IRLet (id, v, b) -> let (ls, t) = unroll b in ((id, v) :: ls, t)
@@ -716,10 +719,10 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
         let rewrittenAt = System.Collections.Generic.HashSet<int option>()
         let mutable preTail : (IRId * IRExpr) list = []
         for i in 0 .. lets.Length - 1 do
-            let (xid, xv) = lets.[i]
+            let (xid, xv) = lets[i]
             match userCall xv with
             | Some (c, args) when isArrayTyped xv ->
-                let later = [ for j in i + 1 .. lets.Length - 1 -> (Some j, snd lets.[j]) ] @ [ (None, tail) ]
+                let later = [ for j in i + 1 .. lets.Length - 1 -> (Some j, snd (lets[j])) ] @ [ (None, tail) ]
                 match later |> List.tryFind (fun (_, v) -> refsOf xid v > 0) with
                 | Some (at, sv) ->
                     let consumerShape =
@@ -740,7 +743,7 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
                             match sv with
                             | IRReduce _ -> $"{caller}: let {xn} = {callDisp}; reduce({xn}) -> one fused fold"
                             | _ -> $"{caller}: let {xn} = {callDisp}; a pointwise map over {xn} -> one fused nest"
-                        let between = [ for j in i + 1 .. (match at with Some j -> j - 1 | None -> lets.Length - 1) -> lets.[j] ]
+                        let between = [ for j in i + 1 .. (match at with Some j -> j - 1 | None -> lets.Length - 1) -> lets[j] ]
                         let total = refsOf xid regionRoot.Value
                         let readerProblem =
                             admission {
@@ -766,7 +769,7 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
                         | Some why -> recordCallElision subj (Blade.Effects.Declined why) []
                         | None ->
                             let sv' = mapIRExpr (fun n -> match n with IRVar (y, _) when y = xid -> xv | n -> n) sv
-                            let stmtId = match at with Some j -> Some (fst lets.[j]) | None -> tailId
+                            let stmtId = match at with Some j -> Some (fst (lets[j])) | None -> tailId
                             let letEv =
                                 [ $"let-bound: `{xn}` = {callDisp} has ONE reader, this statement ({between.Length} intervening statement(s), write-free and provider-free: the arguments' snapshot holds at the reader); the let is dropped and the call jointly lowered at its reader" ]
                             match tryElideCore caller stmtId sv' (Some (xn, letEv)) with
@@ -775,8 +778,8 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
                                 rewrittenAt.Add at |> ignore
                                 match at with
                                 | Some j ->
-                                    preAt.[j] <- (match preAt.TryGetValue j with | true, ps -> ps @ pre | _ -> pre)
-                                    lets.[j] <- (fst lets.[j], v')
+                                    preAt[j] <- (match preAt.TryGetValue j with | true, ps -> ps @ pre | _ -> pre)
+                                    lets[j] <- (fst (lets[j]), v')
                                 | None ->
                                     preTail <- preTail @ pre
                                     tail <- v'
@@ -786,7 +789,7 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
         let out = ResizeArray<IRId * IRExpr>()
         for i in 0 .. lets.Length - 1 do
             if not (dropped.Contains i) then
-                let (id, v) = lets.[i]
+                let (id, v) = lets[i]
                 match preAt.TryGetValue i with
                 | true, ps -> out.AddRange ps
                 | _ -> ()
@@ -803,6 +806,7 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
                 t'
             | None -> tail
         Seq.foldBack (fun (id, v) acc -> IRLet (id, v, acc)) out tail
+    // WALKER: spine -- enters nested statement spines (a let value, if arms, match arms); default v unchanged = "no spine here", safe because call elision is optional: an unvisited call keeps its ordinary call
     and nest (caller: string) (v: IRExpr) : IRExpr =
         match v with
         | IRLet _ -> processSpine caller None v

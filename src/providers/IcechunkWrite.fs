@@ -829,15 +829,15 @@ let private planSnapshot (spec: RepoSpec) (s: SnapshotSpec) : SnapshotPlan =
                     d.ArrayLength <- uint64 len
                     d.NumChunks <- uint32 nchunks
                     d) a.Shape (gridDims a.Shape a.Chunks))
-        arrNode.DimensionNames <-
-            match a.DimNames with
-            | Some ds ->
+        match a.DimNames with
+        | Some ds ->
+            arrNode.DimensionNames <-
                 ResizeArray<generated.DimensionNameT>(
                     ds |> List.map (fun n ->
                         let d = generated.DimensionNameT()
                         d.Name <- n
                         d))
-            | None -> null
+        | None -> ()   // the constructor leaves DimensionNames null: an array without names
         arrNode.Manifests <- manifestRefs
 
         let node = generated.NodeSnapshotT()
@@ -1033,10 +1033,9 @@ let writeRepo (root: string) (spec: RepoSpec) : unit =
     let status = generated.RepoStatusT()
     status.Availability <- spec.Availability
     status.SetAt <- 1700000000000000UL
-    status.LimitedAvailabilityReason <-
-        match spec.AvailabilityReason with
-        | Some r -> r
-        | None -> null
+    match spec.AvailabilityReason with
+    | Some r -> status.LimitedAvailabilityReason <- r
+    | None -> ()   // the constructor leaves it null: no reason
 
     let repo = generated.RepoT()
     repo.SpecVersion <- spec.SpecByte

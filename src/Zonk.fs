@@ -87,7 +87,7 @@ let rec zonkType (subst: Subst) (ty: IRType) : IRType =
                 else subst.GetRankLowerBound(n)
             match autoCloseRank with
             | Some k when k > 0 ->
-                let mkId () = match subst.Fresh() with IRTInfer i -> i | _ -> 0
+                let mkId () = match (subst.Fresh() : IRType) with IRTInfer i -> i | _ -> 0
                 let elem =
                     match subst.GetLiteralDefault(n) with
                     | Some et -> IRTScalar et
@@ -492,7 +492,7 @@ let private guardIndex (a: TypedExpr) (ext: TypedExpr) (what: string) : TypedExp
                 SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
             mk (TExprBlock ([ TStmtLet tb; guardOn v ], Some v)) a.Type
         | None ->
-            failwith "internal: an impure subscript needs a guard binding, but zonk ran without a SubscriptGuardCtx (only TypeCheck.checkModule may zonk a module)"
+            Blade.Failure.internalError "zonk" "an impure subscript needs a guard binding, but zonk ran without a SubscriptGuardCtx (only TypeCheck.checkModule may zonk a module)"
 
 /// A slot the guard understands: a plain, dense, one-coordinate slot of a
 /// user-NAMED index type.
@@ -632,7 +632,7 @@ let private foldProductSubscripts (arr: TypedExpr) (idxs: TypedExpr list) : Type
                 match declared with
                 | Some n -> n
                 | None ->
-                    failwith (sprintf "internal: a per-dimension subscript reached zonk with factor %s of no static extent; the typecheck arm (dispatchAppOrIndex) should have refused it" (Blade.IRPrint.ppIndexType f))
+                    Blade.Failure.internalError "zonk" (sprintf "a per-dimension subscript reached zonk with factor %s of no static extent; the typecheck arm (dispatchAppOrIndex) should have refused it" (Blade.IRPrint.ppIndexType f))
         let foldTuple (factors: IRIndexType list) (coords: TypedExpr list) : TypedExpr =
             let span = (List.head coords).Span
             let mk k ty = mkTypedSpan k ty span

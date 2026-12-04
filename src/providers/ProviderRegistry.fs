@@ -317,7 +317,7 @@ type ProviderSpec = {
 /// written and resolve it at run time exactly as before. AsyncLocal, like the
 /// side channels below, since the test suite compiles programs in parallel.
 module SourceBase =
-    let private slot = new System.Threading.AsyncLocal<string>()
+    let private slot = new System.Threading.AsyncLocal<string | null>()
 
     /// The scoped base directory, if a compilation set one.
     let current () : string option =
@@ -329,7 +329,7 @@ module SourceBase =
     /// previous base afterwards.
     let within (dir: string option) (f: unit -> 'a) : 'a =
         let saved = slot.Value
-        slot.Value <- (match dir with Some d -> System.IO.Path.GetFullPath d | None -> null)
+        slot.Value <- Option.toObj (Option.map System.IO.Path.GetFullPath dir)
         try f () finally slot.Value <- saved
 
     /// A store path as the compile-time readers must open it: a relative path
@@ -389,8 +389,8 @@ module DimChunks =
 
     let private readers =
         System.Collections.Concurrent.ConcurrentDictionary<string, string -> Map<string, int64>>()
-    let private table = new AsyncLocal<Map<string, Map<string, int64>>>()
-    let private entries () = match box table.Value with null -> Map.empty | _ -> table.Value
+    let private table = new AsyncLocal<Map<string, Map<string, int64>> | null>()
+    let private entries () = match table.Value with null -> Map.empty | v -> v
 
     /// A provider's reader: store path -> (dimension -> chunk edge).
     let registerReader (provider: string) (f: string -> Map<string, int64>) =
@@ -424,8 +424,8 @@ module DimChunks =
 module IdeStores =
     open System.Threading
 
-    let private store = new AsyncLocal<Map<string, IRModule>>()
-    let private modules () = match box store.Value with null -> Map.empty | _ -> store.Value
+    let private store = new AsyncLocal<Map<string, IRModule> | null>()
+    let private modules () = match store.Value with null -> Map.empty | v -> v
 
     /// Fresh compilation: cleared before an IDE check runs typeCheck.
     let reset () =

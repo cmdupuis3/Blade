@@ -1,0 +1,36 @@
+// TEST: The Members Of A Returned Tuple Or Struct Are Forced At The Return
+// ============================================================================
+// K10 finding F12 (ledger G349): a callable's returned TUPLE or STRUCT is a
+// value, so a map written as one of its members is evaluated at the return,
+// once (formalism 10.2, "a tuple is a value"), in a function, a nested tuple
+// and a lambda alike. The C++ lane refused every one (BL7004, "unevaluated
+// computation used as value"), the LLVM lane the struct; the interpreter ran
+// them. The two writing maps bump the counter once per cell: n = 6.
+// ============================================================================
+let mut cnt: Array<Float64 like Idx<1>> = [0.0]
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+struct P { a: Array<Float64 like Idx<3>>, b: Float64 }
+function pair(s: Float64) = (method_for(xs) <@> lambda(x) -> { cnt(0) = cnt(0) + 1.0; x * s }, s)
+function nested(s: Float64) = ((method_for(xs) <@> lambda(x) -> x + s, s), method_for(xs) <@> lambda(x) -> x - s)
+function mk(s: Float64) -> P = P { a = method_for(xs) <@> lambda(x) -> { cnt(0) = cnt(0) + 1.0; x * s }, b = s }
+let h = lambda(s: Float64) -> (method_for(xs) <@> lambda(x) -> x * s, s)
+let t = pair(2.0)
+let r1 = reduce(t[0], (+)) + reduce(t[0], (+))
+let u = nested(1.0)
+let r2 = reduce(u[0][0], (+)) + reduce(u[1], (+))
+let p = mk(3.0)
+let r3 = reduce(p.a, (+))
+let v = h(4.0)
+let r4 = reduce(v[0], (+))
+let n = cnt(0)
+// EXPECT: cnt = [6.0]
+// EXPECT: xs = [1.0, 2.0, 3.0]
+// EXPECT: t = ([2.0, 4.0, 6.0], 2.0)
+// EXPECT: r1 = 24.0
+// EXPECT: u = (([2.0, 3.0, 4.0], 1.0), [0.0, 1.0, 2.0])
+// EXPECT: r2 = 12.0
+// EXPECT: p = P { a = [3.0, 6.0, 9.0], b = 3.0 }
+// EXPECT: r3 = 18.0
+// EXPECT: v = ([4.0, 8.0, 12.0], 4.0)
+// EXPECT: r4 = 24.0
+// EXPECT: n = 6.0

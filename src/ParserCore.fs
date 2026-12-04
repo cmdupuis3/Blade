@@ -126,12 +126,12 @@ let internal setEofFrom (tokens: Token list) =
     let meaningful : bool[] = Array.zeroCreate n
     for t in tokens do
         if t.Index >= 0 && t.Index < n then
-            ends.[t.Index] <- struct (t.EndLine, t.EndCol)
-            meaningful.[t.Index] <- (match t.Kind with TokNewline | TokSemi -> false | _ -> true)
+            ends[t.Index] <- struct (t.EndLine, t.EndCol)
+            meaningful[t.Index] <- (match t.Kind with TokNewline | TokSemi -> false | _ -> true)
     let last : int[] = Array.zeroCreate (n + 1)
-    last.[0] <- -1
+    last[0] <- -1
     for i in 0 .. n - 1 do
-        last.[i + 1] <- (if meaningful.[i] then i else last.[i])
+        last[i + 1] <- (if meaningful[i] then i else last[i])
     st.EndAt <- ends
     st.LastMeaning <- last
     let depthAt : int[] = Array.zeroCreate n
@@ -140,12 +140,12 @@ let internal setEofFrom (tokens: Token list) =
         if t.Index >= 0 && t.Index < n then
             match t.Kind with
             | TokLParen | TokLBracket | TokLBrace ->
-                depthAt.[t.Index] <- d
+                depthAt[t.Index] <- d
                 d <- d + 1
             | TokRParen | TokRBracket | TokRBrace ->
                 d <- max 0 (d - 1)
-                depthAt.[t.Index] <- d
-            | _ -> depthAt.[t.Index] <- d
+                depthAt[t.Index] <- d
+            | _ -> depthAt[t.Index] <- d
     st.DepthAt <- depthAt
     st.BodyCapDepth <- -1
     st.StmtCol <- 0
@@ -285,9 +285,9 @@ let consumedEnd (before: Token list) (after: Token list) (fallbackLine: int) (fa
             consumedEndSlow before after fallbackLine fallbackCol
         elif ai <= bi then (fallbackLine, fallbackCol)
         else
-            let j = st.LastMeaning.[ai]
+            let j = st.LastMeaning[ai]
             if j >= bi then
-                let struct (l, c) = st.EndAt.[j]
+                let struct (l, c) = st.EndAt[j]
                 (l, c)
             else (fallbackLine, fallbackCol)
 
@@ -411,10 +411,10 @@ let startsLine (t: Token) : bool =
     let st = PS.Cur
     if t.Index <= 0 || t.Index >= st.IndexCount then true
     else
-        let j = st.LastMeaning.[t.Index]
+        let j = st.LastMeaning[t.Index]
         if j < 0 then true
         else
-            let struct (endLine, _) = st.EndAt.[j]
+            let struct (endLine, _) = st.EndAt[j]
             endLine < t.Line
 
 /// May the operator token `t` continue the expression before it? Always,
@@ -426,7 +426,7 @@ let startsLine (t: Token) : bool =
 let continuationAllowed (t: Token) : bool =
     let st = PS.Cur
     if st.StmtCol <= 0 || t.Index < 0 || t.Index >= st.DepthAt.Length then true
-    elif st.DepthAt.[t.Index] <> st.StmtDepth then true
+    elif st.DepthAt[t.Index] <> st.StmtDepth then true
     elif not (startsLine t) then true
     else t.Col > st.StmtCol
 
@@ -447,7 +447,7 @@ let asStatement (tokens: Token list) (parse: unit -> ParseResult<'a>) : ParseRes
     (match tokens with
      | t :: _ when t.Index >= 0 && t.Index < st.DepthAt.Length ->
          st.StmtCol <- t.Col
-         st.StmtDepth <- st.DepthAt.[t.Index]
+         st.StmtDepth <- st.DepthAt[t.Index]
      | _ ->
          st.StmtCol <- 0
          st.StmtDepth <- -1)
@@ -482,7 +482,7 @@ let bodyCapped (tokens: Token list) : bool =
     st.BodyCapDepth >= 0
     && (match tokens with
         | t :: _ when t.Index >= 0 && t.Index < st.DepthAt.Length ->
-            st.DepthAt.[t.Index] = st.BodyCapDepth
+            st.DepthAt[t.Index] = st.BodyCapDepth
         | _ -> false)
 
 /// Parse an inline lambda body under the cap (see `bodyCapped`), restoring
@@ -492,7 +492,7 @@ let withBodyCap (tokens: Token list) (parse: unit -> ParseResult<'a>) : ParseRes
     let saved = st.BodyCapDepth
     st.BodyCapDepth <-
         (match tokens with
-         | t :: _ when t.Index >= 0 && t.Index < st.DepthAt.Length -> st.DepthAt.[t.Index]
+         | t :: _ when t.Index >= 0 && t.Index < st.DepthAt.Length -> st.DepthAt[t.Index]
          | _ -> -1)
     try parse ()
     finally st.BodyCapDepth <- saved
@@ -551,7 +551,7 @@ let inline (>>=) (result: ParseResult<'a>) ([<InlineIfLambda>] f: 'a -> Token li
 
 // Forward reference for body parser (inline or block)
 let parseBodyRef : (Token list -> ParseResult<Expr>) ref = ref (fun _ -> Error { Message = "Not initialized"; Line = 0; Col = 0; EndLine = 0; EndCol = 0; Code = "BL1999" })
-let parseBody tokens = !parseBodyRef tokens
+let parseBody tokens = parseBodyRef.Value tokens
 
 // Active Patterns for Token Classification (sorted by precedence). The
 // (mode, op) pair returned by most of these is (Elementwise | Outer, BinOp).
@@ -724,7 +724,7 @@ let sepBy parser sep (tokens: Token list) =
 let parseExprRef : (Token list -> ParseResult<Expr>) ref = 
     ref (fun _ -> Blade.Failure.internalError "parser" "parseExpr not initialized")
 
-let parseExpr tokens = !parseExprRef tokens
+let parseExpr tokens = parseExprRef.Value tokens
 
 // Simple expression parser for type arguments (stops at > and ,); multiplicative binds tighter than additive.
 

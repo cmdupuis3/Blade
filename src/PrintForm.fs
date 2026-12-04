@@ -47,7 +47,7 @@ let name (f: Form) : string =
 
 /// `test` / `display` (trimmed, any case); anything else is not a form.
 let parse (s: string) : Form option =
-    match (if isNull s then "" else s.Trim().ToLowerInvariant()) with
+    match s.Trim().ToLowerInvariant() with
     | "test" -> Some Test
     | "display" -> Some Display
     | _ -> None

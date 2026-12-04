@@ -1267,8 +1267,8 @@ let codePointCompare (a: string) (b: string) : int =
     let bb = Text.Encoding.UTF8.GetBytes b
     let n = min ba.Length bb.Length
     let mutable i = 0
-    while i < n && ba.[i] = bb.[i] do i <- i + 1
-    if i < n then compare ba.[i] bb.[i] else compare ba.Length bb.Length
+    while i < n && ba[i] = bb[i] do i <- i + 1
+    if i < n then compare (ba[i]) (bb[i]) else compare ba.Length bb.Length
 
 let rec private evalCompare (op: IRBinOp) (l: Value) (r: Value) : Value =
     match l, r with
@@ -1295,8 +1295,8 @@ let rec private evalCompare (op: IRBinOp) (l: Value) (r: Value) : Value =
             | _ ->
                 let rec lex i =
                     if i >= ls.Length then VBool (match op with IRLe | IRGe -> true | _ -> false)
-                    elif compEq ls.[i] rs.[i] then lex (i + 1)
-                    else evalCompare op ls.[i] rs.[i]
+                    elif compEq (ls[i]) (rs[i]) then lex (i + 1)
+                    else evalCompare op (ls[i]) (rs[i])
                 lex 0
     | VComplex _, _ | _, VComplex _ | VComplex64 _, _ | _, VComplex64 _ ->
         // std::complex has only == / != ; ordered comparisons never type-check.

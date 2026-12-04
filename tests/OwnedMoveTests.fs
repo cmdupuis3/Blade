@@ -19,7 +19,7 @@ open Blade
 open Blade.Lowering
 open Blade.Tests.TestHarness
 
-let private pinEnv (name: string) (value: string) =
+let private pinEnv (name: string) (value: string | null) =
     let prior = Environment.GetEnvironmentVariable(name)
     Environment.SetEnvironmentVariable(name, value)
     { new IDisposable with
@@ -31,7 +31,7 @@ let private runProc (exe: string) (timeoutMs: int) =
     psi.RedirectStandardError <- true
     psi.UseShellExecute <- false
     psi.CreateNoWindow <- true
-    use proc = Process.Start(psi)
+    use proc = Blade.Nullness.startProcess psi
     let o = Blade.Runtime.readToEndOffPool proc.StandardOutput
     let e = Blade.Runtime.readToEndOffPool proc.StandardError
     if proc.WaitForExit(timeoutMs) then Ok (proc.ExitCode, o.Result, e.Result)
@@ -88,25 +88,31 @@ let runOwnedMoveTests () : BlockResult =
         with ex ->
             ignore (Effects.Decisions.drain ())
             Error ("codegen raised: " + ex.Message)
-    let run (src: string) (memcheck: bool) (ownedMove: string) : Result<string, string> =
+    // A build the block SKIPS (K17: by the failure's TYPE, at the Build boundary; the rules the block applied by
+    // text before -- "Skipped", "sanitize", "vcvars", "memcheck"): not attempted, a missing memcheck toolchain, or
+    // the SANITIZER toolchain rejecting a memcheck build (its own output names the sanitizer). Any other compile
+    // failure of a memcheck build is a rejection of the generated code and fails.
+    let unavailableBuild (memcheck: bool) (f: Build.BuildFailure) =
+        Build.BuildFailure.isSkip f || (memcheck && (Build.BuildFailure.isSkipOrToolMissing f || Build.BuildFailure.sanitizerUnavailable f))
+    let run (src: string) (memcheck: bool) (ownedMove: string) : Result<string, bool * string> =
         use _m = pinEnv "BLADE_MEMCHECK" (if memcheck then "1" else null)
         use _o = pinEnv "BLADE_OWNED_MOVE" ownedMove
         match emit src with
-        | Error e -> Error e
+        | Error e -> Error (false, e)
         | Ok (cpp, _) ->
         let file = Path.Combine(work, $"om_run_{stemN}.cpp")
         File.WriteAllText(file, cpp)
         match Build.compileCpp file work with
-        | Error e -> Error ("compile: " + (if e.Length > 300 then e.Substring(0, 300) else e))
+        | Error f -> Error (unavailableBuild memcheck f, "compile: " + (let e = Build.BuildFailure.text f in if e.Length > 300 then e.Substring(0, 300) else e))
         | Ok exe ->
             match runProc exe 120000 with
             | Ok (0, out, err) -> Ok ((out + "\n" + err).Replace("\r\n", "\n"))
-            | Ok (code, out, err) -> Error ($"exit {code}: {out} {err}")
-            | Error e -> Error e
+            | Ok (code, out, err) -> Error (false, $"exit {code}: {out} {err}")
+            | Error e -> Error (false, e)
     let blocks (t: string) =
         let m = Text.RegularExpressions.Regex.Match(t, @"outstanding_bytes=(\d+) outstanding_blocks=(\d+)")
-        if m.Success then Some (int64 m.Groups.[2].Value) else None
-    let unavailable (e: string) = e.Contains "Skipped" || e.Contains "sanitize" || e.Contains "vcvars" || e.Contains "memcheck"
+        if m.Success then Some (int64 (m.Groups[2].Value)) else None
+    let unavailable ((skip, _): bool * string) = skip
     let records (ds: Effects.Decision list) = ds |> List.filter (fun d -> d.Rule = "owned-move")
     let outcomeText (d: Effects.Decision) =
         match d.Outcome with
@@ -116,12 +122,12 @@ let runOwnedMoveTests () : BlockResult =
     let census (name: string) (src: string) (big: string) (small: string) (want: string list) =
         let srcSmall = src.Replace(big, small)
         match run src false "" with
-        | Error e -> fail name e
+        | Error e -> fail name (snd e)
         | Ok plain when want |> List.exists (fun w -> not (plain.Contains w)) -> fail name ($"values: {plain}")
         | Ok _ ->
         match run src true "", run srcSmall true "", run src true "0", run srcSmall true "0" with
-        | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ | _, _, _, Error e when unavailable e -> skip name e
-        | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ | _, _, _, Error e -> fail name e
+        | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ | _, _, _, Error e when unavailable e -> skip name (snd e)
+        | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ | _, _, _, Error e -> fail name (snd e)
         | Ok tBig, Ok tSmall, Ok offBig, Ok offSmall ->
             if [ tBig; tSmall; offBig; offSmall ] |> List.exists (fun t -> t.Contains "ERROR: AddressSanitizer") then
                 fail name ($"ASan reported: {tBig}")
@@ -176,7 +182,7 @@ let runOwnedMoveTests () : BlockResult =
         elif not (declinedCapture && declinedAlias) then fail name (sprintf "decline reasons: %A" rs)
         else
         match run src false "" with
-        | Error e -> fail name e
+        | Error e -> fail name (snd e)
         | Ok t when t.Contains "c = 140.0" && t.Contains "d = 140.0" -> pass name (String.concat " | " rs)
         | Ok t -> fail name ($"values: {t}"))
     // ---- memfree/053: a module binding is never the moved value -------------
@@ -191,7 +197,7 @@ let runOwnedMoveTests () : BlockResult =
         if not (rs |> List.exists (fun r -> r.StartsWith "declined -- the value `r1` is a module binding")) then fail name (sprintf "records %A" rs)
         else
         match run src false "" with
-        | Error e -> fail name e
+        | Error e -> fail name (snd e)
         | Ok t when t.Contains "r1 = [2.0, 3.0, 4.0]" && t.Contains "t = [3.0, 4.0, 5.0]" -> pass name (String.concat " | " rs)
         | Ok t -> fail name ($"values: {t}"))    // ---- memfree/054: a staged value borrowing its input's extents ----------
     (let name = "memfree/054 (G92): a staged pipeline value (borrowed extents table) -- ASan clean, values"
@@ -199,9 +205,9 @@ let runOwnedMoveTests () : BlockResult =
      | None -> fail name "corpus file not found"
      | Some src ->
      match run src false "", run src true "" with
-     | Error e, _ -> fail name e
-     | _, Error e when unavailable e -> skip name e
-     | _, Error e -> fail name e
+     | Error e, _ -> fail name (snd e)
+     | _, Error e when unavailable e -> skip name (snd e)
+     | _, Error e -> fail name (snd e)
      | Ok plain, Ok asan ->
          if asan.Contains "ERROR: AddressSanitizer" then fail name ($"ASan reported: {asan}")
          elif [ plain; asan ] |> List.exists (fun t -> not (t.Contains "s = 50.0" && t.Contains "s2 = 70.0")) then fail name ($"values: {plain}")
@@ -219,9 +225,9 @@ let runOwnedMoveTests () : BlockResult =
             fail name (sprintf "records %A" rs)
         else
         match run src false "", run src true "" with
-        | Error e, _ -> fail name e
-        | _, Error e when unavailable e -> skip name e
-        | _, Error e -> fail name e
+        | Error e, _ -> fail name (snd e)
+        | _, Error e when unavailable e -> skip name (snd e)
+        | _, Error e -> fail name (snd e)
         | Ok plain, Ok asan ->
             if asan.Contains "ERROR: AddressSanitizer" then fail name ($"ASan reported: {asan}")
             elif [ plain; asan ] |> List.exists (fun t -> not (t.Contains "result = 119.0" && t.Contains "saved = [8.0, 10.0, 12.0]")) then fail name ($"values: {plain}")
@@ -239,8 +245,8 @@ let runOwnedMoveTests () : BlockResult =
         | Some src ->
         let src4 = src.Replace("type Trips = Idx<40>", "type Trips = Idx<4>")
         match run src true "", run src4 true "" with
-        | Error e, _ | _, Error e when unavailable e -> skip name e
-        | Error e, _ | _, Error e -> fail name e
+        | Error e, _ | _, Error e when unavailable e -> skip name (snd e)
+        | Error e, _ | _, Error e -> fail name (snd e)
         | Ok t40, Ok t4 ->
             if t40.Contains "ERROR: AddressSanitizer" || t4.Contains "ERROR: AddressSanitizer" then fail name ($"ASan reported: {t40} {t4}")
             elif not (t40.Contains want40 && t4.Contains want4) then fail name ($"values: {t40} | {t4}")

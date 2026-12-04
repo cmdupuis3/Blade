@@ -8,6 +8,7 @@ open Blade.IR
 open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
+open Blade.OptimizePlans
 
 // --- Kernel-invariant hoisting -----------------------------------------------
 //
@@ -108,26 +109,13 @@ type private NonEmptyPlan =
     { Checks: (int * int) list
       Unnamed: int list }
 
-/// Where a callable the hoist MINTS is located (gap G151). A runtime guard
-/// with no span of its own (an empty fold's BL8003, a key check) is located at
-/// the declaration being emitted (CodeGenState.declPanicArgs); a minted
-/// callable has no recorded span, so its guards printed no `-->` where the
-/// per-cell evaluation printed one. The REWRITTEN kernel, and a helper whose
-/// kernel the compiled lanes call per cell, are located as the kernel; a helper
-/// whose kernel is inlined, as the declaration the nest stands in.
-type HoistDeclSource =
-    | LocatedAsCallable of IRId
-    | LocatedAsBinding of IRId
-
 /// (minted callable id, where it is located), in mint order. Lowering copies
 /// each source's span to the minted callable's FINAL name after module
 /// qualification (`Lowering.copyHoistDeclSpans`, the repro-twin pattern).
+/// A table of the compilation's `OptimizerPlans` (OptimizePlans.fs).
 module HoistDeclTable =
-    open System.Threading
-    let private cell = new AsyncLocal<(IRId * HoistDeclSource) list>()
-    let private get () = match box cell.Value with null -> [] | _ -> cell.Value
-    let reset () = cell.Value <- []
-    let record (minted: IRId) (src: HoistDeclSource) = cell.Value <- (minted, src) :: get ()
+    let private get () = (plans ()).HoistDecls
+    let record (minted: IRId) (src: HoistDeclSource) = updatePlans (fun p -> { p with HoistDecls = (minted, src) :: get () })
     let all () : (IRId * HoistDeclSource) list = List.rev (get ())
 
 let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul: IRModule) : IRModule =
@@ -145,7 +133,7 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
         programFuncs |> List.fold (fun m f -> if Map.containsKey f.Id m then m else Map.add f.Id f m) own
     let facts = cseFactsOf funcs
     let callables = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for KeyValue (id, f) in funcs do callables.[id] <- f
+    for KeyValue (id, f) in funcs do callables[id] <- f
     let mayAbort (e: IRExpr) : bool = tileMayAbort callables Set.empty e
 
     // Names whose extents can be READ where an apply stands: parameters (a
@@ -232,6 +220,7 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
             | IRUnaryOp (IRMath _, _) | IRBinOp (_, IRMath2 _, _, _, _) -> w <- true
             | _ -> ()) e
         w
+    // WALKER: spine -- follows negation to the head: a product or power; default false = "head is not a product", true of every other head by definition, so admit's contraction-adjacency rule (no product-rooted hoist) holds
     let rec mulRooted (e: IRExpr) : bool =
         match e with
         | IRBinOp (_, (IRMul | IRCaret), _, _, _) -> true
@@ -276,6 +265,7 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
              | _ -> false)
         | _ -> false
     // Renders as ONE C++ expression (so it can stand in the guard's arm).
+    // WALKER: whitelist -- forms that render as one C++ expression; default false, safe because planFor then binds the value through a nullary helper lambda, the general route
     let rec inlineSafe (e: IRExpr) : bool =
         match e with
         | IRLit _ | IRVar _ -> true
@@ -307,6 +297,7 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
                 // specialization (`mean`, not `mean_HM_<id>_double`).
                 | Some f -> f.SourceName
                 | None -> $"__v{id}"
+        // WALKER: evaluator -- evidence text of a hoisted value; default ".." = "elided", display only (the invariant-hoist decision evidence), never code
         let rec go (depth: int) (e: IRExpr) : string =
             if depth > 3 then ".." else
             match e with
@@ -334,7 +325,7 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
         | _ ->
             let l = ResizeArray<IRCallable>()
             l.Add c
-            minted.[origin] <- l
+            minted[origin] <- l
     let hoistedIds = System.Collections.Generic.HashSet<IRId>()
     let decided = System.Collections.Generic.HashSet<IRId>()
     // G97: true while rewriting a NAMED function body (see `admit`)
@@ -372,6 +363,7 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
         | IRLet (id, v, body) ->
             // A hoist out of a let's VALUE goes in front of the let: the
             // straight-line shape the block spelling has.
+            // WALKER: spine -- the hoisted lets rw put in front of a let value; default (acc, v) = "first non-hoisted node", safe because only ids in hoistedIds move and any other let stays where it is
             let rec peel acc v =
                 match v with
                 | IRLet (hid, hv, rest) when hoistedIds.Contains hid -> peel ((hid, hv) :: acc) rest
@@ -388,6 +380,7 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
     // a let and a kernel per copy that nothing reads; it is left as written.
     and rwOperands (info: ApplyInfo) : ApplyInfo =
         { info with Arrays = info.Arrays |> List.map rw }
+    // WALKER: whitelist -- plans the hoist of one kernel's admitted invariant values (admit / closedOver chose them); its defaults are "no plan" (None), the run-time extent read, or the provenance kept, so an unlisted value stays in the kernel as written
     and planFor (info: ApplyInfo) : ((IRId * IRExpr) list * ApplyInfo) option =
         match info.Kernel with
         | IRVar (kid, kty) ->
@@ -472,6 +465,7 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
                             | ExprShape ([], _) -> x
                             | ExprShape (cs, rebuild) -> rebuild (cs |> List.map go)
                     go e
+                // WALKER: spine -- strict positions in evaluation order for hoist candidates; default = no descent, abortSeen set if e may abort, safe because nothing inside is hoisted and a later failing candidate stays in the kernel (G152)
                 let rec walk (e: IRExpr) =
                     if admit e then
                         if mayAbort e && abortSeen.Value then
@@ -543,14 +537,14 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
                             // (G152): a mismatch evaluates nothing here and
                             // fails at the nest, BL8011, as it did.
                             let extentOf (i: int) (d: int) =
-                                match info.ArrayTypes.[i].IndexTypes.[d].Extent with
+                                match info.ArrayTypes[i].IndexTypes[d].Extent with
                                 | IRLit (IRLitInt n) -> IRLit (IRLitInt n)
-                                | _ -> IRExtent (arrays.[i], d)
+                                | _ -> IRExtent (arrays[i], d)
                             let agree =
                                 if not coIterationGuardable then []
                                 else
                                     [ for i in 1 .. arrays.Length - 1 do
-                                        for d in 0 .. info.ArrayTypes.[0].IndexTypes.Length - 1 do
+                                        for d in 0 .. info.ArrayTypes[0].IndexTypes.Length - 1 do
                                             match extentOf 0 d, extentOf i d with
                                             | IRLit a, IRLit b when a = b -> ()
                                             | e0, ei -> yield IRBinOp (IRElementwise, IREq, ei, e0, SrcLoc.Nowhere) ]
@@ -558,7 +552,7 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
                                 agree
                                 @ (plan.Checks
                                    |> List.map (fun (i, d) ->
-                                      IRBinOp (IRElementwise, IRGt, IRExtent (arrays.[i], d), IRLit (IRLitInt 0L), SrcLoc.Nowhere)))
+                                      IRBinOp (IRElementwise, IRGt, IRExtent (arrays[i], d), IRLit (IRLitInt 0L), SrcLoc.Nowhere)))
                                 |> List.distinct
                                 |> List.reduce (fun l r -> IRBinOp (IRElementwise, IRAnd, l, r, SrcLoc.Nowhere))
                             (List.ofSeq named, arrays, Some g)
@@ -597,15 +591,22 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
                                 // module binding's id would make codegen
                                 // read that binding as a parameter
                                 // everywhere else it is captured.
+                                // The names S reads include those its TYPES'
+                                // extents read (closedOver admits a capture
+                                // read only by a range bound, G209): an
+                                // extent-only capture left out of `used` was
+                                // named undeclared in the helper (round K,
+                                // lane k10b).
                                 let needed = System.Collections.Generic.HashSet<IRId>()
-                                iterIRExpr (fun n ->
-                                    match n with
-                                    | IRVar (id, _) when captureIds.Contains id -> needed.Add id |> ignore
-                                    | IRVar (id, _) ->
-                                        (match Map.tryFind id funcs with
-                                         | Some g -> for c in g.Captures do needed.Add c.Id |> ignore
-                                         | None -> ())
-                                    | _ -> ()) s
+                                for root in s :: embeddedExtentExprs s do
+                                    iterIRExpr (fun n ->
+                                        match n with
+                                        | IRVar (id, _) when captureIds.Contains id -> needed.Add id |> ignore
+                                        | IRVar (id, _) ->
+                                            (match Map.tryFind id funcs with
+                                             | Some g -> for c in g.Captures do needed.Add c.Id |> ignore
+                                             | None -> ())
+                                        | _ -> ()) root
                                 let used = k.Captures |> List.filter (fun c -> needed.Contains c.Id)
                                 // The hoisted part of kernel `k`: it prints as `k`
                                 // (guard locations included), and its frame is
@@ -627,7 +628,7 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
                             | true, Some g -> IRIf (g, direct, (zeroOf sTy).Value), "before the nest, when the iteration space is non-empty"
                             | _ -> direct, "before the nest"
                         lets.Add((sId, value))
-                        table.[s] <- IRVar (sId, sTy)
+                        table[s] <- IRVar (sId, sTy)
                         caps.Add { Id = sId; Name = $"__v{sId}"; Type = sTy; IsMutable = false }
                         evidence.Add $"`{show k s}` does not read the element: bound once as __v{sId}, {how}"
                     // Every occurrence reads the let -- also one in a

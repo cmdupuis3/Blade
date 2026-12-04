@@ -9,6 +9,7 @@ open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
 open Blade.OptimizeStorage
+open Blade.OptimizePlans
 open Blade.OptimizeHotRow
 
 // --- Slice-write fusion: destination passing for a rank-1 row write --------
@@ -60,8 +61,8 @@ open Blade.OptimizeHotRow
 let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: IRCallable list) : IRModule =
     if not (Blade.Toolchain.envFlag Blade.Knobs.fusion true) then modul else
     let callables = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in programFuncs do callables.[f.Id] <- f
-    for f in modul.Functions do callables.[f.Id] <- f
+    for f in programFuncs do callables[f.Id] <- f
+    for f in modul.Functions do callables[f.Id] <- f
     // Callees are inlined only from THIS module: their kernels are spliced
     // by body, but a body from another module may name that module's
     // members, which this module's emission does not see under that id.
@@ -155,6 +156,7 @@ let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: 
         // `atRoot`: this node's value IS the slice (the slice itself, a let's
         // body, an inlined callee's body) -- the one position whose map may
         // carry the step-threading request; an operand never is.
+        // WALKER: evaluator -- expands a row slice to one cell expression (maps, lets, pointwise calls); default fail "the slice is not pointwise" = refusal, safe because the slice-write fusion then declines and keeps the row copy
         let rec go (env: Map<IRId, IRExpr>) (visiting: Set<IRId>) (atRoot: bool) (e: IRExpr) : IRExpr option =
             match e with
             | IRVar (id, t) ->
@@ -167,7 +169,7 @@ let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: 
                         match t with
                         | ArrayElem at when rowOfExtent ext t && outsideOk id ->
                             let atom = bind (IRIndex (e, [ kVar ], None)) at.ElemType
-                            reads.[id] <- atom
+                            reads[id] <- atom
                             Some atom
                         | ArrayElem _ when rowOfExtent ext t ->
                             fail "the slice reads an array that may alias the buffer other than as a row view"
@@ -523,7 +525,7 @@ let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: 
                 iterIRExpr (fun n -> match n with IRApp _ | IRApplyCombinator _ -> looksFusable <- true | _ -> ()) slice
                 if looksFusable then declines.Add why
                 IRLet (sId, rw enclosing scope slice, IRLet (wId, rwInner enclosing scope loop, rw enclosing (Map.add wId loop (Map.add sId slice scope)) rest))
-        | IRLet (accId, seedV, IRLet (loopId, (IRForRange (jId, jLo, jHi, IRLet (nxtId, nxtV, IRLet (asgId, IRAssign (IRVar (acc2, accT), IRVar (nxt2, _)), IRLit IRLitUnit))) as loop), rest))
+        | IRLet (accId, seedV, IRLet (loopId, (IRForRange (jId, jLo, jHi, IRLet (nxtId, nxtV, IRLet (_, IRAssign (IRVar (acc2, accT), IRVar (nxt2, _)), IRLit IRLitUnit))) as loop), rest))
                 when acc2 = accId && nxt2 = nxtId && modul.MutableArrayLets.Contains accId
                      && (foldStateCall accId jId nxtV).IsSome ->
             match foldStateInPlace scope accId accT seedV jId nxtV with
@@ -629,8 +631,8 @@ let fuseRowFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: IRC
     if not (Blade.Toolchain.envFlag Blade.Knobs.fusion true) then modul else
     let writes = scheduleMayWriteIn programFuncs modul
     let callables = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in programFuncs do callables.[f.Id] <- f
-    for f in modul.Functions do callables.[f.Id] <- f
+    for f in programFuncs do callables[f.Id] <- f
+    for f in modul.Functions do callables[f.Id] <- f
     let mentions (vid: IRId) (e: IRExpr) =
         let mutable hit = false
         iterIRExpr (fun n -> match n with IRVar (id, _) when id = vid -> hit <- true | _ -> ()) e
@@ -691,6 +693,7 @@ let fuseRowFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: IRC
             | ExprShape (children, _) -> children |> List.iter walk
         walk e
         ok
+    // WALKER: spine -- splits a let chain into (statements, final value); default ([], e) = "end of the chain", safe because tryAt matches the final value and the last statement's shape (a buffer var, a for-range) or declines
     let rec chainOf (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
         match e with
         | IRLet (id, v, b) -> let s, fin = chainOf b in (id, v) :: s, fin
@@ -719,9 +722,9 @@ let fuseRowFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: IRC
                 | IRVar (id, t) -> (match Map.tryFind id mapped with Some n -> IRVar (n, t) | None -> x)
                 | IRLet (id, v, b) -> (match Map.tryFind id mapped with Some n -> IRLet (n, v, b) | None -> x)
                 | _ -> x) body
-        let kBody = subst (Map.ofList [ kParam.VarId, IRVar (rowId, kParam.Type) ]) (freshenLets k.Body)
+        let kBody = subst (Map.ofList [ (kParam.VarId, IRVar (rowId, kParam.Type)) ]) (freshenLets k.Body)
         let fBody =
-            subst (Map.ofList [ f.Params.[0].VarId, IRVar (accId, accT); f.Params.[1].VarId, IRVar (pId, k.RetType) ])
+            subst (Map.ofList [ f.Params[0].VarId, IRVar (accId, accT); f.Params[1].VarId, IRVar (pId, k.RetType) ])
                   (freshenLets f.Body)
         IRLet (rowId, IRIndex (IRVar (bufId, bufT), [ row ], None),
             IRLet (pId, kBody,
@@ -771,6 +774,7 @@ let fuseRowFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: IRC
                     let foldKernel = resolve foldK
                     let isN (i: IRExpr) = match i with IRVar (v, _) -> v = nId | _ -> false
                     let isZero (i: IRExpr) = match i with IRLit (IRLitInt 0L) -> true | _ -> false
+                    // WALKER: whitelist -- admits a let chain ending in the unit literal; default false = "may stop early or yield a value", safe because tryAt's admission then declines the row-fold fusion
                     let rec unitTail (x: IRExpr) =
                         match x with
                         | IRLet (_, _, b) -> unitTail b
@@ -855,6 +859,7 @@ let fuseRowFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: IRC
                             iterIRExpr (fun x -> match x with IRVar (v, t) when v = nId && found.IsNone -> found <- Some (IRVar (v, t)) | _ -> ()) body
                             defaultArg found (IRVar (nId, IRTScalar ETInt64))
                         // The step body: its unit tail becomes the fold update.
+                        // WALKER: spine -- follows the step's let chain to its tail and puts the fold update before it; default = the tail itself, safe because tryAt admits only a body whose unitTail is the unit literal
                         let rec withUpdate (x: IRExpr) =
                             match x with
                             | IRLet (id, v, b) -> IRLet (id, v, withUpdate b)
@@ -909,10 +914,10 @@ let fuseRowFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: IRC
                         let preStmts =
                             if lo = 1L then
                                 let u = builder.FreshId ()
-                                pre @ [ u, foldUpdate accId accT bufId bufT k f (IRLit (IRLitInt 0L)) (IRLit IRLitUnit) ]
+                                pre @ [ (u, foldUpdate accId accT bufId bufT k f (IRLit (IRLitInt 0L)) (IRLit IRLitUnit)) ]
                             else pre
                         let block' = IRLet (bufId, (match block with IRLet (_, v, _) -> v | _ -> block),
-                                            rebuild (preStmts @ [ loopId, loop' ]) fin)
+                                            rebuild (preStmts @ [ (loopId, loop') ]) fin)
                         Some (Ok (IRLet (accId, init, IRLet (tId, block', rebuildE (IRVar (accId, accT))))))
                     | _ -> Some (Error "the per-row kernel or the fold operator is not a plain pure capture-free scalar kernel")
                 | _ when stmts |> List.exists (fun (_, s) -> match s with IRForRange _ -> true | _ -> false) ->

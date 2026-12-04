@@ -163,7 +163,7 @@ let genDomainFoldCpp (level: LoopIndexBinding) (plan: DomainPlan) (order: Domain
         (innerPost @ peels |> List.map (pad d)) @ [ pad d $"{acc} = {acc} {opStr} {bodyExpr};" ]
     // The nest from level `k` down, at depth `d`.
     let rec nest (k: int) (d: int) : string list =
-        let (var, lo, hi) = levels.[k]
+        let (var, lo, hi) = levels[k]
         let e = $"{level.IndexName}_e{k}"
         let isOuter = k = 0 && threaded
         if k = r - 1 then
@@ -230,7 +230,7 @@ let genDomainFoldCpp (level: LoopIndexBinding) (plan: DomainPlan) (order: Domain
 /// [max(0, i - 2), min(10, i + 2)]` in the struct's own field names.
 let domainPlanSummary (plan: DomainPlan) : string =
     let names = plan.Levels |> List.map _.Field |> Array.ofList
-    let v k = names.[k]
+    let v k = names[k]
     let ends isLower (b: DomainBound) =
         let s = (domainBoundCpp v isLower b).Replace("std::max<int64_t>", "max").Replace("std::min<int64_t>", "min")
         System.Text.RegularExpressions.Regex.Replace(s, @"(\d)LL\b", "$1")
@@ -496,15 +496,15 @@ let restrictPeelSites (bindings: LoopIndexBinding list) : Set<int * int> =
         if not (isReal e) then false
         elif e.ArrayRank - (e.RankComponent + 1) <> 1 then false
         elif [ for lj in 0 .. li do
-                 for e2 in arr.[lj].Elements do
+                 for e2 in arr[lj].Elements do
                    if e2.ArrayPosition = e.ArrayPosition && e2.RankComponent <= e.RankComponent then
-                     yield isTabulated arr.[lj] ] |> List.exists id then false
+                     yield isTabulated (arr[lj]) ] |> List.exists id then false
         else
             let successors =
                 [ for lj in li .. n - 1 do
-                    for e2 in arr.[lj].Elements do
+                    for e2 in arr[lj].Elements do
                       if e2.ArrayPosition = e.ArrayPosition && e2.RankComponent > e.RankComponent then
-                        yield (arr.[lj], e2) ]
+                        yield (arr[lj], e2) ]
             match successors with
             | [ (b2, e2) ] ->
                 isReal e2
@@ -514,7 +514,7 @@ let restrictPeelSites (bindings: LoopIndexBinding list) : Set<int * int> =
             | _ -> false
     seq {
         for li in 0 .. n - 1 do
-            for (_, grp) in arr.[li].Elements |> List.groupBy (fun e -> (e.ArrayName, e.RankComponent)) do
+            for (_, grp) in arr[li].Elements |> List.groupBy (fun e -> (e.ArrayName, e.RankComponent)) do
                 if grp |> List.forall (chainEligible li) then
                     for e in grp do yield (li, e.ArrayPosition)
     } |> Set.ofSeq
@@ -558,7 +558,7 @@ let genElementBindingStreamed (level: LoopIndexBinding) (elem: ElementBinding) (
         let rc = elem.RankComponent
         let strideAfter k =
             if k >= d - 1 then 1L
-            else [k + 1 .. d - 1] |> List.fold (fun acc j -> acc * litExtents.[j]) 1L
+            else [k + 1 .. d - 1] |> List.fold (fun acc j -> acc * litExtents[j]) 1L
         let pAbs = $"__p{level.Level}_a{elem.ArrayPosition}"
         let pAbsDecl =
             if rc = 0 then
@@ -574,8 +574,8 @@ let genElementBindingStreamed (level: LoopIndexBinding) (elem: ElementBinding) (
         let coordExpr =
             if d = 1 then pAbs
             elif rc = 0 then $"{pAbs} / {strideAfter 0}UL"
-            elif rc = d - 1 then sprintf "%s %% %dUL" pAbs litExtents.[rc]
-            else sprintf "(%s / %dUL) %% %dUL" pAbs (strideAfter rc) litExtents.[rc]
+            elif rc = d - 1 then sprintf "%s %% %dUL" pAbs (litExtents[rc])
+            else sprintf "(%s / %dUL) %% %dUL" pAbs (strideAfter rc) (litExtents[rc])
         let coordDecl = $"size_t {coordName} = {coordExpr};"
         let resultRank = elem.ArrayRank - (rc + 1)
         let sites' = accSites @ [coordName]
@@ -1200,8 +1200,8 @@ let compactFlatWritePlan (codeGen: LoopNestCodeGen) (outRowName: string)
         | _ -> None
     | _ -> None
 
-/// Generate complete loop nest as C++ code
-/// Tracks peeled names across levels and generates element bindings for all arrays at each level
+// Generate complete loop nest as C++ code
+// Tracks peeled names across levels and generates element bindings for all arrays at each level
 
 // permutations / permSign moved to ReynoldsCore.fs (shared term-plan core).
 
@@ -1225,6 +1225,7 @@ let compactFlatWritePlan (codeGen: LoopNestCodeGen) (outRowName: string)
 
 /// Flatten nested applications of the same commutative+associative op into a list of operands.
 /// E.g. (a * b) * c -> [a; b; c]
+// WALKER: spine -- flattens a chain of ONE commutative-associative op at one mode into operands; default [expr] = "an operand, not this op", safe because each operand is rendered whole by the caller
 let rec flattenAssocOp (mode: IRBinOpMode) (op: IRBinOp) (expr: IRExpr) : IRExpr list =
     match expr with
     | IRBinOp (m, o, l, r, _) when o = op && m = mode ->
@@ -1333,7 +1334,7 @@ let canonicalKey (nameMap: Map<int, string>) (expr: IRExpr) : IRExpr =
             | [] -> k
             | _ -> rebuild (List.map2 norm oKids kKids)
         match k' with
-        | IRBinOp (IRElementwise as mode, op, l, r, _) when (op = IRAdd || op = IRMul) && chainExact orig ->
+        | IRBinOp (IRElementwise as mode, op, _, _, _) when (op = IRAdd || op = IRMul) && chainExact orig ->
             flattenAssocOp mode op k' |> sortOperands |> rebuildChain mode op
         | IRBinOp (IRElementwise as mode, op, l, r, _)
             when (op = IRAdd || op = IREq || op = IRNeq || (op = IRMul && not (complexOperand orig))) ->
@@ -1386,6 +1387,7 @@ let canonicalKey (nameMap: Map<int, string>) (expr: IRExpr) : IRExpr =
 /// see `inferArrayLitType`'s `rowTypedElemArr` branch -- and does not flatten
 /// to a fixed cell count here), and for a ragged nest (rows of differing
 /// width, whose leaves would not tile the destination row).
+// WALKER: whitelist -- the scalar leaves of a rectangular array literal; default = type test: array / tuple / unit leaf -> None ("not a scalar cell"), safe because the row-write emitter then keeps the generic copy path; a scalar leaf is one cell
 let rec arrayLitScalarLeaves (e: IRExpr) : IRExpr list option =
     match e with
     | IRArrayLit (es, _) when not es.IsEmpty ->
@@ -1452,7 +1454,7 @@ let genKernelExprWithReynolds
         // C++ name of the parameter it is permuted to (layered over nameMap).
         let permNameMap (perm: int list) =
             kernelParams |> List.mapi (fun i p ->
-                (p.VarId, paramCppNames.[perm.[i]]))
+                (p.VarId, paramCppNames[perm[i]]))
             |> List.fold (fun acc (vid, name) -> Map.add vid name acc) nameMap
         // Enumerate + dedup the permutation terms (canonical key normalizes
         // commutative ops). The plan is rendering-independent, so a future IR
@@ -1638,6 +1640,7 @@ let internal certifyRank1WindowReads (cg: LoopNestCodeGen) (kind: string)
             sameParam && Blade.IRAccess.denseHaloTagOf w = (b.Elements |> List.tryHead |> Option.bind (_.SlotTag))
             && (Blade.IRAccess.denseHaloTagOf w).IsSome
         | _ -> false
+    // WALKER: whitelist -- certifies a streamed segment's kernel body (literals, scalar vars / params, elementwise ops, if, let, certified halo reads, capture-free scalar callees); default false = "uncertified", safe because the caller then refuses the segment form
     let rec body (ids: Set<IRId>) (paramNames: Set<string>) (visiting: Set<IRId>) e =
         let go = body ids paramNames visiting
         match e with
@@ -1698,6 +1701,11 @@ type internal Rank2BandPeels = private {
     Callees: (IRExpr * IRCallable) list
 }
 
+/// The certificate's early exit (K17): a failed check of tryCertifyRank2BandPeels,
+/// with its decline text. Control flow, never a failure: the function answers it
+/// as its Error.
+exception private Rank2BandDecline of string
+
 /// Nonadmission is an ordinary I1 fallback, never a new language refusal.
 /// Metadata is loaded for this compile-time check, not pinned as an immutable
 /// source version. The ordinary provider still loads/validates in its own path.
@@ -1705,8 +1713,9 @@ let internal tryCertifyRank2BandPeels (info: ApplyInfo) (cg: LoopNestCodeGen)
                                     (sources: (IRId * string * ProviderReadSpec * string) list)
                                     (runs: int64 list) (names: Map<int, string>)
                                     : Result<Rank2BandPeels, string> =
+    let decline why = raise (Rank2BandDecline why)
     try
-        let require condition why = if not condition then invalidOp why
+        let require condition why = if not condition then decline why
         let f64 = IRTScalar ETFloat64
         let literal = function IRLit (IRLitInt n) when n > 0L -> Some n | _ -> None
         let plain (ix: IRIndexType) =
@@ -1738,14 +1747,14 @@ let internal tryCertifyRank2BandPeels (info: ApplyInfo) (cg: LoopNestCodeGen)
                      && loop.Identities = info.Identities && loop.SDimsPerArray = [2; 2]
                      && loop.TotalSDims = 4 && loop.SharedIndexTypes = info.SharedIndexTypes)
                     "method_for payload differs from the zip"
-        | _ -> invalidOp "requires direct method_for zip provenance"
+        | _ -> decline "requires direct method_for zip provenance"
         let output =
             match cg.OutputType with
             | ArrayElem at when dense at && at.Identity.IsNone
                                 && at.IndexTypes = info.SharedIndexTypes -> at
-            | _ -> invalidOp "requires the exact plain shared output axes"
-        let n = (literal output.IndexTypes.[0].Extent).Value
-        let m = (literal output.IndexTypes.[1].Extent).Value
+            | _ -> decline "requires the exact plain shared output axes"
+        let n = (literal (output.IndexTypes[0].Extent)).Value
+        let m = (literal (output.IndexTypes[1].Extent)).Value
         // Conservative for supported 32/64-bit targets: bounds provider int
         // narrowing, all padded chunk strides/bytes, size_t and ptrdiff_t,
         // window/output cells and the retained owned output row skeleton.
@@ -1769,7 +1778,7 @@ let internal tryCertifyRank2BandPeels (info: ApplyInfo) (cg: LoopNestCodeGen)
             let store = Blade.ZarrProvider.load spec.FilePath
             let meta =
                 Blade.ZarrProvider.tryFindArray store spec.VarName
-                |> Option.defaultWith (fun () -> invalidOp "source metadata is absent")
+                |> Option.defaultWith (fun () -> decline "source metadata is absent")
             require (store.Version = 2 && meta.Version = 2 && meta.Blade.IsNone
                      && meta.Codec = Blade.ZarrProvider.CodecIdentity
                      && meta.Dtype.Code = "f8" && meta.Dtype.ByteSize = 8
@@ -1791,26 +1800,26 @@ let internal tryCertifyRank2BandPeels (info: ApplyInfo) (cg: LoopNestCodeGen)
                      && lo % k = 0L && bigint hi = min (bigint n) (bigint lo + bigint k))
                     "run descriptor differs from the physical chunk grid"
         let sourceForPosition pos =
-            match info.Arrays.[pos] with
+            match info.Arrays[pos] with
             | IRVar (id, ty) ->
                 let (_, vn, spec, win) =
                     sources |> List.tryFind (fun (sid, _, _, _) -> sid = id)
-                    |> Option.defaultWith (fun () -> invalidOp "operand has no streamed source evidence")
-                require (ty = mkArrayLike spec.VarType && info.ArrayTypes.[pos] = spec.VarType
-                         && cg.InputArrayNames.[pos] = vn
-                         && info.Identities.[pos] = AIDVariable vn)
+                    |> Option.defaultWith (fun () -> decline "operand has no streamed source evidence")
+                require (ty = mkArrayLike spec.VarType && info.ArrayTypes[pos] = spec.VarType
+                         && cg.InputArrayNames[pos] = vn
+                         && info.Identities[pos] = AIDVariable vn)
                         "operand identity/type/name differs"
                 vn, win
-            | _ -> invalidOp "requires direct streamed operands"
+            | _ -> decline "requires direct streamed operands"
         let operands = [sourceForPosition 0; sourceForPosition 1]
         require ((operands |> List.map fst |> List.distinct) = (sources |> List.map (fun (_, vn, _, _) -> vn)))
                 "ordered/deduplicated sources differ"
         let outer, inner =
             match cg.Bindings with
             | [a; b] -> a, b
-            | _ -> invalidOp "requires exactly two final levels"
+            | _ -> decline "requires exactly two final levels"
         for level, binding in List.indexed cg.Bindings do
-            require (binding.Level = level && binding.Extent = output.IndexTypes.[level].Extent
+            require (binding.Level = level && binding.Extent = output.IndexTypes[level].Extent
                      && binding.ExtentArrayRef = cg.InputArrayNames.Head && binding.ExtentDimRef = level
                      && binding.BoundDependencies.IsEmpty && binding.StrictOffset = 0
                      && binding.FusedRank.IsNone && not binding.IsParallel && binding.State = SCNeither
@@ -1822,14 +1831,14 @@ let internal tryCertifyRank2BandPeels (info: ApplyInfo) (cg: LoopNestCodeGen)
         let mutable peels = []
         let mutable finalParams = Map.empty
         for pos in 0..1 do
-            let p = cg.KernelParams.[pos]
-            let vn, win = operands.[pos]
+            let p = cg.KernelParams[pos]
+            let vn, win = operands[pos]
             require (p.Type = f64 && p.Index = pos
                      && (cg.KernelParams |> List.filter (fun q -> q.VarId = p.VarId)).Length = 1
                      && not (sources |> List.exists (fun (id, _, _, _) -> id = p.VarId)))
                     "ambiguous/non-Float64 scalar parameter"
             let site level (binding: LoopIndexBinding) =
-                let e = binding.Elements.[pos]
+                let e = binding.Elements[pos]
                 require (e.ArrayPosition = pos && e.ArrayName = vn && e.ParamName = p.Name
                          && e.ParamVarId = p.VarId && e.ArrayRank = 2 && e.ArrayElemType = f64
                          && e.RankComponent = level && e.DimIndex = level
@@ -1852,6 +1861,7 @@ let internal tryCertifyRank2BandPeels (info: ApplyInfo) (cg: LoopNestCodeGen)
             && (f.Params |> List.map (_.Name) |> List.distinct).Length = f.Params.Length
             && (f.Params |> List.mapi (fun i p -> p.Index = i) |> List.forall id)
         let mutable callees = []
+        // WALKER: whitelist -- certifies a Float64 zip kernel body (float literals, params, locals, + - * /, negation, let, flagged Float64 callees); default false = "uncertified", safe because require then refuses the form
         let rec body (kparams: IRParam list) (locals: Set<IRId>) (visiting: Set<IRId>) e =
             let go = body kparams locals visiting
             match e with
@@ -1892,7 +1902,7 @@ let internal tryCertifyRank2BandPeels (info: ApplyInfo) (cg: LoopNestCodeGen)
                      && referenceMatches && obj.ReferenceEquals(rk.Callable.Body, cg.KernelExpr))
                     "kernel metadata/body differs from the final scalar renderer"
             callees <- (info.Kernel, rk.Callable) :: callees
-        | None -> invalidOp "unresolved kernel"
+        | None -> decline "unresolved kernel"
         Ok {
             FinalCodeGen = cg
             OuterNames = names
@@ -1903,7 +1913,9 @@ let internal tryCertifyRank2BandPeels (info: ApplyInfo) (cg: LoopNestCodeGen)
             FinalParams = finalParams
             Callees = callees
         }
-    with ex -> Error ex.Message
+    with
+    | Rank2BandDecline why -> Error why
+    | ex when not (Blade.Failure.mustSurface ex) -> Error ex.Message
 
 /// Checked owner contract: only the same ordered source windows/capacity can
 /// consume this certificate after its renderer succeeded.
@@ -2317,6 +2329,7 @@ let private nestRowWriteLines (codeGen: LoopNestCodeGen) (nameMap: Map<int, stri
             // non-unit value becomes a scoped local named __v<id> --
             // renderLetExpr's convention, so the leaves' IRVar references
             // resolve -- and unit values keep their statement form.
+            // WALKER: spine -- renders the let prefix of a literal-row kernel body as scoped locals; default (nm, acc) = "end of the prefix", safe because literalTailOf proved the tail is the array literal whose leaves are stored next
             let rec renderLetPrefix nm acc e =
                 match e with
                 | IRLet (lid, v, b) ->
@@ -2494,7 +2507,7 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
                   || not codeGen.MpiSlab
                   || p.Bindings.Length <> codeGen.Bindings.Length
                   || not (List.forall2 (fun a b -> obj.ReferenceEquals(a, b)) p.Bindings codeGen.Bindings) ->
-        invalidOp "rank-one window certificate belongs to a different kernel"
+        Blade.Failure.internalError "C++ generator (streamed window)" "rank-one window certificate belongs to a different kernel"
     | _ -> ()
     let ind n = String.replicate n "    "
     let mutable lines = []
@@ -2739,7 +2752,7 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
             let txt = genNestPragma (List.skip pl codeGen.Bindings) ""
             // The macro spelling (blade_portability.hpp): BLADE_OMP_PARALLEL_FOR_COLLAPSE(d).
             let m = System.Text.RegularExpressions.Regex.Match(txt, @"_COLLAPSE\((\d+)\)")
-            if m.Success then pl + int m.Groups.[1].Value - 1 else pl
+            if m.Success then pl + int (m.Groups[1].Value) - 1 else pl
     let (lines2, compactFlat, hotRow, cellStep, cellBlock, compactRow) =
         planNestRowEpilogues codeGen streamed outRowDecl outRowName ompLastLevel pragmaLevel ind depth lines
     lines <- lines2
@@ -2867,7 +2880,7 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
 
     match bandPeels with
     | Some p when paramFinalNames <> p.FinalParams ->
-        invalidOp "rank-two band certificate did not consume every final scalar peel"
+        Blade.Failure.internalError "C++ generator (streamed band)" "rank-two band certificate did not consume every final scalar peel"
     | _ -> ()
     // Build name map for kernel body from final peeled names
     // Start from outer scope, then overlay kernel params (kernel params take priority)
@@ -3475,7 +3488,7 @@ let internal flatElementwisePlanOf
                     | SymNone -> string g.GExtent
                     | SymSymmetric -> $"sym<{g.GRank},{g.GExtent}>"
                     | SymAntisymmetric -> $"antisym<{g.GRank},{g.GExtent}>"
-                    | s -> sprintf "%A" s)
+                    | s -> Blade.StableKey.text s)
                 |> String.concat " x "
             let outPool = poolOf codeGen.OutputName
             let head =
@@ -3665,7 +3678,7 @@ let internal siblingFusedLoop (g: Blade.Optimize.SiblingMapGroup) (members: SibS
                 @ [ ind indent + "}" ]))
         |> fun ls -> ignore b0; ls
     | Blade.Optimize.SiblingMapKind.SibHaloStream _ ->
-        invalidOp "sibling-maps: a streamed halo group is realized at the segment run loop, not the nest slot"
+        Blade.Failure.internalError "C++ generator (sibling maps)" "a streamed halo group is realized at the segment run loop, not the nest slot"
 
 /// The hook at genApplyCombinator's loop slot.
 type internal SiblingLoopDecision =
@@ -3729,9 +3742,9 @@ let internal siblingArmBegin (id: IRId) (name: string) (preflight: Blade.Optimiz
                     Blade.Optimize.recordSiblingMaps (siblingSubject g)
                         (Blade.Effects.Declined $"C++ lane: preflight -- {why}; every member keeps its own loop") []
                     false
-            cell.[g.GroupId] <- { Group = g; Committed = ok; Stash = []; SegStash = []; Completed = false }
+            cell[g.GroupId] <- { Group = g; Committed = ok; Stash = []; SegStash = []; Completed = false }
         match cell.TryGetValue g.GroupId with
-        | true, st when st.Committed && not st.Completed -> (siblingPendingCell ()).[name] <- (g.GroupId, j)
+        | true, st when st.Committed && not st.Completed -> (siblingPendingCell ())[name] <- (g.GroupId, j)
         | _ -> ()
 
 /// The arms' exit: clears the pending mark; after the LAST member, a group
@@ -4016,7 +4029,7 @@ let tryGenRowFoldJamNest
         let guard =
             match needsEmptyGuard, head with
             | false, _ -> []
-            | _, Choice1Of2 (_, at) when (match at.IndexTypes.[1].Extent with IRLit (IRLitInt n) -> n > 0L | _ -> false) -> []
+            | _, Choice1Of2 (_, at) when (match at.IndexTypes[1].Extent with IRLit (IRLitInt n) -> n > 0L | _ -> false) -> []
             | _ ->
                 // The IIFE's empty-row panic, raised where it would have been:
                 // at the first row, before any row is folded.
@@ -4637,7 +4650,7 @@ let internal readCppRuntimeHeader (filename: string) : string =
                  item with <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>."
                 path filename filename)))
         let text = System.IO.File.ReadAllText path
-        cppRuntimeHeaderCache.[filename] <- text
+        cppRuntimeHeaderCache[filename] <- text
         text
 
 /// The C++ runtime header set. SINGLE SOURCE OF TRUTH: a header newly
@@ -4888,6 +4901,7 @@ type LiteralLeaf =
     | LeafInt of int64
 
 /// Extract the scalar leaves of an array literal, in row-major order.
+// WALKER: whitelist -- the scalar literal leaves of an array literal, row-major; default [] = "not a literal leaf", safe because every caller compares the count with the expected cell count and takes the per-element exprToCpp path or refuses (ragged, DepIdx)
 let rec extractLiteralValues (expr: IRExpr) : LiteralLeaf list =
     match expr with
     | IRLit (IRLitFloat f) -> [LeafFloat f]
@@ -4921,6 +4935,7 @@ let renderLiteralLeaf (elemType: string) (leaf: LiteralLeaf) : string =
     | LeafInt n -> string n
 
 /// Compute dimensions of an array literal
+// WALKER: spine -- follows the first element of each bracket level; default [] = "no further bracket level", safe because the rectangular literal path fills the missing inner extents from the type or refuses loudly
 let rec computeArrayDims (expr: IRExpr) : int list =
     match expr with
     | IRArrayLit (elements, _) ->
@@ -4978,6 +4993,7 @@ let computeRaggedRowLengths (elements: IRExpr list) : int list =
 /// `deepUnroll`, including the nested-value hoist: the escape analysis must see
 /// EXACTLY the statement list codegen will emit, or an allocation could land in a
 /// frame whose escape set was computed from a different shape.
+// WALKER: spine -- verbatim mirror of genFuncBodyWith's deepUnroll over the IRLet chain; default ([], expr) = "end of the chain", safe because the escape analysis must see exactly the statement list codegen emits, and it does
 let rec deepUnrollBody (expr: IRExpr) : (IRId * IRExpr) list * IRExpr =
     match expr with
     | IRLet (id, value, body) ->
@@ -5504,14 +5520,14 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
     let rec walk (home: int) (loops: IRId list) (e: IRExpr) =
         match e with
         | IRVar (id, _) ->
-            refCount.[(home, id)] <- (match refCount.TryGetValue((home, id)) with | true, n -> n + 1 | _ -> 1)
-            refHomes.[id] <- (match refHomes.TryGetValue id with | true, s -> Set.add home s | _ -> Set.singleton home)
+            refCount[(home, id)] <- (match refCount.TryGetValue((home, id)) with | true, n -> n + 1 | _ -> 1)
+            refHomes[id] <- (match refHomes.TryGetValue id with | true, s -> Set.add home s | _ -> Set.singleton home)
         | IRForRange (vid, lo, hi, body) ->
             walk home loops lo; walk home loops hi; walk home (vid :: loops) body
         | IRLet (id, v, body) ->
             if not (lets.ContainsKey((home, id))) then
-                lets.[(home, id)] <- (v, loops)
-                letBodies.[(home, id)] <- body
+                lets[(home, id)] <- (v, loops)
+                letBodies[(home, id)] <- body
             walk home loops v; walk home loops body
         | _ ->
             (match e with
@@ -5552,13 +5568,14 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
     // (Through a block value's let prefix: `let acc = { let s = G(0); s <@> id
     // |> compute }` -- the leading-axis fold's private copy -- owns its tail's
     // pool; the prefix lets are scoped inside the value.)
+    // WALKER: whitelist -- admits values that own a fresh dense pool (computed map, literal, FreshPool call, through a let prefix); default false = "not an owner", safe because the owned-move plan then declines and keeps the pointer move (leak, gap G92)
     let rec ownsDensePool (v: IRExpr) =
         match v with
         | IRLet (_, _, body) -> ownsDensePool body
         | IRCompute (IRApplyCombinator _) | IRCompute (IRComposeApply _) | IRArrayLit _ -> true
         | IRApp (f, _, _) | IRCompute (IRApp (f, _, _)) -> freshReturnOf f = FreshPool
         | _ -> false
-    let reuse = Blade.Types.PoolReuseTable.donors () |> Map.toList
+    let reuse = Blade.OptimizePlans.PoolReuseTable.donors () |> Map.toList
     let reuseIds = Set.ofList ((reuse |> List.map fst) @ (reuse |> List.map snd))
     let constructorSite (id: IRId) =
         Map.containsKey id modul.RandomInits || Map.containsKey id modul.CompoundInits
@@ -5574,6 +5591,7 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
             match e with
             | IRAssign (LVVar t, IRVar (r, _)) -> t = tid && r = rid
             | _ -> false
+        // WALKER: spine -- follows rid's own let chain looking for the unconditional move tid = rid; default isMove e = "the tail is or is not the move", safe because false makes movedDirectly decline the owned move
         let rec chain (e: IRExpr) =
             match e with
             | IRLet (_, v, b) -> isMove v || chain b
@@ -5663,6 +5681,7 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
         // leading-axis fold) hands the final pool to the binding: the block's
         // names are dead after it and main frees nothing. A bare module-level
         // alias `let b = a` is NOT such a tail (it binds nothing).
+        // WALKER: spine -- follows a home's let-chain tail to spare the target's own final value; default go e = the full aliasing walk (ExprShape descent), so nothing is skipped
         let rec goTail (bound: bool) (e: IRExpr) =
             match e with
             | IRLet (id, v, body) ->
@@ -5913,6 +5932,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
     // The map kernels of a FUSED fold's directly consumed `<&!>` tree: each
     // leaf map of the IRFusion tree (the joined traversal runs them all inside
     // the one fold).
+    // WALKER: spine -- the map kernels of a joined fold's IRFusion tree, admitted as pool-free slots; default [] = "no slot", safe because an unnamed occurrence stays in the scope's escape seeds (no free: a leak, never a dangle)
     let rec fusionLeafKernels (e: IRExpr) : IRExpr list =
         match e with
         | IRFusion (l, r) -> fusionLeafKernels l @ fusionLeafKernels r
@@ -5938,6 +5958,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
     // The callee ids the return walk admitted as IMMEDIATELY INVOKED lambdas
     // (the only candidates of the owned-cell write proof below).
     let iifeCallees = System.Collections.Generic.HashSet<IRId>()
+    // WALKER: whitelist -- the pool-free slots of a scalar return (generic ExprShape descent over scalar nodes; folds, joined folds, IIFE lambdas); default [] for a non-scalar node = "no slot", safe because unnamed occurrences stay seeded (no free)
     let rec slotsOf (e: IRExpr) : IRExpr list =
         let ty = inferExprType e
         if isScalarTy ty then
@@ -6178,7 +6199,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
         // Scratch reuse: an escaping reuser's storage IS its donor's, so the
         // donor escapes with it (chains resolve to the root by iteration).
         let acc'' =
-            Blade.Types.PoolReuseTable.donors ()
+            Blade.OptimizePlans.PoolReuseTable.donors ()
             |> Map.fold (fun s reuser donor -> if Set.contains reuser s then Set.add donor s else s) acc'
         if acc'' = acc then acc else propagate acc''
     propagate (Set.ofList (assignSeeds @ captureSeeds @ providerSeeds @ retSeeds @ retentionSeeds))
@@ -6206,6 +6227,7 @@ let hoistFreshPoolCallArgs (builder: IRBuilder) (e: IRExpr) : (IRId * IRExpr) li
                  && not (hasRealSymmetry (buildSymmVec (inferExprType arg)))
              | _ -> false)
         | _ -> false
+    // WALKER: whitelist -- hoists FreshPool dense calls out of call ARGUMENT position only (a lambda or if-arm must not be hoisted); default ([], e) = "not hoisted", safe because the call stays inline and its pool leaks rather than risk a wrong free; a generic descent would hoist out of lazy if arms
     let rec go (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
         match e with
         | IRApp (f, args, ty) ->
@@ -6407,7 +6429,7 @@ let registerStreamBufDecls (names: string list) : unit =
             frame.StreamBufNames <- Set.add n frame.StreamBufNames
             registerAlloc (RawAlloc (n, None))
 
-/// SCRATCH REUSE (Blade.Optimize.planPoolReuse, Types.PoolReuseTable): turn
+/// SCRATCH REUSE (Blade.Optimize.planPoolReuse, OptimizePlans.PoolReuseTable): turn
 /// `name`'s pool declaration -- `Array<E, R> name = { allocate<typename
 /// promote<E, R>::type, nullptr>(ext), ext };`, the one line every dense
 /// allocation site emits for a plan-admitted shape -- into an alias of the
@@ -6427,7 +6449,7 @@ let rewritePoolAlias (lines: string list) (name: string) (donor: string) : strin
             let m = pat.Match l
             if m.Success && not matched then
                 matched <- true
-                $"{m.Groups.[1].Value}Array<{m.Groups.[2].Value}, {m.Groups.[3].Value}> {name} = {{ {donor}.data, {m.Groups.[4].Value} }}; /* pool reuse: {name} takes {donor}'s dead pool */"
+                $"{m.Groups[1].Value}Array<{m.Groups[2].Value}, {m.Groups[3].Value}> {name} = {{ {donor}.data, {m.Groups[4].Value} }}; /* pool reuse: {name} takes {donor}'s dead pool */"
             else l)
     (out, matched)
 
@@ -6670,11 +6692,11 @@ let releaseInlinePools (ind: string) (names: Map<IRId, string>) (pools: IRExpr l
             let n =
                 match Map.tryFind pid names with
                 | Some n -> n
-                | None -> failwith $"IRReleasePools: pool v{pid} has no emitted name"
+                | None -> Blade.Failure.internalError "C++ generator (pool release)" $"IRReleasePools: pool v{pid} has no emitted name"
             let elem =
                 match stripUnits pty with
                 | ArrayElem at when arrayRank at = 1 -> elemTypeToCpp at.ElemType
-                | _ -> failwith "IRReleasePools: only owned rank-one dense pools are supported"
+                | _ -> Blade.Failure.internalError "C++ generator (pool release)" "IRReleasePools: only owned rank-one dense pools are released"
             let lines = freeAllocNow ind n $"deallocate<typename promote<{elem}, 1>::type, nullptr>({n}.data, {n}.extents);"
             // gap G221 (Codex design review d71e628b): a pool the frame's
             // escape analysis PINS (a retaining statement names it) is
@@ -6689,10 +6711,10 @@ let releaseInlinePools (ind: string) (names: Map<IRId, string>) (pools: IRExpr l
             if lines.IsEmpty && pinned () then
                 [ $"{ind}// lifetime region `{call}` closes here; its pool `{n}` is RETAINED (gap G221: a statement of the scope may keep a reference to it)" ]
             elif lines.IsEmpty then
-                failwith $"IRReleasePools: pool {n} is not owned by the current allocation frame"
+                Blade.Failure.internalError "C++ generator (pool release)" $"IRReleasePools: pool {n} is not owned by the current allocation frame"
             else
             $"{ind}// lifetime region `{call}` (an inlined call or an early release) closes here; its pool `{n}` is released at that return boundary" :: lines
-        | _ -> failwith "IRReleasePools: an owned pool must be a binding reference")
+        | _ -> Blade.Failure.internalError "C++ generator (pool release)" "IRReleasePools: an owned pool must be a binding reference")
 
 /// Generate code to allocate and initialize an array from literal values
 /// `sourceName` is the binding's BLADE name, for the runtime guard's message
@@ -6845,6 +6867,7 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
         let extentInts =
             componentExtents |> List.map (fun e ->
                 match e with IRLit (IRLitInt n) -> Some (int n) | _ -> None)
+        // WALKER: spine -- follows a compact array literal's bracket nesting; default [(path, leaf)] = "a leaf here", safe because the compact path refuses any leaf whose path length is not the rank
         let rec walkLeaves (idxPath: int list) (e: IRExpr) : (int list * IRExpr) list =
             match e with
             | IRArrayLit (children, _) ->
@@ -6973,6 +6996,7 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
                     [for i in 0 .. n - 1 do
                         for t in tails do
                             yield i :: t]
+            // WALKER: spine -- follows a rectangular literal's bracket nesting; default [(path, leaf)] = "a leaf here", safe because the per-element path renders a full-depth leaf via exprToCpp and deep-copies a shallower array-valued leaf
             let rec walkLeaves (idxPath: int list) (e: IRExpr) : (int list * IRExpr) list =
                 match e with
                 | IRArrayLit (children, _) ->
@@ -7138,7 +7162,7 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
             | IRIndex (parent, [idxExpr], _), ArrayElem rowTy when isRaggedRowType rowTy ->
                 let valueStr = exprToCppCtx ctx value
                 let elemStr = elemTypeToCpp rowTy.ElemType
-                let isGroupRow = rowTy.IndexTypes.[0].IxKind = IxKGroupMember
+                let isGroupRow = rowTy.IndexTypes[0].IxKind = IxKGroupMember
                 if isGroupRow then
                     let parentName = exprToCppCtx ctx parent
                     match Map.tryFind parentName ctx.GroupedArrays with
@@ -7193,6 +7217,7 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
             | _ -> None
         if densePartialSubview.IsSome then densePartialSubview.Value
         else
+        // WALKER: evaluator -- decides whether a let's C++ declaration is the Array wrapper (names, calls, set ops, fields, projections, agreeing selects); default false = the raw promote<>::type declaration of every other producer, and site-3 pool registration requires true, so an unlisted value is never registered for a free
         let rec producesWrapperOf value =
             match value with
             | IRFieldAccess _ -> true
@@ -7274,7 +7299,7 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
 
 /// Build a simple (no symmetry) ApplyInfo for applying a unary kernel to arrays.
 /// Used by >>@ and @>> to construct stage-2 pipeline applications.
-let defaultIndexType () = { Id = 0; Rank = 1; Extent = IRLit (IRLitInt 0); Symmetry = SymNone; Tag = None; IxKind = IxKPlain; Kind = SDimension; Dependencies = [] }
+let defaultIndexType () = { Id = 0; Rank = 1; Extent = IRLit (IRLitInt 0L);Symmetry = SymNone; Tag = None; IxKind = IxKPlain; Kind = SDimension; Dependencies = [] }
 /// Build a default IRArrayType.
 let defaultArrayType (et: IRType) = { ElemType = et; IndexTypes = [defaultIndexType ()]; IsVirtual = false; Identity = None }
 

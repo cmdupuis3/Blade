@@ -1531,7 +1531,8 @@ let private collectProviderStores (prog: Ast.Program) : ProviderInfo list =
             Some { Store = store; Alias = alias; Provider = provider; Path = path
                    PLine = line; PCol = col
                    IndexTypes = idxTypes; Dims = membersOf "dims"; Vars = membersOf "vars" }
-        with _ -> None
+        // An internal failure reaches the listed abstention around the whole collector (sideInfo).
+        with ex when not (Blade.StackGuard.isInternal ex) -> None
     [ for m in prog.Modules do
         for ld in m.Decls do
             match ld.Value with
@@ -1926,6 +1927,16 @@ let private applyConcrete (concrete: Map<string, string>) (bindings: BindingInfo
                 | Some t when t <> b.TypeStr -> { b with ConcreteType = Some t }
                 | _ -> b)
 
+/// THE CHECK'S SIDE INFORMATION (hovers, provider stores, calls, kernels, references, claims, deduced
+/// facts) as a LISTED ABSTENTION (K17, StackGuard.abstainOnInternal): it is advisory -- an empty list
+/// never changes a diagnostic, a verdict or what compiles -- so a collector that fails, an internal
+/// failure included, answers []. A stack-guard trip is not answered here: the check's compile unit
+/// reports it, as before.
+let private sideInfo (collect: unit -> 'T list) : 'T list =
+    Blade.StackGuard.abstainOnInternal
+        (fun () -> try collect () with ex when not (Blade.StackGuard.isInternal ex) -> [])
+        (fun _ -> [])
+
 /// The whole `ide check` pipeline over IN-MEMORY source, returning the JSON
 /// payload plus the exit code instead of printing: `ide serve` checks an
 /// unsaved buffer, so the source can never be read from disk.
@@ -2083,8 +2094,7 @@ let private ideCheckSourceUnguarded (env: Envelope) (upgrade: FullTierUpgrade op
         // certificate fields map by MEANING: DOwner is the certificate's
         // function, DName the group name, DLeft its dependency closure.
         let drainDeducedFacts () =
-            deduced <-
-                try
+            deduced <- sideInfo (fun () ->
                     let checkerFacts =
                         Blade.TypeCheckIde.DeducedFacts.get ()
                         |> List.map (fun (f, span) ->
@@ -2099,8 +2109,7 @@ let private ideCheckSourceUnguarded (env: Envelope) (upgrade: FullTierUpgrade op
                                              DIndex = index }
                             | Blade.TypeEnv.DeducedPackComm (owner, pack) ->
                                 { empty with DKind = "packComm"; DOwner = owner; DName = pack })
-                    checkerFacts @ certFactRecords ()
-                with _ -> []
+                    checkerFacts @ certFactRecords ())
         match Blade.TypeCheck.typeCheck checkedProgram with
         | Error errors ->
             for e in errors do
@@ -2133,11 +2142,11 @@ let private ideCheckSourceUnguarded (env: Envelope) (upgrade: FullTierUpgrade op
             | Some (fullTyped, _) ->
                 let typedProg = entryOnly fullTyped
                 let sourceLines = source.Replace("\r\n", "\n").Split('\n')
-                bindings <- (try joinBindings program typedProg sourceLines with _ -> [])
-                providers <- (try collectProviderStores program with _ -> [])
-                calls <- (try collectCalls typedProg @ collectFormerCalls program typedProg with _ -> [])
-                kernels <- (try collectKernels () with _ -> [])
-                references <- (try collectReferences program typedProg (arrayInstanceOrigins fullTyped) sourceLines with _ -> [])
+                bindings <- sideInfo (fun () -> joinBindings program typedProg sourceLines)
+                providers <- sideInfo (fun () -> collectProviderStores program)
+                calls <- sideInfo (fun () -> collectCalls typedProg @ collectFormerCalls program typedProg)
+                kernels <- sideInfo collectKernels
+                references <- sideInfo (fun () -> collectReferences program typedProg (arrayInstanceOrigins fullTyped) sourceLines)
             | None -> ()
         | Ok (fullTyped, builder, _) ->
             drainWarningChannels ()
@@ -2146,10 +2155,10 @@ let private ideCheckSourceUnguarded (env: Envelope) (upgrade: FullTierUpgrade op
             let sourceLines = source.Replace("\r\n", "\n").Split('\n')
             bindings <- joinBindings program typedProg sourceLines
             // Guarded so provider structure can never break the JSON output.
-            providers <- (try collectProviderStores program with _ -> [])
-            calls <- (try collectCalls typedProg @ collectFormerCalls program typedProg with _ -> [])
-            kernels <- (try collectKernels () with _ -> [])
-            references <- (try collectReferences program typedProg (arrayInstanceOrigins fullTyped) sourceLines with _ -> [])
+            providers <- sideInfo (fun () -> collectProviderStores program)
+            calls <- sideInfo (fun () -> collectCalls typedProg @ collectFormerCalls program typedProg)
+            kernels <- sideInfo collectKernels
+            references <- sideInfo (fun () -> collectReferences program typedProg (arrayInstanceOrigins fullTyped) sourceLines)
             // FULL tier, last: everything above is read off the typed AST, so
             // running monomorphization only after they're collected keeps the
             // fast payload identical whether or not the upgrade runs (or throws).
@@ -2159,8 +2168,13 @@ let private ideCheckSourceUnguarded (env: Envelope) (upgrade: FullTierUpgrade op
                 let outcome =
                     // Monomorphization lowers, so it needs the WHOLE resolved
                     // program -- not the entry slice the payload collectors got.
+                    // The carrier keeps its own code (a refusal, an environment
+                    // failure, an internal one); any other exception after the
+                    // upgrade's own lowering funnel is a defect: BL9001 (K17).
                     try up checkedProgram fullTyped builder
-                    with ex -> Error [("BL9001", ex.Message, noSpan)]
+                    with
+                    | Blade.Diagnostics.BladeDiagnosticException d -> Error [(d.Code, d.Message, d.Span)]
+                    | ex -> Error [("BL9001", ex.Message, noSpan)]
                 match outcome with
                 | Ok concrete -> bindings <- applyConcrete concrete bindings
                 | Error failures ->
@@ -2184,7 +2198,7 @@ let private ideCheckSourceUnguarded (env: Envelope) (upgrade: FullTierUpgrade op
                                     EndLine = endLine; EndCol = endCol
                                     Message = message; Code = code }
                     exitCode <- 1
-    (renderJson env (List.ofSeq diags) bindings providers deduced calls kernels references (try collectClaims () with _ -> []), exitCode)
+    (renderJson env (List.ofSeq diags) bindings providers deduced calls kernels references (sideInfo collectClaims), exitCode)
 
 /// The `ide check` / `ide serve` pipeline. TAILCALLS-OFF: StackGuard's BL7006 (a program nested too deeply
 /// for the compiler) can rise from any phase above; it becomes the payload's one diagnostic, at its span, and

@@ -29,7 +29,7 @@ let private gateVar = "BLADE_AD_HALO_GATHER"
 /// design (GradCommon.haloGatherEnabled), which is what makes this work.
 let private withGate (value: string option) (f: unit -> 'a) : 'a =
     let prev = System.Environment.GetEnvironmentVariable gateVar
-    System.Environment.SetEnvironmentVariable(gateVar, (match value with Some s -> s | None -> null))
+    System.Environment.SetEnvironmentVariable(gateVar, (Option.toObj value))
     try f () finally System.Environment.SetEnvironmentVariable(gateVar, prev)
 
 let private cppOf (name: string) (gate: string option) (src: string) : Result<string, string> =
@@ -137,10 +137,10 @@ let private computedOffsetDeclines () =
 let private outputDir = Path.Combine("generated_cpp_tests", "access")
 
 /// Compile and run `src` under `gate`: the printed lines minus the timing
-/// line. `Error "Skipped: ..."` when the toolchain is missing.
-let private runUnder (name: string) (gate: string option) (src: string) : Result<string list, string> =
+/// line. `Error (true, <the build's sentence>)` when the toolchain is missing (decided by the build failure's type).
+let private runUnder (name: string) (gate: string option) (src: string) : Result<string list, bool * string> =
     match cppOf name gate src with
-    | Error e -> Error e
+    | Error e -> Error (false, e)
     | Ok cpp ->
         Directory.CreateDirectory outputDir |> ignore
         // the runtime headers live beside every generated .cpp, as the CLI
@@ -149,12 +149,12 @@ let private runUnder (name: string) (gate: string option) (src: string) : Result
         let cppFile = Path.Combine(outputDir, name + ".cpp")
         File.WriteAllText(cppFile, cpp)
         match Build.compileCpp cppFile outputDir with
-        | Error e when Blade.Build.isSkipError e -> Error e
-        | Error e -> Error $"compile ({cppFile}): {e}"
+        | Error e when Blade.Build.BuildFailure.isSkip e -> Error (true, Blade.Build.BuildFailure.text e)
+        | Error e -> Error (false, $"compile ({cppFile}): {e}")
         | Ok exe ->
             match Build.runExecutable exe with
-            | Error e -> Error $"run: {e}"
-            | Ok (code, out) when code <> 0 -> Error $"exit {code}: {out.Trim()}"
+            | Error e -> Error (false, $"run: {e}")
+            | Ok (code, out) when code <> 0 -> Error (false, $"exit {code}: {out.Trim()}")
             | Ok (_, out) ->
                 out.Split('\n')
                 |> Array.map _.TrimEnd('\r')
@@ -174,11 +174,11 @@ let private memcheckGather (name: string) (gate: string option) (src: string) : 
         let cppFile = Path.Combine(outputDir, name + "_asan.cpp")
         File.WriteAllText(cppFile, cpp)
         match Build.compileCppMemcheck (Some src) [] cppFile outputDir with
-        | Error e when Blade.Build.isSkipError e -> resultLine Skip (name + "_asan") e; None
+        | Error e when Blade.Build.BuildFailure.isSkip e -> resultLine Skip (name + "_asan") (Blade.Build.BuildFailure.text e); None
         | Error e ->
             // the same C++ just compiled under g++; an ASan-profile compile
             // failure is the sanitizer toolchain's, not a route disagreement
-            let first = e.Split('\n').[0]
+            let first = (Blade.Build.BuildFailure.text e).Split('\n')[0]
             resultLine Skip (name + "_asan") $"memcheck compile unavailable: {first}"
             None
         | Ok exe ->
@@ -189,17 +189,17 @@ let private memcheckGather (name: string) (gate: string option) (src: string) : 
                     out.Split('\n') |> Array.tryFind (fun l -> l.Contains "SUMMARY:" || l.Contains "ERROR:")
                     |> Option.defaultValue $"exit {code}"
                 resultLine Fail (name + "_asan") (summary.Trim()); Some false
-            | Error e -> resultLine Fail (name + "_asan") e; Some false
+            | Error e -> resultLine Fail (name + "_asan") (Blade.Build.BuildFailure.text e); Some false
 
 /// Both routes on one program; Some pass/fail, None = skipped.
 let private differential (name: string) (src: string) : bool option =
     match runUnder (name + "_gather") None src with
-    | Error e when Blade.Build.isSkipError e -> resultLine Skip name e; None
-    | Error e -> resultLine Fail name e; Some false
+    | Error (true, e) -> resultLine Skip name e; None
+    | Error (_, e) -> resultLine Fail name e; Some false
     | Ok gather ->
         match runUnder (name + "_scatter") (Some "0") src with
-        | Error e when Blade.Build.isSkipError e -> resultLine Skip name e; None
-        | Error e -> resultLine Fail name e; Some false
+        | Error (true, e) -> resultLine Skip name e; None
+        | Error (_, e) -> resultLine Fail name e; Some false
         | Ok scatter ->
             if gather = scatter && not gather.IsEmpty then
                 resultLine Pass name $"{gather.Length} printed line(s) byte-identical under both routes"
@@ -435,7 +435,7 @@ let private zeroFillCase (c: ZeroFillCase) : bool option list =
     | Some e -> resultLine Fail (name + "_form") e; [ Some false ]
     | None ->
     let ok = forms |> List.choose (function Ok x -> Some x | Error _ -> None)
-    let (n1, _, cpp1, ll1), (n2, _, cpp2, ll2) = ok.[0], ok.[1]
+    let (n1, _, cpp1, ll1), (n2, _, cpp2, ll2) = ok[0], ok[1]
     let llLines (s: string) = s.Split('\n').Length
     // the extents change only numerals (and a small extent may unroll a
     // little differently), so the growth is a few digits per occurrence,
@@ -459,8 +459,8 @@ let private zeroFillCase (c: ZeroFillCase) : bool option list =
                     resultLine Skip $"{name}_values_cpp_{n}" "g++ not available"; None
                 else
                     match runUnder $"{name}_cpp_{n}" None src with
-                    | Error e when Blade.Build.isSkipError e -> resultLine Skip $"{name}_values_cpp_{n}" e; None
-                    | Error e -> resultLine Fail $"{name}_values_cpp_{n}" e; Some false
+                    | Error (true, e) -> resultLine Skip $"{name}_values_cpp_{n}" e; None
+                    | Error (_, e) -> resultLine Fail $"{name}_values_cpp_{n}" e; Some false
                     | Ok lines ->
                         match checkValues "C++" c.Expected lines with
                         | Ok () -> resultLine Pass $"{name}_values_cpp_{n}" "pins hold, untouched cells exactly 0.0"; Some true
@@ -475,14 +475,14 @@ let private zeroFillCase (c: ZeroFillCase) : bool option list =
                     let llFile = Path.Combine(outputDir, $"{name}_ll_{n}.ll")
                     File.WriteAllText(llFile, ll)
                     match Build.compileLlvmProgram llFile outputDir with
-                    | Error e when Blade.Build.isSkipError e -> resultLine Skip $"{name}_values_llvm_{n}" e; None
-                    | Error e -> resultLine Fail $"{name}_values_llvm_{n}" ("llvm compile: " + (if e.Length > 300 then e.Substring(0, 300) else e)); Some false
+                    | Error e when Blade.Build.BuildFailure.isSkip e -> resultLine Skip $"{name}_values_llvm_{n}" (Blade.Build.BuildFailure.text e); None
+                    | Error e -> resultLine Fail $"{name}_values_llvm_{n}" ("llvm compile: " + (if (Blade.Build.BuildFailure.text e).Length > 300 then (Blade.Build.BuildFailure.text e).Substring(0, 300) else Blade.Build.BuildFailure.text e)); Some false
                     | Ok exe ->
                         match Build.runExecutable exe with
-                        | Error e -> resultLine Fail $"{name}_values_llvm_{n}" e; Some false
+                        | Error e -> resultLine Fail $"{name}_values_llvm_{n}" (Blade.Build.BuildFailure.text e); Some false
                         | Ok (code, out) when code <> 0 -> resultLine Fail $"{name}_values_llvm_{n}" $"exit {code}: {out.Trim()}"; Some false
                         | Ok (_, out) ->
-                            let lines = out.Split('\n') |> Array.map _.TrimEnd('\r') |> List.ofArray
+                            let lines = out.Split('\n') |> Array.map (fun l -> l.TrimEnd('\r')) |> List.ofArray
                             match checkValues "LLVM" c.Expected lines with
                             | Ok () -> resultLine Pass $"{name}_values_llvm_{n}" "pins hold, untouched cells exactly 0.0"; Some true
                             | Error e -> resultLine Fail $"{name}_values_llvm_{n}" e; Some false
@@ -511,9 +511,9 @@ let private zeroFillCase (c: ZeroFillCase) : bool option list =
 let private llvmFunctionBodies (ll: string) (prefix: string) : string[] list =
     let lines = ll.Replace("\r\n", "\n").Split('\n')
     [ for i in 0 .. lines.Length - 1 do
-        if lines.[i].StartsWith "define " && lines.[i].Contains("@" + prefix) then
+        if lines[i].StartsWith "define " && lines[i].Contains("@" + prefix) then
             let stop = (lines |> Array.skip i |> Array.findIndex (fun l -> l = "}")) + i
-            yield lines.[i .. stop] ]
+            yield lines[i .. stop] ]
 
 /// Ok (pools checked) when every pool the body allocates is freed through a
 /// slot holding it and no slot holding it is nulled after its allocation
@@ -522,17 +522,17 @@ let private llvmPoolsFreed (body: string[]) : Result<int, string> =
     let rx (p: string) (l: string) = System.Text.RegularExpressions.Regex.Match(l, p)
     let allocs =
         body |> Array.mapi (fun i l -> (i, rx @"^\s*(%r\d+) = call ptr @blade_alloc_cells" l))
-        |> Array.filter (fun (_, m) -> m.Success) |> Array.map (fun (i, m) -> (i, m.Groups.[1].Value))
+        |> Array.filter (fun (_, m) -> m.Success) |> Array.map (fun (i, m) -> (i, m.Groups[1].Value))
     let freedSlot (slot: string) =
         body |> Array.mapi (fun i l -> (i, rx (@"^\s*(%r\d+) = load ptr, ptr " + System.Text.RegularExpressions.Regex.Escape slot + "$") l))
         |> Array.exists (fun (i, m) ->
-            m.Success && i + 1 < body.Length && body.[i + 1].Trim() = $"call void @blade_free(ptr {m.Groups.[1].Value})")
+            m.Success && i + 1 < body.Length && body[i + 1].Trim() = $"call void @blade_free(ptr {m.Groups[1].Value})")
     let check (at: int, pool: string) : string option =
-        let after = body.[at + 1 ..]
+        let after = body[at + 1 ..]
         let slots =
             after |> Array.choose (fun l ->
                 let m = rx (@"^\s*store ptr " + System.Text.RegularExpressions.Regex.Escape pool + @", ptr (%r\d+)") l
-                if m.Success then Some m.Groups.[1].Value else None)
+                if m.Success then Some (m.Groups[1].Value) else None)
             |> Array.distinct
         if slots.Length = 0 then Some $"{pool} is never stored to a tracking slot"
         else
@@ -541,7 +541,7 @@ let private llvmPoolsFreed (body: string[]) : Result<int, string> =
                     after |> Array.mapi (fun j l -> (j, l))
                     |> Array.tryPick (fun (j, l) ->
                         if l.Trim() = $"store ptr null, ptr {s}" then
-                            let handed = j + 1 < after.Length && after.[j + 1].Contains $"store ptr {pool}, ptr " && after.[j + 1].Contains "G78: handed"
+                            let handed = j + 1 < after.Length && after[j + 1].Contains $"store ptr {pool}, ptr " && after[j + 1].Contains "G78: handed"
                             if handed then None else Some $"the slot {s} of {pool} is nulled after its allocation (the pool escapes its owner)"
                         else None))
             match nulledBad with
@@ -710,8 +710,8 @@ let private ckDifferential (name: string) (src: string) (arms: (string * Result<
     let runArm (knob: string) =
         withEnvs (("BLADE_AD_CHECKPOINT", Some knob) :: repro) (fun () -> runUnder $"{name}_k{knob}" None src)
     match runArm "0" with
-    | Error e when Blade.Build.isSkipError e -> resultLine Skip name e; [ None ]
-    | Error e -> resultLine Fail name e; [ Some false ]
+    | Error (true, e) -> resultLine Skip name e; [ None ]
+    | Error (_, e) -> resultLine Fail name e; [ Some false ]
     | Ok full ->
         [ for (knob, want) in arms do
             let caseName = $"{name}: BLADE_AD_CHECKPOINT={knob}"
@@ -730,8 +730,8 @@ let private ckDifferential (name: string) (src: string) (arms: (string * Result<
                 resultLine Fail caseName $"decision: wanted {want}; saw {seen}"; yield Some false
             else
             match runArm knob with
-            | Error e when Blade.Build.isSkipError e -> resultLine Skip caseName e; yield None
-            | Error e -> resultLine Fail caseName e; yield Some false
+            | Error (true, e) -> resultLine Skip caseName e; yield None
+            | Error (_, e) -> resultLine Fail caseName e; yield Some false
             | Ok lines ->
                 let bits = lines |> List.forall (fun l -> not (l.Contains " = ") || not (l.Contains ".") || l.Contains " #")
                 if lines = full && not lines.IsEmpty && bits then
@@ -751,7 +751,7 @@ let private ckCorpusPins () : bool list =
           "108_recarray_checkpoint_snapshots_module_identity_result.blade", Error "a tape of 5 cells (<= 4096) is kept whole" ]
     // unset: the opt-in decline (wave 5, the stop rule)
     let unset =
-        [ "048_recarray_checkpoint_5001_rows.blade", Error "opt-in (BLADE_AD_CHECKPOINT=1)" ]
+        [ ("048_recarray_checkpoint_5001_rows.blade", Error "opt-in (BLADE_AD_CHECKPOINT=1)") ]
     // forced to K = 2, the size gate passes and the replay-input admission
     // decides: a plain dense stored or total array the step reads is
     // SNAPSHOTTED (round 4 wave 6, gap G162), anything else declines
@@ -965,29 +965,29 @@ let private replayPrunePins () : bool list =
 /// witnesses (round 4 wave 9, lane A, A1).
 let private ckCorpusDifferential () : (string * (string * Result<string, string>) list) list =
     [ "049_recarray_checkpoint_snapshots_array_parameter.blade", [ "auto", Ok "replay-input snapshot: w -> "; "2", Ok "replay-input snapshot: w -> " ]
-      "051_recarray_checkpoint_snapshots_fresh_array_aliased_later.blade", [ "2", Ok "replay-input snapshot: forcing -> " ]
+      "051_recarray_checkpoint_snapshots_fresh_array_aliased_later.blade", [ ("2", Ok "replay-input snapshot: forcing -> ") ]
       "108_recarray_checkpoint_snapshots_module_identity_result.blade", [ "2", Ok "replay-input snapshot: forcing -> "; "3", Ok "replay-input snapshot: forcing -> " ]
-      "109_recarray_checkpoint_snapshots_local_alias_fresh_buffer.blade", [ "2", Ok "replay-input snapshot: local_forcing -> " ]
-      "111_recarray_checkpoint_snapshots_parameter_default_fresh_buffer.blade", [ "2", Ok "replay-input snapshot: forcing -> " ]
-      "112_recarray_checkpoint_snapshots_user_function_named_like_intrinsic_fresh_buffer.blade", [ "2", Ok "replay-input snapshot: forcing -> " ]
-      "113_recarray_checkpoint_declines_tuple_parameter_fresh_buffer.blade", [ "2", Error "which the replay cannot snapshot" ]
-      "114_recarray_checkpoint_declines_row_view_named_like_intrinsic_fresh_buffer.blade", [ "2", Error "which the replay cannot snapshot" ]
-      "118_recarray_checkpoint_declines_step_value_may_fail_fresh_buffer.blade", [ "2", Error "the step value may fail" ]
+      "109_recarray_checkpoint_snapshots_local_alias_fresh_buffer.blade", [ ("2", Ok "replay-input snapshot: local_forcing -> ") ]
+      "111_recarray_checkpoint_snapshots_parameter_default_fresh_buffer.blade", [ ("2", Ok "replay-input snapshot: forcing -> ") ]
+      "112_recarray_checkpoint_snapshots_user_function_named_like_intrinsic_fresh_buffer.blade", [ ("2", Ok "replay-input snapshot: forcing -> ") ]
+      "113_recarray_checkpoint_declines_tuple_parameter_fresh_buffer.blade", [ ("2", Error "which the replay cannot snapshot") ]
+      "114_recarray_checkpoint_declines_row_view_named_like_intrinsic_fresh_buffer.blade", [ ("2", Error "which the replay cannot snapshot") ]
+      "118_recarray_checkpoint_declines_step_value_may_fail_fresh_buffer.blade", [ ("2", Error "the step value may fail") ]
       // synthesized-name hygiene (round 4 wave 9, A3 class-closure review):
       // a module array spelled like the checkpoint buffer (`__ck4`) is not
       // captured by it, at forced intervals and under the auto arm
       "126_recarray_checkpoint_buffer_does_not_capture_user_name.blade", [ "2", Ok "segments of K = 2 steps"; "3", Ok "segments of K = 3 steps" ]
-      "127_recarray_checkpoint_auto_does_not_capture_user_name.blade", [ "auto", Ok "71 segments of K = 71 steps" ]
+      "127_recarray_checkpoint_auto_does_not_capture_user_name.blade", [ ("auto", Ok "71 segments of K = 71 steps") ]
       // no gradient buffers, but the body writes an alias of a step input
       // AFTER the recurrence (round 4 wave 10, A2, Codex 81d2ce3b): the
       // replay reads the snapshot, under auto and at forced intervals
-      "153_recarray_checkpoint_snapshots_alias_written_after_recurrence.blade", [ "auto", Ok "replay-input snapshot: forcing -> " ]
+      "153_recarray_checkpoint_snapshots_alias_written_after_recurrence.blade", [ ("auto", Ok "replay-input snapshot: forcing -> ") ]
       "154_recarray_checkpoint_snapshots_alias_written_after_recurrence_forced.blade", [ "2", Ok "replay-input snapshot: forcing -> "; "3", Ok "replay-input snapshot: forcing -> " ]
       // the second fresh round (Codex 0d817dd5): a module LAMBDA writes the
       // input during a later statement's adjoint (snapshotted), and a
       // stateful lambda inside the step (declined): the audit runs always
-      "155_recarray_checkpoint_snapshots_input_written_by_a_lambda_adjoint.blade", [ "auto", Ok "replay-input snapshot: forcing -> " ]
-      "156_recarray_checkpoint_declines_a_stateful_lambda_in_the_step.blade", [ "auto", Error "the step reads 'tick', which the replay cannot snapshot" ] ]
+      "155_recarray_checkpoint_snapshots_input_written_by_a_lambda_adjoint.blade", [ ("auto", Ok "replay-input snapshot: forcing -> ") ]
+      "156_recarray_checkpoint_declines_a_stateful_lambda_in_the_step.blade", [ ("auto", Error "the step reads 'tick', which the replay cannot snapshot") ] ]
 
 /// Gap G250 (round 4 wave 9, lane A, A2): programs the G190 (c) rule still
 /// ACCEPTS although the gradient buffer shares storage the checkpointed step

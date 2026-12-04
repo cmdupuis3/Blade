@@ -686,7 +686,8 @@ let private decodeRepoInfo (bytes: byte[]) : RepoInfo =
     if not r.Status.HasValue then
         iceErr "icechunk repo file: no RepoStatus table (a required field) -- availability is unknown, and this reader will not guess Online"
     let status =
-        match r.Status.Value.Availability with
+        let st = r.Status.Value
+        match st.Availability with
         | generated.RepoAvailability.Online -> StatusOnline
         | generated.RepoAvailability.ReadOnly -> StatusReadOnly
         | generated.RepoAvailability.Offline -> StatusOffline
@@ -696,8 +697,10 @@ let private decodeRepoInfo (bytes: byte[]) : RepoInfo =
         [ for i in 0 .. len - 1 ->
             let rf = get i
             if not rf.HasValue then iceErr $"icechunk repo file: {what} entry {i} is absent"
-            elif isNull rf.Value.Name then iceErr $"icechunk repo file: {what} entry {i} has no name (a required field)"
-            else (rf.Value.Name, int rf.Value.SnapshotIndex) ]
+            else
+            let rv = rf.Value
+            if isNull rv.Name then iceErr $"icechunk repo file: {what} entry {i} has no name (a required field)"
+            else (rv.Name, int rv.SnapshotIndex) ]
     { Branches = refList r.BranchesLength (fun i -> r.Branches(i)) "branches"
       Tags = refList r.TagsLength (fun i -> r.Tags(i)) "tags"
       DeletedTags =
@@ -750,12 +753,12 @@ let private decodeSnapshot (bytes: byte[]) : Snapshot =
                         [ for d in 0 .. a.ShapeV2Length - 1 ->
                             let ds = a.ShapeV2(d)
                             if not ds.HasValue then iceErr $"icechunk snapshot node '{path}': shape_v2 entry {d} is absent"
-                            else { ArrayLength = int64 ds.Value.ArrayLength; NumChunks = Some (int64 ds.Value.NumChunks) } ]
+                            else let dv = ds.Value in { ArrayLength = int64 dv.ArrayLength; NumChunks = Some (int64 dv.NumChunks) } ]
                     elif a.ShapeLength > 0 then
                         [ for d in 0 .. a.ShapeLength - 1 ->
                             let ds = a.Shape(d)
                             if not ds.HasValue then iceErr $"icechunk snapshot node '{path}': shape entry {d} is absent"
-                            else { ArrayLength = int64 ds.Value.ArrayLength; NumChunks = None } ]
+                            else let dv = ds.Value in { ArrayLength = int64 dv.ArrayLength; NumChunks = None } ]
                     else []
                 let dimNames =
                     if a.DimensionNamesLength = 0 then None
@@ -763,7 +766,7 @@ let private decodeSnapshot (bytes: byte[]) : Snapshot =
                         let ns_ =
                             [ for d in 0 .. a.DimensionNamesLength - 1 ->
                                 let dn = a.DimensionNames(d)
-                                if dn.HasValue && not (isNull dn.Value.Name) then dn.Value.Name else "" ]
+                                if not dn.HasValue then "" else let dv = dn.Value in (if isNull dv.Name then "" else dv.Name) ]
                         if ns_ |> List.exists String.IsNullOrEmpty then None else Some ns_
                 let manifests =
                     [ for m in 0 .. a.ManifestsLength - 1 ->
@@ -776,7 +779,7 @@ let private decodeSnapshot (bytes: byte[]) : Snapshot =
                                 [ for e in 0 .. mr.ExtentsLength - 1 ->
                                     let rg = mr.Extents(e)
                                     if not rg.HasValue then iceErr $"icechunk snapshot node '{path}': manifest ref {m} has no extent for dimension {e}"
-                                    else (int64 rg.Value.From, int64 rg.Value.To) ]
+                                    else let rv = rg.Value in (int64 rv.From, int64 rv.To) ]
                             (mid, extents) ]
                 { Id = nodeId; Path = path; Kind = NodeArray; UserDataJson = json
                   Shape = shape; DimensionNames = dimNames; ManifestRefs = manifests }
@@ -1015,8 +1018,8 @@ let private statRepo (repoPath: string) : int64 * int64 * int64 =
 module RepoPinTable =
     open System.Threading
 
-    let private table = new AsyncLocal<Map<string, int64 * int64 * int64>>()
-    let private current () = match box table.Value with null -> Map.empty | _ -> table.Value
+    let private table = new AsyncLocal<Map<string, int64 * int64 * int64> | null>()
+    let private current () = match table.Value with null -> Map.empty | v -> v
 
     let reset () = table.Value <- Map.empty
 
@@ -1061,7 +1064,7 @@ let private memoize (d: ConcurrentDictionary<'k, 'v>) (k: 'k) (f: unit -> 'v) : 
 /// cannot silently miss one added later).
 let private memoClearers = ResizeArray<unit -> unit>()
 
-let private newMemo<'k, 'v when 'k: equality> () : ConcurrentDictionary<'k, 'v> =
+let private newMemo<'k, 'v when 'k: equality and 'k: not null> () : ConcurrentDictionary<'k, 'v> =
     let d = ConcurrentDictionary<'k, 'v>()
     memoClearers.Add(fun () -> d.Clear())
     d
@@ -1134,8 +1137,8 @@ let axisIdBase = 0x30000000
 module AxisMintTable =
     open System.Threading
 
-    let private table = new AsyncLocal<Map<string * string, AxisMint>>()
-    let private current () = match box table.Value with null -> Map.empty | _ -> table.Value
+    let private table = new AsyncLocal<Map<string * string, AxisMint> | null>()
+    let private current () = match table.Value with null -> Map.empty | v -> v
 
     /// Fresh compilation: wired everywhere `IdeStores.reset` is, and folded
     /// into `resetCaches`.
@@ -1991,7 +1994,7 @@ let private taggedIdentity (prefix: string) (repoPath: string) (dimName: string)
         // The directory name AS WRITTEN: this half of the tag is a display
         // name, and it is printed back at the user in every mismatch.
         let trimmed = repoPath.TrimEnd([| '/'; '\\' |])
-        let n = try Path.GetFileName trimmed with _ -> ""
+        let n = try Blade.Nullness.fileName trimmed with _ -> ""
         if String.IsNullOrEmpty n then "repo" else n
     // The digest is the DISCRIMINATING half, so it hashes the canonical path
     // (two spellings of one repo are one axis universe, matching the mint
@@ -2394,7 +2397,7 @@ let private placeholderFingerprint (path: string) : string =
     if repoBytes.Length > 0 then
         sha.TransformBlock(repoBytes, 0, repoBytes.Length, null, 0) |> ignore
     sha.TransformFinalBlock([||], 0, 0) |> ignore
-    sha.Hash |> Array.map (sprintf "%02x") |> String.concat ""
+    (match sha.Hash with null -> Blade.Failure.unreachable "icechunk provider" "SHA-256 has no hash after TransformFinalBlock" | h -> h) |> Array.map (sprintf "%02x") |> String.concat ""
 
 /// Fold-provenance token: the RESOLVED SNAPSHOT ID, prefixed with the refspec
 /// that named it -- "branch:main@1CECHNKREP0F1RSTCMT0" (§8). This is the

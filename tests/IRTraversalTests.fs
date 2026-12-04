@@ -45,9 +45,9 @@ let private exprType = typeof<IRExpr>
 
 /// The IR's type family: opaque to generic traversal (see the header).
 let private opaqueGenerics : Type list =
-    [ typedefof<Blade.Types.IRTypeG<_>>
-      typedefof<Blade.Types.IRIndexTypeG<_>>
-      typedefof<Blade.Types.IRArrayTypeG<_>> ]
+    [ typedefof<Blade.Types.IRTypeG<obj>>
+      typedefof<Blade.Types.IRIndexTypeG<obj>>
+      typedefof<Blade.Types.IRArrayTypeG<obj>> ]
 
 let private isOpaque (t: Type) =
     t.IsGenericType && (opaqueGenerics |> List.contains (t.GetGenericTypeDefinition()))
@@ -57,8 +57,8 @@ let private carriers : Type list =
     [ typeof<IRMatchCase>; typeof<MethodForInfo>; typeof<ObjectForInfo>; typeof<ApplyInfo>
       typeof<ComposeApplyInfo>; typeof<AlignSpec>; typeof<BoundaryMode>; typeof<SparseKeysSource> ]
 
-let private isList (t: Type) = t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<list<_>>
-let private isOption (t: Type) = t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<option<_>>
+let private isList (t: Type) = t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<list<obj>>
+let private isOption (t: Type) = t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<option<obj>>
 
 /// The types a value of type `t` is made of: generic arguments, tuple
 /// elements, record fields, union case fields.
@@ -94,7 +94,7 @@ let private holdsTable : Lazy<IReadOnlyDictionary<Type, bool>> =
                     holding.Add t |> ignore
                     changed <- true
         let table = Dictionary<Type, bool>()
-        for t in universe do table.[t] <- holding.Contains t
+        for t in universe do table[t] <- holding.Contains t
         table :> IReadOnlyDictionary<Type, bool>
 
 let private holds (t: Type) =
@@ -114,8 +114,8 @@ type private Kind =
 let private kindOf (t: Type) : Kind option =
     if t = exprType then Some KExpr
     elif isOpaque t || not (holds t) then Some KNone
-    elif isList t then Some (KList (t.GetGenericArguments().[0]))
-    elif isOption t then Some (KOption (t.GetGenericArguments().[0]))
+    elif isList t then Some (KList (t.GetGenericArguments()[0]))
+    elif isOption t then Some (KOption (t.GetGenericArguments()[0]))
     elif FSharpType.IsTuple t then Some (KTuple (FSharpType.GetTupleElements t))
     elif carriers |> List.contains t then Some KCarrier
     else None
@@ -124,17 +124,22 @@ let private unclassified (t: Type) : 'a =
     failwith $"unclassified field type {t.FullName}: it can hold an IRExpr and is neither a child, a list / option / tuple of children, a carrier record or union, nor one of the IR's (opaque) types"
 
 /// Every child expression held by value `v` of declared type `t`, in order.
-let rec private exprsIn (t: Type) (v: obj) (acc: List<IRExpr>) : unit =
+let rec private exprsIn (t: Type) (v: objnull) (acc: List<IRExpr>) : unit =
     match kindOf t with
-    | Some KExpr -> acc.Add(v :?> IRExpr)
+    | Some KExpr -> acc.Add(unbox<IRExpr> v)
     | Some KNone -> ()
-    | Some (KList et) -> for x in (v :?> System.Collections.IEnumerable) do exprsIn et x acc
+    | Some (KList et) -> for x in (unbox<System.Collections.IEnumerable> v) do exprsIn et x acc
     | Some (KOption et) ->
-        if not (isNull v) then
+        match v with
+        | null -> ()
+        | v ->
             let _, fs = FSharpValue.GetUnionFields(v, t)
-            exprsIn et fs.[0] acc
-    | Some (KTuple ets) -> Array.iter2 (fun et x -> exprsIn et x acc) ets (FSharpValue.GetTupleFields v)
+            exprsIn et (fs[0]) acc
+    | Some (KTuple ets) -> (match v with null -> unclassified t | v -> Array.iter2 (fun et x -> exprsIn et x acc) ets (FSharpValue.GetTupleFields v))
     | Some KCarrier ->
+        match v with
+        | null -> unclassified t
+        | v ->
         if FSharpType.IsRecord(t, true) then
             Array.iter2 (fun (p: Reflection.PropertyInfo) x -> exprsIn p.PropertyType x acc)
                 (FSharpType.GetRecordFields(t, true)) (FSharpValue.GetRecordFields(v, true))
@@ -154,27 +159,32 @@ let private exprFieldTypes = exprCases |> Array.map (fun c -> c.GetFields() |> A
 let private oracleChildren (e: IRExpr) : List<IRExpr> =
     let acc = List<IRExpr>()
     let tag = exprTag (box e)
-    Array.iter2 (fun t x -> exprsIn t x acc) exprFieldTypes.[tag] (exprReaders.[tag] (box e))
+    Array.iter2 (fun t x -> exprsIn t x acc) (exprFieldTypes[tag]) (exprReaders[tag] (box e))
     acc
 
 /// Equal as values with every CHILD compared by reference: the rebuild
 /// identity of check (a), at the cost of one node (not a deep compare).
-let rec private sameShallow (t: Type) (a: obj) (b: obj) : bool =
+let rec private sameShallow (t: Type) (a: objnull) (b: objnull) : bool =
     match kindOf t with
     | Some KExpr -> obj.ReferenceEquals(a, b)
     | Some KNone -> obj.Equals(a, b)
     | Some (KList et) ->
-        let xs = [ for x in (a :?> System.Collections.IEnumerable) -> x ]
-        let ys = [ for y in (b :?> System.Collections.IEnumerable) -> y ]
+        let xs = [ for x in (unbox<System.Collections.IEnumerable> a) -> x ]
+        let ys = [ for y in (unbox<System.Collections.IEnumerable> b) -> y ]
         xs.Length = ys.Length && List.forall2 (sameShallow et) xs ys
     | Some (KOption et) ->
-        match isNull a, isNull b with
-        | true, true -> true
-        | false, false -> sameShallow et (snd (FSharpValue.GetUnionFields(a, t))).[0] (snd (FSharpValue.GetUnionFields(b, t))).[0]
+        match a, b with
+        | null, null -> true
+        | NonNull a, NonNull b -> sameShallow et ((snd (FSharpValue.GetUnionFields(a, t)))[0]) ((snd (FSharpValue.GetUnionFields(b, t)))[0])
         | _ -> false
     | Some (KTuple ets) ->
-        Array.forall id (Array.map3 sameShallow ets (FSharpValue.GetTupleFields a) (FSharpValue.GetTupleFields b))
+        match a, b with
+        | NonNull a, NonNull b -> Array.forall id (Array.map3 sameShallow ets (FSharpValue.GetTupleFields a) (FSharpValue.GetTupleFields b))
+        | _ -> unclassified t
     | Some KCarrier ->
+        match a, b with
+        | null, _ | _, null -> unclassified t
+        | a, b ->
         if FSharpType.IsRecord(t, true) then
             Array.forall id
                 (Array.map3 (fun (p: Reflection.PropertyInfo) x y -> sameShallow p.PropertyType x y)
@@ -189,7 +199,7 @@ let rec private sameShallow (t: Type) (a: obj) (b: obj) : bool =
 let private sameNode (a: IRExpr) (b: IRExpr) : bool =
     let ta, tb = exprTag (box a), exprTag (box b)
     ta = tb
-    && Array.forall id (Array.map3 sameShallow exprFieldTypes.[ta] (exprReaders.[ta] (box a)) (exprReaders.[tb] (box b)))
+    && Array.forall id (Array.map3 sameShallow (exprFieldTypes[ta]) (exprReaders[ta] (box a)) (exprReaders[tb] (box b)))
 
 /// Every root expression of a lowered program: binding values, function
 /// bodies, and the expression-valued module side tables.
@@ -214,7 +224,7 @@ type private ProgramOutcome =
 
 /// Checks (a) and (b) on one node: None, or why it fails.
 let private checkNode (e: IRExpr) : string option =
-    let name = exprCases.[exprTag (box e)].Name
+    let name = exprCases[exprTag (box e)].Name
     try
         let children = childrenOf e
         let oracle = oracleChildren e
@@ -257,10 +267,10 @@ let private synthesize (full: bool) (case: UnionCaseInfo) : IRExpr =
     let leaf () =
         next.Value <- next.Value + 1L
         IRLit (IRLitInt next.Value)
-    let rec value (t: Type) : obj =
+    let rec value (t: Type) : objnull =
         if t = exprType then box (leaf ())
         elif isList t then
-            let et = t.GetGenericArguments().[0]
+            let et = t.GetGenericArguments()[0]
             let cases = FSharpType.GetUnionCases t
             let empty = FSharpValue.MakeUnion(cases |> Array.find (fun c -> c.Name = "Empty"), [||])
             let cons = cases |> Array.find (fun c -> c.Name = "Cons")
@@ -270,7 +280,7 @@ let private synthesize (full: bool) (case: UnionCaseInfo) : IRExpr =
         elif isOpaque t || not (holds t) then
             if t.IsValueType then Activator.CreateInstance t else null
         elif isOption t then
-            if full then FSharpValue.MakeUnion(FSharpType.GetUnionCases(t).[1], [| value (t.GetGenericArguments().[0]) |])
+            if full then FSharpValue.MakeUnion(FSharpType.GetUnionCases(t)[1], [| value (t.GetGenericArguments()[0]) |])
             else null
         elif FSharpType.IsTuple t then FSharpValue.MakeTuple(FSharpType.GetTupleElements t |> Array.map value, t)
         elif FSharpType.IsRecord(t, true) then
@@ -278,10 +288,10 @@ let private synthesize (full: bool) (case: UnionCaseInfo) : IRExpr =
         elif FSharpType.IsUnion(t, true) then
             let cases = FSharpType.GetUnionCases(t, true)
             let weight (c: UnionCaseInfo) = c.GetFields() |> Array.filter (fun p -> holds p.PropertyType) |> Array.length
-            let c = if full then cases |> Array.maxBy weight else cases.[0]
+            let c = if full then cases |> Array.maxBy weight else cases[0]
             FSharpValue.MakeUnion(c, c.GetFields() |> Array.map (fun p -> value p.PropertyType), true)
         else unclassified t
-    FSharpValue.MakeUnion(case, case.GetFields() |> Array.map (fun p -> value p.PropertyType)) :?> IRExpr
+    unbox<IRExpr> (FSharpValue.MakeUnion(case, case.GetFields() |> Array.map (fun p -> value p.PropertyType)))
 
 /// The union's declaration alone: every field of every case has a classified type.
 let private declarationFailures () : string list =
@@ -338,10 +348,10 @@ let private runBlock (withCorpus: bool) : BlockResult =
         let outcomes = Array.create programs.Length NotLowered
         let options = Threading.Tasks.ParallelOptions(MaxDegreeOfParallelism = 4)
         Threading.Tasks.Parallel.For(0, programs.Length, options, fun i ->
-            let _, src = programs.[i]
+            let _, src = programs[i]
             // On a 64 MB stack, as every front end in the binary runs (Main, the
             // harness): a pool thread's 1 MB overflows on the deep programs.
-            outcomes.[i] <-
+            outcomes[i] <-
                 Blade.Runtime.runOnLargeStack (fun () ->
                     try
                         match fst (Lowering.lowerCaptured src) with
@@ -353,7 +363,7 @@ let private runBlock (withCorpus: bool) : BlockResult =
         let mutable seen = Set.empty
         let mutable bad = 0
         for i in 0 .. programs.Length - 1 do
-            match outcomes.[i] with
+            match outcomes[i] with
             | NotLowered -> ()
             | Checked (n, cs, fs) ->
                 lowered <- lowered + 1
@@ -361,7 +371,7 @@ let private runBlock (withCorpus: bool) : BlockResult =
                 seen <- Set.union seen cs
                 if not fs.IsEmpty then
                     bad <- bad + 1
-                    record false (fst programs.[i]) (String.concat "; " fs)
+                    record false (fst (programs[i])) (String.concat "; " fs)
         let unreached =
             exprCases
             |> Array.filter (fun c -> not (seen.Contains c.Tag)) |> Array.map _.Name |> List.ofArray

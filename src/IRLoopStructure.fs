@@ -59,8 +59,8 @@ let buildRawLoopLevels (arrayTypes: IRArrayType list) (_sDimsPerArray: int list)
             // single simplex) and fill the wrong number of cells in the
             // wrong order.
             if idx.Symmetry = SymWreath then
-                failwith (orbitStorageUnsupported "loop construction (buildRawLoopLevels)"
-                                                  (orbitLevelsOf idx))
+                Blade.Failure.unsupported (orbitStorageUnsupported "loop construction (buildRawLoopLevels)"
+                                                             (orbitLevelsOf idx))
             if idx.Kind = SDimension then
                 // A CompoundIdx is a SINGLE semantic axis -- it iterates its
                 // present cells, not a dense grid over the mask's dimensions --
@@ -699,9 +699,9 @@ let deduceOutputType
         // error before any output type is deduced. Loud rather than a silent
         // fall-through to the plain SymIdx/AntisymIdx record -- that record
         // would be a DIFFERENT wrong type, with no warning anywhere.
-        failwith (sprintf "internal: deduceOutputType reached a wreath tie whose kernel is not \
+        Blade.Failure.internalError "loop structure" (sprintf "deduceOutputType reached a wreath tie whose kernel is not \
 provably sign-odd in tied argument %d; the typecheck seam should have refused this application"
-                          argPos)
+                                                        argPos)
     | WreathNoTie ->
         // Step 1+2: Build output S-dim index types from the SINGLE canonical
         // axis grouping (rawAxisGroups) -- the same source iteration uses --

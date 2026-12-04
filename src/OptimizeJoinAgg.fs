@@ -40,27 +40,11 @@ module Blade.OptimizeJoinAgg
 open Blade.Types
 open Blade.IR
 open Blade.OptimizeGates
-
-type JoinAggPlan = {
-    JoinId: IRId
-    JoinName: string
-    /// The fold bindings, in program order (the last one frees the CSR).
-    Folds: IRId list
-    /// ST15 (lane H, G128): a fold over `compound(J, mask(J, p))` -- fold id
-    /// -> the payload predicate p, applied to each pair's payload on the
-    /// probe (the selected cells in J's lex order).
-    Filtered: Map<IRId, IRExpr>
-    /// The masks over J and the compounds over them that the filtered folds
-    /// replace: never emitted (nothing else reads them; not printed).
-    Elided: IRId list
-}
+open Blade.OptimizePlans
 
 module JoinAggTable =
-    open System.Threading
-    let private cell = new AsyncLocal<Map<IRId, JoinAggPlan>>()
-    let private get () = match box cell.Value with null -> Map.empty | _ -> cell.Value
-    let reset () = cell.Value <- Map.empty
-    let record (p: JoinAggPlan) = cell.Value <- Map.add p.JoinId p (get ())
+    let private get () = (plans ()).JoinAgg
+    let record (p: JoinAggPlan) = updatePlans (fun q -> { q with JoinAgg = Map.add p.JoinId p (get ()) })
     let tryJoin (id: IRId) : JoinAggPlan option = Map.tryFind id (get ())
     let tryFold (id: IRId) : JoinAggPlan option =
         get () |> Map.toSeq |> Seq.map snd |> Seq.tryFind (fun p -> List.contains id p.Folds)
@@ -167,7 +151,7 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
         let selections : Map<IRId, IRExpr> =
             modul.Bindings |> List.choose (fun b ->
                 match Map.tryFind b.Id modul.CompoundInits with
-                | Some (IRVar (d, _), IRVar (k, _)) when d = jid && maskOfJ.ContainsKey k -> Some (b.Id, maskOfJ.[k])
+                | Some (IRVar (d, _), IRVar (k, _)) when d = jid && maskOfJ.ContainsKey k -> Some (b.Id, maskOfJ[k])
                 | Some (IRVar (d, _), IRMask (IRVar (s, _), p)) when d = jid && s = jid -> Some (b.Id, p)
                 | _ -> None) |> Map.ofList
         let derived = Set.union (maskOfJ |> Map.toSeq |> Seq.map fst |> Set.ofSeq) (selections |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
@@ -257,7 +241,7 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
         let jIdx = arr |> Array.findIndex (fun b -> b.Id = jid)
         let lastFold = folds |> List.map (fun b -> arr |> Array.findIndex (fun x -> x.Id = b.Id)) |> List.fold max jIdx
         let writer =
-            arr.[jIdx + 1 .. lastFold] |> Array.tryFind (fun b ->
+            arr[jIdx + 1 .. lastFold] |> Array.tryFind (fun b ->
                 // the payload AND every executable extent it or its type carries
                 // (a write in a range bound -- Codex round 2)
                 let payload = Blade.Optimize.bindingPayload modul b
@@ -317,7 +301,7 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
             let filtered =
                 folds |> List.choose (fun b ->
                     match b.Value with
-                    | ReduceOfNamed (id, _, _, _) when selections.ContainsKey id -> Some (b.Id, selections.[id])
+                    | ReduceOfNamed (id, _, _, _) when selections.ContainsKey id -> Some (b.Id, selections[id])
                     | _ -> None) |> Map.ofList
             JoinAggTable.record { JoinId = jid; JoinName = jname; Folds = folds |> List.map _.Id
                                   Filtered = filtered; Elided = Set.toList derived }

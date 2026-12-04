@@ -247,7 +247,7 @@ let private unitGuessOfBody (ctx: Ctx) (fd: FunctionDecl) (stmts: NStmt list) : 
             // (a call the inliner left, a lambda-valued name) is unknown.
             let rec spine (h: Expr) = match h.Kind with ExprKind.ExprApp (h', _) -> spine h' | _ -> h
             (match (spine f).Kind with
-             | ExprKind.ExprVar n when Map.containsKey n env -> env.[n]
+             | ExprKind.ExprVar n when Map.containsKey n env -> env[n]
              | ExprKind.ExprVar "abs" -> (match args with [a] -> g a | _ -> Unknown)
              | ExprKind.ExprVar "fma" -> (match args with [a; b; c] -> add (mul (g a) (g b)) (g c) | _ -> Unknown)
              | ExprKind.ExprVar n when isMathIntrinsic n || isBinaryMathIntrinsic n ->
@@ -695,10 +695,10 @@ let private synthesizeJvp (ctx: Ctx) (trusted: bool) (fd: FunctionDecl) : Result
     // parameter -- `ad.jvp(ad.jvp(f))` printed (15, 10, 25, 0) for
     // (21, 14, 35, 0); the trusted second round skips the gate)
     let pickTangentPrefix (allNames: string list) =
-        let spelled = match mintedTaken.Value with null -> null | l -> l.Force ()
+        let spelled : System.Collections.Generic.HashSet<string> | null = match mintedTaken.Value with null -> null | l -> l.Force ()
         let used (cand: string) =
             allNames |> List.exists (fun n -> n.StartsWith cand)
-            || (not (isNull spelled) && spelled |> Seq.exists (fun n -> n.StartsWith cand))
+            || (match spelled with null -> false | spelled -> spelled |> Seq.exists (fun n -> n.StartsWith cand))
         tangentPrefix.Value <-
             (let rec pick k =
                 let cand = if k = 0 then "__t_" else $"__t{k}_"
@@ -1038,7 +1038,7 @@ let private expandModule (decls: Located<Decl> list) : Result<Located<Decl> list
                                 if gradDumpEnabled () then eprintfn "[grad dump] %s = %A" synthName gd
                                 available <- Map.add synthName gd available
                                 madeOrder.Add synthName
-                                madeMap.[synthName] <- (gd, fname))))
+                                madeMap[synthName] <- (gd, fname))))
                     (Ok ())
             // On failure, LEAVE synthSpan stamped (the `expand` boundary
             // reads it for the diagnostic). Reset on success only.
@@ -1060,7 +1060,7 @@ let private expandModule (decls: Located<Decl> list) : Result<Located<Decl> list
                         let mine =
                             madeOrder
                             |> Seq.filter (fun sn -> rootOf sn = fd.Name)
-                            |> Seq.map (fun sn -> { d with Value = DeclFunction (fst madeMap.[sn]) })
+                            |> Seq.map (fun sn -> { d with Value = DeclFunction (fst (madeMap[sn])) })
                             |> List.ofSeq
                         // An AD TARGET's OWN body is fused too, so the primal
                         // leg agrees structurally with the tangent leg. Fusion

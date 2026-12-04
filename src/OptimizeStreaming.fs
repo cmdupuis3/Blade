@@ -8,6 +8,7 @@ open Blade.IR
 open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
+open Blade.OptimizePlans
 open Blade.OptimizeStorage
 open Blade.OptimizeHotRow
 open Blade.OptimizeEpilogueLegs
@@ -52,16 +53,9 @@ let streamGroupFoldEnabled () = gateOn Blade.Knobs.streamGroupFold
 /// the plan evidence); the emitters' handshake: the group site sets
 /// `Emitted` when it skipped the pool (the peel then streams).
 module StreamGroupFoldTable =
-    open System.Threading
-    /// `Extra`: the LATER peels (D2 / G143 item 1), folded in the first
-    /// peel's run loop; `ExtraDone`: their C++ names, published by the first
-    /// peel's emission (each later peel then emits a comment only).
-    type Plan = { GroupId: IRId; SourceId: IRId; PeelId: IRId; MaxRun: int64; Evidence: string list; Emitted: bool ref
-                  Extra: (IRBinding * ApplyInfo) list; ExtraDone: Set<string> ref }
-    let private cell = new AsyncLocal<Map<IRId, Plan>>()
-    let private get () = match box cell.Value with null -> Map.empty | _ -> cell.Value
-    let reset () = cell.Value <- Map.empty
-    let record (p: Plan) = cell.Value <- Map.add p.GroupId p (get ())
+    type Plan = StreamGroupFoldTypes.Plan
+    let private get () = (plans ()).Streaming.StreamGroupFold
+    let record (p: Plan) = updatePlans (fun q -> { q with Streaming = { q.Streaming with StreamGroupFold = Map.add p.GroupId p (get ()) } })
     let tryGroup (id: IRId) : Plan option = Map.tryFind id (get ())
 
 let recordStreamGroupFold (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
@@ -172,16 +166,16 @@ let planStreamGroupFold (programFuncs: IRCallable list) (foreignRefs: Set<IRId>)
             do! require (not (modul.ProviderReads.ContainsKey b.Id)) "is a provider read (a read binding can exit at its site)"
             do! require (not (modul.ProviderWrites.ContainsKey b.Id || intervalHasProviderEffect modul b.Id)) "is a provider write or carries a provider effect"
             do! require (not (ps.Length <> 1)) "runs side-table operands at its site"
-            do! require (not (not (List.isEmpty (embeddedExtentExprs b.Value)) && (embeddedExtentExprs b.Value |> List.exists (fun x -> match x with IRLit _ -> false | _ -> true)))) "carries a computed extent in a type"
+            do! require (List.isEmpty (embeddedExtentExprs b.Value) || (embeddedExtentExprs b.Value |> List.forall (fun x -> match x with IRLit _ -> true | _ -> false))) "carries a computed extent in a type"
             do! require (not ((facts b.Value).MayWrite || writes b.Value || lifetimeBarrier b.Value)) "may write or holds a lifetime boundary"
             do! require (allocFreeScalar okVar b.Value) "is not an allocation-free closed scalar (non-string literals, earlier real / Bool module values, arithmetic, comparisons, logic, `if`; no call)"
             do! sgStatementTotal resolve deferred b }
         |> declineOf
     for gi in 0 .. arr.Length - 1 do
-        let gb = arr.[gi]
+        let gb = arr[gi]
         match gb.Value with
         | IRGroupBy (IRVar (aId, _), IRVar (segId, _)) when streamed.Contains aId ->
-            let spec = modul.ProviderReads.[aId]
+            let spec = modul.ProviderReads[aId]
             let segOffsets =
                 modul.Bindings |> List.tryPick (fun b ->
                     if b.Id = segId then (match b.Value with IRSegments (offs, _) -> Some offs | _ -> None) else None)
@@ -293,15 +287,12 @@ let streamMaskReplayEnabled () = gateOn Blade.Knobs.streamMaskReplay
 /// replay (a stale fallback to the stored mask would read an undeclared
 /// array: it is a codegen error instead).
 module MaskReplayTable =
-    open System.Threading
-    type Plan = { MaskId: IRId; CompoundId: IRId; SourceId: IRId; Predicate: IRExpr; Evidence: string list; Replayed: (string * string) option ref }
-    type private State = { ByMask: Map<IRId, Plan>; ByCompound: Map<IRId, Plan> }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> { ByMask = Map.empty; ByCompound = Map.empty } | _ -> cell.Value
-    let reset () = cell.Value <- { ByMask = Map.empty; ByCompound = Map.empty }
+    type Plan = MaskReplayTypes.Plan
+    let private get () = (plans ()).Streaming.MaskReplay
+    let private put (s: MaskReplayTableState) = updatePlans (fun p -> { p with Streaming = { p.Streaming with MaskReplay = s } })
     let record (p: Plan) =
         let s = get ()
-        cell.Value <- { ByMask = Map.add p.MaskId p s.ByMask; ByCompound = Map.add p.CompoundId p s.ByCompound }
+        put { ByMask = Map.add p.MaskId p s.ByMask; ByCompound = Map.add p.CompoundId p s.ByCompound }
     let tryMask (id: IRId) : Plan option = Map.tryFind id (get ()).ByMask
     let tryCompound (id: IRId) : Plan option = Map.tryFind id (get ()).ByCompound
 
@@ -352,7 +343,7 @@ let planStreamMaskReplay (programFuncs: IRCallable list) (foreignRefs: Set<IRId>
                 let yId = plan.CompoundId
                 match indexOf kb.Id, indexOf yId, Map.tryFind yId modul.CompoundInits with
                 | Some ki, Some yi, Some (IRVar (dId, _), IRVar (mId, _)) when ki < yi && mId = kb.Id ->
-                    let yb = arr.[yi]
+                    let yb = arr[yi]
                     if dId <> aId then Error $"`{yb.Name}` compounds another array than the mask source (the replay evaluates the predicate on the gathered cell)"
                     else
                     match stripUnits yb.Type with
@@ -387,7 +378,7 @@ let planStreamMaskReplay (programFuncs: IRCallable list) (foreignRefs: Set<IRId>
                         | Ok () ->
                         if (facts pc.Body).MayWrite || writes pc.Body then Error "the predicate may write"
                         else
-                        let between = [ ki + 1 .. yi - 1 ] |> List.map (fun i -> arr.[i])
+                        let between = [ ki + 1 .. yi - 1 ] |> List.map (fun i -> arr[i])
                         match between |> List.tryFind (fun b -> payloadWrites b || modul.ProviderWrites.ContainsKey b.Id) with
                         | Some b -> Error $"`{b.Name}` (between `{kb.Name}` and `{yb.Name}`) may write, is a provider write or holds a lifetime boundary"
                         | None ->
@@ -405,7 +396,7 @@ let planStreamMaskReplay (programFuncs: IRCallable list) (foreignRefs: Set<IRId>
                                      | [ ix ] -> (match ix.Extent with IRLit (IRLitInt n) when n >= 0L -> Blade.CostModel.Poly.konst n | _ -> Blade.CostModel.Poly.sym "n")
                                      | _ -> Blade.CostModel.Poly.sym "n")
                                 | _ -> Blade.CostModel.Poly.sym "n"
-                            let src = (match indexOf aId with Some ai -> arr.[ai].Name | None -> "A")
+                            let src = (match indexOf aId with Some ai -> arr[ai].Name | None -> "A")
                             let sweep = { Blade.CostModel.emptyStep with STraffic = [ (src, Blade.CostModel.Poly.scale 2L nSym) ] }
                             let m =
                                 Blade.CostModel.seqSteps
@@ -480,12 +471,9 @@ let keyedProjectionEnabled () = gateOn Blade.Knobs.keyedProjection
 /// emitter publishes the cell names (`Cells`) when it took the sweep, which
 /// the expression renderer reads.
 module KeyedProjectionTable =
-    open System.Threading
-    type Plan = { ReadId: IRId; Cells: int64 list; Evidence: string list; Emitted: Map<int64, string> ref }
-    let private cell = new AsyncLocal<Map<IRId, Plan>>()
-    let private get () = match box cell.Value with null -> Map.empty | _ -> cell.Value
-    let reset () = cell.Value <- Map.empty
-    let record (p: Plan) = cell.Value <- Map.add p.ReadId p (get ())
+    type Plan = KeyedProjectionTypes.Plan
+    let private get () = (plans ()).Streaming.KeyedProjection
+    let record (p: Plan) = updatePlans (fun q -> { q with Streaming = { q.Streaming with KeyedProjection = Map.add p.ReadId p (get ()) } })
     let tryRead (id: IRId) : Plan option = Map.tryFind id (get ())
     /// The scalar a keyed read `A(k)` renders as, once the read emitted its sweep.
     let tryCell (id: IRId) (k: int64) : string option =
@@ -549,6 +537,7 @@ let planKeyedCellProjection (foreignRefs: Set<IRId>) (singleModule: bool) (modul
                     | IndexOfNamed (id, _, [ IRLit (IRLitInt k) ], _) when id = b.Id -> keyed.Add k
                     | IRVar (id, _) when id = b.Id -> others <- others + 1
                     | IRAssign (t, _) ->
+                        // WALKER: spine -- follows an assignment target to its named root; default false = "root is not the read", safe because planKeyedCellProjection's census still counts that target's IRVar as a non-keyed use and kpKeyedOnly declines
                         let rec root (x: IRExpr) =
                             match x with
                             | IRIndex (r, _, _) | IRFieldAccess (r, _) | IRTupleProj (r, _, _) -> root r
@@ -666,43 +655,24 @@ let sinkStreamMode () : SinkStreamMode =
     | Blade.Toolchain.SwitchOther v when v.Trim().ToLowerInvariant() = "always" -> SinkStreamAlways
     | _ -> SinkStreamCost
 
-type SinkStreamPlan =
-    { ProducerId: IRId
-      ProducerName: string
-      WriteId: IRId
-      Apply: ApplyInfo
-      Kernel: IRCallable
-      Extent: int64
-      /// Cells per block of the bounded buffer.
-      Block: int64
-      /// A Float element: the BL8015 validation pass runs first.
-      Validate: bool
-      Evidence: string list
-      /// Set by the C++ emitter at the producer's site when it omitted y
-      /// (it re-checks renderability there); the write site streams only then.
-      Taken: bool ref }
-
 module SinkStreamTable =
-    open System.Threading
-    type State = { Producers: Map<IRId, SinkStreamPlan>; Writes: Map<IRId, IRId>; Inputs: Set<IRId> }
-    let private empty = { Producers = Map.empty; Writes = Map.empty; Inputs = Set.empty }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> empty | _ -> cell.Value
-    let reset () = cell.Value <- empty
+    type State = SinkStreamTableState
+    let private get () = (plans ()).Streaming.SinkStream
+    let private put (s: State) = updatePlans (fun p -> { p with Streaming = { p.Streaming with SinkStream = s } })
     /// Records a plan; `inputs` are the operands and captures the moved
     /// producer reads at the write's site (they must stay live until then).
     let record (p: SinkStreamPlan) (inputs: Set<IRId>) =
         let s = get ()
-        cell.Value <- { Producers = Map.add p.ProducerId p s.Producers; Writes = Map.add p.WriteId p.ProducerId s.Writes
-                        Inputs = Set.union inputs s.Inputs }
+        put { Producers = Map.add p.ProducerId p s.Producers; Writes = Map.add p.WriteId p.ProducerId s.Writes
+              Inputs = Set.union inputs s.Inputs }
     let tryProducer (id: IRId) = Map.tryFind id (get ()).Producers
     let tryWrite (id: IRId) = Map.tryFind id (get ()).Writes |> Option.bind (fun p -> Map.tryFind p (get ()).Producers)
     /// The C++ emitter's decline at the producer's site: both bindings then
     /// take their ordinary emission (the write finds no plan).
     let remove (producerId: IRId) =
         let s = get ()
-        cell.Value <- { s with Producers = Map.remove producerId s.Producers
-                               Writes = s.Writes |> Map.filter (fun _ pid -> pid <> producerId) }
+        put { s with Producers = Map.remove producerId s.Producers
+                     Writes = s.Writes |> Map.filter (fun _ pid -> pid <> producerId) }
     /// A producer, write or moved-producer input this plan owns (other
     /// plans' claim registries; the early pool-release schedule).
     let contains (id: IRId) =
@@ -715,9 +685,9 @@ let recordSinkStream (subject: string) (outcome: Blade.Effects.DecisionOutcome) 
           Span = declSpanOf subject; Subject = subject
           Outcome = outcome; Evidence = evidence }
 
-/// Plan the streamed sinks. Every module binding that is the source of a
-/// provider write gets a verdict (declines recorded here; an admitted plan is
-/// recorded by the C++ emitter, which knows whether it streamed).
+// Plan the streamed sinks. Every module binding that is the source of a
+// provider write gets a verdict (declines recorded here; an admitted plan is
+// recorded by the C++ emitter, which knows whether it streamed).
 // ---- the provider sink stream's admission, the named checks (cleanup K9) ----
 // planProviderSinkStream's verdict runs its groups of checks in order, each an
 // `admission { }` block, in the order the ladders it replaces tested them.
@@ -783,9 +753,9 @@ let planProviderSinkStream (programFuncs: IRCallable list) (foreignRefs: Set<IRI
         elif AliasElideTable.contains id then Some "the read-only alias plan"
         elif (GroupViewTable.tryGroup id).IsSome || (GroupViewTable.tryUngroup id).IsSome then Some "the structural group view"
         elif GroupRowMapTable.contains id then Some "the group-rowmap plan"
-        elif (Blade.Types.PoolReuseTable.tryDonor id).IsSome
-             || (Blade.Types.PoolReuseTable.donors () |> Map.exists (fun k v -> k = id || v = id))
-             || (Blade.Types.PoolReuseTable.returnDonors () |> Map.exists (fun k v -> k = id || v = id)) then Some "scratch pool reuse"
+        elif (Blade.OptimizePlans.PoolReuseTable.tryDonor id).IsSome
+             || (Blade.OptimizePlans.PoolReuseTable.donors () |> Map.exists (fun k v -> k = id || v = id))
+             || (Blade.OptimizePlans.PoolReuseTable.returnDonors () |> Map.exists (fun k v -> k = id || v = id)) then Some "scratch pool reuse"
         else None
     for KeyValue (wid, w) in modul.ProviderWrites do
         match Map.tryFind w.SourceId byId, Map.tryFind w.SourceId indexOf, Map.tryFind wid indexOf with
@@ -909,7 +879,7 @@ let planProviderSinkStream (programFuncs: IRCallable list) (foreignRefs: Set<IRI
                 | Some why -> fail why
                 | None ->
                 // THE SNAPSHOT: nothing between y's site and the write's site writes.
-                let between = [ yi + 1 .. wi - 1 ] |> List.map (fun i -> arr.[i])
+                let between = [ yi + 1 .. wi - 1 ] |> List.map (fun i -> arr[i])
                 let writer =
                     between |> List.tryFind (fun b ->
                         let p = payloadOf b.Id b.Value

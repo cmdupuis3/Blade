@@ -623,7 +623,7 @@ let private derivePolyDecl (name: string) (s: Spec) (k: int) (sOut: Spec) : Resu
         let entries =
             [ for r in 0 .. occ.Rows.Length - 1 do
                 for i in 0 .. tbl.Cells.Length - 1 do
-                  if abs occ.Rows.[r].[i] > 1e-12 then yield (dstBase + r, i, occ.Rows.[r].[i]) ]
+                  if abs (occ.Rows[r][i]) > 1e-12 then yield (dstBase + r, i, occ.Rows[r][i]) ]
         let nm = fresh "tt"
         stmts.Add (sLet (nm + "_d") (intArrLit (entries |> List.map (fun (a, _, _) -> a))))
         stmts.Add (sLet (nm + "_s") (intArrLit (entries |> List.map (fun (_, b, _) -> b))))
@@ -1300,7 +1300,7 @@ type private ElabState = {
     mutable SigmoidName: string option
 }
 
-let private fingerprint (op: string) (parts: obj) : string =
+let private fingerprint (op: string) (parts: objnull) : string =
     op + "|" + Blade.StableKey.text parts
 
 /// Resolve a static-argument expression: must be a plain variable naming a

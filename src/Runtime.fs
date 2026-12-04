@@ -38,7 +38,7 @@ let largeStackBytes = 256 * 1024 * 1024
 /// on thrown exceptions see identical behavior to a direct call.
 let runOnLargeStack (work: unit -> 'T) : 'T =
     let mutable result = Unchecked.defaultof<'T>
-    let mutable captured : ExceptionDispatchInfo = null
+    let mutable captured : ExceptionDispatchInfo | null = null
     let body () =
         try result <- work ()
         with ex -> captured <- ExceptionDispatchInfo.Capture ex

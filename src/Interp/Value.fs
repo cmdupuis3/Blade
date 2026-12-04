@@ -236,7 +236,7 @@ and [<ReferenceEquality>] Env = {
 type TupleKeyComparer() =
     interface System.Collections.Generic.IEqualityComparer<int64[]> with
         member _.Equals(a, b) =
-            a.Length = b.Length && Array.forall2 (=) a b
+            match a, b with null, null -> true | null, _ | _, null -> false | a, b -> a.Length = b.Length && Array.forall2 (=) a b
         member _.GetHashCode(a) =
             let mutable h = 17
             for v in a do
@@ -263,12 +263,12 @@ let rec envTryFind (env: Env) (id: IRId) : ValueRef option =
 /// the cell. Rebinding in the same scope replaces the cell (lexical shadowing).
 let envBind (env: Env) (id: IRId) (v: Value) : ValueRef =
     let cell = { V = v }
-    env.Vars.[id] <- cell
+    env.Vars[id] <- cell
     cell
 
 /// Bind an existing cell (closure capture / by-reference parameter passing).
 let envBindRef (env: Env) (id: IRId) (cell: ValueRef) : unit =
-    env.Vars.[id] <- cell
+    env.Vars[id] <- cell
 
 // Store / array deep copy.
 
@@ -312,7 +312,7 @@ type DeferReading =
 
 /// The reading a raw BLADE_INTERP_READING value selects (`null` = unset);
 /// anything but `binding` / `use` (trimmed, any case) reads as unset.
-let deferReadingOf (raw: string) : DeferReading =
+let deferReadingOf (raw: string | null) : DeferReading =
     match raw with
     | null -> ReadingToday
     | s ->

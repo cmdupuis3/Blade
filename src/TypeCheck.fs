@@ -72,7 +72,7 @@ let private crossModuleDeclErrors (env: TypeEnv) (program: Program) : CompileErr
                 | true, (firstMod, firstSpan) when firstMod <> modName ->
                     refuse span (DuplicateDecl (kind, n, siteOf firstSpan span, Some firstMod))
                 | true, _ -> ()
-                | _ -> seenUnqualified.[kind + "\u0000" + n] <- (modName, span)
+                | _ -> seenUnqualified[kind + "\u0000" + n] <- (modName, span)
         for d in m.Decls do
             match d.Value with
             | DeclType td ->
@@ -87,7 +87,7 @@ let private crossModuleDeclErrors (env: TypeEnv) (program: Program) : CompileErr
                         match seenCtors.TryGetValue key with
                         | true, (_, firstSpan) ->
                             refuse d.Span (DuplicateDecl ("constructor", v.Name, siteOf firstSpan d.Span, None))
-                        | _ -> seenCtors.[key] <- (modName, d.Span)
+                        | _ -> seenCtors[key] <- (modName, d.Span)
                 | _ -> ()
             | _ -> ()
     List.ofSeq errors
@@ -123,7 +123,7 @@ and rangeFedLambdaParamsWithBounds (modul: TypedModule)
     let staticBounds (a: TypedExpr) (slot: int) =
         match a.Kind with
         | TExprRange ixs when slot < ixs.Length ->
-            let ix = ixs.[slot]
+            let ix = ixs[slot]
             match ix.Tag |> Option.bind haloAccessOfTag with
             // A dense HALO window parameter: the positions its in-reach reads
             // `w(o)` produce, [0, M + Shrink) over a shrunk extent M -- the
@@ -152,9 +152,9 @@ and rangeFedLambdaParamsWithBounds (modul: TypedModule)
     let lambdaOf = System.Collections.Generic.Dictionary<IRId, IRId>()
     let feeds = System.Collections.Generic.Dictionary<IRId, (int64 * int64) option>()
     let bump (d: System.Collections.Generic.Dictionary<IRId, int>) k =
-        d.[k] <- (match d.TryGetValue k with | true, n -> n + 1 | _ -> 1)
+        d[k] <- (match d.TryGetValue k with | true, n -> n + 1 | _ -> 1)
     let noteFeed (pid: IRId) (b: (int64 * int64) option) =
-        feeds.[pid] <-
+        feeds[pid] <-
             match feeds.TryGetValue pid, b with
             | (true, None), _ | _, None -> None
             | (true, Some (l0, h0)), Some (l, h) -> Some (min l0 l, max h0 h)
@@ -163,7 +163,7 @@ and rangeFedLambdaParamsWithBounds (modul: TypedModule)
         match li.Params with
         | p0 :: _ ->
             bump kernelOcc p0.VarId
-            for p in li.Params do lambdaOf.[p.VarId] <- p0.VarId
+            for p in li.Params do lambdaOf[p.VarId] <- p0.VarId
         | [] -> ()
     let feed (p: TypedParam) (a: TypedExpr) (slot: int) =
         fed.Add p.VarId |> ignore
@@ -220,7 +220,7 @@ and rangeFedLambdaParamsWithBounds (modul: TypedModule)
         | Some lh, (true, l0) ->
             let all = match lambdaOcc.TryGetValue l0 with | true, n -> n | _ -> 0
             let asKernel = match kernelOcc.TryGetValue l0 with | true, n -> n | _ -> 0
-            if all = asKernel then bounds.[pid] <- lh
+            if all = asKernel then bounds[pid] <- lh
         | _ -> ()
     (fed, bounds)
 
@@ -258,7 +258,7 @@ and rangeFedLambdaParamsWithBounds (modul: TypedModule)
 /// defers to the use, `generalizeArrowLetLambdas` does not turn it into a
 /// generic declaration) even when the splice removed its last value use
 /// (Codex diff review round 3: `log(x / scale)` over metres, BL3006).
-let private splicedLambdaBindings = System.Runtime.CompilerServices.ConditionalWeakTable<Pattern, obj>()
+let private splicedLambdaBindings = System.Runtime.CompilerServices.ConditionalWeakTable<Pattern, objnull>()
 
 let private generalizeArrowLetLambdas (decls: Located<Decl> list) : Located<Decl> list =
     let mapPre = Blade.Unfold.mapExprPre
@@ -506,11 +506,11 @@ let private instantiateLetLambdaKernels (imports: ImportDecl list) (decls: Locat
         // a declaration that introduces a name a live candidate depends on
         // (or any type-level declaration) ends that candidate's reach,
         // including at this declaration itself
-        let intro = introduces arr.[j].Value |> Set.ofList
+        let intro = introduces (arr[j].Value) |> Set.ofList
         live.RemoveAll(fun (_, _, names, _, _) ->
-            typeLevel arr.[j].Value || not (Set.isEmpty (Set.intersect names intro))) |> ignore
+            typeLevel (arr[j].Value) || not (Set.isEmpty (Set.intersect names intro))) |> ignore
         if live.Count > 0 then
-            let binders = bindersOf arr.[j].Value
+            let binders = bindersOf (arr[j].Value)
             let here =
                 live
                 |> Seq.filter (fun (_, _, names, _, _) -> not (names |> Set.exists binders.Contains))
@@ -541,15 +541,15 @@ let private instantiateLetLambdaKernels (imports: ImportDecl list) (decls: Locat
                     { fd with Body = rw fd.Body
                               Params = fd.Params |> List.map (fun p -> { p with Default = Option.map rw p.Default }) }
                 let v =
-                    match cur.[j].Value with
+                    match cur[j].Value with
                     | DeclLet b -> DeclLet { b with Value = rw b.Value }
                     | DeclStatic b -> DeclStatic { b with Value = rw b.Value }
                     | DeclFunction fd -> DeclFunction (rwFn fd)
                     | DeclImpl impl -> DeclImpl { impl with Methods = impl.Methods |> List.map rwFn }
                     | other -> other
-                cur.[j] <- { cur.[j] with Value = v }
+                cur[j] <- { cur[j] with Value = v }
         // this declaration as a candidate, its (rewritten) source
-        match cur.[j].Value with
+        match cur[j].Value with
         | DeclLet b when b.Mutability = BindLet && b.Type.IsNone ->
             (match b.Pattern.Kind, b.Value.Kind with
              | PatternKind.PatVar name, ExprKind.ExprLambda (parms, _, _) when not parms.IsEmpty ->
@@ -670,7 +670,7 @@ let private storedAliasWriteProof (decls: Located<Decl> list) (imports: ImportDe
         let mutable w = Set.empty
         let mutable writingDecls = Set.empty
         for i in 0 .. facts.Length - 1 do
-            let (bs, _, assigns, foreign) = facts.[i]
+            let (bs, _, assigns, foreign) = facts[i]
             if assigns || foreign then
                 writingDecls <- writingDecls.Add i
                 w <- Set.union w (Set.ofList bs)
@@ -678,19 +678,19 @@ let private storedAliasWriteProof (decls: Located<Decl> list) (imports: ImportDe
         while changed do
             changed <- false
             for i in 0 .. facts.Length - 1 do
-                if not (writingDecls.Contains i) && not (Set.isEmpty (Set.intersect refsTop.[i] w)) then
-                    let (bs, _, _, _) = facts.[i]
+                if not (writingDecls.Contains i) && not (Set.isEmpty (Set.intersect (refsTop[i]) w)) then
+                    let (bs, _, _, _) = facts[i]
                     writingDecls <- writingDecls.Add i
                     w <- Set.union w (Set.ofList bs)
                     changed <- true
         w
     let writingDecl (i: int) =
-        let (_, _, assigns, foreign) = facts.[i]
-        assigns || foreign || not (Set.isEmpty (Set.intersect refsTop.[i] writingNames))
+        let (_, _, assigns, foreign) = facts[i]
+        assigns || foreign || not (Set.isEmpty (Set.intersect (refsTop[i]) writingNames))
     let nameOfDecl (i: int) =
-        match facts.[i] with
+        match facts[i] with
         | (b :: _, _, _, _) -> $"`{b}`"
-        | _ -> $"the declaration at line {decls.[i].Span.StartLine}"
+        | _ -> $"the declaration at line {decls[i].Span.StartLine}"
     let named (ns: Set<string>) = ns |> Set.toList |> List.map (fun n -> $"`{n}`") |> String.concat ", "
     fun (root: string) (rootIsCall: bool) (seedNames: string list) ->
         match importedElsewhere with
@@ -707,7 +707,7 @@ let private storedAliasWriteProof (decls: Located<Decl> list) (imports: ImportDe
                     if not (seen.Contains n) then
                         seen <- seen.Add n
                         match Map.tryFind n declOf with
-                        | Some i -> for m in refsTop.[i] do visit m
+                        | Some i -> for m in refsTop[i] do visit m
                         | None -> ()
                 visit root
                 seen.Remove root
@@ -717,8 +717,8 @@ let private storedAliasWriteProof (decls: Located<Decl> list) (imports: ImportDe
         while changed do
             changed <- false
             for i in 0 .. facts.Length - 1 do
-                let (bs, _, _, _) = facts.[i]
-                if not (Set.isEmpty (Set.intersect refsTop.[i] members))
+                let (bs, _, _, _) = facts[i]
+                if not (Set.isEmpty (Set.intersect (refsTop[i]) members))
                    && bs |> List.exists (fun b -> not (members.Contains b)) then
                     members <- Set.union members (Set.ofList bs)
                     changed <- true
@@ -733,15 +733,15 @@ let private storedAliasWriteProof (decls: Located<Decl> list) (imports: ImportDe
             (reachDecls |> List.tryFind writingDecl)
             |> Option.orElse (
                 [ 0 .. facts.Length - 1 ] |> List.tryFind (fun i ->
-                    not (Set.isEmpty (Set.intersect refsTop.[i] members)) && writingDecl i))
+                    not (Set.isEmpty (Set.intersect (refsTop[i]) members)) && writingDecl i))
         match offender with
         | Some i ->
-            let (_, _, assigns, foreign) = facts.[i]
+            let (_, _, assigns, foreign) = facts[i]
             let how =
                 if assigns then "holds an assignment (a write to local storage counts: the copy it relies on is the one an identity-transparent alias removes)"
                 elif foreign then "names another module's code or a qualified name (its writes are not judged here)"
-                else $"""names a definition that may write ({named (Set.intersect refsTop.[i] writingNames)})"""
-            let hit = Set.intersect refsTop.[i] members
+                else $"""names a definition that may write ({named (Set.intersect (refsTop[i]) writingNames)})"""
+            let hit = Set.intersect (refsTop[i]) members
             if hit.IsEmpty then Error $"{nameOfDecl i} (in the reach of `{root}`, whose cells may be shared with what it names) {how}"
             else Error $"{nameOfDecl i} names {named hit} and {how}"
         | None ->
@@ -832,7 +832,7 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
         match StaticEval.resolveStatics declsForStaticResolution with
         | Ok (se, failures) ->
             staticWidths.Clear()
-            for kv in se.Widths do staticWidths.[kv.Key] <- kv.Value
+            for kv in se.Widths do staticWidths[kv.Key] <- kv.Value
             let env' = { env with StaticValues = Map.fold (fun acc k v -> Map.add k v acc) env.StaticValues se.Values }
             let errs =
                 failures |> List.map (fun (f: StaticEval.StaticFailure) ->
@@ -895,7 +895,7 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
     let replayDecls = System.Collections.Generic.HashSet<string>()
     let mutable declPos = 0
     while declPos < pendingDecls.Count do
-        let d = pendingDecls.[declPos]
+        let d = pendingDecls[declPos]
         declPos <- declPos + 1
         (match d.Value with
          | DeclLet b when (match b.Value.Kind with ExprKind.ExprRecArray _ -> true | _ -> false) ->
@@ -1330,7 +1330,7 @@ let private providerTypeClashErrors (env: TypeEnv) (program: Program) : CompileE
                     if isMain || n.StartsWith "__" then n
                     else (modName + "." + n).Replace(".", "__")
                 if not (seen.ContainsKey emitted) then
-                    seen.[emitted] <- ($"the {what} '{n}' declared in {at}", kind)
+                    seen[emitted] <- ($"the {what} '{n}' declared in {at}", kind)
             let enumTarget (values: Expr) =
                 match values.Kind with
                 | ExprKind.ExprArrayLit es when not es.IsEmpty
@@ -1361,7 +1361,7 @@ let private providerTypeClashErrors (env: TypeEnv) (program: Program) : CompileE
             resetCurrentStmtSpan ()
             errors.Add (locateError span env (ProviderTypeClash (n, shown, binding, site, other)))
         | true, _ -> ()
-        | _ -> seen.[n] <- ($"the provider load '{binding}' {site}", kind)
+        | _ -> seen[n] <- ($"the provider load '{binding}' {site}", kind)
     List.ofSeq errors
 
 let checkProgram (program: Program) : TypedProgram * IRBuilder * CompileError list * string list =
@@ -1474,7 +1474,7 @@ let private unreadableStoreErrors (program: Program) : CompileError list =
                 | DeclLet { Pattern = { Kind = PatternKind.PatVar root }; Value = ({ Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprField ({ Kind = ExprKind.ExprVar alias }, "load") }, [{ Kind = ExprKind.ExprLit (LitString path) }]) } as value) }
                 | DeclStatic { Pattern = { Kind = PatternKind.PatVar root }; Value = ({ Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprField ({ Kind = ExprKind.ExprVar alias }, "load") }, [{ Kind = ExprKind.ExprLit (LitString path) }]) } as value) }
                     when aliases.ContainsKey alias ->
-                    let pname = aliases.[alias]
+                    let pname = aliases[alias]
                     let failure =
                         try
                             (Blade.ProviderRegistry.tryFind pname).Value.LoadAsModule (IRBuilder()) root path |> ignore
@@ -1483,7 +1483,7 @@ let private unreadableStoreErrors (program: Program) : CompileError list =
                         | :? System.DllNotFoundException -> None
                         | :? System.TypeInitializationException as tix
                             when (tix.InnerException :? System.DllNotFoundException) -> None
-                        | ex -> Some ex.Message
+                        | ex when not (Blade.Failure.mustSurface ex) -> Some ex.Message
                     match failure with
                     | Some detail ->
                         yield { Error = ProviderStoreUnresolvable (pname, path, detail)
@@ -1655,8 +1655,8 @@ let private sectionValuesAsLambdas (program: Program) : Program =
     let sectionOf = System.Collections.Generic.Dictionary<string, BinOp>()
     let uses = System.Collections.Generic.Dictionary<string, int>()
     let kernelUses = System.Collections.Generic.Dictionary<string, int>()
-    let count (d: System.Collections.Generic.Dictionary<string, int>) (n: string) = d.[n] <- (match d.TryGetValue n with | true, c -> c + 1 | _ -> 1)
-    let bind (n: string) = binders.[n] <- (match binders.TryGetValue n with | true, c -> c + 1 | _ -> 1)
+    let count (d: System.Collections.Generic.Dictionary<string, int>) (n: string) = d[n] <- (match d.TryGetValue n with | true, c -> c + 1 | _ -> 1)
+    let bind (n: string) = binders[n] <- (match binders.TryGetValue n with | true, c -> c + 1 | _ -> 1)
     let rec rootName (e: Expr) =
         match e.Kind with
         | ExprKind.ExprVar n -> Some n
@@ -1676,7 +1676,7 @@ let private sectionValuesAsLambdas (program: Program) : Program =
     let scanBinding (b: Binding) =
         patBinders b.Pattern |> List.iter bind
         match b.Pattern.Kind, b.Mutability, b.Value.Kind with
-        | PatternKind.PatVar n, (BindLet | BindConst), ExprKind.ExprSection op when valueOp op -> sectionOf.[n] <- op
+        | PatternKind.PatVar n, (BindLet | BindConst), ExprKind.ExprSection op when valueOp op -> sectionOf[n] <- op
         | _ -> ()
     let rec scanStmt (s: Stmt) =
         match s with
@@ -1716,12 +1716,12 @@ let private sectionValuesAsLambdas (program: Program) : Program =
     let onlyKernel (n: string) =
         program.Modules.Length = 1
         && (match kernelUses.TryGetValue n with | true, k -> k > 0 | _ -> false)
-        && binders.[n] = 1 && not (assigned.Contains n)
+        && binders[n] = 1 && not (assigned.Contains n)
         && (match uses.TryGetValue n with | true, u -> u | _ -> 0) = (match kernelUses.TryGetValue n with | true, k -> k | _ -> 0)
     let kernelSection (e: Expr) : Expr option =
         match e.Kind with
-        | ExprKind.ExprVar n when sectionOf.ContainsKey n && binders.[n] = 1 && not (assigned.Contains n) && not (onlyKernel n) ->
-            Some (inheritSpan e (ExprKind.ExprSection sectionOf.[n]))
+        | ExprKind.ExprVar n when sectionOf.ContainsKey n && binders[n] = 1 && not (assigned.Contains n) && not (onlyKernel n) ->
+            Some (inheritSpan e (ExprKind.ExprSection (sectionOf[n])))
         | _ -> None
     let rec rw (e: Expr) : Expr = Blade.Unfold.mapExprPre visit e
     and visit (x: Expr) : Expr option =
@@ -1771,7 +1771,10 @@ let rec typeCheck (program: Program) : Result<TypedProgram * IRBuilder * string 
         // The checker already named a store: nothing to add.
         if errors |> List.exists isStoreError then Error errors
         else
-            match (try unreadableStoreErrors program with _ -> []) with
+            // The store scan only adds a cause to errors already found: any failure
+            // of its own answers "nothing to add" -- but an internal failure or a
+            // stack-guard trip surfaces as itself (K17).
+            match (try unreadableStoreErrors program with ex when not (Blade.Failure.mustSurface ex) -> []) with
             | [] -> Error errors
             // Cause first, then what it broke.
             | stores -> Error (stores @ errors)

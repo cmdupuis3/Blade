@@ -121,7 +121,7 @@ let private deepNeg (n: int) : IRExpr =
 
 /// Run this binary as a subprocess: (exit code, stdout, stderr).
 let private runSelf (args: string list) (env: (string * string) list) (cwd: string) : int * string * string =
-    let psi = System.Diagnostics.ProcessStartInfo(Environment.ProcessPath)
+    let psi = System.Diagnostics.ProcessStartInfo(match Environment.ProcessPath with null -> Blade.Failure.unreachable "stack-guard tests" "the test process has no executable path" | p -> p)
     for a in args do psi.ArgumentList.Add a
     psi.WorkingDirectory <- cwd
     psi.UseShellExecute <- false
@@ -129,7 +129,7 @@ let private runSelf (args: string list) (env: (string * string) list) (cwd: stri
     psi.RedirectStandardError <- true
     psi.Environment["BLADE_PRINT_FORM"] <- "test"
     for (k, v) in env do psi.Environment[k] <- v
-    use p = System.Diagnostics.Process.Start psi
+    use p = Blade.Nullness.startProcess psi
     let o = Runtime.readToEndOffPool p.StandardOutput
     let e = Runtime.readToEndOffPool p.StandardError
     if not (p.WaitForExit 300000) then
@@ -138,7 +138,7 @@ let private runSelf (args: string list) (env: (string * string) list) (cwd: stri
     else (p.ExitCode, o.Result, e.Result)
 
 let private gppOnPath () =
-    (Environment.GetEnvironmentVariable "PATH").Split(Path.PathSeparator)
+    (match Environment.GetEnvironmentVariable "PATH" with null -> "" | p -> p).Split(Path.PathSeparator)
     |> Array.exists (fun d -> try File.Exists(Path.Combine(d, "g++.exe")) || File.Exists(Path.Combine(d, "g++")) with _ -> false)
 
 let private stackOverflowExit = int 0xC00000FDu
@@ -217,6 +217,10 @@ let runStackGuardTests () : BlockResult =
     record (tooDeepIn "IR traversal" rewriteR) "IR walkers: rewriteTopDown over 200,000 levels is BL7006 (IR traversal)" (describe rewriteR)
     let mapR = onSmallStack (fun () -> mapIRExpr id deep)
     record (tooDeepIn "IR traversal" mapR) "IR walkers: mapIRExpr over 200,000 levels is BL7006 (IR traversal)" (describe mapR)
+    // The cache-key printer (K17): a key of a tree too deep is BL7006 (Failure.checkStack), not an untyped
+    // InsufficientExecutionStackException, which the lowering funnel would call an internal error.
+    let keyR = onSmallStack (fun () -> Blade.StableKey.text (box deep))
+    record (tooDeepIn "stable key" keyR) "key printer: StableKey.text of a 200,000-level IR tree is BL7006 (stable key)" (describe keyR)
 
     // typeOf's memo warmed on the large stack first, so the generator's own guard is the one that answers
     // (typeOf's reconstruction is guarded too, as "IR traversal").

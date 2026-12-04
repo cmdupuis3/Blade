@@ -87,10 +87,10 @@ let private assembleP (prec: int) (sign: string) (digits: string) (x: int) : str
 /// signed) digit run -- the one spelling a float shares with an integer. See
 /// TYPED FLOAT SPELLING in the header.
 let markFloat (s: string) : string =
-    let start = if s.Length > 0 && (s.[0] = '-' || s.[0] = '+') then 1 else 0
+    let start = if s.Length > 0 && (s[0] = '-' || s[0] = '+') then 1 else 0
     let mutable bare = s.Length > start
     for i in start .. s.Length - 1 do
-        if not (Char.IsAsciiDigit s.[i]) then bare <- false
+        if not (Char.IsAsciiDigit (s[i])) then bare <- false
     if bare then s + ".0" else s
 
 /// BLADE_PRINT_BITS, the exact-bits channel (round 6: the interpreter reads it

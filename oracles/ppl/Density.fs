@@ -58,9 +58,9 @@ module Density =
             log (System.Math.PI / abs (sin (System.Math.PI * x))) - lgamma (1.0 - x)
         else
             let z = x - 1.0
-            let mutable a = lanczosC.[0]
+            let mutable a = lanczosC[0]
             for i in 1 .. lanczosC.Length - 1 do
-                a <- a + lanczosC.[i] / (z + float i)
+                a <- a + lanczosC[i] / (z + float i)
             let t = z + lanczosG + 0.5
             0.5 * ln2pi + (z + 0.5) * log t - t + log a
 
@@ -209,13 +209,13 @@ module Expansion =
     /// He_0 = 1, He_1 = z, He_(m+1) = z He_m - m He_(m-1).
     let hermiteTable (n: int) (z: float) : float[] =
         let h = Array.zeroCreate (max 1 (n + 1))
-        h.[0] <- 1.0
-        if n >= 1 then h.[1] <- z
+        h[0] <- 1.0
+        if n >= 1 then h[1] <- z
         for m in 1 .. n - 1 do
-            h.[m + 1] <- z * h.[m] - float m * h.[m - 1]
+            h[m + 1] <- z * h[m] - float m * h[m - 1]
         h
 
-    let hermite (n: int) (z: float) : float = (hermiteTable n z).[n]
+    let hermite (n: int) (z: float) : float = (hermiteTable n z)[n]
 
     // -----------------------------------------------------------------------
     // truncated power series in the bookkeeping parameter eps
@@ -226,7 +226,7 @@ module Expansion =
 
         let konst (n: int) (c: float) : float[] =
             let a = zero n
-            a.[0] <- c
+            a[0] <- c
             a
 
         let add (a: float[]) (b: float[]) = Array.map2 (+) a b
@@ -237,9 +237,9 @@ module Expansion =
             let n = a.Length - 1
             let out = Array.zeroCreate (n + 1)
             for i in 0 .. n do
-                if a.[i] <> 0.0 then
+                if a[i] <> 0.0 then
                     for j in 0 .. n - i do
-                        out.[i + j] <- out.[i + j] + a.[i] * b.[j]
+                        out[i + j] <- out[i + j] + a[i] * b[j]
             out
 
         /// a / b by forward substitution; requires b.[0] <> 0.
@@ -247,10 +247,10 @@ module Expansion =
             let n = a.Length - 1
             let q = Array.zeroCreate (n + 1)
             for i in 0 .. n do
-                let mutable s = a.[i]
+                let mutable s = a[i]
                 for j in 1 .. i do
-                    s <- s - b.[j] * q.[i - j]
-                q.[i] <- s / b.[0]
+                    s <- s - b[j] * q[i - j]
+                q[i] <- s / b[0]
             q
 
         /// Substitute eps = 1.
@@ -267,34 +267,34 @@ module Expansion =
         let s = Array.init (maxJ + 1) (fun _ -> Eps.zero n)
         for k in 3 .. lam.Length - 1 do
             if k - 2 <= n && k <= maxJ then
-                s.[k].[k - 2] <- lam.[k] / Combinatorics.factorial k
+                s[k][k - 2] <- lam[k] / Combinatorics.factorial k
         let res = Array.init (maxJ + 1) (fun _ -> Eps.zero n)
-        res.[0].[0] <- 1.0
+        res[0][0] <- 1.0
         let mutable pow = Array.init (maxJ + 1) (fun _ -> Eps.zero n)
-        pow.[0].[0] <- 1.0
+        pow[0][0] <- 1.0
         for m in 1 .. n do
             let next = Array.init (maxJ + 1) (fun _ -> Eps.zero n)
             for i in 0 .. maxJ do
                 for k in 3 .. maxJ do
                     if i + k <= maxJ then
-                        next.[i + k] <- Eps.add next.[i + k] (Eps.mul pow.[i] s.[k])
+                        next[i + k] <- Eps.add (next[i + k]) (Eps.mul (pow[i]) (s[k]))
             pow <- next
             let w = 1.0 / Combinatorics.factorial m
             for j in 0 .. maxJ do
-                res.[j] <- Eps.add res.[j] (Eps.scale w pow.[j])
+                res[j] <- Eps.add (res[j]) (Eps.scale w (pow[j]))
         res
 
     /// mu, sigma, eps order and standardized cumulants of a tower.
     let private standardize (kappa: float list) =
         let k = List.toArray kappa
         if k.Length < 2 then failwith "Expansion: the tower needs at least kappa_1 and kappa_2"
-        if k.[1] <= 0.0 then failwith "Expansion: kappa_2 must be positive"
+        if k[1] <= 0.0 then failwith "Expansion: kappa_2 must be positive"
         let r = min k.Length 6
-        let sd = sqrt k.[1]
+        let sd = sqrt (k[1])
         let lam = Array.zeroCreate (r + 1)
         for j in 3 .. r do
-            lam.[j] <- k.[j - 1] / sd ** float j
-        (k.[0], sd, r - 2, lam)
+            lam[j] <- k[j - 1] / sd ** float j
+        (k[0], sd, r - 2, lam)
 
     /// The bracket  sum_j c_j He_j(z)  multiplying the standard normal pdf --
     /// exposed so the self-tests can compare it against the textbook term
@@ -306,7 +306,7 @@ module Expansion =
         let he = hermiteTable (3 * n) z
         let mutable acc = 0.0
         for j in 0 .. 3 * n do
-            acc <- acc + Eps.collapse c.[j] * he.[j]
+            acc <- acc + Eps.collapse (c[j]) * he[j]
         acc
 
     /// Edgeworth/Gram-Charlier density approximation at x. Exact when the
@@ -395,32 +395,32 @@ module Expansion =
             let w = Eps.add (Eps.konst n z) u
             // He_m(w) as eps-series, m = 0 .. maxJ
             let heW = Array.init (maxJ + 1) (fun _ -> Eps.zero n)
-            heW.[0] <- Eps.konst n 1.0
-            if maxJ >= 1 then heW.[1] <- w
+            heW[0] <- Eps.konst n 1.0
+            if maxJ >= 1 then heW[1] <- w
             for m in 1 .. maxJ - 1 do
-                heW.[m + 1] <- Eps.sub (Eps.mul w heW.[m]) (Eps.scale (float m) heW.[m - 1])
+                heW[m + 1] <- Eps.sub (Eps.mul w (heW[m])) (Eps.scale (float m) (heW[m - 1]))
             // Phi(z+u) - Phi(z) = sum_{i>=1} (-1)^(i-1) He_(i-1)(z) phi(z) u^i / i!
             let mutable dPhi = Eps.zero n
             let mutable up = Eps.konst n 1.0
             for i in 1 .. n do
                 up <- Eps.mul up u
                 let sgn = if (i - 1) % 2 = 0 then 1.0 else -1.0
-                dPhi <- Eps.add dPhi (Eps.scale (sgn * heZ.[i - 1] * phiz / Combinatorics.factorial i) up)
+                dPhi <- Eps.add dPhi (Eps.scale (sgn * heZ[i - 1] * phiz / Combinatorics.factorial i) up)
             // phi(z+u) = sum_{i>=0} (-1)^i He_i(z) phi(z) u^i / i!
             let mutable phiW = Eps.zero n
             up <- Eps.konst n 1.0
             for i in 0 .. n do
                 if i > 0 then up <- Eps.mul up u
                 let sgn = if i % 2 = 0 then 1.0 else -1.0
-                phiW <- Eps.add phiW (Eps.scale (sgn * heZ.[i] * phiz / Combinatorics.factorial i) up)
+                phiW <- Eps.add phiW (Eps.scale (sgn * heZ[i] * phiz / Combinatorics.factorial i) up)
             let mutable tail = Eps.zero n
             for j in 1 .. maxJ do
-                tail <- Eps.add tail (Eps.mul c.[j] heW.[j - 1])
+                tail <- Eps.add tail (Eps.mul (c[j]) (heW[j - 1]))
             let g = Eps.sub dPhi (Eps.mul phiW tail)
             // G'(w) = f_Z(w) = phi(w) sum_j c_j He_j(w)
             let mutable dens = Eps.zero n
             for j in 0 .. maxJ do
-                dens <- Eps.add dens (Eps.mul c.[j] heW.[j])
+                dens <- Eps.add dens (Eps.mul (c[j]) (heW[j]))
             u <- Eps.sub u (Eps.div g (Eps.mul phiW dens))
         mu + sd * (z + Eps.collapse u)
 

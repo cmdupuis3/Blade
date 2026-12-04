@@ -668,6 +668,51 @@ let liftLoopAppOperand (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * I
     else
         (peeled, inner)
 
+/// A FOLD SEED holding a map (K10 finding F13, ledger G350): a block seed
+/// `{ let m = xs <@> f; reduce(m, (+)) }`, or a seed that is itself a fused
+/// fold `reduce(xs <@> f, (+))`. The C++ lane renders a seed as one inline
+/// expression, where a map has no rendering (BL7004 "array-valued elementwise
+/// kernel body not supported inside a kernel", or "reduce over a deferred
+/// computation must be bound to a let"), even with `|> compute` written by
+/// hand; the LLVM lane and the interpreter evaluated it.
+///
+/// WHERE IT IS BOUND keeps the fold's argument order (the G207 rule: the
+/// fold's OPERAND STAGE -- operand forcing, co-iteration guards -- comes
+/// before the seed, in every lane). An EAGER fold (IRReduce) evaluates its
+/// operand as a value, so the seed's lets are floated out AFTER the operand's
+/// own hoisted lets (liftFoldSeed below). A FUSED fold (IRReduceCompute) has
+/// its operand stage inside its own emission, so its seed is left in place and
+/// bound at the seed stage by the emitter (C++: genReduceComputeBindingUnheld,
+/// through the ordinary binding emitters; the interpreter and the LLVM lane
+/// evaluate a let-chain seed where they evaluate any seed). A seed with no map
+/// keeps its inline form (its emission is unchanged), and a reduction join's
+/// per-leg TUPLE of seeds is left as it is.
+let foldSeedNeedsBinding (seed: IRExpr) : bool =
+    let isMapValue (v: IRExpr) =
+        match v with
+        | IRApplyCombinator _ | IRComposeApply _ | IRReduceCompute _
+        | IRCompute (IRApplyCombinator _) | IRCompute (IRComposeApply _) -> true
+        | _ -> false
+    let (peeled, inner) = peelLetChain seed
+    (match inner with
+     | IRReduceCompute _ | IRCompute (IRApplyCombinator _) | IRCompute (IRComposeApply _) -> true
+     | _ -> false)
+    || peeled |> List.exists (fun (_, _, v) -> isMapValue v)
+
+/// An eager fold's seed holding a map, bound before the fold (after its operand's lets).
+let liftFoldSeed (builder: IRBuilder) (seed: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+    let (peeled, inner) = peelLetChain seed
+    let tailIsBound =
+        match inner with
+        | IRReduceCompute _ | IRCompute (IRApplyCombinator _) | IRCompute (IRComposeApply _) -> true
+        | _ -> false
+    if not (foldSeedNeedsBinding seed) then ([], seed)
+    elif tailIsBound then
+        let id = builder.FreshId()
+        let ty = typeOf inner
+        (peeled @ [(id, ty, inner)], IRVar (id, ty))
+    else (peeled, inner)
+
 /// Lift a list of children, accumulating bindings.
 let liftChildren (builder: IRBuilder) (children: IRExpr list) : (IRId * IRType * IRExpr) list * IRExpr list =
     children |> List.fold (fun (binds, acc) child ->
@@ -791,11 +836,19 @@ let rec liftExpr (builder: IRBuilder) (expr: IRExpr) : IRExpr =
         let kernel' = liftExpr builder kernel
         let init' = init |> Option.map (liftExpr builder)
         let (binds, arrFinal) = liftChildIncludingLoopApp builder arr'
-        wrapLets binds (IRReduce (arrFinal, kernel', init'))
+        // a seed holding a map is bound before the fold, after the operand's
+        // own hoisted lets (operand, then seed: the evaluation order)
+        let (seedBinds, initFinal) =
+            match init' with
+            | Some s -> let (b, s') = liftFoldSeed builder s in (b, Some s')
+            | None -> ([], None)
+        wrapLets (binds @ seedBinds) (IRReduce (arrFinal, kernel', initFinal))
     | IRReduceCompute (comp, kernel, seed) ->
         // The computation child is a deferred combinator (apply/fusion
         // tree) -- never lift it into a binding (it has no materialized
         // value); recurse for nested inline forms in kernel arrays/seed.
+        // A seed holding a map stays here: the emitter binds it at the seed
+        // stage, after the fold's operand stage (foldSeedNeedsBinding, G207).
         IRReduceCompute (liftExpr builder comp, liftExpr builder kernel, liftExpr builder seed)
     | IRProdSum args ->
         // Every operand slot can hold an inline form; lift each so codegen
@@ -1479,7 +1532,7 @@ let deferredAliasClasses (bindings: IRBinding list) (deferredIds: Set<int>) : Ma
     for b in bindings do
         match b.Value with
         | IRVar (src, _) when deferredIds.Contains b.Id && deferredIds.Contains src && isArray b.Type ->
-            parent.[b.Id] <- src
+            parent[b.Id] <- src
         // A projection of a WHOLLY-DEFERRED tuple of named members (`let p =
         // (d1, d2); let v = p[0]`) is that member by substitution (gap G111):
         // the same class, so forcing either prints both (siblings included).
@@ -1494,8 +1547,8 @@ let deferredAliasClasses (bindings: IRBinding list) (deferredIds: Set<int>) : Ma
              | Some (IRTuple elems) when k >= 0 && k < elems.Length
                                          && deferredIds.Contains pid
                                          && not (elems |> List.exists (function IRTuple _ -> true | _ -> false)) ->
-                 (match elems.[k] with
-                  | IRVar (src, _) when deferredIds.Contains src -> parent.[b.Id] <- src
+                 (match elems[k] with
+                  | IRVar (src, _) when deferredIds.Contains src -> parent[b.Id] <- src
                   | _ -> ())
              | _ -> ())
         | _ -> ()
@@ -1546,9 +1599,9 @@ let isDeferredValueForm (e: IRExpr) : bool =
 let deferredValuePredicate (bindings: IRBinding list) (roots: IRExpr seq) (opaque: IRId -> bool) : IRId -> bool =
     let moduleDeferred = computeDeferredIds bindings
     let letValues = System.Collections.Generic.Dictionary<IRId, IRExpr>()
-    for b in bindings do letValues.[b.Id] <- b.Value
+    for b in bindings do letValues[b.Id] <- b.Value
     let noteLets (e: IRExpr) =
-        iterIRExpr (fun n -> match n with IRLet (id, v, _) -> letValues.[id] <- v | _ -> ()) e
+        iterIRExpr (fun n -> match n with IRLet (id, v, _) -> letValues[id] <- v | _ -> ()) e
     for b in bindings do noteLets b.Value
     for r in roots do noteLets r
     let rec go (seen: Set<IRId>) (id: IRId) =
@@ -1619,7 +1672,18 @@ let bareDeferredMemberOf (dv: DeferredView) (e: IRExpr) : bool =
 /// table (an initializer names only earlier binders, and a rebinding of a
 /// deferred binder is refused at lowering, BL4005), kept as the fail-closed
 /// backstop; the lowering pass re-spans it at the binding.
+///
+/// A binder whose value is a STRUCTURAL PROJECTION of such a tuple (`let q =
+/// t[0]`, t's member 0 itself a deferred tuple; K10 finding F3, ledger G348)
+/// is that member: its members are the projected member's (`q[1]` is d2, as
+/// `t[0][1]` is). Before, the walk answered "not a deferred tuple" for q, so
+/// `q[1]` was left as written while `t[0][1]` was resolved, and the C++ lane
+/// named a q it never declared (BL9002). Only a binder's VALUE is followed
+/// through a projection: a projection written as an expression is the
+/// caller's (IRDeferredTupleProj.membersOf), a flat (join-leaf) projection is
+/// not a structural member.
 let deferredTupleMembersOf (dv: DeferredView) (e: IRExpr) : IRExpr list option =
+    // WALKER: spine -- resolves a member that NAMES a deferred binder (through `|> compute`); default None = "not the name of a deferred tuple", safe because a member written in place is judged by the caller's own arms (explicit compute, bare map, IRDeferredTupleProj's written projections)
     let rec go (seen: Set<IRId>) (e: IRExpr) =
         match stripComputes e with
         | IRVar (id, _) when dv.IsDeferred id ->
@@ -1638,8 +1702,18 @@ let deferredTupleMembersOf (dv: DeferredView) (e: IRExpr) : IRExpr list option =
                 | IRLet _ -> norm (snd (peelLetChain v))
                 | v -> v
             (match dv.ValueOf id |> Option.map norm with
-             | Some (IRTuple es) -> Some es
-             | Some (IRVar _ as inner) -> go (seen.Add id) inner
+             | Some v -> valueMembers (seen.Add id) v
+             | None -> None)
+        | _ -> None
+    // a binder's (normalized) value, or a member reached through a projection
+    // WALKER: spine -- follows a deferred binder's value (alias, tuple, structural projection) to its tuple; default None = "no members", safe because every value computeDeferredIds calls deferred is a map form (it has no members), an alias, a tuple or a structural projection, the last three listed
+    and valueMembers (seen: Set<IRId>) (v: IRExpr) =
+        match v with
+        | IRTuple es -> Some es
+        | IRVar _ -> go seen v
+        | IRTupleProj (b, k, false) ->
+            (match valueMembers seen b with
+             | Some ms when k >= 0 && k < ms.Length -> valueMembers seen ms[k]
              | _ -> None)
         | _ -> None
     go Set.empty e
@@ -1655,7 +1729,7 @@ let isWhollyDeferredTupleOf (dv: DeferredView) (elems: IRExpr list) : bool =
 
 /// Some leaf of a (possibly nested) tuple member is an explicit compute of an
 /// unforced array, a bare one, or a named deferred tuple.
-// WALKER: spine -- follows nested IRTuple members to leaves; default = the leaf judgment (explicit compute / bare deferred / deferred tuple); inherits the deferredTupleMembersOf gap
+// WALKER: spine -- follows nested IRTuple members to leaves; default = the leaf judgment (explicit compute / bare deferred / deferred tuple), so nothing is skipped
 let rec memberNeedsOrderOf (dv: DeferredView) (e: IRExpr) : bool =
     match e with
     | IRTuple es -> es |> List.exists (memberNeedsOrderOf dv)

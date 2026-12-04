@@ -8,6 +8,7 @@ open Blade.IR
 open Blade.IRMono
 open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
+open Blade.OptimizePlans
 open Blade.OptimizeStorage
 open Blade.OptimizeHotRow
 open Blade.OptimizeEpilogueLegs
@@ -50,54 +51,17 @@ open Blade.OptimizeAssemblyDest
 // output could be released early); no member is claimed by another plan.
 // ===========================================================================
 
-type SiblingMapKind =
-    /// plain dense co-iterations over one cell space of `cells` cells: one
-    /// flat sweep
-    | SibFlat of cells: int64
-    /// rank-1 single-slot dense halo walks over ONE inner axis of `baseExtent`
-    /// cells: one walk over the union of the members' centres, peeled into
-    /// segments by member domain
-    | SibHalo of inner: string * baseExtent: int64
-    /// rank-1 single-slot dense halo walks of IDENTICAL geometry whose window
-    /// reads all go to ONE streamed Zarr variable (`source`, a provider read
-    /// binding) over a chunked axis (round 4 wave 4, E1 / gap G106): the C++
-    /// segment route runs ONE run loop -- one window, one chunk cache, one
-    /// read and BL8015 scan per run -- and every member's kernel per run
-    | SibHaloStream of inner: string * baseExtent: int64 * source: IRId
-
-type SiblingMapGroup = {
-    GroupId: int
-    Region: string
-    /// the members' let / binding ids, in spine order
-    Members: IRId list
-    Names: string list
-    Kind: SiblingMapKind
-    /// per member: the first centre of its walk (halo; 0 for flat) and its
-    /// output extent (cells)
-    Starts: int64 list
-    Extents: int64 list
-    /// every member requests the same thread licence (all or none)
-    Omp: bool
-    Evidence: string list
-    /// the members' applies as planned (the emitters' preflight rebuilds each
-    /// member's nest record from them before suppressing any loop)
-    Applies: ApplyInfo list
-}
-
 module SiblingMapTable =
-    open System.Threading
-    type State = { ByMember: Map<IRId, SiblingMapGroup * int>; Protected: Set<IRId>; Next: int }
-    let private empty = { ByMember = Map.empty; Protected = Set.empty; Next = 0 }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> empty | _ -> cell.Value
-    let reset () = cell.Value <- empty
+    type State = SiblingMapTableState
+    let private get () = (plans ()).SiblingMaps
+    let private put (s: State) = updatePlans (fun p -> { p with SiblingMaps = s })
     let nextId () =
         let s = get ()
-        cell.Value <- { s with Next = s.Next + 1 }
+        put { s with Next = s.Next + 1 }
         s.Next
     let record (g: SiblingMapGroup) (protectedIds: Set<IRId>) =
         let s = get ()
-        cell.Value <-
+        put
             { s with
                 ByMember = g.Members |> List.mapi (fun j m -> (m, (g, j))) |> List.fold (fun acc (m, v) -> Map.add m v acc) s.ByMember
                 Protected = Set.union s.Protected protectedIds }
@@ -112,9 +76,9 @@ let recordSiblingMaps (subject: string) (outcome: Blade.Effects.DecisionOutcome)
         { Blade.Effects.Rule = "sibling-maps"; Version = 1; Span = Blade.Ast.noSpan
           Subject = subject; Outcome = outcome; Evidence = evidence }
 
-/// The planner (Lowering, after CSE, scratch pool reuse and every other
-/// side-table plan; before the early pool-release schedule, which reads the
-/// table's protected ids).
+// The planner (Lowering, after CSE, scratch pool reuse and every other
+// side-table plan; before the early pool-release schedule, which reads the
+// table's protected ids).
 // ---- the sibling maps' admission, a named check (cleanup K9) ----------------
 
 /// A streamed halo input is a Zarr read (the segment route v1 shares).
@@ -145,17 +109,17 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
             match n with
             | IRLet (id, v, _) ->
                 if isDeferredForm v then deferred.Add id |> ignore
-                letOwners.[id] <- (match letOwners.TryGetValue id with | true, c -> c + 1 | _ -> 1)
+                letOwners[id] <- (match letOwners.TryGetValue id with | true, c -> c + 1 | _ -> 1)
             | _ -> ()) f.Body
     for b in modul.Bindings do
         if isDeferredForm b.Value then deferred.Add b.Id |> ignore
     // the program's own deferred classifier (G98: every totality audit carries it)
     let moduleDeferred = IRLift.computeDeferredIds modul.Bindings
-    let reuse = Blade.Types.PoolReuseTable.donors ()
+    let reuse = Blade.OptimizePlans.PoolReuseTable.donors ()
     let reusers = reuse |> Map.toSeq |> Seq.map fst |> Set.ofSeq
     let donorsOf = reuse |> Map.toSeq |> Seq.map snd |> Set.ofSeq
     let returnDonors =
-        modul.Functions |> List.choose (fun f -> Blade.Types.PoolReuseTable.tryReturnDonor f.Id) |> Set.ofList
+        modul.Functions |> List.choose (fun f -> Blade.OptimizePlans.PoolReuseTable.tryReturnDonor f.Id) |> Set.ofList
     /// Every id `e` reads, through every callable reachable from it (called,
     /// named as a kernel, captured) -- the dependency census.
     let reachRefs (e: IRExpr) : Set<IRId> =
@@ -203,7 +167,7 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
     // ---- one candidate member ------------------------------------------------
     // None: not a candidate (silent); Some (Error why): a stored map that
     // cannot join a group; Some (Ok ...): its shape key and facts.
-    let classify (id: IRId) (v: IRExpr) : Result<SiblingMapKind * int64 * int64 * Set<IRId> * bool * IRCallable, string> option =
+    let classify (_id: IRId) (v: IRExpr) : Result<SiblingMapKind * int64 * int64 * Set<IRId> * bool * IRCallable, string> option =
         match v with
         | IRCompute (IRApplyCombinator info) ->
             (match stripUnits info.OutputType, resolve info.Kernel with
@@ -277,7 +241,7 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
                               // (the halo chunk cache's route): the shared RUN LOOP kind
                               match Set.toList inputs with
                               | [ src ] ->
-                                  let spec = modul.ProviderReads.[src]
+                                  let spec = modul.ProviderReads[src]
                                   Some (admission {
                                       do! require spec.Streamed "an input is a provider read that is not streamed (`.read` has no pool to share in this plan)"
                                       do! smpZarrStream spec.Provider
@@ -315,30 +279,30 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
     // the spine's last statement and may read it (the tail, the print list).
     let processSpine (region: string) (stmts: (IRId * string * IRExpr) array) (laterReaders: IRId -> int -> bool) =
         let n = stmts.Length
-        let payload (i: int) = let (id, _, v) = stmts.[i] in payloadOf id v
+        let payload (i: int) = let (id, _, v) = stmts[i] in payloadOf id v
         let reach = Array.init n (fun i -> lazy (reachRefs (payload i)))
         let classified = stmts |> Array.map (fun (id, _, v) -> classify id v)
         let finalize (members: (int * (SiblingMapKind * int64 * int64 * Set<IRId> * bool * IRCallable)) list) =
             // drop members nothing reads after the last one (an unread output
             // could be released before the sweep that writes it)
             let lastIdx = members |> List.map fst |> List.max
-            let readLater (i: int) = let (id, _, _) = stmts.[i] in laterReaders id lastIdx
+            let readLater (i: int) = let (id, _, _) = stmts[i] in laterReaders id lastIdx
             let kept = members |> List.filter (fun (i, _) -> readLater i)
             for (i, _) in members do
                 if not (readLater i) then
-                    let (_, nm, _) = stmts.[i]
+                    let (_, nm, _) = stmts[i]
                     recordSiblingMaps $"{region}.{nm}" (Blade.Effects.Declined "nothing reads it after the last sibling (an unread output may be released before a moved sweep writes it)") []
             match kept with
             | _ :: _ :: _ ->
                 let firstI = kept |> List.head |> fst
                 let lastI = kept |> List.last |> fst
-                let ids = kept |> List.map (fun (i, _) -> let (id, _, _) = stmts.[i] in id)
-                let names = kept |> List.map (fun (i, _) -> let (_, nm, _) = stmts.[i] in nm)
+                let ids = kept |> List.map (fun (i, _) -> let (id, _, _) = stmts[i] in id)
+                let names = kept |> List.map (fun (i, _) -> let (_, nm, _) = stmts[i] in nm)
                 let subject = $"""{region}: {String.concat ", " names}"""
                 let delayedInputs = kept |> List.take (kept.Length - 1) |> List.map (fun (_, (_, _, _, ins, _, _)) -> ins) |> Set.unionMany
                 // scratch pool reuse decided before this plan: nothing in the
                 // interval (the last member included) may take over storage
-                let intervalIds = [ firstI + 1 .. lastI ] |> List.map (fun i -> let (id, _, _) = stmts.[i] in id)
+                let intervalIds = [ firstI + 1 .. lastI ] |> List.map (fun i -> let (id, _, _) = stmts[i] in id)
                 let reuserInside = intervalIds |> List.tryFind reusers.Contains
                 let donatedInput = delayedInputs |> Set.toList |> List.tryFind (fun d -> donorsOf.Contains d || returnDonors.Contains d)
                 match reuserInside, donatedInput with
@@ -382,7 +346,7 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
                 else
                     let g = { GroupId = SiblingMapTable.nextId (); Region = region; Members = ids; Names = names
                               Kind = kind; Starts = starts; Extents = exts; Omp = omp; Evidence = ev
-                              Applies = kept |> List.map (fun (i, _) -> match stmts.[i] with (_, _, IRCompute (IRApplyCombinator info)) -> info | _ -> failwith "sibling-maps: a member is not a forced apply") }
+                              Applies = kept |> List.map (fun (i, _) -> match stmts[i] with (_, _, IRCompute (IRApplyCombinator info)) -> info | _ -> Blade.Failure.internalError "optimizer (sibling maps)" "a member is not a forced apply") }
                     SiblingMapTable.record g (Set.union (Set.ofList ids) delayedInputs)
                     recordSiblingMaps subject Blade.Effects.Applied ev
             | _ -> ()
@@ -390,7 +354,7 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
         // input with another candidate of the spine (a group it could have joined)
         let pendingDecline = System.Collections.Generic.List<int * string>()
         let rawInputs (i: int) : Set<IRId> =
-            let (_, _, v) = stmts.[i]
+            let (_, _, v) = stmts[i]
             match v with
             | IRCompute (IRApplyCombinator info) ->
                 let ops = info.Arrays |> List.choose (function IRVar (a, _) -> Some a | _ -> None) |> Set.ofList
@@ -402,7 +366,7 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
         let close () =
             if group.Length >= 2 then finalize (List.rev group)
             group <- []
-        let memberIds () = group |> List.map (fun (i, _) -> let (id, _, _) = stmts.[i] in id) |> Set.ofList
+        let memberIds () = group |> List.map (fun (i, _) -> let (id, _, _) = stmts[i] in id) |> Set.ofList
         let streams (extra: Set<IRId>) =
             (group |> List.map (fun (_, (_, _, _, ins, _, _)) -> ins) |> Set.unionMany |> Set.union extra).Count + group.Length + 1
         // E1 (G106): a streamed group's moved run loops can fail, so an
@@ -426,14 +390,14 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
                 | Ok _ -> false
                 | Error _ -> true)
         for i in 0 .. n - 1 do
-            let (id, nm, _) = stmts.[i]
+            let (id, nm, _) = stmts[i]
             let p = payload i
             let intervalBreak () =
                 writes p || intervalHasProviderEffect modul id || barrier p
-                || not (Set.isEmpty (Set.intersect (reach.[i].Force ()) (memberIds ())))
+                || not (Set.isEmpty (Set.intersect (reach[i].Force ()) (memberIds ())))
             let nonMemberBreak () =
                 intervalBreak () || (streamGroup () && streamIntervalFails id p)
-            match classified.[i] with
+            match classified[i] with
             | Some (Ok ((SibFlat _, _, _, _, _, _))) when (HotRowTable.tryProducer id).IsSome ->
                 // a flat producer's cell epilogue (B1) / hot-row schedule is
                 // realized by both emitters on the flat path: it owns the member
@@ -472,17 +436,18 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
         close ()
         let okInputs =
             [ for j in 0 .. n - 1 do
-                match classified.[j] with
+                match classified[j] with
                 | Some (Ok _) -> yield (j, rawInputs j)
                 | _ -> () ]
         for (i, why) in pendingDecline do
             let mine = rawInputs i
             if okInputs |> List.exists (fun (j, ins) -> j <> i && not (Set.isEmpty (Set.intersect mine ins))) then
-                let (_, nm, _) = stmts.[i]
+                let (_, nm, _) = stmts[i]
                 recordSiblingMaps $"{region}.{nm}" (Blade.Effects.Declined why) []
     // ---- the regions -----------------------------------------------------------------
     for f in modul.Functions do
         if not (f.IsStatic || f.IsCudaKernel || f.IsMpiParallel || f.IsArityPoly || hasTypeVarsInSignature f) then
+            // WALKER: spine -- collects a function body's let spine as statements; default tail = "end of the spine", safe because planSiblingMaps' laterReaders reads the tail's references (reachRefs)
             let rec spine (e: IRExpr) acc =
                 match e with
                 | IRLet (id, v, rest) -> spine rest ((id, $"__v{id}", v) :: acc)
@@ -493,7 +458,7 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
                 let laterReaders (id: IRId) (lastIdx: int) =
                     (tailRefs.Force ()).Contains id
                     || [ lastIdx + 1 .. stmts.Length - 1 ] |> List.exists (fun j ->
-                        let (sid, _, sv) = stmts.[j]
+                        let (sid, _, sv) = stmts[j]
                         (reachRefs (payloadOf sid sv)).Contains id)
                 let region = if System.String.IsNullOrEmpty f.SourceName then f.Name else f.SourceName
                 processSpine region stmts laterReaders
@@ -510,6 +475,6 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
              | Some sel, Some nm -> Blade.PrintSelection.mayName sel nm
              | _ -> false)
             || [ lastIdx + 1 .. stmts.Length - 1 ] |> List.exists (fun j ->
-                let (sid, _, sv) = stmts.[j]
+                let (sid, _, sv) = stmts[j]
                 (reachRefs (payloadOf sid sv)).Contains id)
         processSpine "top level" stmts laterReaders

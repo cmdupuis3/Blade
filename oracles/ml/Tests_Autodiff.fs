@@ -32,13 +32,13 @@ module Tests_Autodiff =
     /// contracted with u: <u, Df(x)[dx]>.
     let private fdDirectional (f: float[] -> float[]) (x: float[]) (dx: float[]) (u: float[]) : float =
         let eps = 1e-5
-        let xp = Array.mapi (fun i v -> v + eps * dx.[i]) x
-        let xm = Array.mapi (fun i v -> v - eps * dx.[i]) x
+        let xp = Array.mapi (fun i v -> v + eps * dx[i]) x
+        let xm = Array.mapi (fun i v -> v - eps * dx[i]) x
         let fp = f xp
         let fm = f xm
         let mutable acc = 0.0
         for i in 0 .. fp.Length - 1 do
-            acc <- acc + u.[i] * (fp.[i] - fm.[i]) / (2.0 * eps)
+            acc <- acc + u[i] * (fp[i] - fm[i]) / (2.0 * eps)
         acc
 
     let private checkVjpAgainstFd (name: string) (f: float[] -> float[])
@@ -166,7 +166,7 @@ module Tests_Autodiff =
             let b = Array.sub p w1.Length w2.Length
             let c = Array.sub p (w1.Length + w2.Length) w3.Length
             let d = Array.sub p (w1.Length + w2.Length + w3.Length) wr.Length
-            let e = p.[w1.Length + w2.Length + w3.Length + wr.Length]
+            let e = p[w1.Length + w2.Length + w3.Length + wr.Length]
             a, b, c, d, e
         let lossAt (p: float[]) =
             let a, b, c, d, e = unpack p
@@ -178,11 +178,11 @@ module Tests_Autodiff =
         for i in 0 .. packed.Length - 1 do
             let pp = Array.copy packed
             let pm = Array.copy packed
-            pp.[i] <- pp.[i] + eps
-            pm.[i] <- pm.[i] - eps
+            pp[i] <- pp[i] + eps
+            pm[i] <- pm[i] - eps
             let fd = (lossAt pp - lossAt pm) / (2.0 * eps)
-            let scale = max (abs fd) (max (abs analytic.[i]) 1e-8)
-            maxRel <- max maxRel (abs (fd - analytic.[i]) / scale)
+            let scale = max (abs fd) (max (abs (analytic[i])) 1e-8)
+            maxRel <- max maxRel (abs (fd - analytic[i]) / scale)
         TestHarness.check (sprintf "all %d partials match central differences (max rel %.3g)"
                                    packed.Length maxRel)
                           (maxRel <= 1e-6)
@@ -196,8 +196,8 @@ module Tests_Autodiff =
                 for r in 0 .. 2 do
                     let mutable acc = 0.0
                     for c in 0 .. 2 do
-                        acc <- acc + rot.[r].[c] * g.Pos.[3 * i + c]
-                    pos'.[3 * i + r] <- acc
+                        acc <- acc + rot[r][c] * g.Pos[3 * i + c]
+                    pos'[3 * i + r] <- acc
             // targets are recomputed from rotated positions; the target
             // function is invariant, so this is a consistency double-check
             { g with Pos = pos'; Target = TrainingOracle.invariantTarget pos' }
@@ -214,8 +214,8 @@ module Tests_Autodiff =
         // ---- training sanity ----
         TestHarness.section "autodiff: fixed-seed training run"
         let res = TrainingOracle.train ()
-        let first = res.LossTrajectory.[0]
-        let final = res.LossTrajectory.[res.LossTrajectory.Length - 1]
+        let first = res.LossTrajectory[0]
+        let final = res.LossTrajectory[res.LossTrajectory.Length - 1]
         TestHarness.check (sprintf "loss decreases (%.6g -> %.6g)" first final)
                           (final < 0.5 * first)
         TestHarness.check "trajectory is finite everywhere"

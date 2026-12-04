@@ -49,9 +49,9 @@ open Blade.Tests.Runner
 /// trees, tuples, display-errors, diagnostics and multifile were never walked,
 /// so a drift between the twins there could not turn anything red.
 let interpExcluded : (string * string) list =
-    [ "memfree-stress",
+    [ ("memfree-stress",
       "the allocation-churn MEMORY gate (~30k iterations x a 2 MiB temp): ~8e9 element ops blow the interp "
-      + "timeout ceiling and, per runInterpTimed's caveat, an abandoned walk contaminates every later timing" ]
+      + "timeout ceiling and, per runInterpTimed's caveat, an abandoned walk contaminates every later timing") ]
 
 /// The tests the interpreter is EXPECTED to report as unsupported (exit 125,
 /// "interp-unsupported: <feature>"), by `// TEST:` name, each with the prefix
@@ -273,12 +273,12 @@ let private runAhead (items: 'A[]) (work: 'A -> 'B) : int -> 'B =
     let mutable started = 0
     fun (i: int) ->
         while started < items.Length && started < i + jobs do
-            let item = items.[started]
-            tasks.[started] <-
+            let item = items[started]
+            tasks[started] <-
                 Task.Factory.StartNew<'B>(Func<'B>(fun () -> work item), TaskCreationOptions.LongRunning)
             started <- started + 1
-        let task = tasks.[i]
-        tasks.[i] <- Unchecked.defaultof<Task<'B>>
+        let task = tasks[i]
+        tasks[i] <- Unchecked.defaultof<Task<'B>>
         task.GetAwaiter().GetResult()
 
 /// The compiled side of one multi-file test, prepared ahead of its verdict.
@@ -290,6 +290,8 @@ type private MultiFileSide =
     /// The lowered program and the compiled binary's (exit, stdout), or why
     /// there is none.
     | MfReady of IRProgram * Result<int * string, string>
+    /// The toolchain is missing: the build was not attempted (BuildFailure.isSkip), with its sentence.
+    | MfSkipped of string
 
 let runInterpDiffTests (categories: string list) : BlockResult =
     printHeader "Interpreter Differential (M0)"
@@ -447,15 +449,14 @@ let runInterpDiffTests (categories: string list) : BlockResult =
             | Choice2Of3 e -> MfRefused e
             | Choice3Of3 (ir, Error e) -> MfReady (ir, Error e)
             | Choice3Of3 (ir, Ok cpp) ->
-                let compiled =
-                    try
-                        let cppFile = Path.Combine(tmpRoot, stem + ".cpp")
-                        File.WriteAllText(cppFile, cpp)
-                        match compileCpp cppFile tmpRoot with
-                        | Error e -> Error e
-                        | Ok exe -> runExecutable exe
-                    with ex -> Error ($"codegen raised: {ex.Message}")
-                MfReady (ir, compiled)
+                try
+                    let cppFile = Path.Combine(tmpRoot, stem + ".cpp")
+                    File.WriteAllText(cppFile, cpp)
+                    match compileCpp cppFile tmpRoot with
+                    | Error e when BuildFailure.isSkip e -> MfSkipped (BuildFailure.text e)
+                    | Error e -> MfReady (ir, Error (BuildFailure.text e))
+                    | Ok exe -> MfReady (ir, runExecutable exe |> Result.mapError BuildFailure.text)
+                with ex -> MfReady (ir, Error ($"codegen raised: {ex.Message}"))
 
         let judgeMultiFile (name: string) (files: (string * string) list) (side: MultiFileSide) =
             match side with
@@ -466,7 +467,7 @@ let runInterpDiffTests (categories: string list) : BlockResult =
             | MfProbe true -> pass name "refused by the shared front end"
             | MfProbe false -> fail name "reject-probe lowered: the program was expected to be refused"
             | MfRefused e -> fail name ($"front end rejected (unexpected): {(firstLine e)}")
-            | MfReady (_, Error e) when isSkipError e -> skip name e
+            | MfSkipped e -> skip name e
             | MfReady (_, Error e) -> fail name ($"compiled side failed: {(firstLine e)}")
             | MfReady (ir, Ok (compiledExit, compiledOut)) ->
                 match runInterpTimedRec ir name with
@@ -494,12 +495,12 @@ let runInterpDiffTests (categories: string list) : BlockResult =
         let bitsPrior = System.Environment.GetEnvironmentVariable "BLADE_PRINT_BITS"
         for cat in categories do
             printSubHeader ($"category: {cat}")
-            System.Environment.SetEnvironmentVariable("BLADE_PRINT_BITS", (if List.contains cat printBitsCategories then "1" else bitsPrior))
+            System.Environment.SetEnvironmentVariable("BLADE_PRINT_BITS", ((if List.contains cat printBitsCategories then "1" else bitsPrior): string | null))
             if multiCats.Contains cat then
                 let tests = multiFileCategory cat |> Array.ofList
                 let compiledSide = runAhead tests prepareMultiFile
                 for idx in 0 .. tests.Length - 1 do
-                    let (name, files) = tests.[idx]
+                    let (name, files) = tests[idx]
                     judgeMultiFile name files (compiledSide idx)
             else
             // Every test in a reject-only category is a compile-reject probe,
@@ -515,7 +516,7 @@ let runInterpDiffTests (categories: string list) : BlockResult =
                     Timings.recordTest name watch.Elapsed.TotalSeconds
                     r)
             for idx in 0 .. tests.Length - 1 do
-                let (name, source) = tests.[idx]
+                let (name, source) = tests[idx]
                 let result = compiledSide idx
 
                 if isRejectProbe result || catRejectOnly then
@@ -562,7 +563,7 @@ let runInterpDiffTests (categories: string list) : BlockResult =
                 else
                     // Normal value test.
                     match result.RunResult with
-                    | Error e when isSkipError e -> skip name e            // toolchain/GPU unavailable
+                    | Error e when Blade.Tests.Runner.isSkipNote e -> skip name e            // toolchain/GPU unavailable
                     | Error e ->
                         // No compiled reference, so nothing can be diffed. Both
                         // reasons are FAILURES, and for the same reason the main
@@ -657,7 +658,7 @@ let runInterpDiffTests (categories: string list) : BlockResult =
                 let cppFile = Path.Combine(provDir, "interp_prov_verify.cpp")
                 File.WriteAllText(cppFile, cpp)
                 match compileCpp cppFile provDir with
-                | Error e when isSkipError e -> skip provName ($"compile skipped: {e}")
+                | Error e when BuildFailure.isSkip e -> skip provName ($"compile skipped: {e}")
                 | Error e -> fail provName ($"compile failed: {e}")
                 | Ok exe ->
                     match runExecutable exe with

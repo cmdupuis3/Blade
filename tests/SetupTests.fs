@@ -11,7 +11,7 @@ open System.IO
 open Blade
 open Blade.Tests.TestHarness
 
-let private pinEnv (name: string) (value: string) =
+let private pinEnv (name: string) (value: string | null) =
     let prior = System.Environment.GetEnvironmentVariable(name)
     System.Environment.SetEnvironmentVariable(name, value)
     { new System.IDisposable with
@@ -80,11 +80,11 @@ let runSetupTests () : BlockResult =
          | Ok o -> o.BlasLink = Some "-lmkl_rt" && o.BlasInclude = Some "/opt/mkl/include" && o.Flavor = Some "mkl"
          | Error _ -> false) "flavor lowercased"
     check "--blas=weird rejected"
-        (Setup.parseArgs ["--blas=weird"]).IsError "mode validation"
+        (Result.isError (Setup.parseArgs ["--blas=weird"])) "mode validation"
     check "--jobs x rejected"
-        (Setup.parseArgs ["--jobs"; "x"]).IsError "int validation"
+        (Result.isError (Setup.parseArgs ["--jobs"; "x"])) "int validation"
     check "trailing valueless flag rejected"
-        (Setup.parseArgs ["--blas-link"]).IsError "missing value"
+        (Result.isError (Setup.parseArgs ["--blas-link"])) "missing value"
 
     // ---- writeToolchain roundtrip through the live reader ----
     let tmp = Path.Combine(Path.GetTempPath(), $"blade_setup_rt_{(System.Diagnostics.Process.GetCurrentProcess().Id)}.json")
@@ -127,7 +127,7 @@ let runSetupTests () : BlockResult =
               "BLADE_LLVM", Blade.Build.llvmEnabled
               "BLADE_FP_REPRO", Blade.CodeGenState.fpReproEnabled
               "BLADE_CUBLAS", Blade.LinAlgPatterns.cublasAvailable ] do
-        let reads (v: string) =
+        let reads (v: string | null) =
             use _p = pinEnv var v
             gate ()
         check $"{var}: off / 0 / false / unset / garbage are off; ON / true / 1 are on"
@@ -138,14 +138,14 @@ let runSetupTests () : BlockResult =
     // are the default; plan-fp-default-fastest.md): unset and garbage read as
     // the default, and only an off-word turns it off -- the same grammar,
     // mirrored. Its off-words are the compatibility spelling of BLADE_FP_REPRO=1.
-    (let reads (v: string) =
+    (let reads (v: string | null) =
         use _p = pinEnv "BLADE_FP_REASSOC" v
         Blade.CodeGenState.fpReassocEnabled ()
      check "BLADE_FP_REASSOC: unset / garbage / ON / true / 1 are on; off / 0 / false are off"
         (reads null && reads "yes" && reads " ON " && reads "true" && reads "1"
          && not (reads "off") && not (reads "0") && not (reads " FALSE "))
         "")
-    (let both (repro: string) (reassoc: string) =
+    (let both (repro: string | null) (reassoc: string | null) =
         use _a = pinEnv "BLADE_FP_REPRO" repro
         use _b = pinEnv "BLADE_FP_REASSOC" reassoc
         (Blade.CodeGenState.fpReproEnabled (), Blade.CodeGenState.fpReassocEnabled ())
