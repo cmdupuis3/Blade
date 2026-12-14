@@ -1,0 +1,24 @@
+// TEST: A Block-Local Deferred Tuple Member That A Kernel Reads Fails At That Read (aborts)
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer finding F2 (fourth pass, lane f): the member read fails, there.
+// A tuple of module maps bound in a callable body stays deferred (formalism
+// 10.2, G58); a projection `tp[k]` reads member k there, and a member never
+// projected is never evaluated (`bad` divides by zero at cell 1). The C++ lane
+// read the tuple's undeclared name (BL9002) where the LLVM lane and the
+// interpreter ran; IRDeferredTupleProj now substitutes the member at each
+// projection, and at each read of a destructured name, in the tuple's scope.
+// ----------------------------------------------------------------------------
+type S = Idx<4>
+let z: Array<Int64 like S> = [1, 0, 2, 4]
+let x: Array<Int64 like S> = [1, 2, 4, 8]
+let ys: Array<Int64 like S> = [10, 20, 30, 40]
+let bad = method_for(z) <@> lambda(v) -> 840 / v
+let bad2 = method_for(z) <@> lambda(v) -> 420 / v
+let g = method_for(x) <@> lambda(v) -> 840 / v
+let g2 = method_for(x) <@> lambda(v) -> 420 / v
+let pre: Int64 = 7
+let r = method_for(ys) <@> lambda(v) -> { let tp = (bad, g)
+    if v > 25 then tp[0](1) else tp[1](0) } |> compute
+let post: Int64 = 8
+// ABORT: BL8013
+// ABORT: integer division by zero

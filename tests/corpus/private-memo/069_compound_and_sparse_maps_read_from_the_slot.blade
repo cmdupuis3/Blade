@@ -1,0 +1,29 @@
+// TEST: Compound And Sparse Maps Read From The Interpreter's Slot (no compiled slot: the C++ lane declines both kinds)
+// ----------------------------------------------------------------------------
+// Private memo v1, the interpreter's witness (decision-6 wave 3, group (ii),
+// lane n; LEAD.md L13, L24, L25). A kernel and a function read one cell of a
+// deferred COMPOUND map (`range<CompoundIdx<m>>`) and of a deferred SPARSE map
+// (`range<SparseIdx<keys>>`) at every call and cell: the interpreter's slot
+// holds both kinds (their cells copied on a whole hand-out, read in place for
+// one cell), so each map is evaluated once. The memo changes no value and no
+// print set: these values are the same with BLADE_PRIVATE_MEMO=0, and neither
+// map prints.
+// Lanes today (claude/d6-w3 96da97f4 + claude/d6-n): the interpreter and C++
+// agree; the LLVM lane declines the compound level and falls back to C++.
+// ----------------------------------------------------------------------------
+type K = Idx<6>
+let base = method_for(range<K>) <@> lambda(i) -> i |> compute
+let m = method_for(base) <@> lambda(a) -> a % 2 == 0 |> compute
+let cm = method_for(range<CompoundIdx<m>>) <@> lambda(i) -> i * 10
+let keys: Array<Int64 like Idx<3>> = [0, 2, 5]
+let sp = method_for(range<SparseIdx<keys>>) <@> lambda(i) -> i * 100
+let ys = method_for(base) <@> lambda(t) -> t + cm(2) + sp(5) |> compute
+function f(i: Int64) -> Int64 = i + cm(4) + sp(2)
+let a = f(1)
+let b = f(2)
+// EXPECT: base = [0, 1, 2, 3, 4, 5]
+// EXPECT: m = [true, false, true, false, true, false]
+// EXPECT: keys = [0, 2, 5]
+// EXPECT: ys = [520, 521, 522, 523, 524, 525]
+// EXPECT: a = 241
+// EXPECT: b = 242

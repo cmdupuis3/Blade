@@ -1,0 +1,15 @@
+// TEST: A Join Share Over A Map Its Kernel Reads Only Through Extents
+// Gap G244 (round 4 wave 9 lane d; Codex diff review): p's kernel reads e (only through extents).
+// While a kernel capture was forced at the traversal's prelude, e was stored there (it printed)
+// before the shares were judged, so the share f read a stored map. Under the owner's L18 nothing is
+// forced at the prelude and e does not print; the join share over the deferred e is evaluated
+// privately at the join statement in every lane (L23). The folded values are unchanged.
+// EXPECT: d = [1, 2, 3]
+// EXPECT: s = 21
+// EXPECT: t = 12
+type I = Idx<3>
+let d: Array<Int64 like I> = [1, 2, 3]
+let e = method_for(d) <@> lambda(a) -> a + 1
+let f = method_for(e) <@> lambda(a) -> a + 1
+let p = method_for(f) <@> lambda(a) -> a + Int64(extents(e))
+let (s, t) = object_for(<&!>) <@> (reduce(p, (+)), reduce(f, (+)))

@@ -1,0 +1,26 @@
+// TEST: Function Body Arm Call Of A Lambda That Reads Its Capture Privately
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3 (rule (c); lead rulings L11, L12, and the owner's L18,
+// which superseded L15's kernel exception). `kf` is also passed as a value at
+// module level; it was refused (BL6002) while such a lambda kept its capture
+// of g2 and the C++ lane forced it where the closure was formed. Under L18
+// there is no such exception: kf reads g2 privately where a call executes the
+// read. A function body calls kf only in an untaken arm, and `app` never calls
+// k, so g2 (whose kernel divides by zero) is never evaluated: every lane
+// completes, and g2 does not print (RULING R3). The LLVM lane declines the
+// program (a function-typed parameter) and falls back to the C++ lane.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+type J = Idx<3>
+let mut m: Array<Int64 like J, I> = [[1, 0, 2, 0, 1], [0, 3, 0, 1, 0], [2, 1, 1, 0, 2]]
+let r1 = m(0)
+let g2 = method_for(r1) <@> lambda(v) -> 6 / v
+let kf = lambda(q: Int64) -> q + g2(1)
+function app(k: (Int64 -> Int64), x: Int64) -> Int64 = if x > 100 then k(x) else x
+let s = app(kf, 1)
+function f(x: Int64) -> Int64 = if x > 100 then kf(1) else x
+let r = f(1)
+// EXPECT: m = [[1, 0, 2, 0, 1], [0, 3, 0, 1, 0], [2, 1, 1, 0, 2]]
+// EXPECT: r1 = [1, 0, 2, 0, 1]
+// EXPECT: s = 1
+// EXPECT: r = 1

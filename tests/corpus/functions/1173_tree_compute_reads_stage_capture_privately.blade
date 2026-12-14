@@ -1,0 +1,18 @@
+// TEST: a parallel tree over an applied composition reads its stage capture privately
+// Gap G190 (b) / G242's last open member (floor round, lane c, F9): the leaf p
+// applies a composition whose first stage reads the deferred map delayed. It
+// was a C++ BL9002; then the tree forced delayed under its own name before the
+// traversal, and it printed. Under the owner's L18 a stage kernel reads a
+// deferred value privately where a cell executes the read, so nothing is
+// forced at the tree's prelude and delayed does not print; the values of the
+// two leaves are unchanged in every lane.
+type A = Array<Float64 like Idx<3>>
+let mut backing: A = [1.0, 2.0, 4.0]
+let delayed = method_for(backing) <@> lambda(e) -> 8.0 / e
+let pc = object_for(lambda(v: Float64) -> v * delayed(0)) >>@ object_for(lambda(v: Float64) -> v + 1.0)
+let p = pc <@> backing
+let q = method_for(backing) <@> lambda(v) -> v * 3.0
+let (a, b) = p <&> q |> compute
+// EXPECT: backing = [1.0, 2.0, 4.0]
+// EXPECT: a = [9.0, 17.0, 33.0]
+// EXPECT: b = [3.0, 6.0, 12.0]

@@ -1,0 +1,15 @@
+// TEST: private-memo 029 a private use fills the slot before the module-level force
+// Decision-6 round, wave 3, group (iii) landing B (lane c): the private memo's C++ emission (m_scratch EMISSION.md).
+// `f(1)` runs first and fills the slot privately (`g2` does not print because of it); the later
+// module-level force `g0 = g2(3)` prints `g2` with the same cells.
+// Lanes: C++ (memo built), LLVM and interpreter (same values, same print set).
+type I = Idx<5>
+let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0]
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+function f(k: Nat<I>) -> Float64 = g2(k) + 1.0
+let a = f(1)
+let g0 = g2(3)
+// EXPECT: r1 = [1.0, 0.0, 2.0, 0.0, 1.0]
+// EXPECT: a = 2.0
+// EXPECT: g2 = [4.0, 1.0, 7.0, 1.0, 4.0]
+// EXPECT: g0 = 1.0

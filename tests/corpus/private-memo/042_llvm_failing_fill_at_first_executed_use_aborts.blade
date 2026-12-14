@@ -1,0 +1,13 @@
+// TEST: private-memo 042 (LLVM emission): a failing fill fails at the first executed use (aborts)
+// Decision-6 round, L13 (lane v): g3 divides by zero; it is read only inside f, so the first executed call
+// fills the slot and fails there, in that call's statement (b); the call in the untaken branch of a
+// (statement a) never fills. Single fault.
+type I = Idx<3>
+let r1: Array<Int64 like I> = [1, 0, 2]
+let g3 = method_for(r1) <@> lambda(v) -> 10 / v
+function h(w: Array<Int64 like I>) -> Int64 = w(0)
+let f = lambda(q: Int64) -> if q > 0 then h(g3) + q else q
+let a = f(0)
+let b = f(1)
+// ABORT: BL8013
+// ABORT: integer division by zero

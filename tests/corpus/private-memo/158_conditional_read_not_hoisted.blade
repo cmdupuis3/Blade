@@ -1,0 +1,10 @@
+// TEST: private-memo 158 (LLVM emission): a read under an untaken arm is not hoisted
+// Decision-6 round, lead ruling L30 item 5 (lane v, the LLVM lane's hoisted fill): gi is read only in the
+// if arm no cell takes; the must-execute walk calls an arm conditional, so no fill is hoisted and gi's
+// failing cell never fails. Lanes: C++, LLVM, interpreter agree.
+type I = Idx<5>
+let ri: Array<Int64 like I> = [1, 2, 0, 4, 5]
+let gi = method_for(ri) <@> lambda(v) -> 60 / v
+function f(k: Int64) -> Int64 = reduce(method_for(range<I>) <@> lambda(i) -> if k > 100 then gi(i) else Int64(i), (+))
+let a = f(1)
+// EXPECT: a = 10

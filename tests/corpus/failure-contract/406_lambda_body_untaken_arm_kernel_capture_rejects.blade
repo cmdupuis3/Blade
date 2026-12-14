@@ -1,0 +1,18 @@
+// TEST: Lambda Body Untaken Arm Kernel Capture (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, step (i)-2 (rule (c), lead ruling L11 for every
+// callable body): the body of the called lambda f6 folds, in an untaken arm,
+// with a kernel that captures the failing map g2 -- the shape that cannot be
+// placed in its branch (failure-contract/260 for a function body). Refused,
+// BL6002, naming the lambda.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+type J = Idx<3>
+let mut m: Array<Int64 like J, I> = [[1, 0, 2, 0, 1], [0, 3, 0, 1, 0], [2, 1, 1, 0, 2]]
+let r1 = m(0)
+let g2 = method_for(r1) <@> lambda(v) -> 6 / v
+let f6 = lambda(q: Int64) -> if q > 100 then reduce(r1, lambda(p, s) -> p + s + g2(1), 0) else q
+let s7 = f6(1)
+// ERROR: BL6002
+// ERROR-CONTAINS: an `if` arm in the body of 'f6' forces the deferred computation `g2` through a capture
+// REJECT-AT: lower

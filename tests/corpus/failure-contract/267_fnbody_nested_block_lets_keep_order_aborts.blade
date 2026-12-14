@@ -1,0 +1,21 @@
+// TEST: Function Body Nested Block Lets Keep Their Order (aborts)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: S2 thread 2, class D's kept ordering (S2's a10);
+// lead ruling L11; RULING R1 (d): the lets of a block are statements.
+// A block nested in a body statement: its first let fails (a checked index
+// cast, BL8006) before its second reads `g` (which would fail BL8013). The
+// rewrite keeps the block's order in every lane.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [2]
+let g = method_for(z) <@> lambda(v) -> 1 / (v - 2)
+function f(k: Int64) -> Int64 = {
+    let s = k + {
+        let a = z((z(0) : Row))
+        let b = g(0)
+        a + b
+    }
+    s
+}
+let r = f(1)
+// ABORT: index cast out of range

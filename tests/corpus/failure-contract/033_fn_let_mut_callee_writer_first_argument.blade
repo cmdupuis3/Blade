@@ -1,0 +1,13 @@
+// TEST: a let mut callee whose first argument rebinds it, beside a second argument
+// Lead leftover 1 for lane w (L10): the writing argument was bound first and the callee read after it (C++ gave r = 106).
+// Decision 6, RULING.md R1 (e): a serial write is ordered against every read of its storage; LEAD.md L10: reading a
+// name that can be rebound is an evaluation, read where it is written.
+let mut g = lambda(x: Int64, y: Int64) -> x + y + 1
+function swap() -> Int64 = {
+    g = lambda(x: Int64, y: Int64) -> x + y + 100
+    0
+}
+let k: Int64 = 5
+let r = 1 + g(swap(), k)
+// EXPECT: k = 5
+// EXPECT: r = 7

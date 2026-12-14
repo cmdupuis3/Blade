@@ -222,7 +222,79 @@ the libm functions are declared `const` under a non-builtin name
 (`blade_libm::`, `src/cpp/blade_runtime.hpp`), so a loop-invariant call is
 still hoisted — only the fold is gone.
 
-**Allocation failure is an environment outcome (rule R0, user decision 2026-11-08; gap G194).** The failure contract -- the same code at the same site, the FIRST failure of the as-written evaluation order -- is judged over environments in which every form of a program obtains every allocation it requests. An allocation the machine cannot satisfy (`std::bad_alloc`, reported as **BL8005** with no source position) is an outcome of the environment, like a full disk or a killed process, not of the program and its inputs: whether it happens depends on the memory available, the allocator's retained capacity and what else runs, none of which the program states. So an optimizer form may add, remove, resize or reorder allocations relative to the as-written evaluation -- a streamed read may move after an output allocation, a chunk cache may be allocated before the first read, a stored temporary may disappear -- and a BL8005 may then occur, not occur, or occur before a different failure than in the as-written form. Every PROGRAM-determined failure keeps its exact site and order in every form: the panics of the table above (BL8013, BL8014), checked reads (BL8006), the provider boundary and provider read failures (BL8015, a short or missing chunk), the private spool's own refusals (BL8016), and every other code a program and its inputs decide. The default routes that already change the allocation trace -- compute elision, the streamed provider sink, the stream mask replay, the halo chunk cache, runtime pool retention -- are consistent with this rule, and it is the rule they rely on.
+**Which failure a failing statement reports.** The interpreter's reading of a
+statement is the REFERENCE: operands left to right; an `if` / `match` arm, the
+right operand of `&&` / `||`, a scalar guard's body and a scalar choice's right
+operand only when taken; an uncomputed map evaluated where a forcing use of it
+executes (§10.2); the cells of a traversal in ascending order. An evaluation of
+a statement is ADMISSIBLE when it respects data and control dependence: an
+operation after its operands, and an arm, a short-circuited operand, a guarded
+body or a loop step only after the condition that selects it has a value and
+selects it. The reference reading is one admissible evaluation; a lane or a
+build may take another. Every lane and build keeps: (a) a program that
+completes under the reference reading completes, with the same values (a
+licensed fold up to its reassociation, below) and the same set of printed
+bindings; (b) a program whose statement S fails under the reference reading
+fails at S, and no later statement runs; (c) an operand's failure precedes the
+operation that consumes it (`a(k / z)`: the division); (d) statements run in
+order, and the lets of a block are statements, so a failure in an earlier
+statement precedes any in a later one; (e) a serial write is an ordered side
+effect against every read and write of its storage, so no value and no write
+depends on the lane: call arguments and tuple members that write run left to
+right, and an element assignment `a(i, ..) = v` evaluates the value, then the
+target's subscripts in written order, then stores. What is NOT kept: when S
+fails, WHICH of its failures is reported -- code, message, location, frames --
+may be the first failure of ANY admissible evaluation of S. That covers the two
+operands of an operator, the arguments of a call at any depth, the members of a
+tuple, the positions of a multi-index read, an index and the map it indexes
+(`d(1 / z)` with `d` failing), an uncomputed map's own evaluation and anything
+else S evaluates, two cells of one traversal, and two legs of a join. And no
+lane ever reports a failure that no admissible evaluation reaches (from an
+untaken arm, a short-circuited operand, a map nothing in S forces, a cell the
+reference reading does not run, or a statement after S), completes where the
+reference reading fails, fails in another statement, or prints a different set
+of bindings on a run that completes. In `let r = a((k : Row)) + 10 / z` with
+`k` outside `Row` and `z = 0`, a lane may report the cast (BL8006) or the
+division (BL8013); in `let r = (if z > 0 then a((k : Row)) else 0) + 10 / z`
+only the division. A refusal whose only reason would be to keep one failure of
+a statement ahead of another is not part of the language.
+
+An array name that a whole assignment rebinds (`arr = [7]`) is read where it is
+written -- so is a scalar or function-typed `let mut` -- in every position: an
+argument, a tuple member, the base of a read or of an element store, a fold
+operand. `rd3(arr3, swap3(1), arr3(0))` passes the array from before `swap3`
+rebinds it and reads the new one's cell; `arr(swp(1)) = 5` stores into the array
+`arr` named before `swp` ran. An element write is not a rebinding: through a
+`mut` parameter it reaches the storage an earlier argument named. These shapes
+in which no lane can keep that order are refused (BL6002, at lowering, every
+lane): an operand whose own statements rebind the array -- a block operand --
+beside an EARLIER operand of the same expression that reads it (`rd(arr, { arr =
+[7]; 0 })`); a call that rebinds it, held in place behind an earlier operand
+that reads it, while a LATER operand holds a computation over it (`rd3(arr3,
+swap3(), method_for(arr3) <@> k |> compute)`); and a fold whose kernel or seed
+-- or a kernel of the computation it folds -- may rebind the array it traverses
+(`reduce(arr, lambda(a, b) -> a + b + swp(0))`). A call through a
+function-valued parameter is judged by what the program passes for it, so a
+fold whose callbacks are all pure is a value. Any other operation that traverses
+an array name while running a callable -- a map, a sort key, a mask predicate,
+a membership test's value -- traverses the array the name held when the
+operation began, whatever the callable rebinds (`sort(arr, lambda(v) -> { arr =
+[9, 9, 9]; 0 - v })` sorts the old `arr`); one whose callable may both rebind
+the name and write its elements is refused (BL6002). The remedies: give the
+rebinding its own statement, or read a copy first (`let a0 = arr |> compute`,
+then `rd(a0, ...)`).
+
+```blade rejects
+type One = Idx<1>
+function rd(a: Array<Int64 like One>, k: Int64) -> Int64 = a(0) * 10 + k
+let mut arr: Array<Int64 like One> = [3]
+let r = rd(arr, { arr = [7]
+                  Int64(0) })
+// ERROR: BL6002
+// ERROR-CONTAINS: `arr` is rebound by a whole assignment
+```
+
+**Allocation failure is an environment outcome (rule R0, user decision 2026-11-08; gap G194).** The failure contract (above) is judged over environments in which every form of a program obtains every allocation it requests. An allocation the machine cannot satisfy (`std::bad_alloc`, reported as **BL8005** with no source position) is an outcome of the environment, like a full disk or a killed process, not of the program and its inputs: whether it happens depends on the memory available, the allocator's retained capacity and what else runs, none of which the program states. So an optimizer form may add, remove, resize or reorder allocations relative to the as-written evaluation -- a streamed read may move after an output allocation, a chunk cache may be allocated before the first read, a stored temporary may disappear -- and a BL8005 may then occur, not occur, or occur before a different failure than in the as-written form. Every PROGRAM-determined failure is kept by every form as the contract above keeps it -- in its statement, never lost, never invented: the panics of the table above (BL8013, BL8014), checked reads (BL8006), the provider boundary and provider read failures (BL8015, a short or missing chunk), the private spool's own refusals (BL8016), and every other code a program and its inputs decide. The default routes that already change the allocation trace -- compute elision, the streamed provider sink, the stream mask replay, the halo chunk cache, runtime pool retention -- are consistent with this rule, and it is the rule they rely on.
 
 **Stack depth is an environment outcome too (the decisions round of 2026-11-30, K23).** A program's own recursion that runs out of stack -- a function that calls itself without end, or deeper than the stack holds -- is **BL8017**: the interpreter raises it as a panic before its own stack runs out (located at the recursive function's declaration, with the call stack), and a compiled program dies with the operating system's stack-overflow status, which it reports itself first on Windows (one `error[BL8017]` line naming the innermost function its shadow stack recorded, from a handler installed at start that adds nothing per call) and which `blade run` reports under the same code in every case, adding the place of that function's declaration when the program named one. Like an allocation failure, WHERE it happens depends on the stack the lane runs on, not on the program, so its site is not part of the failure contract; a back end may also turn a recursion into a loop and not fail at all. The compiler has the matching limit for the program's SHAPE: it walks a program by recursion on a 256 MB stack, and a program nested too deeply for that (an expression thousands of levels deep, a long chain of nested blocks, calls or lambdas) is refused with **BL7006** at the innermost span the refusing phase knows, never by a dead process. That limit is the implementation's, not the language's: binding an inner part to a name removes it.
 
@@ -274,15 +346,24 @@ opens no team (`BLADE_OMP_THREADS=1`) still vectorizes the licensed fold. The
 result is the serial fold up to reassociation -- deterministic for a fixed
 binary (the lane form for a fixed K; the simd form for the vectorizer's
 width), not bit-reproducible across compilers or flags. A fold with no licence
-is the serial chain in every build. The thread licence may sit on the fold
-kernel or on the MAP the fold consumes: `omp(i: 1)` covering the outermost level
+is the serial chain in every build. A licence reorders VALUES, never failures:
+a reassociated form applies the kernel to operand pairs the serial chain never
+forms, so it is taken only when the fold KERNEL is proved unable to fail (the
+compiler's totality analysis, which fails closed: a panic of the table above, a
+checked read, or a call or form it cannot prove keeps the chain). A licensed
+fold whose kernel may fail keeps the serial chain in every build, and
+`blade plan` says why (`fold form: serial (the fold kernel may fail ...)`).
+The SEED expression is evaluated exactly once, before the sweep, in every form,
+so a failing seed is the same failure of the same statement whatever form the
+fold takes. The thread licence may sit on the fold kernel or on the MAP the
+fold consumes: `omp(i: 1)` covering the outermost level
 of a reorder-licensed fold's nest threads that level (per-thread partials).
 The LLVM lane has no thread runtime, so it spends only the reordering half and
 reports the threading half with the census line. *Fold placement:* the thread form belongs to a
 fold that is the WHOLE value of its own `let`, at top level and in a function body alike: a
 function-body `let s = reduce(x, lambda(p, q) where omp -> p + q, s0)` opens the same team as the
-top-level spelling, and its first failure is the top-level spelling's (the seed evaluated once
-before the fold; an empty unseeded fold BL8003; corpus functions/535, `blade test omp-reduce`
+top-level spelling, and it fails where the top-level spelling fails (the seed evaluated once,
+before the sweep; an empty unseeded fold BL8003; corpus functions/535, `blade test omp-reduce`
 `g55_*`). `blade plan` names such a fold by one subject in every outcome: `<function>.<let>`
 (`fsum.s`) when its kernel is an anonymous lambda written in the let, else
 `<function>.<fold k>`, the k-th scalar fold let of the body in source order -- a spelling no let
@@ -1258,7 +1339,10 @@ its static extent or, when that is only known at run time, the array's own
 `extents` (read off the variable a view starts from; an array expression
 with no variable -- a call result, an `if` of arrays -- is evaluated once and
 read through that value). An anonymous slot has no nominal tag, so its
-proven list is shorter: a literal (judged as rule 3 says), a lambda
+proven list is shorter: a literal INSIDE the slot's static extent (a literal
+outside it is refused at compile time where rule 3 sees the extent, as for an
+array literal's `Idx<3>`, and is otherwise checked at run time, BL8006: after
+`let a = 0..2`, `a(5)` fails when it runs), a lambda
 parameter a range feeds whose static bounds lie inside the slot's static
 extent (`method_for(0..3) <@> lambda(i) -> v(i)`, `range<Idx<3>>`), and a
 proven value of a NAMED index type whose static extent fits; an
@@ -1606,7 +1690,9 @@ A lambda is a value that may outlive the scope that made it: returned from a
 function (`function mk(i) = lambda(j) -> i * 10 + j`), stored in a tuple, array
 or struct, passed on. Its captures therefore have VALUE semantics -- the
 closure holds the captured bindings' values, so `mk(2)(3)` is 23 after `mk`
-has returned -- with one exception: a captured binding that is REASSIGNED (by
+has returned (a captured DEFERRED map is not evaluated when the closure is
+formed: the body evaluates it where a call executes the use, as a named
+function's body does, §10.2) -- with one exception: a captured binding that is REASSIGNED (by
 the lambda or by its scope; an element store into an array is not a
 reassignment) is SHARED between the lambda and its scope, so each sees the
 other's writes. A lambda sharing a binding lives only as long as the scope
@@ -2828,18 +2914,21 @@ nest, and the legs accumulate side by side — so a join is the shared-fold
 terminal generalized to a fold PER leg. Unlike the map form, the legs need not
 come from the same MethodLoop: they must only agree on the joint index space
 (equal rank, and equal extents where statically known), because a reduction
-writes no cells and so has no output shape to reconcile. FAILURE ORDER: the joint
-traversal visits the cells in ascending order and, within a cell, first
+writes no cells and so has no output shape to reconcile. FAILURE: the reference
+reading visits the joint cells in ascending order and, within a cell, first
 evaluates the SHARED named producers (a deferred map several legs spell,
 and every leg's deferred operand) in first-use order, then runs the legs in
-leg order, so when legs can fail the first failure is the EARLIEST failing
-cell's -- a shared producer's ahead of a leg's, leg order breaking a tie --
-not the first leg's (gap G101; every lane, the interpreter included).
+leg order. When a leg or a shared producer can fail, the join fails at its
+statement; which failing cell, producer or leg is reported is not specified
+(§2.4).
 
 Legs referring to the same **named deferred** computation evaluate it once per
 joint cell; the name is the declaration, whether it stands in an operand slot
 (`prodsum(e, v)`) or is a leg's own traversal (`reduce(e, (+))`) -- the leg
-folds the shared cell, not a second evaluation. (The once-per-cell count is the
+folds the shared cell, not a second evaluation. A shared map that itself reads
+ANOTHER deferred map is joined the same way: the inner map is evaluated
+privately at the join's statement, and neither map prints because the join
+read it. (The once-per-cell count is the
 join's VALUE semantics. It was never stated for effects, and since gap G43 the
 language refuses a leg that writes observable storage (§5.2) rather than
 specify an order for its writes -- a new restriction, not restored semantics;
@@ -2879,34 +2968,82 @@ deferred protocol. Pinned by `loops/494`, `497`, `518`-`527` in every lane
 
 **Aliases and printing of deferred maps (gaps G60, G75).** A pure deferred
 map (one that writes nothing, so it keeps the deferred reading above) is
-evaluated where a FORCING USE reads it: a positional read, a capture by a
-kernel, an eager array operation (`sort`, the set operations, `group_by`,
-...), a call argument, or `|> compute`. An EXTENT or RANK read (`extents(g)`, `rank(g)`, a range bound
+evaluated where a FORCING USE of it executes: a positional read, an eager
+array operation (`sort`, the set operations, `group_by`, ...), a call
+argument, or `|> compute`. An EXTENT or RANK read (`extents(g)`, `rank(g)`, a range bound
 `0..extents(g)`) is not a forcing use: it reads the static shape the map's
 type carries and evaluates nothing (gap G218; a cell-for-cell map whose extent
 is known only at run time -- a map over a compound, a co-iteration, a chain of
 such maps -- reads it from its first operand, gap G234; any other
 run-time-shaped map, a range with a run-time bound among them, is still forced
-there) -- but a kernel that captures `g`
-and reads only `extents(g)` still captures it (below). A capture also forces a
-map that the same traversal reads as an operand or folds as its own spine,
-once, under its own name: the traversal then reads that snapshot (gap G214) -- a
-leaf of a `<&!>` tree or a join leg as well as a whole spine of any rank, also
-when the force comes from another leaf's kernel or from the private evaluation
-of a leaf's deferred operand (gap G233, `loops/876`-`885`); a full fold
-`reduce(g, k, s, axes = n)` of a named deferred scalar-cell map is such a fused
-fold too, forcing nothing (`loops/880`).
-A CAPTURE is made when its kernel is
-formed for a traversal -- a map, a fold, a join -- so the captured map is
-forced before that traversal's FIRST cell, captures of the join's leg kernels,
-then of its shared producers' kernels (first-use order; gap G249,
-`functions/788`), then of its fold kernels, in order, even when the kernel reads it only at a
-later cell or never: its failure precedes every failure of the traversal's
-cells (gap G115, `loops/660`-`662`, `665` through a deferred alias, `666` a guard, every lane). A fold, a map or a join over it FUSES
-instead and forces nothing, and a member of a tuple value evaluates a COPY
-(next paragraph). Its evaluation count is unobservable, so a program observes
-exactly two things: WHERE its first failure fires -- at its first forcing use
--- and WHETHER it prints. A deferred map has NO STORAGE OF ITS OWN, so a
+there). A fold, a map or a join over it FUSES instead and forces nothing (a
+full fold `reduce(g, k, s, axes = n)` of a named deferred scalar-cell map
+included, `loops/880`), and a member of a tuple value evaluates a COPY (below).
+Its evaluation count is unobservable, so a program observes exactly two
+things: the STATEMENT its failure belongs to -- the one that executes its first
+forcing use -- and WHETHER it prints.
+
+A CALLABLE BODY READS PRIVATELY. A named function, a lambda and a block-local
+function behave identically aside from naming, in a call and in a kernel slot
+(a map or fold kernel, a join leg, a composition or `<$>` stage, a `sort` or
+`group_by` key): `let h = lambda(q) -> e` and `function h(q) = e` give the
+same values, print set and failing statement, and so do `<@> f` and
+`<@> lambda(x) -> f(x)`. A deferred module map, or a map local to a top-level
+block, that a callable body uses is evaluated PRIVATELY where a call, or a
+traversal's cell, EXECUTES the use. Nothing is forced where a closure is
+formed or at a traversal's start, and the use never makes the map print. So an
+uncalled callable forces nothing; a use in an untaken arm of a called one, or
+in a kernel over zero cells, does not fail; a use that executes and fails
+fails the statement that executed it (the call, or the traversal whose cell
+ran the kernel). A use OFF the body's spine -- an arm, a `match` case, a
+short-circuited operand, a guarded step -- is evaluated inside its branch; one
+the compiler cannot place there is refused (BL6002) rather than forced outside
+it. A callable that returns such a map whole returns its cells, evaluated
+privately, but the borrow walk follows the result back to the map: a binding of
+the call is a view of `g`, so writing through it (with `function fr(q: Int64)
+-> Array<Int64 like I> = g`: `let mut a = fr(1)`, then `a(0) = 100`) is refused
+as a write through a deferred map (BL4005, "a write through `g`"), while
+`let mut a = fr(1) |> compute` is a writable copy and the write leaves `g`
+unchanged (gap G390). A tuple member holding such a map is evaluated at the
+tuple's construction (below). A map bound INSIDE a function or lambda body is not
+deferred: it is evaluated at its binding. THE PRIVATE MEMO: an implementation
+may keep ONE evaluation of a map for all its private uses where the borrow
+rule (below) already guarantees that nothing the map reads changes between its
+binding and its last use. A map whose whole evaluation cannot fail (and reads
+only stored arrays) is kept EAGERLY: evaluated once at its own binding, every
+use then a read of stored cells; a map that may fail is evaluated at its first
+executed use, so it fails only where a use executes. The memo is never
+observable -- no value, print set or failing statement changes with it -- and
+its one cost is that an eager map is evaluated once even when no use of it
+executes (an uncalled function, an untaken arm); `blade plan` records where it
+applies and in which fill mode (rule `private-memo v1`, `fill mode eager` /
+`lazy` / `locked`) and `BLADE_PRIVATE_MEMO=0` turns it off. A fold form
+that walks a STORED pool (the orbit-class fold and the ordered orbit scatter
+over compact storage, features.md 16.1) is not taken over a deferred map a
+kernel reads -- the walk reads it privately, cell by cell, and `blade plan`
+records the decline ("the compact array is a deferred computation (no pool to
+walk)"); write `let s = g |> compute` and walk `s` to get the form.
+
+```blade
+type I = Idx<2>
+let x: Array<Int64 like I> = [3, 4]
+let z: Array<Int64 like I> = [0, 0]
+let g = method_for(x) <@> lambda(v) -> v * 10
+let bad = method_for(z) <@> lambda(v) -> 1 / v
+let h = lambda(q: Int64) -> if q > 0 then bad(0) else q + g(1)
+function f(q: Int64) -> Int64 = if q > 0 then bad(0) else q + g(1)
+let s = method_for(x) <@> lambda(v) -> v + g(0) |> compute
+let a = h(0)
+let b = f(0)
+// EXPECT: s = [33, 34]
+// EXPECT: a = 40
+// EXPECT: b = 40
+```
+
+Here `g` and `bad` print nothing: only callable bodies use them, and the arm
+that would evaluate `bad` is never taken.
+
+A deferred map has NO STORAGE OF ITS OWN, so a
 WRITE through it -- an element write, a whole reassignment, a write through
 any `let` view, alias or rebinding of it (in any scope), passing it to a
 `mut` parameter some call chain writes, or handing it to a callee the
@@ -2922,11 +3059,19 @@ pattern variable reaches the part of its scrutinee the pattern binds, so `let pa
 G60(a), `tuples/069`-`071`, `073`, `077`, `loops/570`-`573`; a tuple wrapper is no copy; `x |> compute` of a
 STORED name or view and `pure(x)` are the identity and are followed too, `loops/572`, `tuples/077`; a
 `|> compute` of any computing form -- a map, a guard, a transpose -- and a transpose, stack, join or
-group_by result are FRESH cells, and writing them is accepted, `tuples/068`, `073`, its first failure at the computation, `loops/569`; a `sequence`
+group_by result are FRESH cells, and writing them is accepted, `tuples/068`, `073`, and a failure is the computation's statement's, `loops/569`; a `sequence`
 result is fresh in the C++ lane, while the interpreter's concrete-array sequence SHARES its
 members' stores -- a recorded divergence, OPEN under G60; a bare `guard` / `<|>` / `<|:>` / bind
 is a deferred VALUE whose provenance the walk follows conservatively, not a storage identity). Every IR form is classified as followed or as fresh storage; a
-form added later is not silently fresh (the classification is exhaustive). The ALIAS rule: a TOP-LEVEL `let g2 = g` over a
+form added later is not silently fresh (the classification is exhaustive). An
+`if`, `match` or block VALUE under `|> compute`, and a call result not proved to
+be storage the callee allocates, is NOT a copy at run time: it can hand out
+existing storage (`let mut w = (if c > 0 then xs else ys) |> compute`, then
+`w(0) = 100`, writes `xs` in every lane; gap G364), although the walk counts it
+as fresh and accepts the write -- the private memo (above) declines in a
+program that holds such a site and any array write. To detach the selected array,
+bind the selection and copy the name: `let s = if c > 0 then xs else ys`, then
+`let mut w = s |> compute`. The ALIAS rule: a TOP-LEVEL `let g2 = g` over a
 deferred map binds `g2` to the SAME deferred value -- substitution holds. The
 alias evaluates nothing (so nothing can fail there), and a use through `g2` is
 that use of `g` (`reduce(g2, (+))` fuses exactly as `reduce(g, (+))` does, and
@@ -2938,22 +3083,23 @@ ALIAS CLASS (siblings and chains included), whose members are ONE array for
 the identity groups of §8.3 (`method_for(g, g2)` under a comm kernel is
 packed). The PRINT rule: a class prints,
 under EVERY name in it, iff a forcing use at MODULE LEVEL (a top-level
-statement or block, or the capture of a top-level kernel) has forced any
-member by the end of the program; every name prints the same cells (no member
+statement or block, outside every callable body) has forced any member by the
+end of the program; every name prints the same cells (no member
 can be written), and no input of it can be written while a use of it follows
 (the borrow, below), so every reading of it -- the cells a name prints, the
-cells a fold over it reads -- sees the same inputs. A map that only function bodies force is evaluated inside
-each call, privately, and never prints; a class nothing forces prints
-nothing. An alias bound inside a block or a function body (`let mut b = g`)
+cells a fold over it reads -- sees the same inputs. A map that only callable
+bodies use (functions, lambdas, block-local functions, kernels) is evaluated
+privately where each use executes and never prints; a class nothing forces
+prints nothing. An alias bound inside a block or a function body (`let mut b = g`)
 is a local assignable COPY instead -- binding it is a forcing use of `g` --
 and is ordinary storage; it is forced AT its binding, after the block's
 earlier statements, in every lane (`577`, `585`). A map read exactly once
 is evaluated whole at that read, so an unread failing cell fails there
 (`loops/580`), and `let v = g |> compute` is a copy that does not make `g`
-print (`581`). OPEN (G60 / G77, failure order, R6): the compiled lanes force
-a top-level block's other deferred reads before its statements, the
-interpreter at each read, so an earlier failing statement in the block wins
-in the interpreter only. (A print after a write past a printing map's last
+print (`581`). The lets of a top-level block are statements (§2.4): a let's
+deferred reads are forced at that let, after the block's earlier lets, in
+every lane, so an earlier let's failure comes first (`failure-contract/201`).
+(A print after a write past a printing map's last
 use -- where the LLVM lane redid the producer over the written input -- can no
 longer happen: printing is a use, below.) Each lane's force points, its
 fold-fusion certificate and its lane refusals are mechanics, recorded in
@@ -2969,25 +3115,32 @@ a write through any view, alias, tuple or struct carrier of it, a call whose cal
 `let mut`, a `mut` parameter bound to it), handing it to a callback or an unresolved callee, or a whole
 reassignment `x = e` -- while some use of the value MAY still execute is REFUSED (BL4005, at the write, at
 lowering, so in every lane). A use is any member of the alias class or any uncomputed value derived from it,
-named or reached through a function or kernel that reads it; uses are ordered by evaluation order (statements,
-then the order inside a statement given in this section), and where that order cannot be decided the rule fails
-closed: either arm of a branch counts, a loop body follows itself, a function that reads the value is a use at
-every call that may follow the write and one that writes is a write at every call. Inside ONE traversal, a
+named or reached through a callable or kernel that reads it, and a callable's or kernel's use is a use WHERE IT
+EXECUTES: at each call of a function or lambda that reads the value, at each application of a loop object or
+traversal whose kernel reads it. Uses are ordered by evaluation order (statements, then the order inside a
+statement given in this section), and where that order cannot be decided the rule fails closed: either arm of
+a branch counts, a loop body follows itself, a callable that reads the value is a use at every call that may
+follow the write (a call through another name included: `let k = f`, then `k(1.0)`; and a closure stored in a
+value tuple keeps the value used at every later read of that tuple) and one that writes is a write at every
+call. Inside ONE traversal, a
 kernel, seed or join leg that writes storage the traversal's own uncomputed operand (or an uncomputed map it
 captures) reads is a write under a used borrow; a traversal directly over STORED cells its kernel writes is
 in-place code and no borrow. NOT borrowers: a function, a lambda, an unapplied loop object (callables read
 their captures when called), a computed array, a stored view; and a named map whose kernel writes is evaluated
 once at its definition (above), a computed value. An extent or rank read that evaluates nothing (a static
-extent, a cell-for-cell map's run-time extent read from its stored operand) is no use. PRINTING IS A USE (the
-owner, 2026-11-23): a top-level uncomputed value that prints (the PRINT rule above: its class has a forcing use
-at module level; a fused fold and a `|> compute` copy are none, but materializing a value -- a forcing use or a copy -- forces the named uncomputed values its producer reads, to any depth, and those print) is used at the END of the program, so no write
-to what it reads may follow its binding at all; one that never prints (only folded, or used only inside
-function bodies) is unaffected. The two remedies: RE-APPLY the loop object
+extent, a cell-for-cell map's run-time extent read from its stored operand) is no use. PRINTING IS A USE: a
+top-level uncomputed value that prints (the PRINT rule above: a top-level statement reads it by position or
+passes it whole, outside every callable body; a fused fold and a `|> compute` copy are none, but materializing a
+value -- a forcing use or a copy -- forces the named uncomputed values it reads as OPERANDS, to any depth, and
+those print, while a value its kernel reads is read privately and does not) is used at the END of the program,
+so no write to what it reads may follow its binding at all. One that never prints (only folded, or used only
+by callables and kernels) is used until its last EXECUTED use -- the last traversal whose kernel reads it, the
+last call of a callable that reads it -- and a write after that is accepted. The two remedies: RE-APPLY the loop object
 after the write (`let f = object_for(k)`, then `f <@> x` at each use: no extra memory, it reads the current
 cells), or SNAPSHOT before it (`let c = g |> compute`: a full copy, fresh storage that borrows nothing). The
 property it buys: in every accepted program an uncomputed value reads the same cells whether it is evaluated at
 its binding, at each use, or once at its first use, so no accepted program's values depend on where a lane
-places the evaluation (`deferred-borrow/001`-`057`). Over a STORED array the same `x |> compute` is the
+places the evaluation (`deferred-borrow/001`-`063`). Over a STORED array the same `x |> compute` is the
 array's copy too: a binding of it takes the decision `let b = x` takes (an assignable dense or compact array
 deep-copies), so a write through either name never reaches the other, and the compiler may share the storage
 while nothing writes either name (the read-only alias plan, `loops/957`, `loops/955`).
@@ -2999,6 +3152,19 @@ let a = g(0)
 x(0) = 5.0      // refused: g is used again below
 let b = g(0)
 // ERROR: BL4005
+```
+
+A map only a kernel reads is free after the last traversal that reads it:
+
+```blade
+type I = Idx<3>
+let mut y: Array<Float64 like I> = [2.0, 0.0, 1.0]
+let g2 = method_for(y) <@> lambda(v) -> v + 1.0
+let zs: Array<Float64 like I> = [0.0, 1.0, 2.0]
+let c = method_for(zs) <@> lambda(z) -> z + g2(0) |> compute
+y(2) = 9.0      // accepted: nothing reads g2 after c
+// EXPECT: c = [3.0, 4.0, 5.0]
+// EXPECT: y = [2.0, 0.0, 9.0]
 ```
 
 **In a session** (the REPL and notebooks; the owner, 2026-11-30). A session is judged as ONE program, the
@@ -3019,88 +3185,115 @@ used. `ide serve` carries the other cells' places as data (an eval diagnostic's 
 **Deferred members of a tuple value (gaps G58, G59, G61, G62).** A tuple ALL
 of whose members are deferred computations is itself a deferred tuple: binding
 it evaluates nothing, and a projection reads one member. Any other tuple is a
-VALUE, and its members are evaluated AT ITS CONSTRUCTION, LEFT TO RIGHT, each
-at its own position: a deferred array member `(g, 1.0)` exactly as
-`g |> compute` evaluates it (a copy -- `g` itself is not forced, and prints only
-if a forcing use forces it), and a named deferred tuple member `(p, 1.0)` member
-by member. An `if` value whose arm is such a tuple (or an explicit
-`|> compute`) evaluates its condition, then ONLY the taken arm, members left to
-right; the untaken arm evaluates nothing. Two shapes of it are REFUSED (BL6002,
-at lowering, every lane): one inside a function body, a lambda or a loop body
-(the compiled lanes have no owner for the taken arm's storage after the
-branch), and one whose arm READS a deferred computation other than as such a
-copy member -- by position, through a kernel's capture, inside a computed
-member's own computation, or in a nested condition -- because that force
-would happen only on the taken arm, which no lane's static print list follows
-(force it before the `if`). The shared predicate follows a tuple-alias chain
+VALUE, and EVERY member is evaluated AT ITS CONSTRUCTION, so a failing member
+fails the constructing statement even when nothing projects it: a deferred
+array member `(g, 1.0)` exactly as `g |> compute` evaluates it (a copy -- `g`
+itself is not forced, and prints only if a forcing use forces it), and a named
+deferred tuple member `(p, 1.0)` member by member. Members that WRITE run left
+to right, each at its own position; which of two failing members is reported
+is not specified (§2.4). An `if` value whose arm is such a tuple (or an
+explicit `|> compute`) evaluates its condition, then ONLY the taken arm's
+members; the untaken arm evaluates nothing. Two shapes of it are REFUSED
+(BL6002, at lowering, every lane): one inside a function body, a lambda or a
+loop body (the compiled lanes have no owner for the taken arm's storage after
+the branch), and one whose arm READS a deferred computation other than as such
+a copy member -- by position, through a kernel, inside a computed member's own
+computation, or in a nested condition -- because that force would happen only
+on the taken arm, which no lane's static print list follows (force it before
+the `if`). The shared predicate follows a tuple-alias chain
 to its END, so every lane judges a long chain alike (gap G59: it stopped after
 16 links, and a longer chain met a backend refusal, BL7004, instead of BL6002;
 `tuples/074`-`076`, `073`), and judges a BLOCK-valued initializer (`let p0 = { let n =
 ..; (m, m) }`) by its result (`loops/574`, `functions/854`); a chain that revisits a binder is refused. A tuple ALL of
 whose members are deferred is deferred in a FUNCTION body too: binding it
 evaluates nothing (gap G58, `tuples/068`; the C++ lane named the module map in
-a value tuple, BL9002). A call with an
-explicit `|> compute` argument
-evaluates EVERY argument left to right the same way, array-valued ones included
-(gap G57); so does an ORDINARY call two or more of whose arguments may fail
-(gap G79: C++ leaves argument evaluation order unspecified, and g++ evaluated
-them right to left) at exactly these sites: the whole value of a module-level
-or top-level-block `let`, the whole value of a function-body `let`, and a
-function's returned value (`tuples/078`-`079`, `functions/855`-`856`,
-`tuples/073`; in a function body its arguments are bound in
-source order before any fresh-array argument is hoisted). Anywhere else -- a
-call nested inside a larger expression, a call in an `if` arm -- the C++
-lane keeps its unspecified operand order (OPEN under G79, as for any two
-failing operands of one expression). In the LLVM lane a BARE deferred array argument of such a call is forced AT its position, under its own name, on the out-of-line and the inlined (capturing) call alike, when the call is a top-level binding's root value or a function-body statement's whole value (`tuples/063`-`065`, `080`-`082`); nested in an expression the LLVM lane refuses such a call (fail closed) and the C++ lane runs it. An `if` value OFF the member-ordered path (ordinary arms) whose
-arm FORCES a deferred computation -- a positional, extent or membership read,
-a whole-array call argument, a prodsum operand, a kernel's capture: `if c then
-g(0) else 0` -- is REFUSED (BL6002, at lowering, every lane; gap G77): only
-the taken arm is evaluated, and no lane has a print list or a first-failure
-point that follows the branch (the C++ lane forced both arms' maps at the
-statement's start, so an untaken arm's map printed and failed; the LLVM lane
-printed -- and so forced -- it after the program; the interpreter forced the
-taken arm's only). ONE binder is admitted: the one whose forcing read is the
-FIRST operation of the whole statement that may fail, evaluating operands left
-to right -- in the `if`'s condition or anywhere earlier in the statement
-(`g(0) + (if z(0) > 0 then g(0) else 0)`). Then it is
-forced first in every lane -- the C++ lane at the statement's start, the
-others where they reach it -- with nothing that could fail before it, so the
-print set and the first failure agree. The operations that may fail first are EXACTLY section 2.4's panics -- an
-integer `/` or `%`, an integer-base `^` (a negative exponent), a float -> integer
-cast, a checked read -- and a call (its body is not entered; its callee and
-arguments run before it); every other operation is inert after its operands:
-names, literals, `+ - *`, float `/`, a real-base `^`, comparisons, negation, a
-cast to Float64 / Float32, every libm intrinsic EXCEPT `lgamma` / `digamma` (Blade's
-own series: BL8008 outside x > 0, so a barrier), complex ops, fma, tuple and
-field projections, a `|> compute` of a STORED name. A type counts as scalar
-through any unit / index-tag wrappers (`Nat<Row>` is a scalar Int64), and a
-type that is not a PROVEN real or complex float scalar (an unresolved, named or
-Nat type) is treated as possibly integer: its `/`, `%`, `^` or integer cast keeps
-the barrier. Of `&&` / `||` only the LEFT
-operand counts -- the right one may be short-circuited away, so an inert left
-operand leaves no admissible force; a SCALAR `guard`'s condition and a scalar
-choice's LEFT operand run first (never its conditional body / right operand);
-an array-valued guard or choice, an eager `sequence` and every deferred
-computation held as a value are opaque (`loops/591`-`595`). The
-REGIONS are the emitters': a top-level BLOCK (a let chain) is ONE statement --
-the C++ lane forces the whole block's deferred reads before its lets, so
-every earlier statement of the block precedes the admitted force -- except
-that a block's final TUPLE is its own region (its reads force at the tuple's
-binding, after the block's statements); a binding's tuple value that the C++
-lane evaluates MEMBER BY MEMBER (two or more leaves that may fail, or a
-compute / deferred member -- the emitter's own judgment) is one region per
-leaf, left to right.
-A binder already DEFINITELY forced may be read by a later arm: by an EARLIER top-level statement, an earlier let of the same block, an earlier leaf of a member-ordered tuple, or the enclosing `if`'s condition / `match`'s scrutinee / loop bounds (they run before the arms in every lane) -- definitely meaning on every successful evaluation path: a read of it, a whole-array call argument or a prodsum operand (eager), in an unconditional position (the left operand of `&&` / `||`; an inner `if` / `match` counts what EVERY branch forces, the intersection of its successful branches), never a copy, a fused fold or map over it, one arm for another, or one iteration for the next; at module level that force stores and memoizes it. This audit covers TOP-LEVEL code only (module statements and their blocks): inside a FUNCTION, lambda or kernel body, and inside a LOOP body (a let-rec step, a `while` guard), only the structural audit above applies -- a sound entry state there would need every invocation and consumption site (captures, recursion, deferred kernels), so the C++ pre-pass vs interpreter divergence inside callable bodies (pre-existing) stays OPEN under G77, recorded, not refused. Its contract is the interpreter's (gap G239): inside a callable body each ordinary forcing use evaluates the map at its own position in evaluation order and an untaken one evaluates nothing, a kernel capture is one snapshot at its traversal's prelude (its evaluation COUNT is unobservable: a write to an input of the map between two forcing uses is refused, the borrow above). Since round 4 wave 10 the compiled lanes follow it for a FUNCTION body's scalar positional reads (`functions/1030`-`1033`, `1037`-`1039`, `1048`): a body statement whose order the statement prefix cannot reproduce has each read replaced by a call of a one-statement helper that forces the map privately, and its spine put in evaluation order (Lowering.splitDeferredBodyReadsModule) -- a read in an untaken arm, a short-circuited operand, a loop step or after an operation that may fail is forced where the interpreter forces it; a statement the rewrite cannot prove equivalent (a read with an index that may fail, a non-scalar read or whole-array use, a fold or array event before a later read, a deferred capture of a callable the statement names) keeps the statement prefix and stays OPEN under G239. The forcing read must be a read OF THE BINDER (`g(0)`): a copy (`g |>
-compute`) evaluates g's computation without forcing it or making it print,
-and counts as an operation that may fail. Force anything else before the `if`
-(`let v = g |> compute`, or a statement that reads it) and read the value in
-the arm. A fold or a map over a deferred map in an arm fuses and forces
-nothing and is admitted (`loops/562`-`568`, `575`, `functions/852`-`853`, `857`, `tuples/068`, `072`, `073`; `loops/564` the ordered tuple's failure). `match` ARMS are not judged (OPEN
-under G77). The first-failure consequence is
-deliberate: a failing member fails at the construction even when the program
-never projects it -- `let held = (g, 1.0)` with `g` dividing by zero fails at
-`held`, before a later failing statement (`tuples/041`). Pinned by
-`tuples/041`, `044`-`079`.
+a value tuple, BL9002). The consequence is deliberate: a failing member fails
+at the construction even when the program never projects it -- `let held =
+(g, 1.0)` with `g` dividing by zero fails at `held`, before a later failing
+statement (`tuples/041`). Pinned by `tuples/041`, `044`-`079`.
+
+A call evaluates EVERY argument at the call, array-valued ones included, an
+explicit `|> compute` argument as `|> compute` evaluates it (gap G57), so a
+failing argument fails the call's statement even when the callee never reads
+it. Arguments that WRITE run left to right (§2.4). When two arguments can fail,
+which failure is reported is not specified (§2.4): the order in which a lane
+evaluates arguments that do not write -- left to right on the ordered path some
+sites take (gap G79: the whole value of a module-level, top-level-block or
+function-body `let`, and a function's returned value; `tuples/078`-`079`,
+`functions/855`-`856`), the C++ compiler's unspecified operand order elsewhere
+-- is the lane's. In the LLVM lane a BARE deferred array argument of such a call is forced AT its position, under its own name, on the out-of-line and the inlined (capturing) call alike, when the call is a top-level binding's root value or a function-body statement's whole value (`tuples/063`-`065`, `080`-`082`); nested in an expression the LLVM lane refuses such a call (fail closed) and the C++ lane runs it.
+
+**Conditional positions in top-level code (gap G77).** Only the taken branch
+of a conditional is evaluated, and whether a deferred map is forced at module
+level decides whether it prints. So in TOP-LEVEL code (module statements and
+their blocks) a CONDITIONAL position that forces a deferred computation is
+REFUSED (BL6002, at lowering, every lane) unless every completing evaluation
+forces that binder anyway. The conditional positions: an `if` arm; a `match`
+case or case guard; the right operand of a scalar `&&` / `||`; a scalar
+`guard`'s body; a scalar choice's right operand; a let-rec step after its
+`while` guard, a step of a recursion whose sweep may take no step, and an `if`
+arm inside any step. The forcing uses: a positional, extent or membership read,
+a whole-array call argument, a prodsum operand, and a block alias `let b = g`
+(`if c then g(0) else 0`). A kernel or a callable the position runs is NOT a
+forcing use of the maps it captures: it reads them privately where a cell or a
+call executes the read ("A callable body reads privately"), so
+`if c > 0 then reduce(x, lambda(a, b) -> a + b + g(0)) else 0` over a stored
+`x` is admitted and, with `c` false, evaluates nothing of `g`. The
+binder is ADMITTED when it is DEFINITELY forced -- on every completing
+evaluation -- by an EARLIER top-level statement, an earlier let of the same
+block, the enclosing `if`'s condition / `match`'s scrutinee / loop bounds, or
+an UNCONDITIONAL position of the same region, before or after the conditional
+one (`(if c then g(0) else 0) + g(1)`, `g(0) > 5 && g(0) < 50`). Unconditional
+are: the spine; the left operand of `&&` / `||`; a scalar guard's condition and
+a scalar choice's left operand; an unguarded let-rec step whose sweep runs at
+least once (both bounds literal, the lower below the upper), up to its first
+`while` break, the guard included; and an inner `if` / `match` when EVERY
+branch forces the binder and its condition, scrutinee and case guards are
+proved unable to fail (otherwise the force would come only after a failure that
+may stop the statement first). The read must be a read OF THE BINDER (`g(0)`):
+a copy (`g |> compute`) evaluates g's computation without forcing it or making
+it print, and a fold or a map over a deferred map fuses and forces nothing, so
+in an arm it is admitted. REGIONS: a top-level statement is one region; each
+let of a top-level block, and the block's final value, is a region of its own,
+so a later let does not admit an arm of an earlier one; a binding's tuple value
+whose members are evaluated one by one is one region per member, left to right
+(an earlier member admits a later member's arm, not the reverse); and a user
+block nested in an expression or in a block's let contributes no unconditional
+force. An admitted binder is forced on every completing run in every lane, so
+the print sets agree, and a failing force is a failure of its statement,
+whichever admissible evaluation reports it (§2.4). Force anything else before
+the conditional (`let v = g |> compute`, or a statement that reads it) and read
+the value in the arm (`loops/562`-`568`, `575`, `functions/852`-`853`, `857`,
+`tuples/068`, `072`, `073`, `failure-contract/180`-`206`).
+
+```blade rejects
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let c: Int64 = 0
+let g = method_for(z) <@> lambda(v) -> 10 / (v + 1)
+let r = if c > 0 then g(0) else 0
+// ERROR: BL6002
+```
+
+```blade
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let c: Int64 = 0
+let g = method_for(z) <@> lambda(v) -> 10 / (v + 1)
+let gv = g |> compute
+let r = if c > 0 then gv(0) else 0
+let r2 = (if c > 0 then g(0) else 0) + g(0)
+// EXPECT: gv = [10]
+// EXPECT: r = 0
+// EXPECT: r2 = 10
+```
+
+Inside a callable body the rule is the one above ("A callable body reads
+privately"): a use off the body's spine of a map that may fail is evaluated
+inside its branch, or refused (BL6002, naming the callable: "an `if` arm in the
+body of 'f' forces the deferred computation `g` ..."), never forced outside it;
+a map that cannot fail is read privately where its statement reads it, since no
+value, print or failure can show where.
 - `<*>` concatenates array lists: `method_for(A) <*> method_for(B) ≡
   method_for(A, B)`; identity `method_for()`; commutative up to index
   reordering; associative. It is proved to be exactly shape concatenation with

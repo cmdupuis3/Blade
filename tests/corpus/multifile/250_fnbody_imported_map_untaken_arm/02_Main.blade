@@ -1,0 +1,11 @@
+// TEST: Function Body Imported Map Untaken Arm
+// MODULE: Main
+module Main
+import Lib
+function f(x: Int64) -> Int64 = {
+    let a = if x > 0 then Lib.g(0) else x
+    a
+}
+let r = f(-1)
+// EXPECT: Lib.z = [0]
+// EXPECT: r = -1

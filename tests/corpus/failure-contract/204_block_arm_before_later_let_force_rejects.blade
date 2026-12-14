@@ -1,0 +1,23 @@
+// TEST: Block Arm Before Later Let Force (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l, the block veto lifted (lane c's probe cond1);
+// RULING R1 (d), R3. An `if` arm in the FIRST let reads g; g is read
+// unconditionally only by a LATER let. Both compiled lanes force g at the
+// let that first reads it -- the arm's -- so a later let's force cannot
+// admit the arm: with the second let's cast failing, they would report g's
+// failure from the first let while the interpreter (arm untaken) fails at
+// the cast. Refused BL6002.
+// ----------------------------------------------------------------------------
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 0]
+let g = method_for(x) <@> lambda(v) -> 10 / v
+let c: Int64 = 0
+let r = {
+    let a = if c > 0 then g(0) else 0
+    let m = x((x(0) + 5 : Row))
+    let b = g(1)
+    a + b + m
+}
+// ERROR: BL6002 @ 14:1
+// ERROR-CONTAINS: an `if` value whose arm forces the deferred computation `g`
+// REJECT-AT: lower

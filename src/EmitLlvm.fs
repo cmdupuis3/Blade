@@ -941,6 +941,19 @@ and private KArg =
 /// array bindings existed when the scope opened: a pool that later UPGRADES
 /// such a binding (`materializeExpr`, whole-array rebinding) outlives the
 /// scope and is kept by nulling its slot at the escape site.
+/// A counted loop being emitted (emitCountedLoopTo), for the private memo's
+/// HOISTED FILL (decision 6, L30 item 5): where its preheader ends (the body
+/// list and the index of its `br` to the header), its trip count, its body's
+/// first block, and the slots already filled at its head.
+and private HoistFrame =
+    { Body: ResizeArray<string>
+      mutable InsertAt: int
+      Trip: string
+      BodyBlock: string
+      Filled: Dictionary<IRId, ArrVal>
+      /// Some kernel applied in this loop's body may write: nothing is hoisted.
+      mutable Tainted: bool }
+
 and private PoolScope =
     { mutable At: int
       Pools: ResizeArray<string * string>
@@ -1053,6 +1066,32 @@ and private CtxModule =
       /// own name and never prints); main's calls admit that only while the
       /// binding is still unforced there.
       mutable DeferredModule: Dictionary<IRId, int>
+      /// THE DEFERRED MODULE VALUES (decision 6, L22 (3) / L23): the shared
+      /// IRLift.computeDeferredIds over the module's bindings, ARRAY-valued
+      /// (a deferred tuple is no map a body reads whole). A callable's capture
+      /// of one is a MARKER -- "this body names deferred module map d" --
+      /// never a force where the closure is formed or at a traversal's
+      /// prelude (forceCapture): the body reads it privately where its
+      /// executing statement uses it.
+      mutable DeferredMarkers: HashSet<IRId>
+      /// THE PRIVATE MEMO's slots emitted so far (by the plan's MapId): each a
+      /// module global pool pointer plus a module global `i1` filled flag (decision
+      /// 6, L13 / L16; EMISSION.md section 3), declared at the first use.
+      MemoSlots: HashSet<IRId>
+      /// The EAGER slots filled at their map's binding (decision 6, L30): the
+      /// filled value's element and groups, its storage the global
+      /// `@blade_memo_<MapId>` (a read loads it; no flag, no fill path).
+      EagerSlots: Dictionary<IRId, ArrVal>
+      /// Block-local deferred maps of main whose producer the shared reading
+      /// cannot prove total and that a callable body or kernel captures: a
+      /// partial read evaluates the WHOLE map, once per binding, into the
+      /// lazy slot `@blade_lslot_<id>` (localSlotRead; reset at the binding).
+      LocalSlots: HashSet<IRId>
+      /// The private memo's census lines (EMISSION.md section 5), written as
+      /// comments at the head of the emitted module.
+      MemoCensus: ResizeArray<string>
+      /// The admitted maps whose census line is written (once per map).
+      MemoCensusDone: HashSet<IRId>
       /// The exact binding transitions a HOISTED force made (the forced id
       /// and every sharer it upgraded -> the pool value): the hoisted code
       /// runs ahead of the statement, so such a transition dominates and is
@@ -1142,6 +1181,11 @@ and private CtxStatement =
       /// or -1 anywhere else. Forcing a deferred module binding is hoisted to
       /// this point (see materializeExpr).
       mutable StmtStart: int
+      /// > 0 while an arm, a guard body, a choice's fallback or a short-circuit's
+      /// right operand is emitted (withStableArrays): code there runs only on
+      /// some paths, so no force inside it may hoist to the statement's start
+      /// (forceHoistable) -- an untaken arm would then fail (R3).
+      mutable CondDepth: int
       /// main's array bindings as they stood when the current top-level
       /// statement began. A forced binding is hoisted only if it is still
       /// that same instance: one rebound earlier in this statement holds
@@ -1172,6 +1216,12 @@ and private CtxStatement =
       mutable Spine: HashSet<obj>
       /// The argument lists of the spine's calls, by reference.
       mutable SpineCallArgs: HashSet<obj>
+      /// The argument lists of the calls at UNCONDITIONAL positions of the
+      /// current statement (visitUnconditional, no loop steps), by
+      /// reference: a nested call off the ordered path may force its bare
+      /// deferred argument at the statement's (positional) start only there
+      /// (emitCall, decision 6).
+      mutable UncondCallArgs: HashSet<obj>
       /// The spine node whose entry started the current positional statement
       /// (null when none): a block alias forces its source with a hoist only
       /// when that hoist lands at the alias itself (bindNamed, gap G60 (c)).
@@ -1187,9 +1237,25 @@ and private CtxStatement =
       /// forces at the alias only when the pre-pass does not.
       mutable StmtPositionalReads: HashSet<IRId>
       /// MAIN: the same set in the C++ walk's first-read order (as IRVar
-      /// nodes). A BLOCK statement forces these up front, before any block
-      /// effect or alias upgrade (emitMain; review codex-diff-W4B-B-4).
+      /// nodes). A non-block statement of a program that assigns forces
+      /// these up front (emitMain, G199).
       mutable StmtForceOrder: IRExpr list
+      /// MAIN, a BLOCK statement (a root let chain): each let's VALUE node
+      /// and the chain's non-tuple TAIL node, by reference, with the
+      /// deferred names that node reads positionally (the C++ walk's order,
+      /// each name under the first node that reads it). The lets of a block
+      /// are STATEMENTS (decision 6, R1 (d)): entering one starts a
+      /// positional statement there and forces its list (blockLetStatement),
+      /// so a later let's map can no longer fail ahead of an earlier let.
+      mutable BlockLetForces: Dictionary<obj, IRExpr list>
+      /// MAIN: the value node of the current positional statement when that
+      /// statement is a top-level binding or a let of its block (emitMain,
+      /// blockLetStatement), by reference; null once any other positional
+      /// statement starts (an ordered argument, a tuple member, an alias
+      /// site). A force hoisted to the statement's start then lands at the
+      /// start of THAT value, ahead of nothing else of the statement
+      /// (forcePrivateOperandInputs, G207 (iii)).
+      mutable StmtValue: objnull
       /// MAIN: the tuple nodes whose members may take their own force points
       /// -- the statement's root value and the tail a let chain ends in (the
       /// C++ lane member-orders a binding's tuple value there), never an
@@ -1218,6 +1284,12 @@ and private CtxScope =
       /// contexts (section 0.7/0.8 of the plan). Empty at module scope, where
       /// a pool is allocated once per program and the arena is already sound.
       PoolScopes: ResizeArray<PoolScope>
+      /// The counted loops being emitted, innermost last (the hoisted fill).
+      HoistFrames: ResizeArray<HoistFrame>
+      /// The loop whose cell body the kernel being applied IS (reached
+      /// straight from the body's first block), and the memo slots that body
+      /// reads in every cell (mustReadSlots); None elsewhere.
+      mutable HoistKernel: (HoistFrame * Set<IRId>) option
       /// Callables currently being inlined (capturing callees), so a
       /// recursive one refuses instead of expanding forever.
       Inlining: HashSet<IRId>
@@ -1227,6 +1299,10 @@ and private CtxScope =
       /// forced privately per call and never prints (G75) -- not a main
       /// force (gap G238)
       mutable InlinedCallee: int
+      /// The callables whose bodies are being emitted, innermost first (an
+      /// out-of-line body, an inlined callee, a kernel): the private memo's
+      /// copy-on-escape test is per (map, callable) (OptimizePrivateMemo.mustCopyIn).
+      mutable CallableStack: IRId list
       /// The parameters of the kernel APPLICATIONS currently being emitted
       /// (with multiplicity): a loop inside an application must not treat the
       /// application's own live parameter as a dead one (gap G204).
@@ -1352,6 +1428,12 @@ let private newCtx (callables: Map<IRId, IRCallable>) (facts: ModuleFacts) =
             Published = Dictionary()
             ModuleNames = Map.empty
             DeferredModule = Dictionary()
+            DeferredMarkers = HashSet()
+            MemoSlots = HashSet()
+            EagerSlots = Dictionary()
+            LocalSlots = HashSet()
+            MemoCensus = ResizeArray()
+            MemoCensusDone = HashSet()
             HoistTransitions = Dictionary()
             ViewBase = Dictionary()
             ProducerDeps = Dictionary()
@@ -1362,25 +1444,32 @@ let private newCtx (callables: Map<IRId, IRCallable>) (facts: ModuleFacts) =
       Fn = newFnFrame false
       Stmt =
           { StmtStart = -1
+            CondDepth = 0
             StmtSlots = Dictionary()
             HoistedIds = HashSet()
             InlineRepointed = HashSet()
             Spine = HashSet(HashIdentity.Reference)
             SpineCallArgs = HashSet(HashIdentity.Reference)
+            UncondCallArgs = HashSet(HashIdentity.Reference)
             SpineNode = (null: objnull)
             SpinePositional = false
             StmtPositionalReads = HashSet()
             StmtForceOrder = []
+            BlockLetForces = Dictionary(HashIdentity.Reference)
+            StmtValue = (null: objnull)
             TupleRoots = HashSet(HashIdentity.Reference)
             TupleTail = (null: objnull)
             MemberTables = Dictionary() }
       Scope =
           { PoolScopes = ResizeArray()
+            HoistFrames = ResizeArray()
+            HoistKernel = None
             FoldFmf = false
             FoldOperandWrites = false
             CellShares = []
             Inlining = HashSet()
             InlinedCallee = 0
+            CallableStack = []
             LiveParams = Dictionary()
             RefreshBusy = false
             PrivateOperandSkip = HashSet()
@@ -1669,6 +1758,7 @@ let private positionalStatement (c: Ctx) : unit =
     c.Stmt.StmtSlots <- Dictionary(c.Fn.ArrSlots)
     c.Stmt.HoistedIds.Clear()
     c.Stmt.SpineNode <- (null: objnull)
+    c.Stmt.StmtValue <- (null: objnull)
 
 /// The C++ lane's collectDeferredPositionalReads (CodeGenFusion.fs), the SAME
 /// WALK SHAPE line for line, over this lane's deferred state: the bases of
@@ -1739,6 +1829,40 @@ let private collectPositionalReadsLl (isDeferred: IRId -> bool) (isWrapper: IREx
     walk root
     List.ofSeq ordered
 
+/// Visit the nodes of a statement rooted at `root` that sit at UNCONDITIONAL
+/// positions -- reached by every evaluation of the statement that does not
+/// fail first (decision 6, RULING "admissible"): not inside an `if` / `match`
+/// arm or case guard, the right operand of `&&` / `||`, a guard's body, a
+/// choice or fallback, a kernel, loop object or fold kernel. With
+/// `intoSteps` the body of a loop that runs at least once (static bounds
+/// with hi > lo, no `while` guard: a `let rec` step) counts too; without it
+/// a loop body is conditional.
+let private visitUnconditional (intoSteps: bool) (visit: IRExpr -> unit) (root: IRExpr) : unit =
+    // WALKER: whitelist -- descends only through positions every evaluation of the statement reaches; default () = "a conditional or opaque position, not visited", safe because each caller keeps its fail-closed answer for an unvisited node (emitCall's G57 decline, bindNamed's block-alias decline)
+    let rec go (e: IRExpr) =
+        visit e
+        match e with
+        | IRLet (_, v, b) -> go v; go b
+        | IRSequence es | IRTuple es -> List.iter go es
+        | IRApp (_, args, _) -> List.iter go args
+        | IRBinOp (_, (IRAnd | IROr), l, _, _) -> go l
+        | IRBinOp (_, _, l, r, _) -> go l; go r
+        | IRUnaryOp (_, x) -> go x
+        | IRIndex (a, idxs, _) -> go a; List.iter go idxs
+        | IRAssign (t, v) -> go t; go v
+        | IRIf (cnd, _, _) -> go cnd
+        | IRMatch (s, _) -> go s
+        | IRCompute x -> go x
+        | IRForRange (_, lo, hi, body) ->
+            go lo
+            go hi
+            (match lo, hi with
+             | IRLit (IRLitInt l), IRLit (IRLitInt h)
+                 when intoSteps && h > l && not (existsIRExpr (function IRBreakIf _ -> true | _ -> false) body) -> go body
+             | _ -> ())
+        | _ -> ()
+    go root
+
 /// Install the spine of a statement rooted at `root` (see Ctx.Spine), or
 /// clear it (None). `inFunction`: a function body's spine, whose nodes are
 /// each a POSITIONAL statement (a private map is stored at the statement that
@@ -1755,6 +1879,11 @@ let private setSpine (c: Ctx) (root: IRExpr option) (inFunction: bool) : unit =
     c.Stmt.SpinePositional <- inFunction
     c.Stmt.Spine <- HashSet(HashIdentity.Reference)
     c.Stmt.SpineCallArgs <- HashSet(HashIdentity.Reference)
+    c.Stmt.UncondCallArgs <- HashSet(HashIdentity.Reference)
+    root |> Option.iter (visitUnconditional false (fun e ->
+        match e with
+        | IRApp (_, args, _) -> c.Stmt.UncondCallArgs.Add(Blade.Nullness.boxed args) |> ignore
+        | _ -> ()))
     let addCall (e: IRExpr) =
         match e with
         | IRApp (_, args, _) -> c.Stmt.SpineCallArgs.Add(Blade.Nullness.boxed args) |> ignore
@@ -1762,7 +1891,7 @@ let private setSpine (c: Ctx) (root: IRExpr option) (inFunction: bool) : unit =
     let addNode (e: IRExpr) =
         c.Stmt.Spine.Add(Blade.Nullness.boxed e) |> ignore
         if inFunction then addCall e
-    // WALKER: spine -- follows a statement's IRLet value/body chain and IRSequence members; default () = "end of the spine", safe because spineStatement / callArgsNeedOrder then treat an off-spine node as no positional statement and refuse the G57 hazard (emitCall)
+    // WALKER: spine -- follows a statement's IRLet value/body chain and IRSequence members; default () = "end of the spine", safe because spineStatement / callArgsNeedOrder then treat an off-spine node as no positional statement: its call takes the ordinary path, and the G57 hazard is refused in a conditional position (emitCall)
     let rec go (e: IRExpr) =
         addNode e
         match e with
@@ -1771,6 +1900,8 @@ let private setSpine (c: Ctx) (root: IRExpr option) (inFunction: bool) : unit =
         | _ -> ()
     c.Stmt.StmtPositionalReads <- HashSet()
     c.Stmt.StmtForceOrder <- []
+    c.Stmt.BlockLetForces <- Dictionary(HashIdentity.Reference)
+    c.Stmt.StmtValue <- (null: objnull)
     c.Stmt.TupleRoots <- HashSet(HashIdentity.Reference)
     c.Stmt.TupleTail <- (null: objnull)
     match root with
@@ -1811,6 +1942,55 @@ let private setSpine (c: Ctx) (root: IRExpr option) (inFunction: bool) : unit =
                 order |> List.filter (fun x -> match x with IRVar (id, _) -> seen.Add id | _ -> false)
             for x in c.Stmt.StmtForceOrder do
                 match x with IRVar (id, _) -> c.Stmt.StmtPositionalReads.Add id |> ignore | _ -> ()
+            // A BLOCK statement: the same reads, split per let (and the
+            // non-tuple tail; a tuple tail's members take their own points,
+            // emitTupleParts), each name under the first node that reads it.
+            (match r with
+             | IRLet _ ->
+                 let (lets, fin) = unroll r []
+                 let firstSeen = HashSet<IRId>()
+                 // A block-local ALIAS of a deferred module map in a loop step
+                 // that ALWAYS runs (a `let rec` step: visitUnconditional's
+                 // steps) forces its source on every completing run, so the
+                 // source is forced at its let's start like a positional read
+                 // and the alias copies the stored cells (decision 6, survey
+                 // S2 "G60 (a) -- the same refusal in a top-level LOOP STEP",
+                 // e03). bindNamed refused it: off the spine its force point
+                 // could not be the alias. In a branch it stays refused.
+                 let mutables = (Blade.CodeGenExprSupport.programMutableArrayLetsCell ()).Value
+                 let stepAliasSources (node: IRExpr) =
+                     let found = ResizeArray<IRExpr>()
+                     node |> visitUnconditional true (fun e ->
+                         match e with
+                         | IRLet (aid, (IRVar (src, vty) as v), _)
+                             when Set.contains aid mutables && isDeferred src && c.Mod.BindingValues.ContainsKey src
+                                  && (match Blade.IR.stripUnits vty with ArrayElem _ -> true | _ -> false) ->
+                             found.Add v
+                         | _ -> ())
+                     List.ofSeq found
+                 let register (node: IRExpr) =
+                     let reads =
+                         collectPositionalReadsLl isDeferred isWrapper node @ stepAliasSources node
+                         |> List.filter (fun x -> match x with IRVar (id, _) -> firstSeen.Add id | _ -> false)
+                     c.Stmt.BlockLetForces[Blade.Nullness.boxed node] <- reads
+                 // A let whose VALUE is itself a let chain (a block nested as
+                 // a let's value, at any depth; also an operand or argument
+                 // block, which the lift moves into that value's chain)
+                 // registers nothing of its own: the nested chain's lets and
+                 // tail are statements too (RULING R1 (d)), each forcing its
+                 // own reads at its own start (decision 6, wave 2: reviewer
+                 // probe c01, failure-contract/101-110).
+                 // WALKER: spine -- follows nested let chains among a block's let values; default register = "a statement value", safe because every non-chain value is registered whole, as before
+                 let rec registerValue (v: IRExpr) =
+                     match v with
+                     | IRLet _ ->
+                         let (innerLets, innerFin) = unroll v []
+                         for iv in innerLets do registerValue iv
+                         registerValue innerFin
+                     | _ -> register v
+                 for v in lets do registerValue v
+                 (match fin with IRTuple _ -> () | _ -> register fin)
+             | _ -> ())
             let rec tail (e: IRExpr) = match e with IRLet (_, _, body) -> tail body | e -> e
             (match r with IRTuple _ -> c.Stmt.TupleRoots.Add(Blade.Nullness.boxed r) |> ignore | _ -> ())
             (match r, tail r with
@@ -1826,7 +2006,14 @@ let private setSpine (c: Ctx) (root: IRExpr option) (inFunction: bool) : unit =
 /// anything there) -- records it as Ctx.SpineNode and, on a function body's
 /// spine, starts a positional statement at it.
 let private spineStatement (c: Ctx) (e: IRExpr) : bool =
-    if c.Stmt.Spine.Count > 0 && c.Stmt.StmtStart >= 0 && c.Stmt.Spine.Remove(Blade.Nullness.boxed e) then
+    // (a function body's spine node met INSIDE one of its loops -- a let-rec
+    // step, a kernel -- is a shared node, not the straight-line entry: no
+    // positional statement there; its restore of the private descriptors would
+    // re-point a slot inside the loop. Decision 6, L22: the named function
+    // then runs where its lambda twin runs.)
+    if c.Stmt.Spine.Count > 0 && c.Stmt.StmtStart >= 0
+       && (not c.Fn.InFunction || (c.Scope.PoolScopes.Count = 1 && c.Scope.BreakTargets.Count = 0))
+       && c.Stmt.Spine.Remove(Blade.Nullness.boxed e) then
         if c.Stmt.SpinePositional then positionalStatement c
         c.Stmt.SpineNode <- box e
         true
@@ -1864,7 +2051,8 @@ let private argumentHazard (c: Ctx) (forces: IRExpr -> bool) (args: IRExpr list)
 
 /// THE G57 HAZARD: a call holding an explicit `|> compute` argument and a bare
 /// deferred array argument beside another argument that evaluates something.
-/// Off the spine it is refused (emitCall), fail closed.
+/// Off the spine it is refused only in a CONDITIONAL position (emitCall,
+/// Ctx.UncondCallArgs), fail closed.
 let private bareComputeHazard (c: Ctx) (args: IRExpr list) : bool =
     args |> List.exists (function IRCompute _ -> true | _ -> false)
     && argumentHazard c (isBareDeferredCallArg c) args
@@ -2258,7 +2446,9 @@ let private raggedArrShape (t: IRType) : (Sc * int64) option =
 let private withStableArrays<'T> (c: Ctx) (what: string) (body: unit -> 'T) : 'T =
     let before = [ for KeyValue (id, a) in c.Fn.ArrSlots -> (id, a) ]
     let liveAtEntry = HashSet<IRId>(c.Scope.LiveParams.Keys)
-    let r = body ()
+    let conditional = what <> "a loop body"
+    if conditional then c.Stmt.CondDepth <- c.Stmt.CondDepth + 1
+    let r = try body () finally (if conditional then c.Stmt.CondDepth <- c.Stmt.CondDepth - 1)
     for (id, a) in before do
         match c.Fn.ArrSlots.TryGetValue id with
         | true, now when obj.ReferenceEquals(now, a) -> ()
@@ -2285,6 +2475,8 @@ let private emitCountedLoopTo (c: Ctx) (bound: string) (body: string -> unit) : 
     let lCond = freshLbl c "loop.cond"
     let lBody = freshLbl c "loop.body"
     let lEnd = freshLbl c "loop.end"
+    let frame = { Body = c.Fn.Body; InsertAt = c.Fn.Body.Count; Trip = bound; BodyBlock = lBody; Filled = Dictionary(); Tainted = false }
+    c.Scope.HoistFrames.Add frame
     ln c (sprintf "br label %%%s" lCond)
     lbl c lCond
     let i = freshReg c
@@ -2303,7 +2495,8 @@ let private emitCountedLoopTo (c: Ctx) (bound: string) (body: string -> unit) : 
     // parameter (dead after its application) is kept; anything else is
     // refused by name and the C++ lane takes the program (the same rule
     // `requireArrSlotsStable` applies to a for-range trip).
-    withStableArrays c "a loop body" (fun () -> body i)
+    (try withStableArrays c "a loop body" (fun () -> body i)
+     finally c.Scope.HoistFrames.Remove frame |> ignore)
     let i2 = freshReg c
     ln c ($"{i2} = load i64, ptr {iv}")
     let i3 = freshReg c
@@ -3461,6 +3654,20 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
          // An element write through a `mut` array parameter. It aliases the
          // caller by construction: the parameter IS the caller's pool.
          | IRIndex (arrExpr, idxExprs, _) ->
+             // EVALUATION ORDER (decision 6, LEAD L9; RULING R1 (e)): the
+             // VALUE first, then the target's subscripts in written order,
+             // then the store -- the interpreter's reading and the C++ lane's
+             // (C++17 sequences an assignment's right operand first). It
+             // matters only when one side may WRITE what the other reads
+             // (`a((cnt(0) : Two)) = bump(cnt) * 10`: a = [0, 10]); there the
+             // value is emitted ahead of the target. Where neither side may
+             // write (the shared analysis, CodeGenExprSupport.exprMayWriteIn
+             // over Optimize.exprMayWriteWith) the target is emitted first, as
+             // before: no observable difference, and the emission is kept.
+             let mayWrite (e: IRExpr) = Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues e
+             let valueFirst =
+                 if mayWrite value || idxExprs |> List.exists mayWrite || mayWrite arrExpr then Some (emitExpr c value)
+                 else None
              let a = materializeExpr c arrExpr
              let idxs = idxExprs |> List.map (fun ix -> coerce c ScI64 (emitExpr c ix))
              if List.length idxs <> a.Rank then
@@ -3475,7 +3682,7 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
                  refuse "an element write into compact (symmetric/antisymmetric) storage"
              (match a.Src with
               | APool p ->
-                  let v = coerce c a.Elem (emitExpr c value)
+                  let v = coerce c a.Elem (match valueFirst with Some v -> v | None -> emitExpr c value)
                   storeCell c a.Elem (gepCell c a.Elem p (storageOffset c a.Groups idxs)) v
                   { Reg = ""; Ty = ScVoid }
               | _ -> refuse "an element write into a computed (non-stored) array")
@@ -4023,6 +4230,7 @@ and private requireArrSlotsStable (c: Ctx) (before: (IRId * ArrVal) list) : unit
 /// `prodsum(x1..xk)` = `sum_t prod_l x_l(t)` over rank-1 operands of equal
 /// extent: ONE loop, one accumulator, ascending -- the shape the moment
 /// formers' fiber kernels land on, and the same association the C++ IIFE uses.
+// WALKER: whitelist -- marks the deferred module inputs of an inline-map operand (or the lift's let of one); default () = "not an inline map, nothing to mark", safe because every operand is then consumed by consumeArrOperandAllTotal as before
 and private emitProdSum (c: Ctx) (args: IRExpr list) : Val =
     if List.isEmpty args then refuse "prodsum with no operands"
     // Operands are CONSUMED, on the same three-way rule `emitReduce` uses --
@@ -4044,6 +4252,32 @@ and private emitProdSum (c: Ctx) (args: IRExpr list) : Val =
     // so a sole-read module operand stays consumed in place when the program
     // has no assignment at all (consumeArrOperandAllTotal); otherwise it is
     // stored at its statement first.
+    // An INLINE map operand (`prodsum(method_for(p) <@> k, x)`) is evaluated
+    // by the prodsum, a forcing use: at module level the deferred module maps
+    // it reads are forced under their own names and print, as in the C++
+    // lane and the interpreter (formalism 10.2; corpus loops/701, which
+    // completes under decision 6 and printed `p` in both other lanes only)
+    if not c.Fn.InFunction && c.Scope.InlinedCallee = 0 then
+        for a in args do
+            // (the lift binds such an operand as a let of the statement's block:
+            // a LOCAL deferred let whose value is the map)
+            let inline' =
+                match a with
+                | IRVar (lid, _) when not (c.Mod.BindingValues.ContainsKey lid) ->
+                    (match c.Mod.DeferredLetValues.TryGetValue lid with
+                     | true, v -> v
+                     | _ -> a)
+                | _ -> a
+            match inline' with
+            | IRApplyCombinator info ->
+                for x in info.Arrays do
+                    match x with
+                    | IRVar (aid, _) when c.Mod.BindingValues.ContainsKey aid
+                                          && (match c.Fn.ArrSlots.TryGetValue aid with
+                                              | true, { Src = (AVirt _ | AVirtFlat _) } -> true
+                                              | _ -> false) -> markForced c aid
+                    | _ -> ()
+            | _ -> ()
     let ops =
         args
         |> List.map (consumeArrOperandAllTotal c)
@@ -4182,22 +4416,40 @@ and private withCalleeDecl<'T> (c: Ctx) (cl: IRCallable) (body: unit -> 'T) : 'T
     // map kernel, which this lane inlines under the lambda rule -- it keeps
     // its ENCLOSING declaration -- so the helper keeps the one at its call,
     // the nest's (gap G151).
-    if cl.HoistFrame.IsSome then body () else
+    // (it reads privately, as the kernel it belongs to: decision 6, L18)
+    if cl.HoistFrame.IsSome then withPrivateBody c cl body else
     let savedSpan = c.Fn.DeclSpan
     let savedName = c.Fn.DeclName
     c.Fn.DeclSpan <-
         (let s = Blade.IR.declSpanOf cl.Name
          if s.StartLine > 0 then s else Blade.IR.declSpanOf cl.SourceName)
     c.Fn.DeclName <- (if String.IsNullOrEmpty cl.SourceName then cl.Name else cl.SourceName)
-    // only a NAMED function call is private (G75); a capturing LAMBDA keeps
-    // its capture semantics -- a named snapshot (Codex round 3)
-    let named = not (cl.Name.StartsWith "__lambda")
-    if named then c.Scope.InlinedCallee <- c.Scope.InlinedCallee + 1
+    // A LAMBDA BODY IS A FUNCTION BODY (decision 6, L12 / L22): every inlined
+    // callee -- named function, lambda, block-local function -- reads a
+    // deferred module value PRIVATELY, as the named function's outlined body
+    // does (G75): no hoist to main's statement, no print, no snapshot. The
+    // lambda used to keep a named snapshot under its capture (Codex round 3),
+    // so the map printed and a formation-time failure fired.
+    c.Scope.InlinedCallee <- c.Scope.InlinedCallee + 1
+    c.Scope.CallableStack <- cl.Id :: c.Scope.CallableStack
     try body ()
     finally
-        if named then c.Scope.InlinedCallee <- c.Scope.InlinedCallee - 1
+        c.Scope.InlinedCallee <- c.Scope.InlinedCallee - 1
+        c.Scope.CallableStack <- List.tail c.Scope.CallableStack
         c.Fn.DeclSpan <- savedSpan
         c.Fn.DeclName <- savedName
+
+/// A LAMBDA KERNEL's body (a map / fold kernel, a join leg, a stage) emitted
+/// inline: the PRIVATE context a named function's body has (decision 6, L18:
+/// no kernel exception; Ctx.Scope.InlinedCallee), keeping the enclosing
+/// declaration for its guards (a lambda's guard is located there).
+and private withPrivateBody<'T> (c: Ctx) (cl: IRCallable) (body: unit -> 'T) : 'T =
+    c.Scope.InlinedCallee <- c.Scope.InlinedCallee + 1
+    c.Scope.CallableStack <- cl.Id :: c.Scope.CallableStack
+    try body ()
+    finally
+        c.Scope.InlinedCallee <- c.Scope.InlinedCallee - 1
+        c.Scope.CallableStack <- List.tail c.Scope.CallableStack
 
 and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLoc) : Val =
     match op with
@@ -4594,6 +4846,68 @@ and private emitCall (c: Ctx) (func: IRExpr) (args: IRExpr list) : Val =
              | Some cl -> cl
              | None -> refuse "a call to a function the module does not define (indirect or higher-order)")
         | _ -> refuse "an indirect / higher-order call"
+    match tupleKeySubstituted c callable args with
+    | Some (cl, flat) -> emitCallOf c cl flat true
+    | None -> emitCallOf c callable args false
+
+/// A TUPLE PARAMETER called with a SPELLED tuple (`h((a, b), q)`): the lane has
+/// no tuple scalar, so the call is made to the callee with that parameter
+/// split into one scalar parameter per component (fresh ids), the body
+/// reading the tuple `(t0, t1)` of them where it read the parameter, and the
+/// argument list flattened in written order. The call is then inlined, and
+/// the inline path evaluates every argument ONCE, AT THE CALL, in argument
+/// order, whatever the body does with it: a failing component the body never
+/// reads fails the call's statement, a writing component runs once and keeps
+/// its place among the other arguments (decision 6, R1; reviewer F2 -- the
+/// first form substituted the component EXPRESSIONS into the body, which
+/// moved their evaluation to the read). A tuple argument that is not
+/// spelled out, or whose arity disagrees, stays declined (no tuple scalar).
+and private tupleKeySubstituted (c: Ctx) (callable: IRCallable) (args: IRExpr list) : (IRCallable * IRExpr list) option =
+    let isTuple (p: IRParam) = match p.Type with IRTTuple _ -> true | _ -> false
+    if List.length callable.Params <> List.length args || not (callable.Params |> List.exists isTuple) then None
+    else
+    let pairs = List.zip callable.Params args
+    let spelled =
+        pairs |> List.forall (fun (p, a) ->
+            match p.Type, a with
+            | IRTTuple ts, IRTuple es -> List.length ts = List.length es
+            | IRTTuple _, _ -> false
+            | _ -> true)
+    if not spelled then None
+    else
+    // one scalar parameter per component, fresh ids below every IR id
+    let split =
+        pairs |> List.map (fun (p, a) ->
+            match p.Type, a with
+            | IRTTuple ts, IRTuple es ->
+                let comps =
+                    List.zip ts es |> List.mapi (fun k (t, e) ->
+                        c.Out.Counter <- c.Out.Counter + 1
+                        let vid = -(1000000 + c.Out.Counter)
+                        { Name = $"__tk{p.Index}_{k}_{-vid}"; Type = t; Index = 0; VarId = vid }, e)
+                p, Some comps
+            | _ -> p, None)
+    let tupleOf (comps: (IRParam * IRExpr) list) = IRTuple (comps |> List.map (fun (q, _) -> IRVar (q.VarId, q.Type)))
+    let body =
+        Blade.IR.mapIRExpr (fun e ->
+            match e with
+            | IRVar (id, _) ->
+                (match split |> List.tryPick (fun (p, cs) -> match cs with Some comps when p.VarId = id -> Some comps | _ -> None) with
+                 | Some comps -> tupleOf comps
+                 | None -> e)
+            | IRParam (nm, _, _) ->
+                (match split |> List.tryPick (fun (p, cs) -> match cs with Some comps when p.Name = nm -> Some comps | _ -> None) with
+                 | Some comps -> tupleOf comps
+                 | None -> e)
+            | _ -> e) callable.Body
+    let flat =
+        List.zip split args |> List.collect (fun ((p, cs), a) ->
+            match cs with
+            | Some comps -> comps
+            | None -> [ (p, a) ])
+    let ps = flat |> List.mapi (fun k (p, _) -> { p with Index = k })
+    Some ({ callable with Params = ps; Body = body }, List.map snd flat)
+and private emitCallOf (c: Ctx) (callable: IRCallable) (args: IRExpr list) (keySubstituted: bool) : Val =
     if callable.IsArityPoly then refuse ($"a call to the arity-polymorphic function '{callable.SourceName}'")
     if callable.IsCudaKernel || callable.IsMpiParallel then
         refuse ($"a call to '{callable.SourceName}', which carries a cuda/mpi strategy")
@@ -4615,21 +4929,38 @@ and private emitCall (c: Ctx) (func: IRExpr) (args: IRExpr list) : Val =
     // call to be a statement's whole value -- main's top-level ROOT (as the
     // C++ lane's genOrderedCallBinding), any function-body statement
     // (Ctx.SpineCallArgs) -- since nested in an expression a
-    // positional statement would not dominate; anything else is refused,
-    // fail closed. (The C++ lane orders only a binding whose root is the
-    // call, too: the nested mixed call is OPEN under G57 / G79.) On the spine
-    // the judgment is callArgsNeedOrder (which also orders a positional
-    // deferred read beside an evaluating argument, gap G304), and main's
-    // statement pre-pass leaves such a root call's arguments to this path
-    // (emitMain); off it, bareComputeHazard refuses.
+    // positional statement would not dominate. (The C++ lane orders only a
+    // binding whose root is the call, too.) On the spine the judgment is
+    // callArgsNeedOrder (which also orders a positional deferred read beside
+    // an evaluating argument, gap G304), and main's statement pre-pass leaves
+    // such a root call's arguments to this path (emitMain); off it, see below.
+    //
+    // NESTED, at an unconditional position of its statement (decision 6,
+    // survey S1 "LLVM lane decline"), the call takes the ordinary path: its
+    // bare deferred argument is forced at the statement's (positional) start
+    // -- materializeExpr's hoist, or at the call on the inlined path -- ahead
+    // of the arguments before it. That moves only WHICH failure of the
+    // statement is reported (RULING R2: a deferred map's own body against
+    // anything else the statement evaluates); a write to the map's inputs
+    // inside the statement is the borrow rule's BL4005, and the other
+    // arguments keep their order, so no value moves. In a CONDITIONAL
+    // position (an arm, a short-circuited operand, a guard body, a loop step)
+    // the hoist would cross the condition and could force a map no
+    // evaluation reaches (R3): refused there, fail closed.
     let ordered =
         if c.Stmt.SpineCallArgs.Contains(Blade.Nullness.boxed args) then callArgsNeedOrder c args
-        elif bareComputeHazard c args then
-            refuse ($"a call to '{callable.SourceName}' whose bare deferred array argument would be evaluated out of argument order (the ordered argument path needs the call to be a statement's whole value; the nested mixed call is OPEN in the C++ lane too -- gaps G57 / G79)")
+        elif bareComputeHazard c args && not (c.Stmt.UncondCallArgs.Contains(Blade.Nullness.boxed args)) then
+            refuse ($"a call to '{callable.SourceName}' in a conditional position whose bare deferred array argument would be forced ahead of the condition (an arm, a short-circuited operand, a guard body or a loop step; gap G57)")
         else false
     // The bare deferred arguments, judged BEFORE any argument runs (forcing
-    // one upgrades its slot).
-    let bareDeferred = args |> List.map (fun a -> ordered && isBareDeferredCallArg c a)
+    // one upgrades its slot). A call FORCES a bare deferred array argument
+    // (formalism 10.2; the interpreter's evalApp), ordered or not: the
+    // out-of-line path materializes every array argument anyway, and an
+    // INLINED capturing callee forces it here too (below), so a failing
+    // argument fails the call and a module map passed whole prints, whether
+    // or not the body reads it (decision 6, S1-N1: the inlined body used to
+    // keep it a producer it might never run).
+    let bareDeferred = args |> List.map (isBareDeferredCallArg c)
     // On the spine, argument k runs as its own positional statement.
     let atArgument () =
         if ordered && c.Stmt.StmtStart >= 0 then positionalStatement c
@@ -4642,19 +4973,50 @@ and private emitCall (c: Ctx) (func: IRExpr) (args: IRExpr list) : Val =
     // instead: capture references are ordinary IR ids and resolve through the
     // caller's own slot tables. Recursion would not terminate that way, so a
     // re-entered inline refuses rather than looping.
-    if not (List.isEmpty callable.Captures) then
+    // A callable that reads a module binding the lane cannot publish to a
+    // global (a compound, ragged or other run-time-shaped array) is INLINED
+    // too, as a capturing one is: since decision 6 (L18, L22) a kernel's
+    // cell read of a deferred map is a call of its `__bfr` helper, whose body
+    // evaluates the map's inputs, so a map over a compound reached an
+    // out-of-line body it could not read (it used to read main's forced copy).
+    let readsUnpublished =
+        match c.Mod.ModuleReads.TryGetValue callable.Id with
+        | true, reads ->
+            reads |> Seq.exists (fun rid -> not (c.Mod.Published.ContainsKey rid) && not (c.Mod.DeferredModule.ContainsKey rid) && c.Fn.ArrSlots.ContainsKey rid)
+        | _ -> false
+    // a cell-read helper (`__bfr`, decision 6 L22) is inlined: its read of the
+    // map then sits in the reading kernel's own body, where the memo's hoisted
+    // fill can serve it (L30 item 5); out of line every cell paid a call
+    // holding a flag test
+    // -- only where that fill will serve it: the call sits straight in the
+    // cell body of the loop the hoist frame names, and every map the helper
+    // reads is in that body's must-execute set (out of line otherwise, as
+    // before: inlined under an arm, a function body's statement hoist could
+    // carry the map's evaluation out of the arm)
+    let cellReadHelper =
+        callable.Name.StartsWith "__bfr"
+        && (match c.Scope.HoistKernel with
+            | Some (f, must) ->
+                c.Scope.HoistFrames.Count > 0
+                && obj.ReferenceEquals(c.Scope.HoistFrames[c.Scope.HoistFrames.Count - 1], f)
+                && obj.ReferenceEquals(f.Body, c.Fn.Body)
+                && currentBlock c = f.BodyBlock
+                && (helperReadsWithin c callable must)
+            | None -> false)
+    if not (List.isEmpty callable.Captures) || readsUnpublished || keySubstituted || cellReadHelper then
         if not (c.Scope.Inlining.Add callable.Id) then
-            refuse ($"a recursive call to '{callable.SourceName}', which captures enclosing bindings")
+            refuse ($"a recursive call to '{callable.SourceName}', which captures enclosing bindings or reads a module binding of run-time shape")
         try
             let kargs =
                 List.zip3 callable.Params args bareDeferred
                 |> List.map (fun (p, a, bare) ->
                     atArgument ()
-                    // On the ordered path an array argument that is still a
-                    // PRODUCER here (an inline map, an array op) is evaluated
-                    // at its position too -- it has no storage, so storing it
-                    // now changes only WHEN it runs (a view, which a `mut`
-                    // parameter must keep aliasing, is left as it is).
+                    // A bare deferred argument is forced under its own name
+                    // (above). On the ordered path an array argument that is
+                    // still a PRODUCER here (an inline map, an array op) is
+                    // evaluated at its position too -- it has no storage, so
+                    // storing it now changes only WHEN it runs (a view, which
+                    // a `mut` parameter must keep aliasing, is left as it is).
                     let orderedArr () =
                         if bare then materializeExpr c a
                         else
@@ -4670,6 +5032,22 @@ and private emitCall (c: Ctx) (func: IRExpr) (args: IRExpr list) : Val =
             afterArguments ()
             // the arguments are the caller's; the BODY is located at the
             // function's own declaration (gap G76, withCalleeDecl)
+            match arrayShapeOf callable.RetType with
+            // an ARRAY-returning capturing callee (`lambda(q) -> g2`): its
+            // result is a VALUE, as a named function's is (decision 6, L22:
+            // the call returns a computed private copy, W3 contract row
+            // S7) -- the body is evaluated into a pool in the callee's
+            // private context (a deferred module map read there is the
+            // private copy, or the memo slot's copy where the plan says the
+            // value escapes) and the call hands out that pool. It used to be
+            // emitted as a scalar and refused ("unbound variable").
+            | Some _ ->
+                List.iter2 (bindKernelParam c) callable.Params kargs
+                let a = withCalleeDecl c callable (fun () -> framePushFor c callable; let a = materializeExpr c callable.Body in framePop c; a)
+                (match a.Src with
+                 | APool p -> { Reg = p; Ty = ScStr }
+                 | _ -> refuse ($"an array-returning call of '{callable.SourceName}' whose result is not stored"))
+            | None ->
             withCalleeDecl c callable (fun () -> applyKernel c callable kargs)
         finally c.Scope.Inlining.Remove callable.Id |> ignore
     else
@@ -5377,6 +5755,93 @@ and private gkOf (c: Ctx) (grouping: IRExpr) : GkVal =
 /// would silently renumber buckets (positional counts empty groups, dynamic
 /// numbers first-occurrence). A grouping nobody mentions needs no tables.
 and private bindLetIn (c: Ctx) (id: IRId) (value: IRExpr) (scope: IRExpr) : unit =
+    // main's BLOCK statement: this let is a statement of its own, and so is
+    // the chain's tail once the last let is bound (blockLetStatement)
+    blockLetStatement c value
+    bindLetInValue c id value scope
+    match scope with
+    | IRLet _ -> ()
+    | tail -> blockLetStatement c tail
+
+/// THE LETS OF A BLOCK ARE STATEMENTS (decision 6, RULING R1 (d); survey S2
+/// entry "G77 / G60 (block hoist)", S1 X3). Entering a let's value (or the
+/// tail) of main's root let chain (Ctx.BlockLetForces) starts a positional
+/// statement THERE -- after every effect and failure of the earlier lets --
+/// and forces the deferred names that node is the first to read
+/// positionally, in the C++ walk's order. A force inside the let that no
+/// list names (a fold, a copy) hoists to the same point. The whole block
+/// used to force every let's reads at the statement's START, so a later
+/// let's map failed ahead of an earlier let's failure. On a first entry only
+/// (the node is dropped), and only where a force can hoist there (no pool
+/// scope is open); elsewhere the reads force where they stand, after the
+/// earlier lets all the same.
+// WALKER: whitelist -- forces the IRVar entries of a let's force list; default () = "not a module name, nothing to force", safe because the list holds only the IRVar nodes collectPositionalReadsLl and stepAliasSources record (setSpine)
+and private blockLetStatement (c: Ctx) (node: IRExpr) : unit =
+    if not c.Stmt.SpinePositional && c.Stmt.StmtStart >= 0 && c.Stmt.BlockLetForces.Count > 0 then
+        let key = Blade.Nullness.boxed node
+        match c.Stmt.BlockLetForces.TryGetValue key with
+        | true, forces when c.Scope.PoolScopes.Count = 0 ->
+            c.Stmt.BlockLetForces.Remove key |> ignore
+            positionalStatement c
+            c.Stmt.StmtValue <- key
+            for x in forces do
+                match x with
+                | IRVar (id, _) when c.Mod.BindingValues.ContainsKey id ->
+                    (match c.Fn.ArrSlots.TryGetValue id with
+                     | true, { Src = (AVirt _ | AVirtFlat _) } -> materializeExpr c x |> ignore
+                     | _ -> ())
+                | _ -> ()
+            // a let whose value is a `|> compute` of a map forces the map's
+            // deferred operands under their own names, as a top-level binding
+            // does (emitMain): they print, as in the C++ lane and the
+            // interpreter (decision 6 wave 2, reviewer probe l01: the lift
+            // binds `sumf(g + 1)`'s argument as such a let)
+            forceComputeOperandsAtTop c node
+        | _ -> ()
+
+/// A TOP-LEVEL `|> compute` of a map FORCES its deferred array operands, as
+/// the C++ lane's genComputeBinding does (it forces every deferred
+/// `info.Arrays` entry under its own name before the nest renders, through
+/// forceDeferredArrayInput, so at main's top level each joins the auto-print
+/// list): formalism 10.2 -- a module-level forcing use forced a member, so the
+/// alias class prints. This lane read such an operand where it stood (an outer
+/// product's or a co-iteration's producer slot) and never marked it, so
+/// `let P = method_for(g, y) <@> k |> compute` printed `P` without `g` (corpus
+/// symmetry/147: `g`, `g2`, `g3` missing). Each operand now goes through the
+/// shared any-order operand rule (consumeArrOperandAnyOrderTotal): forced into
+/// a pool at the statement when it is read more than once or when in-place
+/// consumption could be told apart (an assignment anywhere, a producer that
+/// may fail), otherwise consumed in place and marked printable -- the
+/// emission of a retained operand is unchanged. The value is resolved as
+/// genComputeBinding's resolveComputation does: through `|> compute`
+/// wrappers, functor maps and still-deferred module names (`let v = h |>
+/// compute` forces h's operands, not h -- a copy, 10.2); an `object_for`
+/// application's arguments count as its operands.
+// WALKER: rule -- only a `|> compute` value forces its deferred array operands here; the default does nothing, safe because every other value is read where it stands (the lane's behaviour before this rule) and the function descends into nothing itself
+and private forceComputeOperandsAtTop (c: Ctx) (value: IRExpr) : unit =
+    let isDeferredModule (id: IRId) =
+        c.Mod.BindingValues.ContainsKey id
+        && (match c.Fn.ArrSlots.TryGetValue id with
+            | true, { Src = (AVirt _ | AVirtFlat _) } -> true
+            | _ -> false)
+    let rec resolve (seen: Set<IRId>) (e: IRExpr) : IRExpr list =
+        match e with
+        | IRCompute inner | IRFunctorMap (_, inner) -> resolve seen inner
+        | IRVar (id, _) when isDeferredModule id && not (Set.contains id seen) ->
+            resolve (Set.add id seen) (c.Mod.BindingValues[id])
+        | IRApplyCombinator info -> info.Arrays
+        | IRApp (IRObjectFor _, args, _) ->
+            args |> List.collect (function IRTuple es -> es | a -> [ a ])
+        | _ -> []
+    match value with
+    | IRCompute _ ->
+        for operand in resolve Set.empty value do
+            match operand with
+            | IRVar (id, _) when isDeferredModule id -> consumeArrOperandAnyOrderTotal c operand |> ignore
+            | _ -> ()
+    | _ -> ()
+
+and private bindLetInValue (c: Ctx) (id: IRId) (value: IRExpr) (scope: IRExpr) : unit =
     match value with
     | IRGroupKeys keys ->
         let mutable found : IRType option = None
@@ -5587,7 +6052,14 @@ and private bindNamed (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (value
                 // or a loop body) the hoist would land earlier: refused, fail
                 // closed. A local source is forced in place.
                 let preForced = not c.Stmt.SpinePositional && c.Stmt.StmtPositionalReads.Contains src
-                if c.Mod.BindingValues.ContainsKey src
+                // INSIDE A CALLABLE BODY inlined into main (a lambda, a named
+                // function, a kernel: Ctx.Scope.InlinedCallee) the alias is the
+                // body's PRIVATE copy of the map, as an outlined function body
+                // makes it (decision 6, L22: the lambda reads as the named
+                // function does): materializeExpr's private arm evaluates it
+                // there, no hoist, no print -- nothing to place, nothing refused.
+                let privateBody = c.Scope.InlinedCallee > 0 && not c.Fn.InFunction
+                if c.Mod.BindingValues.ContainsKey src && not privateBody
                    && not ((preForced || obj.ReferenceEquals(c.Stmt.SpineNode, value)) && forceHoistable c src) then
                     let nm = defaultArg (Map.tryFind src c.Mod.ModuleNames) (string src)
                     refuse ($"a block-local alias of the deferred module binding '{nm}' off its statement's spine (a block inside a branch or a loop body): its force could not be placed at the alias")
@@ -5603,7 +6075,7 @@ and private bindNamed (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (value
                 // 1): materializeExpr's ordinary hoist does exactly that, so
                 // no alias-site point is opened.
                 let saved =
-                    if c.Mod.BindingValues.ContainsKey src && not c.Stmt.SpinePositional && not preForced then
+                    if c.Mod.BindingValues.ContainsKey src && not c.Stmt.SpinePositional && not preForced && not privateBody then
                         let s = (c.Stmt.StmtStart, c.Stmt.StmtSlots, HashSet<IRId>(c.Stmt.HoistedIds))
                         positionalStatement c
                         Some s
@@ -5627,6 +6099,7 @@ and private bindNamed (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (value
          | AVirt _ | AVirtFlat _ ->
              c.Mod.DeferredLetValues[id] <- value
              recordProducerDeps c id value
+             localSlotReset c id
          | _ -> c.Mod.DeferredLetValues.Remove id |> ignore)
     | VTuple vs -> c.Fn.TupleSlots[id] <- vs
     | VScalar v ->
@@ -6501,6 +6974,8 @@ and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
     match e with
     | IRVar (id, _) ->
         (match c.Fn.ArrSlots.TryGetValue id with
+         // a private use of an EAGERLY filled map reads the stored cells (L30)
+         | true, { Src = (AVirt _ | AVirtFlat _) } when privateUseOf c id && (eagerSlotOf c id).IsSome -> eagerView c (eagerSlotOf c id).Value
          | true, a -> a
          | _ ->
              if c.Mod.LoopObjs.Contains id then
@@ -6605,39 +7080,17 @@ and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
         let (o1, t1, p1, r1) = stage left
         let (o2, _, p2, r2) = stage right
         // G242, round 4 wave 10: the stages are successive traversals, so a
-        // SECOND stage's deferred capture is forced at that stage's start --
-        // after a first stage that may fail. This arm forces it in the map's
-        // prelude, ahead of stage 1: declined unless stage 1 is closed-total
-        // (then nothing can fail before the prelude). The C++ two-sweep path
-        // forces it between the sweeps.
-        // (through deferred ALIASES, let alias = delayed: Codex diff review
-        // 03cfa2dd round 2)
-        let rec isDeferredFrom (seen: Set<IRId>) (id: IRId) =
-            match Map.tryFind id c.Mod.BindingValues with
-            | Some v when not (seen.Contains id) ->
-                let rec strip (e: IRExpr) = match e with IRCompute x -> strip x | e -> e
-                (match v with
-                 | IRVar (src, _) -> isDeferredFrom (seen.Add id) src
-                 | _ ->
-                     match strip v with
-                     | IRApplyCombinator _ | IRComposeApply _ | IRFunctorMap _ | IRGuard _ | IRChoice _ | IRFallback _ -> true
-                     | _ -> false)
-            | _ -> false
-        let isDeferredBinding (id: IRId) = isDeferredFrom Set.empty id
-        let deferredCaps (o: ObjectForInfo) =
-            match resolveCallable o.Kernel with
-            | Some cl -> cl.Captures |> List.exists (fun ci -> isDeferredBinding ci.Id)
-            | None -> false
-        if deferredCaps o2 then
-            let total =
-                match resolveCallable o1.Kernel with
-                | Some cl1 ->
-                    (match Blade.IRTotality.auditCallable resolveCallable (fun id -> Map.tryFind id c.Mod.BindingValues) isDeferredBinding cl1 [] with
-                     | Ok () -> true
-                     | Error _ -> false)
-                | None -> false
-            if not total then
-                refuse "a staged pipeline whose second stage captures a deferred map after a first stage that may fail (the capture belongs at the second stage's own start)"
+        // SECOND stage's deferred capture is forced at that stage's start in
+        // the reference reading -- after a first stage that may fail. This arm
+        // forces it in the map's prelude, ahead of stage 1 (the C++ two-sweep
+        // path forces it between the sweeps). It was declined unless stage 1
+        // was closed-total; under decision 6 the order of the two failures of
+        // the statement is unspecified (RULING R2: a capture's evaluation
+        // against the traversal that captures it), and every completing
+        // evaluation forces every stage's capture -- a stage's prelude forces
+        // it even over zero cells (survey S3, G242 (1), (2)) -- so no failure
+        // is invented or lost. A write by stage 1 to the capture's inputs is
+        // the borrow rule's BL4005.
         let src =
             match info.InputArrays with
             | [ (IRVar _ | IRParam _) as src ] -> src
@@ -6660,6 +7113,22 @@ and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
         let first = IRCompute (IRApp (IRObjectFor o1, [ src ], s1Type))
         materialize c (objectForApply c o2 [ first ] info.OutputType)
 
+    // `d |> compute` of a memoized map in a private use (the `__bfa` helper's
+    // body, L22 (2)): the slot is filled at the first executed use and the
+    // copy is made from it (a by-value result: one copy per call, v1)
+    // `h |> compute` of a slotted block-local map: a copy of its slot (the map
+    // evaluated once per binding, shared with the kernels that read it)
+    | IRCompute (IRVar (id, _) as inner) when c.Mod.LocalSlots.Contains id && blockLocalDeferred c id ->
+        consumePrereqs c inner
+        copyArr c (localSlotRead c id (fun () -> materialize c (emitArr c inner)))
+    | IRCompute (IRVar (id, _) as inner) when privateUseOf c id && (memoPlanOf c id).IsSome ->
+        let p = (memoPlanOf c id).Value
+        let a =
+            memoFillRead c p (fun () ->
+                if c.Fn.InFunction then forcePrivatePrereqs c id
+                else markNamedInWith c false (Some id) (c.Mod.BindingValues[id])
+                materialize c (emitArr c inner))
+        copyArr c a
     | IRCompute inner ->
         forceCopyInputs c inner
         materialize c (emitArr c inner)
@@ -7390,6 +7859,11 @@ and private tryRowTileCore (c: Ctx) (a: ArrVal) : ArrVal option =
 and private consumeArrOperand (c: Ctx) (e: IRExpr) : ArrVal =
     consumePrereqs c e
     match e with
+    // a slotted block-local map (localSlotReset) read by this consumer, which
+    // only reads cells: the slot itself, filled once per binding (tuples/034:
+    // y's kernel evaluated all of h at each of its cell reads)
+    | IRVar (id, _) when c.Mod.LocalSlots.Contains id && blockLocalDeferred c id ->
+        localSlotRead c id (fun () -> materialize c (emitArr c e))
     | IRVar (id, _) when not (c.Mod.Facts.ReadOnce.Contains id) -> materializeExpr c e
     // A PARTIAL reader retains the in-place consumption only when nothing
     // can tell: a producer that cannot fail (no unread cell's failure to
@@ -7398,6 +7872,37 @@ and private consumeArrOperand (c: Ctx) (e: IRExpr) : ArrVal =
     // soleReadModuleOperand.)
     | IRVar (id, _) when c.Mod.BindingValues.ContainsKey id ->
         soleReadModuleOperand c id e (producerCannotFail c id)
+    // a LOCAL deferred let read by a partial reader (a cell read of a map
+    // local to a top-level block, inside a callable body or a kernel) whose
+    // producer may fail: the read is a forcing use, so the WHOLE map is
+    // evaluated there -- privately, no slot upgrade -- and an unread failing
+    // cell fails the statement (decision 6, R3: failure-contract/466, 467;
+    // the read used to compute only the cell it reads)
+    | IRVar (id, _) when c.Mod.DeferredLetValues.ContainsKey id && not (producerCannotFail c id)
+                         && (match c.Fn.ArrSlots.TryGetValue id with
+                             | true, { Src = (AVirt _ | AVirtFlat _) } -> true
+                             | _ -> false) ->
+        (if c.Mod.LocalSlots.Contains id then localSlotRead c id (fun () -> materialize c (emitArr c e))
+         else materialize c (emitArr c e))
+    // a VIEW of a deferred map read privately (a partial or curried index,
+    // `g(i)(j)`: the ragged row read, which reaches the lane without a
+    // `__bfr` helper) whose producer may fail: the read is a forcing use, so
+    // the WHOLE map is evaluated privately (the memo slot where the plan
+    // admits it) and the view reads that value -- an unread failing cell
+    // fails the statement, as a whole-key read does (decision 6, R3)
+    | IRIndex (IRVar (id, _), _, _) | IRCurry (IRVar (id, _), _, _)
+        when privateUseOf c id && not (producerCannotFail c id) ->
+        let baseVar = IRVar (id, typeOf (match e with IRIndex (b, _, _) | IRCurry (b, _, _) -> b | _ -> e))
+        // the consumer only reads cells of the view: the memo slot itself,
+        // never a copy (a copy per read would cost the whole map again)
+        let whole =
+            match memoPlanOf c id with
+            | Some p -> memoSlotOf c p id baseVar
+            | None -> materializeExpr c baseVar
+        let held = c.Fn.ArrSlots[id]
+        c.Fn.ArrSlots[id] <- whole
+        try emitArr c e
+        finally c.Fn.ArrSlots[id] <- held
     | _ -> emitArr c e
 
 /// A LOCAL deferred let (an operand IRLift hoisted out of its consumer, a
@@ -7497,6 +8002,30 @@ and private consumeArrOperandAnyOrderTotal (c: Ctx) (e: IRExpr) : ArrVal =
     | IRVar (id, _) when not (c.Mod.Facts.ReadOnce.Contains id) -> materializeExpr c e
     | IRVar (id, _) when c.Mod.BindingValues.ContainsKey id ->
         soleReadModuleOperand c id e (producerCannotFail c id)
+    // (a LOCAL deferred let read WHOLE here is consumed where it stands: this
+    // consumer reads every cell, so no unread failing cell can be lost --
+    // only the order of two failures of one statement, which R2 leaves open;
+    // storing it first cost a pass and broke the one-pass fill of
+    // `decompact(decompact(S3, 0), 1)`, symmetry/101)
+    // a VIEW of a deferred map read privately (a partial or curried index,
+    // `g(i)(j)`: the ragged row read, which reaches the lane without a
+    // `__bfr` helper) whose producer may fail: the read is a forcing use, so
+    // the WHOLE map is evaluated privately (the memo slot where the plan
+    // admits it) and the view reads that value -- an unread failing cell
+    // fails the statement, as a whole-key read does (decision 6, R3)
+    | IRIndex (IRVar (id, _), _, _) | IRCurry (IRVar (id, _), _, _)
+        when privateUseOf c id && not (producerCannotFail c id) ->
+        let baseVar = IRVar (id, typeOf (match e with IRIndex (b, _, _) | IRCurry (b, _, _) -> b | _ -> e))
+        // the consumer only reads cells of the view: the memo slot itself,
+        // never a copy (a copy per read would cost the whole map again)
+        let whole =
+            match memoPlanOf c id with
+            | Some p -> memoSlotOf c p id baseVar
+            | None -> materializeExpr c baseVar
+        let held = c.Fn.ArrSlots[id]
+        c.Fn.ArrSlots[id] <- whole
+        try emitArr c e
+        finally c.Fn.ArrSlots[id] <- held
     | _ -> emitArr c e
 
 /// The deferred module map `id` cannot fail -- its WHOLE evaluation: its value
@@ -7518,10 +8047,25 @@ and private producerCannotFail (c: Ctx) (id: IRId) : bool =
         | IRVar (vid, _) -> (match c.Fn.ArrSlots.TryGetValue vid with | true, { Src = APool _ } -> true | _ -> false)
         | IRRange _ -> true
         | _ -> false
-    match Map.tryFind id c.Mod.BindingValues with
+    // a module binding's value, or a LOCAL deferred let's (a map local to a
+    // top-level block, read by a callable body: decision 6, L23)
+    let value =
+        match Map.tryFind id c.Mod.BindingValues with
+        | Some v -> Some v
+        | None ->
+            match c.Mod.DeferredLetValues.TryGetValue id with
+            | true, v -> Some v
+            | _ -> None
+    match value with
     | Some (IRApplyCombinator info) ->
         info.Arrays |> List.forall inputStored
         && (Blade.IRTotality.auditApply resolveCallable (fun _ -> None) isDeferred info |> Result.isOk)
+    // a REARRANGEMENT of a stored array (`decompact`, `transpose`): every
+    // cell is a stored cell (or a compact group's mirror / zero), read at an
+    // index the shape fixes -- no arithmetic, no subscript to prove, nothing
+    // that can fail (functions/071 used to evaluate the whole 9-cell decompact
+    // at every one-cell read)
+    | Some (IRDecompact (a, _)) | Some (IRTranspose (a, _, _)) -> inputStored a
     | _ -> false
 
 /// A SOLE-READ deferred MODULE binding at a forcing use (gap G60 (b)). Its
@@ -7572,8 +8116,16 @@ and private soleReadModuleOperand (c: Ctx) (id: IRId) (e: IRExpr) (retainFused: 
         markForcedUnstored c id
         emitArr c e
     | _ when forceHoistable c id -> materializeExpr c e
+    // inside a CONDITIONAL region (an arm, a guard body, ...) the force may not
+    // hoist to the statement's start (forceHoistable), and a partial read of a
+    // map that may fail is still a forcing use: the whole map is evaluated where
+    // the read stands, on the path that runs it (failure-contract 462, 463)
+    | _ when c.Stmt.CondDepth > 0 -> materializeExpr c e
+    // a function body's private map where its force cannot be stored at the
+    // body's statement: evaluated where it stands (materializeExpr's private
+    // arm; decision 6, L22 -- it was refused)
+    | _ when c.Fn.InFunction && c.Mod.DeferredModule.ContainsKey id -> materializeExpr c e
     | _ ->
-        refusePrivateUnhoistable c id
         markForced c id
         emitArr c e
 
@@ -7590,26 +8142,15 @@ and private printedAtEnd (c: Ctx) (id: IRId) : bool =
         | Some names -> Set.contains nm names
         | None -> not (Blade.CodeGen.isInternalBindingName nm)
 
-/// A function body forces a PRIVATE deferred module map (G75) only where it
-/// can store it with the frame's lifetime at the body's current statement
-/// (forceHoistable); a force the body would run inside one of its loop
-/// scopes (a `let rec` trip, a rank-k fold) would allocate once per trip and
-/// hand later reads a register that does not dominate them -- refused, fail
-/// closed (the program runs in the C++ lane).
-and private refusePrivateUnhoistable (c: Ctx) (id: IRId) : unit =
-    if c.Fn.InFunction && c.Mod.DeferredModule.ContainsKey id then
-        match c.Fn.ArrSlots.TryGetValue id with
-        | true, { Src = APool _ } -> ()
-        | _ ->
-            let nm = defaultArg (Map.tryFind id c.Mod.ModuleNames) (string id)
-            refuse ($"a function body forcing the deferred module binding '{nm}' inside one of its loop scopes (its private evaluation is stored at the body's statement only)")
-
 /// Can forcing module binding `id` be hoisted to the start of the current
 /// statement -- main's top-level statement, or a spine statement of a
 /// function body (its frame's scope the only one open)? (materializeExpr's
 /// hoist, below, says why each condition is needed.)
 and private forceHoistable (c: Ctx) (id: IRId) : bool =
     c.Stmt.StmtStart >= 0
+    // never out of a conditional region of the statement: the force would run
+    // on a path that never reaches the read (decision 6, R3; lead's n7 probes)
+    && c.Stmt.CondDepth = 0
     && (c.Scope.PoolScopes |> Seq.filter (fun s -> not s.IsKernel) |> Seq.length) = (if c.Fn.InFunction then 1 else 0)
     && c.Mod.BindingValues.ContainsKey id
     && c.Stmt.StmtSlots.ContainsKey id
@@ -7618,9 +8159,511 @@ and private forceHoistable (c: Ctx) (id: IRId) : bool =
            | true, now -> obj.ReferenceEquals(now, kv.Value) || c.Stmt.HoistedIds.Contains kv.Key
            | _ -> true)
 
+/// THE PRIVATE MEMO, this lane's emission (decision 6, L13 / L16 / L18 /
+/// L19; C:\bt_d6\m_scratch\EMISSION.md; the plan is
+/// Blade.OptimizePrivateMemo's, never re-derived here). A PRIVATE evaluation
+/// of a deferred module map -- in an outlined function body, or in a callable
+/// body inlined into main (a lambda, a named function, a kernel:
+/// Ctx.Scope.InlinedCallee) -- whose alias class `planFor` admits is served
+/// from ONE slot: a module global pool pointer `@blade_memo_<id>` and a module
+/// global `i1` flag `@blade_memo_<id>_f`, alive to the end of main (L16; the
+/// pool is never tracked by a scope, so nothing frees it before the process
+/// ends). Each served use tests the flag; the FIRST executed use fills the
+/// slot (the producer, its private prerequisites first) and sets the flag;
+/// every use then reads the slot. A failing fill panics inside the fill, at
+/// that use, with the private evaluation's code and location, and leaves the
+/// flag false. This lane runs `omp` bodies serially (no threads), so the
+/// plan's locked mode is the lazy fill here: no use runs concurrently with
+/// another. An EAGER plan (L30) is filled at the map's binding and read with
+/// no flag (eagerFillAtBinding). A use the plan says ESCAPES in the callable
+/// that holds it (mustCopyIn) hands out a copy of the slot. The slot's shape
+/// must be static (its groups are read after the fill's branch); a map of
+/// another shape is declined in this lane only, with a census record, and
+/// evaluated privately as before.
+and private memoPlanOf (c: Ctx) (id: IRId) : Blade.OptimizePlans.PrivateMemoPlan option =
+    match Blade.OptimizePrivateMemo.planFor id with
+    | Some p ->
+        // every storage kind the lane allocates has a slot (decision 6, L25
+        // (1)): dense, COMPACT (SymIdx / AntisymIdx, any rank -- a stored read
+        // canonicalizes the index and applies the sign as any compact pool
+        // read does), a closed-form domain's (its plan is static), and the
+        // run-time-shaped ones -- a compound, a run-time extent, a ragged
+        // group -- whose run-time operands ride beside the slot
+        // (memoFillRead). The static type gives the shape where it can; a
+        // compound / ragged map's slot groups give it otherwise.
+        let shaped =
+            match Map.tryFind id c.Mod.BindingValues with
+            | Some v -> (arrayShapeOf (typeOf v)).IsSome
+            | None -> false
+        if shaped || c.Fn.ArrSlots.ContainsKey id then Some p
+        else
+            memoCensus c p "declined -- not built in the LLVM lane (a map with no array slot here)"
+            None
+    | None -> None
+
+/// One `blade plan` record per admitted map and outcome (rule
+/// `private-memo-emit v1`), the EMISSION.md census line.
+and private memoCensus (c: Ctx) (p: Blade.OptimizePlans.PrivateMemoPlan) (outcome: string) : unit =
+    if c.Mod.MemoCensusDone.Add p.MapId then
+        c.Mod.MemoCensus.Add($"[private-memo-emit v1] {p.MapName}: {outcome}")
+        if Blade.Effects.Decisions.active () then
+            Blade.Effects.Decisions.record
+                { Rule = "private-memo-emit"; Version = 1; Span = c.Fn.DeclSpan; Subject = p.MapName
+                  Outcome = (if outcome.StartsWith "declined" then Blade.Effects.Declined ("llvm lane: " + outcome) else Blade.Effects.Applied)
+                  Evidence = [ $"[private-memo-emit v1] {p.MapName}: {outcome}" ] }
+
+/// Does this use of module map `id` evaluate it PRIVATELY (an outlined
+/// function body's deferred module map, or a callable body inlined into
+/// main), from a still-deferred slot?
+and private privateUseOf (c: Ctx) (id: IRId) : bool =
+    (match c.Fn.ArrSlots.TryGetValue id with
+     | true, { Src = (AVirt _ | AVirtFlat _) } -> true
+     | _ -> false)
+    && ((c.Fn.InFunction && c.Mod.DeferredModule.ContainsKey id)
+        || (c.Scope.InlinedCallee > 0 && not c.Fn.InFunction && c.Mod.BindingValues.ContainsKey id))
+
+/// Fill-or-read the memo slot of plan `p`: `fill` emits the producer into a
+/// pool (inside the not-yet-filled branch); the result reads the slot.
+and private memoFillRead (c: Ctx) (p: Blade.OptimizePlans.PrivateMemoPlan) (fill: unit -> ArrVal) : ArrVal =
+    match c.Mod.EagerSlots.TryGetValue p.MapId with
+    // EAGER (L30): filled at the binding; the use loads the slot -- no flag
+    // test, no fill path
+    | true, t ->
+        let q = freshReg c
+        ln c ($"{q} = load ptr, ptr @blade_memo_{p.MapId}")
+        { t with Src = APool q }
+    | _ ->
+    memoFillLazyRead c p fill
+
+/// The EAGER FILL (decision 6, L30): a map whose plan is eager -- its whole
+/// fill proved total, it writes nothing, nothing writes what it reads from
+/// its binding to its last use -- is evaluated at its BINDING, in main's
+/// top-level code, into its slot, unguarded; every private use then reads
+/// the stored array (memoFillRead, emitArr's eager view) with no flag and
+/// no fill path, as master's module-level force did. The fill runs in a
+/// private context (no print, no slot upgrade: main's own name stays the
+/// deferred binding it was, and its prints and forces are unchanged). A
+/// pool of run-time shape (compound, ragged, a run-time extent) carries
+/// operands no function body can rebuild from a bare pointer: such a plan
+/// is served lazily (memoFillLazyRead), and its census line says so.
+and private eagerFillAtBinding (c: Ctx) (id: IRId) : unit =
+    match Blade.OptimizePrivateMemo.planFor id with
+    | Some p when p.FillMode = Blade.OptimizePlans.MemoFillEager && not c.Fn.InFunction && not (c.Mod.EagerSlots.ContainsKey p.MapId) ->
+        (match c.Fn.ArrSlots.TryGetValue id, Map.tryFind id c.Mod.BindingValues with
+         | (true, ({ Src = (AVirt _ | AVirtFlat _) } as v)), Some value ->
+             let staticGroups =
+                 v.Groups |> List.forall (function
+                     | GDense _ | GSym _ | GAnti _ | GDomain _ -> true
+                     | GRagged (rows, RtStatic _) -> not (rows.StartsWith "%")
+                     | _ -> false)
+             if not staticGroups then
+                 memoCensus c p "applied (llvm, eager served lazily: a pool of run-time shape -- compound, ragged with run-time offsets or a run-time extent -- the lane fills at the first use)"
+             else
+             c.Scope.InlinedCallee <- c.Scope.InlinedCallee + 1
+             let a =
+                 try
+                     markNamedInWith c false (Some id) value
+                     materialize c (emitArr c (IRVar (id, typeOf value)))
+                 finally c.Scope.InlinedCallee <- c.Scope.InlinedCallee - 1
+             let ptr =
+                 match a.Src with
+                 | APool ptr -> ptr
+                 | _ -> refuse "an eager private-memo fill that produced no pool"
+             for s in c.Scope.PoolScopes do s.Pools.RemoveAll(fun (q, _) -> q = ptr) |> ignore
+             if c.Mod.MemoSlots.Add p.MapId then
+                 c.Out.Globals.Add($"@blade_memo_{p.MapId} = internal global ptr null")
+             ln c ($"store ptr {ptr}, ptr @blade_memo_{p.MapId}")
+             c.Mod.EagerSlots[p.MapId] <- { a with Src = APool "null" }
+             memoCensus c p "applied (llvm, eager: filled at the binding -- evaluated there once even when no use executes -- and read with no test; a value that escapes is a copy)"
+         | _ -> ())
+    | _ -> ()
+
+/// A BLOCK-LOCAL deferred map of main (a let of a top-level block) that a
+/// callable body or kernel captures. A partial read of one whose producer
+/// the shared reading (producerCannotFail) cannot prove total is a forcing
+/// use and evaluates the WHOLE map (R3, an unread failing cell fails the
+/// statement; failure-contract 466, 467), and a whole read of any such map
+/// (a kernel's fold or argument, the block's own `h |> compute`) evaluates
+/// it too (tuples/034). It is evaluated ONCE per binding, at the first executed read, into a lazy
+/// slot (flag + pool globals), not once per read: a kernel reading one cell
+/// per traversal cell used to evaluate the whole map at every cell
+/// (tuples/035, functions/071). The binding resets the slot, freeing the
+/// pool an earlier binding of the same let filled (a let in a loop step);
+/// the borrow rule keeps the cells valid from the binding to the map's last
+/// use. Only in main: a function's local is re-entrant.
+and private localSlotReset (c: Ctx) (id: IRId) : unit =
+    if not c.Fn.InFunction
+       && (c.Mod.Callables |> Map.exists (fun _ cl -> cl.Captures |> List.exists (fun cap -> cap.Id = id))) then
+        let g = $"@blade_lslot_{id}"
+        if c.Mod.LocalSlots.Add id then
+            c.Out.Globals.Add($"{g} = internal global ptr null")
+            c.Out.Globals.Add($"{g}_f = internal global i1 false")
+        let f = freshReg c
+        ln c ($"{f} = load i1, ptr {g}_f")
+        let lFree = freshLbl c "lslot.free"
+        let lCont = freshLbl c "lslot.reset"
+        ln c (renderBr { Cond = f; IfTrue = lFree; IfFalse = lCont })
+        lbl c lFree
+        let p = freshReg c
+        ln c ($"{p} = load ptr, ptr {g}")
+        needShim c "blade_free"
+        ln c ($"call void @blade_free(ptr {p})")
+        c.Out.AnyFrees <- true
+        ln c (sprintf "br label %%%s" lCont)
+        lbl c lCont
+        ln c ($"store i1 false, ptr {g}_f")
+
+/// A block-local deferred map of main still held as a producer.
+and private blockLocalDeferred (c: Ctx) (id: IRId) : bool =
+    not c.Fn.InFunction && not (c.Mod.BindingValues.ContainsKey id) && c.Mod.DeferredLetValues.ContainsKey id
+    && (match c.Fn.ArrSlots.TryGetValue id with
+        | true, { Src = (AVirt _ | AVirtFlat _) } -> true
+        | _ -> false)
+
+/// The lazy slot of a block-local map (localSlotReset): filled at the first
+/// executed read after the binding, read in place after.
+and private localSlotRead (c: Ctx) (id: IRId) (fill: unit -> ArrVal) : ArrVal =
+    let staticSlot =
+        match c.Fn.ArrSlots.TryGetValue id with
+        | true, a -> a.Groups |> List.forall (function GDense _ | GSym _ | GAnti _ | GDomain _ -> true | GRagged (rows, RtStatic _) -> not (rows.StartsWith "%") | _ -> false)
+        | _ -> false
+    // a pool of run-time shape carries operands the fill branch defines: no slot
+    if not staticSlot then fill () else
+    let g = $"@blade_lslot_{id}"
+    let f = freshReg c
+    ln c ($"{f} = load i1, ptr {g}_f")
+    let lFill = freshLbl c "lslot.fill"
+    let lHave = freshLbl c "lslot.have"
+    ln c (renderBr { Cond = f; IfTrue = lHave; IfFalse = lFill })
+    lbl c lFill
+    let a = fill ()
+    let ptr =
+        match a.Src with
+        | APool ptr -> ptr
+        | _ -> refuse "a block-local slot fill that produced no pool"
+    for s in c.Scope.PoolScopes do s.Pools.RemoveAll(fun (q, _) -> q = ptr) |> ignore
+    ln c ($"store ptr {ptr}, ptr {g}")
+    ln c ($"store i1 true, ptr {g}_f")
+    ln c (sprintf "br label %%%s" lHave)
+    lbl c lHave
+    let q = freshReg c
+    ln c ($"{q} = load ptr, ptr {g}")
+    { a with Src = APool q }
+
+/// The eager slot (its plan's MapId: one per alias class) a name reads, if filled.
+and private eagerSlotOf (c: Ctx) (id: IRId) : IRId option =
+    match Blade.OptimizePrivateMemo.planFor id with
+    | Some p when c.Mod.EagerSlots.ContainsKey p.MapId -> Some p.MapId
+    | _ -> None
+
+/// An EAGER slot read as a value of the map's shape whose cells are the
+/// stored ones (emitArr, a private use of an eagerly filled map): each cell
+/// read loads the slot pointer where it executes (a module-internal global
+/// nothing stores to after the fill, so the optimizer hoists the load), and
+/// materializing it copies -- the consumer owns what it materializes.
+and private eagerView (c: Ctx) (id: IRId) : ArrVal =
+    let t = c.Mod.EagerSlots[id]
+    { t with
+        Src = AVirt (fun c2 idxs ->
+                  let q = freshReg c2
+                  ln c2 ($"{q} = load ptr, ptr @blade_memo_{id}")
+                  readCell c2 { t with Src = APool q } idxs) }
+
+/// The first block the code being emitted now falls in (the last label of the
+/// body list).
+and private currentBlock (c: Ctx) : string =
+    let mutable k = c.Fn.Body.Count - 1
+    let mutable found = ""
+    while k >= 0 && found = "" do
+        let l = c.Fn.Body[k]
+        if l.EndsWith ":" && l.Length > 1 && not (System.Char.IsWhiteSpace l[0]) && l[0] <> ';' then found <- l.Substring(0, l.Length - 1)
+        k <- k - 1
+    found
+
+/// THE MUST-EXECUTE WALK (the hoisted fill, L30 item 5, condition 1): the
+/// memo slots (plan MapIds) a kernel body reads in EVERY execution of it.
+/// Unconditional: a name (a whole or cell read of a deferred module map), an
+/// index's base and subscripts, both operands of an arithmetic or comparison
+/// operator, the LEFT operand of `&&` / `||`, a unary operand, a cast, a
+/// let's value and body, every member of a sequence or a tuple, a
+/// `|> compute`'s operand, an `if`'s condition, a match's scrutinee, a
+/// guard's condition, and the arguments of a call plus the body of the named
+/// callable it calls (a callee runs whenever its call does). Everything else
+/// -- an `if` arm, a match case, a guard body, a short-circuit right operand,
+/// a choice, a nested traversal or fold (it may have no cell), any other form
+/// -- is conditional: the default contributes nothing, fail closed.
+// WALKER: whitelist -- collects the module maps a body reads in every execution; default Set.empty = "conditional or unknown, nothing is must-execute there", safe because a read it misses keeps the flagged lazy read (the fill is only ever hoisted for a read in this set)
+and private mustReadSlots (c: Ctx) (visiting: Set<IRId>) (e: IRExpr) : Set<IRId> =
+    let go = mustReadSlots c visiting
+    let all (es: IRExpr list) = es |> List.fold (fun s x -> Set.union s (go x)) Set.empty
+    match e with
+    | IRVar (id, _) ->
+        (match Blade.OptimizePrivateMemo.planFor id with
+         | Some p -> Set.singleton p.MapId
+         | None -> Set.empty)
+    | IRIndex (a, idxs, _) -> all (a :: idxs)
+    | IRBinOp (_, (IRAnd | IROr), a, _, _) -> go a
+    | IRBinOp (_, _, a, b, _) -> all [ a; b ]
+    | IRUnaryOp (_, a) -> go a
+    | IRLet (_, v, body) -> all [ v; body ]
+    | IRSequence es | IRTuple es -> all es
+    | IRCompute a -> go a
+    | IRIf (cond, _, _) -> go cond
+    | IRMatch (s, _) -> go s
+    | IRGuard (cond, _) -> go cond
+    | IRAppAt (f, args, _, _) ->
+        let callee =
+            match f with
+            | IRVar (fid, _) when not (visiting.Contains fid) ->
+                (match Map.tryFind fid c.Mod.Callables with
+                 | Some cl -> mustReadSlots c (visiting.Add fid) cl.Body
+                 | None -> Set.empty)
+            | _ -> Set.empty
+        Set.union callee (all args)
+    | _ -> Set.empty
+
+/// A cell-read helper whose every must-execute map read is in must.
+and private helperReadsWithin (c: Ctx) (callable: IRCallable) (must: Set<IRId>) : bool =
+    let reads = mustReadSlots c (Set.singleton callable.Id) callable.Body
+    not reads.IsEmpty && Set.isSubset reads must
+
+/// The hoisted fill's frame for a kernel being applied: the innermost counted
+/// loop, when this application IS its cell body (emitted straight from the
+/// body's first block -- no branch of the loop's own between) and the kernel
+/// writes nothing (the shared write analysis), with the slots the body reads
+/// in every cell. None otherwise.
+and private hoistKernelFor (c: Ctx) (cl: IRCallable) (body: IRExpr) : (HoistFrame * Set<IRId>) option =
+    if c.Scope.HoistFrames.Count = 0 then None
+    else
+    let f = c.Scope.HoistFrames[c.Scope.HoistFrames.Count - 1]
+    if not (obj.ReferenceEquals(f.Body, c.Fn.Body)) then None
+    // any kernel of this loop's body that may write taints the loop: an
+    // effect could precede the read (condition 3), so nothing is hoisted
+    elif Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues body then
+        f.Tainted <- true
+        None
+    elif f.Tainted || currentBlock c <> f.BodyBlock then None
+    else
+    let must = mustReadSlots c (Set.singleton cl.Id) body
+    if must.IsEmpty then None else Some (f, must)
+
+/// A kernel body emitted with the hoisted fill's frame (hoistKernelFor) in
+/// force, the previous one restored after.
+and private withHoistKernel (c: Ctx) (cl: IRCallable) (body: IRExpr) (k: unit -> 'a) : 'a =
+    let held = c.Scope.HoistKernel
+    c.Scope.HoistKernel <- hoistKernelFor c cl body
+    try k () finally c.Scope.HoistKernel <- held
+
+/// THE HOISTED FILL (decision 6, L30 item 5). A lazy / locked slot read in
+/// every cell of a counted loop's kernel body is filled at the loop's HEAD,
+/// in the loop's own statement, after its operands and seed:
+/// `if (trip > 0 && !flag) { fill; flag = true }`, the slot pointer loaded
+/// once there, and every read inside the loop a plain use of it -- no flag
+/// test and no fill path in the body, so the optimizer can hoist and
+/// vectorize as it does over a stored array. Admitted only when the read is
+/// must-execute in every cell (mustReadSlots), the loop has a cell (the
+/// run-time trip guard: a zero-cell traversal never fills, private-memo 031),
+/// and the kernel writes nothing (the shared write analysis): then the cell-0
+/// read would have filled the slot anyway, and the only observable
+/// difference is WHICH failure of this statement is reported when something
+/// cell 0 evaluates before the read also fails -- ruling R2 leaves that open.
+/// A pool of run-time shape is not hoisted (its operands would not dominate
+/// the body: a map whose static type has no static shape keeps the flag). Pools the fill allocates belong to the scopes open at the
+/// loop's head, never to one opened inside the loop.
+and private hoistedFillRead (c: Ctx) (p: Blade.OptimizePlans.PrivateMemoPlan) (fill: unit -> ArrVal) : ArrVal option =
+    match c.Scope.HoistKernel with
+    | Some (f, must) when must.Contains p.MapId
+                          && (match Map.tryFind p.MapId c.Mod.BindingValues with
+                              | Some v ->
+                                  (match arrayShapeOf (typeOf v) with
+                                   | Some (_, gs) -> gs |> List.forall (function GDense _ | GSym _ | GAnti _ | GDomain _ -> true | _ -> false)
+                                   | None -> false)
+                              | None -> false)
+                          && c.Scope.HoistFrames.Count > 0
+                          && obj.ReferenceEquals(c.Scope.HoistFrames[c.Scope.HoistFrames.Count - 1], f)
+                          && obj.ReferenceEquals(f.Body, c.Fn.Body) ->
+        (match f.Filled.TryGetValue p.MapId with
+         | true, a -> Some a
+         | _ ->
+         let slot = $"@blade_memo_{p.MapId}"
+         let flag = slot + "_f"
+         if c.Mod.MemoSlots.Add p.MapId then
+             c.Out.Globals.Add($"{slot} = internal global ptr null")
+             c.Out.Globals.Add($"{flag} = internal global i1 false")
+         memoCensus c p ($"applied (llvm, {Blade.OptimizePrivateMemo.fillModeName p.FillMode}: the fill is hoisted to the head of the traversal that reads the slot in every cell -- one flag test per traversal, none inside it)")
+         // emit the guarded fill into a side list, with only the scopes open
+         // at the loop's head, and no statement hoist (it would index the side list)
+         let outer = c.Fn.Body
+         let inner = c.Scope.PoolScopes |> Seq.filter (fun s -> s.At > f.InsertAt) |> List.ofSeq
+         c.Scope.PoolScopes.RemoveAll(fun s -> s.At > f.InsertAt) |> ignore
+         let stmtStart = c.Stmt.StmtStart
+         let side = ResizeArray<string>()
+         c.Fn.Body <- side
+         c.Stmt.StmtStart <- -1
+         let result =
+             try
+                 let t = freshReg c
+                 ln c (renderCmp { Dest = t; Kind = "icmp"; Pred = "sgt"; Ty = ScI64; Lhs = f.Trip; Rhs = "0" })
+                 let fl = freshReg c
+                 ln c ($"{fl} = load i1, ptr {flag}")
+                 let nf = freshReg c
+                 ln c ($"{nf} = xor i1 {fl}, true")
+                 let g = freshReg c
+                 ln c ($"{g} = and i1 {t}, {nf}")
+                 let lFill = freshLbl c "memo.hfill"
+                 let lJoin = freshLbl c "memo.hjoin"
+                 ln c (renderBr { Cond = g; IfTrue = lFill; IfFalse = lJoin })
+                 lbl c lFill
+                 let a = fill ()
+                 let ptr =
+                     match a.Src with
+                     | APool ptr -> ptr
+                     | _ -> refuse "a hoisted private-memo fill that produced no pool"
+                 for s in c.Scope.PoolScopes do s.Pools.RemoveAll(fun (q, _) -> q = ptr) |> ignore
+                 ln c ($"store ptr {ptr}, ptr {slot}")
+                 ln c ($"store i1 true, ptr {flag}")
+                 ln c (sprintf "br label %%%s" lJoin)
+                 lbl c lJoin
+                 let q = freshReg c
+                 ln c ($"{q} = load ptr, ptr {slot}")
+                 { a with Src = APool q }
+             finally
+                 c.Fn.Body <- outer
+                 c.Stmt.StmtStart <- stmtStart
+                 for s in inner do c.Scope.PoolScopes.Add s
+         // splice the side list in at the loop's head and move every recorded
+         // position past it
+         let k = side.Count
+         outer.InsertRange(f.InsertAt, side)
+         for s in c.Scope.PoolScopes do
+             if s.At > f.InsertAt then s.At <- s.At + k
+         if c.Stmt.StmtStart > f.InsertAt then c.Stmt.StmtStart <- c.Stmt.StmtStart + k
+         for g in c.Scope.HoistFrames do
+             if not (obj.ReferenceEquals(g, f)) && obj.ReferenceEquals(g.Body, outer) && g.InsertAt > f.InsertAt then g.InsertAt <- g.InsertAt + k
+         f.InsertAt <- f.InsertAt + k
+         f.Filled[p.MapId] <- result
+         Some result)
+    | _ -> None
+
+/// The LAZY slot (and an eager plan the lane could not fill at its binding):
+/// filled at the first executed use behind the flag.
+and private memoFillLazyRead (c: Ctx) (p: Blade.OptimizePlans.PrivateMemoPlan) (fill: unit -> ArrVal) : ArrVal =
+    match hoistedFillRead c p fill with
+    | Some a -> a
+    | None ->
+    let slot = $"@blade_memo_{p.MapId}"
+    let flag = slot + "_f"
+    if c.Mod.MemoSlots.Add p.MapId then
+        c.Out.Globals.Add($"{slot} = internal global ptr null")
+        c.Out.Globals.Add($"{flag} = internal global i1 false")
+        memoCensus c p ($"applied (llvm, {Blade.OptimizePrivateMemo.fillModeName p.FillMode}" + (if p.FillMode = Blade.OptimizePlans.MemoFillLazy then ")" else " served lazily: the lane emits omp bodies serially)"))
+    let f = freshReg c
+    ln c ($"{f} = load i1, ptr {flag}")
+    let lFill = freshLbl c "memo.fill"
+    let lHave = freshLbl c "memo.have"
+    ln c (renderBr { Cond = f; IfTrue = lHave; IfFalse = lFill })
+    lbl c lFill
+    let a = fill ()
+    let ptr =
+        match a.Src with
+        | APool ptr -> ptr
+        | _ -> refuse "a private-memo fill that produced no pool"
+    // the slot outlives every scope (L16): no scope frees the filled pool
+    for s in c.Scope.PoolScopes do s.Pools.RemoveAll(fun (q, _) -> q = ptr) |> ignore
+    ln c ($"store ptr {ptr}, ptr {slot}")
+    ln c ($"store i1 true, ptr {flag}")
+    // a group's RUN-TIME operands (a compound's kept count and position
+    // table, a run-time extent, a ragged group's row count and run-time
+    // offsets table) were defined in the fill branch, which does
+    // not dominate the read: they ride in globals of their own beside the
+    // slot, stored with it and loaded after the join (a literal or the
+    // no-positions sentinel stays as it is)
+    let carried = ResizeArray<string * string * string>()
+    let carry (k: int) (tag: string) (ty: string) (v: string) =
+        if v.StartsWith "%" then
+            let g = $"{slot}_{tag}{k}"
+            let zero = if ty = "ptr" then "null" else "0"
+            let decl = $"{g} = internal global {ty} {zero}"
+            if not (c.Out.Globals.Contains decl) then c.Out.Globals.Add decl
+            ln c ($"store {ty} {v}, ptr {g}")
+            carried.Add((g, ty, v))
+    a.Groups |> List.iteri (fun k g ->
+        match g with
+        | GCompact (len, pos) -> carry k "n" "i64" len; carry k "p" "ptr" pos
+        | GDynDense len -> carry k "n" "i64" len
+        | GRagged (rows, RtDynamic tbl) -> carry k "n" "i64" rows; carry k "p" "ptr" tbl
+        | GRagged (rows, RtStatic _) -> carry k "n" "i64" rows
+        | _ -> ())
+    ln c (sprintf "br label %%%s" lHave)
+    lbl c lHave
+    let q = freshReg c
+    ln c ($"{q} = load ptr, ptr {slot}")
+    let reload (v: string) =
+        match carried |> Seq.tryFind (fun (_, _, r) -> r = v) with
+        | Some (g, ty, _) -> let r = freshReg c in ln c ($"{r} = load {ty}, ptr {g}"); r
+        | None -> v
+    let groups =
+        a.Groups |> List.map (function
+            | GCompact (len, pos) -> GCompact (reload len, reload pos)
+            | GDynDense len -> GDynDense (reload len)
+            | GRagged (rows, RtDynamic tbl) -> GRagged (reload rows, RtDynamic (reload tbl))
+            | GRagged (rows, t) -> GRagged (reload rows, t)
+            | g -> g)
+    { a with Src = APool q; Groups = groups }
+
+/// The memo slot of admitted map `id` itself (filled at the first executed
+/// use): what a use that only READS cells takes, no copy.
+and private memoSlotOf (c: Ctx) (p: Blade.OptimizePlans.PrivateMemoPlan) (id: IRId) (e: IRExpr) : ArrVal =
+    memoFillRead c p (fun () ->
+        if c.Fn.InFunction then forcePrivatePrereqs c id
+        else markNamedInWith c false (Some id) (c.Mod.BindingValues[id])
+        materialize c (emitArr c e))
+/// A PRIVATE use of admitted map `id` (privateUseOf), served by its memo
+/// slot: filled at the first executed use, read in place, or COPIED where the
+/// plan says the value escapes in the callable holding the use.
+and private memoPrivateUse (c: Ctx) (p: Blade.OptimizePlans.PrivateMemoPlan) (id: IRId) (e: IRExpr) : ArrVal =
+    let a = memoSlotOf c p id e
+    match c.Scope.CallableStack with
+    | callable :: _ when not (Blade.OptimizePrivateMemo.mustCopyIn p.MapId callable) -> a
+    | _ -> copyArr c a
+
 // WALKER: evaluator -- forces a value to a pool, with the hoist / slot-upgrade rules for a module name; defaults (non-IRVar) = "no slot to upgrade, no prior producer", the general materialize (emitArr) path that is correct for every other node
 and private materializeExpr (c: Ctx) (e: IRExpr) : ArrVal =
     match e with
+    // a private use of a memoized map: the slot (memoPrivateUse); no slot
+    // upgrade -- the use reads the slot, so nothing later depends on a
+    // register this branch defines
+    | IRVar (id, _) when privateUseOf c id && (memoPlanOf c id).IsSome ->
+        memoPrivateUse c (memoPlanOf c id).Value id e
+    // a map LOCAL to a top-level block read whole by a callable body inlined
+    // into main (a lambda, a block-local function, a kernel): a private
+    // evaluation where the use stands, no slot upgrade -- an upgrade inside
+    // an arm or a loop would not dominate the code after it (decision 6,
+    // L23: the block-local map is covered by the rule; c_scratch lb b_arg_*
+    // were declined, G204)
+    | IRVar (id, _) when c.Scope.InlinedCallee > 0 && not c.Fn.InFunction && not (c.Mod.BindingValues.ContainsKey id)
+                         && c.Mod.DeferredLetValues.ContainsKey id
+                         && (match c.Fn.ArrSlots.TryGetValue id with
+                             | true, { Src = (AVirt _ | AVirtFlat _) } -> true
+                             | _ -> false) ->
+        consumePrereqs c e
+        // a slotted map: a COPY of its slot (the caller owns what it
+        // materializes), the map evaluated once per binding
+        if c.Mod.LocalSlots.Contains id then copyArr c (localSlotRead c id (fun () -> materialize c (emitArr c e)))
+        else materialize c (emitArr c e)
+    // a FUNCTION body's private use where the force cannot be stored at the
+    // body's statement (inside one of its loop scopes: a `let rec` step --
+    // Ctx.Scope.BreakTargets --, a kernel): evaluated privately where the use stands, its prerequisites
+    // first, no slot upgrade -- as a lambda inlined into main evaluates it
+    // (decision 6, L22: the named function and its lambda twin must not
+    // differ; it used to be refused, and the lambda ran)
+    | IRVar (id, _) when c.Fn.InFunction && c.Mod.DeferredModule.ContainsKey id
+                         && (not (forceHoistable c id) || c.Scope.BreakTargets.Count > 0)
+                         && (match c.Fn.ArrSlots.TryGetValue id with
+                             | true, { Src = (AVirt _ | AVirtFlat _) } -> true
+                             | _ -> false) ->
+        forcePrivatePrereqs c id
+        materialize c (emitArr c e)
     // inside an INLINED callee body (gap G238) a module deferred map is
     // evaluated PRIVATELY, per call (G75: the C++ lane calls the function):
     // no hoist, no slot upgrade (a later call re-reads the current inputs),
@@ -7707,7 +8750,6 @@ and private materializeExpr (c: Ctx) (e: IRExpr) : ArrVal =
                     s.At <- s.At + hoisted.Count
                     c.Scope.PoolScopes.Add s
         | IRVar (id, _) ->
-            refusePrivateUnhoistable c id
             if c.Stmt.InlineRepointed.Contains id && not c.Fn.InFunction && c.Mod.BindingValues.ContainsKey id then
                 let nm = defaultArg (Map.tryFind id c.Mod.ModuleNames) (string id)
                 refuse ($"a force of the deferred module binding '{nm}' that cannot be hoisted after a slot was re-pointed inline in the same statement (its pool may not dominate its readers; gap G199)")
@@ -7992,14 +9034,22 @@ and private markForcedUnstored (c: Ctx) (id: IRId) : unit =
 /// force of a module map is private per call, G75). Where the force cannot be
 /// hoisted (an open `let rec` trip scope) the binding stays a producer, the
 /// recorded residual of G60 (b).
-/// A KERNEL CAPTURE of a deferred module map is EVALUATED where the kernel
-/// is formed (the C++ lane forces it under its own name before the nest,
-/// collectDeferredKernelCaptures; gap G199, Codex round 5): in every program,
-/// with or without assignments -- a capture read only through a constant
-/// (`extents(d)` of a static extent) would otherwise never run, and its
-/// failure (BL8013) would disappear. Stored hoisted where it can be (a
+/// A deferred INPUT of a map being evaluated, or a kernel capture that is NOT
+/// a deferred module value (a deferred value local to a top-level block, a
+/// deferred tuple), is EVALUATED here: stored hoisted where it can be (a
 /// positional read inside the kernel then reads the same pool); elsewhere
-/// marked as before (persistForced decides).
+/// marked (persistForced decides). A deferred MODULE value a callable
+/// captures never comes here (forceKernelCapture: decision 6, L18 / L22 (3)
+/// -- it used to be forced where the kernel was formed, G199, and printed).
+and private forceKernelCapture (c: Ctx) (id: IRId) : unit =
+    // A DEFERRED MODULE VALUE a callable captures is a MARKER (decision 6,
+    // L18 / L22 (3)): nothing is forced where the closure is formed or at a
+    // traversal's prelude, under its own name or privately; the body reads
+    // it privately where a call or a cell executes the use (an untaken arm,
+    // zero cells: nothing; it does not print because a callable read it).
+    // Any other capture is forced as before (forceCapture).
+    if not (c.Mod.DeferredMarkers.Contains id) then forceCapture c id
+
 and private forceCapture (c: Ctx) (id: IRId) : unit =
     // inside an INLINED named callee the capture is EVALUATED privately
     // (the C++ call evaluates it per call; gap G238, Codex round 3: marking
@@ -8021,16 +9071,15 @@ and private forceCapture (c: Ctx) (id: IRId) : unit =
     // its deferred module inputs first (the C++ input-then-capture order).
     // A capture read only through a static extent used to evaluate nothing,
     // so its failure (BL8013) disappeared. Where the private pool cannot be
-    // stored (a loop scope of the body) the program is refused (C++ lane).
+    // stored (a loop scope of the body) it is evaluated where it stands
+    // (materializeExpr; decision 6, L22 -- it was refused).
     elif c.Fn.InFunction && not c.Scope.BuildingDeferred && c.Mod.DeferredModule.ContainsKey id
          && c.Mod.BindingValues.ContainsKey id
          && (match c.Fn.ArrSlots.TryGetValue id with
              | true, { Src = (AVirt _ | AVirtFlat _) } -> true
              | _ -> false) then
         forcePrivatePrereqs c id
-        if forceHoistable c id then
-            materializeExpr c (IRVar (id, typeOf (c.Mod.BindingValues[id]))) |> ignore
-        else refusePrivateUnhoistable c id
+        materializeExpr c (IRVar (id, typeOf (c.Mod.BindingValues[id]))) |> ignore
     // any other capture in a function body: stored at its let (S2) or a
     // parameter -- nothing to force, nothing to print
     elif c.Fn.InFunction then ()
@@ -8055,7 +9104,7 @@ and private forcePrivatePrereqs (c: Ctx) (id: IRId) : unit =
         match resolveKernel info.Kernel with
         | Some rk ->
             for cap in rk.Callable.Captures do
-                if privateMap cap.Id then forceCapture c cap.Id
+                if privateMap cap.Id then forceKernelCapture c cap.Id
         | None -> ()
     | Some (IRVar (aid, _)) when privateMap aid -> forceCapture c aid
     | _ -> ()
@@ -8158,6 +9207,7 @@ and private markNamedInWith (c: Ctx) (markInputs: bool) (self: IRId option) (v: 
                 | Some rk ->
                     rk.Callable.Captures |> List.exists (fun cap ->
                         notSelf cap.Id && c.Mod.BindingValues.ContainsKey cap.Id
+                        && not (c.Mod.DeferredMarkers.Contains cap.Id)
                         && (match c.Fn.ArrSlots.TryGetValue cap.Id with
                             | true, { Src = (AVirt _ | AVirtFlat _) } -> true
                             | _ -> false))
@@ -8196,7 +9246,7 @@ and private markNamedInWith (c: Ctx) (markInputs: bool) (self: IRId option) (v: 
                 (match resolveCallable e with
                  | Some cl ->
                      for cap in cl.Captures do
-                         if notSelf cap.Id && c.Fn.ArrSlots.ContainsKey cap.Id then forceCapture c cap.Id
+                         if notSelf cap.Id && c.Fn.ArrSlots.ContainsKey cap.Id then forceKernelCapture c cap.Id
                  | None -> ())
             | _ -> ()
     walk v
@@ -8403,9 +9453,15 @@ and private applyKernelFramed (c: Ctx) (framed: bool) (cl: IRCallable) (args: KA
     let named =
         not (cl.Name.StartsWith "__lambda")
         && ((Blade.IR.declSpanOf cl.Name).StartLine > 0 || (Blade.IR.declSpanOf cl.SourceName).StartLine > 0)
+    // A kernel body reads a deferred module value PRIVATELY where a cell
+    // executes the read (decision 6, L18: no kernel exception): a lambda
+    // kernel runs in the private context a named function's body has
+    // (Ctx.Scope.InlinedCallee), keeping its enclosing declaration.
     let v =
-        withKernelScope c cl.RetType cl.Params (fun () ->
-            if named then withCalleeDecl c cl (fun () -> emitExpr c cl.Body) else emitExpr c cl.Body)
+        withHoistKernel c cl cl.Body (fun () ->
+            withKernelScope c cl.RetType cl.Params (fun () ->
+                if named then withCalleeDecl c cl (fun () -> emitExpr c cl.Body)
+                else withPrivateBody c cl (fun () -> emitExpr c cl.Body)))
     if framed then framePop c
     v
 
@@ -8436,13 +9492,13 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
             && (match c.Fn.ArrSlots.TryGetValue id with
                 | true, { Src = (AVirt _ | AVirtFlat _) } -> true
                 | _ -> false)
-        let caps = rk.Callable.Captures |> List.filter (fun cap -> deferredModule cap.Id)
+        let caps = rk.Callable.Captures |> List.filter (fun cap -> deferredModule cap.Id && not (c.Mod.DeferredMarkers.Contains cap.Id))
         if not caps.IsEmpty then
             for a in info.Arrays do
                 match a with
                 | IRVar (aid, _) when deferredModule aid -> forceCapture c aid
                 | _ -> ()
-            for cap in caps do forceCapture c cap.Id
+            for cap in caps do forceKernelCapture c cap.Id
         else
             // no capture here, but a deferred INPUT this evaluation runs may
             // carry its own (Codex round 9): its prerequisites, in order
@@ -8582,7 +9638,7 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
                 match paramOf el.ParamVarId with
                 | Some p -> bindKernelParam c2 p (KScalar (readFlat c2 a k))
                 | None -> refuse "a compound level with no kernel parameter"
-            coerce c2 elem (withKernelScope c2 rk.Callable.RetType cg.KernelParams (fun () -> emitExpr c2 cg.KernelExpr))) }
+            coerce c2 elem (withHoistKernel c2 rk.Callable cg.KernelExpr (fun () -> withPrivateBody c2 rk.Callable (fun () -> withKernelScope c2 rk.Callable.RetType cg.KernelParams (fun () -> emitExpr c2 cg.KernelExpr))))) }
     else
     let extents =
         cg.Bindings |> List.map (fun b ->
@@ -8771,7 +9827,7 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
                      | Some p -> bindKernelParam c2 p (KScalar (readFlat c2 a k))
                      | None -> refuse "an array level with no kernel parameter")
                 | [] -> ()
-            coerce c2 elem (withKernelScope c2 rk.Callable.RetType cg.KernelParams (fun () -> emitExpr c2 cg.KernelExpr))) }
+            coerce c2 elem (withHoistKernel c2 rk.Callable cg.KernelExpr (fun () -> withPrivateBody c2 rk.Callable (fun () -> withKernelScope c2 rk.Callable.RetType cg.KernelParams (fun () -> emitExpr c2 cg.KernelExpr))))) }
     else
     // The reuse hint (plan-simplex-blocked-compute.md section 0, third block):
     // bytes of the largest operand a kernel parameter binds as a ROW VIEW in
@@ -8937,7 +9993,7 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
                     | Some p -> bind p arg
                     | None -> refuse "an array level with no kernel parameter"
         match reynoldsPlan with
-        | None -> coerce c2 elem (withKernelScope c2 rk.Callable.RetType cg.KernelParams (fun () -> emitExpr c2 cg.KernelExpr))
+        | None -> coerce c2 elem (withHoistKernel c2 rk.Callable cg.KernelExpr (fun () -> withPrivateBody c2 rk.Callable (fun () -> withKernelScope c2 rk.Callable.RetType cg.KernelParams (fun () -> emitExpr c2 cg.KernelExpr))))
         | Some plan ->
             // sum_perm coeff * kernel(args permuted), left-associated in the
             // plan's first-occurrence order -- and, when the plan is empty,
@@ -8951,7 +10007,7 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
                     | _ -> refuse "a reynolds kernel whose parameters are not all bound by the nest")
             let termOf (perm: int list) =
                 List.iteri (fun i (p: IRParam) -> bindKernelParam c2 p (args[perm[i]])) cg.KernelParams
-                coerce c2 elem (withKernelScope c2 rk.Callable.RetType cg.KernelParams (fun () -> emitExpr c2 cg.KernelExpr))
+                coerce c2 elem (withHoistKernel c2 rk.Callable cg.KernelExpr (fun () -> withPrivateBody c2 rk.Callable (fun () -> withKernelScope c2 rk.Callable.RetType cg.KernelParams (fun () -> emitExpr c2 cg.KernelExpr))))
             let scaled (coeff: int) (v: Val) =
                 if coeff = 1 then v
                 else
@@ -9147,7 +10203,7 @@ and private emitReduce (c: Ctx) (arrExpr: IRExpr) (kernelExpr: IRExpr) (initExpr
                     if c.Mod.BindingValues.ContainsKey cap.Id
                        && (not c.Fn.InFunction || c.Mod.DeferredModule.ContainsKey cap.Id) then
                         match c.Fn.ArrSlots.TryGetValue cap.Id with
-                        | true, { Src = (AVirt _ | AVirtFlat _) } -> forceCapture c cap.Id
+                        | true, { Src = (AVirt _ | AVirtFlat _) } -> forceKernelCapture c cap.Id
                         | _ -> ()
             | None -> ()
     end
@@ -9456,7 +10512,17 @@ and private emitCompactFold (c: Ctx) (a: ArrVal) (cl: IRCallable) (accTy: Sc) (i
     // never brick in a REPRO build -- under BLADE_FP_REPRO=1 the serial
     // canonical walk is the only walk, which is what keeps the byte-identity
     // oracles (which pin that build) honest the day BL3026's refusal lifts.
-    let brickable = foldFmfLicensed c cl
+    // Decision 6 (lead ruling L3; S4's G51 (b)): the brick partials apply the
+    // kernel to operand pairs the serial walk never forms, so the brick form
+    // also needs the kernel proved unable to fail -- the C++ lane's
+    // `foldReassocRefusal`, the same shared analysis; otherwise the serial walk.
+    let isDeferredId (x: IRId) =
+        match c.Fn.ArrSlots.TryGetValue x with
+        | true, v -> (match v.Src with AVirt _ | AVirtFlat _ -> true | _ -> false)
+        | _ -> false
+    let brickable =
+        foldFmfLicensed c cl
+        && (Blade.IRTotality.foldReassocAudit resolveCallable (fun x -> Map.tryFind x c.Mod.BindingValues) isDeferredId cl |> Result.isOk)
     let fmf = foldFmfDecorable c cl
     let combine (dst: string) (cur: Val) (cell: Val) =
         let next = withFoldFmf c fmf (fun () -> coerce c accTy (applyKernel c cl [ KScalar cur; KScalar cell ]))
@@ -10359,7 +11425,7 @@ and private forcePrivateOperandInputs (c: Ctx) (compExpr: IRExpr) (kernelExpr: I
                     if c.Mod.BindingValues.ContainsKey cap.Id
                        && (keptSpineRoot || namedLeaf cap.Id compExpr || not (onSpine cap.Id compExpr))
                        && isMapCapture (Set.singleton cap.Id) cap.Id then
-                        forceCapture c cap.Id
+                        forceKernelCapture c cap.Id
             | None -> ()
         // in EVERY program (Codex round 8): the children walk forces the
         // captures; only the snapshot of marked inputs is assignment-gated.
@@ -10429,8 +11495,19 @@ and private forcePrivateOperandInputs (c: Ctx) (compExpr: IRExpr) (kernelExpr: I
         // block and branch conditions -- Codex diff review round 3). A
         // capture a LATER operand forces hoists to the start of main's
         // statement (materializeExpr), i.e. AHEAD of an earlier operand's
-        // inline pool: the C++ order (operand by operand, loops/757) cannot be
-        // kept, so that shape is refused (recorded; the C++ lane takes it).
+        // inline pool: the C++ order (operand by operand, loops/757) is not
+        // kept. When the fold is the unconditional VALUE of its own statement
+        // (a top-level binding or a let of its block: Ctx.StmtValue) that
+        // start is the fold's own start, so the hoist moves only which failure
+        // of the fold is reported (decision 6, RULING R2: two operands of one
+        // operation; survey S3, G207 (iii)); the capture is forced by every
+        // evaluation of the fold. Anywhere else the start may lie before an
+        // earlier part of the statement or a branch condition: refused there,
+        // fail closed (the C++ lane takes it).
+        let foldIsStatementValue =
+            match c.Stmt.StmtValue with
+            | :? IRExpr as v -> (match v with IRReduceCompute (comp, _, _) -> obj.ReferenceEquals(comp, compExpr) | _ -> false)
+            | _ -> false
         let mutable inlineBefore = false
         // G243: an EARLIER private operand read by a later one is read
         // privately (the C++ temporary), never marked under its own name --
@@ -10454,7 +11531,7 @@ and private forcePrivateOperandInputs (c: Ctx) (compExpr: IRExpr) (kernelExpr: I
                       | None -> ())
                  | None -> markForcedChildren c id)
                 c.Scope.PrivateOperandSkip.Add id |> ignore
-                if inlineBefore && c.Stmt.StmtStart <> start then
+                if inlineBefore && c.Stmt.StmtStart <> start && not foldIsStatementValue then
                     refuse "a fold whose later private operand forces a capture that hoists ahead of an earlier private operand evaluated in place (the C++ lane forces them operand by operand; gap G207)"
                 match c.Fn.ArrSlots.TryGetValue id with
                 | true, ({ Src = (AVirt _ | AVirtFlat _) } as a) when not (provedTotal id) ->
@@ -10488,7 +11565,7 @@ and private forcePrivateOperandInputs (c: Ctx) (compExpr: IRExpr) (kernelExpr: I
             match resolveKernel k with
             | Some rk ->
                 for cap in rk.Callable.Captures do
-                    if privateMap cap.Id then forceCapture c cap.Id
+                    if privateMap cap.Id then forceKernelCapture c cap.Id
             | None -> ()
         []
 
@@ -10552,7 +11629,8 @@ and private tryTupleStateFold (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExpr) (
                 && ((Blade.IR.declSpanOf cl.Name).StartLine > 0 || (Blade.IR.declSpanOf cl.SourceName).StartLine > 0)
             let parts =
                 withKernelScope c cl.RetType cl.Params (fun () ->
-                    if named then withCalleeDecl c cl (fun () -> emitTupleParts c cl.Body) else emitTupleParts c cl.Body)
+                    if named then withCalleeDecl c cl (fun () -> emitTupleParts c cl.Body)
+                    else withPrivateBody c cl (fun () -> emitTupleParts c cl.Body))
             framePop c
             parts
         emitCountedLoopTo c (string n) (fun i ->
@@ -10636,43 +11714,13 @@ and private emitReduceComputeBody (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExp
         | IRVar (id, _) when c.Fn.ArrSlots.ContainsKey id -> [ e ]
         | other -> [ other ]
     let legs = leaves compExpr
-    // G244: a JOIN SHARE that itself reads a deferred map -- by the C++ share
-    // rule (CodeGenBinding.genReduceJoinCore: a leaf named twice, or a
-    // deferred operand slot of a leg) -- is refused by the C++ lane (one
-    // level of sharing); the per-cell nested form is not built in any lane
-    // (gap G244), so this lane declines it too (recorded; the C++ refusal)
-    (match kernelExpr with
-     | IRTuple ks when ks.Length >= 2 ->
-         let deferredApplyOf (id: IRId) =
-             match c.Fn.ArrSlots.TryGetValue id with
-             | true, { Src = (AVirt _ | AVirtFlat _) } ->
-                 (match Map.tryFind id c.Mod.BindingValues with
-                  | Some (IRApplyCombinator di) -> Some di
-                  | Some _ -> None
-                  | None ->
-                      match c.Mod.DeferredLetValues.TryGetValue id with
-                      | true, IRApplyCombinator di -> Some di
-                      | _ -> None)
-             | _ -> None
-         let legApply (leg: IRExpr) =
-             match leg with
-             | IRApplyCombinator info -> Some info
-             | IRVar (id, _) -> deferredApplyOf id
-             | _ -> None
-         let leafIds = legs |> List.choose (function IRVar (id, _) when (deferredApplyOf id).IsSome -> Some id | _ -> None)
-         let slotIds =
-             legs |> List.collect (fun leg ->
-                 match legApply leg with
-                 | Some info -> info.Arrays |> List.choose (function IRVar (id, _) when (deferredApplyOf id).IsSome -> Some id | _ -> None)
-                 | None -> [])
-         let spelled id = (leafIds @ slotIds) |> List.filter ((=) id) |> List.length
-         let shares = (leafIds |> List.filter (fun id -> spelled id >= 2)) @ slotIds |> List.distinct
-         for sid in shares do
-             match deferredApplyOf sid with
-             | Some di when di.Arrays |> List.exists (function IRVar (aid, _) -> (deferredApplyOf aid).IsSome | _ -> false) ->
-                 refuse "a reduction join whose shared deferred operand reads another deferred computation (one level of sharing, as in the C++ lane; gap G244)"
-             | _ -> ()
-     | _ -> ())
+    // G244 (decision 6, L18 / L23): a JOIN SHARE that itself reads another
+    // deferred map (loops/773, 847, 834) is built: the fused nest reads the
+    // inner map through the share's producer, cell by cell, inside the join
+    // statement -- evaluated privately there (it does not print; a failing
+    // inner map fails in the join). It was declined only because the C++
+    // lane refused it (one level of sharing); lane c builds the private
+    // evaluation of the inner map at the join too.
     let kernels =
         match kernelExpr with
         | IRTuple ks -> ks
@@ -11042,8 +12090,16 @@ and private emitTupleParts (c: Ctx) (e: IRExpr) : ValKind list =
                  | Choice1Of2 id -> markForcedChildren c id
                  | Choice2Of2 e -> markNamedIn c None e
          | _ -> ())
+        (match inner with
+         // a slotted block-local map's compute: a copy of its slot, the map
+         // evaluated once per binding and shared with the kernels that read it
+         // (tuples/034's (h |> compute, y |> compute))
+         | IRVar (id, _) when c.Mod.LocalSlots.Contains id && blockLocalDeferred c id ->
+             consumePrereqs c inner
+             [ VArray (copyArr c (localSlotRead c id (fun () -> materialize c (emitArr c inner)))) ]
+         | _ ->
         emitTupleParts c inner
-        |> List.map (fun p -> match p with VArray a -> VArray (materialize c a) | other -> other)
+        |> List.map (fun p -> match p with VArray a -> VArray (materialize c a) | other -> other))
     | IRPure inner -> emitTupleParts c inner
     | IRLet (id, v, body) -> bindLetIn c id v body; emitTupleParts c body
     | IRTupleProj (parent, idx, isFlat) ->
@@ -11264,6 +12320,7 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
     // A fresh frame: the slot tables, the tuple slots and group keys (which hold
     // main's REGISTERS too; a function must not see them), an empty body.
     c.Fn <- newFnFrame true
+    c.Scope.CallableStack <- [ cl.Id ]
     c.Stmt.StmtStart <- -1
     setSpine c None false
     // Guard panics in this body are located at the function's declaration
@@ -11417,7 +12474,14 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
                 match sameCellReturnCertificate c cl with
                 | Error why ->
                     record (Blade.Effects.Declined why) []
-                    materialize c (emitArr c cl.Body)
+                    // a function RETURNING a memoized module map whole (L22 row S7):
+                    // the slot is filled at the first executed call and each call
+                    // returns a COPY of it (the caller owns a call's result)
+                    match cl.Body with
+                    | IRVar (id, _) when privateUseOf c id && (memoPlanOf c id).IsSome ->
+                        let p = (memoPlanOf c id).Value
+                        copyArr c (memoFillRead c p (fun () -> forcePrivatePrereqs c id; materialize c (emitArr c cl.Body)))
+                    | _ -> materialize c (emitArr c cl.Body)
                 | Ok proof ->
                     if proof.Function <> cl.Id || proof.Body <> cl.Body then
                         refuse "same-cell return: certificate belongs to a different function/body"
@@ -12334,47 +13398,6 @@ let private emitCompoundInit (c: Ctx) (b: IRBinding) (denseExpr: IRExpr) (maskEx
 /// timing line, then the auto-print pass -- the exact statement order
 /// `genMainWrapper` assembles for the C++ lane, which is what makes the two
 /// lanes' stdout comparable line for line.
-/// A TOP-LEVEL `|> compute` of a map FORCES its deferred array operands, as
-/// the C++ lane's genComputeBinding does (it forces every deferred
-/// `info.Arrays` entry under its own name before the nest renders, through
-/// forceDeferredArrayInput, so at main's top level each joins the auto-print
-/// list): formalism 10.2 -- a module-level forcing use forced a member, so the
-/// alias class prints. This lane read such an operand where it stood (an outer
-/// product's or a co-iteration's producer slot) and never marked it, so
-/// `let P = method_for(g, y) <@> k |> compute` printed `P` without `g` (corpus
-/// symmetry/147: `g`, `g2`, `g3` missing). Each operand now goes through the
-/// shared any-order operand rule (consumeArrOperandAnyOrderTotal): forced into
-/// a pool at the statement when it is read more than once or when in-place
-/// consumption could be told apart (an assignment anywhere, a producer that
-/// may fail), otherwise consumed in place and marked printable -- the
-/// emission of a retained operand is unchanged. The value is resolved as
-/// genComputeBinding's resolveComputation does: through `|> compute`
-/// wrappers, functor maps and still-deferred module names (`let v = h |>
-/// compute` forces h's operands, not h -- a copy, 10.2); an `object_for`
-/// application's arguments count as its operands.
-let private forceComputeOperandsAtTop (c: Ctx) (value: IRExpr) : unit =
-    let isDeferredModule (id: IRId) =
-        c.Mod.BindingValues.ContainsKey id
-        && (match c.Fn.ArrSlots.TryGetValue id with
-            | true, { Src = (AVirt _ | AVirtFlat _) } -> true
-            | _ -> false)
-    let rec resolve (seen: Set<IRId>) (e: IRExpr) : IRExpr list =
-        match e with
-        | IRCompute inner | IRFunctorMap (_, inner) -> resolve seen inner
-        | IRVar (id, _) when isDeferredModule id && not (Set.contains id seen) ->
-            resolve (Set.add id seen) (c.Mod.BindingValues[id])
-        | IRApplyCombinator info -> info.Arrays
-        | IRApp (IRObjectFor _, args, _) ->
-            args |> List.collect (function IRTuple es -> es | a -> [ a ])
-        | _ -> []
-    match value with
-    | IRCompute _ ->
-        for operand in resolve Set.empty value do
-            match operand with
-            | IRVar (id, _) when isDeferredModule id -> consumeArrOperandAnyOrderTotal c operand |> ignore
-            | _ -> ()
-    | _ -> ()
-
 let private emitMain (c: Ctx) (m: IRModule) (programName: string) : string list =
     c.Fn <- newFnFrame false
     needShim c "blade_now"
@@ -12433,21 +13456,17 @@ let private emitMain (c: Ctx) (m: IRModule) (programName: string) : string list 
             c.Stmt.HoistedIds.Clear()
             c.Stmt.InlineRepointed.Clear()
             setSpine c (Some b.Value) false
+            c.Stmt.StmtValue <- Blade.Nullness.boxed b.Value
             c.Fn.DeclSpan <- Blade.IR.declSpanOf b.Name
             c.Fn.DeclName <- b.Name
             // A BLOCK statement (a let chain) forces the C++ lane's pre-pass set
-            // UP FRONT, in its order, before any block effect or alias upgrade
-            // (genLetChainBinding's forceDeferredPositionalReads; review
-            // codex-diff-W4B-B-4): a later read then sees the stored cells, an
-            // alias of one of them only copies, and an alias's own force can no
-            // longer suppress another map's statement-start force. A deferred map
-            // whose in-place consumption nothing could tell apart (no assignment
-            // anywhere, a producer that cannot fail) used to be left to its
-            // reader; that exception is gone (see below).
-            // No exception (review codex-diff-W4B-B-5 finding 1): EVERY collected
-            // map is forced, in collector order -- a "total" map left to its
-            // reader could still read a failing deferred input after a later
-            // collected map's force.
+            // PER LET, at each let's start, in its order (blockLetStatement):
+            // a later read then sees the stored cells, an alias of one of them
+            // only copies, and an alias's own force cannot suppress another
+            // map's force (review codex-diff-W4B-B-4). EVERY collected map is
+            // forced, in collector order (review codex-diff-W4B-B-5 finding 1:
+            // a "total" map left to its reader could still read a failing
+            // deferred input after a later collected map's force).
             // G199: in a program that ASSIGNS anything, every statement forces
             // its positional reads up front, as the C++ lane pre-passes every
             // binding (forceDeferredPositionalReads): a read the lane would
@@ -12471,8 +13490,12 @@ let private emitMain (c: Ctx) (m: IRModule) (programName: string) : string list 
                 | CallOfNamed (fid, _, args, _) when c.Mod.Callables.ContainsKey fid -> callArgsNeedOrder c args
                 | IRTuple elems -> tupleNeedsMemberOrderLl c elems
                 | _ -> false
+            // A BLOCK statement (a root let chain) forces nothing here: each
+            // let is a statement of its own and forces ITS reads at its own
+            // start (blockLetStatement; decision 6, R1 (d) -- the up-front
+            // force made a later let's map fail ahead of an earlier let).
             (match b.Value with
-             | _ when not orderedRoot && (match b.Value with IRLet _ -> true | _ -> c.Mod.Facts.AnyAssignment) ->
+             | _ when not orderedRoot && (match b.Value with IRLet _ -> false | _ -> c.Mod.Facts.AnyAssignment) ->
                  for x in c.Stmt.StmtForceOrder do
                      match x with
                      | IRVar (id, _) when c.Mod.BindingValues.ContainsKey id ->
@@ -12487,6 +13510,7 @@ let private emitMain (c: Ctx) (m: IRModule) (programName: string) : string list 
                  forceComputeOperandsAtTop c b.Value
                  bindNamed c b.Id b.Name b.Type b.Value)
             publishBinding c b.Id
+            eagerFillAtBinding c b.Id
             for (sid, slot) in built do
                 needShim c "blade_member_fini_i64"
                 ln c ($"call void @blade_member_fini_i64(ptr {slot})")
@@ -12700,6 +13724,14 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
             c.Mod.ModuleReads <- moduleReads
             c.Mod.PublishWanted <- publishWanted
             c.Mod.DeferredModule <- deferredMaps
+            c.Mod.DeferredMarkers <-
+                HashSet<IRId>(
+                    Blade.IRLift.computeDeferredIds m.Bindings
+                    |> Seq.filter (fun id ->
+                        not (callables.ContainsKey id)
+                        && (match m.Bindings |> List.tryFind (fun b -> b.Id = id) with
+                            | Some b -> (match Blade.IR.stripUnits b.Type with ArrayElem _ -> true | _ -> false)
+                            | None -> false)))
             c.Mod.ModuleNames <- m.Bindings |> List.map (fun b -> (b.Id, b.Name)) |> Map.ofList
             // main FIRST: it discovers which functions are actually reachable,
             // and the worklist below emits only those. An unreachable helper
@@ -12711,6 +13743,18 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
                 let cl = c.Mod.Pending.Dequeue()
                 let sym = c.Mod.Emitted[cl.Id]
                 c.Out.Funcs.Add(Blade.CodeGenExprSupport.withI64SplitScope (Blade.CodeGenExprSupport.i64SplitReaches cl.Id) (fun () -> StackGuard.at (let s = Blade.IR.declSpanOf cl.Name in if s.StartLine > 0 then s else Blade.IR.declSpanOf cl.SourceName) (fun () -> emitFunctionBody c cl sym)))
+            // THE PRIVATE MEMO's census (EMISSION.md section 5): an admitted map
+            // no private use of this lane evaluated whole -- every use read its
+            // cells in place (a total map's cell, a fused fold) -- has no slot
+            // here; said so, never silently.
+            for p in Blade.OptimizePrivateMemo.allPlans () do
+                if not (c.Mod.MemoSlots.Contains p.MapId) && not (c.Mod.MemoCensusDone.Contains p.MapId) then
+                    c.Mod.MemoCensus.Add($"[private-memo-emit v1] {p.MapName}: not served in the LLVM lane (no private use evaluates the whole map: each reads its cells in place)")
+                if not (c.Mod.MemoSlots.Contains p.MapId) && not (c.Mod.MemoCensusDone.Contains p.MapId) && Blade.Effects.Decisions.active () then
+                    Blade.Effects.Decisions.record
+                        { Rule = "private-memo-emit"; Version = 1; Span = Blade.IR.declSpanOf p.MapName; Subject = p.MapName
+                          Outcome = Blade.Effects.Declined "llvm lane: no use evaluated the whole map (each read its cells in place)"
+                          Evidence = [ $"[private-memo-emit v1] {p.MapName}: not served in the LLVM lane (no private use evaluates the whole map: each reads its cells in place)" ] }
             let mainLines, funcs =
                 match resolveFrames c (mainLines :: List.ofSeq c.Out.Funcs) with
                 | m :: fs -> m, fs
@@ -12727,6 +13771,7 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
             // its exact text.
             for k in ompRequestedKernels program do
                 put $"; {(ompCensusPhrase ())} ({k})"
+            for l in c.Mod.MemoCensus do put $"; {l}"
             put ""
             for g in c.Out.Globals do put g
             if c.Out.Globals.Count > 0 then put ""

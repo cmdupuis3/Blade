@@ -14,10 +14,12 @@
 // fresh pool of `transpose(mt, [0, 1])` is written, mt unchanged; and gap G79's succeeding ordered calls (a
 // fresh-array argument in both orders, as a body let and as the return).
 // Also gap G77's ADMITTED shapes (formerly loops/569; bindings renamed): an arm
-// reads the deferred binder whose forcing read is the first operation of its
-// statement that may fail -- gc in `&&`'s left operand, a bare condition, gc2
-// before a stored read, an `if` nested in `1 + (..)`, and the remedy (gc forced
-// by a statement of its own). gc and gc2 print, in every lane.
+// reads a deferred binder its statement forces at an unconditional position
+// (U(S), decision 6; before it, the binder whose forcing read was the
+// statement's first operation that may fail) -- gc in `&&`'s left operand, a
+// bare condition, gc2 before a stored read, an `if` nested in `1 + (..)`, and
+// the remedy (gc forced by a statement of its own). gc and gc2 print, in
+// every lane.
 // Also gap G77's MEMBER-ORDERED tuple (the fifth Codex look, finding 1): both
 // leaves may fail, so each is its own forcing region and the second leaf's
 // read of gt is admitted after the first leaf's checked read: rt5 = (0, 10).
@@ -33,10 +35,11 @@
 // rx2, the nested spelling).
 // Also (the ninth Codex look) the condition's forces carry into the arms:
 // the outer condition reads gy, so the inner if's arm read of gy is admitted (ry = 0).
-// Also (the tenth Codex look) LOOP bodies are outside the arm audit like
-// callable bodies (aq: a let-rec step's if reads gq; bq: the same under a while
-// guard), and an arm may read the binder whose force is the statement's FIRST
-// possibly-failing event, wherever it sits (rq = gq(0) + (if .. gq(0) ..)).
+// Also (the tenth Codex look, rewritten in the decision-6 round, which audits
+// a top-level let-rec step like an arm) a let-rec step's if reads gq after a
+// statement of its own forced it (fq; aq), the same under a while guard (bq);
+// and an arm may read a binder its statement forces unconditionally anywhere
+// (rq = gq(0) + (if .. gq(0) ..)).
 // Also (the eleventh Codex look) a CALL's arguments run before the call (rw1:
 // bump(gw(0)) forces gw first) and a compute of STORED data adds no event (rw3).
 // Also (the twelfth Codex look) formalism 2.4's TOTAL scalar operations are
@@ -149,6 +152,7 @@ let ry = if gy(0) > 0 then (if zy(0) > 0 then gy(0) else 0) else 0
 type RowQ = Idx<1>
 let zq: Array<Int64 like RowQ> = [0]
 let gq = method_for(zq) <@> lambda(v) -> 10 / (v + 1)
+let fq = gq(0)
 type StepQ = Idx<2>
 let rec aq: Array<Int64 like StepQ> =
     match aq with
@@ -231,6 +235,7 @@ let rt13 = Int64(guard(gt13(0) > 0, kt13)) + (if zt13(0) > 0 then gt13(0) else 0
 // EXPECT: gy = [10]
 // EXPECT: ry = 0
 // EXPECT: gq = [10]
+// EXPECT: fq = 10
 // EXPECT: aq = [0, 10]
 // EXPECT: bq = [1, 11, 11, 11]
 // EXPECT: rq = 10

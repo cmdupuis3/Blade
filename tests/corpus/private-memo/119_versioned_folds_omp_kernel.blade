@@ -1,0 +1,14 @@
+// TEST: private-memo 119 versioned folds in an omp kernel over a total and a may-fail map
+// Decision-6 round, the review's cost defect (lane c): the inner folds of `par`'s `omp` kernel read `wt` (total: an
+// eager slot filled at its binding, no flag) and `wm` (may fail: locked fill); each fold's loop is versioned on wm's flag. Same values
+// with the optimizer gates off, with BLADE_OMP_THREADS=1, in the LLVM lane and the interpreter.
+type I = Idx<8>
+let xs = method_for(range<I>) <@> lambda(i) -> 0.5 * Float64(i) |> compute
+let wt = method_for(range<I>) <@> lambda(i) -> xs(i) * xs(i) + 1.0
+let ys = Float64(0..8) * 0.5
+let wm = method_for(range<I>) <@> lambda(i) -> ys(i) * ys(i) + 1.0
+function par() -> Array<Float64 like I> = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> reduce(method_for(range<I>) <@> lambda(j) -> wt(i) * wm(j), (+))
+let p = par()
+// EXPECT: xs = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5]
+// EXPECT: ys = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5]
+// EXPECT: p = [43.0, 53.75, 86.0, 139.75, 215.0, 311.75, 430.0, 569.75]

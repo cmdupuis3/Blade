@@ -1,10 +1,9 @@
 // TEST: A Pipeline Stage Captured Deferred Map That Fails (aborts)
 // ============================================================================
-// Gap G242, round 4 wave 9 (lane C, C3): an APPLIED PIPELINE runs every stage
-// kernel, so a deferred map a stage kernel captures is forced before the
-// traversal, in stage order -- the capture prelude a canonical map's kernel
-// gets (G115). The C++ lane never forced it (the composition was not
-// descended): `delayed` reached the stage's lifted lambda undeclared, BL9002.
+// The first stage kernel reads delayed(1), and `delayed` divides by zero at its
+// cell 0. A stage kernel reads privately where a cell executes the read
+// (formalism 10.2): the first cell that runs evaluates `delayed`, which fails,
+// so the pipeline's statement fails (BL8013) in every lane.
 // ============================================================================
 type A = Array<Int64 like Idx<2>>
 let mut backing: A = [0, 4]

@@ -822,6 +822,9 @@ type CaptureNamePolicy =
 let withCaptureNames (policy: CaptureNamePolicy) (captures: CaptureInfo list) (names: Map<IRId, string>) : Map<IRId, string> =
     captures |> List.fold (fun (m: Map<IRId, string>) (c: CaptureInfo) ->
         match policy with
+        // a deferred-module-value MARKER is no parameter (L22 (3)): the body names the
+        // module binding and evaluates it privately, so its name stays the module's
+        | CapturesAreParameters when isDeferredCaptureMarker c.Id -> m
         | CapturesAreParameters -> Map.add c.Id c.Name m
         | EnclosingNamesWin -> if Map.containsKey c.Id m then m else Map.add c.Id c.Name m) names
 
@@ -903,6 +906,9 @@ let captureForwardArgs (names: Map<IRId, string>) (caps: CaptureInfo list) : str
     // A `.stream` capture forwarded from a scope that does not materialize it
     // names an array no C++ declaration carries: forward the deferred refusal
     // sentinel instead (CodeGenState, "STREAMED VALUES NEVER REACH C++").
+    // a deferred-module-value MARKER is never forwarded (L22 (3)): the callee's body
+    // evaluates the map privately where its executing statement uses it
+    let caps = caps |> List.filter (fun c -> not (isDeferredCaptureMarker c.Id))
     (caps |> List.map (fun c ->
         let n = captureForwardName names c
         match streamedValueSentinel c.Id n with
@@ -1328,9 +1334,18 @@ let rec internal branchingReturnMaterializes (e: IRExpr) : bool =
 /// `genLoopNestStreamed`'s row-write arm copies the returned pool into the
 /// output row. That pairing is deliberate -- the S0 typecheck guard
 /// (`arrayValuedComputeBody`) and this abstention came out in the same change.
+///
+/// A kernel whose callable names a deferred MODULE value (a marker capture, L22 (3):
+/// a whole-array use of the map in the body) is routed through the call too: the
+/// lifted body evaluates the map privately at its executing statement, where an
+/// inlined body would name a map nothing declared (decision 6, L18).
 let routeKernelBodyThroughCall (info: ApplyInfo) (cg: LoopNestCodeGen) : LoopNestCodeGen =
+    let namesDeferredModuleValue =
+        match resolveKernel info.Kernel with
+        | Some rk -> rk.Callable.Captures |> List.exists (fun c -> isDeferredCaptureMarker c.Id)
+        | None -> false
     if cg.HasReynolds || cg.IsAntisymmetric then cg
-    elif kernelBodyIsExpressionShaped cg.KernelExpr then cg
+    elif kernelBodyIsExpressionShaped cg.KernelExpr && not namesDeferredModuleValue then cg
     else
         match resolveKernel info.Kernel with
         | Some rk when not (List.isEmpty rk.Callable.Params)
@@ -1749,6 +1764,30 @@ let exprMayWriteIn (deferred: Map<IRId, IRExpr>) (body: IRExpr) : bool =
     Blade.Optimize.exprMayWriteWith (codegenWriteFacts deferred) body
 
 let exprMayWrite (body: IRExpr) : bool = exprMayWriteIn Map.empty body
+
+/// A NAME IS READ WHERE IT IS WRITTEN (LEAD.md L10 and its correction, L20;
+/// decision-6 reviewer N1). The ORDERED emissions -- a root call whose
+/// arguments, or a tuple whose members, are bound to temporaries before the
+/// assembly (CodeGenBinding.genOrderedCallBinding / genMemberOrderedTupleBinding,
+/// a function body's splitOrderedArgs) -- leave a plain name in place, so the
+/// name is read at the assembly, AFTER every later part's temporary. A name
+/// some assignment REBINDS (computeReboundVarIds: a scalar or function-typed
+/// `let mut`, a whole array assignment `arr = [7]`; an element write is not a
+/// rebinding) then read the value a later part wrote: `rd3(arr3, swap3(1),
+/// arr3(0))` passed the new array where the interpreter passes the old one.
+/// Part `k` is such a name, and some LATER part may write (exprMayWrite,
+/// transitive through every callable it names): the name must be read at its
+/// own position. For an array the read copies the WRAPPER (`auto`, the
+/// storage pointer and extents), so the old storage is what the call sees and
+/// an element write through a `mut` parameter still reaches it (identity).
+let nameReadBeforeWrites (name: IRExpr) (later: IRExpr list) : bool =
+    match name with
+    | IRVar (id, _) when (reboundVarIdsCell ()).Value.Contains id -> later |> List.exists exprMayWrite
+    | _ -> false
+
+/// `nameReadBeforeWrites` for part `k` of `parts` against the parts after it.
+let nameReadBeforeLaterWrite (parts: IRExpr list) (k: int) : bool =
+    nameReadBeforeWrites parts[k] (List.skip (k + 1) parts)
 
 /// THE RETENTION FACTS (gap G221; Blade.Optimize.retentionAnalyzer): may a call
 /// of this callable leave a reference to storage it was handed in storage that

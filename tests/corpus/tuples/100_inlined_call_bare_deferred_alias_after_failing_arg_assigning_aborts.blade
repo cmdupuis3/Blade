@@ -1,6 +1,9 @@
 // TEST: Inlined Call Bare Deferred Alias After Failing Arg Assigning (aborts)
 // ----------------------------------------------------------------------------
-// Gap G304, the capturing (inlined) twin of tuples/099: the cast fails first.
+// Gap G304, the capturing (inlined) twin of tuples/099: a failing cast
+// (BL8006) and a failing alias argument (BL8013) in one statement; which
+// failure is reported is unspecified (decision 6, 2026-12-08, R2), so the
+// test pins either code, in every lane.
 // ----------------------------------------------------------------------------
 type Row = Idx<1>
 let a: Array<Int64 like Row> = [1]
@@ -17,6 +20,4 @@ function bump(c: mut Array<Int64 like Row>) -> Int64 = {
 let t0 = bump(w)
 let h = lambda(k: Int64, p: Array<Int64 like Row>, q: Array<Int64 like Row>) -> k + p(0) + q(0) + base(0)
 let r = h(a((a(0) : Row)), bad2, good |> compute)
-// ABORT: BL8006
-// ABORT: outside Row
-// ABORT: .blade:18
+// ABORT: BL8006 || BL8013

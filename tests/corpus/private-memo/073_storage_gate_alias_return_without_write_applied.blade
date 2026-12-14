@@ -1,0 +1,12 @@
+// TEST: private-memo 073 a callable that returns a module array leaves the memo standing when nothing writes
+// Lead ruling L26, control: `whole` returns `arr` itself, but the program holds no write at all, so no storage
+// it hands out can change under the map; the storage gate passes and `private-memo v1` admits `g`.
+type I = Idx<4>
+let arr: Array<Int64 like I> = [1, 2, 3, 4]
+let g = method_for(arr) <@> lambda(v) -> v * 10
+function whole() -> Array<Int64 like I> = arr
+function rd(i: Nat<I>) -> Int64 = g(i) + whole()(i)
+let a = rd(0)
+let b = rd(3)
+// EXPECT: a = 11
+// EXPECT: b = 44

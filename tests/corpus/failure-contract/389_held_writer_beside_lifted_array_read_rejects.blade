@@ -1,0 +1,19 @@
+// TEST: held writer beside a lifted read of the rebound array (rejects)
+// LEAD.md L20 (decision-6 round, lane i), RULING R1 (e): an array name a whole assignment rebinds cannot be held in
+// place by any lane-safe `let` (an alias in the C++ lane and the interpreter, a copy in the LLVM lane), so the two
+// shapes no lane can evaluate in source order are refused at lowering. Remedy: read a copy first (`let a0 = arr |>
+// compute`) or give the rebinding its own statement.
+// Shape (2): swap3 rebinds `arr3` and stays in place behind the earlier read of `arr3`, while the lifted map
+// reads `arr3` ahead of it (review probe i14: 6030 where the reference reading gives 14030). With
+// `let a0 = arr3 |> compute` first: 14030 in every lane.
+type One = Idx<1>
+function rd(a: Array<Int64 like One>, k: Int64) -> Int64 = a(0) * 10 + k
+function rd3(a: Array<Int64 like One>, k: Int64, q: Array<Int64 like One>) -> Int64 = a(0) * 10 + k + q(0) * 1000
+let mut arr3: Array<Int64 like One> = [3]
+function swap3() -> Int64 = {
+    arr3 = [7]
+    0
+}
+let r3 = rd3(arr3, swap3(), method_for(arr3) <@> lambda(v) -> v * 2 |> compute)
+// ERROR: BL6002
+// ERROR-CONTAINS: `arr3` is rebound by a whole assignment

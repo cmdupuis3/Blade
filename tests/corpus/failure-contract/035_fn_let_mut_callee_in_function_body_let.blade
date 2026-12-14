@@ -1,0 +1,15 @@
+// TEST: a captured let mut callee in a function-body let, rebound by its argument
+// Lead leftover 1 for lane w (L10): the same as 032 inside a function-body let (C++ gave r = 101).
+// Decision 6, RULING.md R1 (e): a serial write is ordered against every read of its storage; LEAD.md L10: reading a
+// name that can be rebound is an evaluation, read where it is written.
+let mut g = lambda(x: Int64) -> x + 1
+function swap() -> Int64 = {
+    g = lambda(x: Int64) -> x + 100
+    0
+}
+function h(k: Int64) -> Int64 = {
+    let a = 1 + g(swap())
+    a + k
+}
+let r = h(0)
+// EXPECT: r = 2

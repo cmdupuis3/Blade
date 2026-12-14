@@ -1,0 +1,26 @@
+// TEST: Function Body Guard Body And Guarded Step
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: S2 thread 2, a scalar `guard` body and a `while`
+// guarded recursive step inside a function body; lead ruling L11; RULING R3
+// and R1 (a).
+// Neither the guard's body (c false) nor the step after the `while` guard
+// (k = 0) runs; the reads of `g` there are placed inside them.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 1 / v
+type Step = Idx<3>
+function f1(c: Bool) -> Int64 = guard(c, g(0))
+function f2(k: Int64) -> Int64 = {
+    let rec a: Array<Int64 like Step> =
+        match a with
+        | zero -> zero
+        | zero :: s -> zero :: 1
+        | prefix :: n while k > 0 -> prefix :: g(0)
+    reduce(a, (+))
+}
+let r1 = f1(false)
+let r2 = f2(0)
+// EXPECT: z = [0]
+// EXPECT: r1 = 0
+// EXPECT: r2 = 3

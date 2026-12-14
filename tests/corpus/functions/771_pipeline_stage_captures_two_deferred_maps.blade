@@ -1,10 +1,10 @@
 // TEST: A Pipeline Stage Capturing Two Deferred Maps
 // ============================================================================
-// Gap G242, round 4 wave 9 (lane C, C3): an APPLIED PIPELINE runs every stage
-// kernel, so a deferred map a stage kernel captures is forced before the
-// traversal, in stage order -- the capture prelude a canonical map's kernel
-// gets (G115). The C++ lane never forced it (the composition was not
-// descended): `delayed` reached the stage's lifted lambda undeclared, BL9002.
+// An applied pipeline whose first stage kernel reads two deferred maps,
+// `delayed` and `other`. A stage kernel reads each privately where a cell
+// executes the read (formalism 10.2): nothing is forced before the traversal;
+// ys = [113.0, 121.0] in every lane. (The C++ lane once left the maps
+// undeclared, BL9002.)
 // ============================================================================
 type A = Array<Float64 like Idx<2>>
 let mut backing: A = [2.0, 4.0]

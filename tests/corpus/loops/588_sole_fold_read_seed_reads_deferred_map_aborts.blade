@@ -2,10 +2,13 @@
 // ----------------------------------------------------------------------------
 // Gap G60 (b), a NESTED deferred dependency with competing failures: c's only
 // reader is a fold inside a kernel whose SEED reads another deferred map h,
-// and both producers fail (c at cell 2, h at cell 1). The llvm lane's fusion
-// certificate audits the kernel and seed with the deferred facts, so a seed
-// reading the unforced h is not certified and c is stored first: c's BL8013
-// (at c's declaration) is the first failure, in every lane.
+// and both producers fail (c at cell 2, h at cell 1), in the one statement
+// out. This test once pinned c's failure (at c's declaration), c being
+// stored first. Under the owner's L18 the kernel reads both maps privately
+// where it executes the reads, and the compiled lanes now report h's division (the
+// seed); which of the statement's failures is reported is not contract
+// (RULING R2), so the test pins what both share: BL8013, an integer division
+// by zero, in the statement out.
 // ----------------------------------------------------------------------------
 type X = Idx<3>
 let A: Array<Int64 like X> = [1, 1, 0]
@@ -17,4 +20,3 @@ let ws: Array<Int64 like W> = [1, 2]
 let out = ws <@> lambda(w) -> w * reduce(c, (+), h((0 : X))) |> compute
 // ABORT: BL8013
 // ABORT: integer division by zero
-// ABORT: .blade:12

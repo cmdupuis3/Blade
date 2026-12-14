@@ -1,8 +1,8 @@
-// TEST: An Earlier Private Operand A Later Operand Reads And Captures Is Forced Under Its Own Name (rejects)
-// BORROW (2026-11-23): now refused at the write (BL4005, formalism 10.2): an uncomputed value
-// over the written storage is still used after it. The text below is the schedule it witnessed (gap G243, G214).
-// Gap G243 / G214 (round 4 wave 9 lane d; Codex diff review): f reads e as its input AND captures
-// it (extents(e)); the capture forces e once under its own name (a snapshot, before the d write).
+// TEST: An Earlier Private Operand A Later Operand Reads And Captures, Then A Write (rejects)
+// Refused at the write (BL4005, formalism 10.2, the borrow): e is an uncomputed map over d, and w =
+// e(0) reads it after the write to d. The fold's operand f reads e as its input and its kernel reads
+// extents(e); the fold evaluates its operands privately and a kernel reads privately, neither of which
+// stores e nor ends its borrow.
 type I = Idx<3>
 let mut d: Array<Int64 like I> = [1, 2, 3]
 let e = method_for(d) <@> lambda(a) -> a + 1

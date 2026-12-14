@@ -1,0 +1,12 @@
+// TEST: a function-typed let mut argument AFTER the call that rebinds it
+// Lead leftover 1 for lane w (L10): written order reads the NEW g (C++ read the old one: r = 3).
+// Decision 6, RULING.md R1 (e): a serial write is ordered against every read of its storage; LEAD.md L10: reading a
+// name that can be rebound is an evaluation, read where it is written.
+let mut g = lambda(x: Int64) -> x + 1
+function swap() -> Int64 = {
+    g = lambda(x: Int64) -> x + 100
+    0
+}
+function ap(q: Int64, fn) -> Int64 = fn(1) + q
+let r = 1 + ap(swap(), g)
+// EXPECT: r = 102

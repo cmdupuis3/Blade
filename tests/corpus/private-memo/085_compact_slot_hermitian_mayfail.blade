@@ -1,0 +1,21 @@
+// TEST: private-memo 085 compact slot, Hermitian may-fail: a function reads conjugated cells through the slot
+// Lead ruling L25: the memo's slot holds a COMPACT pool, signs and conjugation as the stored array has them.
+// `out` maps the Hermitian gram H (HermitianIdx over the rows of A); its kernel divides (`4 / c`), so it may
+// fail and a cell read evaluates the whole map: the C++ lane fills one HermitianIdx slot at f's first call and
+// reads it in place, the mirrored read conjugated ((1, 0) is the conjugate of (0, 1)). The LLVM lane does not
+// handle complex arrays and falls back to the C++ lane. Same values with BLADE_PRIVATE_MEMO=0 and in the
+// interpreter.
+let A: Array<Complex128 like Idx<2>, Idx<3>> = [
+    [complex(1.0, 1.0), complex(2.0, 0.0), complex(0.0, 1.0)],
+    [complex(3.0, -1.0), complex(1.0, 2.0), complex(2.0, 0.0)]
+]
+let H = gram(A, A)
+let c: Int64 = 2
+let out = method_for(H) <@> lambda(v) -> v * v * Float64(4 / c)
+function f(i: Nat<Idx<2>>, j: Nat<Idx<2>>) -> Complex128 = out(i, j)
+let upper = f(0, 1)
+let lower = f(1, 0)
+let diag = f(1, 1)
+// EXPECT: upper = (24.0,32.0)
+// EXPECT: lower = (24.0,-32.0)
+// EXPECT: diag = (722.0,0.0)

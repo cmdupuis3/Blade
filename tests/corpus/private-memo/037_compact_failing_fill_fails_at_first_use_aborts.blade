@@ -1,0 +1,15 @@
+// TEST: private-memo 037 a failing compact fill fails at the first executed use (aborts)
+// Decision-6 round, wave 3, group (iii) (lane c), lead ruling L25: the C++ lane's private memo holds a COMPACT pool
+// (SymIdx / AntisymIdx / HermitianIdx, the storage `allocate` gives the map's own index types), and a `__bfr` read of a
+// TOTAL map evaluates the kernel at that cell without building the map. Same values with BLADE_PRIVATE_MEMO=0.
+// `gs` divides by zero at the cells whose operands sum to zero; `f(0)` reads nothing, `f(1)` fills the compact
+// slot and the fill fails there (single fault, BL8013 in `f`); `s9` never runs. Lanes: C++ and the interpreter abort BL8013.
+type J = Idx<6>
+let v = method_for(range<J>) <@> lambda(i) -> i - 2 |> compute
+let gs = method_for(v, v) <@> lambda(a: Int64, b: Int64) where comm(a, b) -> 600 / (a + b)
+let s0 = 1
+function f(k: Int64) -> Int64 = if k > 0 then gs(5, 5) + k else k
+let a = f(0)
+let b = f(1)
+let s9 = 2
+// ABORT: BL8013

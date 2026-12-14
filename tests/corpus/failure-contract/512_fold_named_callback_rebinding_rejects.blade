@@ -1,0 +1,20 @@
+// TEST: A Fold Site Is Refused When Any Function Passed For Its Callback Rebinds The Array (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, the reviewer's third pass on lane i2 (LEAD.md L10, L20; RULING R1 (a), (e)).
+// T2: the callback table joins every value passed for a parameter (context-insensitive): the fold site in
+// `rebind_then` may run `bad`, which rebinds `arr`, so the site is refused although one call passes `good`.
+// ----------------------------------------------------------------------------
+// REJECT-AT: lower
+// ERROR: BL6002
+// ERROR-CONTAINS: by a callable a fold runs while it traverses `arr`
+type I = Idx<3>
+let mut arr: Array<Int64 like I> = [1, 2, 3]
+function sw(q: Int64) -> Int64 = {
+    arr = [9, 9, 9]
+    q
+}
+function rebind_then(f: (Int64, Int64) -> Int64) -> Int64 = reduce(arr, lambda(p, q) -> f(p, q))
+function bad(p: Int64, q: Int64) -> Int64 = p + sw(q)
+function good(p: Int64, q: Int64) -> Int64 = p + q
+let r = rebind_then(good)
+let r2 = rebind_then(bad)

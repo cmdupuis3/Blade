@@ -56,6 +56,30 @@
 #endif
 
 // ---------------------------------------------------------------------------
+// BLADE_UNLIKELY(x) -- a branch condition the hot path does not take (the
+// private memo's slot flag: true once, at the first executed use, then never).
+// A hint only: the value is `x` on every compiler.
+#ifndef BLADE_UNLIKELY
+  #if defined(__GNUC__) || defined(__clang__)
+    #define BLADE_UNLIKELY(x) __builtin_expect(!!(x), 0)
+  #else
+    #define BLADE_UNLIKELY(x) (x)
+  #endif
+#endif
+
+// BLADE_COLD_LAMBDA -- written between a lambda's parameter list and its body:
+// the lambda runs at most once on a path the hot code does not take (the
+// private memo's fill), so it is kept out of line and its caller stays small
+// enough to inline. Empty where the attribute has no lambda spelling.
+#ifndef BLADE_COLD_LAMBDA
+  #if defined(__GNUC__) || defined(__clang__)
+    #define BLADE_COLD_LAMBDA __attribute__((noinline, cold))
+  #else
+    #define BLADE_COLD_LAMBDA
+  #endif
+#endif
+
+// ---------------------------------------------------------------------------
 // BLADE_IVDEP -- "this loop has no loop-carried dependence", emitted on the
 // line immediately before a `for` header and nowhere else (an OpenMP construct
 // rejects any intervening line between itself and its loop, so at most one of

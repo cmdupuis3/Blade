@@ -1,8 +1,8 @@
 // TEST: A Fold Evaluates A Range Operand In Operand Order (aborts)
-// Gap G209 (round 4 wave 10 lane d; the fold arm of the G207 operand order, the twin of loops/752):
-// the range at operand 1 divides by zero before the mask at operand 2 reaches its modulo by zero;
-// the interpreter evaluated the range extent at the nest entry, after the mask.
-// ABORT: integer division by zero
+// Gap G209 (round 4 wave 10 lane d; the fold arm of loops/752): the range at operand 1 divides by
+// zero and the mask at operand 2 takes a modulo by zero, BL8013 each, in one statement. Which is
+// reported is unspecified (decision 6, 2026-12-08, R2): the test pins the code, in every lane.
+// ABORT: BL8013
 type I = Idx<5>
 let d: Array<Int64 like I> = [1, 2, 3, 4, 5]
 let z: Int64 = 0

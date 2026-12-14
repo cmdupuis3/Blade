@@ -1,0 +1,17 @@
+// TEST: Function Body Traversal Then Taken Arm Read (aborts)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: the boundary twin of 252 (S2's c10); lead ruling
+// L11; RULING R1 (b).
+// The same statement with the arm TAKEN: the read placed in the arm forces
+// `forcing`, whose cell fails BL8014 (the fold cannot fail: one failure).
+// ----------------------------------------------------------------------------
+type A = Array<Float64 like Idx<1>>
+let mut backing: A = [-1.0]
+let forcing = method_for(backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
+let v: A = [1.0]
+function f(x: Float64) -> Int64 = {
+    let a = Int64(floor(reduce(v, (+)))) + (if x > 0.0 then forcing(0) else 1)
+    a
+}
+let r = f(2.0)
+// ABORT: float-to-integer conversion

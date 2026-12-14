@@ -1,0 +1,8 @@
+// TEST: a literal subscript of an empty anonymous array (aborts)
+// Lead wave 2b for lane w (lane c probe bnd2): C++ and LLVM printed a garbage cell.
+// RULING.md R1 (b) / R3: a statement that fails under the reference reading fails in every lane. A literal subscript into an
+// anonymous slot is proved only inside its static extent; any other literal is guarded at run time (BL8006).
+let a = Int64(0..0) |> compute
+let v = a(0)
+
+// ABORT: BL8006

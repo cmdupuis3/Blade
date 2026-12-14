@@ -1,0 +1,17 @@
+// TEST: Function Body Imported Map Whole Argument Untaken Arm
+// MODULE: Lib
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: S2 thread 2, G278 (2) and (5): a map IMPORTED from
+// another module passed WHOLE in an untaken arm of a function body; lead
+// rulings L11 and L22 (2); RULING R3.
+// It was refused (BL6002) while the array helper could not carry another
+// module's kernel into the arm; under L22 (2) the whole-array use off the
+// spine is placed in its arm (multifile/250 is the scalar-read twin). The arm
+// is untaken, so Lib.g (whose kernel divides by zero) is never evaluated:
+// every lane completes with r = -2, and Lib.g does not print.
+// ----------------------------------------------------------------------------
+module Lib
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 1 / v
+// EXPECT: Lib.z = [0]

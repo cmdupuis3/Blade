@@ -2,9 +2,9 @@
 // ============================================================================
 // Gap G255, round 4 wave 10 (lane C, C2): a module map that only function
 // bodies use is evaluated privately inside each body (formalism 10.2): a body
-// COPY (`q |> compute`) or a MASK over it evaluates its own map form there --
-// its kernel's captures forced first, as any map's. The C++ lane named the
-// module binder, which nothing declared (BL9002).
+// COPY (`q |> compute`) or a MASK over it evaluates its own map form there.
+// q's kernel reads `d` only through `extents(d)`, a static extent, so `d` is
+// not evaluated. The C++ lane named the module binder, which nothing declared (BL9002).
 // ============================================================================
 let x: Array<Int64 like Idx<3>> = [1, 2, 4]
 let d = method_for(x) <@> lambda(v) -> 10 / v

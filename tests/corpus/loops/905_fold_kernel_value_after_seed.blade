@@ -1,9 +1,10 @@
 // TEST: A Function-Valued Fold Kernel Is Evaluated After The Seed (aborts)
 // ============================================================================
 // Gap G260, round 4 wave 10 (lane C, C5; Codex diff review 03cfa2dd round 2): a
-// fold whose kernel is an expression producing a closure evaluates the
-// operand, the seed, then the kernel -- the seed's division fails first
-// (BL8013), not the factory's conversion (BL8014).
+// fold whose kernel is an expression producing a closure. The seed's division
+// (BL8013) and the factory's conversion (BL8014) both fail in one statement,
+// so which is reported is unspecified (decision 6, 2026-12-08, R2): the test
+// pins either code, in every lane.
 // ============================================================================
 type A = Array<Int64 like Idx<2>>
 function factory(z: Int64) -> ((Int64, Int64) -> Int64) = {
@@ -13,4 +14,4 @@ function factory(z: Int64) -> ((Int64, Int64) -> Int64) = {
 function total(y: A, z: Int64) -> Int64 = reduce(y, factory(z), 8 / z)
 let g: A = [1, 2]
 let r = total(g, 0)
-// ABORT: integer division by zero
+// ABORT: BL8013 || BL8014

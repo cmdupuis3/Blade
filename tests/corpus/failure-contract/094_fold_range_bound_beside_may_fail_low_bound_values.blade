@@ -1,0 +1,11 @@
+// TEST: A Fold Range Bound Reading A Deferred Map Beside A Low Bound That May Fail
+// Survey S4 entry "Refusals that are (i) only" (G209, lifted by lane c); RULING R2, R1 (a): p is forced for the
+// high bound ahead of the low bound 100 / z; on this completing run every lane folds 2..4. (It was refused,
+// BL7004; functions/1065 is the failing twin.)
+type I = Idx<2>
+let xs: Array<Int64 like I> = [10, 4]
+let z = 50
+let p = method_for(xs) <@> lambda(x) -> 200 % (x - 3)
+let result = reduce(method_for((100 / z)..p(0)) <@> lambda(k) -> k, (+), 0)
+// EXPECT: p = [4, 0]
+// EXPECT: result = 5

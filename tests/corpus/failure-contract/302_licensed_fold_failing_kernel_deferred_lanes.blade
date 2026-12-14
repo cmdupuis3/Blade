@@ -1,0 +1,15 @@
+// TEST: Comm-licensed fold of a deferred map whose kernel may fail keeps the serial chain (K lanes)
+// ----------------------------------------------------------------------------
+// Decision 6, lead ruling L3, survey S4's G51 (b), RULING R3. A fold over an UNCOMPUTED map
+// (genReduceComputeSingleLeaf's one-level nest): the default build used to take the K-lane
+// form (genReduceLanesKLane), whose lane 1 starts at the map's cell 1 (-9.5e18) and casts
+// -9.5e18 + 0 -- BL8014 in the C++ lane only. Now the lane arms need the fold kernel and seed
+// proved unable to fail; the serial chain runs and every lane gives -5e+17. `blade plan`:
+// `[fold-form] s: declined -- serial (the fold kernel may fail (...))`.
+// ----------------------------------------------------------------------------
+type I = Idx<4000>
+let big: Float64 = 9.0e18
+let neg: Float64 = -9.5e18
+let nil: Float64 = 0.0
+let s = reduce(method_for(range<I>) <@> lambda(i) -> (if i == 0 then big else (if i == 1 then neg else nil)), lambda(p: Float64, q: Float64) where comm(p, q) -> Float64(Int64(floor(p + q))), 0.0)
+// EXPECT: s = -5e+17

@@ -428,7 +428,10 @@ let rec private isProvenIndex (tag: string option) (e: TypedExpr) : bool =
 let rec private provenForAnonSlot (slotExt: int64 option) (a: TypedExpr) : bool =
     boundsProve slotExt a ||
     match a.Kind with
-    | TExprLit (Blade.Ast.LitInt _) -> true
+    // a literal is proved inside a static extent only (anonLiteralInExtent's
+    // rule); with no static extent the literal arms check it at run time
+    | TExprLit (Blade.Ast.LitInt v) ->
+        (match slotExt with Some n -> v >= 0L && v < n | None -> true)
     | TExprBlock ([], Some f) -> provenForAnonSlot slotExt f
     // A halo window read at a LITERAL offset in the reach, `w(1)`, by a window
     // PARAMETER whose own demand -- [0, M + Shrink), recorded per parameter
@@ -714,6 +717,19 @@ let private posToKey (keys: int64 list) (p: TypedExpr) : TypedExpr =
 /// never a compiler buffer (Codex diff review of G192 (1)).
 let private isAnonSlotTag (ix: IRIndexType) =
     ix.Tag.IsNone || ix.Tag = Some "__anon"
+
+/// A literal subscript `a` PROVED in slot `ix`: its extent, as folded at zonk
+/// time, is a static integer n and 0 <= a < n (the decision-6 round's ruling
+/// for an anonymous slot; a negated literal is never proved).
+let private anonLiteralInExtent (ix: IRIndexType) (a: TypedExpr) : bool =
+    match a.Kind, Blade.IRPrint.tryEvalIntIR ix.Extent with
+    | TExprLit (Blade.Ast.LitInt v), Some n -> v >= 0L && v < n
+    | _ -> false
+
+/// The guard text of a literal outside an anonymous slot of static extent n.
+let private anonLiteralOutside (n: int64) : string =
+    if n <= 0L then "a literal position into an empty array"
+    else $"a literal position outside the array (0 .. {n - 1L})"
 
 /// The slot each (zonked, product-folded) subscript addresses, aligned with
 /// the subscripts -- TypeCheckSupport.subscriptSlotPairs' rule: a COMPOUND /
@@ -1012,6 +1028,24 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
                 let n = (Blade.IRPrint.tryEvalIntIR ix.Extent).Value
                 let ext = mkAt a (TExprLit (Blade.Ast.LitInt n)) intTy
                 guardIndex a ext $"a position outside the range (0 .. {n - 1L})"
+            // A LITERAL position into an ANONYMOUS plain slot with a STATIC
+            // extent (`Int64(0..n) |> compute`, an anonymous map axis). The type
+            // checker's literal rule stands down on a `__`-tagged slot (its
+            // extent may still fold, TypeCheckSupport.subscriptStaticExtent), and
+            // the anonymous-slot arm below takes no literal, so `a(5)` of a
+            // two-cell array was read -- or written -- out of bounds, silently,
+            // in both compiled lanes, where the interpreter fails BL8006. It is
+            // PROVED only inside the folded extent (no guard: an in-range
+            // literal emits as before); any other literal (past the end, of an
+            // empty slot, negative) gets the run-time guard a computed position
+            // gets (the decision-6 round's ruling: not a compile-time refusal).
+            | IxKPlain, SymNone when ix.Rank <= 1
+                                     && isLiteralIndex a
+                                     && isAnonSlotTag ix
+                                     && (Blade.IRPrint.tryEvalIntIR ix.Extent).IsSome
+                                     && not (anonLiteralInExtent ix a) ->
+                let n = (Blade.IRPrint.tryEvalIntIR ix.Extent).Value
+                guardIndex a (mkAt a (TExprLit (Blade.Ast.LitInt n)) intTy) (anonLiteralOutside n)
             | IxKPlain, SymNone when ix.Rank <= 1
                                      && isLiteralIndex a
                                      && (match ix.Tag with Some t -> not (t.StartsWith "__") || t = "__anon" | None -> true)
@@ -1129,7 +1163,10 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
             | Some ix when ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1
                            && isPositionType a.Type
                            && not a.Kind.IsTExprWildcard && not a.Kind.IsTExprTuple
-                           && (not (isLiteralIndex a) || (Blade.IRPrint.tryEvalIntIR ix.Extent).IsNone)
+                           && (not (isLiteralIndex a) || (Blade.IRPrint.tryEvalIntIR ix.Extent).IsNone
+                               // a literal outside an anonymous slot's static
+                               // extent: guarded, like a computed position
+                               || (isAnonSlotTag ix && not (anonLiteralInExtent ix a)))
                            && not (mentionsReservedName a) ->
                 let userTag = ix.Tag |> Option.filter (fun t -> not (t.StartsWith "__"))
                 let proven =

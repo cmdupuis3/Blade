@@ -1,0 +1,25 @@
+// TEST: A Total Map Over A Destructured Tuple Member Is Read In Untaken Arms And Runs
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer finding F1 (fourth pass, lane f): the operand is a destructured tuple member.
+// The map is TOTAL: its operand is an array evaluated at its own statement,
+// so reading its cells cannot fail, and the uses in the arms of a function, a
+// lambda and a kernel are left to the statement pre-pass. Only a STREAMED
+// provider read (OptimizeStorage.mayBeStreamed) makes such a map may-fail;
+// the previous build (af92818c) asked for a storedArrayProof, which this
+// provenance is outside of, and refused the program (BL6002). Master runs it.
+// ----------------------------------------------------------------------------
+type I = Idx<3>
+type J = Idx<2>
+let a1: Array<Int64 like J, I> = [[1, 2, 4], [8, 16, 32]]
+let a2: Array<Int64 like J, I> = [[3, 3, 3], [5, 5, 5]]
+let c: Int64 = 1
+let (xs2, kk) = (a1, 1)
+let g2 = method_for(xs2) <@> lambda(v) -> v * 10
+function f(i: Nat<J>, q: Int64) -> Int64 = if q > 0 then reduce(g2(i), (+)) else q
+let hl = lambda(i: Nat<J>, q: Int64) -> if q > 0 then reduce(g2(i), (+)) + g2(i, 0) else q
+let r = f(1, 1) + f(0, 0)
+let r2 = hl(0, 1) + hl(1, 0)
+let rk = method_for(range<J>) <@> lambda(j) -> (if Int64(j) > 0 then reduce(g2(j), (+)) else 0) |> compute
+// EXPECT: r = 560
+// EXPECT: r2 = 80
+// EXPECT: rk = [0, 560]

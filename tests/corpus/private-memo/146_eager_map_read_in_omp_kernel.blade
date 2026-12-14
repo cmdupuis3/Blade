@@ -1,0 +1,10 @@
+// TEST: private-memo 146 (LLVM emission): an eager map read inside an omp kernel
+// Decision-6 round, lead ruling L30 (lane v, the LLVM lane's eager fill): w's fill is proved total, so its plan is eager: the
+// LLVM lane fills the slot at w's binding and the omp kernel (emitted serially in this lane) reads the stored
+// cells with no flag test. Values equal with BLADE_PRIVATE_MEMO=0; w never prints.
+type I = Idx<5>
+let x: Array<Float64 like I> = [1.0, 2.0, 4.0, 8.0, 16.0]
+let w = method_for(x) <@> lambda(v) -> v * 0.5 + 1.0
+function par() -> Array<Float64 like I> = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> reduce(method_for(range<I>) <@> lambda(j) -> w(i) * w(j), (+))
+let s = reduce(par(), (+))
+// EXPECT: s = 420.25

@@ -1,0 +1,19 @@
+// TEST: Two failing operands of one operator report either failure (aborts)
+// ----------------------------------------------------------------------------
+// Decision 6 (2026-12-08), the formalism's example. In `let r = a(k) + n / z`
+// with k outside a's index space and z = 0, both operands fail: the read
+// (BL8006) and the division (BL8013) are each the first failure of some
+// admissible evaluation of the statement. Which one is reported -- code,
+// message, location -- is unspecified (R2); THAT the statement fails, in every
+// lane and build, and that no later statement runs, is contract (R1 (b)). The
+// pin accepts either code (`// ABORT: A || B`), and the differentials judge
+// each lane against the pin, not against each other (lead ruling L5).
+// ----------------------------------------------------------------------------
+type Row = Idx<3>
+let a: Array<Int64 like Row> = [10, 20, 30]
+let k: Int64 = 7
+let n: Int64 = 5
+let z: Int64 = 0
+let r = a(k) + n / z
+// ABORT: BL8006 || BL8013
+// WARN: BL4003

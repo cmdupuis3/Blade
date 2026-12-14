@@ -1,0 +1,14 @@
+// TEST: A Reynolds-wrapped fold map kernel reads a deferred map, then a write under the borrow (rejects)
+// Refused at the write (BL4005, formalism 10.2, the borrow): d is an
+// uncomputed map over x, and w = d(0) reads it after the write to x. The
+// fold's map kernel is a reynolds(..) wrapper that reads d only through
+// extents; a kernel reads privately where a cell executes the read, which
+// neither stores d nor ends its borrow. (Gap G199 once read a snapshot
+// here.)
+type I = Idx<3>
+let mut x: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let d = method_for(x) <@> lambda(v) -> v * 2.0
+let s = reduce(method_for(zip(x, x)) <@> reynolds(lambda(a, b) -> a + b + Float64(extents(d))), (+), 0.0)
+x(0) = 10.0
+let w = d(0)
+// ERROR: BL4005 @ 11:1

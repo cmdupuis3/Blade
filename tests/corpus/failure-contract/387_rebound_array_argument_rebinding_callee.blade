@@ -1,0 +1,32 @@
+// TEST: rebound_array_argument_rebinding_callee
+// Review R3 (decision-6 round, lane i), RULING R1 (e): an array name a WHOLE assignment reaches is read where it is
+// written; no lane-safe `let` holds one (a let of an array name is a copy in the LLVM lane), so a writing operand
+// is not moved ahead of it.
+// aq must read the OLD aa ([7]). Before: r = 8000 (C++, interpreter; the LLVM lane declines the rebinding).
+type One = Idx<1>
+type Three = Idx<3>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+function bumpa(c: mut Array<Int64 like One>) -> Array<Int64 like One> = {
+    c(0) = c(0) + 1
+    let r: Array<Int64 like One> = [c(0)]
+    r
+}
+function bump3(c: mut Array<Int64 like One>) -> Array<Int64 like Three> = {
+    c(0) = c(0) + 1
+    let r: Array<Int64 like Three> = [c(0), c(0), c(0)]
+    r
+}
+function hh(k: Int64, j: Int64) -> Int64 = k * 100 + j
+let mut aa: Array<Int64 like One> = [7]
+function swapa() -> Int64 = {
+    aa = [8]
+    0
+}
+function aq(x: Array<Int64 like One>, k: Int64, q: Array<Int64 like One>) -> Int64 = x(0) * 1000 + k * 100 + q(0)
+let r = aq(aa, swapa(), method_for(cnt) <@> lambda(v) -> v * 2 |> compute)
+// EXPECT: aa = [8]
+// EXPECT: r = 7000

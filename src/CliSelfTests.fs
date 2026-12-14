@@ -926,21 +926,27 @@ let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: (string | 
               OutHas "declined -- the LLVM lane has no thread runtime (no row-owned pull form)"
               OutHas "C++ lane: declined -- row-owned pull scatter not taken: disabled by BLADE_ORBIT_PULL=0"
               OutLacks "fold form: one accumulator chain with `reassoc nsz` (LLVM lane; the vectorizer picks the lanes); C++ lane fold form: row-owned pull" ] }
-      // THE LLVM SCATTER RECORD IS THE EMITTER'S OWN: an unforced map
-      // over a stored pool (C++: a deferred computation; LLVM: a
-      // producer it would have to execute) is declined by each lane
-      // in its own words, never translated into a taken scatter; a
-      // Float32 strict walk the C++ lane scatters is not claimed for
-      // a lane that cannot emit it.
+      // THE LLVM SCATTER RECORD IS THE EMITTER'S OWN: a scatter is
+      // never claimed for a walk the lane does not take, and a Float32
+      // strict walk the C++ lane scatters is not claimed for a lane that
+      // cannot emit it.
       //
-      // Round 4 wave 7 (lane B, G199): the kernel CAPTURES the
-      // deferred h, and a kernel capture of a deferred module map is
-      // forced (stored) before the fold in the LLVM lane too, as the
-      // C++ lane forces it (collectDeferredKernelCaptures): the walk
-      // then reads a stored pool and BOTH lanes take the scatter (it
-      // used to stay a producer in this lane only, which declined)
+      // A walk over a DEFERRED compact source: the kernel reads h(i, j)
+      // of the deferred map h over the stored pool g. A kernel reads a
+      // deferred value privately where a cell executes the read
+      // (formalism 10.2): nothing is forced before the fold, so there is
+      // no stored pool to scatter over, and both lanes record the scatter
+      // as declined ("the compact array is a deferred computation"). The
+      // read sits in a kernel that runs once per cell, so evaluating h's
+      // kernel at each read would repeat it: the one-cell read is declined
+      // on that cost condition, and h, which is total, is computed once
+      // into its private memo slot, filled at its binding (fill mode
+      // eager, L30), which every read then reads as a stored array. The
+      // scatter over such a source is not recovered in this round (the
+      // owner's decision, ledger G373); s is the same value, bit for bit,
+      // in both lanes and as it was when the scatter was taken.
       { cliCase with
-          Name = "cli: `plan` under BLADE_LLVM=1 scatters a captured deferred source once it is forced, as the C++ lane does"
+          Name = "cli: `plan` under BLADE_LLVM=1 reads a deferred compact source from its private memo slot and records the scatter declined, as the C++ lane does"
           Files =
             [ ("scatter_unforced.blade",
               "type Var = Idx<5>\ntype Obs = Idx<3>\n"
@@ -954,8 +960,238 @@ let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: (string | 
           Expect =
             [ ExitIs 0
               OutHas "lane: LLVM"
-              OutHas "applied [fold form: ordered orbit scatter (rank 2, extent 5"
+              OutHas "[private-memo v1] h @ 6:1: applied [one slot (fill mode eager), filled at the map's binding and kept"
+              OutHas "[one-cell-read v1] h @ 6:1: declined -- "
+              OutHas "so the kernel would be evaluated per read; the map's cells are computed once instead"
+              OutHas "declined -- ordered orbit scatter not taken: the compact array is a deferred computation (no pool to walk)"
+              OutLacks "applied [fold form: ordered orbit scatter"
               OutLacks "the compact array is an unforced computation, not a stored pool (LLVM lane" ] }
+      { cliCase with
+          Name = "cli: `plan` (C++ lane) reads a deferred compact source from its private memo slot and records the scatter declined"
+          Args = [ "plan"; "scatter_unforced.blade" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_FP_REPRO", "1") ]
+          Expect =
+            [ ExitIs 0
+              OutHas "[private-memo v1] h @ 6:1: applied [one slot (fill mode eager), filled at the map's binding and kept"
+              OutHas "[one-cell-read v1] h @ 6:1: declined -- "
+              OutHas "so the kernel would be evaluated per read; the map's cells are computed once instead"
+              OutHas "declined -- ordered orbit scatter not taken: the compact array is a deferred computation (no pool to walk)"
+              OutLacks "applied [fold form: ordered orbit scatter" ] }
+      // THE PRIVATE MEMO'S STORAGE GATE over the two programs the older aliasing
+      // defect makes lane-dependent (ledger G364: an array a callable returns can
+      // BE existing storage, and `|> compute` of a call result does not copy it).
+      // `whole` returns `arr` itself, and `pass` its parameter, so a write through
+      // the result lands in the storage a deferred map reads; the planner declines
+      // every memo of such a program (lead ruling L26; the plan's record is pinned
+      // in tests/PrivateMemoTests.fs), and these cases pin that the memo changes
+      // no value: memo on = memo off, in the C++ lane and in the LLVM lane. They
+      // live here rather than in tests/corpus/private-memo because the borrow
+      // oracle's other reading (the map stored at its binding) shows the G364
+      // aliasing there (b = 10 against 1000), a defect of its own and not of the
+      // memo; the corpus keeps gate witnesses whose write reaches no alias.
+      { cliCase with
+          Name = "cli: `run` (C++ lane, memo on) a write through a returned module array (G364): the storage gate holds the memo off"
+          Files =
+            [ ("gate_whole.blade",
+              "type I = Idx<4>\n"
+              + "let arr: Array<Int64 like I> = [1, 2, 3, 4]\n"
+              + "let g = method_for(arr) <@> lambda(v) -> v * 10\n"
+              + "function whole() -> Array<Int64 like I> = arr\n"
+              + "function rd(i: Nat<I>) -> Int64 = g(i)\n"
+              + "let a = rd(0)\n"
+              + "let mut w = whole() |> compute\n"
+              + "w(0) = 100\n"
+              + "let b = rd(0)\n"
+              + "let c = arr(0)\n")
+              ("gate_pass.blade",
+              "type I = Idx<4>\n"
+              + "let mut arr: Array<Int64 like I> = [1, 2, 3, 4]\n"
+              + "function pass(x: Array<Int64 like I>) -> Array<Int64 like I> = x\n"
+              + "let u = pass(arr) |> compute\n"
+              + "let g = method_for(u) <@> lambda(v) -> v * 10\n"
+              + "function rd(i: Nat<I>) -> Int64 = g(i)\n"
+              + "let a = rd(0)\n"
+              + "arr(0) = 100\n"
+              + "let b = rd(0)\n") ]
+          Args = [ "run"; "gate_whole.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", null) ]
+          Expect = [ ExitIs 0; OutHas "a = 10"; OutHas "b = 1000"; OutHas "c = 100" ] }
+      { cliCase with
+          Name = "cli: `run` (C++ lane, memo off) a write through a returned module array (G364): the same values"
+          Args = [ "run"; "gate_whole.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", "0") ]
+          Expect = [ ExitIs 0; OutHas "a = 10"; OutHas "b = 1000"; OutHas "c = 100" ] }
+      { cliCase with
+          Name = "cli: `run` (LLVM lane, memo on) a write through a returned module array (G364): the storage gate holds the memo off"
+          Args = [ "run"; "gate_whole.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", null) ]
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 10"; OutHas "b = 1000"; OutHas "c = 100" ] }
+      { cliCase with
+          Name = "cli: `run` (LLVM lane, memo off) a write through a returned module array (G364): the same values"
+          Args = [ "run"; "gate_whole.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", "0") ]
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 10"; OutHas "b = 1000"; OutHas "c = 100" ] }
+      { cliCase with
+          Name = "cli: `run` (C++ lane, memo on) a map over a passed-through alias, then a write (G364): the storage gate holds the memo off"
+          Args = [ "run"; "gate_pass.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", null) ]
+          Expect = [ ExitIs 0; OutHas "a = 10"; OutHas "b = 1000" ] }
+      { cliCase with
+          Name = "cli: `run` (C++ lane, memo off) a map over a passed-through alias, then a write (G364): the same values"
+          Args = [ "run"; "gate_pass.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", "0") ]
+          Expect = [ ExitIs 0; OutHas "a = 10"; OutHas "b = 1000" ] }
+      { cliCase with
+          Name = "cli: `run` (LLVM lane, memo on) a map over a passed-through alias, then a write (G364): the storage gate holds the memo off"
+          Args = [ "run"; "gate_pass.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", null) ]
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 10"; OutHas "b = 1000" ] }
+      { cliCase with
+          Name = "cli: `run` (LLVM lane, memo off) a map over a passed-through alias, then a write (G364): the same values"
+          Args = [ "run"; "gate_pass.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", "0") ]
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 10"; OutHas "b = 1000" ] }
+      // REVIEW F1, the gate's second half: `(if ..) |> compute` and a block under
+      // compute hand out `x` ITSELF at run time (G364: compute of anything but a
+      // bare name does not copy), so `w(0) = 7` writes what the deferred map `g`
+      // reads while `rd` still uses it. The borrow judgment took the compute as
+      // detached without proof; it now publishes the site and the storage gate
+      // declines the memo (the plan's record is pinned in tests/PrivateMemoTests.fs).
+      // These pin memo on = memo off in both compiled lanes (the interpreter
+      // agrees: b = 121 and 81.0); not corpus files, for the reason above.
+      { cliCase with
+          Name = "cli: `run` (C++ lane, memo on) an if-selected compute aliasing a may-fail map's input (review F1): the storage gate holds the memo off"
+          Files =
+            [ ("f1_if_mayfail.blade",
+              "type I = Idx<3>\n"
+              + "let mut x: Array<Int64 like I> = [1, 2, 3]\n"
+              + "let ys: Array<Int64 like I> = [10, 20, 30]\n"
+              + "let c: Int64 = 1\n"
+              + "let g = method_for(x) <@> lambda(v) -> 840 / v\n"
+              + "function rd(q: Int64) -> Int64 = q + g(0)\n"
+              + "let a = rd(1)\n"
+              + "let mut w = (if c > 0 then x else ys) |> compute\n"
+              + "w(0) = 7\n"
+              + "let b = rd(1)\n"
+              + "let x0 = x(0)\n")
+              ("f1_block_mayfail.blade",
+              "type I = Idx<3>\n"
+              + "let mut x: Array<Int64 like I> = [1, 2, 3]\n"
+              + "let g = method_for(x) <@> lambda(v) -> 840 / v\n"
+              + "function rd(q: Int64) -> Int64 = q + g(0)\n"
+              + "let a = rd(1)\n"
+              + "let mut w = { let t = 1\n    x } |> compute\n"
+              + "w(0) = 7\n"
+              + "let b = rd(1)\n"
+              + "let x0 = x(0)\n")
+              ("f1_if_total.blade",
+              "type I = Idx<3>\n"
+              + "type J = Idx<2>\n"
+              + "let mut x: Array<Float64 like I> = [1.0, 2.0, 3.0]\n"
+              + "let ys: Array<Float64 like I> = [10.0, 20.0, 30.0]\n"
+              + "let mut x2: Array<Float64 like J, I> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]\n"
+              + "let c: Int64 = 1\n"
+              + "let g = method_for(x) <@> lambda(v) -> v * 10.0\n"
+              + "let g2 = method_for(x2) <@> lambda(v) -> v * 10.0\n"
+              + "function rd(q: Float64) -> Float64 = q + g(0) + g2(0, 0)\n"
+              + "let a = rd(1.0)\n"
+              + "let mut w = (if c > 0 then x else ys) |> compute\n"
+              + "w(0) = 7.0\n"
+              + "let b = rd(1.0)\n"
+              + "let x0 = x(0) + x2(0, 0)\n")
+              ("f1_block_total.blade",
+              "type I = Idx<3>\n"
+              + "type J = Idx<2>\n"
+              + "let mut x: Array<Float64 like I> = [1.0, 2.0, 3.0]\n"
+              + "let ys: Array<Float64 like I> = [10.0, 20.0, 30.0]\n"
+              + "let mut x2: Array<Float64 like J, I> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]\n"
+              + "let c: Int64 = 1\n"
+              + "let g = method_for(x) <@> lambda(v) -> v * 10.0\n"
+              + "let g2 = method_for(x2) <@> lambda(v) -> v * 10.0\n"
+              + "function rd(q: Float64) -> Float64 = q + g(0) + g2(0, 0)\n"
+              + "let a = rd(1.0)\n"
+              + "let mut w = { let t = 1\n    x } |> compute\n"
+              + "w(0) = 7.0\n"
+              + "let b = rd(1.0)\n"
+              + "let x0 = x(0) + x2(0, 0)\n") ]
+          Args = [ "run"; "f1_if_mayfail.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", null) ]
+          Expect = [ ExitIs 0; OutHas "a = 841"; OutHas "b = 121"; OutHas "x0 = 7" ] }
+      { cliCase with
+          Name = "cli: `run` (C++ lane, memo off) an if-selected compute aliasing a may-fail map's input (review F1): the same values"
+          Args = [ "run"; "f1_if_mayfail.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", "0") ]
+          Expect = [ ExitIs 0; OutHas "a = 841"; OutHas "b = 121"; OutHas "x0 = 7" ] }
+      { cliCase with
+          Name = "cli: `run` (LLVM lane, memo on) an if-selected compute aliasing a may-fail map's input (review F1): the storage gate holds the memo off"
+          Args = [ "run"; "f1_if_mayfail.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", null) ]
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 841"; OutHas "b = 121"; OutHas "x0 = 7" ] }
+      { cliCase with
+          Name = "cli: `run` (LLVM lane, memo off) an if-selected compute aliasing a may-fail map's input (review F1): the same values"
+          Args = [ "run"; "f1_if_mayfail.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", "0") ]
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 841"; OutHas "b = 121"; OutHas "x0 = 7" ] }
+      { cliCase with
+          Name = "cli: `run` (C++ lane, memo on) a block compute aliasing a may-fail map's input (review F1): the storage gate holds the memo off"
+          Args = [ "run"; "f1_block_mayfail.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", null) ]
+          Expect = [ ExitIs 0; OutHas "a = 841"; OutHas "b = 121"; OutHas "x0 = 7" ] }
+      { cliCase with
+          Name = "cli: `run` (C++ lane, memo off) a block compute aliasing a may-fail map's input (review F1): the same values"
+          Args = [ "run"; "f1_block_mayfail.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", "0") ]
+          Expect = [ ExitIs 0; OutHas "a = 841"; OutHas "b = 121"; OutHas "x0 = 7" ] }
+      { cliCase with
+          Name = "cli: `run` (LLVM lane, memo on) a block compute aliasing a may-fail map's input (review F1): the storage gate holds the memo off"
+          Args = [ "run"; "f1_block_mayfail.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", null) ]
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 841"; OutHas "b = 121"; OutHas "x0 = 7" ] }
+      { cliCase with
+          Name = "cli: `run` (LLVM lane, memo off) a block compute aliasing a may-fail map's input (review F1): the same values"
+          Args = [ "run"; "f1_block_mayfail.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", "0") ]
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 841"; OutHas "b = 121"; OutHas "x0 = 7" ] }
+      { cliCase with
+          Name = "cli: `run` (C++ lane, memo on) an if-selected compute aliasing a total map's input (review F1): the storage gate holds the memo off"
+          Args = [ "run"; "f1_if_total.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", null) ]
+          Expect = [ ExitIs 0; OutHas "a = 21.0"; OutHas "b = 81.0"; OutHas "x0 = 8.0" ] }
+      { cliCase with
+          Name = "cli: `run` (C++ lane, memo off) an if-selected compute aliasing a total map's input (review F1): the same values"
+          Args = [ "run"; "f1_if_total.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", "0") ]
+          Expect = [ ExitIs 0; OutHas "a = 21.0"; OutHas "b = 81.0"; OutHas "x0 = 8.0" ] }
+      { cliCase with
+          Name = "cli: `run` (LLVM lane, memo on) an if-selected compute aliasing a total map's input (review F1): the storage gate holds the memo off"
+          Args = [ "run"; "f1_if_total.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", null) ]
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 21.0"; OutHas "b = 81.0"; OutHas "x0 = 8.0" ] }
+      { cliCase with
+          Name = "cli: `run` (LLVM lane, memo off) an if-selected compute aliasing a total map's input (review F1): the same values"
+          Args = [ "run"; "f1_if_total.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", "0") ]
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 21.0"; OutHas "b = 81.0"; OutHas "x0 = 8.0" ] }
+      { cliCase with
+          Name = "cli: `run` (C++ lane, memo on) a block compute aliasing a total map's input (review F1): the storage gate holds the memo off"
+          Args = [ "run"; "f1_block_total.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", null) ]
+          Expect = [ ExitIs 0; OutHas "a = 21.0"; OutHas "b = 81.0"; OutHas "x0 = 8.0" ] }
+      { cliCase with
+          Name = "cli: `run` (C++ lane, memo off) a block compute aliasing a total map's input (review F1): the same values"
+          Args = [ "run"; "f1_block_total.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", "0") ]
+          Expect = [ ExitIs 0; OutHas "a = 21.0"; OutHas "b = 81.0"; OutHas "x0 = 8.0" ] }
+      { cliCase with
+          Name = "cli: `run` (LLVM lane, memo on) a block compute aliasing a total map's input (review F1): the storage gate holds the memo off"
+          Args = [ "run"; "f1_block_total.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", null) ]
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 21.0"; OutHas "b = 81.0"; OutHas "x0 = 8.0" ] }
+      { cliCase with
+          Name = "cli: `run` (LLVM lane, memo off) a block compute aliasing a total map's input (review F1): the same values"
+          Args = [ "run"; "f1_block_total.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", "0") ]
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 21.0"; OutHas "b = 81.0"; OutHas "x0 = 8.0" ] }
       { cliCase with
           Name = "cli: `plan` (C++ lane) scatters a Float32 strict walk"
           Files =
@@ -2222,11 +2458,21 @@ let private groupAggGuardLocation (ctx: CliSmokeContext) (dir: string) (row: Gua
                 // ANOTHER flow (a Task, as the interpreter differential
                 // runs it): the table it locates guards from is the one
                 // the program carries (IRProgram.DeclSpans), never an
-                // ambient one (the second Codex look of W4-3, NEW 3)
+                // ambient one (the second Codex look of W4-3, NEW 3). The
+                // optimizer's plan tables ARE ambient (one object per
+                // lowering, K8): the program's own are read here, before
+                // the decoy replaces them, and installed in the Task
+                // (Runner.withLoweredPlans; decision 6, lead ruling L24)
+                let plans = Blade.OptimizePlans.plans ()
                 Blade.Lowering.lower "function decoy(i: Int64) -> Int64 = i + 1\nlet zz = decoy(1)\n" |> ignore
                 let res =
                     System.Threading.Tasks.Task.Run(fun () ->
-                        Blade.Interp.Run.runProgram ir prog Blade.Interp.Value.defaultLimits).Result
+                        let r =
+                            Blade.Tests.Runner.withLoweredPlans plans (fun () ->
+                                Blade.Interp.Run.runProgram ir prog Blade.Interp.Value.defaultLimits)
+                        // a plan table the interpreter ignored is a transport defect of this harness (L27)
+                        Blade.Tests.Runner.requirePlanTransport r
+                        r).Result
                 ("interpreter", res.ExitCode <> 0, failureLines res.Stderr |> List.map normLoc)
         finally
             for (k, prior) in guards do Environment.SetEnvironmentVariable(k, prior)
@@ -6585,8 +6831,11 @@ let internal runCorpusWiringTestsWith (resolveTest: string list -> TestInvocatio
         [ for (where, src) in sources do
             let errorCodes = Blade.Tests.Expect.parseDiagPins src |> fst |> List.map _.PinCode
             let warnCodes = Blade.Tests.Expect.parseWarnPins src |> fst
+            // every ALTERNATIVE of an `// ABORT: A || B` pin names a code
+            // the registry must know, not only the first
             let abortCodes =
                 Blade.Tests.Expect.parseAbortExpectations src
+                |> List.collect Blade.Tests.Expect.abortPinAlternatives
                 |> List.collect (fun s -> [ for m in codeRe.Matches s -> m.Value ])
             for c in List.distinct (errorCodes @ warnCodes @ abortCodes) do
                 if codeRe.IsMatch c && not (Blade.Diagnostics.Codes.isRegistered c) then
@@ -6632,6 +6881,32 @@ let internal runCorpusWiringTestsWith (resolveTest: string list -> TestInvocatio
     record "a nested Bool pin with a non-Bool leaf or an empty row is malformed, not dropped"
         ((Blade.Tests.Expect.parseMalformedExpectLines badNested).Length = 2
          && (Blade.Tests.Expect.parseExpectedValues badNested).IsEmpty) ""
+    // The `// ABORT:` alternation (decision 6, 2026-12-08): `A || B` holds
+    // when the output contains A or B; a plain pin is judged as before; the
+    // pins of a test are a conjunction.
+    let abortSrc = "// ABORT: BL8006 || BL8013\n// ABORT: .blade:4"
+    let abortPins = Blade.Tests.Expect.parseAbortExpectations abortSrc
+    let holds out = Blade.Tests.Expect.abortPinsHold out abortPins
+    let outA = "error[BL8006]: index 7 outside Row\n  --> p.blade:4\n"
+    let outB = "error[BL8013]: integer division by zero\n  --> p.blade:4\n"
+    let outNeither = "error[BL8014]: float-to-int cast of a non-finite value\n  --> p.blade:4\n"
+    record "an ABORT alternation parses to one pin of two alternatives"
+        (abortPins = [ "BL8006 || BL8013"; ".blade:4" ]
+         && Blade.Tests.Expect.abortPinAlternatives "BL8006 || BL8013" = [ "BL8006"; "BL8013" ]
+         && Blade.Tests.Expect.hasAbortAlternation abortPins
+         && not (Blade.Tests.Expect.hasAbortAlternation [ "BL8006"; ".blade:4" ])) ""
+    record "an ABORT alternation holds on either alternative"
+        (holds outA && holds outB) ""
+    record "an ABORT alternation fails on neither alternative, and every other pin still must hold"
+        (not (holds outNeither)
+         && not (holds "error[BL8006]: index 7 outside Row\n  --> p.blade:9\n")) ""
+    record "a plain ABORT pin behaves as before (the output contains it)"
+        (Blade.Tests.Expect.abortPinHolds outA "outside Row"
+         && not (Blade.Tests.Expect.abortPinHolds outB "outside Row")
+         && Blade.Tests.Expect.abortPinAlternatives "outside Row" = [ "outside Row" ]) ""
+    record "the output before an abort stops at the first error line"
+        (Blade.Tests.Expect.textBeforeAbort ("x = 1\n" + outA) = "x = 1"
+         && Blade.Tests.Expect.textBeforeAbort "x = 1\ny = 2" = "x = 1\ny = 2") ""
     let count o = results |> Seq.filter (fun (_, r) -> r = o) |> Seq.length
     let passed, failed = count TH.Pass, count TH.Fail
     let failedNames = results |> Seq.filter (fun (_, r) -> r = TH.Fail) |> Seq.map fst |> List.ofSeq
@@ -6783,6 +7058,10 @@ let internal testKeyTable : TestKeyRow list =
       { Keys = [ "pch" ]; Run = Blocks [ Blade.Tests.PchTests.runPchTests ] }
       // Gap G92: a reassigned array frees its previous pool (owned move).
       { Keys = [ "owned-move"; "ownedmove" ]; Run = Blocks [ Blade.Tests.OwnedMoveTests.runOwnedMoveTests ] }
+      // The private memo v1's plan (decision-6 round, L13): each witness of
+      // tests/corpus/private-memo's record, a cuda decline, an escaping use,
+      // the gate. Pure lowering. (The corpus directory is `private-memo`.)
+      { Keys = [ "private-memo-plan"; "privatememoplan" ]; Run = Blocks [ Blade.Tests.PrivateMemoTests.runPrivateMemoTests ] }
       // Round-2 cell epilogues (B1 / B2r): the licensed and threaded forms
       // by raw bits, NEW vs BLADE_CELL_EPILOGUE=0, both contraction modes,
       // fixed team sizes; the LLVM lane's parity under the identity regime.

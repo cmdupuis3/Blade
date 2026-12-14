@@ -678,6 +678,119 @@ type StreamGroupAggPlan = {
     Folds: StreamFold list
 }
 
+// ---- OptimizePrivateMemo.fs (private-memo v1, decision-6 round, lead ruling L13) ----
+
+/// How one PRIVATE use of a memoized map (a use inside a callable body the
+/// callable's call evaluates privately) reads the map: the emitters' split
+/// between reading the slot IN PLACE and handing out a COPY of it.
+type PrivateMemoUseKind =
+    /// A subscript `g(i, ..)`, `contains(g, x)`, or `g` as a call head: one
+    /// cell read; the slot is read in place.
+    | MemoPositionalRead
+    /// An extent read of a run-time extent (it forces the map, G234); in place.
+    | MemoRunTimeExtent
+    /// An operand of a traversal (`method_for(.., g, ..) <@> k`) or of a
+    /// `prodsum` in the body: read cell by cell, never written; in place.
+    | MemoOperand
+    /// A whole-array argument of a RESOLVED callee that writes no parameter
+    /// (the shared write summary) and returns no storage; in place.
+    | MemoArgument
+    /// A fold over the map: fused into the fold today (no storage), so v1
+    /// does not cover it (the slot is not read there; a lane that does not
+    /// fuse may read it in place).
+    | MemoFusedFold
+    /// The map's VALUE leaves the callable or becomes writable there (returned
+    /// whole, bound by a let, copied, assigned, stored in a tuple / struct, a
+    /// row view, an argument of a callee that writes it, returns storage or
+    /// does not resolve, any other value position): the emitter hands out a
+    /// COPY of the slot there, never the slot.
+    | MemoEscapes of reason: string
+
+/// One private use: the callable whose body holds it (its emitted id and the
+/// name the program wrote), how it reads the map, and the traversals in which
+/// that callable sits in a KERNEL slot (map / fold kernel, join leg,
+/// composition or functor stage, sort / group_by key: lead ruling L18, a kernel
+/// reads privately), each by the callable holding the traversal (None = main's
+/// top level). Empty: the callable is only called.
+type PrivateMemoUse =
+    { Callable: IRId
+      CallableName: string
+      Kind: PrivateMemoUseKind
+      KernelOf: IRId option list }
+
+/// How the slot is filled (the strongest mode any use needs wins).
+type PrivateMemoFillMode =
+    /// Every private use runs serially: a flag test at each use, the first
+    /// executed use fills.
+    | MemoFillLazy
+    /// The WHOLE fill is proved total (the map and every deferred value its
+    /// producer reads cannot fail, IRTotality) -- lead ruling L30: the slot is
+    /// filled at the map's BINDING, in its module's top-level code, where the
+    /// borrow judgment's read-only span starts. The fill cannot fail, writes
+    /// nothing and reads storage nothing writes until the map's last use, so
+    /// filling it early is not observable; every use then reads the slot with no
+    /// flag test (a stored array, as before the round), in or out of a team.
+    | MemoFillEager
+    /// A private use is reachable from an omp team and the fill is not proved
+    /// total (or no traversal site is known): every use fills lazily under a
+    /// critical section at the first executing read; a failing fill aborts
+    /// there (lead ruling L18).
+    | MemoFillLocked
+
+/// One admitted map of private-memo v1: ONE slot per alias class, filled at
+/// the first executed private forcing use (`FillMode` says how), held to the
+/// end of main (lead ruling L16), never printed because of the memo.
+type PrivateMemoPlan =
+    { /// The map's binder (the alias class's root, the non-alias binding).
+      MapId: IRId
+      MapName: string
+      /// The map binding's declaration span (declSpanOf MapName): with MapId and
+      /// MapName, what a reader checks the plan against the program by.
+      MapSpan: Blade.Ast.Span
+      /// Every member of the alias class, root first (a singleton without
+      /// aliases); the table answers for each of them.
+      AliasClass: IRId list
+      /// The private uses found, in callable order (for the record and for
+      /// the in-place / copy split).
+      Uses: PrivateMemoUse list
+      FillMode: PrivateMemoFillMode
+      /// The slot's static cells and element bytes (None: a run-time extent
+      /// or an element of no plain width).
+      SlotCells: int64 option
+      ElemBytes: int64 option
+      /// The top-level binding whose statement forces the map at module level
+      /// (it then prints, as today, and fills the same slot), if any.
+      ModuleForceAt: IRId option }
+
+/// THE BORROW JUDGMENT'S FACTS (lead ruling L19: the private memo's proof that
+/// a map's inputs are unchanged IS the borrow judgment). Published by the
+/// judgment itself (Lowering.judgeBorrows, the one BL4005's refusal reads) for
+/// the compilation it judged, read by the memo's condition 5: the same tables,
+/// never a second approximation of them.
+type BorrowJudgmentFacts =
+    { /// false: nothing in the program is written or rebound, so the judgment
+      /// had nothing to judge (no storage ever changes).
+      Judged: bool
+      /// The borrowers: the uncomputed array values the judgment protects.
+      Borrowers: Set<IRId>
+      /// The callables the judgment walked (by the ids it saw).
+      Callables: Set<IRId>
+      /// MENTIONS: a name (binding, let, callable) -> the borrowers a USE of it
+      /// may read; a call of a callable, its use in a kernel slot and a read
+      /// through an alias are uses of exactly these.
+      Mentions: Map<IRId, Set<IRId>>
+      /// UNPROVED-DETACHED SITES (review F1): every `<operand> |> compute`
+      /// the judgment's storage walk answers "fresh storage" for BY DEFAULT --
+      /// an operand that is not a name, not a view it follows and not proved to
+      /// allocate its result (OptimizePrivateMemo.isProvedFreshOperand). At run
+      /// time such a compute may hand out the operand's existing storage (an
+      /// `if` / `match` / block value under compute aliases its result: the
+      /// G364 family), so a write the judgment accepted may reach a map's
+      /// inputs through it. Named with its declaration's span. Filled whether
+      /// or not the judgment ran (the same census), never a reason to refuse:
+      /// the memo's storage gate declines on it.
+      UnprovedDetached: (string * Blade.Ast.Span) list }
+
 // ---- THE PLAN TABLES ---------------------------------------------------------
 //
 // ONE OBJECT PER COMPILATION (deep review 2, K8). Every per-compilation plan
@@ -852,6 +965,12 @@ type OptimizerPlans =
       StreamGroupAgg: Map<IRId, StreamGroupAggPlan>
       /// OptimizePoolReuse.fs's plan, PoolReuseTable (below).
       PoolReuse: PoolReuseTableState
+      /// OptimizePrivateMemo.fs, the private memo v1: every member of an
+      /// admitted map's alias class -> its plan.
+      PrivateMemo: Map<IRId, PrivateMemoPlan>
+      /// The borrow judgment's facts (L19), published by Lowering's judgment;
+      /// None until it publishes (the memo's condition 5 then fails closed).
+      BorrowFacts: BorrowJudgmentFacts option
       Probes: PlanProbes
       EmitterMarks: EmitterMarks }
 
@@ -891,6 +1010,8 @@ let newOptimizerPlans (probes: PlanProbes) : OptimizerPlans =
       JoinAgg = Map.empty
       StreamGroupAgg = Map.empty
       PoolReuse = { Donors = Map.empty; ReturnDonors = Map.empty }
+      PrivateMemo = Map.empty
+      BorrowFacts = None
       Probes = probes
       EmitterMarks =
           { GroupViewEmitted = Map.empty
@@ -914,6 +1035,10 @@ let plans () : OptimizerPlans =
 /// Write a table: install the updated object in the CURRENT flow.
 let updatePlans (f: OptimizerPlans -> OptimizerPlans) : unit =
     plansStorage.Value <- f (plans ())
+
+/// The borrow judgment publishes its facts for this compilation (L19).
+let publishBorrowFacts (facts: BorrowJudgmentFacts) : unit =
+    updatePlans (fun p -> { p with BorrowFacts = Some facts })
 
 /// Begin a compilation in this flow (Lowering.lowerTypedProgram's head): a
 /// FRESH object, every table empty, with the generators' gates as probes.

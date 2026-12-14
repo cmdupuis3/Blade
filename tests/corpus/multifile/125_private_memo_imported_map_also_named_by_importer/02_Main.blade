@@ -1,0 +1,10 @@
+// TEST: Private Memo Imported Map Also Named By Importer
+// MODULE: Main
+module Main
+import MemoLib
+let a = MemoLib.rd(1)
+let h = MemoLib.g(1) + 1
+let b = MemoLib.rd(2)
+// EXPECT: a = 841
+// EXPECT: h = 421
+// EXPECT: b = 842

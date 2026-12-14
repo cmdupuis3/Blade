@@ -30,7 +30,10 @@
 // codes); an accepted one runs through the oracle (A against B) and, unless
 // `--interp-only`, is compiled and run (the C++ lane, the reproducible build
 // the interpreter differential pins) and compared with the interpreter under
-// its own schedule. A program that DIFFERS (A vs B), MISMATCHES (C++ vs
+// its own schedule (both lanes failing is agreement whatever the two codes:
+// which failure of a statement is reported is unspecified, decision 6; a
+// difference of code is counted apart as information). A program that
+// DIFFERS (A vs B), MISMATCHES (C++ vs
 // interpreter) or is a COMPILER-BUG (g++ rejects the generated code, BL9002:
 // its own verdict, counted, never a value mismatch) is shrunk -- statements
 // removed one at a time while the same verdict holds -- and both forms are
@@ -280,6 +283,10 @@ type GenOutcome =
 /// The compiled C++ lane against the interpreter's own schedule.
 and CompiledVerdict =
     | Same
+    /// Both lanes fail, with different first codes: agreement (decision 6,
+    /// R2 -- which failure of a failing statement is reported is unspecified),
+    /// counted as information, never a failure of the block.
+    | BothFailDifferentCode of string
     /// The normalized outputs differ: the first entry that differs.
     | Mismatch of string
     /// g++ rejects the generated code (BL9002): a compiler bug of the C++
@@ -305,22 +312,29 @@ let private refusalCodes (source: string) : string list =
 
 /// The interpreter's own schedule as a reading outcome (the compiled lanes'
 /// twin), for the C++ comparison.
-let private interpToday (program: IRProgram) (name: string) : Run.InterpResult =
+let private interpToday (plans: Blade.OptimizePlans.OptimizerPlans) (program: IRProgram) (name: string) : Run.InterpResult =
     underPipelineLock (fun () ->
-        Run.runProgramReading Blade.Interp.Value.ReadingToday program name Blade.Interp.Value.defaultLimits)
+        withLoweredPlans plans (fun () ->
+            let r = Run.runProgramReading Blade.Interp.Value.ReadingToday program name Blade.Interp.Value.defaultLimits
+            // the transport check (lead ruling L27): a foreign table fails the run
+            requirePlanTransport r
+            r))
 
 let private compareCompiled (compiledExit: int) (compiledOut: string) (interp: Run.InterpResult) : CompiledVerdict =
     if interp.ExitCode = Run.ExitUnsupported || interp.ExitCode = Run.ExitInterpBug then
         NotJudged ("interpreter: " + interp.Stderr.Trim())
     elif compiledExit <> 0 || interp.ExitCode <> 0 then
-        // both failing is agreement on WHETHER; the codes are compared, the
-        // location is not (R6 leaves failure order open)
+        // Both failing is AGREEMENT. A generated program carries no pins, and
+        // which failure of a failing statement is reported -- code, message,
+        // location -- is unspecified (decision 6, 2026-12-08: R2), so the two
+        // codes are not judged; a difference is counted as information
+        // (BothFailDifferentCode). One side failing is a mismatch (R3).
         let code (s: string) =
             let m = Text.RegularExpressions.Regex.Match(s, @"BL\d{4}")
             if m.Success then m.Value else "?"
         if compiledExit <> 0 && interp.ExitCode <> 0 then
             if code compiledOut = code interp.Stderr then Same
-            else Mismatch ($"both fail: compiled {code compiledOut}, interpreter {code interp.Stderr}")
+            else BothFailDifferentCode ($"both fail: compiled {code compiledOut}, interpreter {code interp.Stderr}")
         elif compiledExit <> 0 then Mismatch ($"compiled exits {compiledExit} ({code compiledOut}), interpreter runs")
         else Mismatch ($"interpreter fails ({code interp.Stderr}), compiled runs")
     else
@@ -347,8 +361,8 @@ let checkProgram (compiled: bool) (outDir: string) (name: string) (source: strin
     | Ok ir ->
         // reading A over the program lowered for reading A (a fold keeps the
         // name of the uncomputed value it reads), B over the ordinary lowering
-        let irA = withReadingAFrontEnd (fun () -> (runFullTest name source outDir false).IRResult)
-        let verdict = judgeProgram irA ir name
+        let irA = withReadingAFrontEnd (fun () -> let ra = runFullTest name source outDir false in ra.IRResult |> Result.map (fun p -> (p, ra.LoweredPlans)))
+        let verdict = judgeProgram irA ir r.LoweredPlans name
         let cv =
             if not compiled then None
             else
@@ -368,7 +382,7 @@ let checkProgram (compiled: bool) (outDir: string) (name: string) (source: strin
                             |> Option.defaultValue (ce.Split('\n')[0])
                         | Ok _ -> e.Split('\n')[0]
                     Some (CompilerBug ($"BL9002, g++ rejects the generated code: {why.Trim()}"))
-                | Ok (exitCode, out) -> Some (compareCompiled exitCode out (interpToday ir name))
+                | Ok (exitCode, out) -> Some (compareCompiled exitCode out (interpToday r.LoweredPlans ir name))
         GenAccepted (verdict, cv)
 
 /// The class a shrink must keep: the oracle's DIFFER, or the C++ mismatch.
@@ -444,6 +458,7 @@ let runBorrowGen (seed: int) (count: int) (outDir: string) (compiled: bool) (str
     let mutable failureOnly = 0
     let mutable unsupported = 0
     let mutable same = 0
+    let mutable bothFailOtherCode = 0
     let mutable notJudged = 0
     let mutable failed = 0
     let mutable failedNames : string list = []
@@ -485,6 +500,12 @@ let runBorrowGen (seed: int) (count: int) (outDir: string) (compiled: bool) (str
             match cv with
             | None -> ()
             | Some Same -> same <- same + 1
+            | Some (BothFailDifferentCode d) ->
+                // agreement on WHETHER the program fails (decision 6): counted
+                // with the agreements, and apart, as information
+                same <- same + 1
+                bothFailOtherCode <- bothFailOtherCode + 1
+                resultLine Pass name ("BOTH FAIL, codes differ (admissible, decision 6): " + d)
             | Some (NotJudged d) -> notJudged <- notJudged + 1; resultLine Skip name ("C++ NOT JUDGED: " + d.Split('\n')[0])
             | Some (PrintSetOnly d) ->
                 // counted and saved with its seed; not a failure of the block
@@ -520,7 +541,7 @@ let runBorrowGen (seed: int) (count: int) (outDir: string) (compiled: bool) (str
         printfn "  refused by code: %s" codes
     printfn "  oracle: %d agree, %d differ, %d failure-only, %d unsupported" agree (findings |> Seq.filter (fun f -> f.Kind = "DIFFER") |> Seq.length) failureOnly unsupported
     if compiledOk then
-        printfn "  C++ vs interpreter: %d same, %d mismatch, %d compiler-bug (BL9002), %d print-set, %d not judged" same (findings |> Seq.filter (fun f -> f.Kind = "MISMATCH") |> Seq.length) (findings |> Seq.filter (fun f -> f.Kind = "COMPILER-BUG") |> Seq.length) (findings |> Seq.filter (fun f -> f.Kind = "PRINT-SET") |> Seq.length) notJudged
+        printfn "  C++ vs interpreter: %d same (%d of them both failing with different codes), %d mismatch, %d compiler-bug (BL9002), %d print-set, %d not judged" same bothFailOtherCode (findings |> Seq.filter (fun f -> f.Kind = "MISMATCH") |> Seq.length) (findings |> Seq.filter (fun f -> f.Kind = "COMPILER-BUG") |> Seq.length) (findings |> Seq.filter (fun f -> f.Kind = "PRINT-SET") |> Seq.length) notJudged
     if findings.Count > 0 then
         printfn "  smallest findings (saved under %s):" outDir
         findings

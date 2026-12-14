@@ -1,0 +1,19 @@
+// TEST: Top Level Lambda Called Reads Privately
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, step (i)-2 (rule (c), lead rulings L12, L14, L15):
+// S5 A.2 row 1 (probe ps3): a top-level lambda reading g2, called at top
+// level. Its read is a private force at the call (a read helper), so g2 is not
+// printed in any lane.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+type J = Idx<3>
+let mut m: Array<Float64 like J, I> = [[1.0, 0.0, 2.0, 0.0, 1.0], [0.0, 3.0, 0.0, 1.0, 0.0], [2.0, 1.0, 1.0, 0.0, 2.0]]
+let r1 = m(0)
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+let f6 = lambda(q: Float64) -> q + g2(1)
+let mid = 7
+let s7 = f6(1.0)
+// EXPECT: m = [[1.0, 0.0, 2.0, 0.0, 1.0], [0.0, 3.0, 0.0, 1.0, 0.0], [2.0, 1.0, 1.0, 0.0, 2.0]]
+// EXPECT: r1 = [1.0, 0.0, 2.0, 0.0, 1.0]
+// EXPECT: mid = 7
+// EXPECT: s7 = 2.0

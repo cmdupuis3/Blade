@@ -1,0 +1,20 @@
+// TEST: Top Level Lambda In An Untaken Arm Of A Function
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, step (i)-2 (rule (c), lead rulings L12, L14, L15):
+// S5 A.2 row 3 (probe 060) and C.3 item 4: a function body calls a lambda
+// bound at top level only in an untaken arm; the lambda reads a map that
+// fails. The interpreter completes (s7 = 1); the compiled lanes failed (at the
+// formation, or at h). The lambda reached through its module binding is
+// resolved (forcedUsesOf) and its read is private.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+type J = Idx<3>
+let mut m: Array<Int64 like J, I> = [[1, 0, 2, 0, 1], [0, 3, 0, 1, 0], [2, 1, 1, 0, 2]]
+let r1 = m(0)
+let g2 = method_for(r1) <@> lambda(v) -> 6 / v
+let f6 = lambda(q: Int64) -> q + g2(1)
+function h(c: Int64) -> Int64 = if c > 100 then f6(1) else c
+let s7 = h(1)
+// EXPECT: m = [[1, 0, 2, 0, 1], [0, 3, 0, 1, 0], [2, 1, 1, 0, 2]]
+// EXPECT: r1 = [1, 0, 2, 0, 1]
+// EXPECT: s7 = 1

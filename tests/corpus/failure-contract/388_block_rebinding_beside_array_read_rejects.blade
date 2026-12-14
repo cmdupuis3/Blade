@@ -1,0 +1,15 @@
+// TEST: block rebinding beside an array read (rejects)
+// LEAD.md L20 (decision-6 round, lane i), RULING R1 (e): an array name a whole assignment rebinds cannot be held in
+// place by any lane-safe `let` (an alias in the C++ lane and the interpreter, a copy in the LLVM lane), so the two
+// shapes no lane can evaluate in source order are refused at lowering. Remedy: read a copy first (`let a0 = arr |>
+// compute`) or give the rebinding its own statement.
+// Shape (1): a block operand's own statement rebinds `arr` while the earlier operand reads `arr` in place (review
+// probe i08: every lane gave 70 where the reference reading gives 30). With `let a0 = arr |> compute` first: 30.
+type One = Idx<1>
+function rd(a: Array<Int64 like One>, k: Int64) -> Int64 = a(0) * 10 + k
+function rd3(a: Array<Int64 like One>, k: Int64, q: Array<Int64 like One>) -> Int64 = a(0) * 10 + k + q(0) * 1000
+let mut arr: Array<Int64 like One> = [3]
+let r = rd(arr, { arr = [7]
+                  Int64(0) })
+// ERROR: BL6002
+// ERROR-CONTAINS: `arr` is rebound by a whole assignment

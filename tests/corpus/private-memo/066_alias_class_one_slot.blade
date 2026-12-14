@@ -1,0 +1,19 @@
+// TEST: A Top Level Alias Shares Its Map's Slot
+// ----------------------------------------------------------------------------
+// Private memo v1, the interpreter's witness (decision-6 wave 3, group (ii),
+// lane n; LEAD.md L13, L16, L18, L19; m_scratch EMISSION.md section 6). The
+// memo changes no value, no print set and no failing statement: these values
+// are the same with BLADE_PRIVATE_MEMO=0.
+// reads through `g` and through its top-level alias `g4` are one alias class, one slot; neither prints.
+// Lanes today (claude/d6-w3 45bae0f7 + claude/d6-n): the three lanes agree.
+// ----------------------------------------------------------------------------
+type I = Idx<6>
+let r1: Array<Int64 like I> = [1, 2, 3, 4, 5, 6]
+let g = method_for(r1) <@> lambda(v) -> v * v
+let g4 = g
+function f(i: Nat<I>) -> Int64 = g4(i) + g(i)
+let a = f(1)
+let b = f(5)
+// EXPECT: r1 = [1, 2, 3, 4, 5, 6]
+// EXPECT: a = 8
+// EXPECT: b = 72

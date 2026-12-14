@@ -1,14 +1,13 @@
 // TEST: A Failing Invariant After An Earlier Failure Point Is Not Hoisted (aborts)
-// ABORT: BL8003
-// ABORT: reduce: empty array, no reduction possible
+// ABORT: BL8003 || BL8013
 // ============================================================================
-// G152: per cell, the kernel evaluates its LEFT operand first -- a fold over
-// the empty `z` with a user kernel, BL8003 at cell 0 -- and only then the
-// invariant `6 / reduce(v, (+))`, which would fail too (v sums to 0, BL8013).
-// Hoisting the division ahead of the nest made the program report BL8013
-// instead. A value that may fail now moves only when nothing evaluated before
-// it may fail first; this one stays in the kernel, and the first failure is
-// the per-cell one with the hoist on or off.
+// G152: per cell, the kernel's LEFT operand is a fold over the empty `z` with
+// a user kernel (BL8003 at cell 0) and its right operand the invariant
+// `6 / reduce(v, (+))`, which fails too (v sums to 0, BL8013). Both are
+// operands of one `+` in one statement, so which failure is reported is
+// unspecified (decision 6, 2026-12-08, R2): the test pins either code, with
+// the hoist on or off. (The hoist admission that keeps a may-fail value in
+// the kernel when an earlier operand may fail is recorded by `blade plan`.)
 type C = Idx<3>
 let v: Array<Int64 like C> = [1, -1, 0]
 let z = intersect(Int64([1, 2]), Int64([3]))

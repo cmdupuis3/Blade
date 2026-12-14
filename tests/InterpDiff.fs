@@ -80,7 +80,7 @@ let interpExpectedUnsupported : (string * string) list =
       // LLVM lane refuses the program and falls back to C++).
       "A map whose kernel takes its first operand WHOLE inside a function body", "reduce over a non-array value"
       "A top-level map whose kernel takes one operand WHOLE, in either position", "reduce over a non-array value" ]
-      // (The G199 entry "A Reynolds-wrapped fold map kernel forces its capture", loops/690, left this
+      // (The G199 entry loops/690, "A Reynolds-wrapped fold map kernel reads a deferred map, then a write under the borrow", left this
       // list in the borrow round, 2026-11-23: loops/690 is a (rejects) probe now -- it wrote x while d
       // was still used -- so the interpreter differential never evaluates it.)
 
@@ -169,9 +169,14 @@ let private interpTimeoutMs : int =
 /// timeout — including the SLOW INTERP table below — is contended and must not
 /// be read as a clean measurement. The warning is printed so that is never
 /// silently forgotten.
-let private runInterpTimed (program: IRProgram) (name: string) : Result<Run.InterpResult, string> =
-    let task = Task.Run(fun () -> Run.runProgram program name Blade.Interp.Value.defaultLimits)
-    if task.Wait(interpTimeoutMs) then Ok task.Result
+let private runInterpTimed (plans: Blade.OptimizePlans.OptimizerPlans) (program: IRProgram) (name: string) : Result<Run.InterpResult, string> =
+    // the program's own plan tables in the interpreter's flow (withLoweredPlans)
+    let task = Task.Run(fun () -> withLoweredPlans plans (fun () -> Run.runProgram program name Blade.Interp.Value.defaultLimits))
+    if task.Wait(interpTimeoutMs) then
+        // the transport check (Runner.planTransportProblem, lead ruling L27)
+        match planTransportProblem task.Result with
+        | Some problem -> Error problem
+        | None -> Ok task.Result
     else
         printfn "    WARNING: interpreter thread ABANDONED (still running); later timings in this run are contended"
         Error (sprintf "interp timed out (>%gs)" (float interpTimeoutMs / 1000.0))
@@ -199,7 +204,11 @@ let private rejectOnlyCategories = Blade.Tests.Corpus.rejectOnlyCategories
 ///     // ABORT: pin is an INDEPENDENT substring matched over the whole (multi-
 ///     line) stderr, so the coded panic line, the "--> file:line" line, and the
 ///     shadow-stack frames ("at inner"/"at outer") each match wherever they
-///     land — line boundaries are irrelevant.
+///     land — line boundaries are irrelevant. A pin `A || B` holds when
+///     either alternative is present (Expect.abortPinHolds): a statement with
+///     more than one admissible failure (decision 6) pins every one it may
+///     report, and each side is judged against the pins, never against the
+///     other side's failure.
 ///   * normal test: byte-equal NORMALIZED stdout + matching exit-code class,
 ///     then a second gate — Expect.checkExpectedValues over the interp output.
 ///   * interp reports ExitUnsupported (125): [SKIP-UNSUPPORTED], counted apart,
@@ -289,7 +298,7 @@ type private MultiFileSide =
     | MfRefused of string
     /// The lowered program and the compiled binary's (exit, stdout), or why
     /// there is none.
-    | MfReady of IRProgram * Result<int * string, string>
+    | MfReady of IRProgram * Blade.OptimizePlans.OptimizerPlans * Result<int * string, string>
     /// The toolchain is missing: the build was not attempted (BuildFailure.isSkip), with its sentence.
     | MfSkipped of string
 
@@ -343,12 +352,12 @@ let runInterpDiffTests (categories: string list) : BlockResult =
         // Their g++ and compiled runs DO overlap it, so a walk's time is no
         // longer an idle-box figure; BLADE_INTERP_JOBS=1 gives that. Timed
         // inside the lock, so the wait for it is not counted.
-        let runInterpTimedRec (program: IRProgram) (name: string) : Result<Run.InterpResult, string> =
+        let runInterpTimedRec (plans: Blade.OptimizePlans.OptimizerPlans) (program: IRProgram) (name: string) : Result<Run.InterpResult, string> =
             underPipelineLock (fun () ->
                 let heapMbBefore = float (GC.GetTotalMemory false) / 1048576.0
                 let gen2Before = GC.CollectionCount 2
                 let sw = System.Diagnostics.Stopwatch.StartNew()
-                let r = runInterpTimed program name
+                let r = runInterpTimed plans program name
                 sw.Stop()
                 interpTimes.Add(name, sw.Elapsed.TotalSeconds, heapMbBefore, GC.CollectionCount 2 - gen2Before)
                 r)
@@ -427,7 +436,8 @@ let runInterpDiffTests (categories: string list) : BlockResult =
             let stem = "mf_" + sanitizeFileName name
             let front =
                 underPipelineLock (fun () ->
-                    let (lowered, _) = Blade.Runtime.runOnLargeStack (fun () -> Blade.Lowering.lowerMultiSourceCaptured files)
+                    // the plans read in the lowering's own flow (withLoweredPlans)
+                    let (lowered, plans) = Blade.Runtime.runOnLargeStack (fun () -> (fst (Blade.Lowering.lowerMultiSourceCaptured files), Blade.OptimizePlans.plans ()))
                     if name.EndsWith "(rejects)" then
                         Choice1Of3 (match lowered with Error _ -> true | Ok _ -> false)
                     else
@@ -438,25 +448,26 @@ let runInterpDiffTests (categories: string list) : BlockResult =
                                 try
                                     let (cpp, _) =
                                         Blade.Runtime.runOnLargeStack (fun () ->
+                                          withLoweredPlans plans (fun () ->
                                             let r = CodeGen.genSelfContainedProgramFromIR ir stem
                                             CodeGen.takeUnhandledIRNodeDiagnostics () |> ignore
-                                            r)
+                                            r))
                                     Ok cpp
                                 with ex -> Error ($"codegen raised: {ex.Message}")
-                            Choice3Of3 (ir, cpp))
+                            Choice3Of3 (ir, plans, cpp))
             match front with
             | Choice1Of3 refused -> MfProbe refused
             | Choice2Of3 e -> MfRefused e
-            | Choice3Of3 (ir, Error e) -> MfReady (ir, Error e)
-            | Choice3Of3 (ir, Ok cpp) ->
+            | Choice3Of3 (ir, plans, Error e) -> MfReady (ir, plans, Error e)
+            | Choice3Of3 (ir, plans, Ok cpp) ->
                 try
                     let cppFile = Path.Combine(tmpRoot, stem + ".cpp")
                     File.WriteAllText(cppFile, cpp)
                     match compileCpp cppFile tmpRoot with
                     | Error e when BuildFailure.isSkip e -> MfSkipped (BuildFailure.text e)
-                    | Error e -> MfReady (ir, Error (BuildFailure.text e))
-                    | Ok exe -> MfReady (ir, runExecutable exe |> Result.mapError BuildFailure.text)
-                with ex -> MfReady (ir, Error ($"codegen raised: {ex.Message}"))
+                    | Error e -> MfReady (ir, plans, Error (BuildFailure.text e))
+                    | Ok exe -> MfReady (ir, plans, runExecutable exe |> Result.mapError BuildFailure.text)
+                with ex -> MfReady (ir, plans, Error ($"codegen raised: {ex.Message}"))
 
         let judgeMultiFile (name: string) (files: (string * string) list) (side: MultiFileSide) =
             match side with
@@ -468,9 +479,9 @@ let runInterpDiffTests (categories: string list) : BlockResult =
             | MfProbe false -> fail name "reject-probe lowered: the program was expected to be refused"
             | MfRefused e -> fail name ($"front end rejected (unexpected): {(firstLine e)}")
             | MfSkipped e -> skip name e
-            | MfReady (_, Error e) -> fail name ($"compiled side failed: {(firstLine e)}")
-            | MfReady (ir, Ok (compiledExit, compiledOut)) ->
-                match runInterpTimedRec ir name with
+            | MfReady (_, _, Error e) -> fail name ($"compiled side failed: {(firstLine e)}")
+            | MfReady (ir, plans, Ok (compiledExit, compiledOut)) ->
+                match runInterpTimedRec plans ir name with
                 | Error e -> fail name e
                 | Ok interp when name.EndsWith "(aborts)" ->
                     // the single-file abort-probe rule on multi-file terms: both
@@ -480,8 +491,8 @@ let runInterpDiffTests (categories: string list) : BlockResult =
                     if interp.ExitCode = Run.ExitUnsupported then
                         skipUnsupported name (unsupportedFeature interp)
                     else
-                        let compiledAborted = compiledExit <> 0 && pins |> List.forall (fun sub -> compiledOut.Contains sub)
-                        let interpAborted = interp.ExitCode <> 0 && pins |> List.forall (fun sub -> interp.Stderr.Contains sub)
+                        let compiledAborted = compiledExit <> 0 && abortPinsHold compiledOut pins
+                        let interpAborted = interp.ExitCode <> 0 && abortPinsHold interp.Stderr pins
                         if compiledAborted && interpAborted then pass name "both abort with pinned message"
                         elif not compiledAborted then fail name "compiled side did not abort as expected"
                         else
@@ -491,6 +502,38 @@ let runInterpDiffTests (categories: string list) : BlockResult =
                     let expected = files |> List.collect (snd >> parseExpectedValues)
                     judgeRun name expected compiledExit compiledOut interp
 
+        // THE TRANSPORT CHECKS (lead ruling L27), once per run of this block.
+        // (1) A deliberately FOREIGN table: program B run under program A's
+        //     plans must fail the transport check, naming A's map.
+        // (2) A session cell evaluated after another program was lowered in
+        //     the same flow gives its values and no error: the foreign table
+        //     is ignored (the memo is off for that run), never refused.
+        let foreignSrc = "type I = Idx<4>\nlet r1: Array<Int64 like I> = [1, 2, 3, 4]\nlet gforeign = method_for(r1) <@> lambda(v) -> v * 3\nfunction f(i: Nat<I>) -> Int64 = gforeign(i)\nlet a = f(1)\n"
+        let ownSrc = "type I = Idx<4>\nlet r1: Array<Int64 like I> = [5, 6, 7, 8]\nlet gown = method_for(r1) <@> lambda(v) -> v * 2\nfunction f(i: Nat<I>) -> Int64 = gown(i)\nlet b = f(2)\n"
+        (let name = "plan transport: a deliberately foreign plan table fails the transport check"
+         let lowerWithPlans (src: string) = Blade.Runtime.runOnLargeStack (fun () -> (Blade.Lowering.lower src, Blade.OptimizePlans.plans ()))
+         match lowerWithPlans foreignSrc, lowerWithPlans ownSrc with
+         | (Ok _, foreignPlans), (Ok own, _) ->
+             (match runInterpTimed foreignPlans own name with
+              | Error problem when problem.Contains "gforeign" -> pass name problem
+              | Error other -> fail name ("the check fired without naming the foreign map: " + other)
+              | Ok r -> fail name ("the interpreter ran under a foreign plan table and the check did not fire: " + firstLine r.Stdout))
+         | _ -> fail name "the two probe programs did not lower")
+        (let name = "plan transport: a session cell evaluated after another program's lowering gives its values"
+         let cell = "type I = Idx<4>\nlet r1: Array<Int64 like I> = [5, 6, 7, 8]\nlet gs = method_for(r1) <@> lambda(v) -> v * 2\nfunction f(i: Nat<I>) -> Int64 = gs(i)\nlet b = f(2)\n"
+         Blade.Runtime.runOnLargeStack (fun () ->
+             match Blade.Interp.Repl.lowerSession None false cell with
+             | Error e -> fail name ("the cell did not lower: " + e)
+             | Ok lowered ->
+                 // another program lowered in the SAME flow: its plans replace the cell's
+                 Blade.Lowering.lower foreignSrc |> ignore
+                 match Blade.Interp.Repl.evalSession lowered "session" with
+                 | Blade.Interp.Repl.InterpDone r when r.ExitCode = 0 && r.Stdout.Contains "b = 14" && r.IgnoredPlanTable.IsSome ->
+                     pass name $"b = 14; the foreign table was ignored ({r.IgnoredPlanTable.Value})"
+                 | Blade.Interp.Repl.InterpDone r ->
+                     let ignored = defaultArg r.IgnoredPlanTable "none"
+                     fail name $"exit {r.ExitCode}, ignored table {ignored}: {firstLine (r.Stdout + r.Stderr)}"
+                 | Blade.Interp.Repl.InterpFellShort why -> fail name why))
         let multiCats = Set.ofList (multiFileCategories ())
         let bitsPrior = System.Environment.GetEnvironmentVariable "BLADE_PRINT_BITS"
         for cat in categories do
@@ -542,7 +585,7 @@ let runInterpDiffTests (categories: string list) : BlockResult =
                     match result.IRResult with
                     | Error e -> fail name ($"abort probe failed front-end: {e}")
                     | Ok program ->
-                        match runInterpTimedRec program name with
+                        match runInterpTimedRec result.LoweredPlans program name with
                         | Error e -> fail name e
                         | Ok interp ->
                             if interp.ExitCode = Run.ExitUnsupported then
@@ -551,7 +594,7 @@ let runInterpDiffTests (categories: string list) : BlockResult =
                                 let compiledAborted = isExpectedAbort result
                                 let interpAborted =
                                     interp.ExitCode <> 0
-                                    && result.AbortExpectation |> List.forall (fun sub -> interp.Stderr.Contains sub)
+                                    && abortPinsHold interp.Stderr result.AbortExpectation
                                 if compiledAborted && interpAborted then
                                     pass name "both abort with pinned message"
                                 elif not compiledAborted then
@@ -603,7 +646,7 @@ let runInterpDiffTests (categories: string list) : BlockResult =
                         match result.IRResult with
                         | Error e -> fail name ($"front-end rejected (unexpected): {e}")
                         | Ok program ->
-                            match runInterpTimedRec program name with
+                            match runInterpTimedRec result.LoweredPlans program name with
                             | Error e -> fail name e
                             | Ok interp -> judgeRun name (parseExpectedValues source) compiledExit compiledOut interp
         System.Environment.SetEnvironmentVariable("BLADE_PRINT_BITS", bitsPrior)
@@ -654,6 +697,8 @@ let runInterpDiffTests (categories: string list) : BlockResult =
             match Blade.Lowering.lower src with
             | Error e -> fail provName ($"lower failed: {e}")
             | Ok ir ->
+                // lowered in THIS flow: its plans are the current ones
+                let provPlans = Blade.OptimizePlans.plans ()
                 let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir "interp_prov_verify"
                 let cppFile = Path.Combine(provDir, "interp_prov_verify.cpp")
                 File.WriteAllText(cppFile, cpp)
@@ -666,7 +711,7 @@ let runInterpDiffTests (categories: string list) : BlockResult =
                     | Ok (code, compiledOut) when code <> 0 ->
                         fail provName ($"compiled binary exited {code}: {(firstLine compiledOut)}")
                     | Ok (_, compiledOut) ->
-                        match runInterpTimed ir "interp_prov_verify" with
+                        match runInterpTimed provPlans ir "interp_prov_verify" with
                         | Error e -> fail provName e
                         | Ok interp when interp.ExitCode <> 0 ->
                             fail provName ($"interp exited {interp.ExitCode} (compiled 0): {(firstLine interp.Stderr)}")

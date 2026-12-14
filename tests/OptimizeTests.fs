@@ -3525,7 +3525,7 @@ let private fullFoldValues () =
           ("nested", "055_nested_partial_full_fold.blade", ["total = 1206.0"], false);
           ("demanded", "056_full_fold_demanded_intermediates.blade", ["rows = [84.0, 213.0, 468.0]"; "flat = 7044.0"; "nested = 1206.0"], false);
           ("association", "057_full_fold_fp_parenthesization.blade", ["flat = 1.0"; "nested = 0.0"], false);
-          ("failure_priority", "058_full_fold_producer_failure.blade", ["late_c06_producer"], true);
+          ("failure", "058_full_fold_producer_failure.blade", ["BL8013"], true);
           ("empty", "059_full_fold_empty_axes.blade", ["full_R0 = 7.0"; "full_C0 = 7.0"; "nested_R0 = -3.0"; "nested_C0 = 25.0"; "negative_zero = -0.0"], false);
           ("already_covered_rowwise", "060_full_fold_rowwise_control.blade", ["total = 1206.0"], false) ]
     [ for suffix, file, pins, aborts in cases do
@@ -3540,7 +3540,7 @@ let private fullFoldValues () =
             | Ok a, Ok b ->
                 let text = if aborts then a.Stderr else a.Stdout
                 let pin =
-                    (if aborts then a.ExitCode <> 0 && a.ExitCode <> 125 && not (a.Stderr.Contains "early_c06_fold") else a.ExitCode = 0)
+                    (if aborts then a.ExitCode <> 0 && a.ExitCode <> 125 else a.ExitCode = 0)
                     && (pins |> List.forall (fun p -> text.Contains p))
                 checkAll name (a.Stdout + a.Stderr) (sprintf "ON/OFF status=%d/%d" a.ExitCode b.ExitCode)
                     [ ("independent strict value/failure pin", pin);
@@ -7807,6 +7807,23 @@ let private planCases () =
           planCase "plan_fold_lanes_prodsum_dot3" planFoldLanesProdsumSrc "fold-form"
               (fun d -> applied d && d.Subject = "triple" && evidenceMentioning "fold form: simd K-lanes(8) dot3" d)
               "prodsum(a, b, c): simd K-lanes(8) dot3")
+      // A fold kernel that BINDS A LOCAL LAMBDA (decision-6 round, the lead's fix to
+      // IRTotality.walk after the sweep residue: corpus functions/552 had lost its
+      // lanes): naming a callable evaluates nothing, so the kernel stays proved
+      // total and the licensed fold keeps its lane form; the twin whose local lambda
+      // may fail (a float -> int cast) keeps the serial chain (ruling L3).
+      withGate "BLADE_FOLD_LANES" null (fun () ->
+          planCase "plan_fold_lanes_kernel_binding_total_local_lambda"
+              "type I = Idx<4001>\nlet x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i)) |> compute\nfunction addc(a: Float64, b: Float64) where comm(a, b) -> Float64 = {\n    let h = lambda(z: Float64) -> a + z\n    h(b)\n}\nlet s = reduce(x, addc, 0.0)\n"
+              "fold-form"
+              (fun d -> applied d && d.Subject = "s" && evidenceMentioning "fold form: K-lanes(8)" d)
+              "a kernel binding a total local lambda keeps K-lanes(8)")
+      withGate "BLADE_FOLD_LANES" null (fun () ->
+          planCase "plan_fold_lanes_kernel_binding_failing_local_lambda"
+              "type I = Idx<4001>\nlet x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i)) |> compute\nfunction addf(a: Float64, b: Float64) where comm(a, b) -> Float64 = {\n    let h = lambda(z: Float64) -> Float64(Int64(floor(a + z)))\n    h(b)\n}\nlet s = reduce(x, addf, 0.0)\n"
+              "fold-form"
+              (declinedMentioning "the fold kernel may fail (body may panic (float -> int cast))")
+              "a kernel whose local lambda may fail keeps the serial chain")
       withGate "BLADE_FOLD_LANES" "4" (fun () ->
           planCase "plan_fold_lanes_prodsum_k4" planFoldLanesProdsumSrc "fold-form"
               (fun d -> applied d && d.Subject = "dot_ab" && evidenceMentioning "fold form: simd K-lanes(4) dot" d)
@@ -11476,11 +11493,15 @@ let private wave8DeferredCaptureForceCases () : bool list =
           "deferred-capture-force"
           (fun d -> d.Subject = "s" && not (applied d))
           "declined: no kernel, seed or alias names d, so the fold evaluates it privately"
-      codegenDecisionCase "decision_deferred_capture_force_capture_applies"
+      // Decision 6, the owner's L18: the kernel position follows the function
+      // rule, so a kernel's capture of d no longer forces d under its own name
+      // (the G214 force is reversed for deferred captures): the fold evaluates
+      // d privately, as in the no-capture case above.
+      codegenDecisionCase "decision_deferred_capture_force_capture_reads_privately"
           (g214Head + "let p = method_for(d) <@> lambda(v) -> v + Float64(extents(d))\nlet s = reduce(p, (+), 0.0)\nlet w = d(0)\n")
           "deferred-capture-force"
-          (fun d -> d.Subject = "s" && applied d && d.Evidence |> List.exists (fun e -> e.Contains "forced once under their own names"))
-          "applied: the kernel captures d, so d is forced once under its own name (G214)"
+          (fun d -> d.Subject = "s" && not (applied d) && d.Evidence |> List.forall (fun e -> not (e.Contains "forced once under their own names")))
+          "declined: a kernel's capture of d no longer forces it under its own name (L18); the fold evaluates d privately"
       // G235 (a), round 4 wave 9: a captured map of the spine forces it, so the
       // fold keeps the spine NAME and folds its snapshot (the checker record)
       codegenDecisionCase "decision_deferred_capture_force_kept_spine_name"

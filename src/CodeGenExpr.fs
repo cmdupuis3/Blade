@@ -253,6 +253,75 @@ let private renderOrderedCall (parts: IRExpr list) (rendered: string list) (call
         let decls = List.map2 (fun t r -> $"auto {t} = {r};") tmps rendered |> String.concat " "
         $"([&]() {{ {decls} return {call tmps}; }}())"
 
+/// WRITE ORDER (decision 6, R1 (e); survey S1-W1): a serial write is ordered
+/// against every read and write of its storage, so the components of a call
+/// (`f(bump(cnt), cnt(0))`) and the operands of a binary operator
+/// (`bump(cnt) * 10 + cnt(0)`) that WRITE are evaluated in written order
+/// against the others. C++17 leaves both unsequenced (g++ evaluates call
+/// arguments right to left): `1 + f(bump(cnt), cnt(0))` read cnt(0) before
+/// the write. Which component's FAILURE comes first is not contract (R2), so
+/// only a write orders: the components that may write are judged by the shared
+/// write analysis (CodeGenExprSupport.exprMayWrite, transitive through every
+/// callable a component names), and when one does and another component is
+/// not inert, every non-inert component up to the LAST writer is bound to an
+/// ordered temporary (`__ord<i>`, an IIFE), in written order; the components
+/// after it -- which write nothing -- stay in place, evaluated after every
+/// temporary. The last writer itself stays in place when nothing non-inert
+/// follows it. A literal and a function-typed name that nothing rebinds
+/// (isUnreboundName) are inert: reading one observes nothing a write can
+/// change (and a generic function's name has no `auto` type). A rebindable
+/// function-typed `let mut` is read where it is written (LEAD.md L10).
+/// No component that may write: the indices are empty and the call keeps its
+/// one-expression spelling.
+let private isUnreboundName (e: IRExpr) : bool =
+    match e with
+    | IRParam _ -> true
+    | IRVar (id, _) -> not ((reboundVarIdsCell ()).Value.Contains id)
+    | _ -> false
+
+let private writeOrderLive (parts: IRExpr list) : (int * IRExpr) list =
+    let isFn (t: IRType) = match stripUnits t with FuncElem _ -> true | _ -> false
+    let inert (e: IRExpr) =
+        match e with
+        | IRLit _ -> true
+        | IRVar (_, t) -> isFn t && isUnreboundName e
+        | IRParam (_, _, t) -> isFn t
+        | _ -> false
+    parts |> List.indexed |> List.filter (fun (_, p) -> not (inert p))
+
+/// Every non-inert component up to AND INCLUDING the last one that may write
+/// (empty when none may): the binds of a rendering that may skip a component
+/// after its own temporaries (the compact read's zero-set early return).
+let private writeBindsThroughLast (live: (int * IRExpr) list) : Set<int> =
+    // the last writer, judged from the right: the first answer ends the scan
+    match live |> List.rev |> List.tryFind (fun (_, p) -> exprMayWrite p) with
+    | None -> Set.empty
+    | Some (last, _) -> live |> List.filter (fun (i, _) -> i <= last) |> List.map fst |> Set.ofList
+
+let private writeOrderedBinds (parts: IRExpr list) : Set<int> =
+    let live = writeOrderLive parts
+    if live.Length < 2 then Set.empty
+    else
+        let through = writeBindsThroughLast live
+        if through.IsEmpty then Set.empty
+        else
+            let last = Set.maxElement through
+            if last = fst (List.last live) then Set.remove last through else through
+
+/// Render `assemble(c0, .., cn)` with the components `binds` names
+/// (writeOrderedBinds) evaluated first, in written order, into `__ord<i>`
+/// temporaries of an IIFE; the plain assembly when `binds` is empty.
+let private renderWriteOrdered (binds: Set<int>) (rendered: string list) (assemble: string list -> string) : string =
+    if binds.IsEmpty then assemble rendered
+    else
+        let decls =
+            rendered
+            |> List.mapi (fun i r -> if binds.Contains i then Some $"auto __ord{i} = {r};" else None)
+            |> List.choose id
+            |> String.concat " "
+        let parts = rendered |> List.mapi (fun i r -> if binds.Contains i then $"__ord{i}" else r)
+        $"([&]() {{ {decls} return {assemble parts}; }}())"
+
 /// Convert IRExpr to C++ expression string
 let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) : string =
     // TAILCALLS-OFF: grows with the depth of the IR expression; guarded by StackGuard (no span in IR).
@@ -325,8 +394,13 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         renderOrderedCall [ a; b; c ] ([ a; b; c ] |> List.map (exprToCppCore subst names))
             (fun ps -> $"std::fma({ps[0]}, {ps[1]}, {ps[2]})")
     | IRRandAt (kind, args, weights) ->
-        renderRandAt kind (args |> List.map (exprToCppCore subst names))
-                     (weights |> Option.map (fun (w, n) -> (exprToCppCore subst names w, n)))
+        // WRITE ORDER (writeOrderedBinds): the arguments and the weights are
+        // arguments of one call.
+        let weightParts = weights |> Option.map fst |> Option.toList
+        let rendered = (args @ weightParts) |> List.map (exprToCppCore subst names)
+        renderWriteOrdered (writeOrderedBinds (args @ weightParts)) rendered (fun ps ->
+            renderRandAt kind (List.take args.Length ps)
+                         (weights |> Option.map (fun (_, n) -> (List.last ps, n))))
     | IRComplex (re, im) ->
         // Determine width from the component type. checkExpr enforces
         // that Complex128 components are Float64 and Complex64 are
@@ -409,12 +483,16 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         // identity -- and the helper leaves the ordinal counter alone, exactly
         // as Frame.emitId does. There is no sink in this lane and none is
         // needed: a compiled program's frames already reach stdout as it runs.
-        sprintf "blade_display::emit_id(%s, %s, %s, %s, %s)"
-            (escapeStringLit head)
-            (if quoted then "true" else "false")
-            (exprToCppCore subst names dataExpr)
-            (escapeStringLit metaTail)
-            (exprToCppCore subst names idExpr)
+        // WRITE ORDER (writeOrderedBinds): the payload and the id are
+        // arguments of one call.
+        let rendered = [ dataExpr; idExpr ] |> List.map (exprToCppCore subst names)
+        renderWriteOrdered (writeOrderedBinds [ dataExpr; idExpr ]) rendered (fun ps ->
+            sprintf "blade_display::emit_id(%s, %s, %s, %s, %s)"
+                (escapeStringLit head)
+                (if quoted then "true" else "false")
+                (ps[0])
+                (escapeStringLit metaTail)
+                (ps[1]))
     | IRDisplayJson (rank, dataExpr) ->
         // JSON text of a rank-1/rank-2 numeric array. The helper renders each
         // float at its shortest round-trip digits (blade_display::jsonfloat),
@@ -441,8 +519,10 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         // Reynolds operator wraps kernel
         exprError "reynolds wrapper in expression position"
     | IRZip arrs ->
-        // In expression context (e.g. inside a kernel body), zip produces a tuple
-        $"""std::make_tuple({(arrs |> List.map (exprToCppCore subst names) |> String.concat ", ")})"""
+        // In expression context (e.g. inside a kernel body), zip produces a
+        // tuple; its operands are arguments of one call (writeOrderedBinds)
+        renderWriteOrdered (writeOrderedBinds arrs) (arrs |> List.map (exprToCppCore subst names))
+            (fun ps -> $"""std::make_tuple({(ps |> String.concat ", ")})""")
     | IRStack _ ->
         // Statement-shaped (declares a pool + copy nests, like transpose).
         // Reached only when a stack lands in a bare expression position.
@@ -621,7 +701,16 @@ and private renderBinOpExpr (subst: SubstMap) (names: Map<IRId, string>) (op: IR
     let (la, ra) = int32AdaptedLiterals inferExprType l r
     let lStr = match l with IRLit (IRLitInt n) when la -> int32LiteralToCpp n | _ -> exprToCppCore subst names l
     let rStr = match r with IRLit (IRLitInt n) when ra -> int32LiteralToCpp n | _ -> exprToCppCore subst names r
-    render lStr rStr
+    // WRITE ORDER (writeOrderedBinds): C++ leaves the two operands of every
+    // operator but `&&` / `||` unsequenced (and a call-shaped rendering --
+    // `pow`, `blade_rt::idiv`, a math intrinsic -- is a call); `&&` / `||`
+    // sequence their left operand first and must keep the right one
+    // conditional, so they are never bound.
+    let binds =
+        match op with
+        | IRAnd | IROr -> Set.empty
+        | _ -> writeOrderedBinds [ l; r ]
+    renderWriteOrdered binds [ lStr; rStr ] (fun ps -> render (ps[0]) (ps[1]))
 
 /// exprToCppCore's projection out of a binding held as a FLAT C++ tuple (gap G42).
 and private renderFlatTupleProj (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) : string =
@@ -708,7 +797,22 @@ and private renderAppExpr (subst: SubstMap) (names: Map<IRId, string>) (func: IR
             match a, inferExprType a with
             | (IRVar _ | IRParam _), ArrayElem _ -> [argStr]
             | _ -> [argStr])
-    $"""{funcStr}({(argStrs @ captureArgs |> String.concat ", ")})"""
+    // WRITE ORDER (writeOrderedBinds): an argument that may write is ordered
+    // against the others. The callee is evaluated before the arguments, so a
+    // callee that is not a name, or names a rebindable `let mut` (LEAD.md L10:
+    // `g(swap())` calls the g read BEFORE swap rebinds it -- C++17 sequences
+    // the postfix expression first, but reading a std::function lvalue takes
+    // no snapshot), is the first component; the capture arguments are names
+    // of callables, read after.
+    let calleeParts = if isUnreboundName func then [] else [ func ]
+    let binds = writeOrderedBinds (calleeParts @ args)
+    if binds.IsEmpty then
+        $"""{funcStr}({(argStrs @ captureArgs |> String.concat ", ")})"""
+    else
+        let calleeStrs = if calleeParts.IsEmpty then [] else [ funcStr ]
+        renderWriteOrdered binds (calleeStrs @ argStrs) (fun ps ->
+            let (f, a) = if calleeParts.IsEmpty then (funcStr, ps) else (ps.Head, ps.Tail)
+            $"""{f}({(a @ captureArgs |> String.concat ", ")})""")
 
 /// exprToCppCore's prodsum: the operand binds, the BL8011 co-iteration guard and the fold form.
 and private renderProdSumExpr (subst: SubstMap) (names: Map<IRId, string>) (args: IRExpr list) : string =
@@ -733,11 +837,19 @@ and private renderProdSumExpr (subst: SubstMap) (names: Map<IRId, string>) (args
     // the same way, in its operand position, and freed after the fold:
     // Codex diff review of G265)
     let gatherOf (e: IRExpr) = match e with GatherTeardown r -> Some r | _ -> None
+    // A rebindable NAME before an operand that may write is read at its own
+    // position (nameReadBeforeLaterWrite; L10, decision-6 reviewer N1): the
+    // fold reads plain names inside its loop, after every bound operand, so
+    // `prodsum(arr, swpa(0))` with swpa rebinding arr read the new array. It is
+    // bound BY VALUE (`auto`: the wrapper, the old storage), never `auto&&`.
+    let snapshot = args |> List.mapi (fun i _ -> nameReadBeforeLaterWrite args i)
     let operandBinds =
-        List.zip args rawStrs |> List.mapi (fun i (e, s) ->
-            if isPlainOperand s then None else Some ($"__pg{i}", s, gatherOf e)) |> List.choose id
+        List.zip3 args rawStrs snapshot |> List.mapi (fun i (e, s, snap) ->
+            if snap then Some ($"__pg{i}", s, None, "auto")
+            elif isPlainOperand s then None
+            else Some ($"__pg{i}", s, gatherOf e, "auto&&")) |> List.choose id
     let opStrs =
-        rawStrs |> List.mapi (fun i s -> if isPlainOperand s then s else $"__pg{i}")
+        List.zip rawStrs snapshot |> List.mapi (fun i (s, snap) -> if isPlainOperand s && not snap then s else $"__pg{i}")
     let prodGuard =
         let strs = opStrs
         if args.Length < 2 || not (strs |> List.forall isPlainOperand) then ""
@@ -766,10 +878,10 @@ and private renderProdSumExpr (subst: SubstMap) (names: Map<IRId, string>) (args
             else Some $"if ((int64_t)({b}) != (int64_t)({b0})) blade_rt::panic(\"BL8011\", \"co-iteration extent mismatch\", {(declPanicArgs ())});")
         |> String.concat " "
     let rendered = renderProdSumFold args opStrs
-    let bindDecls = operandBinds |> List.map (fun (n, s, _) -> $"auto&& {n} = {s};") |> String.concat " "
+    let bindDecls = operandBinds |> List.map (fun (n, s, _, decl) -> $"{decl} {n} = {s};") |> String.concat " "
     let gatherFrees =
         operandBinds |> List.rev
-        |> List.choose (fun (n, _, r) -> r |> Option.map (fun r -> $"nested_array_utilities::{r}({n});"))
+        |> List.choose (fun (n, _, r, _) -> r |> Option.map (fun r -> $"nested_array_utilities::{r}({n});"))
         |> String.concat " "
     if prodGuard = "" && bindDecls = "" then rendered
     elif gatherFrees = "" then $"([&]() {{ {bindDecls} {prodGuard} return {rendered}; }}())"
@@ -1023,8 +1135,29 @@ and private renderComposeExpr (subst: SubstMap) (names: Map<IRId, string>) (f: I
     let (clause, spec) = closureValueCaptureOf named
     $$"""{{clause}}(auto... __args){{spec}} { return {{gStr}}({{fStr}}(__args...)); }"""
 
+/// The C++ lvalue of a dense element store `arr(i, ..) = v` (the target only).
+/// A rebindable array name whose subscripts may write (rebind it): the
+/// reference reading takes the storage before the subscripts (L10, decision-6
+/// reviewer N1: `arr(swp(1)) = 5` stores into the OLD array). `arr[..]` calls
+/// Array::operator[] on the VARIABLE, whose data pointer is loaded after the
+/// subscript ran, so the wrapper is copied first and the cell reference taken
+/// through the copy (it shares the pool). The value stays sequenced first
+/// (C++17: the right operand of `=` before the left). The one spelling of a
+/// dense store target: renderAssignExpr and a function body's assignment
+/// statement (CodeGen.genFuncBodyScoped) both take it -- the READ renderer is
+/// no lvalue once it orders its base (the third review's u06: BL9002).
+and renderDenseStoreTarget (subst: SubstMap) (names: Map<IRId, string>) (arr: IRExpr) (idxs: IRExpr list) : string =
+    let arrStr = exprToCppCore subst names arr
+    let idxStr = idxs |> List.map (fun i -> $"[{(exprToCppCore subst names i)}]") |> String.concat ""
+    if nameReadBeforeWrites arr idxs then
+        // the fixed emitter name `__st` (CodeGenEmitterNames.fixedNames), its
+        // subscripts appended
+        let st = "__st"
+        $"([&]() -> auto& {{ auto {st} = {arrStr}; return {st}{idxStr}; }}())"
+    else $"{arrStr}{idxStr}"
+
 /// exprToCppCore's assignment.
-and private renderAssignExpr (subst: SubstMap) (names: Map<IRId, string>) (target: IRExpr) (value: IRExpr) : string =
+and private renderAssignExpr(subst: SubstMap) (names: Map<IRId, string>) (target: IRExpr) (value: IRExpr) : string =
     // A compact-group target (SymIdx / AntisymIdx / HermitianIdx) folds to
     // its canonical cell first -- the write twin of renderIndexExpr's lazy
     // read. A raw `arr[i][j]` on packed storage lands in the wrong cell or
@@ -1038,10 +1171,7 @@ and private renderAssignExpr (subst: SubstMap) (names: Map<IRId, string>) (targe
     let targetStr =
         match target with
         | LVVar id -> Map.tryFind id names |> Option.defaultValue ((localVarName id))
-        | LVIndex (arr, idxs) ->
-            let arrStr = exprToCppCore subst names arr
-            let idxStr = idxs |> List.map (fun i -> $"[{(exprToCppCore subst names i)}]") |> String.concat ""
-            $"{arrStr}{idxStr}"
+        | LVIndex (arr, idxs) -> renderDenseStoreTarget subst names arr idxs
         | LVField (obj, f) -> $"{(exprToCppCore subst names obj)}.{f}"
         | LVOther _ -> exprError "invalid assignment target"
     // Copy-in-place: a sole-owner mut keeps ONE pool for the whole program. The
@@ -1150,6 +1280,15 @@ and renderIndexStore (subst: SubstMap) (names: Map<IRId, string>) arr indices (v
             // (canonicalized) cell, and C++ evaluates an assignment's RHS before
             // its store either way.
             body.Append($"{elemTypeStr} __w = {valueStr}; ") |> ignore
+            // A rebindable array name whose subscripts may rebind it: the
+            // storage is taken before the coordinates are evaluated, as the
+            // dense store takes it (renderAssignExpr; L10, the reviewer's
+            // third pass T1) -- the copied wrapper shares the old pool.
+            let arrStr =
+                if nameReadBeforeWrites arr indices then
+                    body.Append($"auto __st = {arrStr}; ") |> ignore
+                    "__st"
+                else arrStr
             body.Append(sb.ToString()) |> ignore
             let mutable prev = "__w"
             transforms |> List.iteri (fun i (pv, tf) ->
@@ -1164,7 +1303,20 @@ and renderIndexStore (subst: SubstMap) (names: Map<IRId, string>) arr indices (v
 
 // WALKER: evaluator -- chain of named read attempts (compound, wreath, lazy compact, dense partial sub-view); each default None = "not this read form", safe because the chain ends in rawSubscript, the ordinary positional read
 and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : string =
-    let arrStr = exprToCppCore subst names arr
+    // WRITE ORDER (writeOrderedBinds): the array expression is evaluated
+    // before the subscripts. Several read forms below evaluate subscripts in
+    // statements BEFORE the array (the lazy compact read's coordinate fold,
+    // the wreath read's coordinate buffer) or as sibling arguments of one call
+    // (a sparse gather), so an array expression that is not an unrebound name
+    // is bound first when it, or a subscript, may write and the other side is
+    // not inert (`getm(c)(i, j)` with getm writing what i reads). The
+    // temporary's number is past every subscript position, so the forms'
+    // own `__ord<i>` subscript temporaries never shadow it.
+    let flatIdx = indices |> List.collect (function IRTuple cs -> cs | i -> [ i ])
+    let arrTemp = $"__ord{flatIdx.Length}"
+    let bindArr = not (isUnreboundName arr) && (writeOrderedBinds (arr :: flatIdx)).Contains 0
+    let arrRendered = exprToCppCore subst names arr
+    let arrStr = if bindArr then arrTemp else arrRendered
     // Lazy sign-on-read: a compact-group (Symmetric/Antisymmetric/Hermitian,
     // arity >= 2) index whose SOLE slot is fully covered by the indices may be
     // NON-CANONICAL (e.g. A[5][2] on an upper-triangular store). Emit
@@ -1247,6 +1399,32 @@ and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : s
             if anyCompact && indices.Length = totalRank then
                 let elemTypeStr = irTypeToCpp arrTy.ElemType
                 let idxStrs = indices |> List.map (fun i -> exprToCppCore subst names i) |> Array.ofList
+                // WRITE ORDER (writeOrderedBinds): the compact groups' coordinates
+                // are evaluated in the statements below and the plain slots' in
+                // the fetch after them -- and a zero-set tuple returns before the
+                // fetch -- so a subscript that may write is evaluated first, in
+                // written order with every subscript before it, into `__ord<i>`.
+                // So is a PLAIN slot's subscript that may FAIL (not
+                // orderFreeComponent): the zero-set return skipped it, and the
+                // read completed where every other lane fails (RULING.md R3: no
+                // lane may lose a failure; which of two failures comes first is
+                // R2, so only the skipped ones are moved).
+                let ordBinds =
+                    let live = writeOrderLive indices
+                    let plainPositions =
+                        slots
+                        |> List.collect (fun s ->
+                            let a = max 1 s.Rank
+                            List.replicate a (not (s.Symmetry <> SymNone && a >= 2)))
+                        |> List.indexed |> List.filter snd |> List.map fst |> Set.ofList
+                    let failing =
+                        live
+                        |> List.filter (fun (i, p) -> plainPositions.Contains i && not (orderFreeComponent p))
+                        |> List.map fst |> Set.ofList
+                    Set.union (writeBindsThroughLast live) failing
+                let ordDecls =
+                    ordBinds |> Seq.map (fun i -> $"auto __ord{i} = {idxStrs[i]}; ") |> String.concat ""
+                for i in ordBinds do idxStrs[i] <- $"__ord{i}"
                 // Walk slots, consuming arity indices each. For compact groups
                 // emit fold-locals; collect (fetchSubParts, transformChain).
                 let sb = System.Text.StringBuilder()
@@ -1308,6 +1486,7 @@ and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : s
                     let fetch = String.concat "" fetchParts
                     // chain transforms: v0 = transform(base, p0); v1 = transform(v0,p1); ...
                     let body = System.Text.StringBuilder()
+                    body.Append(ordDecls) |> ignore
                     body.Append(sb.ToString()) |> ignore
                     body.Append($"{elemTypeStr} __v = {arrStr}{fetch}; ") |> ignore
                     match transforms with
@@ -1407,8 +1586,10 @@ and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : s
                     // int64-typed coordinate VARIABLE (e.g. a lifted-lambda
                     // param) is a narrowing error in a std::array<size_t>
                     // brace-init (literals and size_t loop vars are exempt).
-                    let coordStrs = coords |> List.map (fun c -> $"(size_t)({(exprToCppCore subst names c)})")
-                    let coordArr = $"""std::array<size_t, {k}>{{{(String.concat ", " coordStrs)}}}"""
+                    let coordRaw = coords |> List.map (exprToCppCore subst names)
+                    let coordArrOf (raw: string list) =
+                        $"""std::array<size_t, {k}>{{{(raw |> List.map (fun c -> $"(size_t)({c})") |> String.concat ", ")}}}"""
+                    let coordArr = coordArrOf coordRaw
                     if List.isEmpty trailingDims then
                         // No trailing dims: scalar cell.
                         Some ($"{arrStr}({coordArr})")
@@ -1422,7 +1603,16 @@ and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : s
                             match trailingIdxs with
                             | t :: _ -> exprToCppCore subst names t
                             | [] -> "0"
-                        Some ($"{arrStr}({coordArr}, {trailStr})")
+                        // WRITE ORDER (writeOrderedBinds): the coordinate array and
+                        // the trailing offset are two arguments of one call.
+                        let trailParts = match trailingIdxs with t :: _ -> [ t ] | [] -> []
+                        let binds = writeOrderedBinds (coords @ trailParts)
+                        if binds.IsEmpty then Some ($"{arrStr}({coordArr}, {trailStr})")
+                        else
+                            let rendered = coordRaw @ (if trailParts.IsEmpty then [] else [ trailStr ])
+                            Some (renderWriteOrdered binds rendered (fun ps ->
+                                let t = if trailParts.IsEmpty then "0" else List.last ps
+                                $"{arrStr}({(coordArrOf (List.take coords.Length ps))}, {t})"))
                     else
                         // Trailing dims remain unindexed: sub-view base pointer.
                         // Any partially-supplied trailing indices then subscript
@@ -1475,21 +1665,23 @@ and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : s
                     |> String.concat ""
                 Some ($"{(cppArrayTypeStr residTy)}{{ {arrStr}.data{subscripts}, {arrStr}.extents + {indices.Length} }}")
             | _ -> None
-    match compoundRead () with
-    | Some code -> code
-    | None ->
-        // The wreath read runs BEFORE the compact fold: a wreath slot passes
-        // lazyCompactRead's `anyCompact` test (it IS packed) and would reach
-        // canon_fold's per-level backstop, which has no spelling for it.
-        (match wreathRead () with
-         | Some code -> code
-         | None ->
-            match lazyCompactRead () with
-            | Some code -> code
-            | None ->
-                match densePartialSubviewExpr () with
+    let read =
+        match compoundRead () with
+        | Some code -> code
+        | None ->
+            // The wreath read runs BEFORE the compact fold: a wreath slot passes
+            // lazyCompactRead's `anyCompact` test (it IS packed) and would reach
+            // canon_fold's per-level backstop, which has no spelling for it.
+            (match wreathRead () with
+             | Some code -> code
+             | None ->
+                match lazyCompactRead () with
                 | Some code -> code
-                | None -> rawSubscript ())
+                | None ->
+                    match densePartialSubviewExpr () with
+                    | Some code -> code
+                    | None -> rawSubscript ())
+    if bindArr then $"([&]() {{ auto {arrTemp} = {arrRendered}; return {read}; }}())" else read
 
 
 and renderMatchExpr (subst: SubstMap) (names: Map<IRId, string>) scrutinee cases : string =
@@ -1920,9 +2112,20 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
                 @ [ $"__r = {wname}(__r, {resultLane});"
                     "return __r;" ]
             $$"""[&]() { {{ompNote}}{{guard}}{{wrapperStr}} {{(String.concat " " stmts)}} }()"""
-        let mayLane = fpReassocEnabled () && foldReorderLicensed callable
+        // Decision 6 (lead ruling L3; S4's G51 (b)): the lanes apply the kernel
+        // to operand pairs the serial chain never forms, so they also need the
+        // fold kernel proved unable to fail (the statement form's audit,
+        // Blade.IRTotality.foldReassocAudit); otherwise the serial chain.
+        let foldFail =
+            if fpReassocEnabled () && foldReorderLicensed callable then
+                match Blade.IRTotality.foldReassocAudit resolveCallable (fun _ -> None) (fun _ -> false) callable with
+                | Ok () -> None
+                | Error why -> Some why
+            else None
+        let mayLane = fpReassocEnabled () && foldReorderLicensed callable && foldFail.IsNone
         recordFoldForm ""
             (if mayLane then $"K-lanes({foldLaneCount})"
+             elif foldFail.IsSome then $"serial ({foldFail.Value}: a reassociated form would apply the kernel to operand pairs the serial chain never forms, and a reorder licence reorders values, not failures)"
              elif foldReorderLicensed callable then serialFoldForm ()
              else unlicensedFoldForm callable)
             "reduce in expression position"

@@ -1,0 +1,17 @@
+// TEST: An earlier statement's failure precedes a later statement's (aborts)
+// ----------------------------------------------------------------------------
+// Decision 6 (2026-12-08), R1 (d): statements run in order, so a failure in
+// an earlier statement precedes any in a later one. `r` fails one way only (a
+// checked cast, BL8006); the later statement `s` would force the deferred map
+// `g`, whose division by zero (BL8013) must not fire: `g` is read by nothing
+// before `s`. One code, its message and its statement's line are pinned.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [1]
+let zs: Array<Int64 like Row> = [0]
+let g = method_for(zs) <@> lambda(v) -> 10 / v
+let r = a((a(0) : Row)) + 1
+let s = g(0) + 1
+// ABORT: BL8006
+// ABORT: outside Row
+// ABORT: .blade:12

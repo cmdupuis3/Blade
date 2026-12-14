@@ -1,0 +1,21 @@
+// TEST: evaluate_once_transpose
+// Decision-6 round, lane i (lead item 3), RULING R1 (a) / (e): the C++ materializer of this form spelled its
+// operand at every use, so a call operand ran several times (and wrote several times). An operand that calls or
+// may write is now bound once, in operand order, in every lane.
+// transpose. Before: C++ cnt = [9], r = [[1, 0, 0], [0, 5, 0], [0, 0, 9]] (once per cell); LLVM and the
+// interpreter cnt = [1].
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+type Three = Idx<3>
+function bm(c: mut Array<Int64 like One>) -> Array<Int64 like Three, Three> = {
+    c(0) = c(0) + 1
+    let r: Array<Int64 like Three, Three> = [[c(0), 0, 0], [0, c(0), 0], [0, 0, c(0)]]
+    r
+}
+let r = transpose(bm(cnt), [0, 1])
+// EXPECT: cnt = [1]
+// EXPECT: r = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]

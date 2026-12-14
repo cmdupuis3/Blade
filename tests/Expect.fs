@@ -509,7 +509,9 @@ let parseMalformedExpectLines (source: string) : string list =
     |> List.map fst
 
 /// Parse the expected-abort message substrings from test source comments.
-/// Format: // ABORT: <substring>   (repeatable — ALL pins must be contained)
+/// Format: // ABORT: <substring>   (repeatable — ALL pins must hold)
+///         // ABORT: <a> || <b>    (one pin, alternatives: holds when the
+///                                  output contains <a> or <b>; abortPinHolds)
 /// Used by "(aborts)" probes: the test must compile, run, and exit nonzero
 /// with every <substring> present in its output (runExecutable merges stderr
 /// into the output, so std::cerr abort messages are visible here). Multiple
@@ -522,6 +524,54 @@ let parseAbortExpectations (source: string) : string list =
             Some (trimmed.Substring(9).Trim())
         else None)
     |> Array.toList
+
+/// The separator of an `// ABORT:` pin's ALTERNATIVES (decision 6,
+/// 2026-12-08: when one statement can fail in more than one admissible way,
+/// WHICH failure is reported is unspecified). `// ABORT: BL8006 || BL8013`
+/// holds when the output contains BL8006 or BL8013. No runtime message
+/// contains the separator, spaces included.
+let abortPinSeparator = " || "
+
+/// The alternatives of one `// ABORT:` pin, each trimmed. A plain pin (no
+/// separator) is its own single alternative, so it is judged exactly as before.
+let abortPinAlternatives (pin: string) : string list =
+    let alts =
+        pin.Split(abortPinSeparator, StringSplitOptions.None)
+        |> Array.map _.Trim()
+        |> Array.filter (fun s -> s <> "")
+        |> Array.toList
+    if alts.IsEmpty then [ pin.Trim() ] else alts
+
+/// Does one `// ABORT:` pin hold on a program's output? A plain pin: the output
+/// contains it. An alternation `A || B`: the output contains A or B.
+let abortPinHolds (output: string) (pin: string) : bool =
+    abortPinAlternatives pin |> List.exists (fun alt -> output.Contains alt)
+
+/// Every pin of a test holds on the output (the pins are a conjunction; each
+/// pin may be an alternation).
+let abortPinsHold (output: string) (pins: string list) : bool =
+    pins |> List.forall (abortPinHolds output)
+
+/// Does any pin carry an alternation? Such a test says its failing statement
+/// has more than one admissible failure, and the differentials judge it by
+/// the pins rather than by comparing the two lanes' error lines (lead ruling
+/// L5 of the decision-6 round): both sides fail, each satisfies the pins, and
+/// the output before the error is equal.
+let hasAbortAlternation (pins: string list) : bool =
+    pins |> List.exists (fun p -> (abortPinAlternatives p).Length > 1)
+
+/// The program output BEFORE its failure: every line up to (not including)
+/// the first `error[` line, a `[stderr]: ` prefix tolerated. What the
+/// differentials compare for a test whose failure is an alternation.
+let textBeforeAbort (output: string) : string =
+    let lines = output.Replace("\r\n", "\n").Split('\n')
+    let isErr (l: string) =
+        let t = l.TrimStart()
+        let t = if t.StartsWith "[stderr]: " then t.Substring 10 else t
+        t.StartsWith "error["
+    match lines |> Array.tryFindIndex isErr with
+    | Some i -> String.Join("\n", lines[0 .. i - 1])
+    | None -> String.Join("\n", lines)
 
 /// Diagnostics-corpus pins (tests/corpus/diagnostics). Formats:
 ///   // ERROR: BL2001                     code only

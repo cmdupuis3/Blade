@@ -2,9 +2,11 @@
 // ----------------------------------------------------------------------------
 // Gap G304, tuples/063 with the bare deferred argument spelled through an
 // alias, in a program that ASSIGNS (the earlier `bump(w)`): the first
-// argument's checked cast (BL8006) fires before the later alias `bad2`
-// divides by zero (BL8013). The llvm lane's statement pre-pass forced `bad2`
-// first in any program that assigns, and reported BL8013.
+// argument fails a checked cast (BL8006) and the later alias `bad2` divides
+// by zero (BL8013). Both fail in one statement, so which failure is reported
+// is unspecified (decision 6, 2026-12-08, R2): the test pins that the
+// statement fails with one of the two, in every lane, and that the earlier
+// statement's write does not stop it failing.
 // ----------------------------------------------------------------------------
 type Row = Idx<1>
 let a: Array<Int64 like Row> = [1]
@@ -21,6 +23,4 @@ function bump(c: mut Array<Int64 like Row>) -> Int64 = {
 let t0 = bump(w)
 function h(k: Int64, p: Array<Int64 like Row>, q: Array<Int64 like Row>) -> Int64 = k + p(0) + q(0)
 let r = h(a((a(0) : Row)), bad2, good |> compute)
-// ABORT: BL8006
-// ABORT: outside Row
-// ABORT: .blade:22
+// ABORT: BL8006 || BL8013

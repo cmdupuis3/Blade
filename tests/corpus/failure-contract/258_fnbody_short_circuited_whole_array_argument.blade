@@ -1,0 +1,31 @@
+// TEST: Function Body Short Circuited Whole Array Argument
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: S1's X1 (probes m08, m11); lead ruling L11;
+// RULING R3 and R1 (a).
+// The right operand of `&&`, and an `if` arm, pass `bad` whole to a call;
+// neither is evaluated (j = 0). The compiled lanes forced `bad` at the
+// statement and failed BL8013 where the interpreter completes. Placed as
+// array-helper calls inside the operand / arm. The taken twin `w` reads a
+// map that cannot fail through the same shapes.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [0]
+let z: Array<Int64 like Row> = [0]
+let bad = method_for(z) <@> lambda(v) -> 1 / v
+let good = method_for(a) <@> lambda(v) -> 10 / (v + 1)
+function h2(k: Int64, p: Array<Int64 like Row>) -> Int64 = k + p(0)
+function u(j: Int64) -> Bool = {
+    let s = j > 0 && h2(j, bad) > 0
+    s
+}
+function w(j: Int64) -> Int64 = {
+    let s = if j > 0 then 1 + h2(j, good) else 0
+    let t = j > 0 && h2(j, good) > 0
+    if t then s else -1
+}
+let r = u(0)
+let q = w(1)
+// EXPECT: a = [0]
+// EXPECT: z = [0]
+// EXPECT: r = false
+// EXPECT: q = 12

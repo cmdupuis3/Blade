@@ -1,0 +1,18 @@
+// TEST: Kernel Curried Read Of A Failing Ragged Map Fails (aborts)
+// ----------------------------------------------------------------------------
+// Decision-6 round, L25 follow-up (lane v); LEAD.md L18, L22; RULING R1 (a), R3.
+// A kernel's cell read of a deferred map that may fail is a forcing use: the
+// whole map is evaluated privately where the cell executes the read, so an
+// unread failing cell (gr's cell (2, 0): 600 / 0) fails the statement. The
+// read here is curried (`gr(row)(col)`, a ragged row read), which reaches the
+// LLVM lane as a view without a `__bfr` helper; it used to read the one cell
+// in place and print ys (a lost failure).
+// Lanes today: all three abort.
+// ----------------------------------------------------------------------------
+let lens: Array<Int64 like Idx<3>> = [3, 2, 1]
+type Ragged3 = RaggedIdx<lens>
+let r: Array<Int64 like Idx<3>, Ragged3> = [[1, 2, 3], [4, 5], [6]]
+let gr = method_for(r) <@> lambda(v) -> 600 / (v - 6)
+type M = Idx<5>
+let ys = method_for(range<M>) <@> lambda(q) -> gr((Int64(q) % 2 : Idx<3>))((0 : Ragged3)) |> compute
+// ABORT: integer division by zero

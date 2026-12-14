@@ -1,0 +1,18 @@
+// TEST: A failure in an untaken arm never fires (aborts)
+// ----------------------------------------------------------------------------
+// Decision 6 (2026-12-08), R3: a lane may never report a failure no
+// admissible evaluation reaches -- an arm is evaluated only after the
+// condition that selects it. The taken arm fails (a checked cast, BL8006);
+// the untaken arm divides by zero twice (BL8013), and neither division may
+// fire. The statement has one admissible failure, so its code, message and
+// line are pinned, in every lane.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [1]
+let zs: Array<Int64 like Row> = [0]
+let z: Int64 = 0
+let c = a(0) > 0
+let t = if c then a((a(0) : Row)) + 1 else 5 / z + 10 / zs(0)
+// ABORT: BL8006
+// ABORT: outside Row
+// ABORT: .blade:14

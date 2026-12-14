@@ -1,0 +1,18 @@
+// TEST: Block Arm Before Tuple Tail Force (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l, the block veto lifted; RULING R1 (d), R3. The
+// tuple-tail form of 204: the arm in the block's let reads g, and only the
+// tuple tail reads it unconditionally. The tail is a later region, so it
+// cannot admit the arm. Refused BL6002.
+// ----------------------------------------------------------------------------
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 2]
+let c: Int64 = 0
+let g = method_for(x) <@> lambda(v) -> 10 / v
+let r = {
+    let a = if c > 0 then g(0) else 0
+    (a, g(1))
+}
+// ERROR: BL6002 @ 11:1
+// ERROR-CONTAINS: an `if` value whose arm forces the deferred computation `g`
+// REJECT-AT: lower

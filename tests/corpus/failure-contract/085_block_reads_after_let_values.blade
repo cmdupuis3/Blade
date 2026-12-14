@@ -1,0 +1,13 @@
+// TEST: A Block Reading A Deferred Map After A Let Prints It
+// Survey S2 entry "G77 / G60 (block hoist)"; RULING R1 (a): with each deferred read of a top-level block
+// forced just before the let that reads it (lane c, decision-6 round), a run that completes computes and
+// prints the same values and the same set of bindings as before: every map the block reads still prints.
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 2]
+let g = method_for(x) <@> lambda(v) -> 10 / v
+let r = {
+    let early = x((x(0) : Row))
+    g(0) + g(1) + early
+}
+// EXPECT: g = [10, 5]
+// EXPECT: r = 17

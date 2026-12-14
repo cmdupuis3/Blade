@@ -1,0 +1,17 @@
+// TEST: Licensed omp fold of a deferred map whose kernel may fail gets no team
+// ----------------------------------------------------------------------------
+// Decision 6, lead ruling L3, survey S4's G51 (b), RULING R3. The deferred-map twin of 300:
+// a `where comm, omp` kernel that may fail over an uncomputed map. The default build used to
+// chunk the nest across a team (Path B, `chunkable`), each chunk's partial seeded from its
+// own first cell: a chunk starting at cell 2000 (a chunk head for 2, 4 and 8 threads) starts
+// AT -9.5e18 and casts -9.5e18 + 0 -- BL8014 in the C++ lane at those team sizes, never in
+// the serial chain. The chunk plan now needs the kernel and seed proved unable to fail; the
+// fold keeps the serial chain, and the omp census line says why (`[omp] requested but
+// emitted serial: the fold kernel may fail (...)`).
+// ----------------------------------------------------------------------------
+type I = Idx<4000>
+let big: Float64 = 9.0e18
+let neg: Float64 = -9.5e18
+let nil: Float64 = 0.0
+let s = reduce(method_for(range<I>) <@> lambda(i) -> (if i == 0 then big else (if i == 2000 then neg else nil)), lambda(p: Float64, q: Float64) where comm(p, q), omp -> Float64(Int64(floor(p + q))), 0.0)
+// EXPECT: s = -5e+17

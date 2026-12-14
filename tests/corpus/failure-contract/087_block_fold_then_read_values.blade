@@ -1,0 +1,17 @@
+// TEST: A Block Folding A Deferred Map Then Reading It Prints It
+// Survey S2 entry "G77 / G60 (block hoist)"; RULING R1 (a): with each deferred read of a top-level block
+// forced just before the let that reads it (lane c, decision-6 round), a run that completes computes and
+// prints the same values and the same set of bindings as before: every map the block reads still prints.
+// The fold's let evaluates g's cells (its producer is spliced into the fold), and g itself is stored at
+// the later read, which makes it print.
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 2]
+let g = method_for(x) <@> lambda(v) -> 10 / v
+let r = {
+    let early = x((x(0) : Row))
+    let s = reduce(g, (+))
+    let t = g(0)
+    s + t + early
+}
+// EXPECT: g = [10, 5]
+// EXPECT: r = 27

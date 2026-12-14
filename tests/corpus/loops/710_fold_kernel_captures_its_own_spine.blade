@@ -1,10 +1,10 @@
 // TEST: Fold Kernel Captures Its Own Spine (rejects)
-// BORROW (2026-11-23): now refused at the write (BL4005, formalism 10.2): an uncomputed value
-// over the written storage is still used after it. The text below is the schedule it witnessed (gap G214).
-// Gap G214 (round 4 wave 8): the fold kernel captures p, the deferred map the
-// fold itself consumes. The capture forces p once under its own name (it
-// prints) and the fold reads that stored snapshot. The C++ lane raised an
-// internal error (BL9001) on this shape.
+// Refused at the write (BL4005, formalism 10.2, the borrow): d is an uncomputed
+// map over x, and w = d(0) reads it after the write to x. The fold over p (a
+// map of d) has a kernel that reads extents(p), its own spine; a kernel reads
+// privately where it executes the read, which neither stores a map nor ends a
+// borrow. (Gap G214 once forced p under its own name here; the C++ lane once
+// raised an internal error, BL9001, on the shape.)
 let mut x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
 let d = method_for(x) <@> lambda(v) -> v * 2.0
 let p = method_for(d) <@> lambda(v) -> v + 1.0

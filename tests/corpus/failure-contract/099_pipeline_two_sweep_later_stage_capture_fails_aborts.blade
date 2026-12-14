@@ -1,0 +1,14 @@
+// TEST: A Two-Sweep Pipeline's Later Stage Capture That Fails Fails The Pipeline (aborts)
+// Survey S3 entry "G242 (1)" (lifted by lane c); RULING R1 (b): the first stage is a block-bodied named function
+// (the two-sweep path), total on these cells; the second stage's capture fails. The C++ lane forces it in
+// the pipeline's prelude (it was forced between the sweeps); every lane fails on it. Single-fault.
+type A = Array<Int64 like Idx<2>>
+let backing: A = [2, 4]
+let delayed = method_for(backing) <@> lambda(e: Int64) -> Int64(floor(sqrt(Float64(e) - 3.0)))
+function first(v: Int64) -> Int64 = {
+    let q = 8 / v
+    q
+}
+let k = object_for(first) >>@ object_for(lambda(v: Int64) -> v + delayed(0))
+let ys = k <@> backing |> compute
+// ABORT: BL8014

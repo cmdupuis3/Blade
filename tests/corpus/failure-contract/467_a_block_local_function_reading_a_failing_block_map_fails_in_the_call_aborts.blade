@@ -1,0 +1,19 @@
+// TEST: A Block Local Function Reading A Failing Block Map Fails In The Call (aborts)
+// Wave 3 group (iii) (lane c), review point (b): A MAP LOCAL TO A TOP-LEVEL BLOCK that a block-local callable uses is
+// evaluated privately where the call executes the use, never where the closure is formed (LEAD.md L12 / L14 / L18,
+// R3). The C++ lane makes such a map a marker when its value reads only module bindings (installDeferredCaptureValues):
+// the callable is main-local and evaluates it from them.
+// k(1) evaluates gb whole, privately, in the call: gb fails at its cell 2 (single fault, BL8013 in k), in the
+// statement s1; s0 and s2 never print. Agrees today: C++ (lane c) and the interpreter; the LLVM lane completes
+// with s1 = 31 (it reads one cell; lane v).
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 2, 0, 4, 5]
+let h = lambda(w: Array<Int64 like I>) -> w(0)
+let s0 = 7
+let s1 = {
+    let gb = method_for(r1) <@> lambda(v) -> 60 / v
+    function k(q: Int64) -> Int64 = q + gb(1)
+    k(1)
+}
+let s2 = 9
+// ABORT: BL8013

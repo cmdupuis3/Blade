@@ -1,0 +1,16 @@
+// TEST: private-memo 049 (LLVM emission): a compound map's slot carries its kept count and positions
+// Decision-6 round, L25 (1) (lane v): gc is a may-fail map over `compound(x, keep)` (run-time cardinality);
+// a kernel's keyed reads and a function body's keyed reads evaluate it privately, so the LLVM lane fills
+// ONE slot at the first executed use and carries the compound's kept count and position table beside it
+// (they are defined in the fill branch, which does not dominate the reads). Values equal with
+// BLADE_PRIVATE_MEMO=0; the three lanes agree.
+type N = Idx<20>
+let x = method_for(range<N>) <@> lambda(i) -> Int64(i) % 7 |> compute
+let keep = mask(x, lambda(v) -> v > 0)
+let cx = compound(x, keep)
+let gc = method_for(cx) <@> lambda(v) -> 600 / v
+function h(q: Int64) -> Int64 = q + gc((q : N)) + gc((q + 1 : N))
+let a = h(1) + h(2)
+let ys = method_for(range<N>) <@> lambda(i) -> gc(((Int64(i) * 7 + 1) % 7 + 1 : N)) * 10 + gc(((Int64(i) * 3 + 2) % 6 + 1 : N)) |> compute
+// EXPECT: a = 1403
+// EXPECT: ys = [3200, 3100, 3200, 3100, 3200, 3100, 3200, 3100, 3200, 3100, 3200, 3100, 3200, 3100, 3200, 3100, 3200, 3100, 3200, 3100]

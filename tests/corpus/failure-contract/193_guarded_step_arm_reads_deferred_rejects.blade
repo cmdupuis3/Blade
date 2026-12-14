@@ -1,0 +1,22 @@
+// TEST: Guarded Step Arm Reads Deferred (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 top-level loop steps (lead
+// ruling L2); RULING R3 and R1 (a).
+// The step of 192 under a `while` guard: g is read only after the guard (on
+// the step's spine and in its arm), so it is forced only while the guard
+// holds -- here never (z(0) > 0 is false), and a lane forcing g at the
+// statement printed it where the interpreter did not. Refused BL6002.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 10 / (v + 1)
+type Step = Idx<3>
+let rec a: Array<Int64 like Step> =
+    match a with
+    | zero -> zero
+    | zero :: s -> zero :: 1
+    | prefix :: n while z(0) > 0 -> prefix :: g(0) + (if prefix(n - 1) > 5 then g(0) else 0)
+let t = reduce(a, (+))
+// ERROR: BL6002 @ 13:1
+// ERROR-CONTAINS: a recursive array's step forces the deferred computation `g`
+// REJECT-AT: lower

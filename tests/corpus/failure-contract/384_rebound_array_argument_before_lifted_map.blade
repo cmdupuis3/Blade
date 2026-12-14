@@ -1,0 +1,22 @@
+// TEST: rebound_array_argument_before_lifted_map
+// Review R3 (decision-6 round, lane i), RULING R1 (e): an array name a WHOLE assignment reaches is read where it is
+// written; no lane-safe `let` holds one (a let of an array name is a copy in the LLVM lane), so a writing operand
+// is not moved ahead of it.
+// rd3 must read the OLD cnt ([0]). Before: r = 4070 (C++, interpreter; the LLVM lane declines the rebinding).
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+function h3(k: Int64, q: Array<Int64 like One>) -> Int64 = k * 100 + q(0)
+function hh(k: Int64, j: Int64) -> Int64 = k * 100 + j
+function rd3(a: Array<Int64 like One>, k: Int64, q: Array<Int64 like One>) -> Int64 = a(0) * 10 + k + q(0) * 1000
+function swapc() -> Int64 = {
+    cnt = [7]
+    0
+}
+let two: Array<Int64 like One> = [2]
+let r = rd3(cnt, swapc(), method_for(two) <@> lambda(v) -> v * 2 |> compute)
+// EXPECT: cnt = [7]
+// EXPECT: r = 4000

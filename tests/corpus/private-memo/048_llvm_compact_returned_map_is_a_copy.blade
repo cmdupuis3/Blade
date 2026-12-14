@@ -1,0 +1,12 @@
+// TEST: private-memo 048 (LLVM emission): a compact map returned whole is a copy of the slot
+// Decision-6 round, L25 (1) / EMISSION.md section 4 (lane v): fr returns the may-fail SymIdx map g whole; each
+// call hands out a copy of the compact slot (the caller owns a call's result). Values equal with
+// BLADE_PRIVATE_MEMO=0.
+type N = Idx<4>
+let src: Array<Int64 like N> = [1, 2, 3, 4]
+let g = method_for(src, src) <@> lambda(a: Int64, b: Int64) where comm(a, b) -> 120 / (a + b)
+function fr(q: Int64) = g
+let a = reduce(fr(0), (+), axes = 2)
+let b = fr(1)(0, 3) + fr(2)(3, 0)
+// EXPECT: a = 435
+// EXPECT: b = 48

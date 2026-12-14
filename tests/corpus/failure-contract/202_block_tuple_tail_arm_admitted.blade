@@ -1,0 +1,20 @@
+// TEST: Block Tuple Tail Arm Admitted
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l, the block veto lifted; RULING R1 (a), R2. A
+// block's TUPLE tail is a region of its own (the C++ lane forces its reads
+// at the tuple's binding after the lets, the LLVM lane where the members
+// take them): an arm in the tail reads g and the tail reads g
+// unconditionally, so it is admitted. g prints in every lane.
+// ----------------------------------------------------------------------------
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 2]
+let c: Int64 = 0
+let g = method_for(x) <@> lambda(v) -> 10 / v
+let r = {
+    let m = x((x(0) : Row))
+    ((if c > 0 then g(0) else 0) + g(1), m)
+}
+// EXPECT: x = [1, 2]
+// EXPECT: c = 0
+// EXPECT: g = [10, 5]
+// EXPECT: r = (5, 2)

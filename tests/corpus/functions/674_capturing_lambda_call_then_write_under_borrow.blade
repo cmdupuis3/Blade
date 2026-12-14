@@ -1,0 +1,13 @@
+// TEST: A Capturing Lambda Call Then A Write Under The Borrow (rejects)
+// Refused at the write (BL4005, formalism 10.2, the borrow): d is an uncomputed
+// map over x, and the read z = d(0) uses it after the write to x, so x is
+// read-only until then. The let-bound lambda f reads d privately where its call
+// executes (a callable body reads privately), which neither stores d nor ends
+// the borrow. (Gap G238 once read a snapshot of d here.)
+let mut x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let d = method_for(x) <@> lambda(v) -> v * 2.0
+let f = lambda(v: Float64) -> d(0) * v
+let r = f(1.0)
+x(0) = 10.0
+let z = d(0)
+// ERROR: BL4005 @ 10:1

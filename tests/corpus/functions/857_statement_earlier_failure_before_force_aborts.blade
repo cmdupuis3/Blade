@@ -1,0 +1,21 @@
+// TEST: Statement Earlier Failure Before Force (aborts)
+// ----------------------------------------------------------------------------
+// Gap G77, the tenth Codex look of W4B-A, as decision 6 reads it (the
+// decision-6 round, lane l; S2 thread 1; formerly the refusal
+// functions/857_statement_earlier_failure_before_force_rejects). A checked
+// read with an index cast comes first in the statement, then g(0), then an
+// `if` whose arm reads g. Before decision 6 the arm's read was refused
+// BL6002 because the C++ pre-pass forces g at the statement's start, ahead
+// of the cast. Which failure of a statement is reported is no longer
+// contract (RULING R2), and g is forced at an unconditional position of the
+// statement (U(S)), so the read is admitted. Here only the cast fails (g is
+// total: a single-fault statement, R1 (b)): BL8006, in every lane (the
+// program is a top-level statement, despite the directory).
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [2]
+let g = method_for(z) <@> lambda(v) -> 10 / (v + 1)
+let r = z((z(0) : Row)) + g(0) + (if z(0) > 0 then g(0) else 0)
+// ABORT: BL8006
+// ABORT: index cast out of range
+// ABORT: .blade:17

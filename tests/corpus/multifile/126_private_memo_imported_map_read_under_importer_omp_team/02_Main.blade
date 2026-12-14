@@ -1,0 +1,10 @@
+// TEST: Private Memo Imported Map Read Under An Importer Omp Team
+// MODULE: Main
+module Main
+import MemoLib
+type J = Idx<5>
+let qs: Array<Int64 like J> = [1, 2, 3, 4, 5]
+function par(q: Int64) where omp -> Int64 = MemoLib.rd(q) * 2
+let ys = method_for(qs) <@> par |> compute
+let s = reduce(ys, (+))
+// EXPECT: s = 2130

@@ -1,0 +1,15 @@
+// TEST: private-memo 087 lazy fill: a lambda kernel reads one cell of a map that may fail per cell
+// The twin of private-memo/021 whose producer may fail (`4 / k`): the kernel's read of `g(2)` goes through a read
+// helper, and since `g` may fail the read evaluates the whole map; the slot is filled once, at the first cell,
+// and every later cell reads it (the cost check of lead ruling L18), in the C++ lane (`__blade_memo<id>`) and
+// the LLVM lane (`@blade_memo_<id>`). (021's map is total: each read evaluates the kernel at one cell, and no
+// slot is built.) Same values with BLADE_PRIVATE_MEMO=0 and in the interpreter.
+type I = Idx<8>
+let src = method_for(range<I>) <@> lambda(i) -> 0.5 * Float64(i) |> compute
+let k: Int64 = 2
+let g = method_for(src) <@> lambda(e) -> e * Float64(4 / k) + 1.0
+let ys = method_for(src) <@> lambda(x) -> x + g(2) |> compute
+let s = reduce(ys, (+))
+// EXPECT: src = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5]
+// EXPECT: ys = [3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5]
+// EXPECT: s = 38.0

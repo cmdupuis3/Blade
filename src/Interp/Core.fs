@@ -78,6 +78,10 @@ type InterpHooks = {
     /// value out of a suspended computation (e.g. a deferred array feeding
     /// IRIndex / IRExtent / IRRank).
     Force: InterpState -> Env -> Value -> Value
+    /// `Force` for ONE CELL READ (an IRIndex whose result is a scalar): the
+    /// value is read and dropped, never kept, so a private-memo slot may serve
+    /// it in place (InterpState.MemoSlots); `Force` hands a slot out as a copy.
+    ForceCell: InterpState -> Env -> Value -> Value
 }
 
 /// One interpreter run's mutable accounting plus the shared read-only tables.
@@ -142,15 +146,18 @@ and InterpState = {
     /// auto-prints (mirroring genPrintStatements' forcedDeferredIdsCell); one
     /// that stayed deferred prints nothing. Populated by Loops.force.
     ForcedDeferred: HashSet<IRId>
-    /// How many calls of a capture-free callable (a source-level FUNCTION:
-    /// named functions reach module bindings directly, never through a
-    /// capture) are live. A module-level deferred map forced while it is
-    /// positive is evaluated privately -- not memoized into its root cell,
-    /// not registered in ForcedDeferred -- because the compiled lanes force it
-    /// inside the function body, block-scoped and unprinted (gap G75,
-    /// formalism 10.2). A capturing lambda (a top-level kernel) does not
-    /// count: the compiled lanes force its captures at the enclosing
-    /// statement, which at module level prints.
+    /// How many CALLABLE BODIES are executing: every call (`evalCall`: a named
+    /// function, a lambda, a block-local function, a read helper, a hoisted
+    /// kernel part, at any depth) and every kernel body the traversals
+    /// evaluate inline (Loops.evalKernelBody: map and fold kernels, join legs,
+    /// composition and `<$>` stages, sort and group_by keys). A module-level
+    /// deferred map forced while it is positive is evaluated PRIVATELY -- not
+    /// memoized into its root cell, not registered in ForcedDeferred, so not
+    /// printed -- because a callable body is a function body (gap G75,
+    /// formalism 10.2; the owner's rule (c) and "Read privately", lead
+    /// rulings L12, L14, L18, L22): a capture entry of a deferred map is only
+    /// the marker "this body names it", never a force where the closure is
+    /// formed or at a traversal's prelude.
     mutable FunctionCallDepth: int
     /// The PRIVATE operands of the fold being evaluated (gap G243;
     /// Loops.resolveFusedArraySource), by binding id: a later private operand
@@ -188,11 +195,75 @@ and InterpState = {
     /// it was evaluated at and its value. Reused only at the same count, and
     /// only filled when the evaluation itself wrote nothing.
     ReadMemo: Dictionary<Value, struct (int64 * Value)>
+    /// THE PRIVATE MEMO (rule `private-memo v1`, gate BLADE_PRIVATE_MEMO; lead
+    /// rulings L13, L16, L18, L19; m_scratch EMISSION.md section 6): every
+    /// member of an alias class the planner ADMITTED (`OptimizePrivateMemo`,
+    /// read once when the state is built, in the flow that runs the program).
+    /// Empty: no map is memoized (the gate is off, the planner declined every
+    /// map, or the flow holds no plan or another program's) and every private use evaluates the map
+    /// afresh, as a named function body always did. Each member keeps its OWN
+    /// slot (an alias's private evaluation reads its root through the root's
+    /// slot), so a slot only ever holds the value of the binding it is keyed
+    /// by.
+    MemoPlans: Set<IRId>
+    /// A plan table this run IGNORED because it is not this program's (lead
+    /// ruling L27; memoPlansOf): the first plan that does not belong, by its
+    /// map. None: the table was this program's, or empty. The test harnesses
+    /// assert it is None (Run.InterpResult.IgnoredPlanTable).
+    IgnoredPlan: string option
+    /// The slots: binding id -> (the write count it was filled at, its value). The
+    /// interpreter has no threads, so the plan's three fill modes are one
+    /// here: LAZY -- the first executed private forcing use fills the slot
+    /// (a failing fill raises there, in that statement, and leaves no slot),
+    /// a later one reads it. A slot is read only at the write count it was
+    /// filled at, and filled only by an evaluation that itself wrote nothing
+    /// (lead ruling L24): the interpreter is the REFERENCE lane and does not
+    /// rest on the planner's legality proof (the borrow judgment, L19), which
+    /// the compiled lanes do rely on -- were its reuse to rest on the same
+    /// proof, `blade test interp` could never see a planner defect. With the
+    /// guard a slot cannot differ from a fresh evaluation whatever the plan
+    /// says; the planner's admission is a performance gate here, nothing more.
+    /// Reading A only (BLADE_INTERP_READING=use keeps its own per-write-count
+    /// reuse, ReadMemo). Held to the end of the run (L16).
+    MemoSlots: Dictionary<IRId, struct (int64 * Value)>
 }
 
 /// The header's fixed frame-store size (cpp/blade_runtime.hpp: `Frame stack[64]`).
 [<Literal>]
 let FrameCap = 64
+
+/// The private memo's admitted maps for THIS program: every alias-class member
+/// of the plans in the current flow's table (`OptimizePrivateMemo.allPlans`),
+/// and the table ignored, if one was. The table is ambient (an AsyncLocal), so
+/// a flow that did not lower this program reads an empty or a FOREIGN table. A
+/// foreign one is IGNORED (lead ruling L27): the memo is off for the run --
+/// sound, the write-count guard holds whatever the table says -- and the state
+/// records the first plan that does not belong (`InterpState.IgnoredPlan`), so
+/// a test harness can assert that its transport carried the right table. Never
+/// an error: ids and names are not program identity (a re-lowered notebook cell
+/// reuses both), and a user's session must not reach an internal error. A plan
+/// belongs when its map -- its id, under the name the plan gives it, declared at
+/// the span the plan records (`MapSpan`, read against the declaration table this
+/// program carries, `IRProgram.DeclSpans`, which Run installs before the state is
+/// built), and every member of its alias class -- is a top-level binding of this
+/// program. (A merged multi-module program names an imported binding
+/// `Module.name`.)
+let private memoPlansOf (modul: IRModule) : Set<IRId> * string option =
+    let names = modul.Bindings |> List.map (fun b -> (b.Id, b.Name)) |> Map.ofList
+    let thisProgramsMap (p: Blade.OptimizePlans.PrivateMemoPlan) =
+        match Map.tryFind p.MapId names with
+        | Some n when n = p.MapName || n.EndsWith ("." + p.MapName) ->
+            let declared =
+                let s = Blade.IR.declSpanOf n
+                if s.StartLine > 0 then s else Blade.IR.declSpanOf p.MapName
+            declared = p.MapSpan
+            && p.AliasClass |> List.forall names.ContainsKey
+        | _ -> false
+    let plans = Blade.OptimizePrivateMemo.allPlans ()
+    match plans |> List.tryFind (fun p -> not (thisProgramsMap p)) with
+    | Some foreign ->
+        (Set.empty, Some $"`{foreign.MapName}` (id {foreign.MapId}, declared at line {foreign.MapSpan.StartLine})")
+    | None -> (plans |> List.collect _.AliasClass |> Set.ofList, None)
 
 /// Build the interpreter state for a lowered module: the callables table
 /// (reusing IRPrint.buildCallablesTableForModule so let-bound lambda aliases resolve
@@ -209,6 +280,7 @@ let makeStateWith (reading: DeferReading) (modul: IRModule) (limits: InterpLimit
     // module's own ids (same floor CodeGen uses -- see CodeGen.genMainProgram's
     // `builder.EnsureAtLeast(0x40000000)`).
     builder.EnsureAtLeast(0x40000000)
+    let (memoPlans, ignoredPlan) = memoPlansOf modul
     { Limits = limits
       Steps = 0L
       Depth = 0
@@ -242,7 +314,11 @@ let makeStateWith (reading: DeferReading) (modul: IRModule) (limits: InterpLimit
       // keyed on the suspension OBJECT: every use of one binding reads the
       // same VDeferred out of its cell (Value's own equality is reference
       // equality too; the comparer says so here, where it matters)
-      ReadMemo = Dictionary<Value, struct (int64 * Value)>(HashIdentity.Reference) }
+      ReadMemo = Dictionary<Value, struct (int64 * Value)>(HashIdentity.Reference)
+      // the plan answers for every member of an admitted alias class
+      MemoPlans = memoPlans
+      IgnoredPlan = ignoredPlan
+      MemoSlots = Dictionary<IRId, struct (int64 * Value)>() }
 
 /// `makeStateWith` under the reading BLADE_INTERP_READING selects now.
 let makeState (modul: IRModule) (limits: InterpLimits) : InterpState =
@@ -508,9 +584,12 @@ let private forceValue (st: InterpState) (env: Env) (v: Value) : Value =
     | _ -> v
 
 /// Is this array eligible for the assignable-let deep copy? Mirrors the
-/// C++ side's dense-only guard in genVarAliasBinding (plain dense or
-/// symmetric-compact Array<T,N>): ragged-family / dep-idx / compound index
-/// tags -- and any ragged backing store -- keep the historical alias.
+/// C++ side's guard in genVarAliasBinding: it ADMITS every pool kind the C++
+/// lane copies as one `Array<T,N>` -- plain dense AND compact (SymIdx /
+/// AntisymIdx / HermitianIdx, wreath) pools, despite the name -- and refuses
+/// the ragged family, dep-idx, compound and sparse index tags and any ragged
+/// backing store, which keep the historical alias. (Not the private memo's
+/// test: its slot keeps every array kind, Loops.privateEval.)
 let isDenseCopyableArray (ba: BladeArray) : bool =
     (match ba.Data with SRagged _ -> false | _ -> true)
     && ba.IndexTypes |> List.forall (fun ix ->
@@ -1173,7 +1252,22 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     //      deferred array input first, then delegate to ArrayOps (state-free -- it
     //      takes only the array + evaluated indices).
     | IRIndex (arrExpr, indices, _) ->
-        (match forceValue st env (evalExpr st env arrExpr) with
+        // a read whose result is a SCALAR keeps nothing of the array, so a
+        // private-memo slot may serve it in place (ForceCell); a partial read
+        // is a view of the array's storage and takes the copying force
+        let av = evalExpr st env arrExpr
+        let forced =
+            match av with
+            | VDeferred _ | VLoopObj _ ->
+                let cellRead =
+                    match (try Some (stripUnits (typeOf expr)) with ex when not (Blade.Failure.mustSurface ex) -> None) with
+                    | Some (ArrayElem _) | None -> false
+                    | Some _ -> true
+                (match st.Hooks with
+                 | Some h when cellRead -> h.ForceCell st env av
+                 | _ -> forceValue st env av)
+            | _ -> av
+        (match forced with
          | VArray ba ->
              let idxVals = indices |> List.map (evalExpr st env)
              ArrayOps.indexArray ba idxVals
@@ -1462,10 +1556,11 @@ and evalCall (st: InterpState) (callable: IRCallable) (captures: Map<IRId, Value
                             $"arity mismatch calling '{callable.Name}' (expected {(List.length ps)}, got {(List.length args)})",
                             None, 0))
     List.iter2 (fun (p: IRParam) (a: Value) -> envBind frame p.VarId (coerceScalarTo p.Type a) |> ignore) ps args
-    // A capture-free callable is a function body (see FunctionCallDepth). Not
-    // restored on a panic path: an escaping InterpPanic ends the run.
-    let isFunctionBody = List.isEmpty callable.Captures
-    if isFunctionBody then st.FunctionCallDepth <- st.FunctionCallDepth + 1
+    // EVERY callable body is a function body (see FunctionCallDepth; rule (c),
+    // L12, L14, L18, L22): a lambda's, a block-local function's and a read
+    // helper's too, whatever its captures. Not restored on a panic path: an
+    // escaping InterpPanic ends the run.
+    st.FunctionCallDepth <- st.FunctionCallDepth + 1
     // THE GUARD LOCATION RULE (gap G76), the compiled lanes' `declPanicArgs` /
     // `declLocArgs`: an unlocated runtime GUARD (empty reduce, key / shape /
     // extent check, non-exhaustive match) raised in the body of a callable the
@@ -1487,11 +1582,13 @@ and evalCall (st: InterpState) (callable: IRCallable) (captures: Map<IRId, Value
             let r = evalExpr st frame callable.Body
             // A function body hands its caller a VALUE: a returned deferred
             // ARRAY (a projected member of a module tuple: G190 (d), round 4
-            // wave 8) is forced HERE, while the force is still private
-            // (FunctionCallDepth > 0), never at the caller as a module force
-            // that would register and print the map (Codex diff review).
+            // wave 8; a lambda returning a captured module map: S5 A.2 row
+            // 14, L22 "a function result is a value") is forced HERE, while
+            // the force is still private (FunctionCallDepth > 0), never at the
+            // caller as a module force that would register and print the map
+            // (Codex diff review).
             match r with
-            | VDeferred (e, _) when isFunctionBody && (try (match stripUnits (typeOf e) with ArrayElem _ -> true | _ -> false) with _ -> false) ->
+            | VDeferred (e, _) when (try (match stripUnits (typeOf e) with ArrayElem _ -> true | _ -> false) with ex when not (Blade.Failure.mustSurface ex) -> false) ->
                 forceValue st frame r
             | r -> r
         with
@@ -1500,7 +1597,7 @@ and evalCall (st: InterpState) (callable: IRCallable) (captures: Map<IRId, Value
             let s = if s.StartLine > 0 then s else Blade.IR.declSpanOf callable.SourceName
             if s.StartLine > 0 && s.File.IsSome then raise (InterpPanic (code, msg, s.File, s.StartLine))
             else raise (InterpPanic (code, msg, None, -1))
-    if isFunctionBody then st.FunctionCallDepth <- st.FunctionCallDepth - 1
+    st.FunctionCallDepth <- st.FunctionCallDepth - 1
     if not inlineHoist then popFrame st
     if not inlineHoist then st.Depth <- st.Depth - 1
     // A NAMED function converts at `return` to its declared type's width, as

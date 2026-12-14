@@ -1,0 +1,21 @@
+// TEST: Lgamma Before If Force (aborts)
+// ----------------------------------------------------------------------------
+// Gap G77, the thirteenth Codex look of W4B-A, as decision 6 reads it (the
+// decision-6 round, lane l; formerly the refusal
+// loops/597_lgamma_before_if_force_rejects). `lgamma` panics BL8008 outside
+// x > 0 (formalism 2.4). It sits in the block's first let; the tail `if`
+// reads g in its condition and arm. The lets of a block are statements
+// (RULING R1 (d)) and both compiled lanes force g at the tail now, so the
+// tail is a region of its own whose condition forces g: admitted. g is
+// total; the lgamma let fails, BL8008, in every lane (the LLVM lane falls
+// back to the C++ lane for lgamma).
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 10 / (v + 1)
+let r = {
+    let t: Float64 = lgamma(0.0)
+    if g(0) > 0 then Float64(g(0)) + t else t
+}
+// ABORT: BL8008
+// ABORT: lgamma: argument must be positive

@@ -1043,8 +1043,12 @@ let runCellEpilogueTests () : BlockResult =
     // application `object_for(group_h) <@> op` (bare and `|> compute`d, the
     // direct call `|> compute`d as its twin), with a FAILING compact-returning
     // kernel (kfail), a DEFERRED operand (dop), a deferred FAILING operand the
-    // kernel ignores (dfign) and uses (dfuse), and two competing failing
-    // deferred operands (compete: BL8013 in the first, BL8014 in the second).
+    // kernel ignores (dfign) and uses (dfuse), and two deferred operands of
+    // which the first fails and the second is total (compete: BL8013 in da,
+    // db forced beside it; single-fault since decision 6, 2026-12-08 -- with
+    // both failing, which one the statement reports is unspecified, so the
+    // checks below, which compare the error lines across lanes, would pin
+    // what is not contract).
     // Per scenario, the SELECTED normalized lines -- the printed `name = value`
     // lines (x0 / c0 excluded) and the `error[..]` / `--> <file>:<line>` /
     // `at <frame>` lines -- are the
@@ -1070,7 +1074,7 @@ let runCellEpilogueTests () : BlockResult =
             Some "error[BL8013]: integer division by zero", "--> <file>:10", [])
            ("dfuse", "let jf = method_for(range<P, S>) <@> lambda(a, s) -> Float64(24 + a) * Float64(7 / zz)\nlet before: Float64 = 2.5\n", "group_h", "jf", true,
             Some "error[BL8013]: integer division by zero", "--> <file>:10", [])
-           ("compete", "let da = method_for(range<P, S>) <@> lambda(a, s) -> Float64(a) * Float64(7 / zz)\nlet db = method_for(range<P, S>) <@> lambda(a, s) -> Float64(Int64(floor(Float64(a) / 0.0 * 0.0)))\nlet before: Float64 = 3.5\n", "g2", "da, db", true,
+           ("compete", "let da = method_for(range<P, S>) <@> lambda(a, s) -> Float64(a) * Float64(7 / zz)\nlet db = method_for(range<P, S>) <@> lambda(a, s) -> Float64(a)\nlet before: Float64 = 3.5\n", "g2", "da, db", true,
             Some "error[BL8013]: integer division by zero", "--> <file>:10", []) ]
      let keep (l: string) =
          let l = l.Trim()

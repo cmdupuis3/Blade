@@ -33,7 +33,10 @@
 //
 // Verdicts per program:
 //   PASS  identical C++ ("optimizer inert"), or different C++ and identical
-//         normalized output + exit code;
+//         normalized output + exit code; for an `(aborts)` test whose
+//         `// ABORT:` pin is an alternation (`A || B`, decision 6: the
+//         statement has more than one admissible failure), both sides fail,
+//         each satisfies the pins, and the output before the error agrees;
 //   FAIL  outputs differ, exit codes differ, exactly one side compiled, or
 //         exactly one side was refused by the front end / codegen. A FAIL
 //         names the gates whose single switch-off changes the emission.
@@ -240,12 +243,44 @@ let runOptDiffTestsWith (licensed: bool) (categories: string list) (includeMulti
                     match r with
                     | Ok (_, out) -> Blade.Tests.Expect.rawPointerLine out
                     | Error _ -> None
+                // An `(aborts)` test whose `// ABORT:` pin is an alternation
+                // (`A || B`): its failing statement has more than one
+                // admissible failure (decision 6), so an optimizer plan may
+                // change WHICH one is reported. Judged by the pins (lead ruling
+                // L5): both sides fail, each satisfies every pin, and the
+                // output before the first `error[` line agrees (byte identity,
+                // or the token rule in the licensed arm). Any other test keeps
+                // the whole-output comparison below.
+                let pins =
+                    if not (p.Name.EndsWith "(aborts)") then []
+                    else
+                        match p.Program with
+                        | Single src -> Blade.Tests.Expect.parseAbortExpectations src
+                        | Multi files -> files |> List.collect (snd >> Blade.Tests.Expect.parseAbortExpectations)
+                let byPins = Blade.Tests.Expect.hasAbortAlternation pins
                 match on, off with
                 | _ when (pointerIn on).IsSome || (pointerIn off).IsSome ->
                     let line = defaultArg (pointerIn on) (defaultArg (pointerIn off) "")
                     fail p.Name $"output prints a raw pointer ({who ()}): {line}"
                 | Ok (ca, oa), Ok (cb, ob) when ca = cb && oa = ob ->
                     pass p.Name $"C++ differs{known}, output identical"
+                | Ok (ca, oa), Ok (cb, ob) when byPins && ca <> 0 && cb <> 0 ->
+                    let holds = Blade.Tests.Expect.abortPinsHold
+                    let before = Blade.Tests.Expect.textBeforeAbort
+                    if not (holds oa pins) then
+                        fail p.Name $"""the ON side misses a pin of {String.concat " ; " pins} ({who ()}): {firstLine (oa.Substring(oa.IndexOf "error[" |> max 0))}"""
+                    elif not (holds ob pins) then
+                        fail p.Name $"""the {p.Ref} side misses a pin of {String.concat " ; " pins} ({who ()}): {firstLine (ob.Substring(ob.IndexOf "error[" |> max 0))}"""
+                    elif before oa = before ob then
+                        pass p.Name $"C++ differs{known}, both fail satisfying the pins (an alternation), output before the error identical"
+                    elif licensed then
+                        (match Blade.Tests.LlvmTests.compareRunsLabeled "ON" p.Ref 3 (before oa) (before ob) with
+                         | Ok () -> pass p.Name $"C++ differs{known}, both fail satisfying the pins (an alternation), output before the error within the 1e-9 token rule"
+                         | Error diffs ->
+                             let shown = String.concat "; " diffs
+                             fail p.Name $"OUTPUT BEFORE THE ERROR DIVERGES past the 1e-9 token rule ({who ()}): {shown}")
+                    else
+                        fail p.Name $"OUTPUT BEFORE THE ERROR DIVERGES ({who ()}): both fail satisfying the pins"
                 | Ok (ca, oa), Ok (cb, ob) when licensed && ca = cb ->
                     (match Blade.Tests.LlvmTests.compareRunsLabeled "ON" p.Ref 3 oa ob with
                      | Ok () -> pass p.Name $"C++ differs{known}, output within the 1e-9 token rule"

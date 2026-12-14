@@ -1,0 +1,18 @@
+// TEST: Block Tuple Tail Arm After Failing Let (aborts)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l, the block veto lifted; RULING R1 (d). 202 with a
+// failing cast in the block's let (BL8006) and a failing g (BL8013) read in
+// the tuple tail: the let is the earlier statement, so its BL8006 comes
+// first in every lane.
+// ----------------------------------------------------------------------------
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 2]
+let c: Int64 = 0
+let g = method_for(x) <@> lambda(v) -> 10 / (v - 2)
+let r = {
+    let m = x((x(0) + 5 : Row))
+    ((if c > 0 then g(0) else 0) + g(1), m)
+}
+// ABORT: BL8006
+// ABORT: index cast out of range
+// ABORT: .blade:12

@@ -1,0 +1,13 @@
+// TEST: private-memo 137 a map of a run-time extent keeps a lazy slot
+// Decision-6 round, lead ruling L30 (lane c): the map's extent `0..n` is a computed bound, which the planner does not
+// judge evaluated at its own binding (lane m's totality input), so the plan is lazy, not eager: the slot is filled at
+// the first executed use and every use tests its flag. Same values with BLADE_PRIVATE_MEMO=0, in the LLVM lane and
+// the interpreter.
+let n: Int64 = 5
+let w = method_for(0..n) <@> lambda(i) -> Float64(i) * 1.5
+let s = reduce(method_for(0..n) <@> lambda(i) -> w(i) * w(i), (+))
+function f(k: Int64) -> Float64 = w(k) + 0.25
+let a = f(4)
+// EXPECT: n = 5
+// EXPECT: s = 67.5
+// EXPECT: a = 6.25

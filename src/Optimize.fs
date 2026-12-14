@@ -157,6 +157,7 @@ let epilogueInlineOptInDecline = OptimizeGates.epilogueInlineOptInDecline
 let joinReportEnabled () = OptimizeGates.joinReportEnabled ()
 let recWindowEnabled () = OptimizeGates.recWindowEnabled ()
 let recReplayEnabled () = OptimizeGates.recReplayEnabled ()
+let privateMemoEnabled () = OptimizeGates.privateMemoEnabled ()
 let foldLanesSwitchedOff () = OptimizeGates.foldLanesSwitchedOff ()
 let optimizerGates = OptimizeGates.optimizerGates
 let optimizerGateMirrors : (string * string) list = OptimizeGates.optimizerGateMirrors

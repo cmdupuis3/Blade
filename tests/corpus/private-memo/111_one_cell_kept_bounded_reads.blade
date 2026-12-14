@@ -1,0 +1,14 @@
+// TEST: private-memo 111 one-cell read kept for a read that runs a bounded number of times
+// Decision-6 round, the review's cost defect (lane c): a read helper called only as the head of a call from top-level
+// statements runs once per statement, so the one-cell read still applies (`one-cell-read v1 w: applied`) and
+// no slot is declared (`private-memo-emit v1 w: declined -- no slot: ...`). Same values with
+// BLADE_ONE_CELL_READ=0, in the LLVM lane and the interpreter.
+type I = Idx<7>
+let xs = method_for(range<I>) <@> lambda(i) -> 0.5 * Float64(i) |> compute
+let w = method_for(range<I>) <@> lambda(i) -> xs(i) * xs(i) + 1.0
+let h = lambda(k: Nat<I>) -> w(k) + 0.25
+let a = h(3)
+let b = h(6)
+// EXPECT: xs = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
+// EXPECT: a = 3.5
+// EXPECT: b = 10.25

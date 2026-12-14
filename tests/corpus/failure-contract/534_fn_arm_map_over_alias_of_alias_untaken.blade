@@ -1,0 +1,21 @@
+// TEST: A Function Arm Reads A Map Over An Alias Of An Alias Of A Failing Map, Untaken
+// ----------------------------------------------------------------------------
+// Decision-6 round, the lead's n7 probes (lane v, the LLVM lane); RULING R1 (a), R3: an evaluation happens
+// only where a use runs. h is an alias of an alias of the failing map; read only in the untaken arm.
+// The LLVM lane no longer hoists a force out of a conditional region of a statement (forceHoistable).
+// Lanes today: C++, LLVM and the interpreter agree.
+// ----------------------------------------------------------------------------
+type J = Idx<2>
+type I = Idx<3>
+let a1: Array<Int64 like J, I> = [[1, 2, 4], [8, 16, 32]]
+let z: Int64 = 0
+let c0: Int64 = 0
+let bad = method_for(a1) <@> lambda(v) -> v / z
+let h0 = bad
+let h = h0
+let g = method_for(h) <@> lambda(v) -> v * 10
+function f(x: Int64) -> Int64 = if x > 0 then reduce(reduce(g, (+)), (+)) + g(0, 0) else 7
+let a = f(c0)
+let post: Int64 = 8
+// EXPECT: a = 7
+// EXPECT: post = 8

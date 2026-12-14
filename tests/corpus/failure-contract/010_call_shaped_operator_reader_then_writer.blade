@@ -1,0 +1,17 @@
+// TEST: an integer division and atan2: a reading operand before a writing operand
+// Found by lane w beside S1-W1: an integer `/` renders as the call blade_rt::idiv(l, r, ..) and
+// atan2 as blade_libm::atan2(l, r), two arguments of one call (C++ gave q = 8 and a = 1.5707963267949).
+// Decision 6, RULING.md R1 (e): a serial write is ordered against every read of its storage --
+// call arguments and operands that write keep their left-to-right order; no value depends on the lane.
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function f(p: Int64, q: Int64) -> Int64 = p * 10 + q
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+let q = (cnt(0) + 7) / bump(cnt)
+let a = atan2(Float64(cnt(0) - 1), Float64(bump(cnt) - 2))
+// EXPECT: cnt = [2]
+// EXPECT: q = 7
+// EXPECT: a = 0.0

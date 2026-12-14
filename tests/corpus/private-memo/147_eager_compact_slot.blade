@@ -1,0 +1,12 @@
+// TEST: private-memo 147 (LLVM emission): an eager compact (SymIdx) slot
+// Decision-6 round, lead ruling L30 (lane v, the LLVM lane's eager fill): g is a total comm map (SymIdx<2, 5> storage); its eager
+// slot holds the packed pool, filled at g's binding, and a function's kernel reads it with the canonical index.
+type I = Idx<5>
+let x: Array<Float64 like I> = [1.0, 2.0, 4.0, 8.0, 16.0]
+let w = method_for(x) <@> lambda(v) -> v * 0.5 + 1.0
+let g = method_for(x, x) <@> lambda(a: Float64, b: Float64) where comm(a, b) -> a * b + 1.0
+function row(q: Int64) -> Float64 = reduce(method_for(range<I>) <@> lambda(j) -> g((q : I), j) + g(j, (q : I)), (+))
+let r0 = row(0)
+let r4 = row(4)
+// EXPECT: r0 = 72.0
+// EXPECT: r4 = 1002.0

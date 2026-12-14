@@ -1,0 +1,19 @@
+// TEST: private-memo 070 the storage gate declines when a callable returns a module array and the program writes elsewhere
+// Lead ruling L26: `whole` returns `arr` itself (storage it does not allocate), and the program writes array
+// storage (`other(0) = 100`), so `private-memo v1` declines `g` program-wide ("callable storage independence is
+// unproved and the program may mutate storage"). The write reaches no storage `g` reads, so every lane, with the
+// memo on or off, prints the same values. (The program whose write goes THROUGH the returned array, an older
+// aliasing defect, ledger G364, is an inline case of tests/PrivateMemoTests.fs and src/CliSelfTests.fs.)
+type I = Idx<4>
+let arr: Array<Int64 like I> = [1, 2, 3, 4]
+let g = method_for(arr) <@> lambda(v) -> v * 10
+function whole() -> Array<Int64 like I> = arr
+function rd(i: Nat<I>) -> Int64 = g(i) + whole()(i)
+let a = rd(0)
+let mut other: Array<Int64 like I> = [0, 0, 0, 0]
+other(0) = 100
+let b = rd(0)
+let c = other(0)
+// EXPECT: a = 11
+// EXPECT: b = 11
+// EXPECT: c = 100

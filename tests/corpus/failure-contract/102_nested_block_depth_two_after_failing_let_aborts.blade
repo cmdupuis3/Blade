@@ -1,0 +1,25 @@
+// TEST: A Block Nested Two Deep Fails At Its First Let (aborts)
+// Reviewer's probe c01 (decision-6 round, wave 2); RULING R1 (d): the lets of a block are statements, at any
+// nesting depth. A block NESTED as the value of a let of a top-level block (or an operand block the lift moves
+// into that value) had its reads forced at the OUTER let's start, so the nested later let's map g failed
+// (BL8013) before the nested first let's cast; the nested chain now forces each read before its own let.
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [2]
+let g = method_for(z) <@> lambda(v) -> 1 / (v - 2)
+function h1(k: Int64) -> Int64 = k + 1
+let r = {
+    let u: Int64 = 5
+    let a = {
+        let w: Int64 = 1
+        let b = {
+            let p = z((z(0) - 0 : Row))
+            let q = g(0)
+            p + q
+        }
+        b + w
+    }
+    a + u
+}
+
+// ABORT: BL8006
+// ABORT: index cast out of range

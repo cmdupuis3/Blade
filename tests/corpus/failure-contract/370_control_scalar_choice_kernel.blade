@@ -1,0 +1,9 @@
+// TEST: control: a scalar choice in a kernel body does not evaluate its right operand when the left supplies the value
+// Lead wave 2 for lane w: the kernel lane was already lazy (exprToCppCore IRChoice).
+// RULING.md R3: a lane may not report a failure no admissible evaluation reaches -- the right operand of a
+// scalar choice runs only when the left one is zero (formalism 10.4, the interpreter's reading).
+type Two = Idx<2>
+let z: Array<Int64 like Two> = [0, 0]
+let ks: Array<Int64 like Two> = [3, 4]
+let r = method_for(zip(ks, z)) <@> lambda(k, v) -> (k <|> 1 / v) |> compute
+// EXPECT: r = [3, 4]

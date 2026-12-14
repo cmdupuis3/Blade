@@ -1,0 +1,14 @@
+// TEST: private-memo 033 a kernel inside a function body reads a module map (through an eager slot in both compiled lanes)
+// Decision-6 round, wave 3, group (iii) landing B (lane c): the private memo's C++ emission (m_scratch EMISSION.md).
+// The traversal in `scale` is held by a function body (site = `scale`); its kernel's cell read of
+// `g2` is a private use: the slot is filled at the first cell of the first call and read in place after.
+// Lanes: C++ (memo built), LLVM and interpreter (private evaluation, same values).
+type I = Idx<5>
+let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0]
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+function scale(xs: Array<Float64 like I>) -> Array<Float64 like I> = method_for(xs) <@> lambda(x) -> x * g2(2) |> compute
+let ys = scale(r1)
+let zs = scale(ys)
+// EXPECT: r1 = [1.0, 0.0, 2.0, 0.0, 1.0]
+// EXPECT: ys = [7.0, 0.0, 14.0, 0.0, 7.0]
+// EXPECT: zs = [49.0, 0.0, 98.0, 0.0, 49.0]

@@ -1,8 +1,8 @@
 // TEST: A Function Body's Ordered Call Reports The Left Argument's Failure First (aborts)
-// Review row T18 (borrow round, lane x): `10 / z` divides by zero (BL8013) and the map `qz` reads
-// out of bounds (BL8006); the arguments are evaluated left to right, so the division fails first,
-// as in the interpreter and the LLVM lane.
-// ABORT: integer division by zero
+// Review row T18 (borrow round, lane x): in a function body's ordered call, `10 / z` divides by zero
+// (BL8013) and the map `qz` reads out of bounds (BL8006). Both arguments fail in one statement, so
+// which failure is reported is unspecified (decision 6, 2026-12-08, R2): the test pins either code.
+// ABORT: BL8013 || BL8006
 // WARN: BL4003
 type Row = Idx<1>
 type Trip = Idx<3>

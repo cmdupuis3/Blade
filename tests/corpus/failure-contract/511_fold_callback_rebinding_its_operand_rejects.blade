@@ -1,0 +1,17 @@
+// TEST: A Fold Whose Callback Rebinds The Array It Traverses Is Refused (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, the reviewer's third pass on lane i2 (LEAD.md L10, L20; RULING R1 (a), (e)).
+// T2: the value passed for `f` rebinds `arr` inside the fold that traverses it: refused at lowering,
+// every lane, BL6002, in the fold's own words.
+// ----------------------------------------------------------------------------
+// REJECT-AT: lower
+// ERROR: BL6002
+// ERROR-CONTAINS: by a callable a fold runs while it traverses `arr`
+type I = Idx<3>
+let mut arr: Array<Int64 like I> = [1, 2, 3]
+function sw(q: Int64) -> Int64 = {
+    arr = [9, 9, 9]
+    q
+}
+function fold_with(f: (Int64, Int64) -> Int64) -> Int64 = reduce(arr, lambda(p, q) -> f(p, q))
+let r = fold_with(lambda(p: Int64, q: Int64) -> p + sw(q))

@@ -1,0 +1,12 @@
+// TEST: private-memo 113 one-cell read declined for a read under a recursive function
+// Decision-6 round, the review's cost defect (lane c): a callable called from a recursive function can run once per
+// level, so the read in `rd` is declined (`... it is called from `rd`, which is called from `acc`, which is
+// recursive`). Same values with BLADE_ONE_CELL_READ=0, in the LLVM lane and the interpreter.
+type I = Idx<7>
+let xs = method_for(range<I>) <@> lambda(i) -> 0.5 * Float64(i) |> compute
+let w = method_for(range<I>) <@> lambda(i) -> xs(i) * xs(i) + 1.0
+let rd = lambda(k: Nat<I>) -> w(k)
+function acc(k: Int64) -> Float64 = if k <= 0 then rd(0) else rd((k : I)) + acc(k - 1)
+let a = acc(6)
+// EXPECT: xs = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
+// EXPECT: a = 29.75

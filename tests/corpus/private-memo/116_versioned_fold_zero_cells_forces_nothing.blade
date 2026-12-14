@@ -1,0 +1,12 @@
+// TEST: private-memo 116 a versioned fold over zero cells forces nothing
+// Decision-6 round, the review's cost defect (lane c): the fold of `s` has no cell, so neither its first cell nor
+// either loop runs and the failing map `w` (cell 2 divides by zero) is never filled: no failure. Same values
+// with the optimizer gates off, in the LLVM lane and the interpreter.
+type I = Idx<5>
+let ri: Array<Int64 like I> = [1, 2, 0, 4, 5]
+let w = method_for(ri) <@> lambda(v) -> Float64(60 / v)
+let s = reduce(method_for(0..0) <@> lambda(i) -> w((i : I)) * 2.0, (+))
+let t = 7
+// EXPECT: ri = [1, 2, 0, 4, 5]
+// EXPECT: s = 0.0
+// EXPECT: t = 7

@@ -1,0 +1,19 @@
+// TEST: Inlined Call Forces An Ignored Bare Deferred Argument (aborts)
+// ----------------------------------------------------------------------------
+// Decision 6, survey S1 entry S1-N1; RULING.md R3 (a lane may never complete
+// where the reference reading fails). `hc` captures `base`, so the LLVM lane
+// INLINES it; its body ignores `p`. A call forces a bare deferred array
+// argument (formalism 10.2, the interpreter's evalApp), so `hc(0, bad)` fails
+// on bad's cell (1 / 0) in every lane. The LLVM lane's inlined path used to
+// leave `bad` a producer the body never ran and completed with r = 100.
+// Single fault: nothing else in the statement can fail.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let base: Array<Int64 like Row> = [100]
+let bad = method_for(z) <@> lambda(v) -> 1 / v
+let hc = lambda(k: Int64, p: Array<Int64 like Row>) -> k + base(0)
+let r = hc(0, bad)
+// ABORT: BL8013
+// ABORT: integer division by zero
+// ABORT: .blade:13

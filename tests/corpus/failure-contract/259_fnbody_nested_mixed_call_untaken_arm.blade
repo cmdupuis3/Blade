@@ -1,0 +1,24 @@
+// TEST: Function Body Nested Mixed Call In An Untaken Arm
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: S1's X1 (probe m05); lead ruling L11; RULING R3
+// and R1 (a).
+// An untaken `if` arm holds a call with a checked index cast, a whole
+// deferred argument `bad` and a computed copy `good |> compute`. The
+// compiled lanes forced `bad` at the statement and failed BL8013 (the LLVM
+// lane declined the call shape and fell back); the interpreter completes,
+// r = 0. `bad` is placed as an array-helper call in the arm.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [0]
+let z: Array<Int64 like Row> = [0]
+let bad = method_for(z) <@> lambda(v) -> 1 / v
+let good = method_for(a) <@> lambda(v) -> v + 1
+function h(k: Int64, p: Array<Int64 like Row>, q: Array<Int64 like Row>) -> Int64 = k + p(0) + q(0)
+function u(j: Int64) -> Int64 = {
+    let s = if j > 0 then 1 + h(a((a(0) : Row)) + j, bad, good |> compute) else 0
+    s
+}
+let r = u(0)
+// EXPECT: a = [0]
+// EXPECT: z = [0]
+// EXPECT: r = 0

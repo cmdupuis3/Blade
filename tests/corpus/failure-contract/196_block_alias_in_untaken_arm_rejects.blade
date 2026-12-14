@@ -1,0 +1,21 @@
+// TEST: Block Alias In Untaken Arm (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 block alias inside an arm (and
+// G60 (a)); RULING R3 and R1 (a).
+// A block-local ALIAS of g (`let b = g`) inside an `if` arm is a forcing use
+// (formalism 10.2) that only the taken arm runs (S2's e01): the interpreter
+// never evaluates g here (r = 0); the C++ lane did not compile (BL9002) and
+// the LLVM lane declined. The rule now sees the alias as a force: refused
+// BL6002.
+// ----------------------------------------------------------------------------
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 0]
+let g = method_for(x) <@> lambda(v) -> 10 / v
+let c = x(0) > 5
+let r = if c then {
+    let b = g
+    b(0) + b(1)
+} else 0
+// ERROR: BL6002 @ 14:1
+// ERROR-CONTAINS: an `if` value whose arm forces the deferred computation `g`
+// REJECT-AT: lower

@@ -1,0 +1,18 @@
+// TEST: Kernel Keyed Read Of A Deferred Sparse Key List Map
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, lead ruling L22: a KEYED read of a deferred
+// sparse-shaped map (a constrained static struct domain, a SparseIdx key list)
+// in a callable body becomes a read helper that takes the key COMPONENT BY
+// COMPONENT and rebuilds it (`__bfr_gd(k0, k1) = gd((k0, k1))`); a helper
+// taking the key tuple whole was a shape no lane indexed a sparse map by (C++
+// BL9002, interpreter exit 125).
+// A map kernel reads a SparseIdx key-list map at a spelled key per cell.
+// Lanes today (claude/d6-f-off): C++, LLVM and the interpreter agree.
+// ----------------------------------------------------------------------------
+let static K = [(0, 0), (1, 5), (2, 10), (3, 15), (4, 20), (5, 25), (6, 30)]
+let gs = method_for(range<SparseIdx<K>>) <@> lambda(i, j) -> 600 / (i + j + 1)
+type M = Idx<7>
+let ys = method_for(range<M>) <@> lambda(q) -> gs((Int64(q), Int64(q) * 5)) |> compute
+let s = reduce(ys, (+))
+// EXPECT: ys = [600, 85, 46, 31, 24, 19, 16]
+// EXPECT: s = 821

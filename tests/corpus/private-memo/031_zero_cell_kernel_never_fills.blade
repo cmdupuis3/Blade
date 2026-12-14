@@ -1,0 +1,15 @@
+// TEST: private-memo 031 a kernel over zero cells never fills a failing map's slot
+// Decision-6 round, wave 3, group (iii) landing B (lane c): the private memo's C++ emission (m_scratch EMISSION.md).
+// `gi` fails at its cell 2, but the only private use is in a kernel over an empty range: no cell runs, so
+// no fill runs (lazy), and the program completes; `gi` never prints.
+// Lanes: C++ (memo built), LLVM and interpreter complete with the same values.
+type I = Idx<5>
+let ri: Array<Int64 like I> = [1, 2, 0, 4, 5]
+let gi = method_for(ri) <@> lambda(v) -> 60 / v
+function f(k: Int64) -> Int64 = gi(1) + k
+let zs = method_for(0..0) <@> lambda(i) -> f(Int64(i)) |> compute
+let n = extents(zs)
+let c = 7
+// EXPECT: ri = [1, 2, 0, 4, 5]
+// EXPECT: n = 0
+// EXPECT: c = 7

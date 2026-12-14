@@ -1,0 +1,16 @@
+// TEST: Inlined Call Nested In An Expression Forces An Ignored Bare Argument (aborts)
+// ----------------------------------------------------------------------------
+// Decision 6, survey S1 entry S1-N1 (probe q01); RULING.md R3. The 130 shape
+// with the inlined call nested in `1 + ...`: the call still forces its bare
+// deferred argument `bad`, which fails (1 / 0) in every lane. The LLVM lane
+// used to complete with r = 101. Single fault.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let base: Array<Int64 like Row> = [100]
+let bad = method_for(z) <@> lambda(v) -> 1 / v
+let hc = lambda(k: Int64, p: Array<Int64 like Row>) -> k + base(0)
+let r = 1 + hc(0, bad)
+// ABORT: BL8013
+// ABORT: integer division by zero
+// ABORT: .blade:10

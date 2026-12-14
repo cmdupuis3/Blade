@@ -1,0 +1,10 @@
+// TEST: private-memo 003 applied: one slot for a map and its top-level alias
+// Decision-6 round, L13: `g3 = g2` is the same deferred value (formalism 10.2), so `private-memo v1`
+// plans ONE slot for the alias class `g2`, `g3`; `f` reads both names privately.
+type I = Idx<5>
+let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0]
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+let g3 = g2
+function f(k: Nat<I>) -> Float64 = g2(k) + g3(k)
+let a = f(0) + f(1)
+// EXPECT: a = 10.0

@@ -1,10 +1,10 @@
 // TEST: Fused Tree Leg Captures The Other Leg Operand (rejects)
-// BORROW (2026-11-23): now refused at the write (BL4005, formalism 10.2): an uncomputed value
-// over the written storage is still used after it. The text below is the schedule it witnessed (gap G214).
-// Gap G214 (round 4 wave 8): in a fused tree the first leaf reads the
-// deferred map d as its operand and the second leaf kernel captures d. The
-// capture forces d once under its own name for both legs, so w reads the
-// snapshot after the write to x.
+// Refused at the write (BL4005, formalism 10.2, the borrow): d is an
+// uncomputed map over x, and w = d(0) reads it after the write to x. In the
+// fused tree the first leaf reads d as its operand and the second leaf's
+// kernel reads d(1); a kernel reads privately where a cell executes the read,
+// which neither stores d nor ends its borrow. (Gap G214 once forced d under
+// its own name here.)
 let mut x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
 let d = method_for(x) <@> lambda(v) -> v * 2.0
 let (s1, s2) = reduce((method_for(d) <@> lambda(v) -> v) <&!> (method_for(x) <@> lambda(v) -> v + d(1)), (+))

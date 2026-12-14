@@ -1,0 +1,19 @@
+// TEST: Fold Private Operands With Later Capture Values
+// ----------------------------------------------------------------------------
+// Decision 6, survey S3 entry "G207 (iii)" (the loops/757 shape); RULING.md
+// R1 (a) and R2. The fold's earlier private operand `e` may fail and is
+// evaluated in place; the later operand `g`'s kernel reads `h`, which (the
+// owner's L18) is read privately where a cell executes the read, never forced
+// at a traversal's prelude. The LLVM lane once declined the shape; it runs
+// natively, and here neither map fails: every lane gives the same value and
+// print set. `h` does not print: only a kernel reads it (L18).
+// ----------------------------------------------------------------------------
+type I = Idx<10>
+let d: Array<Int64 like I> = [1, 2, 4, 4, 5, 6, 7, 8, 9, 10]
+let e = method_for(d) <@> lambda(a) -> 100 / a
+let h = method_for(d) <@> lambda(a) -> 200 % (a - 3)
+let g = method_for(d) <@> lambda(a) -> a + h(0)
+let p = method_for(zip(e, g)) <@> lambda(a, b) -> a + b
+let s = reduce(p, (+), 0)
+// EXPECT: d = [1, 2, 4, 4, 5, 6, 7, 8, 9, 10]
+// EXPECT: s = 339

@@ -1,0 +1,28 @@
+// TEST: A While Guard And A String Concatenation Read A Rebound Name Where It Is Written
+// ----------------------------------------------------------------------------
+// Decision-6 round, the reviewer's third pass on lane i2 (LEAD.md L10, L20; RULING R1 (a), (e)).
+// The positions the reviewer did not reach: a let-rec while guard
+// that rebinds then reads (the guard reads the new array, so the recurrence freezes after one step),
+// and `sname + ss("b") + sname` (the first operand is the old string): r = abz;
+// master's C++ lane gave zbz, the previous build (141bac35) already abz.
+// ----------------------------------------------------------------------------
+type I = Idx<3>
+let mut arr: Array<Int64 like I> = [1, 2, 3]
+function sw(q: Int64) -> Int64 = {
+    arr = [9, 9, 9]
+    q
+}
+let rec s: Array<Int64 like I> =
+    match s with
+    | zero -> zero
+    | zero :: n -> zero :: arr(0)
+    | prefix :: n while sw(1) * 0 + arr(1) < 5 -> prefix :: prefix(n - 1) + arr(2)
+let mut sname: String = "a"
+function ss(q: String) -> String = {
+    sname = "z"
+    q
+}
+let r = sname + ss("b") + sname
+// EXPECT: s = [1, 1, 1]
+// EXPECT: sname = "z"
+// EXPECT: r = "abz"

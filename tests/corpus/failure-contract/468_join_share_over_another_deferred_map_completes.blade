@@ -1,0 +1,15 @@
+// TEST: A Join Share Over Another Deferred Map Completes
+// Wave 3 group (iii) (lane c), review point (c) (LEAD.md L18: loops/773, 847 must not end in BL7004): a reduction
+// join whose shared map f reads ANOTHER deferred map e. The C++ lane evaluates e privately at the join statement,
+// into a temporary f's operand slot names (genReduceJoinCore), so one level of sharing holds; e and f do not print.
+// Agrees today: C++ (lane c); the LLVM lane falls back to C++; the interpreter refuses it (interp-unsupported, gap
+// G244, lane n).
+type I = Idx<10>
+let d: Array<Int64 like I> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+let e = method_for(d) <@> lambda(a) -> 100 / a
+let f = method_for(e) <@> lambda(a) -> a + 1
+let p = method_for(f) <@> lambda(a) -> 7 % (a + 1)
+let (s, t) = object_for(<&!>) <@> (reduce(p, (+)), reduce(f, (+)))
+// EXPECT: d = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+// EXPECT: s = 70
+// EXPECT: t = 301

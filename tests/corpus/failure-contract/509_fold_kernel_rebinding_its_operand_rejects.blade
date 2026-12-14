@@ -1,0 +1,17 @@
+// TEST: A Fold Whose Kernel Or Seed Rebinds The Array It Traverses Is Refused (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer N1 (lane i2); LEAD.md L20, a third shape of its refusal. The reference
+// reading takes the fold's operand storage first and traverses it (r = 1 + 2 + 3 = 6 with swp's
+// result 0 added per step); the C++ lane's fold emitters read the operand by its name inside the
+// traversal, after the seed and between kernel calls, and traversed the new array (33); no lane-safe
+// `let` can hold the name ahead of the fold (L20). Refused at lowering, every lane, BL6002, naming
+// the array and both remedies.
+// ----------------------------------------------------------------------------
+// REJECT-AT: lower
+// ERROR: BL6002
+// ERROR-CONTAINS: `arr` is rebound by a whole assignment
+type Three = Idx<3>
+let mut arr: Array<Int64 like Three> = [1, 2, 3]
+function swp(q: Int64) -> Int64 = { arr = [10, 20, 30]
+    q }
+let r = reduce(arr, lambda(a: Int64, b: Int64) -> a + b + swp(0))

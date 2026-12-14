@@ -1,0 +1,15 @@
+// TEST: Lambda Taken Arm Whole Argument Fails In Call (aborts)
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, lead ruling L22 (the named function is the
+// reference for every use shape; rule (c), RULING R3).
+// The lambda of 414 called so that the arm runs: the array helper forces g2
+// inside the arm and g2 fails there (10 / 0), the program's one fault.
+// Lanes today (claude/d6-f-off): C++, LLVM and the interpreter agree.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 0, 2, 0, 1]
+let g2 = method_for(r1) <@> lambda(v) -> 10 / v
+function h(w: Array<Int64 like I>) -> Int64 = w(0)
+let f = lambda(q: Int64) -> if q > 0 then h(g2) else q
+let s1 = f(1)
+// ABORT: BL8013

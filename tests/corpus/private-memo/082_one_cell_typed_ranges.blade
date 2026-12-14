@@ -1,0 +1,14 @@
+// TEST: private-memo 082 one cell of typed ranges
+// Decision-6 round, F3 of the wave review (lane c): a read of ONE cell of a total map (`one-cell-read v1`,
+// CodeGen.rewriteOneCellReads): a `range<I>` operand's value at index i is i, one slot per range operand, so
+// `method_for(range<I>, range<J>)` read at (i, j) is the kernel at (i, j). `blade plan`: `one-cell-read v1`
+// applied for `g` and `g3`. Same values with BLADE_ONE_CELL_READ=0, in the LLVM lane and the interpreter.
+type I = Idx<3>
+type J = Idx<2>
+let g = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i)) * 2.5
+let g3 = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(Int64(i) * 10 + Int64(j))
+let h = lambda(i: Nat<I>, j: Nat<J>) -> g(i) + g3(i, j) * 100.0
+let a = h(2, 1)
+let b = h(0, 1)
+// EXPECT: a = 2105.0
+// EXPECT: b = 100.0

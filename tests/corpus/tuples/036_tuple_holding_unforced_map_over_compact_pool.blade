@@ -11,8 +11,10 @@
 // unprinted, exactly as `let r = g |> compute` leaves it.
 //   held          : the pure map over the compact pool g0, computed in place
 //   pair          : a top-level tuple of computes whose FIRST member's kernel
-//                   captures the second's producer: `h` is forced under its
-//                   own name on the way (and so printed), then copied
+//                   reads the second's producer: the kernel reads `h`
+//                   privately where a cell executes the read (the owner's
+//                   L18), so `h` is never forced under its own name and does
+//                   not print; the second member is its computed copy
 //   tw .. tw3     : the writing control -- a named writing map is stored at
 //                   its definition (G45), once per stored cell (counter 6);
 //                   the tuples read that one value: bare, under two explicit
@@ -40,7 +42,6 @@ let h = method_for(ids, ids) <@> lambda(i, j) where comm(i, j) -> Float64(i) + F
 let y = method_for(ids) <@> lambda(i) -> reduce(method_for(ids) <@> lambda(j) -> h(i, j) * av(j), (+), 0.0)
 let pair = (y |> compute, h |> compute)
 let y_out = pair[0]
-// EXPECT: h = [[0.0, 1.0, 2.0], [4.0, 7.0], [12.0]]
 // EXPECT: y_out = [1.0, 6.0, 11.0]
 
 let mut G = Float64([0.0])

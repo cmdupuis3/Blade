@@ -1,0 +1,26 @@
+// TEST: Block Lets Force And Print In Order
+// ----------------------------------------------------------------------------
+// Decision 6, survey S2 entry "G77 / G60 (block hoist)"; RULING.md R1 (a): a
+// block whose lets each force a deferred map -- an alias (`let b = g`), a
+// fold (`reduce(h, (+))`), a tuple member read (`k(1)`) -- completes with
+// the same value and the same print set in every lane now that each let
+// forces its own reads at its own start: g and k print (an alias and a
+// positional read force the map under its name), h does not (a fold over a
+// map reads it in place).
+// ----------------------------------------------------------------------------
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 2]
+let g = method_for(x) <@> lambda(v) -> 10 / v
+let h = method_for(x) <@> lambda(v) -> v * 3
+let k = method_for(x) <@> lambda(v) -> v + 100
+let r = {
+    let early = x((x(0) : Row))
+    let b = g
+    let s = reduce(h, (+))
+    let t = (early, k(1))
+    b(0) + b(1) + s + t[0] + t[1]
+}
+// EXPECT: x = [1, 2]
+// EXPECT: g = [10, 5]
+// EXPECT: k = [101, 102]
+// EXPECT: r = 128

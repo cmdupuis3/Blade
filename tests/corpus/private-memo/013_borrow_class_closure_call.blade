@@ -1,0 +1,19 @@
+// TEST: private-memo 013 the borrow judgment admits a body-local closure call reading the map
+// Decision-6 round, lead rulings L12 / L19: the body-local lambda `k` reads `d` privately and is called twice;
+// its call head is a local closure, which the old never-written closure could not resolve (it counted it as a
+// write). The program also writes unrelated storage (`tally`), so the borrow judgment really runs (with no write it
+// has nothing to judge); it accepts the program and `private-memo v1` admits `d`. Twin: 016 (the closure
+// writes `d`'s input while `d` is still used).
+type Row = Idx<1>
+let backing: Array<Int64 like Row> = [2]
+let mut tally: Array<Int64 like Row> = [0]
+let d = method_for(backing) <@> lambda(e) -> 8 / e
+function f(x: Int64) -> Int64 = {
+    let k = lambda(v: Int64) -> v + d(0)
+    k(x) + k(x + 1)
+}
+let r = f(1)
+tally(0) = r
+let t = tally(0)
+// EXPECT: r = 11
+// EXPECT: t = 11

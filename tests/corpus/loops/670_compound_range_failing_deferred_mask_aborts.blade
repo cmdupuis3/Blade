@@ -1,0 +1,13 @@
+// TEST: A Compound Range Map Over A Failing Deferred Mask Fails (aborts)
+// The MASK of a range<CompoundIdx<m>> map is a deferred map that takes a modulo
+// by zero (cell 3); the kernel reads m(0) in the arm every cell takes and the
+// failing map `g` only in an arm no cell takes (i > 4). The mask is the map's
+// domain, so the statement fails on it (BL8013) in every lane; a kernel reads
+// privately where a cell executes the read (formalism 10.2), so the untaken arm
+// evaluates nothing.
+// ABORT: BL8013
+type I = Idx<5>
+let d: Array<Int64 like I> = [1, 2, 3, 0, 5]
+let m = method_for(d) <@> lambda(a) -> 200 % a > 0
+let g = method_for(d) <@> lambda(a) -> 100 / a
+let s = method_for(range<CompoundIdx<m>>) <@> lambda(i) -> if i > 4 then g(0) else (if m(0) then i else i) |> compute

@@ -6503,7 +6503,11 @@ type private BorrowHit =
       WriteSpan: Blade.Ast.Span
       Written: Set<IRId>
       WriteKind: string
-      UseSpan: Blade.Ast.Span }
+      UseSpan: Blade.Ast.Span
+      // the PRINTING value whose print-use reaches the borrower, when the use
+      // is the end of the program and the borrower does not print itself
+      // (loops/579: `g`, read by the kernel of `h`, which prints)
+      Printer: IRId option }
 
 /// The walk's state: the borrowers bound so far (every one, inside a callable
 /// body) and the dirty ones, with the write that dirtied each.
@@ -6738,14 +6742,15 @@ let private borrowCallEffects (ctx: BorrowCtx) (owner: IRCallable option) (f: IR
         let (u, wr) = ofCallables cbs
         (Set.union u0 u, Set.union w0 wr, true)
 
-let private borrowUse (ctx: BorrowCtx) (s: BorrowState) (ms: Set<IRId>) (useSpan: Blade.Ast.Span) =
+let private borrowUseBy (printer: IRId option) (ctx: BorrowCtx) (s: BorrowState) (ms: Set<IRId>) (useSpan: Blade.Ast.Span) =
     if not s.Dirty.IsEmpty then
         for b in ms do
             match s.Dirty.TryFind b with
             | Some (wspan, ids, kind) ->
                 if ctx.HitKeys.Add((b, wspan)) then
-                    ctx.Hits.Add { Borrower = b; WriteSpan = wspan; Written = ids; WriteKind = kind; UseSpan = useSpan }
+                    ctx.Hits.Add { Borrower = b; WriteSpan = wspan; Written = ids; WriteKind = kind; UseSpan = useSpan; Printer = printer }
             | None -> ()
+let private borrowUse (ctx: BorrowCtx) (s: BorrowState) (ms: Set<IRId>) (useSpan: Blade.Ast.Span) = borrowUseBy None ctx s ms useSpan
 let private borrowWrite (ctx: BorrowCtx) (s: BorrowState) (ids: Set<IRId>) (span: Blade.Ast.Span) (kind: string) : BorrowState =
     if ids.IsEmpty then s
     else
@@ -6795,7 +6800,7 @@ let private borrowInlineCheck (ctx: BorrowCtx) (owner: IRCallable option) (span:
                     writes.Contains borrowUnknownRoot || reads.Contains borrowUnknownRoot
                     || not (Set.intersect reads writes).IsEmpty
                 if hit && ctx.HitKeys.Add((borrowInlineOperandRoot, span)) then
-                    ctx.Hits.Add { Borrower = borrowInlineOperandRoot; WriteSpan = span; Written = Set.intersect reads writes; WriteKind = "traversal"; UseSpan = span }
+                    ctx.Hits.Add { Borrower = borrowInlineOperandRoot; WriteSpan = span; Written = Set.intersect reads writes; WriteKind = "traversal"; UseSpan = span; Printer = None }
 
 // Every binder an expression's evaluation may write (unordered): its
 // assignments (a whole `v = e` writes `v`), its calls' writes, and what every
@@ -6969,6 +6974,79 @@ and private borrowWalkDeferredValue (ctx: BorrowCtx) (owner: IRCallable option) 
         let s2 = if ctx.Borrowers.Contains id then borrowBind s1 id else s1
         borrowWalkDeferredValue ctx owner span s2 b
     | _ -> s
+
+// THE UNPROVED-DETACHED SITES (review F1). The storage walk (swStorageAt's
+// `IRCompute x` arm) and MENTIONS' edges (borrowValueSuccs' `IRCompute _`)
+// answer "fresh storage, nothing reachable" for EVERY `<operand> |> compute`
+// whose operand is not a name or a view they follow. That is proved only when
+// the operand allocates its result (OptimizePrivateMemo.isProvedFreshOperandIn:
+// a computed map or apply, an array literal, an allocating operation, a call
+// of a callable proved fresh-returning -- the planner's own classification,
+// one definition); a deferred module map named whole is evaluated into new
+// storage too, and a guard / choice / fallback over such operands. Every other
+// operand -- an `if` / `match` value, a block, a wrapper over an operand not
+// proved fresh, a call not proved fresh, an unknown form -- may
+// hand out EXISTING storage at run time (compute of anything but a bare name
+// does not copy: the G364 family), so a write the judgment accepts may reach a
+// map's inputs through it. The judgment's verdicts stay as they are (no new
+// refusal this round); the sites are PUBLISHED with its facts, whether or not
+// it ran, and the private memo's storage gate declines on them. Each site is
+// named with the span of the declaration (binding or callable) holding it.
+// (Its walk is the generic iterIRExpr over every binding value and body; the
+// extents a type carries are scalar expressions, never an array compute.)
+let private borrowUnprovedDetachedSites (deferred: Set<IRId>) (modules: IRModule list) (allFuncs: IRCallable list) (bodySpans: (IRCallable * Blade.Ast.Span) list) : (string * Blade.Ast.Span) list =
+    let rec strip (e: IRExpr) = match e with IRCompute y -> strip y | e -> e
+    let describe (x: IRExpr) =
+        match x with
+        | IRIf _ -> "(if ..) |> compute"
+        | IRMatch _ -> "(match ..) |> compute"
+        | IRLet _ -> "{ .. } |> compute"
+        | IRChoice _ -> "(.. <|> ..) |> compute"
+        | IRFallback _ -> "(.. <|:> ..) |> compute"
+        | IRGuard _ -> "guard(..) |> compute"
+        | IRBind _ -> "(.. >>= ..) |> compute"
+        | IRSequence _ -> "(..; ..) |> compute"
+        | IRApp _ | IRAppAt _ -> "a call's result |> compute"
+        | _ -> "(..) |> compute"
+    // candidates: the operands the walk's default answers for, not already
+    // fresh by the shared base classification with no callable proved
+    let candidates = ResizeArray<IRExpr * Blade.Ast.Span>()
+    let scan (span: Blade.Ast.Span) (root: IRExpr) =
+        iterIRExpr (fun n ->
+            match n with
+            | IRCompute x ->
+                (match strip x with
+                 | IRVar (id, _) when deferred.Contains id -> ()
+                 | IRVar _ | IRParam _ | IRIndex _ | IRCurry _ | IRSlice _ | IRTupleProj _ | IRFieldAccess _ | IRPure _ -> ()
+                 | s when IR.isFreshPoolFormWith (fun _ -> false) s -> ()
+                 | s -> candidates.Add((s, span)))
+            | _ -> ()) root
+    for m in modules do
+        for b in m.Bindings do
+            let span = IR.declSpanOf b.Name
+            scan span b.Value
+    let spanOf = bodySpans |> List.map (fun (c, s) -> (c.Id, s)) |> Map.ofList
+    for c in allFuncs do
+        let span = Map.tryFind c.Id spanOf |> Option.defaultValue Blade.Ast.noSpan
+        scan span c.Body
+    if candidates.Count = 0 then []
+    else
+        // the full proof (the least fixpoint over callables) only when some
+        // candidate needs it
+        let proved = OptimizePrivateMemo.isProvedFreshOperandIn modules allFuncs
+        // WIDENED (the lead's cost rule; tuples/068): an identity wrapper -- a
+        // guard, a bind, `pure` -- and a choice / fallback hand out one of their
+        // operands, so they allocate when every such operand does (a deferred
+        // map named whole is evaluated into new storage: `guard(true, gg) |>
+        // compute` is fresh, `guard(c, xs) |> compute` may be xs itself)
+        // WALKER: whitelist -- the value-carrying operands of the identity wrappers and of a choice / fallback; default false = "not proved fresh", safe because the site is then published and the memo's storage gate declines
+        let rec freshish (x: IRExpr) =
+            proved x
+            || (match x with
+                | IRGuard (_, a) | IRBind (a, _) | IRPure a -> freshish a
+                | IRChoice (l, r) | IRFallback (l, r) -> freshish l && freshish r
+                | _ -> false)
+        candidates |> Seq.filter (fun (s, _) -> not (freshish s)) |> Seq.map (fun (s, span) -> (describe s, span)) |> List.ofSeq
 
 // THE TABLES and the walks (the census, item 1: the hits, nothing refused).
 // (`printing` is computed only when there is something to judge; `bodySpans`
@@ -7184,22 +7262,39 @@ let private judgeBorrowsTables (part: string -> unit) (splices: SpliceTable) (pr
     // that prints (borrowPrintingClasses: the print rule's module-level forcing
     // uses, closed over alias classes) is used at the END of the program.
     part "walk: module"
-    let printed = printing () |> Set.filter borrowers.Contains |> Set.fold (fun acc b -> Set.union acc (borrowMentionsOf ctx b)) Set.empty
+    // (a printing value's own use first -- "it prints" --, then what each one
+    // reads -- "`p`, which reads it, prints" --: the hit table keeps the first
+    // reason a borrower meets for one write)
+    let printers = printing () |> Set.filter borrowers.Contains
     part "printing classes"
-    borrowUse ctx st printed borrowPrintSpan
+    borrowUse ctx st printers borrowPrintSpan
+    for p in printers do
+        borrowUseBy (Some p) ctx st (Set.remove p (borrowMentionsOf ctx p)) borrowPrintSpan
     for (f, fspan) in bodySpans do
         borrowWalk ctx (Some f) fspan { AllLive = true; Live = Set.empty; Dirty = Map.empty } f.Body |> ignore
     // (the result is a local, not a call in tail position: a method with loops
     // and an explicit tail call is compiled fully optimized at its first call,
     // the most expensive JIT there is, for code that runs once)
-    let hits = List.ofSeq ctx.Hits
+    // the judgment's own tables, for the private memo's condition 5 (lead ruling L19)
     part "walk: bodies"
+    let unproved = borrowUnprovedDetachedSites deferred modules allFuncs bodySpans
+    part "census: unproved detached"
+    Blade.OptimizePlans.publishBorrowFacts
+        { Judged = true; Borrowers = borrowers; Callables = allFuncs |> List.map _.Id |> Set.ofList
+          Mentions = ctx.Mentions |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq
+          UnprovedDetached = unproved }
+    let hits = List.ofSeq ctx.Hits
+    part "facts published"
     hits
 let private judgeBorrows (part: string -> unit) (splices: SpliceTable) (printing: unit -> Set<IRId>) (wj: WriteJudgment) (modules: IRModule list) (allFuncs: IRCallable list) (bodySpans: (IRCallable * Blade.Ast.Span) list) (deferred: Set<IRId>) : BorrowHit list =
     // nothing written and nothing rebound: nothing to judge (a scalar rebinding
     // writes no storage, so only the rebinding table sees it)
     if wj.Written.Count = 0 && wj.Walk.Rebinds.Count = 0 then
         part "nothing written"
+        Blade.OptimizePlans.publishBorrowFacts
+            { Judged = false; Borrowers = Set.empty; Callables = Set.empty; Mentions = Map.empty
+              // (the same census: a program the judgment did not run on hides no site)
+              UnprovedDetached = borrowUnprovedDetachedSites deferred modules allFuncs bodySpans }
         []
     else judgeBorrowsTables part splices printing wj modules allFuncs bodySpans deferred
 
@@ -7220,7 +7315,10 @@ let private borrowRefusal (wj: WriteJudgment) (bindingById: Map<IRId, IRBinding>
         elif h.Written.Contains borrowUnknownRoot then "storage whose provenance could not be traced (fail closed)"
         else "an array"
     let at =
-        if h.UseSpan.StartLine = -1 then " (it prints at the end of the program)"
+        if h.UseSpan.StartLine = -1 then
+            match h.Printer |> Option.bind bindingById.TryFind with
+            | Some p -> $" (`{p.Name}`, which reads it, prints at the end of the program)"
+            | None -> " (it prints at the end of the program)"
         elif h.UseSpan.StartLine > 0 then $" (at {h.UseSpan.StartLine}:{h.UseSpan.StartCol})" else ""
     let msg =
         if h.Borrower = borrowInlineOperandRoot then
@@ -7326,9 +7424,30 @@ let private ifRuleBadRead (ctx: IfRuleCtx) (e0: IRExpr) : IRId option =
 // The deferred binders a piece of an ARM forces when it is evaluated (gap
 // G77): a positional / extent / membership / slice read, a whole-array call
 // argument, a prodsum operand, an assignment's right-hand side, a fold over
-// a deferred value-keyed wrapper (no fold form reads it cell by cell), and
-// every capture of a callable the arm names. A fold or a map OVER a
-// deferred map fuses and forces nothing, so it is not here.
+// a deferred value-keyed wrapper (no fold form reads it cell by cell), a
+// capture of a callable the arm names that is NOT read privately (the capture
+// clause below), and a block-local ALIAS of a
+// deferred binder (`let b = g`: a forcing use, formalism 10.2; decision-6
+// round, S2's G77 block-alias entry). A fold or a map OVER a deferred map
+// fuses and forces nothing, so it is not here.
+// Whether a callable's deferred capture is read privately (see the capture
+// clause of ifRuleForcingReads): a module binding, or a block-local
+// uncomputed value whose value reads only module bindings and callables
+// (whose own captures are such, transitively).
+let private ifRuleCaptureReadPrivately (ctx: IfRuleCtx) (id: IRId) : bool =
+    if ctx.BindingById.ContainsKey id then true
+    else
+        match ctx.Lets.TryGetValue id with
+        | true, v ->
+            let seen = System.Collections.Generic.HashSet<IRId>()
+            let rec outerOnly (r: IRId) =
+                if ctx.BindingById.ContainsKey r then true
+                else
+                    match Map.tryFind r ctx.Funcs with
+                    | Some c -> not (seen.Add r) || c.Captures |> List.forall (fun cap -> outerOnly cap.Id)
+                    | None -> false
+            collectVarRefsIR v |> Set.forall outerOnly
+        | _ -> false
 let private ifRuleForcingReads (ctx: IfRuleCtx) (n: IRExpr) : IRId list =
     let out = ResizeArray<IRId>()
     let note (b: IRExpr) =
@@ -7349,204 +7468,137 @@ let private ifRuleForcingReads (ctx: IfRuleCtx) (n: IRExpr) : IRId list =
         | IRApp (_, args, _) -> args |> List.iter note
         | IRProdSum es -> es |> List.iter note
         | IRAssign (_, v) -> note v
+        | IRLet (_, IRVar (id, _), _) when ctx.Deferred.Contains id -> out.Add id
         | IRReduce (a, _, _) when isWrapper a -> note a
         | _ -> ()) n
+    // A callable the arm names (a kernel, a called closure) reads its deferred
+    // captures PRIVATELY, where a call or a cell executes the read (formalism
+    // 10.2, "A callable body reads privately"; ledger G382): that forces
+    // nothing at the statement and cannot fail on a run that never executes
+    // it, so it is no force of the arm -- for a module map, and for a map local
+    // to a top-level block whose value reads only module bindings and
+    // callables (the shape every lane serves privately). Any other block map a
+    // callable captures is still forced where the closure is formed in the
+    // C++ lane (a ledger row), so it stays a force here, fail closed.
     let refs = collectVarRefsIR n
     for id in refs do
         match Map.tryFind id ctx.Funcs with
-        | Some c -> for ci in c.Captures do if ctx.Deferred.Contains ci.Id then out.Add ci.Id
+        | Some c -> for ci in c.Captures do if ctx.Deferred.Contains ci.Id && not (ifRuleCaptureReadPrivately ctx ci.Id) then out.Add ci.Id
         | None -> ()
     out |> Seq.distinct |> List.ofSeq
-// THE ADMITTED CONDITION FORCE (gap G77; Codex reviews of W4B-A, findings
-// 1 / 2). The C++ lane forces every deferred binder a statement reads
-// positionally at the START of that statement; the interpreter and the LLVM
-// lane force it where the evaluation reaches it. The two agree on the print
-// set AND the first failure only when the force is the FIRST thing in the
-// statement that can fail. So the one binder an `if`'s arm may read is the
-// binder whose forcing read is the condition's FIRST evaluated operation
-// that is not inert (operands left to right, before the node): a read
-// `g(..)` / `g(i, j)` of the binder itself, never a `|> compute` COPY of it
-// (a copy forces nothing and prints nothing) -- and only when the `if` is
-// the whole value of its statement (a let's value, a block's result, a
-// function's return), so no other work of the statement precedes it.
-// Inert: names, literals, parameters, `+ - *`, float `/`, comparisons, logic
-// (the left operand of `&&` / `||` runs first; the first event found is in
-// it), negation, tuple / field projections. Everything else may fail.
-let private ifRuleFirstForceOf (deferred: Set<IRId>) (cond: IRExpr) : IRId option =
-    // the SCALAR element of a type, every unit / index-tag wrapper peeled
-    // RECURSIVELY (thirteenth Codex look); None = not a proven scalar
-    let rec peelScalar (ty: IRType) =
-        match ty with
-        | IRTScalar et -> Some et
-        | Tagged inner -> peelScalar inner
-        | _ -> None
-    let elemOf (x: IRExpr) = try peelScalar (typeOf x) with _ -> None
-    let isScalarExpr (x: IRExpr) = (elemOf x).IsSome
-    // FAIL CLOSED: an operand whose type is not a proven real-float / complex
-    // scalar may be an integer (IRTInfer, a named type, a Nat, a typeOf
-    // failure), so integer division / modulus / power keep their barrier
-    let maybeInt (x: IRExpr) =
-        match elemOf x with
-        | Some (ETFloat64 | ETFloat32 | ETComplex64 | ETComplex128) -> false
-        | Some _ -> true
-        | None -> true
-    // a cast SOURCE that may be a float (unknown fails closed too)
-    let maybeFloat (x: IRExpr) =
-        match elemOf x with
-        | Some (ETInt64 | ETInt32 | ETBool) -> false
-        | _ -> true
-    // Some (Some id) = the first event is the force of id; Some None = the
-    // first event may fail otherwise; None = nothing evaluated may fail
-    // EXHAUSTIVE over IRExpr (eleventh Codex look of W4B-A): every node is
-    // its evaluated children in evaluation order, then -- when the node
-    // itself may fail -- a barrier; or inert; or a force of a binder. No
-    // wildcard: a constructor added later is an incomplete-match warning.
-    let rec first (e: IRExpr) : IRId option option =
-        let seq (xs: IRExpr list) (self: IRId option option) =
-            match xs |> List.tryPick first with
-            | Some ev -> Some ev
-            | None -> self
-        let barrier = Some None
-        // a whole-array operand position that FORCES a bare deferred binder
-        // (a call argument, a prodsum operand: C++'s pre-pass and the
-        // interpreter both force it there)
-        let operand (a: IRExpr) =
-            match a with
-            | IRVar (id, _) when deferred.Contains id -> Some (Some id)
-            | a -> first a
-        let seqOperands (xs: IRExpr list) (self: IRId option option) =
-            match xs |> List.tryPick operand with
-            | Some ev -> Some ev
-            | None -> self
+// A let chain's lets and its final value, in order.
+// WALKER: spine -- peels one IRLet chain; default ([], e) = "the chain's final value", which every caller judges as an ordinary expression
+let rec private ifRulePeelLets (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
+    match e with
+    | IRLet (id, v, b) ->
+        let (rest, fin) = ifRulePeelLets b
+        ((id, v) :: rest, fin)
+    | e -> ([], e)
+// A let chain the LOWERING made for ONE expression, not a block of
+// statements: a checked index cast `(e : I)` (`let v = e; let _ =
+// check(..); v`), or a recursive array's elaboration (`let buf = ..; ..;
+// buf`: the chain's value is its FIRST let, the buffer, and one of its lets
+// is the sweep, an IRForRange -- `let rec` is one statement; a fold
+// elaborated into loops ends in its accumulator, not its first let, and is
+// not one). Every other let chain counts as a user BLOCK, whose lets are
+// statements (R1 (d)).
+let private ifRuleIsCheckedCast (lets: (IRId * IRExpr) list) (fin: IRExpr) =
+    match lets, fin with
+    | (v, _) :: (_ :: _ as checks), IRVar (r, _) when r = v ->
+        checks |> List.forall (fun (_, c) -> match c with IRConstraintCheck _ -> true | _ -> false)
+    | _ -> false
+let private ifRuleIsRecSweepChain (lets: (IRId * IRExpr) list) (fin: IRExpr) =
+    match lets, fin with
+    | (buf, _) :: _, IRVar (r, _) when r = buf ->
+        lets |> List.exists (fun (_, v) -> match v with IRForRange _ -> true | _ -> false)
+    | _ -> false
+// The recursive arrays' SWEEPS of one root (by reference): the loops whose
+// body is a let-rec step (the only loops the audit judges as steps).
+// (WHOLE chains only: a suffix of a fold's chain, `let acc = s; ..; acc`,
+// would look like one)
+let private ifRuleRecSweeps (root: IRExpr) : System.Collections.Generic.HashSet<IRExpr> =
+    let acc = System.Collections.Generic.HashSet<IRExpr>(HashIdentity.Reference)
+    let rec visit (e: IRExpr) =
         match e with
-        // leaves
-        | IRLit _ | IRParam _ -> None
-        // a bare deferred binder evaluated as a value is a COPY of its
-        // computation (it may fail), never a stored force
-        | IRVar (id, _) -> if deferred.Contains id then barrier else None
-        // reads of the binder itself: its force
-        | IndexOfNamed (id, _, _, _) | IRCurry (IRVar (id, _), _, _) | IRSlice (IRVar (id, _), _, _, _)
-        | IRSubset (IRVar (id, _), _, _, _) | IRContains (IRVar (id, _), _) when deferred.Contains id -> Some (Some id)
-        // checked reads: operands, then the read (a checked subscript) may fail
-        | IRIndex (a, idxs, _) -> seq (a :: idxs) barrier
-        | IRCurry (a, i, _) -> seq [ a; i ] barrier
-        | IRSlice (a, _, s, t) -> seq [ a; s; t ] barrier
-        | IRSubset (a, _, s, l) -> seq [ a; s; l ] barrier
-        | IRContains (a, v) -> seq [ a; v ] barrier
-        | IRExtent (IRVar (id, _), _) when deferred.Contains id -> barrier
-        | IRExtent (a, _) | IRRank a -> seq [ a ] None
-        // `&&` / `||`: only the LEFT operand runs unconditionally; an inert left
-        // operand leaves the right one CONDITIONAL, a barrier (third look, finding 2)
-        | IRBinOp (_, (IRAnd | IROr), l, _, _) -> (match first l with Some ev -> Some ev | None -> barrier)
-        // SCALAR PANICS, formalism 2.4 exactly (twelfth Codex look): an operation
-        // is a barrier after its operands ONLY if 2.4 says it can panic --
-        //   integer `/` and `%` (by zero)                        BL8013
-        //   integer-base `^` (a negative integer exponent)       BL8013
-        //   a float -> INTEGER cast (NaN / out of range)         BL8014
-        //   a checked read (above)                               BL8006
-        //   a call (below: its body is not entered)
-        // everything else is INERT after its operands: `+ - *`, float `/`,
-        // a REAL-base `^` (whatever the exponent), comparisons, logic,
-        // negation, every libm intrinsic (IEEE values, never a language
-        // panic), a cast to Float64 / Float32 (or int -> int), complex ops, fma
-        | IRBinOp (_, op, l, r, _) ->
-            let selfFails =
-                match op with
-                | IRDiv | IRMod -> maybeInt l && maybeInt r
-                | IRCaret -> maybeInt l && (match r with IRLit (IRLitInt k) -> k < 0L | _ -> true)
-                | _ -> false
-            seq [ l; r ] (if selfFails then barrier else None)
-        // lgamma / digamma are Blade's series and panic BL8008 outside x > 0
-        // (formalism 2.4; IR.irNodeMayAbort): a barrier after the operand
-        | IRUnaryOp (IRMath ("lgamma" | "digamma"), a) -> seq [ a ] barrier
-        | IRUnaryOp ((IRNeg | IRNot | IRConj | IRReal | IRImag | IRArg | IRMath _), a) -> seq [ a ] None
-        | IRUnaryOp (IRCast (et, _), a) ->
-            let toInt = (et = ETInt64 || et = ETInt32)
-            let fromFloat = maybeFloat a
-            seq [ a ] (if toInt && fromFloat then barrier else None)
-        | IRComplex (a, b) -> seq [ a; b ] None
-        | IRFma (a, b, c) -> seq [ a; b; c ] None
-        | IRRandAt (_, args, w) -> seq (args @ (w |> Option.map fst |> Option.toList)) barrier
-        // aggregates: members left to right
-        | IRTuple es -> seq es None
-        | IRTupleProj (a, _, _) | IRFieldAccess (a, _) | IRTupleDecons a | IRPure a -> seq [ a ] None
-        | IRTupleCons (h, tl) -> seq [ h; tl ] None
-        | IRStructLit (_, fields) -> seq (fields |> List.map snd) None
-        | IRArrayLit (es, _) -> seq es None
-        | IRPolyIndex (pk, i) -> seq [ pk; i ] None
-        | IRPolyTail (pk, _) -> seq [ pk ] None
-        // a CALL (eleventh look, finding 1): the callee expression and every
-        // argument left to right first, then the invocation -- a barrier (its
-        // body is not entered)
-        | IRAppAt (f, args, _, _) -> (match first f with Some ev -> Some ev | None -> seqOperands args barrier)
-        | IRProdSum es -> seqOperands es barrier
-        // control: the condition / scrutinee runs first; the next event is in
-        // an arm or case, which is conditional
-        | IRIf (c, _, _) -> (match first c with Some ev -> Some ev | None -> barrier)
-        | IRMatch (s, _) -> (match first s with Some ev -> Some ev | None -> barrier)
-        | IRLet (_, v, b) -> seq [ v; b ] None
-        // `|> compute` (finding 2): over a STORED name (not deferred: the
-        // member-order predicate's reading) it adds no event; over a deferred
-        // computation it evaluates a COPY -- may fail, never a force
-        | IRCompute x ->
-            let rec strip (y: IRExpr) = match y with IRCompute z -> strip z | y -> y
-            (match strip x with
-             | IRVar (id, _) when not (deferred.Contains id) -> None
-             | IRLit _ | IRParam _ -> None
-             | _ -> barrier)
-        // loop objects and function values: compile-time, nothing evaluated
-        | IRMethodFor _ | IRObjectFor _ | IRCompose _ | IRComposeObj _ | IRComposeMeth _ | IRReynolds _ -> None
-        // deferred computations and computation wrappers held as values: their
-        // consumers evaluate them (may fail)
-        // a SCALAR guard / choice (second regression of the twelfth look): the
-        // guard's condition, the choice's LEFT operand run unconditionally --
-        // walk them, then a barrier (never admit from the conditional body /
-        // right operand); an array-valued (deferred) wrapper stays opaque
-        | IRGuard (c, _) when isScalarExpr e ->
-            (match first c with Some ev -> Some ev | None -> barrier)
-        | IRChoice (l, _) when isScalarExpr e ->
-            (match first l with Some ev -> Some ev | None -> barrier)
-        // deferred computations, computation wrappers and an eager sequence
-        // held as values: opaque barriers (their consumers evaluate them)
-        | IRApplyCombinator _ | IRComposeApply _ | IRBind _ | IRParallel _ | IRFusion _ | IRChoice _
-        | IRFallback _ | IRArrayProduct _ | IRFunctorMap _ | IRGuard _ | IRSequence _ | IRReplicate _
-        | IRZip _ | IRAlign _ -> barrier
-        // eager array operations, folds, factorizations, effects: operands
-        // first, then the operation may fail
-        | IRMask _ | IRIntersect _ | IRUnion _ | IRUnique _ | IRSort _ | IRReduce _ | IRReduceCompute _
-        | IRStack _ | IRJoin _ | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _ | IRMatmul _
-        | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _ | IRReverse _
-        | IRShift _ | IRDiag _ | IRGroupBy _ | IRGroupKeys _ | IRGroupBucket _ | IRGroupSizes _ | IRUngroup _
-        | IRUngroupGrid _ | IRUngroupRows _ | IRDisplayEmit _ | IRDisplayJson _ | IRDisplayNum _
-        | IRDisplayStr _ -> seq (childrenOf e) barrier
-        // inert markers and constants
-        | IRSegments _ | IRSegmentsGrid _ | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _
-        | IRNth | IRZero _ | IRUnseededSeed _ | IRUninit _ | IRBeginPoolScope _ | IRReleasePools _ | IRSparseKeys _ | IROrbitClass _
-        | IROpaqueExtent -> None
-        | IRRaggedLookup a | IRCompoundMask a | IRCompoundProject (a, _) -> seq [ a ] None
-        // statements: their operands, then they may fail / branch
-        | IRAssign (_, v) -> seq [ v ] barrier
-        | IRForRange (_, lo, hi, _) -> seq [ lo; hi ] barrier
-        | IRConstraintCheck (c, _, _, _) -> seq [ c ] barrier
-        | IRBreakIf c -> seq [ c ] barrier
-        | IRReplayRow (_, r) -> seq [ r ] barrier
-    match first cond with
-    | Some (Some id) -> Some id
-    | _ -> None
-// The deferred binders a statement DEFINITELY FORCES -- forced at that
-// statement on every evaluation path (seventh Codex look of W4B-A): a read
-// of the binder itself (`g(k)`, a curry, a slice, a subset, a membership
-// test), the binder as a whole-array call argument, a prodsum operand; an
-// operand that runs unconditionally (only the LEFT side of `&&` / `||`, an
-// `if`'s condition plus what BOTH arms force, a `match`'s scrutinee plus what
-// EVERY case forces, a let chain's lets and result). NOT a force: a
+        | IRLet _ ->
+            let (lets, fin) = ifRulePeelLets e
+            let isRec = ifRuleIsRecSweepChain lets fin
+            for (_, v) in lets do
+                match v with
+                | IRForRange _ when isRec -> acc.Add v |> ignore
+                | _ -> ()
+                visit v
+            visit fin
+        | e -> childrenOf e |> List.iter visit
+    visit root
+    acc
+// A user BLOCK: a let chain that is neither a checked cast nor a let rec's
+// elaboration (above). Its lets, and its tail, are statements (R1 (d)).
+let private ifRuleIsUserBlock (lets: (IRId * IRExpr) list) (fin: IRExpr) =
+    not (ifRuleIsCheckedCast lets fin) && not (ifRuleIsRecSweepChain lets fin)
+// A scalar value (its type peeled of unit and index-tag wrappers).
+let private ifRuleIsScalar (e: IRExpr) =
+    try (IRTotality.scalarElem (typeOf e)).IsSome
+    with ex when not (Blade.Failure.mustSurface ex) -> false
+// "cannot fail" is IRTotality's closed whitelist, nothing local.
+let private ifRuleCannotFail (ctx: IfRuleCtx) (e: IRExpr) : bool =
+    let resolve (f: IRExpr) = match f with IRVar (id, _) -> Map.tryFind id ctx.Funcs | _ -> None
+    IRTotality.walk resolve ctx.View.ValueOf ctx.Deferred.Contains Map.empty Map.empty Set.empty Set.empty Set.empty e
+    |> Result.isOk
+// A recursive array's sweep `for v in lo..hi` (hi exclusive) RUNS ITS STEP
+// AT LEAST ONCE exactly when both bounds are literal integer arithmetic and
+// lo < hi -- a let rec over a static extent n >= 2 with the one base row
+// `zero :: s` (sweep 1..n). Any other sweep (a dynamic bound: the `while`
+// form's freeze epilogue) may run zero times.
+let private ifRuleSweepRuns (lo: IRExpr) (hi: IRExpr) =
+    match IRTotality.evalInt lo, IRTotality.evalInt hi with
+    | Some l, Some h -> l < h
+    | _ -> false
+// A sweep body (one step) split at its FIRST `while` guard's break: the
+// parts its first iteration evaluates unconditionally -- the lets up to the
+// break, and the guard's own condition -- and the parts evaluated only
+// while the guard holds (everything after the break). A body without a
+// break is all first part.
+let private ifRuleSplitStep (body: IRExpr) : IRExpr list * IRExpr list =
+    let hasBreak (x: IRExpr) = existsIRExpr (fun n -> match n with IRBreakIf _ -> true | _ -> false) x
+    let (lets, fin) = ifRulePeelLets body
+    let rec go (acc: IRExpr list) (rest: (IRId * IRExpr) list) =
+        match rest with
+        | (_, IRBreakIf c) :: tail -> (List.rev (c :: acc), (tail |> List.map snd) @ [ fin ])
+        | (_, v) :: tail when hasBreak v -> (List.rev acc, v :: (tail |> List.map snd) @ [ fin ])
+        | (_, v) :: tail -> go (v :: acc) tail
+        | [] -> if hasBreak fin then (List.rev acc, [ fin ]) else (List.rev (fin :: acc), [])
+    go [] lets
+// The deferred binders a statement FORCES at a position its evaluation
+// always reaches (unless an earlier failure stops it): a read of the binder
+// itself (`g(k)`, a curry, a slice, a subset, a membership test), the binder
+// as a whole-array call argument, a prodsum operand; and only in an operand
+// that runs unconditionally -- the LEFT side of `&&` / `||`, an `if`'s
+// condition, a `match`'s scrutinee, a scalar guard's condition, a scalar
+// choice's left operand, a lowering-made let chain's lets and result (a
+// checked cast, a let rec; a user block's lets are regions of their own and
+// count only for domination), a fold's seed, a
+// sweep's bounds and, when the sweep runs its step at least once
+// (ifRuleSweepRuns), its first step up to its `while` guard's break
+// (ifRuleSplitStep). What BOTH arms of an `if` force, and what EVERY case of
+// a `match` forces, counts too -- but for `unconditional`, ONLY when the
+// condition (the scrutinee and every case guard) CANNOT FAIL (IRTotality):
+// when it fails no arm is reached, and a force moved ahead of it would report
+// a failure no evaluation reaches (R3; S2's b15 / b16). NOT a force: a
 // `|> compute` COPY, a fold or a map over it (fused: it evaluates the
 // computation but neither stores nor prints it), an extent, anything under a
 // deferred computation, a kernel (a lifted callable: its capture is read where
 // its body reads it) or a computation wrapper. Forcing one member of a module
 // ALIAS CLASS forces the class (formalism 10.2).
-let private ifRuleDefinitelyForces (deferred: Set<IRId>) (e0: IRExpr) : Set<IRId> =
-    let rec definitelyForces (e: IRExpr) : Set<IRId> =
+//   unconditional = false: DOMINATION (seventh Codex look of W4B-A) -- what a
+//     COMPLETED earlier statement forced (its condition did not fail, or the
+//     program would not have reached the later one);
+//   unconditional = true: U(S) (decision 6, S2 thread 1) -- what the
+//     statement itself forces on every run that completes it.
+let private ifRuleForcesOf (ctx: IfRuleCtx) (unconditional: bool) (e0: IRExpr) : Set<IRId> =
+    let deferred = ctx.Deferred
+    let headCounts (c: IRExpr) = not unconditional || ifRuleCannotFail ctx c
+    let rec forces (e: IRExpr) : Set<IRId> =
         let note (b: IRExpr) =
             match b with
             | IRVar (id, _) when deferred.Contains id -> Set.singleton id
@@ -7560,60 +7612,88 @@ let private ifRuleDefinitelyForces (deferred: Set<IRId>) (e0: IRExpr) : Set<IRId
         let inter (xs: Set<IRId> list) = match xs with [] -> Set.empty | x :: rest -> List.fold Set.intersect x rest
         let kids =
             match e with
-            | IRBinOp (_, (IRAnd | IROr), l, _, _) -> definitelyForces l
-            | IRIf (c, t, f) -> Set.union (definitelyForces c) (Set.intersect (definitelyForces t) (definitelyForces f))
-            | IRMatch (s, cases) -> Set.union (definitelyForces s) (cases |> List.map (fun c -> definitelyForces c.Body) |> inter)
-            | IRLet (_, v, b) -> Set.union (definitelyForces v) (definitelyForces b)
-            | IRForRange (_, lo, hi, _) -> Set.union (definitelyForces lo) (definitelyForces hi)
-            | IRReduce _ | IRReduceCompute _ | IRExtent _ -> Set.empty
+            | IRBinOp (_, (IRAnd | IROr), l, _, _) -> forces l
+            | IRIf (c, t, f) -> Set.union (forces c) (if headCounts c then Set.intersect (forces t) (forces f) else Set.empty)
+            | IRMatch (s, cases) ->
+                let armsCount = headCounts s && cases |> List.forall (fun cs -> cs.Guard |> Option.forall headCounts)
+                Set.union (forces s) (if armsCount then cases |> List.map (fun c -> forces c.Body) |> inter else Set.empty)
+            // a chain, judged at its head: a user block's lets are statements of
+            // their own (R1 (d)) that the LLVM lane still forces at the
+            // enclosing region's start (ifRuleCheck), so for U(S) it forces
+            // nothing; for domination, everything its lets and tail force
+            | IRLet _ ->
+                let (lets, fin) = ifRulePeelLets e
+                if unconditional && ifRuleIsUserBlock lets fin then Set.empty
+                else (lets |> List.map (snd >> forces) |> Set.unionMany) |> Set.union (forces fin)
+            | IRForRange (_, lo, hi, body) ->
+                let bounds = Set.union (forces lo) (forces hi)
+                if ifRuleSweepRuns lo hi then Set.union bounds (fst (ifRuleSplitStep body) |> List.map forces |> Set.unionMany)
+                else bounds
+            | IRGuard (c, _) when ifRuleIsScalar e -> forces c
+            | IRChoice (l, _) when ifRuleIsScalar e -> forces l
+            | IRReduce (_, _, seed) -> seed |> Option.map forces |> Option.defaultValue Set.empty
+            | IRReduceCompute (_, _, seed) -> forces seed
+            | IRExtent _ -> Set.empty
             | IRGuard _ | IRSequence _ | IRReplicate _ | IRChoice _ | IRFallback _ -> Set.empty
             | e when writeRulesIsDeferredForm e -> Set.empty
-            | e -> childrenOf e |> List.map definitelyForces |> Set.unionMany
+            | e -> childrenOf e |> List.map forces |> Set.unionMany
         Set.union here kids
-    definitelyForces e0
-let private ifRuleDominatingForces (ctx: IfRuleCtx) (e: IRExpr) : Set<IRId> =
-    ifRuleDefinitelyForces ctx.Deferred e
+    forces e0
     |> Set.fold (fun acc id ->
         match ctx.AliasClasses.TryFind id with
         | Some cls -> cls |> List.fold (fun a m -> Set.add m a) acc
         | None -> Set.add id acc) Set.empty
+let private ifRuleDominatingForces (ctx: IfRuleCtx) (e: IRExpr) : Set<IRId> = ifRuleForcesOf ctx false e
+let private ifRuleUnconditionalForces (ctx: IfRuleCtx) (e: IRExpr) : Set<IRId> = ifRuleForcesOf ctx true e
+// THE ADMISSION (decision 6; S2 thread 1, lead ruling L2): a forcing read of
+// b in a CONDITIONAL position of top-level statement S is admitted iff b is
+// in `forced` (what the statements and conditions before it definitely
+// forced) or in U(S). Why it holds: on a run that completes S the reference
+// reading forces b at its unconditional position, so b prints in every lane
+// (R1 (a)); a lane that forces b at S's start instead reports, when S fails,
+// a failure an admissible evaluation of S reaches (b's evaluation depends on
+// nothing S computes; a write to its inputs inside S is the borrow rule's
+// BL4005), and which failure S reports is not contract (R2). S is the
+// REGION the walk gives (ifRuleCheck): a let of a block, or its tail, is a
+// region of its own, so a read in one let is never admitted on a LATER let's
+// force (both compiled lanes force a block's reads at the let that first
+// reads them: a later let's failure would otherwise come first).
+let private ifRuleAdmitted (ctx: IfRuleCtx) (stmt: IRExpr) (forced: Set<IRId>) : Set<IRId> =
+    Set.union forced (ifRuleUnconditionalForces ctx stmt)
 // The refusals at one node of the region walk below (`frame`, `stmt` and
-// `forced` as there): an `if` value whose arm forces or reads a deferred
-// computation.
-let private ifRuleJudgeIf (ctx: IfRuleCtx) (span: Blade.Ast.Span) (frame: bool) (stmt: IRExpr) (forced: Set<IRId>) (e: IRExpr) =
+// `forced` as there; `topLevel`: the root is module code, not a callable
+// body): a deferred computation forced in a CONDITIONAL position of top-level
+// code -- an `if` arm, a `match` case or guard, the right operand of a scalar
+// `&&` / `||`, a scalar guard's body, a scalar choice's right operand, a
+// recursive array's step that may not run (after a `while` guard's break, or
+// in a sweep that may take no step) -- that the admission does not cover.
+// The interpreter evaluates such a position only when it is taken; the C++
+// and LLVM lanes force (and print) the map at the statement, so they printed
+// it, or failed with it, where the interpreter did not (gap G77: R1 (a) and R3
+// of decision 6). No lane has a print rule that follows the branch, so the
+// shape is refused, every lane alike (lead ruling L2). A function / lambda /
+// kernel body is NOT audited here (ninth Codex look): there the entry force
+// state is not decidable, so only the structural audit applies (and
+// splitDeferredBodyReadsModule places a function body's reads).
+let private ifRuleJudge (ctx: IfRuleCtx) (span: Blade.Ast.Span) (topLevel: bool) (recSweeps: System.Collections.Generic.HashSet<IRExpr>) (frame: bool) (stmt: IRExpr) (forced: Set<IRId>) (e: IRExpr) =
+    let reads = ifRuleForcingReads ctx
+    let judge (pending: IRId list) (message: string -> string) =
+        match pending |> List.filter (fun id -> not (forced.Contains id)) with
+        | [] -> ()
+        | unforced ->
+            let admitted = ifRuleAdmitted ctx stmt forced
+            match unforced |> List.tryFind (fun id -> not (admitted.Contains id)) with
+            | Some id ->
+                let (what, _) = describeDeferredBinder ctx.BindingById id
+                refuseLowering span (message what)
+            | None -> ()
+    let how = "(by position, as a call argument, through a capture, through a block alias, ...)"
+    let remedy (before: string) (where: string) =
+        $"Force it before the {before} (`let v = <it> |> compute`, or read it in a statement of its own) and read `v` in the {where}."
     match e with
-    // AN `if` VALUE WHOSE ARM FORCES A DEFERRED COMPUTATION (gap G77):
-    // the condition first, then only the taken arm is the
-    // interpreter's order; the C++ lane forced every deferred map
-    // either arm reads BEFORE the condition (so an untaken arm's map
-    // printed and its failure fired), and the LLVM lane printed it
-    // from both arms (forcing it, and failing, at print time). No lane
-    // has a print rule that follows the branch, so the shape is
-    // refused, every lane alike; the one binder whose forcing read is the
-    // condition's first possibly-failing operation, in an `if` that is
-    // its statement's whole value, is admitted (firstForceOf).
-    // (TOP-LEVEL code only -- module statements and their blocks, NOT a
-    // function / lambda / kernel body (ninth Codex look) nor a LOOP body
-    // -- a let-rec step, a while guard (tenth look): the CURRENT frame;
-    // there the entry force state is not decidable here, so only the
-    // structural audit below applies)
-    | IRIf (_, t, f) when not frame && not (IRLift.ifNeedsOrderedArms ctx.View e) ->
-        // the binder whose force is the first event of the whole
-        // STATEMENT (what the C++ pre-pass moves to its start) and
-        // of this condition
-        // the binder whose force is the FIRST possibly-failing event of the
-        // whole STATEMENT (region): the C++ pre-pass moves it to the
-        // statement's start, where it already is in every lane -- whether it
-        // sits in this condition or anywhere earlier in the statement
-        // (`g(0) + (if z(0) > 0 then g(0) else 0)`; tenth Codex look). Any
-        // may-fail event before it vetoes (firstForceOf's barrier).
-        let admitted = ifRuleFirstForceOf ctx.Deferred stmt
-        (match ifRuleForcingReads ctx t @ ifRuleForcingReads ctx f |> List.tryFind (fun id -> Some id <> admitted && not (forced.Contains id)) with
-         | Some id ->
-             let (what, _) = describeDeferredBinder ctx.BindingById id
-             refuseLowering span
-                 ($"an `if` value whose arm forces the deferred computation {what} (by position, as a call argument, through a capture, ...): only the TAKEN arm is evaluated, and no lane's print list or first-failure point follows the branch (formalism 10.2). Force it before the `if` (`let v = <it> |> compute`, or read it in a statement of its own) and read `v` in the arm.")
-         | None -> ())
+    | IRIf (_, t, f) when topLevel && not (IRLift.ifNeedsOrderedArms ctx.View e) ->
+        judge (reads t @ reads f) (fun what ->
+            $"an `if` value whose arm forces the deferred computation {what} {how}: only the TAKEN arm is evaluated, and no lane's print list follows the branch (formalism 10.2). " + remedy "`if`" "arm")
     | IRIf (_, t, f) when IRLift.ifNeedsOrderedArms ctx.View e ->
         if frame then
             refuseLowering span
@@ -7625,23 +7705,40 @@ let private ifRuleJudgeIf (ctx: IfRuleCtx) (span: Blade.Ast.Span) (frame: bool) 
                 refuseLowering span
                     ($"an `if` value whose arm reads the deferred computation {what} (by position, through a capture, or inside a computed member): it would be evaluated only on the TAKEN arm, and no lane's static print list follows the branch. Force it before the `if` (`let v = <it> |> compute`) and read `v` in the arm.")
             | None -> ()
+    | IRMatch (_, cases) when topLevel ->
+        judge (cases |> List.collect (fun cs -> (cs.Guard |> Option.map reads |> Option.defaultValue []) @ reads cs.Body)) (fun what ->
+            $"a `match` value whose case forces the deferred computation {what} {how}: only the MATCHED case, and the guards tried before it, are evaluated, and no lane's print list follows the branch (formalism 10.2). " + remedy "`match`" "case")
+    | IRBinOp (_, (IRAnd | IROr as op), _, r, _) when topLevel && ifRuleIsScalar e ->
+        let spelled = if op = IRAnd then "&&" else "||"
+        judge (reads r) (fun what ->
+            $"the right operand of `{spelled}` forces the deferred computation {what} {how}: it is evaluated only when the left operand does not decide the result, and no lane's print list follows that choice (formalism 10.2). " + remedy "statement" "operand")
+    | IRGuard (_, body) when topLevel && ifRuleIsScalar e ->
+        judge (reads body) (fun what ->
+            $"a scalar `guard` whose body forces the deferred computation {what} {how}: the body is evaluated only when the condition holds, and no lane's print list follows that choice (formalism 10.2). " + remedy "statement" "body")
+    | IRChoice (_, r) when topLevel && ifRuleIsScalar e ->
+        judge (reads r) (fun what ->
+            $"the right operand of a scalar `<|>` forces the deferred computation {what} {how}: it is evaluated only when the left operand does not supply the value, and no lane's print list follows that choice (formalism 10.2). " + remedy "statement" "operand")
+    | IRForRange (_, lo, hi, body) when topLevel && recSweeps.Contains e ->
+        let conditional = if ifRuleSweepRuns lo hi then snd (ifRuleSplitStep body) else [ body ]
+        judge (conditional |> List.collect reads) (fun what ->
+            $"a recursive array's step forces the deferred computation {what} {how} where the step may not run -- after its `while` guard (the rest of the step runs only while the guard holds), or in a recursion that may take no step -- and no lane's print list follows that (formalism 10.2). " + remedy "`let rec`" "step")
     | _ -> ()
 // The region walk of one root (a binding's value, a callable's body), carrying
 // what the statements before each node definitely forced.
 let private ifRuleCheck (ctx: IfRuleCtx) (span: Blade.Ast.Span) (inFrame: bool) (initialForced: Set<IRId>) (root: IRExpr) =
     // `stmt`: the whole value of the statement `e` sits in (a binding's
     // value, a let's value, a let chain's result, a loop bound / body).
+    let recSweeps = ifRuleRecSweeps root
     let rec walk (frame: bool) (stmt: IRExpr) (forced: Set<IRId>) (e: IRExpr) =
-        ifRuleJudgeIf ctx span frame stmt forced e
+        ifRuleJudge ctx span (not inFrame) recSweeps frame stmt forced e
         match e with
         | IRForRange (_, lo, hi, body) ->
             walk frame lo forced lo
             walk frame hi forced hi
-            walk true body (Set.union forced (Set.union (ifRuleDominatingForces ctx lo) (ifRuleDominatingForces ctx hi))) body
-        // a let chain (a block, a function body) is ONE hoist region: the
-        // C++ lane forces the whole block's deferred reads before its lets
-        // (genLetChainBinding; third look, finding 3), so every earlier let
-        // precedes the admitted force
+            // the body's region is the sweep (U of the sweep: its bounds and its
+            // first step up to a `while` break); the body's let chain is the
+            // elaboration's own, never a user block
+            walk true e (Set.union forced (Set.union (ifRuleDominatingForces ctx lo) (ifRuleDominatingForces ctx hi))) body
         // a binding's tuple value the C++ emitter evaluates MEMBER BY
         // MEMBER (genMemberOrderedTupleBinding; IRLift.tupleNeedsMemberOrderOf,
         // the emitter's own judgment): each leaf is its own region, left to
@@ -7673,15 +7770,36 @@ let private ifRuleCheck (ctx: IfRuleCtx) (span: Blade.Ast.Span) (inFrame: bool) 
             // return's forcing code follows the preceding statements
             walk frame v forced v
             walk frame b (Set.union forced (ifRuleDominatingForces ctx v)) b
-        | IRLet (_, v, b) ->
-            walk frame stmt forced v
-            let forcedB = Set.union forced (ifRuleDominatingForces ctx v)
-            // a block whose RESULT is a tuple: the C++ block pre-pass
-            // excludes the final tuple's reads, which force at the tuple's
-            // own binding, after the block's statements -- its own region
-            match stmt, b with
-            | IRLet _, IRTuple _ -> walk frame b forcedB b
-            | _ -> walk frame stmt forcedB b
+        // A LET CHAIN of top-level code, judged at its head. The lets of a
+        // block are statements (decision 6, R1 (d)), and both compiled lanes
+        // now force a ROOT chain's deferred reads at the let that first reads
+        // them, the tail's at the tail (CodeGenBinding.genLetChainBinding,
+        // EmitLlvm.blockLetStatement; lanes c / v). So each let's value of
+        // the ROOT chain is a REGION of its own, and so is its tail: an arm
+        // read is admitted only on a force of its own let (U of that let) or
+        // of an earlier let or statement (`forced`), never on a LATER let's
+        // (lane c's probes cond1 / cond2). A TUPLE tail is its own region
+        // too, whole or leaf by leaf as the arm above says: the C++ lane
+        // forces its reads at the tuple's own binding after the lets (the
+        // LLVM lane where the members take them, no earlier), the stricter of
+        // the two. Any other chain stays in the region it sits in: a checked
+        // cast or a let rec below the root is one expression, and a user
+        // block NESTED in an expression or in a root let is still forced at
+        // that region's start by the LLVM lane (`let s = k + { let m =
+        // <fails>; let a = g(1); .. }` fails with g there; the C++ lane forces
+        // such a block per let since lane c's wave 2, the interpreter at each
+        // read: a residual of the block hoist in one lane, the stricter
+        // followed here), so its lets count for nothing in that region's U
+        // (ifRuleForcesOf) and an arm read inside it is admitted only on an
+        // earlier statement's force.
+        | IRLet _ ->
+            let (lets, fin) = ifRulePeelLets e
+            let ownRegions = obj.ReferenceEquals (e, root)
+            let forcedFin =
+                lets |> List.fold (fun acc (_, v) ->
+                    walk frame (if ownRegions then v else stmt) acc v
+                    Set.union acc (ifRuleDominatingForces ctx v)) forced
+            walk frame (if ownRegions then fin else stmt) forcedFin fin
         // the condition / scrutinee / loop bounds run BEFORE the arms / cases /
         // body in every lane: their definite forces are carried in (never one
         // arm into another, never one iteration into the next)
@@ -7709,7 +7827,10 @@ let private ifRuleCheck (ctx: IfRuleCtx) (span: Blade.Ast.Span) (inFrame: bool) 
 // REGION BOUNDARIES of the force state (eighth Codex look of W4B-A):
 //   top-level statements -- accumulate, module by module in binding order;
 //   block lets and function-body lets -- accumulate (walk's IRLet arms);
-//   a block's final tuple -- inherits the block's lets (walk);
+//     each let of a top-level binding's root block, and its tail, is also
+//     a REGION of its own: U is taken per let (a nested user block counts
+//     for nothing in its region's U);
+//   a block's final tuple -- inherits the block's lets, its own region (walk);
 //   member-ordered tuple leaves -- accumulate left to right (walk);
 //   if / match arms -- inherit PLUS the condition's / scrutinee's definite
 //     forces; add nothing for later code unless every branch forces;
@@ -7717,7 +7838,9 @@ let private ifRuleCheck (ctx: IfRuleCtx) (span: Blade.Ast.Span) (inFrame: bool) 
 //     refusal (only the structural one): a sound entry state needs every
 //     invocation / consumption site (captures, recursion, deferred kernels),
 //     recorded OPEN in G77;
-//   a loop body -- inherits plus the bounds' forces, adds nothing across iterations;
+//   a loop body (a top-level recursive array's step) -- AUDITED like an arm
+//     (decision-6 round): inherits plus the bounds' forces, accumulates its
+//     own lets within one iteration, adds nothing across iterations;
 //   a kernel -- like a function body (not audited).
 let private refuseUnorderedIfValues (ctx: IfRuleCtx) (modules: IRModule list) (allFuncs: IRCallable list) (funcSpan: IRCallable -> Blade.Ast.Span) =
     for m in modules do
@@ -7727,8 +7850,8 @@ let private refuseUnorderedIfValues (ctx: IfRuleCtx) (modules: IRModule list) (a
             moduleForced <- Set.union moduleForced (ifRuleDominatingForces ctx b.Value)
     for f in allFuncs do ifRuleCheck ctx (funcSpan f) true Set.empty f.Body
 // R5's PRINT PREDICATE. Formalism 10.2's print rule: a class prints iff a
-// FORCING USE at module level (a top-level statement or block, or the capture
-// of a top-level kernel) reaches a member. No lane states it statically: each
+// FORCING USE at module level (a top-level statement or block) reaches a
+// member. No lane states it statically: each
 // decides it from its own force points while it emits or runs
 // (CodeGen.genPrintStatements over forcedDeferredIdsCell, the interpreter's
 // ForcedDeferred, EmitLlvm.emitPrints over its Forced set, each closed over
@@ -7745,21 +7868,18 @@ let private refuseUnorderedIfValues (ctx: IfRuleCtx) (modules: IRModule list) (a
 //   * a reference inside an uncomputed binding's own value (it is evaluated
 //     where that binding is used, whose MENTIONS carry g);
 //   * a fold over g (the checker splices g's producer, so g is not named).
-// Every deferred binder a module-level LAMBDA names (a kernel, transitively its
-// nested lambdas) is forced too (a capture forces at its traversal). Function
-// bodies force privately and print nothing. Closed over the alias classes.
-// It never reads --print / BLADE_PRINT (a run-time selection).
+// A CALLABLE BODY READS PRIVATELY (formalism 10.2; decision 6, lead rulings
+// L18, L22): what a lambda, a block-local function or a named function -- in a
+// call or in a kernel slot -- reads is evaluated where a call or a traversal's
+// cell EXECUTES the use, and never makes the map print. So a callable's reads
+// are no print use here: they are USES at every place the callable may run,
+// which the walk already counts (a call is the use of its callee's MENTIONS, a
+// traversal the use of its kernels', a function value or a callback through
+// its candidates, fail closed), so a map only callables read is used up to its
+// last executed use, not to the end of the program. Closed over the alias
+// classes. It never reads --print / BLADE_PRINT (a run-time selection).
 let private borrowPrintingClasses (ctx: IfRuleCtx) (allBindings: IRBinding list) : Set<IRId> =
-    let isLambda (c: IRCallable) = c.Name.StartsWith "__lambda"
     let forced = System.Collections.Generic.HashSet<IRId>()
-    let lambdaSeen = System.Collections.Generic.HashSet<IRId>()
-    let rec lambdaReads (c: IRCallable) =
-        if lambdaSeen.Add c.Id then
-            for id in collectVarRefsIR c.Body do
-                if ctx.Deferred.Contains id then forced.Add id |> ignore
-                match Map.tryFind id ctx.Funcs with
-                | Some g when isLambda g -> lambdaReads g
-                | _ -> ()
     // MATERIALIZED without being stored under its own name: a `g |> compute`
     // copy and a value-tuple member evaluate g's producer, and every lane forces
     // the NAMED uncomputed values that producer reads under their own names
@@ -7793,10 +7913,6 @@ let private borrowPrintingClasses (ctx: IfRuleCtx) (allBindings: IRBinding list)
         | _ -> childrenOf n |> List.iter visitFused
     for b in allBindings do
         if not (ctx.Deferred.Contains b.Id) then visit b.Value
-        for id in collectVarRefsIR b.Value do
-            match Map.tryFind id ctx.Funcs with
-            | Some c when isLambda c -> lambdaReads c
-            | _ -> ()
     // THE CLOSURE: a forced or materialized value evaluates its producer, which
     // forces every named uncomputed value it reads under its own name, and so on
     // (fail closed: every name its value reads)
@@ -8050,6 +8166,18 @@ let private refuseDeferredWritesAndUnorderedIfs (splices: SpliceTable) (modules:
 
 exception private BodyReadsCannotSplit
 
+// One forcing use of a deferred binder in a function-body statement (the
+// off-spine placement of splitDeferredBodyReadsModule): its off-spine position
+// (None on the spine), the binder, how it is used, whether the interpreter
+// forces it there too (Direct; not a capture) and whether it sits in a block
+// nested in the statement.
+type private BodyForcedUse =
+    { At: (string * string) option
+      Binder: IRId
+      How: string
+      Direct: bool
+      Nested: bool }
+
 let rec private bodyReadsScalarType (t: IRType) =
     match t with
     | IRTScalar _ -> true
@@ -8073,7 +8201,33 @@ let splitDeferredBodyReadsModule (builder: IRBuilder) (allModules: IRModule list
             && (match stripC b.Value with IRApplyCombinator _ | IRComposeApply _ -> true | _ -> false))
         |> List.map (fun b -> (b.Id, b))
         |> Map.ofList
-    if maps.IsEmpty then modul else
+    // (decision-6 round, lane f, ruling L11) the deferred binders and maps of
+    // EVERY module: a function body may read a map another module binds (S2's
+    // mf1). The rewrite above (`maps`, `deferredIds`) keeps its own module's;
+    // the OFF-SPINE placement below (placeStmt) reads these.
+    let allDeferredIds : Set<IRId> =
+        allModules |> List.fold (fun acc m ->
+            Set.union acc (if obj.ReferenceEquals (m, modul) then deferredIds else IRLift.computeDeferredIds m.Bindings)) Set.empty
+    let allBindingsById = allModules |> List.collect _.Bindings |> List.map (fun b -> (b.Id, b)) |> Map.ofList
+    let allMaps =
+        allModules |> List.collect _.Bindings
+        |> List.filter (fun b ->
+            allDeferredIds.Contains b.Id
+            && (match stripUnits b.Type with ArrayElem _ -> true | _ -> false)
+            && (match stripC b.Value with IRApplyCombinator _ | IRComposeApply _ -> true | _ -> false))
+        |> List.map (fun b -> (b.Id, b))
+        |> Map.ofList
+    // (a module with no module map may still bind a map in a top-level block
+    // that a callable captures: blockMaps below)
+    let capturesBlockMap () =
+        let captured = allFuncs |> List.collect (fun f -> f.Captures |> List.map _.Id) |> Set.ofList
+        not captured.IsEmpty
+        && modul.Bindings |> List.exists (fun b ->
+            existsIRExpr (fun n ->
+                match n with
+                | IRLet (id, (IRApplyCombinator _ | IRComposeApply _), _) -> captured.Contains id
+                | _ -> false) b.Value)
+    if allMaps.IsEmpty && not (capturesBlockMap ()) then modul else
     let bindingValues = modul.Bindings |> List.map (fun b -> (b.Id, b.Value)) |> Map.ofList
     let dv : IRLift.DeferredView =
         { IsDeferred = deferredIds.Contains
@@ -8098,9 +8252,34 @@ let splitDeferredBodyReadsModule (builder: IRBuilder) (allModules: IRModule list
                 capMemo[id] <- v
                 v
             | _ -> false
+    // A KEYED subscript (the tuple key of a sparse-shaped map: a constrained
+    // static struct domain `range<Band>`, a `SparseIdx<keys>` key list) reaches
+    // a read helper COMPONENT BY COMPONENT -- one scalar parameter per key
+    // component, the helper's body rebuilding the key, `__bfr_gd(k0, k1) =
+    // gd((k0, k1))`: the form every lane already emits for a function body
+    // that builds its key, where a tuple-typed helper parameter is a shape no
+    // lane indexes a sparse map by. A spelled tuple passes its components as
+    // written (each evaluated once, at the call); a tuple-typed variable or
+    // parameter passes its projections (pure). Any other tuple-typed key (a
+    // call result, an `if` value ...) has no component to pass without
+    // binding it first, so that read is NOT rewritten: it stays a direct read
+    // of the map, as a named function's body reads it (placed nowhere; off
+    // the spine a map that may fail is then refused BL6002, as before).
+    // A component that is itself a tuple is not split either (same answer).
+    let keySlots (idx: IRExpr) : (IRExpr * IRType) list option =
+        let scalar (t: IRType) = (match stripUnits t with IRTTuple _ -> false | _ -> true)
+        match stripUnits (typeOf idx) with
+        | IRTTuple ts when ts |> List.forall scalar ->
+            (match idx with
+             | IRTuple es when es.Length = ts.Length -> Some (List.map2 (fun e t -> (e, t)) es ts)
+             | IRVar _ | IRParam _ -> Some (ts |> List.mapi (fun i t -> (IRTupleProj (idx, i, false), t)))
+             | _ -> None)
+        | IRTTuple _ -> None
+        | t -> Some [ (idx, t) ]
+    let keysRewritable (idxs: IRExpr list) = idxs |> List.forall (fun i -> (keySlots i).IsSome)
     let isRead (e: IRExpr) =
         match e with
-        | IndexOfNamed (d, _, (_ :: _), _) when maps.ContainsKey d -> bodyReadsScalarType (typeOf e)
+        | IndexOfNamed (d, _, (_ :: _ as idxs), _) when maps.ContainsKey d -> bodyReadsScalarType (typeOf e) && keysRewritable idxs
         | _ -> false
     let rec hasRead (e: IRExpr) = isRead e || (childrenOf e |> List.exists hasRead)
     let staticExtent (ty: IRType) (dim: int) =
@@ -8218,36 +8397,541 @@ let splitDeferredBodyReadsModule (builder: IRBuilder) (allModules: IRModule list
             | IRCompute (IRVar (d, _)) | IRMask (IRVar (d, _), _) when (inlineValue d).IsSome -> found.Value <- true
             | _ -> ()) body
         found.Value
+    // ---- OFF-SPINE PLACEMENT (decision-6 round, lane f, lead ruling L11) ----
+    // A deferred module map a function-body statement uses OFF its spine --
+    // in an `if` arm, a `match` case or guard, the right operand of `&&` /
+    // `||`, a scalar guard's body or a scalar choice's right operand, a loop
+    // step that may not run -- is evaluated by the interpreter only when that
+    // branch runs. Where the rewrite above declines (or never looked: a map of
+    // another module, a function aliased by a module binding), the compiled
+    // lanes' statement pre-pass forces it when the STATEMENT starts, and a
+    // failure of the map was reported on a run whose branch is not taken
+    // (decision 6, R3). This pass runs on what the rewrite left, statement by
+    // statement, and touches a statement only when it holds such a use of a
+    // map that MAY FAIL (a total map forced early is unobservable: a
+    // function-body force is private, nothing prints):
+    //   * a scalar read `d(i..)` (whatever its indices) becomes a call of the
+    //     rewrite's read helper IN PLACE, inside its branch;
+    //   * a whole-array call argument `h(.., d, ..)` becomes a call of an
+    //     array helper `__bfa<id>_<map>() = d |> compute`, a plain function
+    //     body READING THE BINDER (lead ruling L22 (2): the private force of a
+    //     function body, which the memo counts; the by-value return's copy per
+    //     call is accepted for v1), for a map of any module;
+    //   * the statement's spine is left as written (the pre-pass still serves
+    //     its reads: which failure of one statement fires is not contract, R2).
+    // Whatever such use is left (a kernel or closure capturing the map, a
+    // partial or alias read ...)
+    // is REFUSED, BL6002, fail closed (L11): no lane may force it outside its
+    // branch. Totality is the shared analysis (IRTotality.auditApply over the
+    // map's kernel, the C++ lane's deferredBinderIsTotal reading).
+    let resolveCallableRef (e: IRExpr) : IRCallable option =
+        match e with
+        | IRVar (id, _) -> (match callables.TryGetValue id with | true, c -> Some c | _ -> None)
+        | _ -> None
+    // ---- MAPS LOCAL TO A TOP-LEVEL BLOCK (lead ruling L22) ----
+    // A `let gb = <map>` of a top-level block, left uncomputed and captured by
+    // a callable, whose value reads only module bindings and callables (the
+    // shape the C++ lane serves as a capture marker): a callable body reads it
+    // privately, as it reads a module map. No helper can read a block binder
+    // by name, so its array helper INLINES the value (`__bfa<id>_gb() = <gb's
+    // map form> |> compute`), evaluated privately at each call (the private
+    // memo, v1, serves module maps only). A block map whose value reads a let
+    // of its block (or anything but module bindings and callables) is not one
+    // of these and is left as written.
+    let blockMaps : Map<IRId, string * IRExpr> =
+        let names = System.Collections.Generic.Dictionary<IRId, string>()
+        for f in allFuncs do
+            for cap in f.Captures do names[cap.Id] <- cap.Name
+        let acc = ResizeArray<IRId * (string * IRExpr)>()
+        for b in modul.Bindings do
+            iterIRExpr (fun n ->
+                match n with
+                | IRLet (id, (IRApplyCombinator _ | IRComposeApply _ as v), _) when names.ContainsKey id ->
+                    let refs = System.Collections.Generic.HashSet<IRId>(collectVarRefsIR v)
+                    for x in Optimize.embeddedExtentExprs v do refs.UnionWith(collectVarRefsIR x)
+                    // (a kernel callable it names, and what that captures, read
+                    // only module bindings and callables too)
+                    let seen = System.Collections.Generic.HashSet<IRId>()
+                    let rec outerOnly (r: IRId) =
+                        if allBindingsById.ContainsKey r then true
+                        else
+                            match callables.TryGetValue r with
+                            | true, c -> not (seen.Add r) || c.Captures |> List.forall (fun cap -> outerOnly cap.Id)
+                            | _ -> false
+                    let readsOnlyOuter = refs |> Seq.forall outerOnly
+                    let letFree = not (existsIRExpr (fun x -> match x with IRLet _ -> true | _ -> false) v)
+                    let isArray = (match stripUnits (typeOf v) with ArrayElem _ -> true | _ -> false)
+                    if readsOnlyOuter && letFree && isArray then acc.Add((id, (names[id], v)))
+                | _ -> ()) b.Value
+        Map.ofSeq acc
+    let deferredValueOf (id: IRId) =
+        if allDeferredIds.Contains id then allBindingsById.TryFind id |> Option.map _.Value
+        else Map.tryFind id blockMaps |> Option.map snd
+    // the deferred binders a callable's captures reach, through captured callables
+    let rec capturedDeferredOf (seen: Set<IRId>) (id: IRId) : IRId list =
+        match callables.TryGetValue id with
+        | true, c when not (seen.Contains id) ->
+            c.Captures |> List.collect (fun cap ->
+                (if allDeferredIds.Contains cap.Id then [ cap.Id ] else []) @ capturedDeferredOf (seen.Add id) cap.Id)
+        | _ -> []
+    let totalMemo = System.Collections.Generic.Dictionary<IRId, bool>()
+    // A non-deferred array the computation reads -- an operand, a range bound,
+    // sparse keys or a compound mask, a kernel capture through the callables
+    // it captures -- is evaluated at its own statement and its cells exist
+    // there, so reading them cannot fail: unless it MAY BE STREAMED
+    // (OptimizeStorage.mayBeStreamed: a `|> z.stream` / `|> nc.stream` read, a
+    // `Chunked<.., store>` axis over one, or a binding naming one through
+    // aliases, arms, members and fields), whose store is read while the map is
+    // traversed, where a missing chunk with a null fill or a missing value
+    // fails. Such a map may fail, and its use is placed in its branch instead
+    // of being left to the statement pre-pass, which would force it where no
+    // use runs (decision 6, R3). `provedStored` (storedArrayProof) is the
+    // cheap first answer. The private memo keeps storedArrayProof alone: it
+    // evaluates a fill eagerly at the binding (OptimizePrivateMemo.binderTotal).
+    let storedProofs = System.Collections.Generic.Dictionary<string, IRBinding -> Result<string * IRBinding list, string>>()
+    let bindingOwner = System.Collections.Generic.Dictionary<IRId, IRModule * IRBinding>()
+    for m in allModules do
+        for b in m.Bindings do
+            if not (bindingOwner.ContainsKey b.Id) then bindingOwner[b.Id] <- (m, b)
+    let provedStored (aid: IRId) : bool =
+        match bindingOwner.TryGetValue aid with
+        | true, (m, b) ->
+            let proof =
+                match storedProofs.TryGetValue m.Name with
+                | true, pf -> pf
+                | _ ->
+                    let pf = Blade.OptimizeStorage.storedArrayProof m
+                    storedProofs[m.Name] <- pf
+                    pf
+            Result.isOk (proof b)
+        | _ -> false
+    let mayStream = Blade.OptimizeStorage.mayBeStreamed allModules
+    let unstreamed (aid: IRId) : bool = provedStored aid || not (mayStream aid)
+    // a bound or offset of a range: every top-level binding it names is not
+    // possibly streamed (a scalar is evaluated at its own statement)
+    let boundOk (e: IRExpr) =
+        (e :: Optimize.embeddedExtentExprs e)
+        |> List.forall (fun x -> collectVarRefsIR x |> Set.forall (fun r -> not (bindingOwner.ContainsKey r) || unstreamed r))
+    let rangeOk (ixs: IRIndexTypeG<IRExpr> list) (offset: IRExpr option) =
+        (match offset with Some o -> boundOk o | None -> true)
+        && ixs |> List.forall (fun ix ->
+            match ix.Extent with
+            | IRSparseKeys (SkRuntime (IRVar (kid, _))) -> not (allDeferredIds.Contains kid) && unstreamed kid
+            | IRCompoundMask (IRVar (mid, _)) -> not (allDeferredIds.Contains mid) && unstreamed mid
+            | e -> boundOk e)
+    // WALKER: whitelist -- a deferred binder's computation proved unable to fail (aliases to a total one, or a map whose kernel IRTotality.auditApply admits over operands that are total deferred binders, parameters, plain ranges or arrays not possibly streamed (OptimizeStorage.mayBeStreamed, storedArrayProof first), every array the kernel captures total or not possibly streamed); default false = "may fail", safe because placeStmt then places or refuses the use instead of leaving it to the statement pre-pass
+    let rec binderTotal (seen: Set<IRId>) (id: IRId) : bool =
+        match totalMemo.TryGetValue id with
+        | true, v -> v
+        | _ when seen.Contains id -> false
+        | _ ->
+            let seen = seen.Add id
+            let v =
+                match deferredValueOf id |> Option.map stripC with
+                | Some (IRVar (src, _)) -> allDeferredIds.Contains src && binderTotal seen src
+                | Some (IRApplyCombinator info) ->
+                    let inputOk (a: IRExpr) =
+                        match a with
+                        | IRVar (aid, _) when allDeferredIds.Contains aid -> binderTotal seen aid
+                        // an array not possibly streamed (a name bound to a plain
+                        // range included: it has no cells to read), or a
+                        // parameter (a materialized argument)
+                        | IRVar (aid, _) -> unstreamed aid
+                        | IRParam _ -> true
+                        | IRRange (ixs, offset) -> rangeOk ixs offset
+                        | _ -> false
+                    // every array the kernel captures, through the callables it
+                    // captures: a total deferred binder, or not possibly
+                    // streamed (a scalar capture is evaluated at its own binding)
+                    let rec captureOk (inCallables: Set<IRId>) (c: CaptureInfo) =
+                        if allDeferredIds.Contains c.Id then binderTotal seen c.Id
+                        else
+                            match callables.TryGetValue c.Id with
+                            | true, callee -> inCallables.Contains c.Id || callee.Captures |> List.forall (captureOk (inCallables.Add c.Id))
+                            | _ -> Optimize.holdsNoStorage c.Type || unstreamed c.Id
+                    IRTotality.auditApply resolveCallableRef deferredValueOf allDeferredIds.Contains info = Ok ()
+                    && List.forall inputOk info.Arrays
+                    && (match info.Kernel with
+                        | IRVar (kid, _) ->
+                            (match callables.TryGetValue kid with
+                             | true, k -> k.Captures |> List.forall (captureOk (Set.singleton kid))
+                             | _ -> capturedDeferredOf Set.empty kid |> List.forall (binderTotal seen))
+                        | _ -> false)
+                | _ -> false
+            totalMemo[id] <- v
+            v
+    let mayFail (id: IRId) = (allDeferredIds.Contains id || blockMaps.ContainsKey id) && not (binderTotal Set.empty id)
+    // The MAP a deferred module binder is, through module aliases (`let gx =
+    // g0`: an alias of a deferred map is the same deferred value, formalism
+    // 10.2, G60): the map itself, or the root its alias chain names. A read
+    // helper reads the ROOT by name, so an alias's private read is the map's
+    // (one memo slot for the alias class) and a named body places an alias's
+    // read as a lambda body does (lead ruling L22).
+    // WALKER: spine -- a module alias chain (a binding whose whole value is a deferred binder); default None = "no map root", safe because the use is then not placed and is refused BL6002 off the spine as before
+    let rec mapRootOf (fuel: int) (d: IRId) : IRId option =
+        if allMaps.ContainsKey d then Some d
+        elif fuel <= 0 || not (allDeferredIds.Contains d) then None
+        else
+            match allBindingsById.TryFind d |> Option.map (fun b -> stripC b.Value) with
+            | Some (IRVar (src, _)) -> mapRootOf (fuel - 1) src
+            | _ -> None
+    let mapRoot (d: IRId) = mapRootOf 64 d
+    // a deferred WRAPPER (a choice / fallback / guard, through aliases): a
+    // fold over it is a forcing use (the pre-pass's G48 rule)
+    // WALKER: whitelist -- a deferred binder that is, through aliases, a choice / fallback / guard; default false = "not a wrapper", safe because a fold over a deferred MAP fuses and forces nothing at the statement (the pre-pass's own reading, CodeGenFusion.isDeferredWrapperOperand)
+    let rec isWrapperBinder (seen: Set<IRId>) (id: IRId) =
+        not (seen.Contains id)
+        && (match deferredValueOf id with
+            | Some (IRVar (src, _)) -> isWrapperBinder (seen.Add id) src
+            | Some (IRChoice _ | IRFallback _ | IRGuard _) -> true
+            | _ -> false)
+    // The off-spine positions: (subject, where) of the innermost conditional
+    // construct, None on the statement's spine.
+    let ifArm = Some ("an `if` arm", "arm")
+    let matchCase = Some ("a `match` case", "case")
+    let rightOf (op: IRBinOp) = Some ((if op = IRAnd then "the right operand of `&&`" else "the right operand of `||`"), "operand")
+    let guardBody = Some ("a scalar `guard` body", "body")
+    let choiceRight = Some ("the right operand of a scalar `<|>`", "operand")
+    let loopStep = Some ("a loop step that may not run", "step")
+    // ---- callables reached through a name (decision-6 wave 3, rule (c)) ----
+    // A binding whose whole value names a callable -- a module `let f6 =
+    // lambda ..` (a call `f6(1)` names the BINDING), an alias of one, a block or
+    // body `let h = lambda ..` -- is that callable: the root it resolves to.
+    let callableAliasOf =
+        let acc = System.Collections.Generic.Dictionary<IRId, IRId>()
+        let note (k: IRId) (x: IRId) = if not (acc.ContainsKey k) then acc[k] <- x
+        for m in allModules do
+            for b in m.Bindings do
+                match b.Value with
+                | IRVar (x, _) when callables.ContainsKey x || acc.ContainsKey x -> note b.Id x
+                | _ -> ()
+            for r in moduleExecutablePayloads m do
+                iterIRExpr (fun n ->
+                    match n with
+                    | IRLet (k, IRVar (x, _), _) when callables.ContainsKey x -> note k x
+                    | _ -> ()) r
+        acc
+    let rec callableRootOf (seen: Set<IRId>) (id: IRId) : IRId option =
+        if callables.ContainsKey id then Some id
+        elif seen.Contains id then None
+        else
+            match callableAliasOf.TryGetValue id with
+            | true, x -> callableRootOf (seen.Add id) x
+            | _ -> None
+    // The FORCED uses of a may-fail deferred binder in one statement, on and
+    // off its spine, as the function-body statement pre-pass of the compiled
+    // lanes reads them (CodeGen moduleDeferredReadParts: a subscript, `contains`
+    // or run-time extent base, a call argument, an assigned value, a prodsum
+    // operand, a fold over a wrapper, the captures of every callable named).
+    // Each use also says whether it is DIRECT (a read, an argument, an operand
+    // or an assigned value: the interpreter forces the map there too) or a
+    // CAPTURE (the compiled pre-pass forces a named callable's captures when
+    // the statement starts; the interpreter only when the callable is applied
+    // -- a callback the callee never applies forces nothing there, a shape
+    // open under G329), and whether it sits inside a block NESTED in the
+    // statement (whose lets are statements of their own, R1 (d)).
+    let forcedUsesOf (root: IRExpr) : BodyForcedUse list =
+        let out = ResizeArray<BodyForcedUse>()
+        let noteAtIn (nested: bool) (p: (string * string) option) (e: IRExpr) =
+            let noteVar (how: string) (x: IRExpr) =
+                match x with
+                | IRVar (id, _) when mayFail id -> out.Add({ At = p; Binder = id; How = how; Direct = true; Nested = nested })
+                | _ -> ()
+            match e with
+            | IRIndex (a, _, _) | IRContains (a, _) -> noteVar "by position" a
+            | IRExtent (IRVar (_, ty) as a, dim) when not (staticExtent ty dim) -> noteVar "through a run-time extent" a
+            | IRApp (_, args, _) -> args |> List.iter (noteVar "as a whole-array call argument")
+            | IRAssign (_, v) -> noteVar "as an assigned value" v
+            | IRProdSum es -> es |> List.iter (noteVar "as a prodsum operand")
+            | IRReduce ((IRVar (id, _) as a), _, _) when isWrapperBinder Set.empty id -> noteVar "as a fold operand" a
+            // (a callable named directly or through the binding that holds it:
+            // `let f6 = lambda ..`, then `f6(1)` names the binding)
+            | IRVar (id0, _) when (callableRootOf Set.empty id0).IsSome ->
+                let id = (callableRootOf Set.empty id0).Value
+                for d in capturedDeferredOf Set.empty id |> List.distinct do
+                    if mayFail d then
+                        out.Add({ At = p; Binder = d; How = "through a capture (a kernel or a closure it applies)"; Direct = false; Nested = nested })
+            | _ -> ()
+        let rec walkIn (nested: bool) (pos: (string * string) option) (e: IRExpr) =
+            let walk = walkIn nested
+            let noteAt = noteAtIn nested
+            noteAt pos e
+            match e with
+            // a block nested in the statement: its lets are statements
+            | IRLet (_, v, b) -> walkIn true pos v; walkIn true pos b
+            | IRIf (c, t, f) -> walk pos c; walk ifArm t; walk ifArm f
+            | IRMatch (s, cases) ->
+                walk pos s
+                for cs in cases do
+                    cs.Guard |> Option.iter (walk matchCase)
+                    walk matchCase cs.Body
+            | IRBinOp (_, (IRAnd | IROr as op), l, r, _) -> walk pos l; walk (rightOf op) r
+            | IRGuard (c, b) when ifRuleIsScalar e -> walk pos c; walk guardBody b
+            | IRChoice (l, r) when ifRuleIsScalar e -> walk pos l; walk choiceRight r
+            | IRForRange (_, lo, hi, body) ->
+                walk pos lo
+                walk pos hi
+                (match pos with
+                 | Some _ -> walk pos body
+                 | None when ifRuleSweepRuns lo hi ->
+                     let (first, rest) = ifRuleSplitStep body
+                     first |> List.iter (walk None)
+                     rest |> List.iter (walk loopStep)
+                 | None -> walk loopStep body)
+            // an unapplied loop object evaluates nothing; an applied object_for
+            // runs its kernel; an applied composition every stage kernel (the
+            // pre-pass's reading: every callable it names, conservatively)
+            | IRObjectFor _ | IRMethodFor _ | IRCompose _ | IRComposeObj _ | IRComposeMeth _ -> ()
+            | IRApplyCombinator info ->
+                (match info.Loop with IRObjectFor oi -> noteAt pos oi.Kernel | _ -> ())
+                childrenOf e |> List.iter (walk pos)
+            | IRComposeApply _ -> iterIRExpr (noteAt pos) e
+            | _ -> childrenOf e |> List.iter (walk pos)
+        walkIn false None root
+        List.ofSeq out
+    // The hazards of ONE statement (a let value of the body's chain, or its
+    // tail; rewriteBody's unit). Not hazards:
+    //   * a binder in `stored` (storedFor below): module code has already
+    //     forced it at every call, so a force of it cannot fail;
+    //   * a binder the SAME statement forces DIRECTLY on its spine, outside
+    //     any block nested in it: forced on every run that completes the
+    //     statement, its evaluation depending on nothing the statement
+    //     computes, so forcing it when the statement starts is an admissible
+    //     evaluation (R2, the top-level rule's U(S)). A capture on the spine
+    //     does not count (the interpreter forces it only when the callable is
+    //     applied, open under G329), nor a read in a nested block's lets (R1 (d)).
+    let hazardsOf (stored: Set<IRId>) (root: IRExpr) : ((string * string) * IRId * string) list =
+        let uses = forcedUsesOf root
+        let onSpine = uses |> List.choose (fun u -> if u.At.IsNone && u.Direct && not u.Nested then Some u.Binder else None) |> Set.ofList
+        uses |> List.choose (fun u ->
+            match u.At with
+            | Some at when not (onSpine.Contains u.Binder) && not (stored.Contains u.Binder) -> Some (at, u.Binder, u.How)
+            | _ -> None)
+    // The statements of a callable body: its let chain's values and its tail
+    // (rewriteBody's split).
+    // WALKER: spine -- a callable body's let chain; default [e] = "the tail statement", the same split rewriteBody makes
+    let rec bodyStatements (e: IRExpr) : IRExpr list =
+        match e with
+        | IRLet (_, v, rest) -> v :: bodyStatements rest
+        | e -> [ e ]
+    // A map a module-level statement forces DIRECTLY on its SPINE (a read, a
+    // whole-array argument, a prodsum operand, an assigned value, a run-time
+    // extent, a fold over a wrapper -- never a capture: when a top-level
+    // lambda's capture is evaluated is G329, lead ruling L6) is stored from
+    // that statement on, in every lane: the interpreter memoizes the module
+    // force; the compiled lanes read it stored in a function emitted after it,
+    // and a function emitted before it re-forces it privately, which cannot
+    // fail once the store succeeded (a printing map's inputs cannot be written
+    // after its binding: the borrow). So a function-body force of such a map
+    // at a point every call reaches after the store cannot fail (S2 thread 2:
+    // "a use whose map is provably stored" is not refused).
+    let moduleSpineForces =
+        allModules |> List.collect (fun m ->
+            // (a deferred binding's own value is not evaluated there)
+            m.Bindings |> List.filter (fun b -> not (allDeferredIds.Contains b.Id)) |> List.map (fun b ->
+                (b.Id, forcedUsesOf b.Value |> List.choose (fun u -> if u.At.IsNone && u.Direct then Some u.Binder else None) |> Set.ofList)))
+    let forcedBeforeStatement (bid: IRId) =
+        moduleSpineForces |> List.fold (fun acc (sid, ds) -> if sid < bid then Set.union acc ds else acc) Set.empty
+    // (1) stored before the function's DECLARATION: it is emitted at its
+    // declaration's point (its id, or its ORIGIN's for a derived copy:
+    // CodeGen.emissionOrderedItems) and can be called only after it
+    let storedBefore (f: IRCallable) : Set<IRId> =
+        let rec origin (id: IRId) (fuel: int) =
+            match Map.tryFind id modul.DerivedFuncOrigins with
+            | Some o when o <> id && fuel > 0 -> origin o (fuel - 1)
+            | _ -> id
+        let key = origin f.Id (Map.count modul.DerivedFuncOrigins + 1)
+        forcedBeforeStatement key
+    // (2) stored before EVERY CALL of a direct-call-only function: each call
+    // site is a statement of this module after a statement that forced the
+    // map, or sits in a function of this module that satisfies (1) or (2)
+    // itself. Fail closed: a recursion cycle, a call from another module, a
+    // call in a side payload or a type's extent, a function never called.
+    // (module index, Some binding | None, Some caller | None)
+    let funcModuleIdx = System.Collections.Generic.Dictionary<IRId, int>()
+    let callSites = System.Collections.Generic.Dictionary<IRId, ResizeArray<int * IRId option * IRId option>>()
+    do
+        let note (fid: IRId) (site: int * IRId option * IRId option) =
+            match callSites.TryGetValue fid with
+            | true, l -> l.Add site
+            | _ -> callSites[fid] <- ResizeArray [ site ]
+        let scan (site: int * IRId option * IRId option) (root: IRExpr) =
+            iterIRExpr (fun n ->
+                match n with
+                | IRApp ((IRVar (fid, _)), _, _) when funcById.ContainsKey fid -> note fid site
+                | _ -> ()) root
+            for x in Optimize.embeddedExtentExprs root do
+                iterIRExpr (fun n ->
+                    match n with
+                    | IRApp ((IRVar (fid, _)), _, _) when funcById.ContainsKey fid -> note fid (-1, None, None)
+                    | _ -> ()) x
+        allModules |> List.iteri (fun i m ->
+            for g in m.Functions do
+                funcModuleIdx[g.Id] <- i
+                scan (i, None, Some g.Id) g.Body
+            for b in m.Bindings do scan (i, Some b.Id, None) b.Value
+            for r in moduleExecutablePayloads { m with Functions = []; Bindings = [] } do scan (-1, None, None) r)
+    let modulIdx = allModules |> List.tryFindIndex (fun m -> obj.ReferenceEquals (m, modul)) |> Option.defaultValue -2
+    let atCallsMemo = System.Collections.Generic.Dictionary<IRId, Set<IRId>>()
+    let rec storedAtCalls (visiting: Set<IRId>) (fid: IRId) : Set<IRId> =
+        match atCallsMemo.TryGetValue fid with
+        | true, s -> s
+        | _ ->
+            let s =
+                match funcById.TryGetValue fid, callSites.TryGetValue fid with
+                | (true, c), (true, sites) when not (visiting.Contains fid) && directCallOnly c && sites.Count > 0
+                                                && (match funcModuleIdx.TryGetValue fid with | true, i -> i = modulIdx | _ -> false) ->
+                    sites
+                    |> Seq.map (fun (mi, bid, caller) ->
+                        if mi <> modulIdx then Set.empty
+                        else
+                            match bid, caller with
+                            | Some b, _ -> forcedBeforeStatement b
+                            | None, Some g ->
+                                (match funcById.TryGetValue g with
+                                 | true, gc when isPlainNamedFn gc -> Set.union (storedBefore gc) (storedAtCalls (visiting.Add fid) g)
+                                 | _ -> Set.empty)
+                            | _ -> Set.empty)
+                    |> Seq.reduce Set.intersect
+                | _ -> Set.empty
+            // (a result cut by a cycle is smaller, never wrong: only the
+            // outermost query is kept)
+            if visiting.IsEmpty then atCallsMemo[fid] <- s
+            s
+    let storedFor (f: IRCallable) : Set<IRId> = Set.union (storedBefore f) (storedAtCalls Set.empty f.Id)
+    // the module bindings that only RENAME a plain named function (`let kk =
+    // k`: inlineModuleFunctionAliases rewrote every read of kk to k), and the
+    // functions every reference to which, anywhere in the program outside such
+    // a binding, is the head of a direct call: a value use that is no kernel
+    // use (S2's c13). Its body runs only under a call, as a direct-call-only
+    // function's does.
+    let aliasOnlyFns : Set<IRId> =
+        let isAliasBinding (b: IRBinding) =
+            match b.Value with
+            | IRVar (fid, _) -> (match funcById.TryGetValue fid with | true, c -> isPlainNamedFn c | _ -> false)
+            | _ -> false
+        let aliasBs = allModules |> List.collect _.Bindings |> List.filter isAliasBinding
+        if aliasBs.IsEmpty then Set.empty else
+        let aliasIds = aliasBs |> List.map _.Id |> Set.ofList
+        let nonCall = System.Collections.Generic.HashSet<IRId>()
+        let named = System.Collections.Generic.HashSet<IRId>()
+        let rec walk (e: IRExpr) =
+            match e with
+            | IRApp ((IRVar (id, _)), args, _) ->
+                named.Add id |> ignore
+                List.iter walk args
+            | IRVar (id, _) ->
+                nonCall.Add id |> ignore
+                named.Add id |> ignore
+            | _ -> childrenOf e |> List.iter walk
+        for m in allModules do
+            for r in moduleExecutablePayloads { m with Bindings = m.Bindings |> List.filter (fun b -> not (aliasIds.Contains b.Id)) } do
+                walk r
+                for x in Optimize.embeddedExtentExprs r do walk x
+        for f in allFuncs do
+            for cap in f.Captures do nonCall.Add cap.Id |> ignore
+        let aliasesOf = aliasBs |> List.groupBy (fun b -> match b.Value with IRVar (fid, _) -> fid | _ -> -1)
+        aliasesOf
+        |> List.filter (fun (fid, bs) -> not (nonCall.Contains fid) && bs |> List.forall (fun b -> not (named.Contains b.Id)))
+        |> List.map fst
+        |> Set.ofList
+    // the span of a function's declaration (its module's key, as
+    // lowerTypedProgram recorded it)
+    let funcDeclSpan (f: IRCallable) =
+        let idx = allModules |> List.tryFindIndex (fun m -> obj.ReferenceEquals (m, modul)) |> Option.defaultValue (allModules.Length - 1)
+        let isMain = Blade.Types.TypeOrigins.isMainModule idx allModules.Length
+        let key (n: string) = if isMain then n else $"{moduleCppPrefix (moduleQualifier idx modul.Name)}__{n}"
+        let s = IR.declSpanOf (key f.SourceName)
+        if s <> Blade.Ast.noSpan then s
+        else
+        let s = IR.declSpanOf (key f.Name)
+        // an anonymous lambda (`lambda in <scope>`): its scope's declaration
+        if s <> Blade.Ast.noSpan || not (f.SourceName.StartsWith "lambda in ") then s
+        else IR.declSpanOf (key (f.SourceName.Substring "lambda in ".Length))
     // closure: a lambda the body CALLS (G241, processed by the closure arm
     // below): every read is rewritten, the pre-pass keep rule does not apply
     // (its body reads the CAPTURED binder, never a private force)
     let processFunc (closure: bool) (f: IRCallable) : IRCallable =
-        if (not closure && not (directCallOnly f))
-           || f.HoistFrame.IsSome
-           || f.IsStatic || f.IsCudaKernel || f.IsMpiParallel || f.IsArityPoly || f.IsOmpParallel
-           || not (hasRead f.Body || (not closure && hasInlineUse f.Body)) then f
+        let flagged =
+            f.HoistFrame.IsSome
+            || f.IsStatic || f.IsCudaKernel || f.IsMpiParallel || f.IsArityPoly || f.IsOmpParallel
+        // the rewrite (unchanged): a direct-call-only function or a called closure
+        let rewrite =
+            not flagged && (closure || directCallOnly f)
+            && (hasRead f.Body || (not closure && hasInlineUse f.Body))
+        // the off-spine placement (placeStmt): a function whose body runs only
+        // under a call, holding an off-spine use of a map that may fail
+        let stored = if closure then Set.empty else storedFor f
+        // (and, rule (c), every rewritten closure: a lambda body is a function body)
+        let place =
+            not flagged && (closure || directCallOnly f || aliasOnlyFns.Contains f.Id)
+            && bodyStatements f.Body |> List.exists (fun s -> not (hazardsOf stored s).IsEmpty)
+        // (rule (c)) a closure's read of ANY module's map that the rewrite
+        // declined (an index that may fail, ...) still becomes a read helper in
+        // place, at its own position: the closure must keep no capture of a map
+        // it reads (the interpreter forces at each read; which failure of one
+        // statement fires is not contract, R2)
+        let anyMapRead (e: IRExpr) =
+            match e with
+            | IndexOfNamed (d, _, (_ :: _ as idxs), _) -> (mapRoot d).IsSome && bodyReadsScalarType (typeOf e) && keysRewritable idxs
+            | _ -> false
+        let closureReads = closure && not flagged && existsIRExpr anyMapRead f.Body
+        // a fold over a captured top-level-block map (blockMaps): the C++
+        // lane serves the capture as a marker, which a fold over the bare name
+        // never declares, so it folds the array helper's private value
+        // instead, on the spine and off it
+        let blockFold (e: IRExpr) =
+            match e with
+            | IRReduce (IRVar (d, _), _, _) -> blockMaps.ContainsKey d
+            | _ -> false
+        let blockFolds = closure && not flagged && existsIRExpr blockFold f.Body
+        if not rewrite && not place && not closureReads && not blockFolds then f
         else
         let helperFor = System.Collections.Generic.Dictionary<IRId * IRType list, IRCallable>(HashIdentity.Structural)
         let helperCall (read: IRExpr) : IRExpr =
             match read with
-            | IndexOfNamed (d, dty, idxs, ident) ->
+            | IndexOfNamed (d0, dty, idxs, ident) when keysRewritable idxs ->
+                // (an alias reads its root map: mapRoot)
+                let d = mapRoot d0 |> Option.defaultValue d0
                 let idxTys = idxs |> List.map typeOf
+                // one parameter per scalar subscript, one per component of a
+                // keyed (tuple) subscript: keySlots
+                let slots = idxs |> List.map (fun i -> (keySlots i).Value)
                 let h =
                     match helperFor.TryGetValue ((d, idxTys)) with
                     | true, h -> h
                     | _ ->
-                        let ps = idxTys |> List.mapi (fun k t -> { Name = $"__bfr_i{k}"; Type = t; Index = k; VarId = builder.FreshId() })
-                        let body = IRIndex (IRVar (d, dty), ps |> List.map (fun p -> IRVar (p.VarId, p.Type)), ident)
+                        let ps = slots |> List.concat |> List.mapi (fun k (_, t) -> { Name = $"__bfr_i{k}"; Type = t; Index = k; VarId = builder.FreshId() })
+                        let pv (k: int) = IRVar (ps[k].VarId, ps[k].Type)
+                        // the helper rebuilds each subscript from its parameters
+                        let keys =
+                            List.map2 (fun (i: IRExpr) (s: (IRExpr * IRType) list) -> (i, s)) idxs slots
+                            |> List.mapFold (fun next (i, s) ->
+                                match stripUnits (typeOf i) with
+                                | IRTTuple _ -> (IRTuple (List.init s.Length (fun c -> pv (next + c))), next + s.Length)
+                                | _ -> (pv next, next + 1)) 0
+                            |> fst
+                        // (a map local to a top-level block has no binder a
+                        // helper can name: its value is inlined, evaluated
+                        // into a local and the cell read from it, as its array
+                        // helper inlines it -- blockMaps)
+                        let (name, body) =
+                            match Map.tryFind d blockMaps with
+                            | Some (n, v) ->
+                                let vty = typeOf v
+                                let t = builder.FreshId()
+                                (n, IRLet (t, IRCompute v, IRIndex (IRVar (t, vty), keys, ident)))
+                            | None -> (allMaps[d].Name, IRIndex (IRVar (d, dty), keys, ident))
                         let hid = builder.FreshId()
                         let c =
-                            mkCallable builder { defaultLambdaOptions with NameOverride = Some $"__bfr{hid}_{maps[d].Name}"; IdOverride = Some hid }
+                            mkCallable builder { defaultLambdaOptions with NameOverride = Some $"__bfr{hid}_{name}"; IdOverride = Some hid }
                                 ps body (typeOf read) [] false [] [] false false 256 false
                         let c = { c with SourceName = f.SourceName; HoistFrame = Some false }
                         helperFor[(d, idxTys)] <- c
                         minted.Add((c, d, f.Id))
                         Optimize.HoistDeclTable.record hid (Optimize.HoistDeclSource.LocatedAsCallable f.Id)
                         c
-                IRApp (IRVar (h.Id, mkFuncArrow (h.Params |> List.map _.Type) h.RetType), idxs, h.RetType)
+                IRApp (IRVar (h.Id, mkFuncArrow (h.Params |> List.map _.Type) h.RetType), slots |> List.concat |> List.map fst, h.RetType)
             | _ -> read
         // the body's own binders (parameters, lets, loop variables): a later
         // event of the statement cannot write one the statement does not assign
@@ -8438,54 +9122,138 @@ let splitDeferredBodyReadsModule (builder: IRBuilder) (allModules: IRModule list
             else
                 try normStmt v
                 with BodyReadsCannotSplit -> ([], v)
-        // WALKER: spine -- a callable body's let chain; default topStmt e = "the tail statement", safe because topStmt rewrites only an admissible statement and otherwise returns it unchanged
+        // ---- the off-spine placement (see hazardsOf above) ----
+        // the array helper: `__bfa<id>_<map>() = d |> compute` (the binder
+        // read by name, L22 (2)), one per (caller, map), located and filed as
+        // the read helper is
+        let arrHelperFor = System.Collections.Generic.Dictionary<IRId, IRCallable>()
+        let arrHelperCall (d0: IRId) : IRExpr =
+            let d = mapRoot d0 |> Option.defaultValue d0
+            let h =
+                match arrHelperFor.TryGetValue d with
+                | true, h -> h
+                | _ ->
+                    // (a top-level-block map has no binder a helper can name:
+                    // its value is inlined, blockMaps)
+                    let (name, ty, body) =
+                        match Map.tryFind d blockMaps with
+                        | Some (n, v) -> (n, typeOf v, IRCompute v)
+                        | None -> (allMaps[d].Name, allMaps[d].Type, IRCompute (IRVar (d, allMaps[d].Type)))
+                    let hid = builder.FreshId()
+                    let c =
+                        mkCallable builder { defaultLambdaOptions with NameOverride = Some $"__bfa{hid}_{name}"; IdOverride = Some hid }
+                            [] body ty [] false [] [] false false 256 false
+                    let c = { c with SourceName = f.SourceName; HoistFrame = Some false }
+                    arrHelperFor[d] <- c
+                    minted.Add((c, d, f.Id))
+                    Optimize.HoistDeclTable.record hid (Optimize.HoistDeclSource.LocatedAsCallable f.Id)
+                    c
+            IRApp (IRVar (h.Id, mkFuncArrow [] h.RetType), [], h.RetType)
+        // a map, or a module alias of one (mapRoot), that may fail and that
+        // module code has not stored before every call
+        let placeableMap (d: IRId) =
+            match mapRoot d with
+            | Some r -> mayFail d && not (stored.Contains d) && not (stored.Contains r)
+            | None -> blockMaps.ContainsKey d && mayFail d
+        let placeableRead (e: IRExpr) =
+            match e with
+            | IndexOfNamed (d, _, (_ :: _ as idxs), _) -> placeableMap d && bodyReadsScalarType (typeOf e) && keysRewritable idxs
+            | _ -> false
+        let placeableArg (a: IRExpr) =
+            match a with
+            | IRVar (d, _) -> placeableMap d
+            | _ -> false
+        // `off`: the node sits off the statement's spine (hazardsOf's positions;
+        // every loop step counts: a read placed there forces per step, the
+        // interpreter's own reading)
+        // (every other node goes to the generic ExprShape descent; an unapplied
+        // loop object is returned unchanged: it evaluates nothing)
+        let rec placeIn (off: bool) (e: IRExpr) : IRExpr =
+            match e with
+            | _ when off && placeableRead e ->
+                let (ExprShape (children, rebuild)) = e
+                helperCall (rebuild (children |> List.map (placeIn true)))
+            | IRApp (fn, args, rt) when off && args |> List.exists placeableArg ->
+                let args' = args |> List.map (fun a -> if placeableArg a then (match a with IRVar (d, _) -> arrHelperCall d | _ -> a) else placeIn true a)
+                withAppParts e (placeIn true fn, args', rt)
+            | IRIf (c, t, fl) -> IRIf (placeIn off c, placeIn true t, placeIn true fl)
+            | IRMatch (s, cases) ->
+                IRMatch (placeIn off s, cases |> List.map (fun cs -> { cs with Guard = cs.Guard |> Option.map (placeIn true); Body = placeIn true cs.Body }))
+            | IRBinOp (m, (IRAnd | IROr as op), l, r, loc) -> IRBinOp (m, op, placeIn off l, placeIn true r, loc)
+            | IRGuard (c, b) when ifRuleIsScalar e -> IRGuard (placeIn off c, placeIn true b)
+            | IRChoice (l, r) when ifRuleIsScalar e -> IRChoice (placeIn off l, placeIn true r)
+            | IRForRange (v, lo, hi, body) -> IRForRange (v, placeIn off lo, placeIn off hi, placeIn true body)
+            | IRObjectFor _ | IRMethodFor _ | IRCompose _ | IRComposeObj _ | IRComposeMeth _ -> e
+            | ExprShape ([], _) -> e
+            | ExprShape (children, rebuild) -> rebuild (children |> List.map (placeIn off))
+        let placeStmt (v: IRExpr) : IRExpr =
+            if (hazardsOf stored v).IsEmpty then v else
+            let v' = placeIn false v
+            match hazardsOf stored v' with
+            | [] -> v'
+            | ((subject, where), d, how) :: _ ->
+                // the binding's name as the program spells it (qualified when
+                // another module binds it: qualifyModuleNames runs later)
+                let (name, bound) =
+                    match allModules |> List.tryFindIndex (fun m -> m.Bindings |> List.exists (fun b -> b.Id = d)) with
+                    | Some i ->
+                        let m = allModules[i]
+                        let b = m.Bindings |> List.find (fun b -> b.Id = d)
+                        if Blade.Types.TypeOrigins.isMainModule i allModules.Length then (b.Name, b.Name)
+                        else ($"{moduleQualifier i m.Name}.{b.Name}", b.Name)
+                    | None -> (match Map.tryFind d blockMaps with Some (n, _) -> (n, n) | None -> ("m", "m"))
+                let what = $"`{name}`"
+                refuseLowering (funcDeclSpan f)
+                    ($"{subject} in the body of '{f.SourceName}' forces the deferred computation {what} {how}: it is evaluated only when that {where} runs, and no compiled lane can force it inside the {where} for this use -- each would force it when the statement starts, where it may fail on a run that never takes the {where} (formalism 10.2). "
+                     + $"Force it before the statement (`let v = {name} |> compute`, or read it in a statement of its own) and read `v` in the {where}, or compute it where it is bound (`let {bound} = ... |> compute`).")
+        let inPlaceAll (v: IRExpr) = if closureReads then mapIRExpr (fun x -> if anyMapRead x then helperCall x else x) v else v
+        let stmt (v: IRExpr) : (IRId * IRExpr) list * IRExpr =
+            let (pre, r) = if rewrite then topStmt v else ([], v)
+            let (pre, r) = if place then (pre |> List.map (fun (id, x) -> (id, placeStmt x)), placeStmt r) else (pre, r)
+            let folds (x: IRExpr) =
+                if not blockFolds then x
+                else mapIRExpr (fun n -> match n with IRReduce (IRVar (d, _), k, i) when blockMaps.ContainsKey d -> IRReduce (arrHelperCall d, k, i) | n -> n) x
+            (pre |> List.map (fun (id, x) -> (id, folds (inPlaceAll x))), folds (inPlaceAll r))
+        // WALKER: spine -- a callable body's let chain; default stmt e = "the tail statement", safe because stmt rewrites only an admissible statement and otherwise returns it unchanged
         let rec rewriteBody (e: IRExpr) : IRExpr =
             match e with
             | IRLet (id, v, rest) ->
-                let (pre, v') = topStmt v
+                let (pre, v') = stmt v
                 wrapLets pre (IRLet (id, v', rewriteBody rest))
             | e ->
-                let (pre, r) = topStmt e
+                let (pre, r) = stmt e
                 wrapLets pre r
         { f with Body = rewriteBody f.Body }
-    // G241: a LAMBDA capturing a deferred module map that the program only
-    // CALLS -- bound by a let in a capture-free named function body and
-    // applied there by that name, or applied directly; never a kernel, an
-    // argument, a returned or stored value, never named by module code or
-    // captured by another callable -- runs only inside that function's call, so
-    // each read in its body is an ordinary forcing use AT ITS POSITION at each
-    // call (the interpreter's evaluation; a closure binding forces nothing).
-    // Its reads become helper calls and the map leaves its captures: the C++
-    // closure copy-captured the module binder at the binding, which nothing had
-    // declared (BL9002, the unused and the called twin alike).
-    let namedFns = modul.Functions |> List.filter directCallOnly
-    let calledOnly (lid: IRId) : bool =
-        if moduleNamed.Contains lid then false else
-        let aliases = System.Collections.Generic.HashSet<IRId>()
-        let ok = ref true
-        let rec walk (e: IRExpr) =
-            match e with
-            | IRLet (k, IRVar (id, _), b) when id = lid || aliases.Contains id -> aliases.Add k |> ignore; walk b
-            | CallOfNamed (id, _, args, _) when id = lid || aliases.Contains id -> List.iter walk args
-            | IRVar (id, _) when id = lid || aliases.Contains id -> ok.Value <- false
-            | _ -> childrenOf e |> List.iter walk
-        for f in namedFns do walk f.Body
-        let named (e: IRExpr) = let r = collectVarRefsIR e in r.Contains lid || aliases |> Seq.exists r.Contains
-        // EVERY other callable of the PROGRAM -- a lambda, a function used as a
-        // value (not direct-call-only: its body may RETURN the closure, which
-        // then escapes to module level, where a capturing closure's read is a
-        // module force: wave-10 fable review F1), another module's -- must not
-        // name the closure or an alias of it at all, nor capture it
-        let namedIds = namedFns |> List.map _.Id |> Set.ofList
-        ok.Value
-        && allFuncs |> List.forall (fun c ->
-               (c.Captures |> List.forall (fun cap -> cap.Id <> lid && not (aliases.Contains cap.Id)))
-               && (namedIds.Contains c.Id || c.Id = lid || not (named c.Body)))
+    // G241: in a closure capturing a deferred module map each read is an
+    // ordinary forcing use AT ITS POSITION at each call (a closure binding
+    // forces nothing). Its reads become helper calls and the map leaves its
+    // captures: the C++ closure copy-captured the module binder at the
+    // binding, which nothing had declared (BL9002). Until wave 3 only for a
+    // lambda that a named function body calls (and nothing else names).
+    // Decision-6 wave 3, rule (c) (the owner, 2026-12-09; lead rulings L12,
+    // L14, L18): a LAMBDA BODY IS A FUNCTION BODY, in every position. The
+    // G241 rewrite above is generalized to every callable with a deferred
+    // module-map capture -- a lambda or a block-local function, formed
+    // anywhere and called, passed, stored, returned, rebound or used as a
+    // kernel (map / fold kernel, join leg, composition or functor stage, sort
+    // or group key: L18, the owner, reads privately too; no kernel exception):
+    // its reads become read-helper calls (a private force at each executed
+    // read) and an off-spine whole-array argument an array helper, exactly as
+    // in a named function body (lead ruling L22: the named function is the
+    // reference for every use shape). A map its body no longer names leaves
+    // its captures; every other whole-array use stays a bare read of the
+    // binder and KEEPS its capture entry, as the marker "this body names
+    // deferred module map d" -- never "force d where the closure is formed"
+    // nor "at a traversal's prelude": each lane evaluates it privately where
+    // the executing statement uses it (L22 (3)).
+    // (an imported module's map is no capture -- the body names its binder --
+    // and is read as a named function body reads it)
+    let namesImportedMap (c: IRCallable) =
+        existsIRExpr (fun n -> match n with IRVar (id, _) -> allMaps.ContainsKey id && not (maps.ContainsKey id) | _ -> false) c.Body
     let closures' =
         modul.Functions |> List.choose (fun c ->
-            if c.Name.StartsWith "__lambda" && not c.Captures.IsEmpty
-               && c.Captures |> List.exists (fun cap -> maps.ContainsKey cap.Id)
-               && hasRead c.Body && calledOnly c.Id then
+            if not (isPlainNamedFn c)
+               && (c.Captures |> List.exists (fun cap -> maps.ContainsKey cap.Id || (mapRoot cap.Id).IsSome || blockMaps.ContainsKey cap.Id) || namesImportedMap c) then
                 let c' = processFunc true c
                 if obj.ReferenceEquals(c', c) then None
                 else
@@ -8497,19 +9265,48 @@ let splitDeferredBodyReadsModule (builder: IRBuilder) (allModules: IRModule list
                             match callables.TryGetValue r with
                             | true, g -> g.Captures |> List.map _.Id
                             | _ -> []) |> Set.ofSeq
-                    let caps = c'.Captures |> List.filter (fun cap -> not (deferredIds.Contains cap.Id) || refs.Contains cap.Id || viaCallables.Contains cap.Id)
+                    let caps = c'.Captures |> List.filter (fun cap -> not (allDeferredIds.Contains cap.Id) || refs.Contains cap.Id || viaCallables.Contains cap.Id)
                     Some (c.Id, { c' with Captures = caps })
             else None)
         |> Map.ofList
     // the closure rewrite first: a named body applying such a closure then
     // sees its new captures (no deferred capture left to forbid its rewrite)
     for KeyValue (_, c) in closures' do callables[c.Id] <- c
+    // (L22) a stale capture entry is a defect: the entry of a MODULE MAP (or of
+    // a module alias of one, mapRoot) is only the marker "this body names d",
+    // so a callable whose body (the extents its
+    // types carry included) no longer names d -- directly or through a
+    // callable it names -- loses the entry: a read the rewrite made a helper
+    // call, a nested callable that lost its own entry, a fold the type
+    // checker fused into a copy of d's producer (TypeCheckInferReduce,
+    // alreadyMaterializedLet). To a fixpoint, for any depth of nesting.
+    let rewritten = System.Collections.Generic.Dictionary<IRId, IRCallable>()
+    for KeyValue (k, c) in closures' do rewritten[k] <- c
+    let mutable trimAgain = true
+    while trimAgain do
+        trimAgain <- false
+        for c0 in modul.Functions do
+            let c = match rewritten.TryGetValue c0.Id with | true, c -> c | _ -> c0
+            if not (isPlainNamedFn c) && c.Captures |> List.exists (fun cap -> (mapRoot cap.Id).IsSome || blockMaps.ContainsKey cap.Id) then
+                let refs = System.Collections.Generic.HashSet<IRId>(collectVarRefsIR c.Body)
+                for x in Optimize.embeddedExtentExprs c.Body do refs.UnionWith(collectVarRefsIR x)
+                let viaCallables =
+                    refs |> Seq.collect (fun r ->
+                        match callables.TryGetValue r with
+                        | true, g when r <> c.Id -> g.Captures |> List.map _.Id
+                        | _ -> []) |> Set.ofSeq
+                let caps = c.Captures |> List.filter (fun cap -> ((mapRoot cap.Id).IsNone && not (blockMaps.ContainsKey cap.Id)) || refs.Contains cap.Id || viaCallables.Contains cap.Id)
+                if caps.Length <> c.Captures.Length then
+                    let c' = { c with Captures = caps }
+                    rewritten[c.Id] <- c'
+                    callables[c.Id] <- c'
+                    trimAgain <- true
     capMemo.Clear()
     let functions' =
         modul.Functions |> List.map (fun f ->
-            match Map.tryFind f.Id closures' with
-            | Some c -> c
-            | None -> processFunc false f)
+            match rewritten.TryGetValue f.Id with
+            | true, c -> c
+            | _ -> processFunc false f)
     let changed = List.exists2 (fun (a: IRCallable) b -> not (obj.ReferenceEquals(a, b))) modul.Functions functions'
     if minted.Count = 0 && not changed then modul
     else
@@ -8790,7 +9587,14 @@ let lowerTypedProgram (program: TypedProgram) (rawProgram: Program option) (buil
         // Lift inline forms (mask/sort/intersect/union/group_by/group_keys
         // appearing in non-let-RHS positions) into auto-let bindings so
         // codegen sees the canonical "let-bound" pattern uniformly.
-        let irModule = IRLift.liftInlineFormsModule irModule env.Builder
+        // The rebinding refusals read a call through a function-valued
+        // parameter through what the program passes for it: the write
+        // analysis's callback table over this module (the one
+        // `Optimize.scheduleMayWriteWithCallbacksIn` joins), so only a truly
+        // unreadable callee counts as a rebinding. Built on first use: only a
+        // program with a rebound array name ever asks.
+        let liftCallbacks = lazy ((OptimizeAnalysis.scheduleFactsWith true programFuncs irModule).Callbacks)
+        let irModule = IRLift.liftInlineFormsModuleWith (fun id -> liftCallbacks.Force () id) programFuncs irModule env.Builder
         // S2/S4, SECOND APPLICATION -- and it has to be here, not only at
         // `lowerTypedExpr` time. `lowerArrayBinOpsModule` SYNTHESIZES fresh
         // `IRApplyCombinator` nodes (an array-vs-array binop becomes
@@ -8980,6 +9784,7 @@ let lowerTypedProgram (program: TypedProgram) (rawProgram: Program option) (buil
     // Module namespacing, after every pass that could mint or specialize a
     // member (see qualifyModuleNames).
     let program = program |> qualifyModuleNames
+    OptimizePrivateMemo.planProgram program.Modules
     // a repro twin is located at its origin's declaration (gap G80)
     copyTwinDeclSpans program reproTwins
     // a kernel-invariant hoist's minted callables are located as the per-cell

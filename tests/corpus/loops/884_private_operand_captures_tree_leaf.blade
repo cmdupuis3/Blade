@@ -1,12 +1,12 @@
 // TEST: a tree leaf captured through another leaf's private operand (rejects)
-// BORROW (2026-11-23): now refused at the write (BL4005, formalism 10.2): an uncomputed value
-// over the written storage is still used after it. The text below is the schedule it witnessed (gap G233).
-// Gap G233, round 4 wave 10 (Codex design review: the forcing closure
-// includes captures reached while a PRIVATE operand is evaluated): the leaf q
-// reads the deferred r, whose kernel captures the leaf p. Evaluating r for
-// the fold (privately, before the seed) forces p under its own name, so the
-// p leaf folds that snapshot -- the C++ lane hit an internal refusal (the
-// stored p was no unforced leaf) and the interpreter folded a fresh walk.
+// ----------------------------------------------------------------------------
+// Refused at the write (BL4005, formalism 10.2, the borrow): p is an uncomputed map over x; the seed
+// writes x, and both the tree's leaf p and the later read w = p(0) use p after that write. The leaf q
+// reads the deferred r, whose kernel reads p(1); a kernel reads privately where a cell executes the
+// read, which neither stores p nor ends its borrow. (Gap G233 once folded a snapshot of p here.)
+// ----------------------------------------------------------------------------
+//
+//
 let mut x: Array<Float64 like Idx<2>> = [1.0, 2.0]
 let p = method_for(x) <@> lambda(v) -> v * 2.0
 let r = method_for(x) <@> lambda(v) -> v + p(1)

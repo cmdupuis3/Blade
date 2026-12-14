@@ -1,0 +1,18 @@
+// TEST: private-memo 012 the borrow judgment admits a body that writes fresh LOCAL storage
+// Decision-6 round, lead ruling L19: `run`'s `let rec` writes its own fresh buffer and reads `g` privately at
+// every step; no storage `g` reads is written, the borrow judgment accepts the program, and `private-memo v1`
+// admits `g`. Twin: 015 (the body writes `g`'s input before a later read).
+type Row = Idx<1>
+type Step = Idx<3>
+let backing: Array<Int64 like Row> = [1]
+let g = method_for(backing) <@> lambda(v) -> v * 10
+function run() -> Int64 = {
+    let rec a: Array<Int64 like Step> =
+        match a with
+        | zero -> zero
+        | zero :: s -> zero :: 1
+        | prefix :: n -> prefix :: prefix(n - 1) + g(0)
+    reduce(a, (+))
+}
+let r = run()
+// EXPECT: r = 33

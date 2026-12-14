@@ -1,0 +1,23 @@
+// TEST: A Functor Wrapper Capture Over A Pipeline Read Only In An Untaken Branch Is Not Forced
+// ============================================================================
+// Gap G242, round 4 wave 10 (lane C, C4; Codex diff review 03cfa2dd finding 3):
+// a FUNCTOR WRAPPER over an applied pipeline is its own stage after the
+// composition. Its kernel reads the deferred delayed (which divides by zero
+// at cell 0) only in a branch no cell takes (v > 100). It was an (aborts) test
+// while the wrapper's deferred capture was forced at that stage's start.
+// Under the owner's L18 a kernel reads a deferred value privately where a cell
+// executes the read: delayed is never evaluated and nothing fails (RULING
+// R3). The LLVM lane declines the functor map and falls back to the C++ lane.
+// ============================================================================
+type A = Array<Int64 like Idx<2>>
+let backing: A = [2, 4]
+let delayed = method_for(backing) <@> lambda(e: Int64) -> 8 / (e - 2)
+function first(v: Int64) -> Int64 = {
+    let q = 8 / v
+    q
+}
+let p = object_for(first) >>@ object_for(lambda(v: Int64) -> v * 2)
+let w = lambda(v: Int64) -> if v > 100 then delayed(0) else v
+let ys = w <$> (p <@> backing) |> compute
+// EXPECT: backing = [2, 4]
+// EXPECT: ys = [8, 4]

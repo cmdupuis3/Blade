@@ -1,0 +1,20 @@
+// TEST: range_extent_operand_before_lifted_fold
+// Review R1 (decision-6 round, lane i), RULING R1 (e): a range is stable only when its extent is; an unstable extent
+// is bound where the range is written (the interpreter reads a range's extent where the range is forced).
+// An extent read of a range beside a lifted fold whose kernel writes.
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+let a: Array<Int64 like One> = [5]
+function tick(v: Int64) -> Int64 = {
+    cnt(0) = cnt(0) + 1
+    v
+}
+function h5(rg: Int64^1, q: Array<Int64 like One>) -> Int64 = Int64(extents(rg)) * 100 + q(0)
+function hh(k: Int64, j: Int64) -> Int64 = k * 100 + j
+let r = hh(Int64(extents(0..(cnt(0) + 2))), reduce(method_for(a) <@> lambda(v) -> tick(v), (+)))
+// EXPECT: cnt = [1]
+// EXPECT: r = 205

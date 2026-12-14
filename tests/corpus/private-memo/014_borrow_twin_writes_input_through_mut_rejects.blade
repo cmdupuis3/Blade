@@ -1,0 +1,13 @@
+// TEST: private-memo 014 a mut-argument write to the map's input while it is still used (rejects)
+// Decision-6 round, lead ruling L19 (c): the twin of 011 -- `bump` writes `backing`, which `seen` reads, and
+// `seen` is read after the write: the borrow judgment refuses it, BL4005 (no memo question arises).
+type Row = Idx<1>
+let mut backing: Array<Int64 like Row> = [1]
+let seen = method_for(backing) <@> lambda(v) -> v * 10
+function bump(c: mut Array<Int64 like Row>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+function run() -> Int64 = bump(backing) + seen(0)
+let r = run()
+// ERROR: BL4005

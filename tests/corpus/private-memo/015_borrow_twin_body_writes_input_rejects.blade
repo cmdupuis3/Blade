@@ -1,0 +1,18 @@
+// TEST: private-memo 015 a function body writes the map's input between two reads (rejects)
+// Decision-6 round, lead ruling L19 (c): the twin of 012 -- `run` reads `g` in its `let rec`, writes `backing`
+// (which `g` reads) and reads `g` again: the borrow judgment refuses it, BL4005.
+type Row = Idx<1>
+type Step = Idx<3>
+let mut backing: Array<Int64 like Row> = [1]
+let g = method_for(backing) <@> lambda(v) -> v * 10
+function run() -> Int64 = {
+    let rec a: Array<Int64 like Step> =
+        match a with
+        | zero -> zero
+        | zero :: s -> zero :: 1
+        | prefix :: n -> prefix :: prefix(n - 1) + g(0)
+    backing(0) = 5
+    reduce(a, (+)) + g(0)
+}
+let r = run()
+// ERROR: BL4005

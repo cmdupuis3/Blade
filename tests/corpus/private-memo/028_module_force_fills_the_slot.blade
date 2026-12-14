@@ -1,0 +1,16 @@
+// TEST: private-memo 028 the module-level force fills the slot the private uses then read
+// Decision-6 round, wave 3, group (iii) landing B (lane c): the private memo's C++ emission (m_scratch EMISSION.md).
+// `g0 = g2(0)` forces `g2` at module level: it prints, as before, and its cells also fill the slot
+// (`// private-memo v1: the module-level force of `g2` fills its slot`); `f` (emitted before the force)
+// reads the slot in place and finds it filled. Lanes: C++ (memo built), LLVM and interpreter (same values,
+// same print set).
+type I = Idx<5>
+let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0]
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+function f(k: Nat<I>) -> Float64 = g2(k) + 1.0
+let g0 = g2(0)
+let a = f(1) + f(2)
+// EXPECT: r1 = [1.0, 0.0, 2.0, 0.0, 1.0]
+// EXPECT: g2 = [4.0, 1.0, 7.0, 1.0, 4.0]
+// EXPECT: g0 = 4.0
+// EXPECT: a = 10.0

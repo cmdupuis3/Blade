@@ -29,7 +29,12 @@ open Blade.Interp.Value
 type InterpResult =
     { ExitCode: int
       Stdout: string
-      Stderr: string }
+      Stderr: string
+      /// A private-memo plan table the run IGNORED because it is not this
+      /// program's (lead ruling L27; Core.InterpState.IgnoredPlan): the first
+      /// plan's map that does not belong. None: the plans that reached the run
+      /// were the program's own, or there were none. Test harnesses assert None.
+      IgnoredPlanTable: string option }
 
 /// What a completed run leaves behind for the NEXT run of a session that
 /// EXTENDS it (`ReplSession`, notebook/REPL lanes).
@@ -728,7 +733,7 @@ let private execProgram (state: Core.InterpState) (merged: IRModule) (program: I
             | _ -> acc) Map.empty
 
     // state.Err collects any non-fatal interpreter diagnostics -> stderr.
-    ({ ExitCode = ExitOk; Stdout = sb.ToString(); Stderr = state.Err.ToString() },
+    ({ ExitCode = ExitOk; Stdout = sb.ToString(); Stderr = state.Err.ToString(); IgnoredPlanTable = state.IgnoredPlan },
      { Values = outValues
        // Filled in by the caller, which can see the session's declarations.
        MutationFree = memoIn.MutationFree
@@ -786,7 +791,8 @@ and runProgramCore (reading: DeferReading) (printDeferred: Set<string> option) (
                 // Wire the M2 loop/array backend (Interp/Loops.fs).
                 let hooks : Core.InterpHooks =
                     { EvalArrayNode = Loops.evalArrayNode
-                      Force = Loops.force }
+                      Force = Loops.force
+                      ForceCell = Loops.forceCell }
                 state.Hooks <- Some hooks
                 stateRef.Value <- Some state
                 execProgram state merged program testName memoIn printOnly printDeferred
@@ -795,24 +801,24 @@ and runProgramCore (reading: DeferReading) (printDeferred: Set<string> option) (
         with
         | InterpPanic (code, msg, file, line) ->
             let frames = match stateRef.Value with Some st -> Core.capturedFrames st | None -> []
-            ({ ExitCode = ExitPanic; Stdout = ""; Stderr = formatPanic code msg file line frames }, emptyMemo, Set.empty)
+            ({ ExitCode = ExitPanic; Stdout = ""; Stderr = formatPanic code msg file line frames; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty)
         | Core.InterpUnsupported feature ->
-            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}" }, emptyMemo, Set.empty)
+            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty)
         // Array layer's own "not yet interpreted" signal: ArrayOps compiles
         // before Core, so it raises its own ArrayOpUnsupported instead, which
         // must SKIP-classify identically (Interp/ArrayOps.fs CONTRACT NOTE (2)).
         | ArrayOps.ArrayOpUnsupported feature ->
-            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}" }, emptyMemo, Set.empty)
+            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty)
         | Print.PrintUnsupported feature ->
-            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}" }, emptyMemo, Set.empty)
+            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty)
         // Scalar-numerics layer's own signal, on the same footing and for the
         // same reason (Numerics.fs compiles before Core, so it cannot raise
         // InterpUnsupported): a complex intrinsic this build cannot reproduce
         // bit-exactly is a gap in the INTERPRETER, not a fault in the program.
         | Numerics.NumericsUnsupported feature ->
-            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}" }, emptyMemo, Set.empty)
+            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty)
         | ex ->
-            ({ ExitCode = ExitInterpBug; Stdout = ""; Stderr = $"interp-error: {ex.Message}" }, emptyMemo, Set.empty))
+            ({ ExitCode = ExitInterpBug; Stdout = ""; Stderr = $"interp-error: {ex.Message}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty))
 
 /// `runProgramMemoReading` under the reading BLADE_INTERP_READING selects now.
 let runProgramMemo (program: IRProgram) (testName: string) (limits: InterpLimits)

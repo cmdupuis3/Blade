@@ -1,0 +1,18 @@
+// TEST: Function Formed Lambda Read Fails In The Call (aborts)
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, step (i)-2 (rule (c), lead ruling L12; S5 A.2
+// row 9, probe g1): a lambda formed in a function body reads a failing module
+// map (its index is a checked subscript, a read the body rewrite declines).
+// The read is still a private read helper at its own position, the lambda
+// keeps no capture of the map: the failure fires in the call (at h), in every
+// lane (the C++ lane refused BL7004 before).
+// ----------------------------------------------------------------------------
+type A = Array<Int64 like Idx<1>>
+let mut backing: A = [0]
+let q = method_for(backing) <@> lambda(e) -> 10 / e
+function f0() -> Int64 = {
+    let h = lambda(i: Int64) -> q(i)
+    h(0)
+}
+let r1 = f0()
+// ABORT: integer division by zero

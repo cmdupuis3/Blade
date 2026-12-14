@@ -1,0 +1,21 @@
+// TEST: If Condition Checked Read Before Force (aborts)
+// ----------------------------------------------------------------------------
+// Gap G77, the second Codex look, finding 2, as decision 6 reads it (the
+// decision-6 round, lane l; S2 thread 1; formerly the refusal
+// loops/566_if_condition_earlier_failure_rejects). g is read in the
+// condition's left operand after a checked index cast, and again in the
+// arm. Before decision 6 the arm's read was refused BL6002: the C++ lane
+// forces g at the statement's start, ahead of the cast, so when both failed
+// the lanes reported different failures of the one statement. Which failure
+// of a statement is reported is no longer contract (RULING R2), and g is
+// forced at an unconditional position of the statement (U(S)), so the read
+// is admitted. Here only g fails (the cast is in range: a single-fault
+// statement, R1 (b)): BL8013 at g's kernel, in every lane.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 1 / v
+let r = if ((z((z(0) : Row)) + g(0) > 0) && true) then g(0) else 0
+// ABORT: BL8013
+// ABORT: integer division by zero
+// ABORT: .blade:16

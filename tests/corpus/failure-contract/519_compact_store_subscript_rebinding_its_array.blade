@@ -1,0 +1,30 @@
+// TEST: A Compact-Group Element Store Whose Subscript Rebinds The Array Stores Into The Old Array
+// ----------------------------------------------------------------------------
+// Decision-6 round, the reviewer's third pass on lane i2 (LEAD.md L10, L20; RULING R1 (a), (e)).
+// T1: the compact store (renderIndexStore) evaluated its coordinates before naming the array and
+// stored into the rebound one (a = 91609); it now takes the storage first, as the dense store does.
+// The old array holds the 9; the rebound one is read, 200 at (0, 1) and (1, 0) and 1600 at (2, 2):
+// a = 200 * 10000 + 200 + 1600 = 2001800. A packed literal (`[[1, 2], [3]]`,
+// SymIdx storage) the same way: b = 2020.
+// ----------------------------------------------------------------------------
+// WARN: BL4003
+type I = Idx<3>
+let xs: Array<Int64 like I> = [1, 2, 4]
+let xs2: Array<Int64 like I> = [10, 20, 40]
+function sk(a: Int64, b: Int64) where comm(a, b) -> Int64 = a * b
+let mut sy = method_for(xs, xs) <@> sk |> compute
+function resy(q: Int64) -> Int64 = {
+    sy = method_for(xs2, xs2) <@> sk |> compute
+    q
+}
+sy(resy(0), 1) = 9
+let a = sy(0, 1) * 10000 + sy(1, 0) + sy(2, 2)
+let mut u = [[1, 2], [3]]
+function ru(q: Int64) -> Int64 = {
+    u = [[10, 20], [30]]
+    q
+}
+u(0, ru(1)) = 9
+let b = u(0, 1) * 100 + u(1, 0)
+// EXPECT: a = 2001800
+// EXPECT: b = 2020

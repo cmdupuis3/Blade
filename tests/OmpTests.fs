@@ -225,7 +225,7 @@ let private g41FoldW (body: string) =
 let private g41Fold1 (body: string) =
     "let s = reduce(method_for(range<I>) <@> lambda(i) where omp(i: 1) -> Float64(i) + G((0 : K)), lambda(a, b) where comm(a, b) -> " + body + ", 0.0)\n"
 let private g41WriteCensus = "[omp] requested but emitted serial: the fold kernel writes a captured binding; a map licence does not make the fold race-safe"
-let private g41Team = "comm-licensed parallel fold, outer level chunked"
+let private g41TotalityCensus = "[omp] requested but emitted serial: the fold kernel may fail ("
 let private g41NoTeam = ["BLADE_OMP_PARALLEL_NUM_THREADS("; "blade_fold::chunk_lo"]
 /// Every spelling of a dependence-discarding producer annotation (Codex
 /// review W2F-4 (f)): the portable macro, the directive however spelled
@@ -390,33 +390,39 @@ let private ompReduceCases : (string * string * string list * string list) list 
       ("map_licence_fold_kernel_writes_returned_alias_stays_serial",
        g41Pre1 + "function getG() -> Array<Float64 like K> = G\n" + g41FoldW "{ let t = getG(); t((0 : K)) = t((0 : K)) + 1.0; a + b }",
        [g41WriteCensus], g41NoTeam)
-      // ...and storage the kernel makes itself is LOCAL: these still thread.
-      ("map_licence_fold_kernel_local_scalar_threads",
+      // ...and storage the kernel makes itself is LOCAL: these are not judged as
+      // writes (no write census). Since decision 6 (lead ruling L3) a team also
+      // needs the fold kernel PROVED unable to fail, and the shared totality
+      // analysis (IRTotality) does not prove a body with local assignments,
+      // fresh scratch arrays or a let-rec callee: these keep the serial chain,
+      // with the totality census line instead of the write one (an IRTotality
+      // gap in the ledger, not a write).
+      ("map_licence_fold_kernel_local_scalar_serial_totality_gap",
        g41Pre1 + g41Fold1 "{ let mut q = a; q = q + b; q }",
-       [g41Team], [g41WriteCensus])
-      ("map_licence_fold_kernel_fresh_scratch_threads",
+       [g41TotalityCensus], [g41WriteCensus])
+      ("map_licence_fold_kernel_fresh_scratch_serial_totality_gap",
        g41Pre1 + g41Fold1 "{ let mut s = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute; s((0 : K)) = a; s((1 : K)) = b; s((0 : K)) + s((1 : K)) }",
-       [g41Team], [g41WriteCensus])
-      ("map_licence_fold_kernel_local_alias_threads",
+       [g41TotalityCensus], [g41WriteCensus])
+      ("map_licence_fold_kernel_local_alias_serial_totality_gap",
        g41Pre1 + g41Fold1 "{ let mut s = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute; let u = s; u((0 : K)) = a + b; s((0 : K)) }",
-       [g41Team], [g41WriteCensus])
-      ("map_licence_fold_kernel_callee_fills_fresh_scratch_threads",
+       [g41TotalityCensus], [g41WriteCensus])
+      ("map_licence_fold_kernel_callee_fills_fresh_scratch_serial_totality_gap",
        g41Pre1 + "function fill(buf: mut Array<Float64 like K>, v: Float64) -> Float64 = {\n    buf((0 : K)) = v\n    v\n}\n"
        + g41Fold1 "{\n    let mut scratch = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute\n    fill(scratch, a + b)\n}",
-       [g41Team], [g41WriteCensus])
+       [g41TotalityCensus], [g41WriteCensus])
       // REBINDING (Codex re-review, finding 9): `t` starts as fresh scratch,
       // then is rebound to a row VIEW of G -- every later store through `t`
       // writes G. A fresh-to-fresh rebind stays local.
       ("map_licence_fold_kernel_rebound_to_view_stays_serial",
        g41Pre2 + g41FoldW "{\n    let mut t = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute\n    t = G((0 : K))\n    t((0 : K)) = t((0 : K)) + 1.0\n    a + b\n}",
        [g41WriteCensus], g41NoTeam)
-      ("map_licence_fold_kernel_rebound_fresh_to_fresh_threads",
+      ("map_licence_fold_kernel_rebound_fresh_to_fresh_serial_totality_gap",
        g41Pre1 + g41Fold1 "{\n    let mut t = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute\n    t = method_for(range<K>) <@> lambda(k) -> Float64(1.0) |> compute\n    t((0 : K)) = a + b\n    t((0 : K))\n}",
-       [g41Team], [g41WriteCensus])
-      ("map_licence_fold_kernel_callee_local_let_rec_threads",
+       [g41TotalityCensus], [g41WriteCensus])
+      ("map_licence_fold_kernel_callee_local_let_rec_serial_totality_gap",
        g41Pre1 + "function tri(v: Float64) -> Float64 = {\n    let rec r: Array<Float64 like K> =\n        match r with\n        | zero -> zero\n        | zero :: s -> zero :: v\n        | prefix :: n -> prefix :: prefix(n - 1) + v\n    reduce(r, (+))\n}\n"
        + g41Fold1 "tri(a + b)",
-       [g41Team], [g41WriteCensus])
+       [g41TotalityCensus], [g41WriteCensus])
       ("map_licence_fold_kernel_callee_fills_captured_stays_serial",
        g41Pre1 + "function fill(buf: mut Array<Float64 like K>, v: Float64) -> Float64 = {\n    buf((0 : K)) = v\n    v\n}\n"
        + g41FoldW "{ fill(G, a + b) }",

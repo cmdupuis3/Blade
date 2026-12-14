@@ -1,0 +1,9 @@
+// TEST: a complex scalar choice in a function body
+// Lead wave 2 for lane w: the left operand is tested against the complex zero; the right runs only when it is zero.
+// RULING.md R3: a lane may not report a failure no admissible evaluation reaches -- the right operand of a
+// scalar choice runs only when the left one is zero (formalism 10.4, the interpreter's reading).
+function f(a: Complex128, z: Int64) -> Complex128 = a <|> complex(Float64(1 / z), 0.0)
+let r1 = f(complex(1.0, 2.0), 0)
+let r2 = f(complex(0.0, 0.0), 1)
+// EXPECT: r1 = (1.0,2.0)
+// EXPECT: r2 = (1.0,0.0)

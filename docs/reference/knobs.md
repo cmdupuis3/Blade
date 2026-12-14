@@ -3,7 +3,7 @@
 GENERATED from the registry in `src/Knobs.fs` by `blade test knobs --write`; do not edit by hand.
 `blade test knobs` fails when this page and the registry disagree.
 
-Every environment variable the compiler, the programs it compiles and the test harness read, 115 in all, grouped by kind. `blade test` is what the suite does with the knob for its run (cleared, pinned to a value, or left alone); `toolchain` says whether `blade.toolchain.json` is read when the variable is unset (`file`) and whether bare `blade setup` persists it (`persisted`). A knob marked *no notes* has no row in the hand-written notes, `docs/reference/knob-notes.md`.
+Every environment variable the compiler, the programs it compiles and the test harness read, 117 in all, grouped by kind. `blade test` is what the suite does with the knob for its run (cleared, pinned to a value, or left alone); `toolchain` says whether `blade.toolchain.json` is read when the variable is unset (`file`) and whether bare `blade setup` persists it (`persisted`). A knob marked *no notes* has no row in the hand-written notes, `docs/reference/knob-notes.md`.
 
 ## Policies
 
@@ -85,6 +85,8 @@ Every environment variable the compiler, the programs it compiles and the test h
 | `BLADE_FOLD_STATE` | optimizer gate | on | `1` / `on` on (the default); `0` / `off` off; `blade plan` records `declined -- disabled by` the knob | compiler | cleared | env only | The leading-axis fold's state in place: a pointwise kernel updates one private state array per step. |
 | `BLADE_REC_REPLAY` | optimizer gate | on | `1` / `on` on (the default); `0` / `off` off; `blade plan` records `declined -- disabled by` the knob | compiler | cleared | env only | Module-scope ring and print replay: a top-level let rec read at fixed rows is swept twice instead of stored. |
 | `BLADE_REC_FOLD` | optimizer gate | on | `1` / `on` on (the default); `0` / `off` off; `blade plan` records `declined -- disabled by` the knob | compiler | cleared | env only | Folds riding a windowed recurrence: a let rec read only by folds is a ring, each fold advancing per row. |
+| `BLADE_PRIVATE_MEMO` | optimizer gate | on | `1` / `on` on (the default); `0` / `off` off; `blade plan` records `declined -- disabled by` the knob | compiler | cleared | env only | Private memo: a deferred module map evaluated privately inside callable bodies is filled once, at its first executed forcing use, and kept. |
+| `BLADE_ONE_CELL_READ` | optimizer gate | on | `1` / `on` on (the default); `0` / `off` off; `blade plan` records `declined -- disabled by` the knob | compiler | cleared | env only | One cell of a total map: a read helper over a plain map that cannot fail evaluates the kernel at the read cell instead of the whole map. |
 | `BLADE_ORBIT_ACTIONS` | optimizer gate | on | `1` / `on` on (the default); `0` / `off` off; `blade plan` records `declined -- disabled by` the knob; `strict` strict builds only (a licensed build keeps the licensed walk) | compiler | cleared | env only | The rank-2 row orbit action: one pass over the canonical cells feeds every weighted row chain. |
 | `BLADE_POOL_EARLY_RELEASE` | optimizer gate | on | `1` / `on` on (the default); `0` / `off` off; `blade plan` records `declined -- disabled by` the knob | compiler | cleared | env only | Early pool release: a scratch pool is released right after its last use instead of at scope exit. |
 

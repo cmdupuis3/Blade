@@ -1,0 +1,19 @@
+// TEST: Nested Mixed Call Failing Bare Argument (aborts)
+// ----------------------------------------------------------------------------
+// Decision 6, survey S1 entries "LLVM lane decline" (probe q08) and S1-N1;
+// RULING.md R3. The 139 call whose bare deferred argument `bad` fails (1 / 0)
+// and is ignored by the inlined body: the call forces it, so the statement
+// fails in every lane, now natively in the LLVM lane. Single fault: the
+// cast `(a(0) : Row)` is in range.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [0]
+let z: Array<Int64 like Row> = [0]
+let base: Array<Int64 like Row> = [100]
+let bad = method_for(z) <@> lambda(v) -> 1 / v
+let good = method_for(a) <@> lambda(v) -> v + 1
+let hcr = lambda(k: Int64, p: Array<Int64 like Row>, q: Array<Int64 like Row>) -> k + base(0) + q(0)
+let r = 1 + hcr(a((a(0) : Row)), bad, good |> compute)
+// ABORT: BL8013
+// ABORT: integer division by zero
+// ABORT: .blade:12

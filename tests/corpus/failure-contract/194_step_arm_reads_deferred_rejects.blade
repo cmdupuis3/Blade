@@ -1,0 +1,23 @@
+// TEST: Step Arm Reads Deferred (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 top-level loop steps (lead
+// ruling L2); RULING R3 and R1 (a).
+// An `if` arm inside an unguarded step reads g, and nothing else in the
+// statement does (S2's b17): the arm is never taken (z(0) > 0 is false), so
+// the interpreter never evaluates g (a = [1, 1, 1]); the compiled lanes
+// forced g at the statement and failed. Before this round loop steps were
+// outside the arm audit; now they are judged like any arm. Refused BL6002.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 1 / v
+type Step = Idx<3>
+let rec a: Array<Int64 like Step> =
+    match a with
+    | zero -> zero
+    | zero :: s -> zero :: 1
+    | prefix :: n -> prefix :: (if z(0) > 0 then g(0) else prefix(n - 1))
+let t = reduce(a, (+))
+// ERROR: BL6002 @ 14:1
+// ERROR-CONTAINS: an `if` value whose arm forces the deferred computation `g`
+// REJECT-AT: lower

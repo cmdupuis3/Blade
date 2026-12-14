@@ -1,0 +1,20 @@
+// TEST: Block Assignment Before Later Map Read (aborts)
+// ----------------------------------------------------------------------------
+// Decision 6, survey S2 entry "G77 / G60 (block hoist)"; RULING.md R1 (d). A
+// block's assignment is a statement too: `y(0) = 5 / x(1)` divides by zero
+// before the tail reads g (whose cell 0 also divides by zero; g reads w, not
+// y, so the borrow rule has nothing to refuse). Every lane must fail at the
+// assignment, not at g's declaration.
+// ----------------------------------------------------------------------------
+type Row = Idx<2>
+let mut y: Array<Int64 like Row> = [7, 8]
+let x: Array<Int64 like Row> = [1, 0]
+let w: Array<Int64 like Row> = [0, 3]
+let g = method_for(w) <@> lambda(v) -> 10 / v
+let r = {
+    y(0) = 5 / x(1)
+    g(0) + g(1)
+}
+// ABORT: BL8013
+// ABORT: integer division by zero
+// ABORT: .blade:14

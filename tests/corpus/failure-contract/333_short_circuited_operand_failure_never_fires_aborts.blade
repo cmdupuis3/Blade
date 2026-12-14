@@ -1,0 +1,19 @@
+// TEST: A failure in a short-circuited operand never fires (aborts)
+// ----------------------------------------------------------------------------
+// Decision 6 (2026-12-08), R3, in a FUNCTION body (split out of
+// functions/1037, whose taken twin now accepts either failure): the right
+// operand of `&&` runs only when the left is true. `f(-2.0, 0)` short-circuits
+// past a division by zero and a forced deferred map that divides by zero
+// (BL8013 each): neither may fire, so `r` completes. The later statement `s`
+// fails one way only (a checked cast, BL8006), and that is what is pinned.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [1]
+let mut backing: Array<Int64 like Row> = [0]
+let forcing = method_for(backing) <@> lambda(e) -> 10 / e
+function f(x: Float64, z: Int64) -> Bool = { let b = x > 0.0 && (1 / z) + forcing(0) > 0; b }
+let r = f(-2.0, 0)
+let s = a((a(0) : Row)) + 1
+// ABORT: BL8006
+// ABORT: outside Row
+// ABORT: .blade:15

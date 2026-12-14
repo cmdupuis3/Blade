@@ -1,0 +1,17 @@
+// TEST: private-memo 141 an eager map a module-level statement also forces
+// Decision-6 round, lead ruling L30 (lane c), THE EAGER FILL in the C++ lane: `f` reads the
+// eager slot; the module-level fold `tot` and the module-level `w |> compute` evaluate the map as written
+// (fused). Same values with BLADE_PRIVATE_MEMO=0, in the LLVM lane and the interpreter.
+type I = Idx<6>
+let xs = method_for(range<I>) <@> lambda(i) -> 0.5 * Float64(Int64(i)) |> compute
+let w = method_for(xs) <@> lambda(x) -> x * x + 1.0
+function f(k: Nat<I>) -> Float64 = w(k) * 2.0
+let a = f(3)
+let tot = reduce(w, (+))
+let wc = w |> compute
+let b = f(5)
+// EXPECT: xs = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+// EXPECT: a = 6.5
+// EXPECT: tot = 19.75
+// EXPECT: wc = [1.0, 1.25, 2.0, 3.25, 5.0, 7.25]
+// EXPECT: b = 14.5

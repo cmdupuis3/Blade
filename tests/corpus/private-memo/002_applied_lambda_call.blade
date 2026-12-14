@@ -1,0 +1,13 @@
+// TEST: private-memo 002 applied: a lambda called three times reads a module map
+// Decision-6 round, L12 / L13 (a lambda body is a function body; the private memo): `h` reads `g2`
+// privately at each call; `private-memo v1` admits it, the slot shared with the module-level force `g0`
+// (which keeps `g2` printing in every lane, before and after rule (c)).
+type I = Idx<5>
+let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0]
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+let g0 = g2(0)
+let h = lambda(k: Nat<I>) -> g2(k) * 2.0
+let a = h(0) + h(1) + h(2)
+// EXPECT: g2 = [4.0, 1.0, 7.0, 1.0, 4.0]
+// EXPECT: g0 = 4.0
+// EXPECT: a = 24.0

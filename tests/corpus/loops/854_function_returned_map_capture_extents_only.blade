@@ -1,0 +1,14 @@
+// TEST: a function returning a computed map whose kernel reads a capture only through extents
+// Gap G235 (b), round 4 wave 9: the returned map kernel reads d.
+// A function body evaluates a deferred module map privately, per call (G75).
+// It was an (aborts) test while a kernel capture was a forcing use where the
+// kernel was formed. Under the owner's L18 a kernel reads a deferred value
+// privately where it executes the read; the kernel reads d only through
+// extents, which reads no cell, so d (a division by zero at cell 1) is never
+// evaluated and nothing fails in any lane (RULING R3).
+let x: Array<Int64 like Idx<3>> = [1, 0, 3]
+let d = method_for(x) <@> lambda(v) -> 10 / v
+function k() -> Array<Int64 like Idx<3>> = method_for(x) <@> lambda(v) -> v + extents(d) |> compute
+let s = k()
+// EXPECT: x = [1, 0, 3]
+// EXPECT: s = [4, 3, 6]

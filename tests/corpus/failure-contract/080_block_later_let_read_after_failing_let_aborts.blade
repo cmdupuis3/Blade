@@ -1,0 +1,16 @@
+// TEST: A Block Let's Deferred Read After A Failing Earlier Let Fails At The Earlier Let (aborts)
+// Survey S2 entry "G77 / G60 (block hoist)", S1 X3, S4 T8 / T12; RULING R1 (d): the lets of a block are
+// statements. The C++ lane forced every deferred read of a top-level block before ANY of its lets, so a
+// later let's map failed (BL8013) before an earlier let's cast; each read is now forced just before the
+// let that reads it (lane c, decision-6 round).
+// Single-fault for the order: g fails only if its read is reached; the first let's cast fails first.
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [2]
+let g = method_for(z) <@> lambda(v) -> 1 / (v - 2)
+let r = {
+    let a = z((z(0) : Row))
+    let b = g(0)
+    a + b
+}
+// ABORT: BL8006
+// ABORT: index cast out of range

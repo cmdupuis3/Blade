@@ -1,0 +1,21 @@
+// TEST: Function Body Untaken Arm Kernel Capture
+// ----------------------------------------------------------------------------
+// A fold in an untaken `if` arm of a function body has a kernel that reads the
+// deferred module map `forcing`, whose evaluation fails (BL8014). A callable
+// body reads privately (formalism 10.2): the fold's kernel reads `forcing`
+// only where it executes, and the arm is not taken, so nothing is evaluated:
+// r = 1 in every lane, and `forcing` does not print. (It was refused, BL6002,
+// while a kernel's captures were forced outside the branch.)
+// ----------------------------------------------------------------------------
+type A = Array<Float64 like Idx<1>>
+let mut backing: A = [-1.0]
+let forcing = method_for(backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
+let v: Array<Int64 like Idx<1>> = [1]
+function f(x: Float64) -> Int64 = {
+    let a = if x > 0.0 then reduce(v, lambda(p, q) -> p + q + forcing(0), 0) else 1
+    a
+}
+let r = f(-2.0)
+// EXPECT: backing = [-1.0]
+// EXPECT: v = [1]
+// EXPECT: r = 1

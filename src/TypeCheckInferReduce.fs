@@ -214,30 +214,36 @@ and tryInferReduceComputeFused (env: TypeEnv) (tKernel: TypedExpr) (tArr: TypedE
     // Declining here drops the fold to the ordinary `IRReduce` over the array
     // the let already built.
     //
-    // A CAPTURED binding declines for the mirror-image reason. Splicing inside
-    // a kernel body puts the two halves of the same lambda into disagreement:
-    // the body fuses a copy of `c`'s producer (and so spells `c`'s OWN inputs,
-    // dragging them in as module references), while lambda-lifting still lists
-    // `c` itself in `Captures` and forwards it BY NAME at every call site. The
-    // capture is undeclared (`c` is deferred, so it has no C++ definition), and
-    // the extra module references demote the lambda to a main() local emitted
-    // in id order -- after the very binding that calls it:
+    // A binding a lambda CAPTURES from an enclosing body or a top-level block
+    // declines for the mirror-image reason: the C++ lane materializes such a
+    // deferred capture at the boundary that forwards it
+    // (collectDeferredKernelCaptures), so the array IS built by the time the
+    // body runs and the ordinary `IRReduce` over it is right -- the same trade
+    // the body-local clause makes, for the same reason.
+    //
+    // A MODULE-LEVEL deferred map is not such a capture (decision 6, lead
+    // rulings L18 and L22). Its entry in a lambda's `Captures` is only the
+    // marker "this body names deferred module map c": no lane forces or
+    // forwards it where the lambda is formed or at a traversal's prelude, and
+    // the body reads it privately where it runs, as a named function's body
+    // reads it. So a lambda's fold over it FUSES exactly as its named-function
+    // twin's does (a module binding is neither body-local nor a capture of a
+    // named function), on the spine and off it: declining left `IRReduce
+    // (IRVar c)` over a binder nothing declares in the body (BL9002 "'c' was
+    // not declared", failure-contract/417). The fused copy spells c's own
+    // inputs as module references; those are hoisted for the lambda
+    // (computeModuleCaptureHoistIds), and the marker the body no longer names
+    // leaves its `Captures` (splitDeferredBodyReadsModule's stale-entry trim):
     //
     //   let c   = method_for(A) <@> lambda(x) -> x * 2.0        // deferred
     //   let out = ws <@> lambda(w) -> w * reduce(c, (+)) |> compute
-    //   // 'c' was not declared in this scope
-    //   // '__lambda_16' was not declared in this scope
-    //
-    // CodeGen now materializes a deferred capture at the boundary that
-    // forwards it (collectDeferredKernelCaptures), so the array IS built by
-    // the time the body runs and the ordinary `IRReduce` over it is right --
-    // the same trade the body-local clause makes, for the same reason.
     //
     // Deliberately narrow, because every clause pays for itself:
-    //  * `bodyLocalBinding` / `capturedOuterBinding` -- a MODULE-LEVEL fold
-    //    (`loops/095`, the deferred-concrete corpus) is inside no callable at
-    //    all, so nothing captures or materializes `c` and fusing stays
-    //    strictly cheaper than forcing. That case is untouched.
+    //  * `bodyLocalBinding` / a captured binding that is no module-level let
+    //    -- a MODULE-LEVEL fold (`loops/095`, the deferred-concrete corpus) is
+    //    inside no callable at all, so nothing captures or materializes `c`
+    //    and fusing stays strictly cheaper than forcing. That case is
+    //    untouched, and so is a fold in a callable over a module map.
     //  * a bare `TExprVar` root only -- a written-out `reduce(A <@> k, (+))`
     //    has no binding and nothing materialized, so it must still fuse.
     //  * a SINGLE apply, never a `<&!>` fusion tree -- a tree has no array
@@ -276,9 +282,12 @@ and tryInferReduceComputeFused (env: TypeEnv) (tKernel: TypedExpr) (tArr: TypedE
             at.IndexTypes |> List.exists (fun ix ->
                 ix.IxKind = IxKSparse
                 && (match ix.Extent with IRSparseKeys (SkDomain _) -> true | _ -> false)))
+    // (a capture the C++ lane materializes at its forwarding boundary: bound
+    // in an enclosing body or a top-level block, never a module-level let --
+    // TypeEnv.capturedMaterializedBinding, shared with the join's leaf rule)
     let alreadyMaterializedLet () =
         match tArr.Kind with
-        | TExprVar (name, _, _) when (bodyLocalBinding name env || capturedOuterBinding name env)
+        | TExprVar (name, _, _) when (bodyLocalBinding name env || capturedMaterializedBinding name env)
                                      && not (foldKernelIsParallel ()) ->
             (match (resolveTypedExpr env tArr).Kind with
              | TExprApply info when not info.IsComposeApply && overClosedFormDomain info

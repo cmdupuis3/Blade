@@ -1,0 +1,14 @@
+// TEST: private-memo 068 a write to the map's input between two calls of an `if`-selected callable (rejects)
+// Decision-6 round, lead ruling L19 (c): the twin of 019 -- `r1` (which `g2` reads) is written between two
+// calls of `k`, whose taken arm reads `g2`: the borrow judgment refuses it, BL4005.
+type I = Idx<3>
+let mut r1: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+function f(flag: Bool) -> Float64 = {
+    let k = if flag then lambda(x: Float64) -> x + g2(0) else lambda(x: Float64) -> x
+    let a = k(1.0)
+    r1(0) = 9.0
+    a + k(2.0)
+}
+let s = f(true)
+// ERROR: BL4005

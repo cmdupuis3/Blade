@@ -1,0 +1,16 @@
+// TEST: private-memo 086 a kernel inside a function body reads a map that may fail through the slot
+// The twin of private-memo/033 whose producer may fail (`9 / d`): a cell read of a map that may fail evaluates
+// the whole map, so the traversal in `scale` (site = `scale`) fills the slot at the first cell of the first call
+// and every later cell and call reads it in place, in the C++ lane (`__blade_memo<id>`) and the LLVM lane
+// (`@blade_memo_<id>`). (033's map is total: each read evaluates the kernel at one cell, and no slot is built.)
+// Same values with BLADE_PRIVATE_MEMO=0 and in the interpreter.
+type I = Idx<5>
+let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0]
+let d: Int64 = 3
+let g2 = method_for(r1) <@> lambda(v) -> v * Float64(9 / d) + 1.0
+function scale(xs: Array<Float64 like I>) -> Array<Float64 like I> = method_for(xs) <@> lambda(x) -> x * g2(2) |> compute
+let ys = scale(r1)
+let zs = scale(ys)
+// EXPECT: r1 = [1.0, 0.0, 2.0, 0.0, 1.0]
+// EXPECT: ys = [7.0, 0.0, 14.0, 0.0, 7.0]
+// EXPECT: zs = [49.0, 0.0, 98.0, 0.0, 49.0]

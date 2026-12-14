@@ -1,0 +1,22 @@
+// TEST: A Write To Other Storage Between Two Private Uses
+// ----------------------------------------------------------------------------
+// Private memo v1, the interpreter's witness (decision-6 wave 3, group (ii),
+// lane n; LEAD.md L13, L16, L18, L19; m_scratch EMISSION.md section 6). The
+// memo changes no value, no print set and no failing statement: these values
+// are the same with BLADE_PRIVATE_MEMO=0.
+// a write to storage `g` does not read (`acc`) runs between two private uses: the interpreter's slot is read only at the write count it was filled at, so the second use refills it; the values are the map's either way.
+// Lanes today (claude/d6-w3 45bae0f7 + claude/d6-n): the three lanes agree.
+// ----------------------------------------------------------------------------
+type I = Idx<6>
+let r1: Array<Int64 like I> = [1, 2, 3, 4, 5, 6]
+let g = method_for(r1) <@> lambda(v) -> v * v
+let mut acc: Array<Int64 like I> = [0, 0, 0, 0, 0, 0]
+function step(i: Nat<I>) -> Int64 = g(i)
+let a = step(1)
+acc(0) = 7
+let b = step(2)
+acc(1) = a + b
+// EXPECT: r1 = [1, 2, 3, 4, 5, 6]
+// EXPECT: acc = [7, 13, 0, 0, 0, 0]
+// EXPECT: a = 4
+// EXPECT: b = 9

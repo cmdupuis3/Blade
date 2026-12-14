@@ -1,0 +1,15 @@
+// TEST: a function that returns a module deferred map through |> compute, called only in an untaken arm
+// Lead wave 2 for lane w (lane f probe x3): C++ BL9002 (forcing was not declared).
+// RULING.md R1 (a): a program that completes under the reference reading completes in every lane.
+type I = Idx<1>
+let mut backing: Array<Int64 like I> = [0]
+let forcing = method_for(backing) <@> lambda(e) -> 1 / e
+function h(w: Array<Int64 like I>) -> Int64 = 7
+function hb() -> Array<Int64 like I> = forcing |> compute
+function f(x: Float64) -> Int64 = {
+    let a = if x > 0.0 then h(hb()) else 1
+    a
+}
+let r = f(-2.0)
+let q = forcing
+// EXPECT: r = 1

@@ -1,0 +1,10 @@
+// TEST: private-memo 154 (LLVM emission): a program the LLVM lane declines keeps its values
+// Decision-6 round, lead ruling L30 (lane v, the LLVM lane's eager fill): lgamma has no libm twin in the
+// LLVM lane, so the program falls back to the C++ lane; values are the C++ lane's.
+type I = Idx<5>
+let x: Array<Float64 like I> = [1.0, 2.0, 4.0, 8.0, 16.0]
+let w = method_for(x) <@> lambda(v) -> v * 0.5 + 1.0
+let u = method_for(x) <@> lambda(v) -> lgamma(v + 1.0)
+function f(q: Int64) -> Float64 = reduce(method_for(range<I>) <@> lambda(i) -> u(i) * w(i), (+)) + Float64(q)
+let a = f(0)
+// EXPECT: a = 339.990211320616

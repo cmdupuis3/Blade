@@ -1,0 +1,17 @@
+// TEST: private-memo 142 an eager slot whose value escapes is copied
+// Decision-6 round, lead ruling L30 (lane c), THE EAGER FILL in the C++ lane: `grab` returns
+// `w |> compute` (the plan's mustCopyIn): each call returns a deep copy of the slot, so the write to `c1`
+// reaches neither the slot nor `c2`. Same values with BLADE_PRIVATE_MEMO=0, in the LLVM lane and the
+// interpreter.
+type I = Idx<6>
+let xs = method_for(range<I>) <@> lambda(i) -> 0.5 * Float64(Int64(i)) |> compute
+let w = method_for(xs) <@> lambda(x) -> x * x + 1.0
+function grab() -> Array<Float64 like I> = w |> compute
+let mut c1 = grab()
+c1(0) = 9.0
+let c2 = grab()
+let s = reduce(method_for(range<I>) <@> lambda(i) -> w(i), (+))
+// EXPECT: xs = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+// EXPECT: c1 = [9.0, 1.25, 2.0, 3.25, 5.0, 7.25]
+// EXPECT: c2 = [1.0, 1.25, 2.0, 3.25, 5.0, 7.25]
+// EXPECT: s = 19.75

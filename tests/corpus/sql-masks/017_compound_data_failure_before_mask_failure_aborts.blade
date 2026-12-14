@@ -1,14 +1,15 @@
 // TEST: Compound Data Failure Before Mask Failure (aborts)
 // ----------------------------------------------------------------------------
-// compound(dense, mask) with BOTH operands written in place as failing maps
-// (Codex review of round-3 W1-3): the dense operand is materialized first,
-// then the mask -- the interpreter's order -- so the dense operand's checked
-// cast (BL8006) fires before the mask's empty fold (BL8003). The valid-data
-// control is 018.
+// compound(dense, mask) with BOTH operands written in place as maps (Codex
+// review of round-3 W1-3): the dense operand's checked cast fails (BL8006);
+// the mask's fold over the empty `none` is seeded, so the mask is total.
+// Single-fault since decision 6 (2026-12-08): with both operands failing,
+// which failure the statement reports is unspecified (R2). The valid-data
+// control is 018 (the mask's unseeded empty fold alone).
 // ----------------------------------------------------------------------------
 type Row = Idx<1>
 let a: Array<Int64 like Row> = [1]
 let none = compound(a, mask(a, lambda(v) -> v > 5))
-let c = compound(method_for(a) <@> lambda(v) -> a((v : Row)), method_for(a) <@> lambda(v) -> reduce(none, (+)) > v)
+let c = compound(method_for(a) <@> lambda(v) -> a((v : Row)), method_for(a) <@> lambda(v) -> reduce(none, (+), 0) > v)
 // ABORT: BL8006
 // ABORT: outside Row

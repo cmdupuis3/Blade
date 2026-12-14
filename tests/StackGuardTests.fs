@@ -346,9 +346,14 @@ let runStackGuardTests () : BlockResult =
     (try Directory.Delete(replDir, true) with _ -> ())
 
     let interpR =
-        match Runtime.runOnLargeStack (fun () -> fst (Lowering.lowerCaptured runawayRecursion)) with
-        | Ok ir -> Some (Interp.Run.runProgram ir "runaway" Interp.Value.defaultLimits)
-        | Error _ -> None
+        // the plans read in the lowering's own flow, installed where the interpreter runs
+        match Runtime.runOnLargeStack (fun () -> (fst (Lowering.lowerCaptured runawayRecursion), Blade.OptimizePlans.plans ())) with
+        | (Ok ir, plans) ->
+            let r = Blade.Tests.Runner.withLoweredPlans plans (fun () -> Interp.Run.runProgram ir "runaway" Interp.Value.defaultLimits)
+            // the transport check (lead ruling L27)
+            Blade.Tests.Runner.requirePlanTransport r
+            Some r
+        | (Error _, _) -> None
     record (match interpR with
             | Some r -> r.ExitCode = Interp.Run.ExitPanic && r.Stderr.Contains "BL8017" && r.Stderr.Contains "overflowed its stack"
             | None -> false)

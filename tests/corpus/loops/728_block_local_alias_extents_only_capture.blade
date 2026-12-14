@@ -1,0 +1,12 @@
+// TEST: a block-local alias of a map does not evaluate the map's extents-only capture
+// Gap G216 (round 4 wave 8): q is a block-local alias of the deferred map p,
+// whose kernel reads the failing deferred d only through extents. It was an
+// (aborts) test while consuming q forced p's capture first. Under the owner's
+// L18 a kernel reads a deferred value privately where a cell executes the
+// read; extents(d) reads no cell, so d (a division by zero at cell 1) is never
+// evaluated and nothing fails (RULING R3): z = 22 in every lane.
+let x: Array<Int64 like Idx<3>> = [1, 0, 3]
+let d = method_for(x) <@> lambda(v) -> 10 / v
+let z = { let p = method_for(x) <@> lambda(v) -> v + extents(d); let q = p; prodsum(q, x) }
+// EXPECT: x = [1, 0, 3]
+// EXPECT: z = 22

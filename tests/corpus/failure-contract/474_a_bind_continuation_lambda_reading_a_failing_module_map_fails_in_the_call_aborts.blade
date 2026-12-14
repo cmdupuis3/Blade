@@ -1,0 +1,18 @@
+// TEST: A Bind Continuation Lambda Reading A Failing Module Map Fails In The Call (aborts)
+// Wave 3 group (iii) (lane c), follow-up 1: A BIND CONTINUATION IS A CALLABLE BODY (LEAD.md L12 / L18, R3: the print set).
+// `c1 >>= k` whose continuation names a deferred module map: the C++ lane calls the continuation, so the map is
+// evaluated privately in the call (genComputeBindBinding). It used to inline the continuation's body at main's
+// statement and force the map there under its own name, where it printed (both twins).
+// `bad` fails at its cell 1: the statement `result` fails (single fault, BL8013); s0 and s9 never print.
+// Agrees today: C++ (lane c) and the interpreter.
+type I = Idx<3>
+let A: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let zz: Array<Float64 like I> = [1.0, 0.0, 4.0]
+let g = method_for(A) <@> lambda(v) -> v * 10.0
+let bad = method_for(zz) <@> lambda(v) -> Float64(10 / Int64(floor(v)))
+let c1 = method_for(A) <@> lambda(x) -> x + 1.0
+let k = lambda(arr) -> method_for(zip(arr, bad)) <@> lambda(a, b) -> a + b
+let s0 = 1
+let result = (c1 >>= k) |> compute
+let s9 = 2
+// ABORT: BL8013

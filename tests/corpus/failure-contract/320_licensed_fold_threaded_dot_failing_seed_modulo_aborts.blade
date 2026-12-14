@@ -1,0 +1,16 @@
+// TEST: A licensed fold's failing seed (modulo) fails the same way in every form: threaded_dot (aborts)
+// ----------------------------------------------------------------------------
+// Decision 6, lead ruling L3 as amended: the seed EXPRESSION of a fold is evaluated exactly
+// once, before the sweep, in every form and build, so a seed that fails is the same failure of
+// the same statement everywhere, and a reassociated form needs only its KERNEL proved total
+// (IRTotality.foldReassocAudit). The form here: a dot-class fold of an uncomputed zip by a `where omp` `+` (the threaded dot: one K-lane vector call per chunk).
+// The seed `Float64(10 % d)` (d = 0) is the statement's only possible failure (single fault):
+// the C++ lane at any thread count, the reproducible build, the LLVM lane and the interpreter
+// all stop at it, before any cell is folded.
+// ----------------------------------------------------------------------------
+type I = Idx<1003>
+let d: Int64 = 0
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) * 0.5 |> compute
+let y: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) * 0.25 + 1.0 |> compute
+let s = reduce(method_for(zip(x, y)) <@> lambda(a, b) -> a * b, lambda(p, q) where omp -> p + q, Float64(10 % d))
+// ABORT: integer modulo by zero

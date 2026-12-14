@@ -1,0 +1,16 @@
+// TEST: private-memo 079 a computed map under compute is proved fresh: the memo stays applied beside a write
+// Review F1 (decision-6 round, lane f), control: `(method_for(x) <@> k) |> compute` allocates its result,
+// so the write `w(0) = 70` reaches nothing `g` reads; the storage gate passes on both halves and
+// `private-memo v1` admits `g`.
+type I = Idx<3>
+let x: Array<Int64 like I> = [1, 2, 3]
+let g = method_for(x) <@> lambda(v) -> 840 / v
+function rd(q: Int64) -> Int64 = q + g(0)
+let a = rd(1)
+let mut w = (method_for(x) <@> lambda(v) -> v + 1) |> compute
+w(0) = 70
+let b = rd(1)
+// EXPECT: x = [1, 2, 3]
+// EXPECT: a = 841
+// EXPECT: w = [70, 3, 4]
+// EXPECT: b = 841

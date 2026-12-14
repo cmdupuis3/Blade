@@ -1,0 +1,14 @@
+// TEST: private-memo 136 a lazy map whose producer reads an eager map
+// Decision-6 round, lead ruling L30 (lane c), THE EAGER FILL in the C++ lane: `v` is eager (filled at its binding);
+// the planner keeps `w` lazy, and `w`'s fill at its first executed use reads `v`'s slot. Same values with
+// BLADE_PRIVATE_MEMO=0, in the LLVM lane and the interpreter.
+type I = Idx<6>
+let xs = method_for(range<I>) <@> lambda(i) -> 0.5 * Float64(Int64(i)) |> compute
+let v = method_for(xs) <@> lambda(x) -> x * 2.0 + 1.0
+let w = method_for(range<I>) <@> lambda(i) -> v(i) * v(i)
+let s = reduce(method_for(range<I>) <@> lambda(i) -> w(i) + v(i), (+))
+function f(k: Nat<I>) -> Float64 = w(k) - v(k)
+let a = f(4)
+// EXPECT: xs = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+// EXPECT: s = 112.0
+// EXPECT: a = 20.0

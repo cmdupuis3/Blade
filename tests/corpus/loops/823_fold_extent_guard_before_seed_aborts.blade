@@ -1,9 +1,9 @@
 // TEST: The Fold Extent Guard Runs Before The Seed (aborts)
 // Gap G249 (round 4 wave 9 lane d): a and b are dense arrays whose extents (5 and 3) are known only at run
 // time, so the checker cannot refuse their co-iteration; the walk is bounded by the first operand.
-// The guard belongs to the operand stage (G207: the operands, then the seed), so the mismatch is
-// reported ahead of the seed 7 % z (integer modulo by zero) in every lane.
-// ABORT: BL8011
+// The extent mismatch (BL8011) and the seed 7 % z (BL8013) both fail in one statement, so which is
+// reported is unspecified (decision 6, 2026-12-08, R2): the test pins either code, in every lane.
+// ABORT: BL8011 || BL8013
 type I = Idx<6>
 let x: Array<Int64 like I> = [1, 2, 3, 4, 5, 6]
 let ca = compound(x, mask(x, lambda(v) -> v > 1))

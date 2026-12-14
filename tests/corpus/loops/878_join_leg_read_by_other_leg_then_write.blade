@@ -1,0 +1,15 @@
+// TEST: a reduction-join leg read by another leg's kernel, then a write (rejects)
+// ----------------------------------------------------------------------------
+// Refused at the write (BL4005, formalism 10.2, the borrow): p is an uncomputed map over x, and w =
+// p(0) reads it after the write to x. The join folds p as a leg, and the leg q's kernel reads p(1); a
+// kernel reads privately where a cell executes the read, which neither stores p nor ends its borrow.
+// (Gap G233 once folded a snapshot of p here.)
+// ----------------------------------------------------------------------------
+//
+let mut x: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let p = method_for(x) <@> lambda(v) -> v * 2.0
+let q = method_for(x) <@> lambda(v) -> v + p(1)
+let (s1, s2) = object_for(<&!>) <@> (reduce(p, (+)), reduce(q, (+)))
+x(0) = 10.0
+let w = p(0)
+// ERROR: BL4005 @ 12:1

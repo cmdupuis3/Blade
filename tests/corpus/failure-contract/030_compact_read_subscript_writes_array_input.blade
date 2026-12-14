@@ -1,0 +1,16 @@
+// TEST: a compact read whose subscript writes what the array expression reads
+// Lead leftover 2 for lane w (S1-W1): mk(cnt) reads cnt(0) = 0 before bump writes it (C++ gave r = 1.0).
+// Decision 6, RULING.md R1 (e): a serial write is ordered against every read of its storage; LEAD.md L10: reading a
+// name that can be rebound is an evaluation, read where it is written.
+type One = Idx<1>
+type Three = Idx<3>
+type S3 = SymIdx<2, 3>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+function mk(c: Array<Int64 like One>) -> Array<Float64 like S3> = method_for(range<S3>) <@> lambda(i, j) -> Float64(c(0)) |> compute
+let r = mk(cnt)((bump(cnt) : Three), (cnt(0) : Three))
+// EXPECT: cnt = [1]
+// EXPECT: r = 0.0

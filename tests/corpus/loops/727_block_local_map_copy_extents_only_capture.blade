@@ -1,0 +1,12 @@
+// TEST: a copied block-local map does not evaluate a capture read only through extents
+// Gap G216 (round 4 wave 8): the block-local map p reads the failing deferred
+// d only through extents and is consumed as a copy. It was an (aborts) test
+// while the capture was forced where p was consumed. Under the owner's L18 a
+// kernel reads a deferred value privately where a cell executes the read;
+// extents(d) reads no cell, so d (a division by zero at cell 1) is never
+// evaluated and nothing fails (RULING R3): z = [4, 3, 6] in every lane.
+let x: Array<Int64 like Idx<3>> = [1, 0, 3]
+let d = method_for(x) <@> lambda(v) -> 10 / v
+let z = { let p = method_for(x) <@> lambda(v) -> v + extents(d); p |> compute }
+// EXPECT: x = [1, 0, 3]
+// EXPECT: z = [4, 3, 6]

@@ -1,0 +1,12 @@
+// TEST: A Lambda Fold In A Taken Arm Fails In The Call (aborts)
+// ----------------------------------------------------------------------------
+// Decision 6 wave 3, rule (c): the 480 lambda called with q = 1 takes the arm; the private fold over g2 fails // (10 / 0) in that call, in the statement of the call, single fault.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 0, 2, 0, 1]
+let g2 = method_for(r1) <@> lambda(v) -> 10 / v
+function h(w: Array<Int64 like I>) -> Int64 = w(0)
+let f = lambda(q: Int64) -> if q > 0 then reduce(g2, (+)) else q
+let s1 = f(1)
+// ABORT: BL8013
+// ABORT: integer division by zero

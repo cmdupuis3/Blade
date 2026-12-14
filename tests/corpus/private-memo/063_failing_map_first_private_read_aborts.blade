@@ -1,0 +1,18 @@
+// TEST: A Failing Map Fails At Its First Executed Private Read (aborts)
+// ----------------------------------------------------------------------------
+// Private memo v1, the interpreter's witness (decision-6 wave 3, group (ii),
+// lane n; LEAD.md L13, L16, L18, L19; m_scratch EMISSION.md section 6). The
+// memo changes no value, no print set and no failing statement: these values
+// are the same with BLADE_PRIVATE_MEMO=0.
+// the first executed private read of the failing map `bad` (in the call of s0) fails there, in that statement; no slot is left (single fault).
+// Lanes today (claude/d6-w3 45bae0f7 + claude/d6-n): the three lanes agree.
+// ----------------------------------------------------------------------------
+// ABORT: integer division by zero
+type I = Idx<6>
+let r1: Array<Int64 like I> = [1, 2, 3, 4, 5, 6]
+let g = method_for(r1) <@> lambda(v) -> v * v
+let z: Array<Int64 like I> = [1, 2, 0, 4, 5, 6]
+let bad = method_for(z) <@> lambda(v) -> 60 / v
+function f(i: Nat<I>) -> Int64 = bad(i)
+let s0 = f(0) - 60
+let s1 = f(1)

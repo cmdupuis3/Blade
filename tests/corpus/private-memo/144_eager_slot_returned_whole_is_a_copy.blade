@@ -1,0 +1,20 @@
+// TEST: private-memo 144 an eager slot handed out whole is a copy (the reviewer's l05c, total)
+// Decision-6 round, lead ruling L30 (lane c), THE EAGER FILL in the C++ lane: `g2` cannot fail, so its slot is
+// eager; `fr` returns `g2` whole and the caller writes the returned array. The value leaves the slot as a COPY
+// (the plan's mustCopyIn), so the later cell read `c1` still reads 840 and `a2` is unwritten. Same values with
+// BLADE_PRIVATE_MEMO=0, in the LLVM lane and the interpreter; --memcheck matches the memo-off build.
+type I = Idx<4>
+let r1: Array<Int64 like I> = [1, 2, 3, 4]
+let g2 = method_for(r1) <@> lambda(v) -> v * 840
+function fr(q: Int64) -> Array<Int64 like I> = g2
+function f(k: Nat<I>) -> Int64 = g2(k)
+let c0 = f(0)
+let mut a = fr(1) |> compute
+a(0) = 100
+let c1 = f(0)
+let a2 = fr(1)
+// EXPECT: r1 = [1, 2, 3, 4]
+// EXPECT: c0 = 840
+// EXPECT: a = [100, 1680, 2520, 3360]
+// EXPECT: c1 = 840
+// EXPECT: a2 = [840, 1680, 2520, 3360]

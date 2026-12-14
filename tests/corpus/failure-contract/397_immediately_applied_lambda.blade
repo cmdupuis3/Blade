@@ -1,0 +1,17 @@
+// TEST: Immediately Applied Lambda
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, step (i)-2 (rule (c), lead rulings L12, L14, L15):
+// S5 A.2 row 13 (probe 051): an immediately applied lambda at top level reads
+// g2 privately (the C++ lane refused it BL7004 before); no print.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+type J = Idx<3>
+let mut m: Array<Float64 like J, I> = [[1.0, 0.0, 2.0, 0.0, 1.0], [0.0, 3.0, 0.0, 1.0, 0.0], [2.0, 1.0, 1.0, 0.0, 2.0]]
+let r1 = m(0)
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+let mid = 7
+let s7 = (lambda(q: Float64) -> q + g2(1))(1.0)
+// EXPECT: m = [[1.0, 0.0, 2.0, 0.0, 1.0], [0.0, 3.0, 0.0, 1.0, 0.0], [2.0, 1.0, 1.0, 0.0, 2.0]]
+// EXPECT: r1 = [1.0, 0.0, 2.0, 0.0, 1.0]
+// EXPECT: mid = 7
+// EXPECT: s7 = 2.0

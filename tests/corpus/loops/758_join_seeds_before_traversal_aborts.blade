@@ -1,9 +1,10 @@
 // TEST: A Join Initializes Its Seeds In Leg Order Before Any Cell (aborts)
 // Gap G207 (round 4 wave 8 lane d; Codex design review probe D): both legs
-// fold the shared `e`; the seeds run before the joint traversal, leg 0 first
-// (integer modulo by zero), ahead of leg 1 seed (integer division by zero) and
-// of e at cell 7.
-// ABORT: integer modulo by zero
+// fold the shared `e`; leg 0's seed (integer modulo by zero), leg 1's seed
+// (integer division by zero) and e at cell 7 all fail, BL8013 each, in one
+// statement. Which is reported is unspecified (decision 6, 2026-12-08, R2):
+// the test pins the code, in every lane.
+// ABORT: BL8013
 type I = Idx<10>
 let d: Array<Int64 like I> = [1, 2, 3, 4, 5, 6, 7, 0, 9, 10]
 let z: Int64 = 0

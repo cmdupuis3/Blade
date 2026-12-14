@@ -1,0 +1,25 @@
+// TEST: An Outer-Product Map Whose Kernel Rebinds An Operand Traverses The Operand It Was Given
+// ----------------------------------------------------------------------------
+// Decision-6 round, the reviewer's third pass on lane i2 (LEAD.md L10, L20; RULING R1 (a), (e)).
+// T3: the loop nest read `arr` by name per outer row, so rows after the first came from the rebound
+// array ([[1, 1, 1], [9, 9, 9], [9, 9, 9]]); a kernel made by `reynolds` likewise. The one-operand map
+// (r3) was right already: the flat elementwise emitter takes the pool pointer before its loop.
+// ----------------------------------------------------------------------------
+type I = Idx<3>
+let mut arr: Array<Int64 like I> = [1, 2, 3]
+function sw(q: Int64) -> Int64 = {
+    arr = [9, 9, 9]
+    q
+}
+let oth: Array<Int64 like I> = [0, 0, 0]
+let r = method_for(arr, oth) <@> lambda(a: Int64, b: Int64) -> a + b + sw(0) |> compute
+let r2 = { arr = [1, 2, 3]
+    method_for(arr, arr) <@> reynolds(lambda(a: Int64, b: Int64) -> a * 10 + b + sw(0)) |> compute }
+let r3 = { arr = [1, 2, 3]
+    method_for(arr) <@> lambda(v) -> { arr = [9, 9, 9]
+        v } |> compute }
+// EXPECT: arr = [9, 9, 9]
+// EXPECT: oth = [0, 0, 0]
+// EXPECT: r = [[1, 1, 1], [2, 2, 2], [3, 3, 3]]
+// EXPECT: r2 = [[22, 33, 44], [33, 44, 55], [44, 55, 66]]
+// EXPECT: r3 = [1, 2, 3]

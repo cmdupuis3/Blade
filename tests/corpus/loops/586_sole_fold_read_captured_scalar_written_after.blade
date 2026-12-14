@@ -1,0 +1,25 @@
+// TEST: Sole Fold Read Captured Scalar Written After
+// ----------------------------------------------------------------------------
+// Gap G60 (b), a SCALAR dependency: c's kernel captures scale, c's only
+// reader is a fold inside a kernel (loops/193's shape), and scale is
+// reassigned afterwards. It was refused at the write (BL4005, the borrow rule
+// of 2026-11-23) while the kernel's read forced c under its own name, so c
+// printed and was used at the end of the program, after the write. Under the
+// owner's L18 the kernel reads c privately where it executes the read and c
+// does not print, so c's last use is the fold in out, before the write: the
+// borrow window is closed and the refusal is lifted (the lead's list of L18's
+// expected changes: loops/586 loses BL4005). out reads c at scale = 2.0;
+// scale prints its new value. Every lane gives the same values.
+// ----------------------------------------------------------------------------
+type X = Idx<4>
+let A: Array<Float64 like X> = [1.0, 2.0, 3.0, 4.0]
+let mut scale: Float64 = 2.0
+let c = method_for(A) <@> lambda(x) -> x * scale
+type W = Idx<2>
+let ws: Array<Float64 like W> = [1.0, 10.0]
+let out = ws <@> lambda(w) -> w * reduce(c, (+)) |> compute
+scale = 3.0
+// EXPECT: A = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: scale = 3.0
+// EXPECT: ws = [1.0, 10.0]
+// EXPECT: out = [20.0, 200.0]

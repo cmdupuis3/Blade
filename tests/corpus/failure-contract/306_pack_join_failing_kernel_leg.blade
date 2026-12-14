@@ -1,0 +1,17 @@
+// TEST: A pack join with a leg whose kernel may fail completes in every lane
+// ----------------------------------------------------------------------------
+// Decision 6, lead ruling L3, survey S4's G51 (b), RULING R3: control for the joined forms.
+// A reduction join's vectorized and threaded forms are admitted only for builtin `+` / `*`
+// legs (fusedFoldSimdPlan, joinedFoldThreadPlan), so a `where comm, omp` leg that may fail
+// never reached a reassociated form here, before or after the ruling; pinned so that stays
+// true.
+// ----------------------------------------------------------------------------
+type I = Idx<4000>
+let big: Float64 = 9.0e18
+let neg: Float64 = -9.5e18
+let nil: Float64 = 0.0
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> (if i == 0 then big else (if i == 1 then neg else nil)) |> compute
+let L = method_for(x)
+let a1, a2 = object_for(<&!>) <@> (reduce(L <@> lambda(v) -> v, lambda(p: Float64, q: Float64) where comm(p, q), omp -> Float64(Int64(floor(p + q))), 0.0), reduce(L <@> lambda(v) -> v * 0.5, (+)))
+// EXPECT: a1 = -5e+17
+// EXPECT: a2 = -2.5e+17

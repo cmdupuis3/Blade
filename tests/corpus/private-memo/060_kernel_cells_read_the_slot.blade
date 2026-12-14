@@ -1,0 +1,19 @@
+// TEST: A Kernel Over Its Cells Reads The Slot
+// ----------------------------------------------------------------------------
+// Private memo v1, the interpreter's witness (decision-6 wave 3, group (ii),
+// lane n; LEAD.md L13, L16, L18, L19; m_scratch EMISSION.md section 6). The
+// memo changes no value, no print set and no failing statement: these values
+// are the same with BLADE_PRIVATE_MEMO=0.
+// a lambda kernel and a named-function kernel read a cell of the admitted map `g` at every cell of a traversal: the first cell fills the slot, every later cell reads it in place (one cell read, nothing kept).
+// Lanes today (claude/d6-w3 45bae0f7 + claude/d6-n): the three lanes agree.
+// ----------------------------------------------------------------------------
+type I = Idx<6>
+let r1: Array<Int64 like I> = [1, 2, 3, 4, 5, 6]
+let g = method_for(r1) <@> lambda(v) -> v * v
+let k = lambda(x: Int64) -> x + g(2)
+let ys = method_for(r1) <@> k |> compute
+function kf(x: Int64) -> Int64 = x * g(5)
+let zs = method_for(r1) <@> kf |> compute
+// EXPECT: r1 = [1, 2, 3, 4, 5, 6]
+// EXPECT: ys = [10, 11, 12, 13, 14, 15]
+// EXPECT: zs = [36, 72, 108, 144, 180, 216]

@@ -1,0 +1,15 @@
+// TEST: Private Memo Imported Map Read By Two Library Functions
+// MODULE: MemoLib
+// ----------------------------------------------------------------------------
+// Decision-6 round, the private memo v1 across modules (reviewer pass 2): a deferred map of an IMPORTED
+// module that the module's own functions read privately gets one slot, exactly as a single-file map does;
+// before, the planner counted only the callables its own module's top level names, so it declined the map
+// ("no callable body evaluates ...") and every call re-evaluated it.
+// ----------------------------------------------------------------------------
+
+module MemoLib
+type I = Idx<3>
+let x: Array<Int64 like I> = [1, 2, 4]
+let g = method_for(x) <@> lambda(v) -> 840 / v
+function rd(q: Int64) -> Int64 = q + g(0)
+function rd2(q: Int64) -> Int64 = q * g(2)

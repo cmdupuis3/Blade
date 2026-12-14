@@ -1,0 +1,27 @@
+// TEST: Unguarded Step Spine Admits Step Arm
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 top-level loop steps (lead
+// ruling L2); RULING R1 (a) and R2.
+// An UNGUARDED step of a recursion over a static extent of at least two
+// rows runs at least once (the sweep's literal bounds 1..3), so what the
+// step's spine reads is forced on every completing run: here g(0), which
+// admits the `if` arm's read of g in the same step. The exact condition:
+// both sweep bounds are literal integer arithmetic with lo < hi, and the
+// read sits before the step's first `while` break. g prints in every lane.
+// The twins: the same arm after a `while` guard (193) and an arm in a step
+// whose spine reads nothing (194) are refused.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 10 / (v + 1)
+type Step = Idx<3>
+let rec a: Array<Int64 like Step> =
+    match a with
+    | zero -> zero
+    | zero :: s -> zero :: 1
+    | prefix :: n -> prefix :: g(0) + (if prefix(n - 1) > 5 then g(0) else 0)
+let t = reduce(a, (+))
+// EXPECT: z = [0]
+// EXPECT: g = [10]
+// EXPECT: a = [1, 10, 20]
+// EXPECT: t = 31

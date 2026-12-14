@@ -843,6 +843,64 @@ let runZarrTests () =
      check "null fill + missing chunk -> loud refusal"
          (isError (readVarData root "N") "refusing to invent data") (sprintf "%A" (readVarData root "N")))
 
+    // A MAP OVER A STREAMED READ OF A STORE WITH A HOLE (decision 6, R3; lead
+    // ruling L30): a streamed read is never materialized -- the store is read
+    // while the map is traversed -- so the map may fail, and a function body's
+    // use of it in an `if` arm is placed in the arm. An untaken use reads
+    // nothing and runs (`f(0) = 0.5`); a taken one fails at the use, with the
+    // store's own error. Run with BLADE_LLVM unset and =1 (the LLVM lane declines
+    // a provider read and falls back to C++, as it does on master), private memo
+    // on and off (the CLI of this very executable, on a program in the scratch folder).
+    (let root = Path.Combine(scratch, "store_hole")
+     ZarrWrite.writeStoreV2 root [
+        { Name = "A"; DimNames = Some ["s"; "t"]; Shape = [4L; 3L]; Chunks = [2L; 2L]
+          FillValue = FillNone; Data = ZarrWrite.WF64 [| for i in 0 .. 11 -> float i |]; OmitChunks = [[1L; 1L]]; Blade = None } ]
+     let program (arg: int) =
+         String.concat "\n"
+             [ "import zarr as z"
+               sprintf "let sd = z.load(\"%s\")" (root.Replace('\\', '/'))
+               "let A = sd.vars.A |> z.stream"
+               "let g = method_for(A) <@> lambda(x: Float64) -> x * 2.0"
+               "type R = Idx<4>"
+               "type T = Idx<3>"
+               "function h(w: Array<Float64 like R, T>) -> Float64 = w(0, 0)"
+               sprintf "let c0: Int64 = %d" arg
+               "function f(x: Int64) -> Float64 = if x > 0 then h(g) else 0.5"
+               "let a = f(c0)"
+               "let post: Int64 = 8"
+               "" ]
+     let thisExe = match Environment.ProcessPath with null -> Blade.Failure.unreachable "zarr tests" "the test process has no executable path" | p -> p
+     let runCli (file: string) (llvm: bool) (memoOff: bool) : int * string =
+         let psi = Diagnostics.ProcessStartInfo(thisExe, $"run --print-form test \"{file}\"")
+         psi.RedirectStandardOutput <- true
+         psi.RedirectStandardError <- true
+         psi.UseShellExecute <- false
+         psi.WorkingDirectory <- scratch
+         if llvm then psi.Environment["BLADE_LLVM"] <- "1" else psi.Environment.Remove "BLADE_LLVM" |> ignore
+         if memoOff then psi.Environment["BLADE_PRIVATE_MEMO"] <- "0" else psi.Environment.Remove "BLADE_PRIVATE_MEMO" |> ignore
+         use p = Blade.Nullness.startProcess psi
+         let err = p.StandardError.ReadToEndAsync()
+         let out = p.StandardOutput.ReadToEnd()
+         p.WaitForExit()
+         (p.ExitCode, out + err.Result)
+     if not Blade.Build.capabilities.Value.HasGpp then
+         printfn "  SKIP: streamed read with a hole (untaken / taken use) -- g++ not found"
+     else
+         let untaken = Path.Combine(scratch, "hole_untaken.blade")
+         let taken = Path.Combine(scratch, "hole_taken.blade")
+         File.WriteAllText(untaken, program 0)
+         File.WriteAllText(taken, program 1)
+         for (llvm, memoOff) in [ (false, false); (false, true); (true, false); (true, true) ] do
+             let lane = (if llvm then "LLVM" else "C++") + (if memoOff then ", memo off" else ", memo on")
+             let (code, out) = runCli untaken llvm memoOff
+             check $"streamed read with a hole ({lane}): an untaken use in a function body reads nothing, a = 0.5"
+                 (code = 0 && out.Contains "a = 0.5" && out.Contains "post = 8")
+                 (sprintf "exit %d: %s" code (out.Replace("\n", " | ")))
+             let (code, out) = runCli taken llvm memoOff
+             check $"streamed read with a hole ({lane}): a taken use fails at the use, with the store's error"
+                 (code <> 0 && out.Contains "is missing and fill_value is null" && not (out.Contains "a = "))
+                 (sprintf "exit %d: %s" code (out.Replace("\n", " | "))))
+
     // ---------------------------------------------------------------
     // 7. C++ generator string checks
     // ---------------------------------------------------------------
@@ -1529,7 +1587,10 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
              Environment.SetEnvironmentVariable("BLADE_PRINT", "q")
              Environment.SetEnvironmentVariable("BLADE_FP_REPRO", "1")
              Blade.Effects.Decisions.start ()
-             let lowered = fst (Blade.Runtime.runOnLargeStack (fun () -> Lowering.lowerMultiSourceCaptured [ ("Lib", lib); ("Main", main) ]))
+             // lowered on its own large-stack thread: its plan tables are installed in
+             // THIS flow, where the C++ emitter below reads them
+             let (lowered, plans) = Blade.Runtime.runOnLargeStack (fun () -> (fst (Lowering.lowerMultiSourceCaptured [ ("Lib", lib); ("Main", main) ]), Blade.OptimizePlans.plans ()))
+             Blade.OptimizePlans.updatePlans (fun _ -> plans)
              let recs = Blade.Effects.Decisions.drain () |> List.filter (fun d -> d.Rule = "stream-group-aggregate") |> List.map Blade.Effects.Decisions.render
              match lowered with
              | Error e -> check name false (sprintf "lowers: %A" e)
@@ -1569,7 +1630,10 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
              Environment.SetEnvironmentVariable("BLADE_FP_REPRO", "1")
              Environment.SetEnvironmentVariable("BLADE_TILE_TUNE", "group_win=3")
              Blade.Effects.Decisions.start ()
-             let lowered = fst (Blade.Runtime.runOnLargeStack (fun () -> Lowering.lowerMultiSourceCaptured [ ("Lib", lib); ("Main", main) ]))
+             // lowered on its own large-stack thread: its plan tables are installed in
+             // THIS flow, where the C++ emitter below reads them
+             let (lowered, plans) = Blade.Runtime.runOnLargeStack (fun () -> (fst (Lowering.lowerMultiSourceCaptured [ ("Lib", lib); ("Main", main) ]), Blade.OptimizePlans.plans ()))
+             Blade.OptimizePlans.updatePlans (fun _ -> plans)
              let recs = Blade.Effects.Decisions.drain () |> List.filter (fun d -> d.Rule = "stream-group-aggregate") |> List.map Blade.Effects.Decisions.render
              match lowered with
              | Error e -> check name false (sprintf "lowers: %A" e)
@@ -3967,7 +4031,9 @@ let w = z.write("%s", A)
          check "PM44 plan: a type-carried reference declines (Codex round 1)"
              (has (recs [ ("BLADE_PRINT", "v,xs") ] (keyedSrc za + "let xs = 0..Int64(floor(A(0))) |> compute\n")) "declined") "")
         // G1 staging (Codex round 1, finding 3): a map kernel and a fold
-        // kernel that may both fail are refused, never staged
+        // kernel that may both fail, and write nothing, are staged -- which of
+        // the statement's failures comes first is not specified (decision 6);
+        // they were refused
         (let src =
             zipHead
             + "function project(a: Float64) -> Int64 = if a == 1.0 then Int64(0) else Int64(floor(1.0 / (a - 2.0)))\n"
@@ -3978,7 +4044,7 @@ let w = z.write("%s", A)
                  match lower src with
                  | Ok ir -> (try fst (CodeGen.genSelfContainedProgramFromIR ir "g1stage") with ex -> ex.Message)
                  | Error e -> e)
-         check "G1: a fallible map under a fallible fold is refused, not staged" (text.Contains "staging the map would reorder") text)
+         check "G1: a fallible, write-free map under a fallible, write-free fold is staged (decision 6)" (not (text.Contains "is not streamed") && not (text.Contains "#error")) text)
      with ex -> check "halo-cache block: no unexpected exception" false ex.Message)
 
     // ---------------------------------------------------------------

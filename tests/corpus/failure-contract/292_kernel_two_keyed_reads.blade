@@ -1,0 +1,23 @@
+// TEST: Kernel With Two Keyed Reads Of A Deferred Domain Map
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, lead ruling L22: a KEYED read of a deferred
+// sparse-shaped map (a constrained static struct domain, a SparseIdx key list)
+// in a callable body becomes a read helper that takes the key COMPONENT BY
+// COMPONENT and rebuilds it (`__bfr_gd(k0, k1) = gd((k0, k1))`); a helper
+// taking the key tuple whole was a shape no lane indexed a sparse map by (C++
+// BL9002, interpreter exit 125).
+// Two keyed reads in one kernel: one helper (the same key shape), two calls.
+// Lanes today (claude/d6-f-off): C++, LLVM and the interpreter agree.
+// ----------------------------------------------------------------------------
+let static n: Int64 = 6
+let static w: Int64 = 2
+static struct Band {
+    i: Int32<min=0, max=n-1>,
+    j: Int32<min=0, max=n-1>
+} where abs(i - j) <= w
+let gd = method_for(range<Band>) <@> lambda(i, j) -> 600 / (Int64(i) * 10 + Int64(j) + 1)
+type M = Idx<9>
+let ys = method_for(range<M>) <@> lambda(q) -> gd((Int32(Int64(q) % 5), Int32(Int64(q) % 5 + 1))) * 1000 + gd((Int32(Int64(q) % 6), Int32(Int64(q) % 6))) |> compute
+// EXPECT: n = 6
+// EXPECT: w = 2
+// EXPECT: ys = [300600, 46050, 25026, 17017, 13013, 300010, 46600, 25050, 17026]

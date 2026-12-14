@@ -1,9 +1,10 @@
 // TEST: Join Leg Over Two Slot Shares Fails Before Either Share (aborts)
 // Gap G207 (1) (round 4 wave 8 lane d; Codex design review probe C): leg 0
-// co-iterates two shared slots. Per cell the shares e(i), f(i) run first, then
-// the leg: p fails at cell 1 (integer modulo by zero), before f at cell 2
-// (integer division by zero) and e at cell 7.
-// ABORT: integer modulo by zero
+// co-iterates two shared slots. p fails at cell 1 (integer modulo by zero), f
+// at cell 2 and e at cell 7 (integer divisions by zero), BL8013 each, in one
+// statement. Which is reported is unspecified (decision 6, 2026-12-08, R2):
+// the test pins the code, in every lane.
+// ABORT: BL8013
 type I = Idx<10>
 let d: Array<Int64 like I> = [1, 2, 3, 4, 5, 6, 7, 0, 9, 10]
 let e = method_for(d) <@> lambda(a) -> 100 / a

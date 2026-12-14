@@ -1,0 +1,7 @@
+// TEST: control: a false scalar guard does not evaluate its body
+// Lead wave 2 for lane w: the guard sibling of the scalar choice was already lazy in a function body and at top level.
+// RULING.md R3: a lane may not report a failure no admissible evaluation reaches -- the right operand of a
+// scalar choice runs only when the left one is zero (formalism 10.4, the interpreter's reading).
+function f(k: Int64, z: Int64) -> Int64 = guard(k > 5, 1 / z)
+let r = f(3, 0)
+// EXPECT: r = 0

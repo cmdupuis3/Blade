@@ -1,0 +1,13 @@
+// TEST: private-memo 118 a named function kernel and its lambda twin read the slot alike
+// Decision-6 round, the review's cost defect (lane c): a main-local callable that reads a deferred map and is named only
+// as a call's head binds as a plain C++ lambda (CodeGenState.PlainCallables), so the named kernel `k2` costs
+// what the lambda twin costs. Same values with the optimizer gates off, in the LLVM lane and the interpreter.
+type I = Idx<6>
+let xs = Float64(0..6) * 0.5
+let w = method_for(range<I>) <@> lambda(i) -> xs(i) * xs(i) + 1.0
+function k2(i: Nat<I>, j: Nat<I>) -> Float64 = w(i) * w(j)
+let s_named = reduce(method_for(range<I>, range<I>) <@> k2, (+), axes = 2)
+let s_lambda = reduce(method_for(range<I>, range<I>) <@> lambda(i, j) -> w(i) * w(j), (+), axes = 2)
+// EXPECT: xs = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+// EXPECT: s_named = 390.0625
+// EXPECT: s_lambda = 390.0625

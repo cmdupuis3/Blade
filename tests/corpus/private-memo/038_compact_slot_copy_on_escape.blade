@@ -1,0 +1,18 @@
+// TEST: private-memo 038 compact slot, copy on escape
+// Decision-6 round, wave 3, group (iii) (lane c), lead ruling L25: the C++ lane's private memo holds a COMPACT pool
+// (SymIdx / AntisymIdx / HermitianIdx, the storage `allocate` gives the map's own index types), and a `__bfr` read of a
+// TOTAL map evaluates the kernel at that cell without building the map. Same values with BLADE_PRIVATE_MEMO=0.
+// `fr` returns `gs` whole (MemoEscapes): each call hands out a deep copy of the compact slot (its own SYMM pool).
+// Lanes: C++ and the interpreter give these values.
+type J = Idx<4>
+let v = method_for(range<J>) <@> lambda(i) -> i + 1 |> compute
+let gs = method_for(v, v) <@> lambda(a: Int64, b: Int64) where comm(a, b) -> 120 / (a + b)
+function fr(q: Int64) -> Array<Int64 like SymIdx<2, J>> = gs
+let w = fr(1)
+let w12 = w(1, 2)
+let w21 = w(2, 1)
+let b = fr(2)(0, 3)
+// EXPECT: w = [[60, 40, 30, 24], [30, 24, 20], [20, 17], [15]]
+// EXPECT: w12 = 24
+// EXPECT: w21 = 24
+// EXPECT: b = 24

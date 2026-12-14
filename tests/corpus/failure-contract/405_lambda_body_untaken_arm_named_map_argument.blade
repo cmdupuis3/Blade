@@ -1,0 +1,22 @@
+// TEST: Lambda Body Untaken Arm Whole Array Argument Of A Named Map
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, step (i)-2 (rule (c), lead rulings L11 and L22:
+// a lambda body is placed exactly as a named function body): a called
+// top-level lambda passes the failing map g2 WHOLE to a call in an untaken
+// arm. It was refused (BL6002) while a top-level lambda's body counted as
+// module-level code; under L22 (2) the use is placed in its arm, which is not
+// taken, so g2 (whose kernel divides by zero) is never evaluated: every lane
+// completes with s7 = 1, and g2 does not print (RULING R3: no failure from an
+// untaken arm).
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+type J = Idx<3>
+let mut m: Array<Int64 like J, I> = [[1, 0, 2, 0, 1], [0, 3, 0, 1, 0], [2, 1, 1, 0, 2]]
+let r1 = m(0)
+let g2 = method_for(r1) <@> lambda(v) -> 6 / v
+function h(w: Array<Int64 like I>) -> Int64 = 7
+let f6 = lambda(q: Int64) -> if q > 100 then h(g2) else q
+let s7 = f6(1)
+// EXPECT: m = [[1, 0, 2, 0, 1], [0, 3, 0, 1, 0], [2, 1, 1, 0, 2]]
+// EXPECT: r1 = [1, 0, 2, 0, 1]
+// EXPECT: s7 = 1

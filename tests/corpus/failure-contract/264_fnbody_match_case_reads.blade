@@ -1,0 +1,22 @@
+// TEST: Function Body Match Case Reads
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: S2 thread 2, a `match` case (S2's c05 shape, a
+// whole-array argument added); lead ruling L11; RULING R3 and R1 (a).
+// An unmatched case reads `g` by position (f1) and passes it whole (f2): the
+// interpreter evaluates neither; both are placed inside their case.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 1 / v
+function h(w: Array<Int64 like Row>) -> Int64 = 7
+function f1(k: Int64) -> Int64 = match k with
+    | 0 -> g(0)
+    | _ -> k
+function f2(k: Int64) -> Int64 = match k with
+    | 0 -> h(g)
+    | _ -> k + 1
+let r1 = f1(4)
+let r2 = f2(4)
+// EXPECT: z = [0]
+// EXPECT: r1 = 4
+// EXPECT: r2 = 5

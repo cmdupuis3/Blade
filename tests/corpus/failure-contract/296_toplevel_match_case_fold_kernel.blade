@@ -1,0 +1,22 @@
+// TEST: Top-Level Match Case Runs A Fold Kernel Reading A Failing Map
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f: the top-level audit lifted to the rule (formalism
+// 10.2, "A callable body reads privately" and "Conditional positions in
+// top-level code"; ledger G382): a kernel that a conditional position runs reads
+// the deferred maps it captures privately, per executed cell -- no force at the
+// statement, so nothing fails on a run that never takes the branch.
+// The same lift for a `match` case that never runs.
+// Lanes today (claude/d6-f-off): C++, LLVM and the interpreter agree.
+// ----------------------------------------------------------------------------
+type I = Idx<2>
+let x: Array<Int64 like I> = [1, 2]
+let z: Array<Int64 like I> = [0, 0]
+let c: Int64 = 0
+let g = method_for(z) <@> lambda(v) -> 1 / v
+let r = match c with
+    | 0 -> 0
+    | _ -> reduce(x, lambda(a, b) -> a + b + g(0))
+// EXPECT: x = [1, 2]
+// EXPECT: z = [0, 0]
+// EXPECT: c = 0
+// EXPECT: r = 0

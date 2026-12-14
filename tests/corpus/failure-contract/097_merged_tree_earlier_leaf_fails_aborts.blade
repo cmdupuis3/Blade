@@ -1,0 +1,14 @@
+// TEST: A Merged Tree Whose Earlier Leaf Fails Behind A Later Leaf's Extent Check (aborts)
+// Survey S4 entry "Refusals that are (i) only" (G265, lifted by lane c); RULING R1 (b): q's extents agree, so
+// the only failure is p's division by zero, in every lane. Single-fault. (It was refused, BL7004.)
+type I = Idx<6>
+let x: Array<Int64 like I> = [1, 2, 3, 4, 5, 6]
+let ca = compound(x, mask(x, lambda(v) -> v > 3))
+let cb = compound(x, mask(x, lambda(v) -> v < 4))
+let a = Float64(0..extents(ca)) |> compute
+let b = Float64(0..extents(cb)) |> compute
+let p = method_for(a) <@> lambda(u) -> Float64(8 / (Int64(floor(u)) - 1))
+let q = method_for(zip(a, b)) <@> lambda(u, v) -> u * v
+let (s, t) = p <&!> q |> compute
+// ABORT: BL8013
+// ABORT: integer division by zero

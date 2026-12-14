@@ -1,0 +1,20 @@
+// TEST: Block Prefix Before If Let (aborts)
+// ----------------------------------------------------------------------------
+// Gap G77, finding 3 with the `if` as a let's VALUE inside the block, as
+// decision 6 reads it (the decision-6 round, lane l; formerly the refusal
+// functions/853_block_prefix_before_if_let_rejects). The first let's cast
+// fails (BL8006), and so would g (BL8013) in the next let. The lets of a
+// block are statements (RULING R1 (d)): the cast fails first, in every lane;
+// the `if` let is a region of its own whose condition forces g: admitted.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [2]
+let g = method_for(z) <@> lambda(v) -> 1 / (v - 2)
+let r = {
+    let a = z((z(0) : Row))
+    let b = if g(0) > 0 then g(0) else 0
+    b
+}
+// ABORT: BL8006
+// ABORT: index cast out of range
+// ABORT: .blade:13

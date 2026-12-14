@@ -1,0 +1,16 @@
+// TEST: Scalar Guard Body Reads Deferred (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 scalar guard (lead ruling L2);
+// RULING R3 and R1 (a).
+// A scalar `guard`'s body forces g and its condition is false (S2's b12):
+// the interpreter never evaluates the body (r = 0); the LLVM lane failed
+// with g, the C++ lane did not compile (BL9002). Refused BL6002.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 1 / v
+let c = z(0) > 0
+let r = guard(c, g(0))
+// ERROR: BL6002 @ 12:1
+// ERROR-CONTAINS: a scalar `guard` whose body forces the deferred computation `g`
+// REJECT-AT: lower

@@ -1,0 +1,16 @@
+// TEST: A Lambda Returning A Module Map Prints The Map's Input, Not The Map
+// ----------------------------------------------------------------------------
+// The twin of failure-contract/447 that also pins r1: a call of a lambda that returns the module map g2
+// returns a computed private copy, as a named function's call does (formalism 10.2: a callable that
+// returns such a map whole returns a computed private copy), so g2 does not print; r1, a stored
+// binding, does. The LLVM lane runs it natively (it once emitted the array-returning inlined callee as a
+// scalar).
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 5, 2, 5, 1]
+let g2 = method_for(r1) <@> lambda(v) -> 10 / v
+function h(w: Array<Int64 like I>) -> Int64 = w(0)
+let fx = lambda(q: Int64) -> g2
+let s = reduce(fx(0), (+))
+// EXPECT: r1 = [1, 5, 2, 5, 1]
+// EXPECT: s = 29

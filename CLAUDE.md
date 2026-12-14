@@ -195,6 +195,9 @@ One `.blade` file per test; pins are comments (grammar documented in `tests/corp
   `2.0` for a float, `2` for an int (the harness checks the spelling class as well as the value).
 - `// ERROR: BLxxxx [@ l:c[-l:c]]`, `// ERROR-CONTAINS: <substring>`, `// ABORT: <substring>`,
   `// REJECT-AT: lower|codegen`.
+- An `(aborts)` test pins only what the failure contract fixes: make the failing statement
+  single-fault, or pin every code it may report as one alternation (`// ABORT: BL8006 || BL8013`)
+  and nothing only one outcome prints (a message, a line, an `at <fn>` frame).
 - `// WARN: BLxxxx` and `// WARN-CODEGEN: <substring>` are **strict in both directions**: an
   unpinned warning fails the test AND a pin that never fires fails the test. If you fix a
   warning false-positive, remove its now-dead pins in the same change.
@@ -297,25 +300,41 @@ type EarthArray = Array<Float64 like LatIdx, LonIdx>
   get the proofs.
 - `()` is application/indexing (curried); `[]` is ONLY tuple/pack structural access
   (`t[0]`, `args[k]`), never array indexing.
-- A tuple is a value: `(g, 1.0)` evaluates a deferred map member AT CONSTRUCTION, left to
-  right, as `g |> compute` would — a failing member fails there even if never projected
-  (a tuple of ONLY deferred computations stays deferred; formalism §10.2).
+- A tuple is a value: `(g, 1.0)` evaluates every deferred map member AT CONSTRUCTION, as
+  `g |> compute` would — a failing member fails that statement even if never projected
+  (members that write run left to right; a tuple of ONLY deferred computations stays
+  deferred; formalism §10.2).
+- A callable body reads a deferred map PRIVATELY: a named function, a lambda, a block-local
+  function and a kernel (map, fold, join leg, stage, sort key) behave identically aside from
+  naming. A module or top-level-block map a callable uses is evaluated where a call or a
+  traversal's cell EXECUTES the use — never where the closure is formed or a traversal
+  starts — and that use never makes it print: an uncalled lambda, an untaken arm and a kernel
+  over zero cells force nothing (formalism §10.2). A map bound inside a function or lambda
+  body is evaluated at its binding.
 - A deferred map (a `let` of a map with no `|> compute`) has no storage of its own: writing
   through it, a top-level alias or a view of it, or handing it to a `mut` parameter that is
   written or to a callback, is BL4005 — bind `|> compute` first. It also BORROWS what it reads
   (formalism §10.2): from its binding to its last use, the storage it reads (operands, kernel
   captures, names it reads) is read-only, and a write to it — an element write, a whole
   reassignment, a writing call or callback, a kernel or seed writing during a traversal of it —
-  while a later use may follow is BL4005 at the write. A top-level map that PRINTS (one read by
-  position, captured, or passed whole at top level) is used at the end of the program, so no
-  write to its inputs may follow its binding at all. Snapshot first (`let c = g |> compute`) or
-  re-apply the loop object after the write (`let f = object_for(k)`, `f <@> x` at each use).
+  while a later use may follow is BL4005 at the write. A callable's or kernel's use counts where
+  it EXECUTES (each call, each traversal whose kernel reads the map), so a map only callables
+  and kernels read is free after its last such use. Only a top-level map that PRINTS (one a
+  top-level statement reads by position or passes whole) is used at the end of the program,
+  so no write to its inputs may follow its binding at all.
+  Snapshot first (`let c = g |> compute`) or re-apply the loop object after the write
+  (`let f = object_for(k)`, `f <@> x` at each use).
   Over a STORED array `a |> compute` is the array's copy too: `let b = a |> compute` is the
-  binding `let b = a`, so a write through either name never reaches the other. An
-  `if` VALUE selecting between
-  computed arrays inside a function / lambda / loop body, or one whose arm forces a deferred map
-  that nothing forced earlier, is BL6002 — force it before the `if` (formalism §10.2 has the
-  exact rule).
+  binding `let b = a`, so a write through either name never reaches the other. But an
+  `if` / `match` / block value or a call result under `|> compute` is NOT a copy (it can be
+  the selected array itself, gap G364): bind the selection, then `let w = s |> compute`. An
+  `if` VALUE selecting between computed arrays inside a function / lambda / loop body is
+  BL6002. In top-level code a CONDITIONAL position — an `if` arm, a `match` case, the right
+  operand of `&&` / `||`, a scalar guard's body or choice's right operand, a let-rec step after
+  its `while` guard — that forces a deferred map is BL6002 unless the map is forced
+  unconditionally by the same statement (each let of a top-level block counts on its own) or
+  already by an earlier statement, let or the condition — force it before
+  (`let v = g |> compute`; formalism §10.2 has the exact rule).
 - Statements end at a newline, `;`, or a closer; anything else on the same line is BL1001
   (no implicit multiplication). A line opening with a binary operator continues the one
   above (indented past the statement's column); a line opening with `(`/`[` starts a new
@@ -345,6 +364,11 @@ type EarthArray = Array<Float64 like LatIdx, LonIdx>
   contract `a*b + c` to one FMA, and every LICENSED fold is reassociated into lanes /
   `omp simd reduction`); bit-reproducibility is opt-in: `where repro` per function,
   `BLADE_FP_REPRO=1 BLADE_FP_CONTRACT=off` per build.
+- A failing statement fails in every lane and build, and no later statement runs; WHICH of its
+  failures is reported (two failing operands, call arguments, tuple members, cells of one
+  traversal, join legs, a deferred map against the rest of the statement) is NOT specified, so
+  never pin it. A lane never reports a failure the interpreter's reading cannot reach (an
+  untaken arm, a short-circuited operand), and writes keep their order (formalism §2.4).
 - A `<$>` stage over an UNCOMPUTED guard or choice must not move a zero (BL4022, formalism
   §10.4): over a guard it must map `0.0` to exactly `0.0`, over a choice it must be one of the
   stages that keep zero cells zero and non-zero cells non-zero (`z * 2.0`, `-z`, a widening
@@ -353,10 +377,12 @@ type EarthArray = Array<Float64 like LatIdx, LonIdx>
 - `where` clauses carry kernel metadata: `comm(a, b)` / `anticomm(...)` (interchangeable
   args), `omp(x: n)` (parallelism license, depth-capped), `cuda`, `tdim({...})`. A bare
   `omp` on a `reduce` kernel licenses fold reordering and requires commutativity (else
-  BL4016), and is emitted vectorized/laned by default; `BLADE_FP_REPRO=1` restores the serial
-  association. A fold that is the WHOLE value of its own `let` threads in a function body
-  exactly as at top level; a fold that is an operand of arithmetic or a bare kernel return opens
-  no team (the `[omp]` census says so). `reynolds(g)` *manufactures* a commutative kernel by
+  BL4016), and is emitted vectorized/laned by default — unless its kernel may fail (an integer
+  `/` `%`, a float→int cast, a checked read, a call not proved total): then the serial chain,
+  since a licence reorders values, never failures; `BLADE_FP_REPRO=1` restores the serial
+  association everywhere. A fold that is the WHOLE value of its own `let` threads in a
+  function body exactly as at top level; a fold that is an operand of arithmetic or a bare
+  kernel return opens no team (the `[omp]` census says so). `reynolds(g)` *manufactures* a commutative kernel by
   symmetrization when you can't annotate one.
 
 ## Style guide
@@ -479,7 +505,9 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   through a view, alias, tuple member, callee or `mut` argument, needs it declared `let mut`
   (BL4005; formalism 2.7). A parameter is read-only unless declared `mut`, through a local view
   or alias of it too; the declaration spells it `a: mut T^1`. A whole `v = e` rebinds and
-  writes no storage.
+  writes no storage; but an operand that rebinds an array whole beside another operand reading
+  it (`rd(arr, { arr = [7]; 0 })`) is BL6002 where no lane can keep source order — give the
+  rebinding its own statement, or read a copy first (`let a0 = arr |> compute`).
 - **A block-bound lambda is monomorphic when the block checks that way**; otherwise it is
   generic in exactly the types it is applied at (formalism 4.3). An operator section bound to a
   name (`let op = (+)`) IS the lambda `lambda(x, y) -> x + y` (`op(a, b)` and `a :op: b` are
@@ -573,6 +601,11 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   every driver passes; both generators read it until the next lowering in the flow replaces
   it. A table write installs a new object in the current flow (`updatePlans`). A new plan
   table is a field there, and a test that calls a planner directly begins a compilation first.
+  The tables are flow-local and the pipeline lowers on its own thread: a harness that runs the
+  interpreter or an emitter in another flow carries the lowering's plans there with
+  `Runner.withLoweredPlans`. The interpreter IGNORES a plan table that is not its program's (the
+  memo off for that run) and records it (`InterpResult.IgnoredPlanTable`); every harness that
+  runs the interpreter asserts the record is empty, so a missing transport fails a test.
 - **A failure is one of three kinds** (`Diagnostics.Codes.kindOf`; raising functions in
   `src/Failure.fs`): a user diagnostic; an INTERNAL failure (`Failure.internalError` /
   `unreachable`: BL9001 naming its component, recorded in StackGuard's ledger so a catch-all
@@ -646,7 +679,14 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   text each), a `blade plan` record either way, a corpus
   witness, and an `opt-diff` comparison. The shared analyses (`scheduleMayWriteIn`,
   `storedArrayProof`, `aliasWriteClosure`, `IRTotality`) are the only accepted proofs of
-  "nothing writes", "stored" and "cannot fail"; do not write a local approximation.
+  "nothing writes", "stored" and "cannot fail"; do not write a local approximation. The private
+  memo's proof that a map's inputs do not change is the borrow judgment's own published facts
+  (`OptimizePlans.BorrowJudgmentFacts`) AND the storage gate (no memo at all while the program
+  writes array storage and either some callable may return array storage it does not allocate
+  or some `<operand> |> compute` is not proved to allocate its result -- the judgment publishes
+  those sites, `BorrowJudgmentFacts.UnprovedDetached`; one proof of "allocates",
+  `OptimizePrivateMemo.isProvedFreshOperandIn`): a plan whose legality rests on separate
+  storage must not assume a call result or a computed `if` / block value is fresh.
 - **Diagnostics** have stable `BLxxxx` codes (`src/Diagnostics.fs`); corpus tests pin them, so
   changing a code or message means updating pins in the same change.
 - **C++ names** come from ONE per-program table, `CodeGenState.installCppNameTable`: binding

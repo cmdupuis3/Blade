@@ -1,0 +1,21 @@
+// TEST: lift_order_rebindable_tuple_argument
+// LEAD.md L10 (decision-6 round, lane i), RULING R1 (e): reading a name that can be rebound is an evaluation, read
+// where it is written. An earlier argument naming a function- or tuple-typed `let mut` is bound in its source
+// position when a later argument is lifted and a call between rebinds it.
+// A tuple-typed `let mut` rebound by a later argument: at3 must receive the OLD tp. Before: r = 10000 (C++,
+// interpreter; the LLVM lane declines swapt).
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+let mut tp: (Int64, Int64) = (1, 2)
+function swapt() -> Int64 = {
+    tp = (10, 20)
+    0
+}
+function at3(t: (Int64, Int64), k: Int64, q: Array<Int64 like One>) -> Int64 = t[0] * 1000 + k * 100 + q(0)
+let r = at3(tp, swapt(), method_for(cnt) <@> lambda(v) -> v * 2 |> compute)
+// EXPECT: tp = (10, 20)
+// EXPECT: r = 1000

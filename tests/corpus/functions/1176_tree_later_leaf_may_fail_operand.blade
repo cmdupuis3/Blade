@@ -1,0 +1,15 @@
+// TEST: a later leaf's deferred operand that may fail behind a leaf that may fail is forced ahead of the tree
+// Gap G284, lifted by decision 6 (C:\bt_d6\survey\S4.md, "Refusals that are (i) only"; RULING R2): p may
+// fail and q's deferred operand dd may fail too. The C++ lane forces dd before the tree's nest, ahead of p's
+// cells, where the interpreter forces it at q's start: both are failures of the one tree statement, so which
+// is reported is not specified (R2), and on this completing run every lane computes and prints the same dd,
+// s and t (R1 (a)). It was refused, BL7004, with the steer to bind `|> compute` first.
+let x: Array<Int64 like Idx<3>> = [1, 2, 4]
+let z: Array<Int64 like Idx<3>> = [1, 2, 3]
+let dd = method_for(z) <@> lambda(v) -> 6 / v
+let p = method_for(x) <@> lambda(v) -> 8 / v
+let q = method_for(zip(z, dd)) <@> lambda(u, v) -> u * v
+let (s, t) = p <&> q |> compute
+// EXPECT: dd = [6, 3, 2]
+// EXPECT: s = [8, 4, 2]
+// EXPECT: t = [6, 6, 6]

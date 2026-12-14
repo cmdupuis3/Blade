@@ -1,0 +1,12 @@
+// TEST: an anonymous map operand does not evaluate a capture read only through extents
+// Gap G199 (Codex diff review round 8): the inline map handed to prodsum is
+// evaluated there; its kernel reads the deferred d only through extents. It
+// was an (aborts) test while that capture was forced first. Under the owner's
+// L18 a kernel reads a deferred value privately where a cell executes the
+// read; extents(d) reads no cell of d, so d (a division by zero at cell 1) is
+// never evaluated and nothing fails (RULING R3): every lane gives z = 22.
+let x: Array<Int64 like Idx<3>> = [1, 0, 3]
+let d = method_for(x) <@> lambda(v) -> 10 / v
+let z = prodsum(method_for(x) <@> lambda(v) -> v + extents(d), x)
+// EXPECT: x = [1, 0, 3]
+// EXPECT: z = 22

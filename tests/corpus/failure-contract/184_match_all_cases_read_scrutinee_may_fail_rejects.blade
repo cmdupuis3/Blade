@@ -1,0 +1,21 @@
+// TEST: Match All Cases Read Scrutinee May Fail (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 match arms (lead ruling L2);
+// RULING R3 (no failure from a position no evaluation reaches).
+// Every case of the `match` reads g, but the scrutinee `5 / z(0)` may fail
+// (S2's b15): when it fails no case is reached, and a lane that forced g at
+// the statement's start reported g's failure, which no evaluation reaches
+// (here both fail: the interpreter reported the scrutinee's division, the
+// compiled lanes g's). The cases' intersection counts toward U(S) only when
+// the scrutinee and every guard cannot fail (IRTotality): refused BL6002.
+// The admitted twin, a scrutinee that cannot fail, is 181.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 1 / v
+let r = match 5 / z(0) with
+    | 0 -> g(0)
+    | _ -> g(0) + 1
+// ERROR: BL6002 @ 15:1
+// ERROR-CONTAINS: a `match` value whose case forces the deferred computation `g`
+// REJECT-AT: lower

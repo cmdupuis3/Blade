@@ -1,0 +1,15 @@
+// TEST: Both Arms Read Condition May Fail (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 (the admission U(S)); RULING
+// R3 (no failure from a position no evaluation reaches).
+// The `if` twin of 184 (S2's b16): both arms read g, but the condition
+// `5 / z(0) > 0` may fail, so the arms' intersection does not count toward
+// U(S) and g's reads are not admitted. The admitted twin is 181.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 1 / v
+let r = if 5 / z(0) > 0 then g(0) else g(0) + 1
+// ERROR: BL6002 @ 11:1
+// ERROR-CONTAINS: an `if` value whose arm forces the deferred computation `g`
+// REJECT-AT: lower

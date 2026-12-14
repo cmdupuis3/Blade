@@ -1,0 +1,31 @@
+// TEST: Computed Call Argument Prints The Map It Reads
+// ----------------------------------------------------------------------------
+// Decision 6 wave 2, reviewer probe l01; RULING.md R1 (a) (the print set of a
+// completing run is the same in every lane). `sumf(g + 1)` evaluates the
+// computed argument `g + 1` (the lift binds it as a `|> compute` let of the
+// statement's block); materializing a value forces the named uncomputed values
+// its producer reads, and those print (formalism 10.2), so `g` prints in every
+// lane -- for an out-of-line and an inlined (capturing) callee, and for a block
+// let written by hand. The LLVM lane forced such a let's operands only for a
+// top-level binding, so `g` and `h` did not print there.
+// ----------------------------------------------------------------------------
+type Row = Idx<2>
+let z: Array<Int64 like Row> = [0, 0]
+let base: Array<Int64 like Row> = [100, 0]
+let g = method_for(z) <@> lambda(v) -> 10 / (v + 1)
+let h = method_for(z) <@> lambda(v) -> v + 3
+function sumf(a: Array<Int64 like Row>) -> Int64 = a(0) + a(1)
+let sumc = lambda(a: Array<Int64 like Row>) -> a(0) + a(1) + base(1)
+let r = sumf(g + 1)
+let s = sumc(g + 2)
+let t = {
+    let u = h * 2 |> compute
+    u(0) + u(1)
+}
+// EXPECT: z = [0, 0]
+// EXPECT: base = [100, 0]
+// EXPECT: g = [10, 10]
+// EXPECT: h = [3, 3]
+// EXPECT: r = 22
+// EXPECT: s = 24
+// EXPECT: t = 12

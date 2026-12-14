@@ -1,0 +1,13 @@
+// TEST: private-memo 040 (LLVM emission): a lambda called three times folds a module map
+// Decision-6 round, L13 / L22 (lane v): each call of f folds the whole module map g2 privately (an operand of
+// h). The LLVM lane serves those uses from one memo slot (a module global pool and an i1 flag): the
+// first executed call fills it, the others read it; g2 does not print. Values agree in every lane, memo
+// on or off; the harness block LLVM Call Argument Order pins the flag-guarded fill in the emitted IR.
+type I = Idx<5>
+let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0]
+let g2 = method_for(r1) <@> lambda(v) -> Int64(floor(10.0 / (v + 1.0)))
+function h(w: Array<Int64 like I>) -> Int64 = w(0) + w(4)
+let f = lambda(q: Int64) -> h(g2) + q
+let a = f(1) + f(2) + f(3)
+// EXPECT: r1 = [1.0, 0.0, 2.0, 0.0, 1.0]
+// EXPECT: a = 36

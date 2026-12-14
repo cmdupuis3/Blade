@@ -1,0 +1,23 @@
+// TEST: Function Body Map Stored After Declaration Before Every Call
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f, review finding F3 (lead ruling L11: "a use whose
+// map is provably stored is not refused").
+// `f` is declared first, then a top-level read stores `okmap`, then `f` is
+// called: at every call the map is stored, so the capturing fold in `f`'s arm
+// forces nothing that can fail. Admitted (refused BL6002 before the fix;
+// master ran it): r = 3, r0 = 0.
+// ----------------------------------------------------------------------------
+type A = Array<Float64 like Idx<1>>
+let mut ok_backing: A = [4.0]
+let okmap = method_for(ok_backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
+let w1: Array<Int64 like Idx<1>> = [1]
+function f(x: Float64) -> Int64 = if x > 0.0 then reduce(w1, lambda(p, q) -> p + q + okmap(0), 0) else 0
+let first = okmap(0)
+let r = f(2.0)
+let r0 = f(-2.0)
+// EXPECT: ok_backing = [4.0]
+// EXPECT: okmap = [2]
+// EXPECT: w1 = [1]
+// EXPECT: first = 2
+// EXPECT: r = 3
+// EXPECT: r0 = 0

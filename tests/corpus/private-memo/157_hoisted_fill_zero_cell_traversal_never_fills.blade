@@ -1,0 +1,13 @@
+// TEST: private-memo 157 (LLVM emission): a zero-cell traversal never fills a failing map
+// Decision-6 round, lead ruling L30 item 5 (lane v, the LLVM lane's hoisted fill): the fold's kernel reads gi in every cell,
+// but the traversal has no cell: no cell runs, so no fill runs (031's rule; a static zero extent emits no cell
+// body, and 161 holds the hoisted fill's trip guard), gi's failing cell 2 never fails, the program completes. Lanes: C++, LLVM, interpreter agree.
+type I = Idx<5>
+type Z = Idx<0>
+let ri: Array<Int64 like I> = [1, 2, 0, 4, 5]
+let gi = method_for(ri) <@> lambda(v) -> 60 / v
+function f(k: Int64) -> Int64 = reduce(method_for(range<Z>) <@> lambda(i) -> gi((k : I)), (+), 0) + k
+let a = f(0)
+let c = 7
+// EXPECT: a = 0
+// EXPECT: c = 7

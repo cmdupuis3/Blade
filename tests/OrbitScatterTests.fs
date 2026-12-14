@@ -347,17 +347,19 @@ let runOrbitScatterTests () : BlockResult =
             if v.Contains "r1 = 0.0" && v.Contains "e1 = true" && v.Contains "e2 = true" then
                 pass name "the repro addition sees the ROUNDED square (r1 = 0.0); scatter == walk at one and two rows"
             else fail name ($"""wanted r1 = 0.0, e1 = true, e2 = true: {v.Replace("\n", " | ")}""")
-    // (2) An UNFORCED map over a stored SymIdx pool, CAPTURED by the fold's
-    // kernel. Round 4 wave 7 (lane B, G199): the LLVM lane forces a kernel
-    // capture of a deferred module map before the fold, as the C++ lane does
-    // (collectDeferredKernelCaptures), so the walk reads a STORED snapshot and
-    // the scatter takes it (one site; it used to stay a producer this lane
-    // declined). The force runs the producer in ROW order at its own site,
-    // before the fold: the deferred `h` still prints, the printed text is the
-    // walk's (knob on == knob off), and the FIRST error is the walk's --
-    // the producer's (0, 4), never the grouped scatter's diagonal (1, 1).
-    // These programs run in the LLVM lane only (the C++ lane rejects this
-    // walk shape today, pre-existing BL9002 on 6b3e5293).
+    // (2) An UNFORCED map over a stored SymIdx pool, read by the fold's
+    // kernel. A kernel reads a deferred value privately where a cell executes
+    // the read (formalism 10.2): nothing is forced before the fold, so there
+    // is no stored pool to scatter over, and the scatter over such a source is
+    // not recovered in this round (the owner's decision, ledger G373). Both
+    // knob states therefore emit the walk (no scatter site), the plan records
+    // the scatter declined ("the compact array is a deferred computation"),
+    // the deferred `h` does not print (only kernels read it), the printed text
+    // is the interpreter's, knob on == knob off, and the FIRST error is the
+    // walk's in row order -- the producer's (0, 4) division, never the grouped
+    // scatter's diagonal (1, 1) modulo. The values and the print set agree in
+    // the C++ lane, the LLVM lane and the interpreter; the cases run the LLVM
+    // lane, the one whose scatter they once pinned.
     let unforcedSrc =
         "type Var = Idx<5>\ntype Obs = Idx<3>\n"
         + "function radd(a: Float64, b: Float64) where repro -> Float64 = a + b\n"
@@ -381,29 +383,62 @@ let runOrbitScatterTests () : BlockResult =
     else
         use _c = pinEnv "BLADE_FP_CONTRACT" "off"
         use _pAll = pinEnv "BLADE_PRINT" null
+        // the interpreter's printed values for the unforced program (the reference reading)
+        let interpUnforced =
+            match (try lower unforcedSrc with ex -> Error ("lower raised: " + ex.Message)) with
+            | Error e -> Error e
+            | Ok ir ->
+                match (try Ok (Blade.Interp.Run.runProgram ir "oscat_unforced_interp" Blade.Interp.Value.defaultLimits) with ex -> Error ex.Message) with
+                | Error e -> Error ("interpreter raised: " + e)
+                | Ok res when res.ExitCode <> 0 -> Error ($"interpreter exit {res.ExitCode}: {res.Stderr.Trim()}")
+                | Ok res -> Ok (valueText res.Stdout)
+        // the plan's record of the scatter over the deferred source (the planner's, which `blade plan`
+        // reports for both lanes)
+        let scatterDeclineRecorded (source: string) : bool =
+            Blade.Effects.Decisions.start ()
+            try
+                (match (try lower source with _ -> Error "") with
+                 | Ok ir -> CodeGen.genSelfContainedProgramFromIR ir "oscat_unforced_plan" |> ignore
+                 | Error _ -> ())
+                Blade.Effects.Decisions.drain ()
+                |> List.exists (fun d ->
+                    d.Rule = "fold-form"
+                    && (match d.Outcome with
+                        | Blade.Effects.Declined why -> why.Contains "ordered orbit scatter not taken: the compact array is a deferred computation (no pool to walk)"
+                        | _ -> false))
+            finally Blade.Effects.Decisions.drain () |> ignore
         let unforcedCase (knob: string | null) : string option =
             n <- n + 1
-            let name = $"""llvm: a captured unforced map over a stored pool is forced, then scattered (BLADE_ORBIT_SCATTER={(if isNull knob then "on" else "0")})"""
-            let wanted = if isNull knob then 1 else 0
+            let name = $"""llvm: a deferred map over a stored pool read by a kernel keeps the walk, the scatter declined (BLADE_ORBIT_SCATTER={(if isNull knob then "on" else "0")})"""
             match buildSrc unforcedSrc "llvm" null knob $"oscat_unforced_{n}" with
             | Error e -> fail name e; None
             | Ok (exe, ll) ->
                 let sites = routeCount "llvm" ll
-                if sites <> wanted then
-                    fail name $"route census: {sites} scatter site(s), wanted {wanted} (the forced snapshot of `h` is a stored pool)"
+                if sites <> 0 then
+                    fail name $"route census: {sites} scatter site(s), wanted 0 (a kernel reads `h` privately: no stored pool; ledger G373)"
+                    None
+                elif isNull knob && not (scatterDeclineRecorded unforcedSrc) then
+                    fail name "the plan records no scatter decline for the deferred source (wanted: the compact array is a deferred computation (no pool to walk))"
                     None
                 else
                 match run exe with
                 | Error e -> fail name ("run: " + e); None
                 | Ok out ->
                     let v = valueText out
-                    if v.Contains "h = [[" && v.Contains "s = " && v.Contains "e = true" then
-                        pass name (if isNull knob then "one scatter site over the forced snapshot; the deferred `h` still prints; s == the walk-forced twin"
-                                   else "no scatter site; the deferred `h` still prints; s == the walk-forced twin")
-                        Some v
-                    else
-                        fail name ($"""output list: wanted h, s and e = true: {v.Replace("\n", " | ")}""")
+                    if v.Contains "h = " then
+                        fail name ($"""print set: the deferred `h` printed, but only kernels read it: {v.Replace("\n", " | ")}""")
                         None
+                    elif not (v.Contains "s = " && v.Contains "e = true") then
+                        fail name ($"""output list: wanted s and e = true: {v.Replace("\n", " | ")}""")
+                        None
+                    else
+                    match interpUnforced with
+                    | Error e -> fail name ("interpreter: " + e); None
+                    | Ok iv when iv <> v -> fail name ($"""printed text differs from the interpreter's: {v.Replace("\n", " | ")} vs {iv.Replace("\n", " | ")}"""); None
+                    | Ok _ ->
+                        pass name (if isNull knob then "no scatter site, the decline recorded; `h` does not print; s == the walk-forced twin; the interpreter's text"
+                                   else "no scatter site; `h` does not print; s == the walk-forced twin; the interpreter's text")
+                        Some v
         let outs = [ unforcedCase null; unforcedCase "0" ]
         match outs with
         | [ Some a; Some b ] when a <> b -> fail "llvm: unforced source, knob on == knob off" "printed text differs"
@@ -411,14 +446,13 @@ let runOrbitScatterTests () : BlockResult =
         | _ -> ()
         for knob in ([ null; "0" ]: (string | null) list) do
             n <- n + 1
-            let name = $"""llvm: the first error is the walk's over a forced captured producer (BLADE_ORBIT_SCATTER={(if isNull knob then "on" else "0")})"""
-            let wanted = if isNull knob then 1 else 0
+            let name = $"""llvm: the first error is the walk's over a producer a kernel reads privately (BLADE_ORBIT_SCATTER={(if isNull knob then "on" else "0")})"""
             use _p = pinEnv "BLADE_PRINT" "s"
             match buildSrc firstErrSrc "llvm" null knob $"oscat_ferr_{n}" with
             | Error e -> fail name e
             | Ok (exe, ll) ->
             let sites = routeCount "llvm" ll
-            if sites <> wanted then fail name $"route census: {sites} scatter site(s), wanted {wanted} (the forced snapshot of `hp` is a stored pool)"
+            if sites <> 0 then fail name $"route census: {sites} scatter site(s), wanted 0 (a kernel reads `hp` privately: no stored pool; ledger G373)"
             else
             use _t = pinEnv "OMP_NUM_THREADS" "1"
             match runProc exe 120000 with
@@ -426,7 +460,7 @@ let runOrbitScatterTests () : BlockResult =
             | Ok (code, out, err) ->
                 let all = out + err
                 if code <> 0 && all.Contains "integer division by zero" && not (all.Contains "modulo") then
-                    pass name "BL8013 integer division by zero (cell (0, 4), reached first in row order by the force at the producer's site)"
+                    pass name "BL8013 integer division by zero (cell (0, 4), reached first in row order by the private evaluation of hp)"
                 else fail name ($"""wanted the division-by-zero abort: exit {code}: {all.Trim().Replace("\n", " | ")}""")
     // ---- THE ROW-OWNED PULL SCATTER (round 3, D-P3) -------------------------
     // (1) HEADER LEVEL, RAW BITS: cpp/orbit_pull_tests.cpp over the shipped

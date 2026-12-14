@@ -1,0 +1,18 @@
+// TEST: lift_order_struct_literal
+// Survey entry S1-W2 (decision-6 round, lane i), RULING R1 (e): operands are evaluated left to right and a
+// serial write is ordered against every read of its storage. The lift binds an operand with no expression
+// rendering to a `let` AHEAD of the expression; an earlier operand that may write is now bound before it.
+// A struct literal's fields, in their written order. Before: q = [0] (C++, interpreter; the LLVM lane
+// declines the struct literal).
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+struct P { k: Int64, q: Array<Int64 like One> }
+let s = P { k = bump(cnt), q = method_for(cnt) <@> lambda(v) -> v * 2 |> compute }
+let r = s.k * 100 + s.q(0)
+// EXPECT: cnt = [1]
+// EXPECT: s = P { k = 1, q = [2] }
+// EXPECT: r = 102

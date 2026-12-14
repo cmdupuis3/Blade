@@ -1,0 +1,14 @@
+// TEST: private-memo 114 a licensed fold over slot reads is versioned on the slot flag
+// Decision-6 round, the review's cost defect (lane c): RUN-TIME LOOP VERSIONING (CodeGenState.memoVersionedLoop): the
+// simd fold of `s` reads the may-fail map `w` through its slot. Its first cell runs as written (it fills the
+// slot); the remaining cells take the hot loop, which reads the slot directly, only because the flag is set at
+// run time. `s2` finds the slot filled and takes the hot loop from its first cell. Same values with the
+// optimizer gates off, in the LLVM lane and the interpreter.
+type I = Idx<9>
+let xs = Float64(0..9) * 0.5
+let w = method_for(range<I>) <@> lambda(i) -> xs(i) * xs(i) + 1.0
+let s = reduce(method_for(range<I>) <@> lambda(i) -> w(i) * 3.0, (+))
+let s2 = reduce(method_for(range<I>) <@> lambda(i) -> w(i) * w(i), (+))
+// EXPECT: xs = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]
+// EXPECT: s = 180.0
+// EXPECT: s2 = 659.25

@@ -1,0 +1,20 @@
+// TEST: Nested Mixed Call Function Body Values
+// ----------------------------------------------------------------------------
+// Decision 6, survey S1 entry "LLVM lane decline" (probe m03); RULING.md R1
+// (a). The 137 call nested in a FUNCTION BODY statement (`1 + h(..) + j`):
+// the bare deferred argument is evaluated privately by the body, as a
+// function body evaluates a module map (G75); the LLVM lane declined it and
+// now runs it natively with the value of the C++ lane and the interpreter.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [0]
+let good = method_for(a) <@> lambda(v) -> v + 1
+let good2 = method_for(a) <@> lambda(v) -> v + 7
+function h(k: Int64, p: Array<Int64 like Row>, q: Array<Int64 like Row>) -> Int64 = k + p(0) + q(0)
+function u(j: Int64) -> Int64 = {
+    let s = 1 + h(a((a(0) : Row)) + j, good2, good |> compute)
+    s
+}
+let r = u(0)
+// EXPECT: a = [0]
+// EXPECT: r = 9

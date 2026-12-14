@@ -1,0 +1,57 @@
+// TEST: Rebound Names Read Before A Rebinding Subscript, Store Target Or Fold Operand
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer N1 (lane i2); LEAD.md L10 (corrected), L20; RULING R1 (a), (e).
+// The same rule in the positions beside a call's arguments:
+//   r1: a subscript rebinding its array reads the OLD array, `ra(swpa(1))` = 2 -- the C++ lane copied
+//       the new array's cells into the old pool (copy-in-place) and read 20;
+//   r2: in a function body the subscript's checked let was hoisted ahead of the array name: 2, was 20;
+//   r3: an element store whose subscript rebinds lands in the OLD array (rb keeps [10, 20, 30]): 20,
+//       was 5;
+//   r4: prodsum(rc, swpc(0)) folds the OLD rc: 6, was 60;
+//   r5: a scalar `let mut` before a checked subscript that rebinds it, in a function body: 30005,
+//       was 70005 (the LLVM lane runs that function natively and agrees);
+//   r6: element writes are not rebindings: rd(e, setel(e, 1)) sees the write through the name (70100).
+// ----------------------------------------------------------------------------
+// WARN: BL4003
+type Three = Idx<3>
+type One = Idx<1>
+let mut ra: Array<Int64 like Three> = [1, 2, 3]
+let mut rb: Array<Int64 like Three> = [1, 2, 3]
+let mut rc: Array<Int64 like Three> = [1, 2, 3]
+let mut x: Int64 = 3
+let mut other: Array<Int64 like One> = [0]
+let mut e: Array<Int64 like One> = [3]
+function swpa(q: Int64) -> Int64 = { ra = [10, 20, 30]
+    q }
+function swpb(q: Int64) -> Int64 = { rb = [10, 20, 30]
+    q }
+function swpc(q: Int64) -> Array<Int64 like Three> = { rc = [10, 20, 30]
+    [1, 1, 1] }
+function setx(q: Int64) -> Int64 = { x = 7
+    q }
+function setel(a: mut Array<Int64 like One>, q: Int64) -> Int64 = { a(0) = 7
+    q }
+function rds(a: Int64, k: Int64, s: Int64) -> Int64 = a * 10000 + k * 100 + s
+function rd(a: Array<Int64 like One>, k: Int64) -> Int64 = a(0) * 10000 + k * 100
+function fa(q: Int64) -> Int64 = ra(swpa(q))
+function fx(q: Int64) -> Int64 = rds(x, other(setx(q)), 5)
+let r1 = ra(swpa(1))
+let r2 = { ra = [1, 2, 3]
+    fa(1) }
+rb(swpb(1)) = 5
+let r3 = rb(1)
+let r4 = prodsum(rc, swpc(0))
+let r5 = fx(0)
+let r6 = rd(e, setel(e, 1))
+// EXPECT: ra = [10, 20, 30]
+// EXPECT: rb = [10, 20, 30]
+// EXPECT: rc = [10, 20, 30]
+// EXPECT: x = 7
+// EXPECT: other = [0]
+// EXPECT: e = [7]
+// EXPECT: r1 = 2
+// EXPECT: r2 = 2
+// EXPECT: r3 = 20
+// EXPECT: r4 = 6
+// EXPECT: r5 = 30005
+// EXPECT: r6 = 70100

@@ -1,0 +1,21 @@
+// TEST: Block Map Cell Read In An Untaken Function Arm
+// ----------------------------------------------------------------------------
+// Review F4 (decision-6 round, lane f): a map LOCAL TO A TOP-LEVEL BLOCK that may fail,
+// read BY POSITION in an arm of a block-local callable. The read helper inlines the
+// map's value and reads the cell (`__bfr_badb(i)`), as its array helper does; the
+// placement minted a helper with no binder for it (BL9001). Under formalism 10.2 the
+// read is private, inside its arm.
+// The block-local named-function twin of 488.
+// Lanes today (claude/d6-f-off): C++, LLVM and the interpreter agree.
+// ----------------------------------------------------------------------------
+type I = Idx<4>
+let ys: Array<Int64 like I> = [10, 20, 30, 40]
+let z: Array<Int64 like I> = [1, 0, 1, 1]
+let r = {
+    let badb = method_for(z) <@> lambda(v) -> 1 / v
+    function hb(q: Int64) -> Int64 = if q > 0 then badb(0) else q
+    hb(0)
+}
+// EXPECT: ys = [10, 20, 30, 40]
+// EXPECT: z = [1, 0, 1, 1]
+// EXPECT: r = 0

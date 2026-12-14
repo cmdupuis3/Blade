@@ -6,11 +6,14 @@
 // observable. The compiled lanes forced it once per body statement, before
 // the statement; a read whose order that cannot reproduce is now a call of a
 // one-statement helper and the statement spine is put in evaluation order
-// (Lowering.splitDeferredBodyReadsModule).
+// (Lowering.splitDeferredBodyReadsModule). The returned expression's two
+// operands both fail -- the division (BL8013) and the forced map's cast
+// (BL8014) -- so which failure is reported is unspecified (decision 6,
+// 2026-12-08, R2): the test pins either code.
 // ============================================================================
 type A = Array<Float64 like Idx<1>>
 let mut backing: A = [-1.0]
 let forcing = method_for(backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
 function f(z: Int64) -> Int64 = (1 / z) + forcing(0)
 let r = f(0)
-// ABORT: integer division by zero
+// ABORT: BL8013 || BL8014

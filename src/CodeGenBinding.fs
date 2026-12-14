@@ -242,6 +242,30 @@ let private joinThreadAudit (deferred: Map<IRId, IRExpr>) (maps: (string * Apply
         @ (folds |> List.map (fun (what, cl) () -> wrap what (Blade.IRTotality.auditCallable res dOf isD cl [])))
     checks |> List.fold (fun acc f -> match acc with Ok () -> f () | e -> e) (Ok ())
 
+/// THE REASSOCIATED FOLD'S TOTALITY (decision 6, lead ruling L3; S4's G51 (b)):
+/// None when a licensed fold may take a reassociated form (K lanes, Path B
+/// chunks, a threaded partial combine), Some why when it keeps the serial
+/// chain because its kernel may fail (the seed is not audited: every form
+/// evaluates it once, before the sweep, as the serial chain does) -- the shared analysis
+/// (Blade.IRTotality.foldReassocAudit) with this lane's resolver and deferred
+/// table. Every fold emitter that chooses a reassociated form for a
+/// non-builtin kernel reads it, and only in a build that reorders
+/// (`fpReassocEnabled`): the reproducible build already keeps every chain
+/// serial, so its emission is untouched.
+let private foldReassocRefusal (deferred: Map<IRId, IRExpr>) (kernel: IRCallable) : string option =
+    match Blade.IRTotality.foldReassocAudit resolveCallable (fun id -> Map.tryFind id deferred) (fun id -> Map.containsKey id deferred) kernel with
+    | Ok () -> None
+    | Error why -> Some why
+
+/// The `blade plan` fold-form text of a licensed fold `foldReassocRefusal`
+/// keeps serial (`serial (...)`: recordFoldForm records it declined).
+let private foldReassocSerialForm (why: string) : string =
+    $"serial ({why}: a reassociated form would apply the kernel to operand pairs the serial chain never forms, and a reorder licence reorders values, not failures)"
+
+/// The census reason of an `omp` request such a fold drops.
+let private foldReassocOmpReason (why: string) : string =
+    $"{why}: a thread team's per-thread partials would apply the kernel to operand pairs the serial chain never forms (a reorder licence reorders values, not failures)"
+
 /// Gaps G41 / G43 at the BACKEND: the observable-write gate of a joined
 /// traversal, applied to its vectorized (serial simd) form AND its team. A
 /// leaf map, a shared producer or a fold kernel that writes storage outside
@@ -711,6 +735,19 @@ let private stagedArrayType (ctx: CodeGenContext) (value: IRExpr) : IRType optio
     match value with
     | IRCompute (IRFunctorMap _) | IRFunctorMap _ -> arrayOf value
     | _ -> None
+
+/// Read a name at its own position of an ordered emission
+/// (CodeGenExprSupport.nameReadBeforeLaterWrite): `auto <tmp> = <name>;` and
+/// the temporary's name in its place. Not the `let` path, which may copy a
+/// stored array's cells: an element write through a later `mut` argument must
+/// still reach the storage the call receives -- `auto` copies the wrapper only
+/// (the old storage, its cells shared), a scalar's value, a function value's
+/// closure.
+let private readNameAtPosition (ctx: CodeGenContext) (builder: IRBuilder) (tmpName: string) (name: IRExpr) (ty: IRType) : string * CodeGenContext * IRExpr =
+    let tmpId = builder.FreshId()
+    let ctx' = addVarName tmpId tmpName ctx
+    let cppName = ctx'.VarNames[tmpId]
+    ($"{indentStr ctx}auto {cppName} = {exprToCppCtx ctx name};", ctx', IRVar (tmpId, ty))
 
 let rec genBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) : string list * CodeGenContext =
     // TAILCALLS-OFF: grows with the nesting of blocks and lets inside a binding's value; guarded by
@@ -1370,8 +1407,10 @@ and genScalarExprBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
     // W1-3) -- `(h |> compute, y |> compute)` returned from a block. Routed
     // BEFORE the whole-expression positional-read pre-pass below: that pass
     // would force a LATER member's producer ahead of an EARLIER member's
-    // compute and reverse the first failure. genMemberOrderedTupleBinding
-    // evaluates the members left to right instead.
+    // compute. genMemberOrderedTupleBinding evaluates the members left to
+    // right instead (the order a writing member needs, R1 (e); which of two
+    // failing members is reported is not specified, decision 6, and this
+    // ordered path stays: the lead's L4).
     | IRTuple elems when not (isWhollyDeferredTuple ctx elems)
                          && (tupleNeedsMemberOrder ctx binding.Value || tupleHoldsArrayGuard binding.Value) ->
         genMemberOrderedTupleBinding ctx binding builder
@@ -1603,6 +1642,23 @@ and genMemberOrderedTupleBinding (ctx: CodeGenContext) (binding: IRBinding) (bui
     let name = bindingCppName binding
     let pos = ref -1
     let refused = ref false
+    // The leaves in the order `go` visits them, judged in the entry context:
+    // a rebindable name leaf is read at its own position when a LATER leaf may
+    // write (nameReadBeforeWrites; L10, reviewer N1). Should `go` meet a leaf
+    // this list does not hold at its position (a deferred tuple an earlier
+    // member's force resolved differently), the whole value stands in for the
+    // later leaves: reading a name at its position is always the reference
+    // reading, so the fallback costs only a temporary.
+    // WALKER: spine -- the same tuple / named-deferred-tuple spine as `go` below; default = a leaf, safe because a leaf this list misplaces makes the judgment fall back to the whole value
+    let rec leavesOf (e: IRExpr) : IRExpr list =
+        match e with
+        | IRTuple es -> es |> List.collect leavesOf
+        | leaf when (deferredTupleMembers ctx leaf).IsSome -> leavesOf (IRTuple (deferredTupleMembers ctx leaf).Value)
+        | leaf -> [ leaf ]
+    let leaves = leavesOf binding.Value
+    let laterThan (k: int) (leaf: IRExpr) =
+        if k < leaves.Length && obj.ReferenceEquals(leaves[k], leaf) then List.skip (k + 1) leaves
+        else [ binding.Value ]
     // WALKER: spine -- walks tuple structure (and named deferred tuples); default = a leaf, bound through genBinding (the general path) unless inert, and a leaf left deferred sets refused, so the binding is a coded refusal
     let rec go (accCode: string list, accCtx: CodeGenContext) (e: IRExpr) : (string list * CodeGenContext) * IRExpr =
         match e with
@@ -1639,6 +1695,9 @@ and genMemberOrderedTupleBinding (ctx: CodeGenContext) (binding: IRBinding) (bui
                 // on a stored value) stays in place; anything else is bound as
                 // written, through the path `let tmp = <member>` takes.
                 match stripComputeWrappers leaf with
+                | IRVar (_, ty) as nm when nameReadBeforeWrites nm (laterThan k leaf) ->
+                    let (line, ctx', v) = readNameAtPosition accCtx builder ($"{name}__m{k}") nm ty
+                    ((accCode @ [ line ], ctx'), v)
                 | (IRVar _ | IRParam _ | IRLit _) as inert -> ((accCode, accCtx), inert)
                 | _ -> bindTemp leaf (inferExprType leaf)
     let ((code, ctxF), value') = go ([], ctx) binding.Value
@@ -1759,6 +1818,11 @@ and genOrderedCallBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: I
                     | IRVar (id, _) when Map.containsKey id accCtx.DeferredComputations ->
                         let (c, ctx', a') = forceDeferredArrayInput accCtx builder ($"{name}__a{k}") a
                         (accCode @ c, ctx', acc @ [ a' ])
+                    // a rebindable name before an argument that may write is
+                    // read HERE (nameReadBeforeLaterWrite: L10, reviewer N1)
+                    | IRVar (_, ty) when nameReadBeforeLaterWrite args k ->
+                        let (line, ctx', v) = readNameAtPosition accCtx builder ($"{name}__a{k}") a ty
+                        (accCode @ [ line ], ctx', acc @ [ v ])
                     | IRVar _ | IRParam _ | IRLit _ -> (accCode, accCtx, acc @ [ a ])
                     | _ ->
                         match inferExprType a with
@@ -2220,12 +2284,8 @@ and genComputeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
         // the merged nest (or in each fallback nest), exactly like a single
         // map's nest -- so a still-deferred one is forced first, here, under
         // its own name (gaps G284 / G190 (b)): it used to reach the nest
-        // undeclared (BL9002). treeLeafInputForces says how, or why not.
-        match treeLeafInputForces ctx builder name resolved with
-        | Error why ->
-            let ctx' = addVarName binding.Id name ctx
-            (codegenError ctx ind why, ctx')
-        | Ok (forceCode, ctx) ->
+        // undeclared (BL9002). treeLeafInputForces says how.
+        let (forceCode, ctx) = treeLeafInputForces ctx builder name resolved
         let (code, _, childrenMap) =
             match resolved with
             // Parallel composition: recursively generate independent loops, combine as nested pairs
@@ -2523,7 +2583,20 @@ and private genComputeBindBinding (ctx: CodeGenContext) (binding: IRBinding) (bu
     // let-bound or inline continuation; resolveCallable handles
     // both the CallablesTable and the synthetic registry.
     let resolvedCont = resolveDeferred cont
+    // A continuation whose body names a deferred value -- a marker capture, or a
+    // module deferred map main has not stored -- is a CALLABLE BODY (decision 6,
+    // L12 / L18): the map is evaluated privately in the call, never forced at
+    // main's statement under its own name (where it printed: a different print
+    // set, R3). It is called, as the fallback below calls an unresolved one; the
+    // body of one naming nothing deferred is still inlined.
+    let namesDeferred (c: IRCallable) =
+        c.Captures |> List.exists (fun cap -> isDeferredCaptureMarker cap.Id || Map.containsKey cap.Id ctx1.DeferredComputations)
+        || collectVarRefsIR c.Body |> Set.exists (fun r -> Map.containsKey r ctx1.DeferredComputations)
     match resolveCallable resolvedCont with
+    | Some lInfo when lInfo.Params.Length = 1 && namesDeferred lInfo && (resolveCallable cont).IsSome ->
+        let callBinding = { Id = binding.Id; Name = name; Type = binding.Type; Value = IRApp (cont, [ IRVar (s1Id, s1Type) ], binding.Type); IsConst = true; IsMutable = false }
+        let (code2, ctx3) = genBinding (addVarName s1Id s1Name ctx1) callBinding builder
+        (code1 @ [""] @ code2, ctx3)
     | Some lInfo when lInfo.Params.Length >= 1 ->
         // Bind lambda parameter to stage 1 result
         let param = lInfo.Params[0]
@@ -2565,84 +2638,110 @@ and private genComputeChoiceBinding (ctx: CodeGenContext) (binding: IRBinding) (
     let idR = builder.FreshId()
     let bindingL = { Id = idL; Name = nameL; Type = binding.Type; Value = IRCompute left'; IsConst = true; IsMutable = false }
     let bindingR = { Id = idR; Name = nameR; Type = binding.Type; Value = IRCompute right'; IsConst = true; IsMutable = false }
-    let (codeL, ctxL) = genBinding ctx bindingL builder
-    let (codeR, ctxR) = genBinding ctxL bindingR builder
-
     let ind = indentStr ctx
     let rank = match binding.Type with ArrayElem arr -> arrayRank arr | _ -> 0
-    // Choice `<|>` legitimately handles both array and scalar
-    // bindings (rank=0 => scalar). Both cases get their elem type
-    // from the binding's resolved type. A type that's neither
-    // ArrayElem nor IRTScalar at this point is an upstream
-    // typechecker bug.
+    let (codeL, ctxL) = genBinding ctx bindingL builder
+    // A SCALAR choice evaluates its right operand only when the left one does
+    // not supply the value (formalism 10.4: first non-zero; the interpreter's
+    // reading). The right side's statements run inside the else-branch, in an
+    // allocation scope of their own (whatever they allocate is freed there:
+    // only the scalar leaves), and their names stay inside it (ctxL continues).
+    // Evaluating them unconditionally reported a failure no admissible
+    // evaluation reaches (`k <|> 1 / z` with k = 3 failed BL8013; RULING.md R3).
+    if rank = 0 then
+        let (elemType, elemTypeErrCode) =
+            match stripUnits binding.Type with
+            | IRTScalar et -> (primTypeToCpp et, [])
+            | t ->
+                (elemTypeToCpp (IRTScalar ETFloat64),
+                 codegenError ctx ind (sprintf "<|>: binding type is neither array nor scalar (got %s) -- likely a typechecker or IR bug" (Blade.IRPrint.ppIRType t)))
+        let zeroOf = if isComplexType binding.Type then $"{elemType}(0)" else "0"
+        // a scalar right operand that is not a computation (a fold, a block, a
+        // read) is bound as the value it is, through genBinding's own forms
+        let bindingR =
+            match right' with
+            | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ | IRChoice _
+            | IRFallback _ | IRComposeObj _ | IRComposeMeth _ | IRBind _ | IRGuard _ | IRSequence _ -> bindingR
+            | _ -> { bindingR with Value = right' }
+        let allocDepth = allocScopeDepth ()
+        pushAllocScope SLoop Set.empty
+        let codeR =
+            try
+                let (codeR, _) = genBinding { ctxL with Indent = ctxL.Indent + 1 } bindingR builder
+                codeR @ [ $"{ind}    {name} = {nameR};" ] @ popAllocScopeFrees (ind + "    ")
+            finally
+                truncateAllocScopeStack allocDepth
+        let code =
+            elemTypeErrCode
+            @ [ $"{ind}{elemType} {name} = {nameL};"
+                $"{ind}if ({name} == {zeroOf}) {{" ]
+            @ codeR
+            @ [ $"{ind}}}" ]
+        (codeL @ [""] @ code, addVarName binding.Id name ctxL)
+    else
+    let (codeR, ctxR) = genBinding ctxL bindingR builder
+    // The ARRAY choice (rank >= 1; the scalar one returned above). A type
+    // that is not an array here is an upstream typechecker bug.
     let (elemType, elemTypeErrCode) =
         match binding.Type with
         | ArrayElem arr -> (elemTypeToCpp arr.ElemType, [])
-        | IRTScalar et -> (primTypeToCpp et, [])
         | t ->
             (elemTypeToCpp (IRTScalar ETFloat64),
-             codegenError ctx ind (sprintf "<|>: binding type is neither array nor scalar (got %s) -- likely a typechecker or IR bug" (Blade.IRPrint.ppIRType t)))
+             codegenError ctx ind (sprintf "<|>: an array choice whose binding type is not an array (got %s) -- likely a typechecker or IR bug" (Blade.IRPrint.ppIRType t)))
 
     // the cell test is against the zero of the RESULT's element type: a
     // complex cell compares with the complex zero (G318: `!= 0` does not
     // compile for std::complex); every other type keeps its literal 0
     let zeroOf =
-        let elemIsComplex = match binding.Type with ArrayElem arr -> isComplexType arr.ElemType | t -> isComplexType t
+        let elemIsComplex = match binding.Type with ArrayElem arr -> isComplexType arr.ElemType | _ -> false
         if elemIsComplex then $"{elemType}(0)" else "0"
-    if rank = 0 then
-        // Scalar choice
-        let code = [$"{ind}{elemType} {name} = ({nameL} != {zeroOf}) ? {nameL} : {nameR};"]
-        let ctx' = addVarName binding.Id name ctxR
-        (codeL @ [""] @ codeR @ [""] @ elemTypeErrCode @ code, ctx')
-    else
-        // Array choice: allocate result, element-wise combine.
-        // Read the source's shape via the wrapper's .extents
-        // member; populate name_extents alias for the allocate<>
-        // template (which still takes a const size_t*).
-        // Array choice: allocate result, element-wise combine. The
-        // choice of two same-shaped arrays is rectangular at this layer;
-        // pass nullptr for SYMM (a symmetric <|> would need the operand's
-        // hoisted symm name, which isn't threaded here -- out of scope and
-        // not currently produced). This avoids referencing a nonexistent
-        // function-local `nameL_symm` after the symm-hoist refactor.
-        let extentsAlias = $"{ind}const size_t* {name}_extents = {nameL}.extents;"
-        let allocDecl = $"{ind}Array<{elemType}, {rank}> {name} = {{ allocate<typename promote<{elemType}, {rank}>::type, nullptr>({name}_extents), {name}_extents }};"
-        // Deterministic deallocation, site 5b: `<|>` array result. rank > 0
-        // here (the scalar arm returned above). The extents alias borrows
-        // `<name>__lhs.extents`, so nothing is owned; the operands registered
-        // first (genBinding above), so reverse order frees this result before
-        // the lhs whose pointer it holds.
-        (match binding.Type with
-         | ArrayElem at when isFreeableDenseArrayType at ->
-             registerPoolAlloc AllocDense elemType rank "nullptr" (name + "_extents") name None
-         | _ -> ())
+    // Array choice: allocate result, element-wise combine.
+    // Read the source's shape via the wrapper's .extents
+    // member; populate name_extents alias for the allocate<>
+    // template (which still takes a const size_t*). The
+    // choice of two same-shaped arrays is rectangular at this layer;
+    // pass nullptr for SYMM (a symmetric <|> would need the operand's
+    // hoisted symm name, which isn't threaded here -- out of scope and
+    // not currently produced). This avoids referencing a nonexistent
+    // function-local `nameL_symm` after the symm-hoist refactor.
+    let extentsAlias = $"{ind}const size_t* {name}_extents = {nameL}.extents;"
+    let allocDecl = $"{ind}Array<{elemType}, {rank}> {name} = {{ allocate<typename promote<{elemType}, {rank}>::type, nullptr>({name}_extents), {name}_extents }};"
+    // Deterministic deallocation, site 5b: `<|>` array result. rank > 0
+    // here (the scalar arm returned above). The extents alias borrows
+    // `<name>__lhs.extents`, so nothing is owned; the operands registered
+    // first (genBinding above), so reverse order frees this result before
+    // the lhs whose pointer it holds.
+    (match binding.Type with
+     | ArrayElem at when isFreeableDenseArrayType at ->
+         registerPoolAlloc AllocDense elemType rank "nullptr" (name + "_extents") name None
+     | _ -> ())
 
-        // Generate nested loops for element-wise choice
-        let mutable loopLines = []
-        let mutable depth = ctx.Indent
-        let indD d = String.replicate d "    "
-        for i in 0 .. rank - 1 do
-            // The result's own declared type carries the pinned extents;
-            // `name` is the just-allocated output, so its records are the
-            // binding's.
-            let bound =
-                match binding.Type with
-                | ArrayElem at -> literalOrRuntimeExtentOfArray at name i
-                | _ -> $"{name}.extents[{i}]"
-            loopLines <- loopLines @ [$$"""{{(indD depth)}}for (size_t __i{{i}} = 0; __i{{i}} < {{bound}}; __i{{i}}++) {"""]
-            depth <- depth + 1
+    // Generate nested loops for element-wise choice
+    let mutable loopLines = []
+    let mutable depth = ctx.Indent
+    let indD d = String.replicate d "    "
+    for i in 0 .. rank - 1 do
+        // The result's own declared type carries the pinned extents;
+        // `name` is the just-allocated output, so its records are the
+        // binding's.
+        let bound =
+            match binding.Type with
+            | ArrayElem at -> literalOrRuntimeExtentOfArray at name i
+            | _ -> $"{name}.extents[{i}]"
+        loopLines <- loopLines @ [$$"""{{(indD depth)}}for (size_t __i{{i}} = 0; __i{{i}} < {{bound}}; __i{{i}}++) {"""]
+        depth <- depth + 1
 
-        let idxStr = [for i in 0 .. rank - 1 -> $"[__i{i}]"] |> String.concat ""
-        let lhsElem = $"{nameL}{idxStr}"
-        let rhsElem = $"{nameR}{idxStr}"
-        loopLines <- loopLines @ [$"{(indD depth)}{name}{idxStr} = ({lhsElem} != {zeroOf}) ? {lhsElem} : {rhsElem};"]
+    let idxStr = [for i in 0 .. rank - 1 -> $"[__i{i}]"] |> String.concat ""
+    let lhsElem = $"{nameL}{idxStr}"
+    let rhsElem = $"{nameR}{idxStr}"
+    loopLines <- loopLines @ [$"{(indD depth)}{name}{idxStr} = ({lhsElem} != {zeroOf}) ? {lhsElem} : {rhsElem};"]
 
-        for _ in 0 .. rank - 1 do
-            depth <- depth - 1
-            loopLines <- loopLines @ [$"{(indD depth)}}}"]
+    for _ in 0 .. rank - 1 do
+        depth <- depth - 1
+        loopLines <- loopLines @ [$"{(indD depth)}}}"]
 
-        let ctx' = addVarName binding.Id name ctxR
-        (codeL @ [""] @ codeR @ [""] @ elemTypeErrCode @ [extentsAlias; allocDecl; ""] @ loopLines, ctx')
+    let ctx' = addVarName binding.Id name ctxR
+    (codeL @ [""] @ codeR @ [""] @ elemTypeErrCode @ [extentsAlias; allocDecl; ""] @ loopLines, ctx')
 
 /// genComputeBinding's guard (`guard(p, c) |> compute`).
 // WALKER: evaluator -- guards a computation (kernel wrap for one map, else materialize then guard per cell); default (isComputation false) = the concrete-array arm, which computes the body via genBinding, same cells
@@ -2763,10 +2862,7 @@ and private genComputeGuardBinding (ctx: CodeGenContext) (binding: IRBinding) (b
             // sources by name, as the canonical arm's does: a deferred one
             // is forced first (floor round F9: `guard(c, method_for(dd) <@>
             // k) |> compute` left dd undeclared, BL9002)
-            let (forceCode, ctx) =
-                match treeLeafInputForces ctx builder name (IRApplyCombinator finalInfo) with
-                | Ok r -> r
-                | Error _ -> ([], ctx)
+            let (forceCode, ctx) = treeLeafInputForces ctx builder name (IRApplyCombinator finalInfo)
             let code = genApplyCombinator ctx name finalInfo builder
             let ctx' = addVarName binding.Id name ctx
             (forceCode @ code, ctx')
@@ -4522,6 +4618,10 @@ and forceDeferredArrayInput (ctx: CodeGenContext) (builder: IRBuilder) (tmpBase:
             let cell = forcedDeferredIdsCell ()
             cell.Value <- Set.add srcId cell.Value
         (rootCode @ code @ [""], ctx1, expr)
+    | IRVar (srcId, _) when Map.containsKey srcId ctx.DeferredComputations && (memoSlotServing srcId ctx.MemoCallable).IsSome ->
+        // A PRIVATE force the private memo serves (decision 6, private-memo v1):
+        // the slot, filled at the first executed use, read in place or copied
+        memoServedForce ctx builder (memoSlotServing srcId ctx.MemoCallable).Value srcId tmpBase
     | IRVar (srcId, ty) when Map.containsKey srcId ctx.DeferredComputations ->
         // Materialize under the deferred binding's own name, then drop it
         // from the deferred map: later consumers (including a second
@@ -4538,7 +4638,20 @@ and forceDeferredArrayInput (ctx: CodeGenContext) (builder: IRBuilder) (tmpBase:
         if ctx.Indent = 0 then
             let cell = forcedDeferredIdsCell ()
             cell.Value <- Set.add srcId cell.Value
-        (code @ [""], ctx1, expr)
+        // THE MODULE-LEVEL FORCE of a memoized map (private-memo v1, EMISSION.md
+        // section 2): main's top level, never a callable body. It prints as
+        // before; its cells also fill the slot when no private use filled it
+        // first (a copy: main's binding keeps its own pool, so nothing main does
+        // with the name -- a move, a reuse -- can reach the slot).
+        let copyIn =
+            match memoSlotOf srcId with
+            | Some slot when ctx.Indent = 0 && ctx.MemoCallable.IsNone ->
+                let ind = indentStr ctx
+                let srcCpp = Map.tryFind srcId ctx1.VarNames |> Option.defaultValue srcName
+                [ $"{ind}// private-memo v1: the module-level force of `{slot.Plan.MapName}` fills its slot" ]
+                @ memoGuarded ind slot (memoStoreInto (ind + (if slot.Locked then "            " else "    ")) slot srcCpp ctx1.VarNames)
+            | _ -> []
+        (code @ copyIn @ [""], ctx1, expr)
     | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ | IRComposeMeth _ | IRBind _ | IRCompute _
     // the deferred wrappers too (round K, lane k10b): `transpose(guard(p, a),
     // [0, 1])` rendered the guard as a C++ ternary over an array (BL9002)
@@ -4554,6 +4667,137 @@ and forceDeferredArrayInput (ctx: CodeGenContext) (builder: IRBuilder) (tmpBase:
         (code @ [""], ctx1, IRVar (tmpId, ty))
     | _ -> ([], ctx, expr)
 
+/// THE PRIVATE MEMO'S FILL (decision 6, private-memo v1; m_scratch EMISSION.md
+/// section 3), at `ctx`'s indentation: the guarded block that, the first time
+/// control reaches it, evaluates deferred value `fillId` (a member of the slot's
+/// alias class, deferred in `ctx`) exactly as a private force evaluates it --
+/// into a temporary inside its own allocation frame, so the temporaries it makes
+/// are freed at the block's end -- and copies the cells into the slot. A failing
+/// producer fails inside the block, at the use that runs it, and leaves the flag
+/// unset (the run ends there). Nothing of the fill's context leaves the block
+/// (the maps it forces are declared inside it), so the caller's context is
+/// unchanged.
+and memoFillLines (ctx: CodeGenContext) (builder: IRBuilder) (slot: MemoSlot) (fillId: IRId) : string list =
+    let ind = indentStr ctx
+    let depth = if slot.Locked then 3 else 1
+    let bodyInd = ind + String.replicate depth "    "
+    let ty = slot.Type
+    let tmp : IRBinding =
+        { Id = builder.FreshId(); Name = $"{slot.Slot}_fill"; Type = ty; Value = IRCompute (IRVar (fillId, ty)); IsConst = true; IsMutable = false }
+    let allocDepth = allocScopeDepth ()
+    pushAllocScope SLoop Set.empty
+    let mark = Blade.Effects.Decisions.mark ()
+    let body =
+        try
+            setAllocOwner (Some tmp.Id)
+            // the map's own force inside its fill evaluates it (never its own slot)
+            let (code, ctxF) = withMemoFilling slot (fun () -> genBinding { ctx with Indent = ctx.Indent + depth } tmp builder)
+            let tmpCpp = Map.tryFind tmp.Id ctxF.VarNames |> Option.defaultValue (bindingCppName tmp)
+            // A DENSE slot TAKES the fill's pool when the fill's frame tracks it as
+            // the temporary's own plain dense allocation (owner, routine and
+            // template arguments the slot's free uses, not spared or escaping):
+            // the pool moves into the slot and is not freed here, so the cells are
+            // written once and never copied. Anything else is copied (memoStoreInto).
+            let densePoolArgs = $"typename promote<{slot.Elem}, {slot.Rank}>::type, nullptr"
+            let movable =
+                not slot.Compact
+                && (match currentAllocScope () with
+                    | Some frame ->
+                        (match frame.Allocs |> List.filter (fun a -> trackedAllocName a = tmpCpp) with
+                         | [ PoolAlloc (_, "deallocate", args, None, Some owner) ] ->
+                             args = densePoolArgs && owner = tmp.Id
+                             && not (frame.Escapes.Contains tmp.Id) && not (frame.SuppressNames.Contains tmpCpp)
+                         | _ -> false)
+                    | None -> false)
+            let store =
+                if movable then
+                    spareReusedBacking tmpCpp
+                    [ $"{bodyInd}for (size_t __blade_memo_r = 0; __blade_memo_r < {slot.Rank}; __blade_memo_r++) {slot.Ext}[__blade_memo_r] = {tmpCpp}.extents[__blade_memo_r];"
+                      $"{bodyInd}{slot.Slot} = {{ {tmpCpp}.data, {slot.Ext} }};" ]
+                else memoStoreInto bodyInd slot tmpCpp ctxF.VarNames
+            code @ store @ popAllocScopeFrees bodyInd
+        finally
+            truncateAllocScopeStack allocDepth
+    memoFillDecisionsAsMap mark slot
+    memoGuarded ind slot body
+
+/// The decisions the fill recorded about the emitter's own names (the fill
+/// temporary `__blade_memoN_fill`, its copy) are the map's -- its storage, its
+/// BLAS route, as a private force records them -- so they are re-recorded under
+/// the map's name at the map's binding (the collector keeps each decision once,
+/// so a second fill of the same slot adds nothing). Decisions before `mark`, and
+/// the fill's decisions about anything else, keep their place and subject.
+and memoFillDecisionsAsMap (mark: int) (slot: MemoSlot) : unit =
+    if Blade.Effects.Decisions.active () && Blade.Effects.Decisions.mark () > mark then
+        let all = Blade.Effects.Decisions.drain ()
+        all |> List.iteri (fun k d ->
+            Blade.Effects.Decisions.record
+                (if k >= mark && d.Subject.StartsWith (slot.Slot + "_") then
+                    { d with Subject = slot.Plan.MapName; Span = slot.Plan.MapSpan }
+                 else d))
+
+/// Copy the stored array `src` (a C++ name) into the slot. A dense pool copies
+/// through memoStoreLines. A COMPACT pool (lead ruling L25) is copied by the
+/// stored-copy form of its own storage kind (materializeArrayCopyForm: the same
+/// allocate / count_leaves / SYMM-mask choice a `let mut a = Z` copy makes, signs
+/// and conjugation as the stored pool has them), and the copy's pool and extents
+/// move into the slot; the first such copy records the slot's free (the routine
+/// that storage kind's allocate pairs with).
+and memoStoreInto (ind: string) (slot: MemoSlot) (src: string) (names: Map<IRId, string>) : string list =
+    if not slot.Compact then memoStoreLines ind slot src else
+    let srcRef = -1_000_000 - slot.Plan.MapId
+    let copyName = slot.Slot + "_copy"
+    match materializeArrayCopyForm emptySubst (Map.add srcRef src names) copyName slot.Elem (IRVar (srcRef, slot.Type)) with
+    | Some (stmts, [ MatPoolSpec (_, spec, elem, rank, symm, extName, owned) ]) ->
+        (if slot.Free.Value = "" then
+            match deallocArgsFor spec elem rank symm extName with
+            | Ok (routine, args) -> slot.Free.Value <- $"{routine}<{args}>"
+            | Error why -> Blade.Failure.internalError "C++ emitter (private memo)" $"a compact slot with no free routine: {why}")
+        (stmts |> List.map (fun s -> ind + s))
+        @ [ $"{ind}for (size_t __blade_memo_r = 0; __blade_memo_r < {slot.Rank}; __blade_memo_r++) {slot.Ext}[__blade_memo_r] = {copyName}.extents[__blade_memo_r];"
+            $"{ind}{slot.Slot} = {{ {copyName}.data, {slot.Ext} }};" ]
+        @ (match owned with Some o -> [ $"{ind}delete[] {o};" ] | None -> [])
+    | _ -> Blade.Failure.internalError "C++ emitter (private memo)" "a compact slot type with no stored-copy form"
+
+/// A PRIVATE FORCE SERVED BY THE MEMO (forceDeferredArrayInput's memo arm): the
+/// slot is filled if it is not yet, then the use's holder -- under the name the
+/// private force would declare -- reads it IN PLACE (a wrapper over the slot's
+/// pool, never registered for a free: the slot lives to the end of main) or, when
+/// the plan says a use of the map in this callable escapes or may write it
+/// (`mustCopyIn`), is a DEEP COPY of the slot owned by the body like the private
+/// force's array was (freed at the body's exit, spared when returned).
+and memoServedForce (ctx: CodeGenContext) (builder: IRBuilder) (slot: MemoSlot) (srcId: IRId) (tmpBase: string) : string list * CodeGenContext * IRExpr =
+    let ind = indentStr ctx
+    let ty = slot.Type
+    // an EAGER slot was filled at the map's binding: no fill path, no test
+    let fill = if slot.Eager then [] else memoFillLines ctx builder slot srcId
+    let srcName = Map.tryFind srcId ctx.VarNames |> Option.defaultValue tmpBase |> bodyForceHolderName builder
+    // in place only for a listed callable the plan says may read it so; main's
+    // statements and an unlisted callable (an eager slot serves them too) copy
+    let copy =
+        match ctx.MemoCallable with
+        | Some c when slot.Served.Contains c -> slot.CopyIn.Contains c
+        // another slot's fill reads it: that producer writes and keeps nothing
+        | _ when memoFillActive () -> false
+        | _ -> true
+    let holder =
+        if copy then
+            let slotRef = builder.FreshId()
+            match materializeArrayCopyForm emptySubst (Map.add slotRef slot.Slot ctx.VarNames) srcName slot.Elem (IRVar (slotRef, ty)) with
+            | Some (stmts, allocs) ->
+                registerMaterializedAllocs allocs
+                [ $"{ind}// private-memo v1: `{slot.Plan.MapName}` read through a copy of its slot (the value escapes here)" ]
+                @ (stmts |> List.map (fun s -> ind + s))
+            | None -> Blade.Failure.unreachable "C++ emitter (private memo)" "a dense slot type with no copy form"
+        else
+            [ $"{ind}{slot.CppType} {srcName} = {slot.Slot};  // private-memo v1: `{slot.Plan.MapName}` read in place from its slot" ]
+    noteDeferredStored srcId
+    // a module-level force at main's top level prints, as the force it replaces
+    if ctx.Indent = 0 && ctx.MemoCallable.IsNone then
+        let cell = forcedDeferredIdsCell ()
+        cell.Value <- Set.add srcId cell.Value
+    let ctx' = addVarName srcId srcName { ctx with DeferredComputations = Map.remove srcId ctx.DeferredComputations }
+    (fill @ holder @ [""], ctx', IRVar (srcId, ty))
 
 /// One operand of `compound(dense, mask)` (genCompoundInitBinding), which the
 /// index build and the scatter read BY NAME. Returns (code, C++ name, ctx').
@@ -4595,17 +4839,23 @@ and materializeCompoundOperand (ctx: CodeGenContext) (builder: IRBuilder) (tmpNa
 /// reads its deferred OPERANDS, its kernel's deferred CAPTURES (a composition
 /// leaf: its stage kernels' captures, composeStagesForcedAtPrelude) and the
 /// deferred STRUCTURAL SOURCES of its ranges by name -- what genComputeBinding
-/// forces for one map. The interpreter evaluates the leaves one after another,
-/// each forcing its own inputs at its start (formalism 10.2), so all of them
-/// are forced here, in leaf order and per leaf in genComputeBinding's order,
-/// before the tree's nest, ONLY when that cannot be told apart: a later leaf's
-/// force moves ahead of the earlier leaves' cells, so every earlier leaf must
-/// be a closed-total map (Blade.IRTotality.auditApply; leaf kernels never
-/// write, BL4005). Otherwise the order would have to be invented, and the tree
-/// is refused (BL7004) with the steer to force the operand first. A leaf that
-/// is itself a deferred binding is the tree's own, never forced here.
-and treeLeafInputForces (ctx: CodeGenContext) (builder: IRBuilder) (name: string) (tree: IRExpr) : Result<string list * CodeGenContext, string> =
-    // WALKER: spine -- the leaves of a parallel / fusion tree through deferred names; default [e] = "e is a leaf", safe because inputsOf / leafTotal then judge each leaf and an unknown leaf is not total (blocks a reorder)
+/// forces for one map. All of them are forced here, in leaf order and per leaf
+/// in genComputeBinding's order, before the tree's nest. The interpreter
+/// evaluates the leaves one after another, each forcing its own inputs at its
+/// start (formalism 10.2), so a later leaf's force moves ahead of the earlier
+/// leaves' cells. That is admissible (decision 6, R2: a deferred map's own
+/// body against anything else the statement evaluates, two legs of a join):
+/// every leaf is evaluated whenever the tree is, a leaf forces its inputs even
+/// over zero cells, an input depends on nothing an earlier leaf computes, and
+/// it cannot write (a writing map is stored at its definition, G45; leaf
+/// kernels never write, BL4005) -- so on a run that completes the same maps
+/// are forced and printed, with the same cells, and on a failing run the
+/// tree's statement still fails; only which of its failures is reported may
+/// differ. (It was refused, BL7004, behind an earlier leaf that may fail: gap
+/// G284.) A leaf that is itself a deferred binding is the tree's own, never
+/// forced here.
+and treeLeafInputForces (ctx: CodeGenContext) (builder: IRBuilder) (name: string) (tree: IRExpr) : string list * CodeGenContext =
+    // WALKER: spine -- the leaves of a parallel / fusion tree through deferred names; default [e] = "e is a leaf", safe because inputsOf then reads the inputs of each map leaf and a leaf of any other form forces none
     let rec leavesOf (e: IRExpr) : IRExpr list =
         match e with
         | IRParallel (l, r, _) | IRFusion (l, r) -> leavesOf l @ leavesOf r
@@ -4637,34 +4887,8 @@ and treeLeafInputForces (ctx: CodeGenContext) (builder: IRBuilder) (name: string
             deferredIdsOf info.InputArrays
             @ (composeStagesForcedAtPrelude ctx info.Composition |> List.collect (collectDeferredKernelCaptures ctx))
         | _ -> []
-    let perLeaf = leaves |> List.map (fun l -> (l, inputsOf l |> List.distinct))
-    let leafTotal (leaf: IRExpr) =
-        match leaf with
-        | IRApplyCombinator info ->
-            Blade.IRTotality.auditApply resolveCallable (fun id -> Map.tryFind id ctx.DeferredComputations)
-                (fun id -> Map.containsKey id ctx.DeferredComputations) info = Ok ()
-        | IRVar _ -> true
-        | _ -> false
-    // a forced map that cannot fail (closed-total, writing nothing: leaf and
-    // map kernels never write here) is unobservable however early it runs
-    let forcedTotal (id: IRId) =
-        match Map.tryFind id ctx.DeferredComputations with
-        | Some (IRApplyCombinator di) -> leafTotal (IRApplyCombinator di)
-        | _ -> false
-    let blocked =
-        perLeaf |> List.indexed |> List.tryPick (fun (k, (_, ids)) ->
-            let early = ids |> List.filter (forcedTotal >> not)
-            if k = 0 || early.IsEmpty then None
-            elif perLeaf |> List.take k |> List.forall (fst >> leafTotal) then None
-            else
-                let who = early |> List.map (fun id -> Map.tryFind id ctx.VarNames |> Option.defaultValue (string id)) |> String.concat ", "
-                Some who)
-    match blocked with
-    | Some who ->
-        Error ($"a computation tree's later leaf reads the deferred map(s) {who} (an operand, a kernel capture or a range source), which this tree must force before its nest -- ahead of an earlier leaf whose kernel may fail, an order the leaves' one-after-another evaluation does not have (formalism 10.2): bind `|> compute` first (`let {who} = ... |> compute`) or materialize the leaves separately (gap G284)")
-    | None ->
-        let ids = perLeaf |> List.collect snd |> List.distinct
-        Ok (forceDeferredBindingIds ctx builder ($"{name}__leafin") ids)
+    let ids = leaves |> List.collect (inputsOf >> List.distinct) |> List.distinct
+    forceDeferredBindingIds ctx builder ($"{name}__leafin") ids
 
 /// Force every deferred-computation binding that `value` reads positionally
 /// (see collectDeferredPositionalReads) so it is materialized in scope before
@@ -4693,20 +4917,56 @@ and deferredBinderIsTotal (ctx: CodeGenContext) (id: IRId) : bool =
         match Map.tryFind id ctx.DeferredComputations with
         | Some (IRVar (src, _)) -> go seen src
         | Some (IRApplyCombinator info) ->
+            // THE SAME READING AS THE PLANNER AND LOWERING (lane m's routed change
+            // 2): a top-level array the fill reads must be PROVED STORED (the shared
+            // proof, OptimizeStorage.storedArrayProof, topLevelStored) -- a streamed
+            // provider read is never materialized and fails while a map over it is
+            // traversed. A name no module binds is a function body's own (a
+            // parameter or a local, stored), as an IRParam operand is.
+            let storedOk (aid: IRId) =
+                match topLevelStored aid with
+                | Some (stored, _) -> stored
+                | None -> true
+            let boundOk (e: IRExpr) =
+                match e with
+                | IRLit _ | IRParam _ -> true
+                | IRVar (v, ty) -> not (isDef v) && (Blade.Optimize.holdsNoStorage ty || storedOk v)
+                | _ -> false
+            let rangeOk (ixs: IRIndexTypeG<IRExpr> list) (offset: IRExpr option) =
+                (match offset with Some o -> boundOk o | None -> true)
+                && ixs |> List.forall (fun ix ->
+                    match ix.Extent with
+                    | IRSparseKeys (SkRuntime (IRVar (kid, _))) -> not (isDef kid) && storedOk kid
+                    | IRCompoundMask (IRVar (mid, _)) -> not (isDef mid) && storedOk mid
+                    | e -> boundOk e)
             let inputOk (a: IRExpr) =
                 match a with
                 | IRVar (aid, _) when isDef aid -> go seen aid
-                | IRVar _ | IRParam _ -> true
-                | IRRange (ixs, _) ->
-                    ixs |> List.forall (fun ix ->
-                        match ix.Extent with
-                        | IRSparseKeys (SkRuntime (IRVar (kid, _))) -> not (isDef kid)
-                        | IRCompoundMask (IRVar (mid, _)) -> not (isDef mid)
-                        | _ -> true)
+                | IRVar (aid, _) ->
+                    match topLevelStored aid with
+                    | Some (true, _) -> true
+                    // a name bound to a plain range: a virtual array, its index the value
+                    | Some (false, IRRange (ixs, offset)) -> rangeOk ixs offset
+                    | Some (false, _) -> false
+                    | None -> true
+                | IRParam _ -> true
+                | IRRange (ixs, offset) -> rangeOk ixs offset
                 | _ -> false
+            // every array the kernel captures, through the callables it captures: a
+            // total deferred binder, or stored (a scalar capture is evaluated at its
+            // binding)
+            let rec captureOk (inCallables: Set<IRId>) (c: CaptureInfo) =
+                if isDef c.Id then go seen c.Id
+                else
+                    match resolveCallable (IRVar (c.Id, c.Type)) with
+                    | Some callee when callee.Id = c.Id -> inCallables.Contains c.Id || callee.Captures |> List.forall (captureOk (inCallables.Add c.Id))
+                    | _ -> Blade.Optimize.holdsNoStorage c.Type || storedOk c.Id
             Blade.IRTotality.auditApply resolveCallable (fun i -> Map.tryFind i ctx.DeferredComputations) isDef info = Ok ()
             && List.forall inputOk info.Arrays
             && (collectDeferredKernelCaptures ctx info.Kernel |> List.forall (go seen))
+            && (match resolveCallable info.Kernel with
+                | Some k -> k.Captures |> List.forall (captureOk (Set.singleton k.Id))
+                | None -> false)
         | _ -> false
     go Set.empty id
 
@@ -4718,18 +4978,24 @@ and deferredBinderIsTotal (ctx: CodeGenContext) (id: IRId) : bool =
 /// now evaluated into a temporary before the statement -- a copy of the
 /// computation, exactly as `let c = m |> compute` (m stays deferred, unprinted)
 /// -- and the slot reads the temporary. Hoisting moves the evaluation ahead of
-/// the statement's other parts, so it is admitted only for a binder that
-/// cannot fail (deferredBinderIsTotal; formalism 10.2 and the round's R6:
-/// where a failure fires must not move); under the borrow rule a write to its
-/// inputs while it is still used is refused, so its cells are those of the
-/// use. A binder that may fail is refused (BL7004) with the steer to compute
-/// it in a statement of its own. `excluded`: the ids the statement's own
-/// pre-pass forces (forcedAliasClosure), whose computes keep today's emission.
-/// None when the statement holds no such slot (the caller's emission is then
-/// unchanged, byte for byte).
+/// the statement's other parts. On the statement's SPINE that is admissible
+/// for any binder (decision 6, R2: a deferred map's own body against anything
+/// else the statement evaluates): every completing evaluation computes the
+/// slot, the copy depends on nothing the statement computes, and under the
+/// borrow rule a write to its inputs while it is still used is refused, so its
+/// cells are those of the use. In a CONDITIONAL part (visitStatementSpine: an
+/// arm, a short circuit's right operand, a guard's body, a nested block's later
+/// statement) the hoisted copy runs where the statement need not reach it, so
+/// it is admitted only for a binder that cannot fail (deferredBinderIsTotal),
+/// and a binder that may fail there is refused (BL7004) with the steer to
+/// compute it in a statement of its own. `excluded`: the ids the statement's
+/// own pre-pass forces (forcedAliasClosure), whose computes keep today's
+/// emission. None when the statement holds no such slot (the caller's
+/// emission is then unchanged, byte for byte).
 and hoistNamedComputeSlots (ctx: CodeGenContext) (builder: IRBuilder) (tmpBase: string) (excluded: Set<IRId>) (value: IRExpr)
         : Result<(string list * CodeGenContext * IRExpr) option, string> =
     if List.isEmpty (namedComputeSlotsIn ctx excluded value) then Ok None else
+    let conditional = conditionalPartsOf value |> List.collect (namedComputeSlotsIn ctx excluded) |> Set.ofList
     let mutable accCtx = ctx
     let code = System.Collections.Generic.List<string>()
     let refused = System.Collections.Generic.List<string>()
@@ -4737,7 +5003,7 @@ and hoistNamedComputeSlots (ctx: CodeGenContext) (builder: IRBuilder) (tmpBase: 
     let value' =
         value |> rewriteByNameOperands (fun a ->
             match namedComputeSlotOf accCtx excluded a with
-            | Some (id, ty) when deferredBinderIsTotal accCtx id ->
+            | Some (id, ty) when not (conditional.Contains id) || deferredBinderIsTotal accCtx id ->
                 let tmp : IRBinding =
                     { Id = builder.FreshId(); Name = $"{tmpBase}__c{k}"; Type = ty; Value = IRCompute (IRVar (id, ty))
                       IsConst = true; IsMutable = false }
@@ -4753,7 +5019,7 @@ and hoistNamedComputeSlots (ctx: CodeGenContext) (builder: IRBuilder) (tmpBase: 
             | None -> None)
     if refused.Count > 0 then
         let who = String.concat ", " refused
-        Error ($"`{who} |> compute` inside a larger expression would be evaluated before the statement, ahead of its other parts, and the map may fail -- an order formalism 10.2 does not have (review row T18): bind `let c = {who} |> compute` in a statement of its own first and read `c`")
+        Error ($"`{who} |> compute` in a branch of a larger expression (an `if` / `match` arm, a guard's body, the right operand of a choice or a short circuit, a later statement of a nested block) would be evaluated before the statement, where the statement need not reach it, and the map may fail (review row T18, decision 6): bind `let c = {who} |> compute` in a statement of its own first and read `c`")
     else Ok (Some (List.ofSeq code, accCtx, value'))
 
 /// Materialize each deferred binding id in `ids`, threading the ctx so a
@@ -6783,10 +7049,21 @@ and genReduceBindingInner (ctx: CodeGenContext) (binding: IRBinding) (builder: I
     // reassociate (Path A through the reduction clause, Path B through its
     // per-thread partials), so neither survives it. The fold then lands on the
     // serial arm below, and `pathBSuppressedNote` says why.
+    // DECISION 6 (lead ruling L3; S4's G51 (b)): every reassociated form here
+    // -- Path B's chunks and the K lanes below; Path A's builtin `+`/`*` passes
+    // the same audit -- needs the fold kernel proved unable
+    // to fail (`foldReassocRefusal`): a licence reorders VALUES, it does not
+    // license a failure the serial chain does not reach. A fold refused here
+    // keeps the serial chain, and the plan and the omp census say why.
+    let foldFailRefusal =
+        match resolveCallable kernelExpr with
+        | Some c when c.Params.Length = 2 && fpReassocEnabled () && foldReorderLicensed c ->
+            foldReassocRefusal ctx.DeferredComputations c
+        | _ -> None
     let parallelFold =
         match resolveCallable kernelExpr with
         | Some c when c.Params.Length = 2 && c.IsOmpParallel && foldReorderLicensed c
-                      && fpReassocEnabled () -> Some c
+                      && fpReassocEnabled () && foldFailRefusal.IsNone -> Some c
         | _ -> None
     // Path A additionally needs an element type OpenMP's built-in reduction
     // identities are defined for. Complex (and anything non-arithmetic) takes
@@ -6849,6 +7126,9 @@ and genReduceBindingInner (ctx: CodeGenContext) (binding: IRBinding) (builder: I
         | Some c when c.Params.Length = 2 && c.IsOmpParallel && foldKernelReproVetoed c ->
             let why = "fold kernel is `where repro` (the operation order is the contract; reorder licence vetoed)"
             [ $"{ind}// {(ompSuppressedPhrase why)}" ]
+        // Decision 6 (L3): the kernel may fail, so no team.
+        | Some c when c.Params.Length = 2 && c.IsOmpParallel && foldFailRefusal.IsSome ->
+            [ $"{ind}// {(ompSuppressedPhrase (foldReassocOmpReason foldFailRefusal.Value))}" ]
         // The BUILD-WIDE twin of the veto above: BLADE_FP_REPRO=1 is `where
         // repro` on every fold kernel at once, so an `omp` request it declines
         // gets the same census line, naming the knob.
@@ -6874,7 +7154,7 @@ and genReduceBindingInner (ctx: CodeGenContext) (binding: IRBinding) (builder: I
     match streamedFold with
     | Some code -> (code, addVarName binding.Id name ctx)
     | None ->
-    let code = genReduceArrayFoldCode ctx kernelExpr initExpr ind name elemErrCode elemStr boundExpr elemAt guardLines parallelFold pathAOp rnName ompThreadsOn pathBSuppressedNote
+    let code = genReduceArrayFoldCode ctx kernelExpr initExpr ind name elemErrCode elemStr boundExpr elemAt guardLines parallelFold pathAOp rnName ompThreadsOn pathBSuppressedNote foldFailRefusal
     let ctx' = addVarName binding.Id name ctx
     (code, ctx')
 
@@ -7007,7 +7287,7 @@ and private tryGenStreamedArrayFold (ctx: CodeGenContext) (_binding: IRBinding) 
 and private genReduceArrayFoldCode (ctx: CodeGenContext) (kernelExpr: IRExpr) (initExpr: IRExpr option) (ind: string) (name: string)
         (elemErrCode: string list) (elemStr: string) (boundExpr: string) (elemAt: string -> string) (guardLines: string list)
         (parallelFold: IRCallable option) (pathAOp: (IRBinOp * string) option) (rnName: string) (ompThreadsOn: bool)
-        (pathBSuppressedNote: unit -> string list) : string list =
+        (pathBSuppressedNote: unit -> string list) (foldFailRefusal: string option) : string list =
     match resolveCallable kernelExpr with
     | Some callable when callable.Params.Length = 2 ->
         // Wrapper-based emission. The fold's
@@ -7165,7 +7445,7 @@ and private genReduceArrayFoldCode (ctx: CodeGenContext) (kernelExpr: IRExpr) (i
                 $$"""{{ind}}    }"""
                 $"{ind}}}"
             ]
-        | None, None when fpReassocEnabled () && foldReorderLicensed callable ->
+        | None, None when fpReassocEnabled () && foldReorderLicensed callable && foldFailRefusal.IsNone ->
             // BLADE_FP_REASSOC. The user did not write `omp`, so there are
             // no threads here and none are added: this is Path B's flat
             // shape with the thread chunking removed -- ONE chunk covering
@@ -7233,7 +7513,9 @@ and private genReduceArrayFoldCode (ctx: CodeGenContext) (kernelExpr: IRExpr) (i
             ]
         | None, None ->
         recordFoldForm name
-            (if foldReorderLicensed callable then serialFoldForm () else unlicensedFoldForm callable)
+            (match foldFailRefusal with
+             | Some why -> foldReassocSerialForm why
+             | None -> if foldReorderLicensed callable then serialFoldForm () else unlicensedFoldForm callable)
             "reduce over a materialized array"
         elemErrCode @ guardLines @ wrapperLines @ pathBSuppressedNote () @ [
             $"{ind}// reduce: accumulator loop, eager"
@@ -7559,35 +7841,19 @@ and genReduceComputeBindingUnheld (ctx: CodeGenContext) (binding: IRBinding) (bu
                 let closure = reads |> List.collect (fun id -> chain (Set.singleton id) id)
                 let refusal (why: string) =
                     codegenError c (indentStr c) ($"the fold `{bindingCppName binding}` {why}, which is not built (gap G209): force the map with `|> compute` before the fold")
-                // the forcing is HOISTED ahead of the bound's own evaluation, so
-                // it is admitted only where that is unobservable: the bound has
-                // no branch (an untaken arm must not force) and nothing else in
-                // it may fail (Codex diff review round 4)
-                // the closed grammar of such a bound, in which nothing but the
-                // forced maps is read and nothing can fail: literals, extents of
-                // names, a cell read OF A FORCED MAP at literal subscripts within
-                // its static extent, wrapping + - * (no other name -- a forced
-                // map's kernel may write what it reads --, no other cell read --
-                // a run-time-shaped array may fail it --, no branch, no call, no
-                // division, no cast: Codex diff review round 5)
-                let forced = Set.ofList closure
-                // WALKER: whitelist -- admits literals, extents of names, in-range literal cell reads of forced maps, + - *; default false = "may read / fail", safe because holdersBefore then emits the G209 coded refusal
-                let rec safeBound (e: IRExpr) =
-                    match e with
-                    | IRLit _ -> true
-                    | IRExtent (IRVar _, _) -> true
-                    | IndexOfNamed (g, gty, idxs, _) when forced.Contains g ->
-                        (match gty with
-                         | ArrayElem at when at.IndexTypes.Length = idxs.Length ->
-                             List.zip idxs [ 0 .. idxs.Length - 1 ] |> List.forall (fun (ix, d) ->
-                                 match ix, literalExtentOfArray at d with
-                                 | IRLit (IRLitInt k), Some n -> k >= 0L && k < n
-                                 | _ -> false)
-                         | _ -> false)
-                    | IRBinOp (_, (IRAdd | IRSub | IRMul), x, y, _) -> safeBound x && safeBound y
-                    | _ -> false
-                if not reads.IsEmpty && not (bounds |> List.forall safeBound) then
-                    (lines @ refusal "evaluates a range bound that reads a deferred map beside another name, a branch or an operation that may fail", c, priv)
+                // the forcing is HOISTED ahead of the bound's own evaluation: it
+                // runs before the bound's other parts, which is admissible on the
+                // bound's SPINE (decision 6, R2: a deferred map's own body against
+                // anything else the statement evaluates -- a failing low bound
+                // beside a failing map reports either; a forced map writes
+                // nothing, G45, and a write to its inputs while it is still used
+                // is refused by the borrow rule, so its cells are those of the
+                // read). A read in a BRANCH of the bound (an untaken arm must not
+                // force, R3; visitStatementSpine) stays refused (Codex diff
+                // review round 4; functions/1066).
+                let branchReads = bounds |> List.collect (conditionalPartsOf >> List.collect (collectDeferredPositionalReads ctx))
+                if not branchReads.IsEmpty then
+                    (lines @ refusal "evaluates a range bound that reads a deferred map in a branch (an `if` / `match` arm, a guard's body, the right operand of a choice or a short circuit, a later statement of a nested block), where the bound need not reach it", c, priv)
                 else
                 let restored = closure |> List.filter (fun id -> List.contains id priv) |> List.distinct
                 let c =
@@ -7681,7 +7947,7 @@ and genReduceComputeBindingUnheld (ctx: CodeGenContext) (binding: IRBinding) (bu
         let nm (id: IRId) = Map.tryFind id ctx.VarNames |> Option.defaultValue (string id)
         let named = deferredOperandIds |> List.filter (fun id -> not (List.contains id privateIds))
         recordCodegenDecision "deferred-capture-force" fname
-            (if named.IsEmpty then Blade.Effects.Declined ("no kernel, seed or alias names the deferred operand(s) " + (privateIds |> List.map nm |> String.concat ", ") + ": evaluated privately for the fold (not printed, still deferred after it)")
+            (if named.IsEmpty then Blade.Effects.Declined ("the deferred operand(s) " + (privateIds |> List.map nm |> String.concat ", ") + " are not forced at the statement: no kernel, seed or alias reads their cells by name here (a kernel that names them reads them privately, or only through their extents): evaluated privately for the fold (not printed, still deferred after it)")
              else Blade.Effects.Applied)
             [ if not named.IsEmpty then
                   yield "forced once under their own names (a snapshot, G214): " + (named |> List.map nm |> String.concat ", ") + " -- a kernel captures them or the seed reads their cells"
@@ -7759,38 +8025,54 @@ and private planReduceStreamedLeaf (ctx: CodeGenContext) (compExpr: IRExpr) (ker
     match ls |> List.tryPick (function IRApplyCombinator info -> streamedOperandOf info | _ -> None) with
     | None -> None
     | Some var ->
-        // STAGING keeps the failure order only when one side cannot fail
-        // (Codex review lane G round 1, finding 3): the written fold
-        // interleaves map cell i and fold step i, the staged form runs
-        // every map cell first. Either the map kernel is closed-total
-        // (nothing to fail before a fold step) or the fold kernel and its
-        // seed are (the map's failures then come in cell order either
-        // way); otherwise refused, never staged.
-        let isDeferredId (id: IRId) = ctx.DeferredComputations.ContainsKey id
-        let totalSeed =
-            match seedExpr with
-            | IRLit _ | IRUnseededSeed _ | IRUnaryOp (IRCast _, IRLit _) -> true
-            | _ -> false
-        let foldTotal =
-            totalSeed
+        // STAGING (Codex review lane G round 1, finding 3): the written fold
+        // interleaves map cell i and fold step i, the staged form runs every
+        // map cell (and the store's reads) first. Every one of those
+        // evaluations belongs to this ONE statement, and a fold evaluates
+        // every cell on every run that completes, so the staged form computes
+        // the same cells and the same fold; when the map and the fold may
+        // both fail it may report another of the statement's failures, which
+        // decision 6 leaves unspecified (R2: two cells of one traversal, a
+        // map's own body against anything else the statement evaluates). It
+        // was refused unless the fold kernel and its seed were closed-total.
+        // What the staging still needs is the serial order of a WRITE against
+        // the other side's reads (R1 (e)): either the fold kernel and seed are
+        // closed-total (they read nothing a writing map could change: the
+        // former admission, kept), or the map, the fold kernel and the seed
+        // all write nothing under the shared write analysis; otherwise the
+        // fold is refused, never staged.
+        let foldTotal = streamedFoldTotal ctx kernelExpr seedExpr
+        let writeFree (leaf: IRExpr) =
+            not (exprMayWriteIn ctx.DeferredComputations seedExpr)
+            && not (exprMayWriteIn ctx.DeferredComputations leaf)
             && (match resolveCallable kernelExpr with
-                | Some kc when kc.Params.Length = 2 ->
-                    (match Blade.IRTotality.auditCallable resolveCallable (fun _ -> None) isDeferredId kc [] with Ok () -> true | Error _ -> false)
+                | Some kc when kc.Params.Length = 2 -> not (callableMayWrite kc)
                 | _ -> false)
-        let mapTotal (info: ApplyInfo) =
-            match Blade.IRTotality.auditApply resolveCallable (fun _ -> None) isDeferredId info with Ok () -> true | Error _ -> false
         match ls, kernelExpr, seedExpr with
-        | [ IRApplyCombinator info as leaf ], k, s when (match k, joinSeedsOf s with IRTuple _, Some _ -> false | _ -> true) ->
+        | [ IRApplyCombinator _ as leaf ], k, s when (match k, joinSeedsOf s with IRTuple _, Some _ -> false | _ -> true) ->
             (match stripUnits (inferExprType leaf) with
              | ArrayElem at when at.IndexTypes.Length = 1 && at.IndexTypes.Head.Rank = 1 ->
-                 // the map's own reads can fail (a short chunk) even under a total
-                 // kernel, so only a total fold + seed admits staging (Codex
-                 // review lane G round 2, finding 1)
-                 ignore (mapTotal info)
-                 if foldTotal then Some (Ok (leaf, inferExprType leaf))
-                 else Some (Error $"reduce over a map of the streamed variable '{var}' whose map kernel and fold (kernel or seed) may both fail is not streamed (staging the map would reorder their failures) -- bind the map with |> compute and reduce the array")
+                 if foldTotal || writeFree leaf then Some (Ok (leaf, inferExprType leaf))
+                 else Some (Error $"reduce over a map of the streamed variable '{var}' whose map, fold kernel or seed may write is not streamed (staging the map would reorder the write against the other side's reads) -- bind the map with |> compute and reduce the array")
              | _ -> Some (Error $"reduce over a rank >= 2 computation of the streamed variable '{var}' is not streamed (the fused terminal folds every cell) -- bind the map with |> compute and reduce the array"))
         | _ -> Some (Error $"reduce over a fused tree or join reading the streamed variable '{var}' is not streamed -- bind each map with |> compute and reduce the arrays")
+
+/// The streamed fold's kernel and seed are CLOSED-TOTAL: a literal seed and a
+/// two-parameter fold kernel the closed totality whitelist admits
+/// (Blade.IRTotality.auditCallable). The staging admission accepts it (or a
+/// write-free map and fold); the fused per-block fold (stream-fold-fuse v1)
+/// requires it.
+and private streamedFoldTotal (ctx: CodeGenContext) (kernelExpr: IRExpr) (seedExpr: IRExpr) : bool =
+    let isDeferredId (id: IRId) = ctx.DeferredComputations.ContainsKey id
+    let totalSeed =
+        match seedExpr with
+        | IRLit _ | IRUnseededSeed _ | IRUnaryOp (IRCast _, IRLit _) -> true
+        | _ -> false
+    totalSeed
+    && (match resolveCallable kernelExpr with
+        | Some kc when kc.Params.Length = 2 ->
+            (match Blade.IRTotality.auditCallable resolveCallable (fun _ -> None) isDeferredId kc [] with Ok () -> true | Error _ -> false)
+        | _ -> false)
 
 // stream-fold-fuse v1 (round 4 wave 5, D4 / G145 item 2): a map of ONE
 // streamed rank-1 variable folded by a total kernel and seed is folded
@@ -7804,6 +8086,9 @@ and private planReduceStreamedLeaf (ctx: CodeGenContext) (compExpr: IRExpr) (ker
 // WALKER: whitelist -- admits one closed total elementwise map of one streamed rank-1 variable; default Error = "not admitted", safe because genReduceStreamedLeafFold then materializes the map and folds the array
 and private admitStreamFoldFuse (ctx: CodeGenContext) (kernelExpr: IRExpr) (seedExpr: IRExpr) (leaf: IRExpr) (leafTy: IRType) : Result<IRCallable * IRCallable * string * ProviderReadSpec * int64 * int64, string> =
     if not (Blade.Optimize.streamFoldFuseEnabled ()) then Error "disabled by BLADE_STREAM_FOLD_FUSE"
+    // the staging admission no longer implies it (decision 6): v1 was built
+    // and recorded on a closed-total fold kernel and seed
+    elif not (streamedFoldTotal ctx kernelExpr seedExpr) then Error "the fold kernel or its seed is not closed-total (v1 keeps the staging admission it was built on)"
     else
     match leaf with
     | IRApplyCombinator info ->
@@ -8526,6 +8811,47 @@ and genOrbitPullCpp (ctx: CodeGenContext) (ind: string) (name: string) (gName: s
 /// callable's wrapper (a `where repro` kernel keeps its BLADE_REPRO_FN body);
 /// the seed is evaluated once (total, coordinate-free). Every statement is one
 /// line with BLOCK comments only.
+/// A callable resolver that reads every READ HELPER call of the body back as the
+/// subscript it stands for (`__bfr(i, j)` -> `d(i, j)`, CodeGenState.readHelperMaps),
+/// setting `hit` when it did. Since decision 6 a kernel's cell read of a deferred
+/// map is such a call, so a recogniser of compact walks and orbit forms no longer
+/// sees the array it reads and would leave the fold with no record; asked again
+/// through this resolver it recognises the walk and DECLINES with its true reason
+/// (the map is deferred). A form recognised only this way is never taken.
+and resolveThroughReadHelpers (hit: bool ref) (e: IRExpr) : IRCallable option =
+    let helpers = readHelperMaps ()
+    let isHelperCall (n: IRExpr) = match n with IRApp (IRVar (h, _), _, _) -> helpers.ContainsKey h | _ -> false
+    resolveCallable e |> Option.map (fun (c: IRCallable) ->
+        if helpers.IsEmpty || not (existsIRExpr isHelperCall c.Body) then c
+        else
+            hit.Value <- true
+            // the lift binds a helper call to a let ahead of its use
+            // (`let __v = __bfr(j); g(i, j) * __v`): the let is dropped and its
+            // uses read the subscript, so the recogniser sees `g(i, j) * w(j)`
+            // (and the lets the lift binds the other reads and the coordinates to,
+            // `let v60 = i; let v61 = g(v60, j)`, are read back the same way: the
+            // recogniser reads `g(i, j) * w(j)` as it did before the lift bound
+            // them -- recognition only: nothing read back is emitted)
+            let bound = System.Collections.Generic.Dictionary<IRId, IRExpr>()
+            iterIRExpr (fun n ->
+                match n with
+                | IRLet (id, IRApp (IRVar (h, _), args, _), _) when helpers.ContainsKey h -> bound[id] <- IRIndex (helpers[h], args, None)
+                | IRLet (id, ((IRVar _ | IRParam _ | IRIndex _) as v), _) -> bound[id] <- v
+                | _ -> ()) c.Body
+            // a read-back value may name another read-back let (`g(v60, j)`)
+            let refersBound (e: IRExpr) = e |> existsIRExpr (function IRVar (id, _) -> bound.ContainsKey id | _ -> false)
+            let rec settle (fuel: int) (e: IRExpr) =
+                if fuel = 0 || not (refersBound e) then e
+                else settle (fuel - 1) (e |> rewriteTopDown (fun n -> match n with IRVar (id, _) when bound.ContainsKey id -> ValueSome bound[id] | _ -> ValueNone))
+            for id in List.ofSeq bound.Keys do bound[id] <- settle 16 bound[id]
+            let rec back (n: IRExpr) : IRExpr voption =
+                match n with
+                | IRLet (id, _, body) when bound.ContainsKey id -> ValueSome (rewriteTopDown back body)
+                | IRVar (id, _) when bound.ContainsKey id -> ValueSome bound[id]
+                | IRApp (IRVar (h, _), args, _) when helpers.ContainsKey h -> ValueSome (IRIndex (helpers[h], args, None))
+                | _ -> ValueNone
+            { c with Body = rewriteTopDown back c.Body })
+
 and tryGenOrbitActionCpp (ctx: CodeGenContext) (binding: IRBinding) (info: ApplyInfo) : string list option =
     let ind = indentStr ctx
     let name = bindingCppName binding
@@ -8538,7 +8864,20 @@ and tryGenOrbitActionCpp (ctx: CodeGenContext) (binding: IRBinding) (info: Apply
              | None -> e)
         | _ -> e
     let sourceName id = Map.tryFind id ctx.VarNames |> Option.defaultValue (localVarName id)
-    match Blade.OrbitFold.recogniseAction resolveDeferred resolveCallable sourceName info with
+    // A cell read of a deferred map inside the kernel is a READ HELPER call since
+    // decision 6 (Lowering's `__bfr`, perhaps rewritten to the kernel at the cell:
+    // CodeGen.rewriteOneCellReads), so the recogniser no longer sees the weight or
+    // the compact array it reads and would leave the fold with no record. It is
+    // asked again with each helper call read back as the subscript it stands for:
+    // a recognised action then declines with its true reason (the map is deferred:
+    // no stored pool / weight in scope) and is never taken through a helper.
+    let throughHelper = ref false
+    let recognised =
+        match Blade.OrbitFold.recogniseAction resolveDeferred resolveCallable sourceName info with
+        | Blade.OrbitFold.ActionNotAction when not (readHelperMaps ()).IsEmpty ->
+            Blade.OrbitFold.recogniseAction resolveDeferred (resolveThroughReadHelpers throughHelper) sourceName info
+        | r -> r
+    match recognised with
     | Blade.OrbitFold.ActionNotAction -> None
     | Blade.OrbitFold.ActionDeclined why ->
         Blade.OrbitFold.recordActionDeclined name why
@@ -8570,6 +8909,11 @@ and tryGenOrbitActionCpp (ctx: CodeGenContext) (binding: IRBinding) (info: Apply
         decline "a weight is not a stored array in scope at the action (a deferred weight would run its initializer inside the action)"
     elif p.FreeIds |> Seq.exists (fun id -> not (inScope id)) then
         decline "a free scalar of the cell term, the fold kernel or the seed is not a materialized binding in scope at the action (capture dominance)"
+    // recognised only with the read helpers read back: the kernel reads a deferred
+    // map privately, never a stored pool or weight here (the orbit forms over a
+    // deferred source are the owner's open decision)
+    elif throughHelper.Value then
+        decline "a weight or the compact array is a deferred map the kernel reads privately through a read helper, not a stored array in scope at the action"
     else
     match Blade.OrbitFold.orbitActionAdmissible ctx.DeferredComputations binding.Id p with
     | Error why -> decline why
@@ -8699,10 +9043,22 @@ and private tryReduceJoinEncoding (ctx: CodeGenContext) (binding: IRBinding) (bu
 // threads is then the logical walk's own rows.
 and private planReduceOrbitFold (ctx: CodeGenContext) (name: string) (resolveDeferred: IRExpr -> IRExpr) (compExpr: IRExpr) (kernelExpr: IRExpr) (seedExpr: IRExpr) : (Blade.OrbitFold.OrbitPlan * string) option * string option =
     let sourceName id = Map.tryFind id ctx.VarNames |> Option.defaultValue (localVarName id)
-    match Blade.OrbitFold.recognise resolveDeferred resolveCallable sourceName compExpr kernelExpr seedExpr with
+    // a walk whose reads are read-helper calls is recognised through them and
+    // declined (resolveThroughReadHelpers), never taken
+    let throughHelper = ref false
+    let recognised =
+        match Blade.OrbitFold.recognise resolveDeferred resolveCallable sourceName compExpr kernelExpr seedExpr with
+        | Blade.OrbitFold.NotOrbit when not (readHelperMaps ()).IsEmpty ->
+            Blade.OrbitFold.recognise resolveDeferred (resolveThroughReadHelpers throughHelper) sourceName compExpr kernelExpr seedExpr
+        | r -> r
+    match recognised with
     | Blade.OrbitFold.Orbit p ->
         if ctx.DeferredComputations.ContainsKey p.SourceId then
             let why = "the compact array is a deferred computation (no pool to walk)"
+            Blade.OrbitFold.recordDeclined name why
+            None, Some why
+        elif throughHelper.Value then
+            let why = "the walk reads a deferred map privately through a read helper (no stored pool or array in scope)"
             Blade.OrbitFold.recordDeclined name why
             None, Some why
         else
@@ -8730,7 +9086,13 @@ and private planReduceOrbitScatter (ctx: CodeGenContext) (name: string) (resolve
     | None -> None
     | Some _ ->
         let sourceName id = Map.tryFind id ctx.VarNames |> Option.defaultValue (localVarName id)
-        match Blade.OrbitFold.recogniseStrict resolveDeferred resolveCallable sourceName compExpr kernelExpr seedExpr with
+        let throughHelper = ref false
+        let recognised =
+            match Blade.OrbitFold.recogniseStrict resolveDeferred resolveCallable sourceName compExpr kernelExpr seedExpr with
+            | Blade.OrbitFold.StrictNotWalk when not (readHelperMaps ()).IsEmpty ->
+                Blade.OrbitFold.recogniseStrict resolveDeferred (resolveThroughReadHelpers throughHelper) sourceName compExpr kernelExpr seedExpr
+            | r -> r
+        match recognised with
         | Blade.OrbitFold.StrictNotWalk -> None
         | Blade.OrbitFold.StrictDeclined why ->
             Blade.OrbitFold.recordScatterDeclined name why
@@ -8749,6 +9111,9 @@ and private planReduceOrbitScatter (ctx: CodeGenContext) (name: string) (resolve
                 Blade.OrbitFold.recordScatterDeclined name
                     "a free scalar of the cell function, a fold kernel or a seed is not a materialized binding in scope at the fold (capture dominance)"
                 None
+            elif throughHelper.Value then
+                Blade.OrbitFold.recordScatterDeclined name "the walk reads a deferred map privately through a read helper (no stored pool or array in scope)"
+                None
             else Some (sp, ctx.VarNames[src])
 
 // THE ROW ORBIT ACTION's walk form (round 3, D-P2): a walk that FOLDS
@@ -8758,7 +9123,12 @@ and private recordReduceActionWalk (ctx: CodeGenContext) (name: string) (resolve
     (match scatterPlan, orbitWhy with
      | None, Some _ ->
          let sourceName id = Map.tryFind id ctx.VarNames |> Option.defaultValue (localVarName id)
-         match Blade.OrbitFold.recogniseActionWalk resolveDeferred resolveCallable sourceName compExpr kernelExpr seedExpr with
+         let recognised =
+             match Blade.OrbitFold.recogniseActionWalk resolveDeferred resolveCallable sourceName compExpr kernelExpr seedExpr with
+             | None when not (readHelperMaps ()).IsEmpty ->
+                 Blade.OrbitFold.recogniseActionWalk resolveDeferred (resolveThroughReadHelpers (ref false)) sourceName compExpr kernelExpr seedExpr
+             | r -> r
+         match recognised with
          | Some why -> Blade.OrbitFold.recordActionDeclined name why
          | None -> ()
      | _ -> ())
@@ -8946,7 +9316,17 @@ and private genReduceComputeSingleLeaf (ctx: CodeGenContext) (binding: IRBinding
     // a fold keeps the serial chain: every reordered form below
     // reads `licensedFold`, never `foldReorderLicensed` alone.
     let mapBodyWrites = exprMayWriteIn ctx.DeferredComputations cg0.KernelExpr
-    let licensedFold = foldReorderLicensed callable && not mapBodyWrites
+    let licensedByClause = foldReorderLicensed callable && not mapBodyWrites
+    // DECISION 6 (lead ruling L3; S4's G51 (b)): the reassociated forms below
+    // -- Path B's chunks, the threaded and one-level lane arms -- apply the
+    // fold kernel to operand pairs the serial chain never forms, so they also
+    // need the kernel proved unable to fail (`foldReassocRefusal`); a
+    // licence reorders VALUES, not failures. Read only in a build that
+    // reorders: the repro build's chunk plan and row slots are unchanged.
+    let foldFailRefusal =
+        if not (fpReassocEnabled ()) || not licensedByClause then None
+        else foldReassocRefusal ctx.DeferredComputations callable
+    let licensedFold = licensedByClause && foldFailRefusal.IsNone
     // G51 (Codex diff review of W1-A2, finding 1): a team over
     // ROW-VIEW folds in the LICENSED build moves every row's fold
     // onto a worker and the outer kernel's applications into
@@ -8977,10 +9357,10 @@ and private genReduceComputeSingleLeaf (ctx: CodeGenContext) (binding: IRBinding
         rowViewOuterRefusal |> Option.map (fun why ->
             $"the outer fold kernel is outside the closed totality whitelist ({why}): a team over row-view folds -- the licensed helper arm or a Path B chunk -- would change which failure arrives first (G51)")
     (match rowViewOuterRefusal with
-     | Some why when licensedFold ->
+     | Some why when licensedByClause ->
          recordCodegenDecision "fold-form" name
              (Blade.Effects.Declined $"row-view helper arm: the outer fold kernel is outside the closed totality whitelist ({why})")
-             [ "fold form: no team (the licensed row-view helper arm and the general Path B chunk form both declined; the serial licensed form runs)"
+             [ "fold form: no team (the licensed row-view helper arm and the general Path B chunk form both declined; the serial chain runs: a kernel that may fail takes no reassociated form, decision 6)"
                "reduce over a deferred computation (G51 licensed row-view arm: the outer kernel's totality audit)" ]
      | _ -> ())
     let chunkable =
@@ -9046,7 +9426,12 @@ and private genReduceComputeSingleLeaf (ctx: CodeGenContext) (binding: IRBinding
     let cg =
         if chunkable then
             { cg0 with FoldChunk = Some { ElemCpp = elemStr; Tag = sanitizeCppName name; ChunkForm = chunkForm } }
-        else cg0
+        else
+        // A map `omp(...)` the fold would have spent on a Path B team: the
+        // nest's census marker names the decision-6 reason, not the generic one.
+        match foldFailRefusal with
+        | Some why when cg0.FoldOmpDecline.IsNone -> { cg0 with FoldOmpDecline = Some (foldReassocOmpReason why) }
+        | _ -> cg0
     // L1 LinAlg dispatch. `reduce(<unforced zip under *>, (+))`
     // over two rank-1 f64 pools IS a dot product; the pattern owns
     // the recognition, this site only spells the call. With the
@@ -9087,7 +9472,7 @@ and private genReduceComputeSingleLeaf (ctx: CodeGenContext) (binding: IRBinding
         | head :: _ -> (domainPlanOfLevel head).IsSome
         | [] -> false
     let foldNestLines () =
-        genReduceFoldNestLines ctx ind name elemStr seedStr callable cg wrapperLines mapBodyWrites orbitWhy scatterPlan rowViewLines rowViewOuterCensus isDomainFold laneLines
+        genReduceFoldNestLines ctx ind name elemStr seedStr callable cg wrapperLines mapBodyWrites foldFailRefusal orbitWhy scatterPlan rowViewLines rowViewOuterCensus isDomainFold laneLines
     match scatterTaken with
     | Some (sp, gName) ->
         genReduceScatterTaken ctx ind name ctx' callable mapLicensesOuter rowSlotWhy rowSlotsYielded orbitWhy sp gName
@@ -9760,9 +10145,13 @@ and private genReduceLanesSimd (ind: string) (name: string) (chunkNote: string l
           $"{ind}{{"
           $"{ind}    const size_t __rhi = {boundStr};" ]
         @ (aliasDecls |> List.map (fun s -> ind + "    " + s))
-        @ (fpReassocSimdStmts opStr name lvl.IndexName "0" "__rhi"
-               peels (fun _ -> bodyExpr)
-           |> List.map (fun s -> ind + "    " + s))
+        // the private memo's slot reads: the loop versioned on the slot flags
+        // (CodeGenState.memoVersionedLoop), else as written
+        @ (memoVersionedLoop (ind + "    ") "__rhi" bodyExpr (fun lo hi body -> fpReassocSimdStmts opStr name lvl.IndexName lo hi peels (fun _ -> body))
+           |> Option.defaultWith (fun () ->
+               fpReassocSimdStmts opStr name lvl.IndexName "0" "__rhi"
+                   peels (fun _ -> bodyExpr)
+               |> List.map (fun s -> ind + "    " + s)))
         @ [ $"{ind}}}" ])
 
 /// The K-lane form of genReduceLanesOneLevel, its last.
@@ -9809,7 +10198,7 @@ and private genReduceLanesKLane (ind: string) (name: string) (wname: string) (el
 
 /// The fold nest of genReduceComputeSingleLeaf (its foldNestLines): the lane form when one applies, else the
 /// ordinary nest with its census lines.
-and private genReduceFoldNestLines (ctx: CodeGenContext) (ind: string) (name: string) (elemStr: string) (seedStr: string) (callable: IRCallable) (cg: LoopNestCodeGen) (wrapperLines: string list) (mapBodyWrites: bool) (orbitWhy: string option) (scatterPlan: (Blade.OrbitFold.StrictPlan * string) option) (rowViewLines: string list option) (rowViewOuterCensus: string option) (isDomainFold: bool) (laneLines: unit -> string list option) : string list =
+and private genReduceFoldNestLines (ctx: CodeGenContext) (ind: string) (name: string) (elemStr: string) (seedStr: string) (callable: IRCallable) (cg: LoopNestCodeGen) (wrapperLines: string list) (mapBodyWrites: bool) (foldFailRefusal: string option) (orbitWhy: string option) (scatterPlan: (Blade.OrbitFold.StrictPlan * string) option) (rowViewLines: string list option) (rowViewOuterCensus: string option) (isDomainFold: bool) (laneLines: unit -> string list option) : string list =
     // A `where omp` fold kernel over a closed-form domain whose
     // threaded form (genDomainFoldCpp, G31, in the lane arm above)
     // declined: the thread half of the licence is dropped -- never
@@ -9841,6 +10230,7 @@ and private genReduceFoldNestLines (ctx: CodeGenContext) (ind: string) (name: st
                | _ -> None
            let form =
                if mapBodyWrites then "serial (the map kernel writes a captured binding: its evaluations are ordered side effects; no lane, simd or thread form)" elif not (foldReorderLicensed callable) then unlicensedFoldForm callable
+               elif foldFailRefusal.IsSome then foldReassocSerialForm foldFailRefusal.Value
                elif rowSlotsForm.IsSome then rowSlotsForm.Value
                elif not (fpReassocEnabled ()) then "serial (repro)"
                elif cg.FoldChunk.IsSome && ompThreadEmissionEnabled () then
@@ -9888,6 +10278,7 @@ and private genReduceFoldNestLines (ctx: CodeGenContext) (ind: string) (name: st
                        elif mapBodyWrites then
                            "the map kernel writes a captured binding; a fold licence does not make the map's body race-safe (Path B would run it on a team)"
                        elif rowViewOuterCensus.IsSome then rowViewOuterCensus.Value
+                       elif foldFailRefusal.IsSome then foldReassocOmpReason foldFailRefusal.Value
                        else "the fold's outermost level is not a plain rectangular sweep, so it cannot be chunked per thread (Path B)"
                    // BLOCK form: a kernel-body fold's lines are
                    // space-joined into a one-line IIFE.
@@ -10169,6 +10560,29 @@ and genReduceJoinCore (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
             elif di.Arrays |> List.exists (fun a -> (deferredOperand a).IsSome) then
                 Some ($"shared deferred operand '{who}' reads another deferred computation; only one level of sharing is supported")
             else None)
+    // A shared map OVER another deferred map (loops/773, 847: before decision 6 a kernel's
+    // capture prelude had forced the inner one under its own name, L18): the inner map is
+    // an OPERAND of the shared one, read whole when the join evaluates it, so it is
+    // evaluated PRIVATELY here -- into a temporary the shared map's operand slot then names
+    // (`inner |> compute`; the inner map stays deferred and does not print) -- and the one
+    // level of sharing holds. It used to end in BL7004.
+    let innerShared =
+        sharedIds |> List.collect (fun (_, di) -> di.Arrays |> List.choose deferredOperand |> List.map fst) |> List.distinct
+    if not innerShared.IsEmpty then
+        let (tmpCode, ctxT, swap) =
+            innerShared |> List.fold (fun (code, c: CodeGenContext, sw: Map<IRId, IRExpr>) iid ->
+                let ty = inferExprType (IRVar (iid, inferExprType c.DeferredComputations[iid]))
+                let tmp : IRBinding =
+                    { Id = builder.FreshId(); Name = $"{name}__jin{iid}"; Type = ty; Value = IRCompute (IRVar (iid, ty)); IsConst = true; IsMutable = false }
+                let (lines, c') = genBinding c tmp builder
+                (code @ lines, c', Map.add iid (IRVar (tmp.Id, ty)) sw)) ([], ctx, Map.empty)
+        let swapArr (a: IRExpr) = match a with IRVar (aid, _) when swap.ContainsKey aid -> swap[aid] | a -> a
+        let ctxS =
+            sharedIds |> List.fold (fun (c: CodeGenContext) (sid, di) ->
+                { c with DeferredComputations = Map.add sid (IRApplyCombinator { di with Arrays = List.map swapArr di.Arrays }) c.DeferredComputations }) ctxT
+        let (code, ctxR) = genReduceJoinCore ctxS binding builder compExpr kernelExprs seedExprs
+        (tmpCode @ code, ctxR)
+    else
     match badShare with
     | Some reason ->
         (codegenError ctx ind ($"reduction join: {reason} -- force it with |> compute and join over the array"), ctx')
@@ -10676,7 +11090,16 @@ and genChoiceBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IRBui
     let name = bindingCppName binding
     // Only defer when children are computation-level (not scalar)
     let isCompExpr e = match e with IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ | IRChoice _ | IRFallback _ | IRComposeObj _ | IRComposeMeth _ | IRBind _ | IRGuard _ | IRSequence _ -> true | IRVar _ -> true | _ -> false
-    if isCompExpr left || isCompExpr right then
+    // A SCALAR choice has a value, not a deferred computation: a scalar name
+    // operand (`k <|> z(0)`) took the deferred arm, which declares nothing, and
+    // the program's next read of `r` was a C++ error (BL9002). It takes the
+    // statement form genComputeBinding gives a function body's choice (each
+    // operand a binding of its own -- a fold, a block, a read of a map -- the
+    // right one only when the left one is zero).
+    let scalarValued = match stripUnits binding.Type with IRTScalar _ -> true | _ -> false
+    if (isCompExpr left || isCompExpr right) && scalarValued then
+        genComputeChoiceBinding ctx binding _builder ind name binding.Value [] left right
+    elif isCompExpr left || isCompExpr right then
         let ctx' = addVarName binding.Id name ctx
         let ctx' = { ctx' with DeferredComputations = Map.add binding.Id binding.Value ctx'.DeferredComputations }
         ([$"{ind}// {name} = <deferred choice>"], ctx')
@@ -10889,6 +11312,44 @@ and genSequenceBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IRB
 
 
 
+/// THE BLOCK-LOCAL ALIASES OF A DEFERRED MAP ON A LOOP STEP'S SPINE (gap G60
+/// (a), decision 6). `let b = g` inside a loop step (a `let rec` step's block)
+/// is a forcing use of g (formalism 10.2) that the positional-read collector
+/// does not note (a bare name in a let RHS), and the step's expression renders
+/// `auto b = g;` by name: g was undeclared (BL9002). The step runs at least once
+/// when the loop's bounds are static with hi > lo and no `while` guard
+/// (IRBreakIf) can stop it, so an alias on the step's SPINE -- outside an `if`
+/// / `match` arm, a guard's body, a choice's or a short circuit's right operand,
+/// a nested loop or a kernel -- is evaluated on every completing run: forcing g
+/// at the loop's statement, ahead of the loop, prints the same set and moves
+/// its failure only within that statement (decision 6, R2). Anything else
+/// answers [] and keeps today's emission.
+and loopStepSpineAliases (ctx: CodeGenContext) (lo: IRExpr) (hi: IRExpr) (body: IRExpr) : IRId list =
+    let runsOnce =
+        match tryEvalIntIR lo, tryEvalIntIR hi with
+        | Some l, Some h -> h > l
+        | _ -> false
+    if not runsOnce || existsIRExpr (function IRBreakIf _ -> true | _ -> false) body then [] else
+    let found = System.Collections.Generic.List<IRId>()
+    // WALKER: whitelist -- the unconditional positions of a loop step; default () = "no alias here", safe because an unlisted node then keeps today's emission (the alias is not forced ahead of the loop)
+    let rec walk (e: IRExpr) =
+        match e with
+        | IRLet (_, IRVar (id, _), b) when Map.containsKey id ctx.DeferredComputations ->
+            (if not (found.Contains id) then found.Add id)
+            walk b
+        | IRLet (_, v, b) -> walk v; walk b
+        | IRSequence es -> List.iter walk es
+        | IRAssign (t, v) -> walk t; walk v
+        | IRBinOp (_, (IRAnd | IROr), l, _, _) -> walk l
+        | IRBinOp (_, _, l, r, _) -> walk l; walk r
+        | IRUnaryOp (_, x) -> walk x
+        | IRIndex (a, idxs, _) -> walk a; List.iter walk idxs
+        | IRIf (c, _, _) | IRGuard (c, _) | IRChoice (c, _) | IRFallback (c, _) -> walk c
+        | IRMatch (s, _) -> walk s
+        | _ -> ()
+    walk body
+    List.ofSeq found
+
 and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (vid: IRId) (lo: IRExpr) (hi: IRExpr) (body: IRExpr) : string list * CodeGenContext =
     let ind = indentStr ctx
     let name = bindingCppName binding
@@ -10897,6 +11358,8 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
     // for-range is nested inside a block, genLetChainBinding already forced it
     // (dropped from DeferredComputations) and the collector finds nothing.
     let (forceCode, ctx) = forceDeferredPositionalReads ctx builder ($"{name}__def") body
+    let (aliasForce, ctx) = forceDeferredBindingIds ctx builder ($"{name}__def") (loopStepSpineAliases ctx lo hi body)
+    let forceCode = forceCode @ aliasForce
     // Imperative for-range loop. E-G5 (Blade.Optimize.RecStepTable): the
     // CELL loop of a threaded step runs the worker's chunk, whose bounds the
     // time loop's region handed over through the entry.
@@ -11455,10 +11918,23 @@ and genReplayRowStmt (ctx: CodeGenContext) (row: IRExpr) : string list =
 
 and genLetChainBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) : string list * CodeGenContext =
     let name = bindingCppName binding
-    // Force any deferred producer this block reads positionally (`A(i)` over a
-    // still-deferred computed array) at the block's OUTER indent, before any
-    // block statement is emitted -- materializing inside the block/loop body
-    // would re-run the producer per iteration or dangle its loop var.
+    // Force each deferred producer this block reads positionally (`A(i)` over
+    // a still-deferred computed array) at the block's OUTER indent -- the
+    // chain's own indent, never inside a let's loop body, where materializing
+    // would re-run the producer per iteration or dangle its loop var -- and
+    // just before THE LET THAT FIRST READS IT (the tail: just before the
+    // final binding). The lets of a block are statements (formalism 2.4,
+    // decision 6, R1 (d)): a later let's producer forced ahead of the whole
+    // chain failed before an earlier let did (gap G60 / G77, the block
+    // hoist). The SET forced is the chain's positional reads as the whole
+    // chain names them (chainReads, the ctx at the chain's start), so a
+    // block-local deferred binding keeps its own let's forcing and every map
+    // the chain reads is still materialized -- and printed -- on a run that
+    // completes; only its place moves. A let that is a bare ALIAS of such a
+    // map (`let b = g`) is a forcing use of it (formalism 10.2) and forces it
+    // there, as the whole-chain force did before the alias was emitted.
+    // Writes cannot tell the places apart: a write to storage a still-used
+    // map reads is refused at lowering (the borrow rule, BL4005).
     //
     // A chain whose VALUE is a TUPLE leaves that tuple's own reads to the
     // final binding (round-3 W1-3): the tuple's members are evaluated left to
@@ -11468,24 +11944,57 @@ and genLetChainBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
     // chain's lets and of the tuple's earlier members. The final binding is
     // emitted at this chain's indent, so the outer-indent rule still holds.
     let (lets, finalExpr) = unrollLetChain binding.Value
-    let (forceCode, ctx) =
-        match finalExpr with
-        | IRTuple _ ->
-            lets |> List.fold (fun (accCode, accCtx) (_, value) ->
-                let (code, ctx') = forceDeferredPositionalReads accCtx builder ($"{name}__def") value
-                (accCode @ code, ctx')) ([], ctx)
-        | _ -> forceDeferredPositionalReads ctx builder ($"{name}__def") binding.Value
+    let tupleTail = match finalExpr with IRTuple _ -> true | _ -> false
+    let chainReads =
+        if tupleTail then lets |> List.collect (snd >> collectDeferredPositionalReads ctx) |> Set.ofList
+        else collectDeferredPositionalReads ctx binding.Value |> Set.ofList
+    // A let that FOLDS or COPIES such a map whole BY NAME on its spine
+    // (`reduce(g, (+))` whose producer the type checker did not splice, `g
+    // |> compute`) evaluates every cell of it there on every completing run,
+    // so the map is forced at that let too: the fold then reads the stored
+    // array instead of running the producer a second time beside the later
+    // positional read. (A fold whose producer was spliced names no g: it
+    // runs the producer itself, as it did before the per-let forcing.)
+    let wholeUsesOf (value: IRExpr) : IRId list =
+        let found = System.Collections.Generic.List<IRId>()
+        let note (id: IRId) = if chainReads.Contains id && not (found.Contains id) then found.Add id
+        value |> visitStatementSpine (fun e ->
+            match e with
+            | IRReduce (IRVar (id, _), _, _) | IRCompute (IRVar (id, _)) -> note id
+            | _ -> ()) ignore
+        List.ofSeq found
+    // A let whose VALUE is itself a let chain -- a block nested as the value
+    // (`let a = { let p = ..; let q = g(0); p + q }`), or an operand block the
+    // lift moved into the value's own chain -- is emitted by this function
+    // again (genBinding's IRLet arm), whose per-let forcing places each read
+    // before the nested let that reads it, at any depth. Forcing its reads
+    // here, at the outer let's start, would run a later nested let's map
+    // ahead of an earlier nested let (the reviewer's c01: BL8013 where the
+    // interpreter fails BL8006 at the first nested let). A chain the
+    // lowering builds for one user statement (a checked cast, a let-rec
+    // elaboration) is a let chain too: its per-let forces then sit inside
+    // that one statement, which decision 6 leaves free (R2).
+    let forceBefore (accCtx: CodeGenContext) (value: IRExpr) : string list * CodeGenContext =
+        if chainReads.IsEmpty then ([], accCtx) else
+        match value with
+        | IRLet _ -> ([], accCtx)
+        | _ ->
+        let alias = match value with IRVar (id, _) when chainReads.Contains id -> [ id ] | _ -> []
+        let ids = alias @ wholeUsesOf value @ (collectDeferredPositionalReads accCtx value |> List.filter chainReads.Contains)
+        forceDeferredBindingIds accCtx builder ($"{name}__def") ids
     // Block expression: unroll the IRLet chain into sequential bindings
     let (allCode, foldCtx) =
         lets |> List.fold (fun (accCode, accCtx) (id, value) ->
+            let (forceCode, accCtx) = forceBefore accCtx value
             let tempName = (localVarName id)
             let tempBinding = {
                 Id = id; Name = tempName; Type = inferExprType value
                 Value = value; IsConst = true; IsMutable = false
             }
             let (code, ctx') = genBinding accCtx tempBinding builder
-            (accCode @ code, ctx')
+            (accCode @ forceCode @ code, ctx')
         ) ([], ctx)
+    let (tailForce, foldCtx) = if tupleTail then ([], foldCtx) else forceBefore foldCtx finalExpr
     // Generate the final named binding.
     //
     // Double-materialize elision: a chain whose VALUE is a bare reference to
@@ -11533,6 +12042,6 @@ and genLetChainBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
         if aliasableStagingRef
         then { finalCtx with MutableArrayLets = foldCtx.MutableArrayLets }
         else finalCtx
-    (forceCode @ allCode @ finalCode, finalCtx)
+    (allCode @ tailForce @ finalCode, finalCtx)
 
 

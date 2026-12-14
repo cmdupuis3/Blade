@@ -125,8 +125,60 @@ let private rewriteWith (dv: DeferredView) (isMember: IRId -> bool) (value: IREx
     let value' = rewriteTopDown f value
     if changed then value' else value
 
+/// A BLOCK-LOCAL wholly-deferred tuple (`{ let tp = (bad, bad2); .. tp[0](0) .. }`
+/// in a function body, a lambda, a kernel, a top-level block, or a block inside
+/// one): a tuple whose every member NAMES a module's uncomputed array binder (or
+/// a named deferred tuple) stays deferred (formalism 10.2, G58), so a
+/// projection `tp[k]` in the let's own scope IS member k -- a subscript forces
+/// it there, under its own name, and the member never projected is never
+/// evaluated. A let whose whole value is such a projection (a destructured
+/// member, `let (p, q) = tp`) is left as written (every lane's projection arm
+/// binds it as a deferred record), and each read of the name in its scope is
+/// the member itself (not when the name is assigned). The members are
+/// written in the same body, so a capturing callable already captures them;
+/// a projection in a NESTED callable (which captures tp itself) is left as
+/// written. Decision-6 round, reviewer finding F2: the C++ lane read the
+/// tuple's undeclared name (BL9002) where the LLVM lane and the interpreter ran.
+let private rewriteLocalTuples (isMemberName: IRExpr -> bool) (value: IRExpr) : IRExpr =
+    let mutable changed = false
+    let assignedIn (id: IRId) (body: IRExpr) =
+        existsIRExpr (fun x ->
+            match x with
+            | IRAssign (target, _) -> (collectVarRefsIR target).Contains id
+            | _ -> false) body
+    let rec go (scope: Map<IRId, IRExpr list>) (aliases: Map<IRId, IRExpr>) (e: IRExpr) : IRExpr =
+        rewriteTopDown (fun x ->
+            match x with
+            | IRLet (tid, (IRTuple elems as tv), body) when not elems.IsEmpty && List.forall isMemberName elems ->
+                ValueSome (IRLet (tid, tv, go (Map.add tid elems scope) aliases body))
+            // a let whose WHOLE value is the projection (a destructured member,
+            // `let (p, q) = tp`) stays as written -- every lane's projection arm
+            // binds it as a deferred record, evaluating nothing -- and each READ
+            // of the name in its scope is the member itself, so a use of p is a
+            // use of the module map it names (placed or refused like one, never
+            // forced where no use runs); not when the name is assigned
+            | IRLet (id, (IRTupleProj (IRVar (tid, _), k, false) as v), body) when scope.ContainsKey tid ->
+                let ms = scope[tid]
+                let aliases' =
+                    if k >= 0 && k < ms.Length && not (assignedIn id body) then Map.add id ms[k] aliases
+                    else aliases
+                ValueSome (IRLet (id, v, go scope aliases' body))
+            | IRVar (aid, _) when aliases.ContainsKey aid ->
+                changed <- true
+                ValueSome aliases[aid]
+            | IRTupleProj (IRVar (tid, _), k, false) ->
+                (match Map.tryFind tid scope with
+                 | Some ms when k >= 0 && k < ms.Length ->
+                     changed <- true
+                     ValueSome ms[k]
+                 | _ -> ValueNone)
+            | _ -> ValueNone) e
+    let value' = go Map.empty Map.empty value
+    if changed then value' else value
+
 /// One module: its top-level deferred table, then the rewrite of its binding
-/// values and capture-free callable bodies.
+/// values and capture-free callable bodies (and, in every body, the
+/// projections of a block-local wholly-deferred tuple).
 let substituteModule (m: IRModule) : IRModule =
     let deferredIds = computeDeferredIds m.Bindings
     let valueOf = m.Bindings |> List.map (fun b -> (b.Id, b.Value)) |> Map.ofList
@@ -134,7 +186,16 @@ let substituteModule (m: IRModule) : IRModule =
     let hasTuple =
         m.Bindings |> List.exists (fun b ->
             deferredIds.Contains b.Id && (match b.Value with IRTuple _ -> true | _ -> false))
-    if not hasTuple then m else
+    let localTupleLet (e: IRExpr) =
+        existsIRExpr (fun x ->
+            match x with
+            | IRLet (_, IRTuple (IRVar (src, _) :: _), _) -> deferredIds.Contains src
+            | _ -> false) e
+    let hasLocalTuple =
+        not deferredIds.IsEmpty
+        && (m.Bindings |> List.exists (fun b -> localTupleLet b.Value)
+            || m.Functions |> List.exists (fun f -> localTupleLet f.Body))
+    if not hasTuple && not hasLocalTuple then m else
     let dv : DeferredView =
         { IsDeferred = deferredIds.Contains
           ValueOf = (fun id -> Map.tryFind id valueOf)
@@ -146,6 +207,11 @@ let substituteModule (m: IRModule) : IRModule =
             | Some ty -> (match stripUnits ty with ArrayElem _ -> true | _ -> false)
             | None -> false)
         && (deferredTupleMembersOf dv (IRVar (src, IRTUnit))).IsNone
+    let isMemberName (e: IRExpr) =
+        match e with
+        | IRVar (src, _) -> isMember src || (deferredTupleMembersOf dv e).IsSome
+        | _ -> false
+    let local (e: IRExpr) = if hasLocalTuple then rewriteLocalTuples isMemberName e else e
     let bindings =
         m.Bindings |> List.map (fun b ->
             match b.Value with
@@ -153,14 +219,13 @@ let substituteModule (m: IRModule) : IRModule =
                 let v' = canonicalProjection dv b.Value
                 if obj.ReferenceEquals (v', b.Value) then b else { b with Value = v' }
             | v ->
-                let v' = rewriteWith dv isMember v
+                let v' = rewriteWith dv isMember (local v)
                 if obj.ReferenceEquals (v', v) then b else { b with Value = v' })
     let functions =
         m.Functions |> List.map (fun f ->
-            if not f.Captures.IsEmpty then f
-            else
-                let body' = rewriteWith dv isMember f.Body
-                if obj.ReferenceEquals (body', f.Body) then f else { f with Body = body' })
+            let body0 = local f.Body
+            let body' = if not f.Captures.IsEmpty then body0 else rewriteWith dv isMember body0
+            if obj.ReferenceEquals (body', f.Body) then f else { f with Body = body' })
     { m with Bindings = bindings; Functions = functions }
 
 /// The whole program, module by module (a tuple is judged by its own module's

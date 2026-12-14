@@ -1,0 +1,21 @@
+// TEST: private-memo 130 recursive function naming the map whole inside a recurrence step
+// Decision-6 round, the review's cost defect (lead fix on the merge): `h` is recursive AND called inside a let-rec
+// step, and it names the deferred map `g` whole. The repeat analysis recorded it as "called inside a loop" (the first
+// reason marked), the plain-lambda rule read only that text, and `h` was bound `auto h = [&] ... h(n - 1)`: g++
+// refused the program (BL9002, "use of 'h' before deduction of 'auto'"). A recursive callable keeps the type-erased
+// binding whatever else is true of it. Same values with BLADE_PRIVATE_MEMO=0, in the LLVM lane and the interpreter.
+type I = Idx<5>
+type S = Idx<4>
+let xs: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]
+let g = method_for(xs) <@> lambda(v) -> v * 2.0
+function tot(a: Array<Float64 like I>) -> Float64 = reduce(a, (+))
+function h(n: Int64) -> Float64 = if n <= 0 then 0.0 else tot(g) + h(n - 1)
+let rec x: Array<Float64 like S> =
+    match x with
+    | zero -> zero
+    | zero :: s -> zero :: 1.0
+    | prefix :: n -> prefix :: prefix(n - 1) + h(2)
+let t = reduce(x, (+))
+// EXPECT: xs = [1.0, 2.0, 3.0, 4.0, 5.0]
+// EXPECT: x = [1.0, 61.0, 121.0, 181.0]
+// EXPECT: t = 364.0

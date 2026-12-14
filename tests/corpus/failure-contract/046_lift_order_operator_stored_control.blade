@@ -1,0 +1,14 @@
+// TEST: lift_order_operator_stored_control
+// Survey entry S1-W2 (decision-6 round, lane i), RULING R1 (e): operands are evaluated left to right and a
+// serial write is ordered against every read of its storage. The lift binds an operand with no expression
+// rendering to a `let` AHEAD of the expression; an earlier operand that may write is now bound before it.
+// Control (probe w56): the fold reads a STORED operand, nothing is lifted; right before and after.
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+let r = bump(cnt) * 100 + reduce(cnt, (+))
+// EXPECT: cnt = [1]
+// EXPECT: r = 101

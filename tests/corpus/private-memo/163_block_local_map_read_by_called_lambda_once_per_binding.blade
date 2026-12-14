@@ -1,0 +1,20 @@
+// TEST: private-memo 163 (LLVM emission): a block-local map read whole and per cell is evaluated once per binding
+// Decision-6 round, the sweep residue (lane v; tuples/034): h is a block-local map of a top-level block; a called lambda reads h(i, 3) per cell of a map
+// and the block also returns `h |> compute`. The LLVM lane evaluates h ONCE into its block-local slot (the
+// compute is a copy of it, the kernel's reads are loads); it used to evaluate all of h at every cell read.
+// Lanes: C++, LLVM and the interpreter agree.
+type V = Idx<7>
+type O = Idx<5>
+let r = {
+    let ids = range<V>
+    let x = method_for(ids, range<O>) <@> lambda(i, k) -> Float64(i + k) |> compute
+    let c = 1.0 + Float64(ids) |> compute
+    let h = method_for(ids, ids) <@> lambda(i, j) -> reduce(method_for(range<O>) <@> lambda(k) -> x(i, k) * x(j, k), (+), 0.0) * c(i)
+    let rd = lambda(i: Int64, j: Int64) -> h((i : V), (j : V)) + 1.0
+    let y = method_for(ids) <@> lambda(i) -> rd(Int64(i), 3) |> compute
+    (h |> compute, y)
+}
+let r0 = r[0]
+let r1 = r[1]
+// EXPECT: r0 = [[30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0], [80.0, 110.0, 140.0, 170.0, 200.0, 230.0, 260.0], [150.0, 210.0, 270.0, 330.0, 390.0, 450.0, 510.0], [240.0, 340.0, 440.0, 540.0, 640.0, 740.0, 840.0], [350.0, 500.0, 650.0, 800.0, 950.0, 1100.0, 1250.0], [480.0, 690.0, 900.0, 1110.0, 1320.0, 1530.0, 1740.0], [630.0, 910.0, 1190.0, 1470.0, 1750.0, 2030.0, 2310.0]]
+// EXPECT: r1 = [61.0, 171.0, 331.0, 541.0, 801.0, 1111.0, 1471.0]

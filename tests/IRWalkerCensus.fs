@@ -71,7 +71,6 @@ let private knownFindingsK10b : (string * string * string) list =
       "src/EmitLlvm.fs", "setSpine/isWrapper", "K10b-F7"
       "src/EmitLlvm.fs", "callArgsNeedOrder/isWrapper", "K10b-F7"
       "src/EmitLlvm.fs", "bindNamed", "K10b-F8"
-      "src/EmitLlvm.fs", "emitArr/isDeferredFrom", "K10b-F9"
       "src/EmitLlvm.fs", "forceCopyInputs", "K10b-F10"
       "src/EmitLlvm.fs", "forceCopyInputs/membersOf", "K10b-F10"
       "src/EmitLlvm.fs", "emitTupleParts/leavesOf", "K10b-F10"

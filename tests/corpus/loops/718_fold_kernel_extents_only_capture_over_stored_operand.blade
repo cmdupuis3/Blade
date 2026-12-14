@@ -1,0 +1,13 @@
+// TEST: a fold kernel capture read only through extents over a stored operand is not evaluated
+// Gap G214 / G218 (round 4 wave 8, Codex diff review round 1): the fold over
+// the STORED x has a kernel that reads the deferred d only through extents.
+// It was an (aborts) test while the capture was a forcing use before the
+// traversal (the C++ lane once forwarded an undeclared d, BL9002). Under the
+// owner's L18 a fold kernel reads a deferred value privately where it
+// executes the read; extents(d) reads no cell, so d (a division by zero at
+// cell 1) is never evaluated and nothing fails (RULING R3): s = 13.
+let x: Array<Int64 like Idx<3>> = [1, 0, 3]
+let d = method_for(x) <@> lambda(v) -> 10 / v
+let s = reduce(x, lambda(a, b) -> a + b + extents(d), 0)
+// EXPECT: x = [1, 0, 3]
+// EXPECT: s = 13

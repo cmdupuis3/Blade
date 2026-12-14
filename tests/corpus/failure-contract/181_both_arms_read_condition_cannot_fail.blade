@@ -1,0 +1,26 @@
+// TEST: Both Arms Read Condition Cannot Fail
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 (the admission U(S)); RULING
+// R1 (a) (equal print set on a completing run) and R2 (which failure of a
+// statement is reported is not contract).
+// Both arms of an `if` read g and the condition CANNOT FAIL (a stored Bool:
+// IRTotality clears it), so every completing run forces g (S2's b05); the
+// same through a `match` whose scrutinee cannot fail and whose every case
+// reads g. The boundary twins, a condition or scrutinee that MAY fail, are
+// 184 and 185 (refused).
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 10 / (v + 1)
+let c = z(0) > 0
+let k: Int64 = 0
+let r = if c then g(0) else g(0) + 1
+let m = match k with
+    | 0 -> g(0) * 2
+    | _ -> g(0)
+// EXPECT: z = [0]
+// EXPECT: g = [10]
+// EXPECT: c = false
+// EXPECT: k = 0
+// EXPECT: r = 11
+// EXPECT: m = 20

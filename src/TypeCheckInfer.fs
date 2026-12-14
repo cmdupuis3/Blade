@@ -2266,9 +2266,13 @@ and inferReductionJoin (env: TypeEnv) (legs: Expr list) (_site: Expr) : TypeResu
     // table it already keeps (codegen's `DeferredComputations`, the
     // interpreter's `VDeferred`, the device and LLVM producers), and lowering
     // counts the leaf as a join reference so S2 leaves the binding deferred
-    // (`joinDeferrableIdsMany`). A CAPTURED binding keeps the copy: codegen
-    // materializes a deferred capture at the boundary that forwards it, so
-    // the name would no longer resolve to an unforced apply in the body.
+    // (`joinDeferrableIdsMany`). A binding a lambda CAPTURES from an enclosing
+    // body or a top-level block keeps the copy: codegen materializes such a
+    // capture at the boundary that forwards it, so the name would no longer
+    // resolve to an unforced apply in the body. A captured MODULE-level map
+    // is no such capture (its entry is a marker, never forwarded: L18, L22):
+    // it keeps the NAME, as in its named-function twin, so the legs share one
+    // evaluation in both (TypeEnv.capturedMaterializedBinding).
     let tResolved = tLeaves0 |> List.map (resolveTypedExpr env)
     let tLeaves =
         if legs.Length < 2 then tResolved
@@ -2276,7 +2280,7 @@ and inferReductionJoin (env: TypeEnv) (legs: Expr list) (_site: Expr) : TypeResu
             List.map2 (fun (t0: TypedExpr) (r: TypedExpr) ->
                 match t0.Kind, r.Kind with
                 | TExprVar (name, _, _), TExprApply info
-                        when not info.IsComposeApply && not (capturedOuterBinding name env) -> t0
+                        when not info.IsComposeApply && not (capturedMaterializedBinding name env) -> t0
                 | _ -> r) tLeaves0 tResolved
     let leafShape (i: int) (t: TypedExpr) : Result<IRType * IRIndexType list, TypeError> =
         match t.Kind with

@@ -1,10 +1,14 @@
-// TEST: Sole Fold Read Producer Fails Before Kernel (aborts)
+// TEST: Sole Fold Read Producer Or Kernel Fails In The Statement (aborts)
 // ----------------------------------------------------------------------------
 // Gap G60 (b), producer versus consumer failure: c's only reader is a fold
-// inside a kernel whose OWN kernel `k` can fail (100 / (b - 10) divides by
-// zero on c's first cell). The fold forces c first, so c's cell 2 fails
-// (BL8013 at c's declaration) before k ever runs. Consuming c in place would
-// run k on cell 0 and fail there instead (at `k`).
+// inside a kernel whose OWN kernel k can fail (100 / (b - 10) divides by
+// zero on c's first cell), and c itself fails at its cell 2. Both failures
+// belong to the one statement out. This test once pinned c's failure (at
+// c's declaration), the fold forcing c first. Under the owner's L18 the kernel
+// reads c privately where it executes the read, and the compiled lanes now report
+// k's division; which of the statement's failures is reported is not
+// contract (RULING R2), so the test pins what both share: BL8013, an integer
+// division by zero, in the statement out.
 // ----------------------------------------------------------------------------
 type X = Idx<3>
 let A: Array<Int64 like X> = [1, 1, 0]
@@ -15,4 +19,3 @@ let ws: Array<Int64 like W> = [1, 2]
 let out = ws <@> lambda(w) -> w * reduce(c, k, 0) |> compute
 // ABORT: BL8013
 // ABORT: integer division by zero
-// ABORT: .blade:10

@@ -138,6 +138,65 @@ let storedArrayProof (modul: IRModule) : IRBinding -> Result<string * IRBinding 
         | _ -> Error $"`{b.Name}`'s value is not a form v1 proves stored (an array literal, `|> compute`, a compound, an eager set operation, a call's result or a provider read, through aliases)"
     storageOf Set.empty
 
+/// MAY THE CELLS OF A TOP-LEVEL BINDING BE READ FROM A STORE WHEN THEY ARE READ?
+/// The answer Lowering's "this deferred map cannot fail" reading needs
+/// (splitDeferredBodyReadsModule, binderTotal: decision 6, R3), for each
+/// non-deferred array a map reads -- an operand, a range bound, sparse keys or
+/// a compound mask, a kernel capture. Every array of the program is evaluated
+/// at its own statement and its cells exist there, so reading them later
+/// cannot fail -- except a STREAMED provider read (`|> z.stream`,
+/// `|> nc.stream`, a `Chunked<.., store>` axis over one: ProviderReadSpec.
+/// Streamed, the same fact behind CodeGenState.streamedValueSentinel and
+/// OptimizeAnalysis.streamedProviderIds), which is never materialized: the
+/// store is read while a map over it is traversed, and a missing chunk with a
+/// null fill or a missing value fails THERE. True when the binding is such a
+/// read, or when its value or its side-table operands (a compound, sparse or
+/// random fill) name, transitively through the module bindings they name in
+/// any module, a binding that is one -- an alias, an `if` or `match` arm, a
+/// tuple member, a struct field, a deferred map over one. A `|> compute` and
+/// a materialized provider read stop the walk (their cells are built at their
+/// own statement, where any failure fires); a binding that holds no storage (a
+/// scalar) is evaluated at its statement too. FAILS CLOSED: an id that is not
+/// a top-level binding of `modules` answers true. NOT a storage proof: the
+/// private memo, which evaluates a fill eagerly at its binding, keeps
+/// storedArrayProof (a false "stored" there would move a failure); Lowering
+/// only decides whether a use may be left to the statement pre-pass, and
+/// calls a map total when every array it reads is proved stored
+/// (storedArrayProof, the cheap first answer) or not possibly streamed (this).
+let mayBeStreamed (modules: IRModule list) : IRId -> bool =
+    let owner = System.Collections.Generic.Dictionary<IRId, IRModule * IRBinding>()
+    for m in modules do
+        for b in m.Bindings do
+            if not (owner.ContainsKey b.Id) then owner[b.Id] <- (m, b)
+    let memo = System.Collections.Generic.Dictionary<IRId, bool>()
+    let rec go (seen: Set<IRId>) (id: IRId) : bool =
+        match memo.TryGetValue id with
+        | true, v -> v
+        | _ ->
+            match owner.TryGetValue id with
+            | false, _ -> true
+            | true, (m, b) ->
+                let v =
+                    match Map.tryFind id m.ProviderReads with
+                    | Some r -> r.Streamed
+                    | None ->
+                        match b.Value with
+                        | _ when holdsNoStorage b.Type -> false
+                        | IRCompute _ -> false
+                        | value ->
+                            let seen = seen.Add id
+                            value :: bindingSideOperands m id
+                            |> List.exists (fun e ->
+                                (e :: embeddedExtentExprs e)
+                                |> List.exists (fun x ->
+                                    collectVarRefsIR x |> Set.exists (fun r ->
+                                        not (seen.Contains r) && owner.ContainsKey r && go seen r)))
+                // a true answer never depends on a cut cycle; a false one is
+                // final only when nothing was cut (the outermost query)
+                if v || seen.IsEmpty then memo[id] <- v
+                v
+    go Set.empty
+
 /// A PURE, TOTAL scalar body over the parameters `ps`: literals, the
 /// parameters, arithmetic that cannot trap (no integer `/` `%` `^`, no
 /// float->int cast), comparisons, logic, `if`. Anything else -- a call, a

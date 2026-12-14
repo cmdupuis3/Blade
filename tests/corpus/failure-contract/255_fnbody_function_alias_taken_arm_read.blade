@@ -1,0 +1,16 @@
+// TEST: Function Body Of An Aliased Function Taken Arm Read
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: the boundary twin of 254 (S2's c14); lead ruling
+// L11; RULING R1 (a).
+// The arm is taken: the placed read forces `forcing` privately inside the
+// call (t = 10), and nothing prints `forcing` (a function-body force is
+// private) in any lane.
+// ----------------------------------------------------------------------------
+type I = Idx<1>
+let mut backing: Array<Int64 like I> = [1]
+let forcing = method_for(backing) <@> lambda(e) -> 10 / e
+function k(v: Int64) -> Int64 = if v > 0 then forcing(0) else v
+let kk = k
+let t = kk(3)
+// EXPECT: backing = [1]
+// EXPECT: t = 10

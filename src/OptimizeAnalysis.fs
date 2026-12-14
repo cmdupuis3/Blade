@@ -22,21 +22,9 @@ let streamedOperandWhy = "an operand of the producer is a streamed provider read
 // G220: its liveness and assignment scans read type-carried expressions too)
 /// The extent expressions a TYPE carries (its index records' extents, a tagged
 /// index's anonymous extent, nested types' extents): what the generic child
-/// walk (`childrenOf`) never enters.
-let rec irTypeExtentExprs (t: IRType) : IRExpr list =
-    match t with
-    | IRTScalar _ | IRTUnit | IRTNat _ | IRTNamed _ | IRTInfer _ -> []
-    | IRTTuple ts -> List.collect irTypeExtentExprs ts
-    | IRTLoop l -> List.collect irTypeExtentExprs l.ArrayTypes @ (l.KernelType |> Option.map irTypeExtentExprs |> Option.defaultValue [])
-    | IRTComputation t | IRTPoly (t, _) | IRTUnitAnnotated (t, _) -> irTypeExtentExprs t
-    | IRTIdxTagged (t, tag) -> irTypeExtentExprs t @ (match tag with IRefAnon (_, e) -> [ e ] | _ -> [])
-    | IRTDist (_, t, axes) -> irTypeExtentExprs t @ (axes |> List.map _.Extent)
-    | IRTGroupKeys (a, b, _) -> [ a.Extent; b.Extent ]
-    | IRTArrow (slots, r, _) ->
-        (slots |> List.collect (function SIdx ix | SIdxVirt ix -> [ ix.Extent ] | SVal st -> irTypeExtentExprs st)) @ irTypeExtentExprs r
-
-let private arrayTypeExtentExprs (at: IRArrayType) : IRExpr list =
-    (at.IndexTypes |> List.map _.Extent) @ irTypeExtentExprs at.ElemType
+/// walk (`childrenOf`) never enters. ONE definition, `IRLift.typeExtentExprs`
+/// (the inline-forms lift compiles before this file and reads the same channel).
+let irTypeExtentExprs (t: IRType) : IRExpr list = IRLift.typeExtentExprs t
 
 /// Every type and index expression embedded in the nodes of `e` -- a
 /// variable's or call's type, an array literal's, an apply's output, operand
@@ -45,54 +33,16 @@ let private arrayTypeExtentExprs (at: IRArrayType) : IRExpr list =
 /// in the extracted extents themselves, to COMPLETION (types are finite
 /// trees; each extent object is expanded once, by reference, which also keeps
 /// it linear on a type shared by many nodes). Each extent object is returned
-/// once.
+/// once. The per-node half is ONE definition, `IRLift.nodeExtentExprs` (its
+/// exhaustive constructor table; OptimizeTests
+/// `rec_fold_ring_constructor_table_walkers` pins every type-carrying field
+/// against this function).
 let embeddedExtentExprs (e: IRExpr) : IRExpr list =
     let acc = ResizeArray<IRExpr>()
     let seen = System.Collections.Generic.HashSet<IRExpr>(HashIdentity.Reference)
     let rec visit (depth: int) (root: IRExpr) =
         let found = ResizeArray<IRExpr>()
-        let addTy (t: IRType) = found.AddRange(irTypeExtentExprs t)
-        let addIx (ixs: IRIndexType list) = for ix in ixs do found.Add ix.Extent
-        iterIRExpr (fun n ->
-            match n with
-            | IRVar (_, ty) | IRParam (_, _, ty) | IRZero ty | IRUnseededSeed (_, ty, _) | IRUninit ty | IRAppAt (_, _, ty, _) -> addTy ty
-            | IRArrayLit (_, at) -> found.AddRange(arrayTypeExtentExprs at)
-            | IRApplyCombinator info ->
-                addTy info.OutputType
-                for at in info.ArrayTypes do found.AddRange(arrayTypeExtentExprs at)
-                addIx info.SharedIndexTypes
-                addIx info.KernelTDims
-            | IRComposeApply info -> addTy info.OutputType
-            | IRMethodFor mf ->
-                for at in mf.ArrayTypes do found.AddRange(arrayTypeExtentExprs at)
-                addIx mf.SharedIndexTypes
-            | IRRange (ixs, _) -> addIx ixs
-            | IRVirtualReverse ix -> addIx [ ix ]
-            // the source index records `childrenOf` does not hand out
-            | IRUngroup (_, src) -> addIx [ src ]
-            | IRUngroupRows (_, _, src) -> addIx [ src ]
-            | IRUngroupGrid (_, srcs, _) -> addIx srcs
-            // EXHAUSTIVE (no wildcard; PM35's constructor table): every other
-            // constructor carries no type and no index record -- its
-            // expressions are children the walk above already visits. A new
-            // IRExpr variant is classified here, not defaulted
-            // (OptimizeTests `rec_fold_ring_constructor_table_walkers` pins
-            // every type-carrying field against this function).
-            | IRLit _ | IRBinOp _ | IRUnaryOp _ | IRIndex _ | IRSlice _ | IRCurry _ | IRTuple _ | IRComplex _
-            | IRFma _ | IRRandAt _ | IRTupleProj _ | IRTupleCons _ | IRTupleDecons _ | IRFieldAccess _
-            | IRStructLit _ | IRIf _ | IRMatch _ | IRLet _ | IRBeginPoolScope _ | IRReleasePools _
-            | IRObjectFor _ | IRBind _ | IRParallel _ | IRFusion _ | IRChoice _ | IRFallback _
-            | IRArrayProduct _ | IRComposeObj _ | IRComposeMeth _ | IRCompose _ | IRFunctorMap _ | IRPure _
-            | IRCompute _ | IRReynolds _ | IRGuard _ | IRSequence _ | IRReplicate _ | IRMask _
-            | IRIntersect _ | IRUnion _ | IRUnique _ | IRContains _ | IRDisplayEmit _ | IRDisplayJson _
-            | IRDisplayNum _ | IRDisplayStr _ | IRGroupBy _ | IRGroupKeys _ | IRGroupBucket _ | IRSegments _
-            | IRSegmentsGrid _ | IRGroupSizes _ | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _
-            | IRZip _ | IRAlign _ | IRStack _ | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _
-            | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _
-            | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _ | IRHaloUnhash _ | IRArity _ | IRNth
-            | IRRank _ | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _
-            | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssign _ | IRForRange _
-            | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ -> ()) root
+        iterIRExpr (fun n -> found.AddRange(IRLift.nodeExtentExprs n)) root
         for x in found do
             // COMPLETE (gap G89, lane-D review): every extent is expanded
             // once, by reference -- extents are subterms of finite type
@@ -1055,16 +1005,9 @@ let retentionCheckerWith (facts: WriteFacts) : Set<IRId> -> Set<IRId> -> IRExpr 
 /// modulus). The binding's own `Value` is then a placeholder (IRUnit), so an
 /// analysis that reads only `Value` audits nothing: every admission and every
 /// demand census reads `bindingPayload` instead (W1-4 review findings 1-2).
-let bindingSideOperands (modul: IRModule) (id: IRId) : IRExpr list =
-    (match Map.tryFind id modul.CompoundInits with Some (d, m) -> [ d; m ] | None -> [])
-    @ (match Map.tryFind id modul.SparseInits with Some v -> [ v ] | None -> [])
-    @ (match Map.tryFind id modul.RandomInits with
-       | Some (FillModulus e) -> [ e ]
-       | Some (RandGen (_, key, pars, weights, address)) ->
-           key :: pars
-           @ (weights |> Option.map fst |> Option.toList)
-           @ (address |> Option.map (fun (s, o) -> [ s; o ]) |> Option.defaultValue [])
-       | None -> [])
+/// (ONE definition, `IRLift.moduleSideOperands`: the inline-forms lift reads
+/// the same tables.)
+let bindingSideOperands (modul: IRModule) (id: IRId) : IRExpr list = IRLift.moduleSideOperands modul id
 
 /// A module binding's ACTUAL execution payload: its value plus the side-table
 /// operands executed at its site.

@@ -1,0 +1,21 @@
+// TEST: A Bind Continuation Kernel Arm Over A Failing Module Map Never Runs
+// Wave 3 group (iii) (lane c), follow-up 1: A BIND CONTINUATION IS A CALLABLE BODY (LEAD.md L12 / L18, R3: the print set).
+// `c1 >>= k` whose continuation names a deferred module map: the C++ lane calls the continuation, so the map is
+// evaluated privately in the call (genComputeBindBinding). It used to inline the continuation's body at main's
+// statement and force the map there under its own name, where it printed (both twins).
+// RED UNTIL 417 in the C++ lane: the continuation's kernel lambda folds `bad` in an arm no cell takes; the type
+// checker keeps that fold unspliced (TypeCheckInferReduce, the failure-contract/417 class, lane f), so the C++
+// lane ends in BL9002. The interpreter gives these values.
+type I = Idx<3>
+let A: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let zz: Array<Float64 like I> = [1.0, 0.0, 4.0]
+let g = method_for(A) <@> lambda(v) -> v * 10.0
+let bad = method_for(zz) <@> lambda(v) -> Float64(10 / Int64(floor(v)))
+let c1 = method_for(A) <@> lambda(x) -> x + 1.0
+let k = lambda(arr) -> method_for(arr) <@> lambda(y) -> if y > 100.0 then y + reduce(bad, (+)) else y * 2.0
+let s0 = 1
+let result = (c1 >>= k) |> compute
+let s9 = 2
+// EXPECT: s0 = 1
+// EXPECT: result = [4.0, 6.0, 8.0]
+// EXPECT: s9 = 2

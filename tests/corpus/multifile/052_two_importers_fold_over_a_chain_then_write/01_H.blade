@@ -1,0 +1,8 @@
+// TEST: Two importers: a fold over a chain spanning three modules (rejects)
+// MODULE: H
+// Refused at the write to H.x (BL4005, formalism 10.2, the borrow, at lowering): A maps H.d, and Main maps
+// A.pa and folds it. The fold fuses over the chain and forces nothing; the later reads z = H.d(0) and
+// w = A.pa(0) use the uncomputed maps over H.x after the write to H.x, so H.x is read-only until then.
+module H
+let mut x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let d = method_for(x) <@> lambda(v) -> v * 2.0

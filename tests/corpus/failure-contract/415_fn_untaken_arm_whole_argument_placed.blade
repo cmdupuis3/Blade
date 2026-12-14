@@ -1,0 +1,16 @@
+// TEST: Named Function Untaken Arm Whole Argument Placed
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, lead ruling L22 (the named function is the
+// reference for every use shape; rule (c), RULING R3).
+// The named-function twin of 414: the array helper now reads the binder
+// (`__bfa() = g2 |> compute`) instead of inlining the map's form.
+// Lanes today (claude/d6-f-off): C++, LLVM and the interpreter agree.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 0, 2, 0, 1]
+let g2 = method_for(r1) <@> lambda(v) -> 10 / v
+function h(w: Array<Int64 like I>) -> Int64 = w(0)
+function f(q: Int64) -> Int64 = if q > 0 then h(g2) else q
+let s0 = f(0)
+// EXPECT: r1 = [1, 0, 2, 0, 1]
+// EXPECT: s0 = 0

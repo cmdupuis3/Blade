@@ -1,0 +1,10 @@
+// TEST: private-memo 150 (LLVM emission): an eager map over zero cells
+// Decision-6 round, lead ruling L30 (lane v, the LLVM lane's eager fill): z has no cells; its eager fill allocates nothing to read,
+// and a function's fold over it returns the seed.
+type Z = Idx<0>
+let zs = method_for(range<Z>) <@> lambda(i) -> Float64(i) |> compute
+let z = method_for(zs) <@> lambda(v) -> v * 2.0
+function f(q: Int64) -> Float64 = reduce(method_for(range<Z>) <@> lambda(i) -> z(i), (+)) + Float64(q)
+let a = f(3)
+// EXPECT: zs = []
+// EXPECT: a = 3.0

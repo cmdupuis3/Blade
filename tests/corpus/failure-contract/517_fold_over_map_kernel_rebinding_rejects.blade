@@ -1,0 +1,16 @@
+// TEST: A Fold Over A Map Whose Kernel Rebinds The Mapped Array Is Refused (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, the reviewer's third pass on lane i2 (LEAD.md L10, L20; RULING R1 (a), (e)).
+// T3: a fused fold of a map is a fold; the map's kernel rebinds the array the fold traverses (C++ 19,
+// the reference 6): refused at lowering, every lane, BL6002, as 509 is.
+// ----------------------------------------------------------------------------
+// REJECT-AT: lower
+// ERROR: BL6002
+// ERROR-CONTAINS: by a callable a fold runs while it traverses `arr`
+type I = Idx<3>
+let mut arr: Array<Int64 like I> = [1, 2, 3]
+function sw(q: Int64) -> Int64 = {
+    arr = [9, 9, 9]
+    q
+}
+let r = reduce(method_for(arr) <@> lambda(v) -> v + sw(0), (+))

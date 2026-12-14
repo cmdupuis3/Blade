@@ -1,0 +1,12 @@
+// TEST: A Fold Range Whose High Bound Reads A Deferred Map Beside A Failing Low Bound Aborts (aborts)
+// Gap G209 (round 4 wave 10 lane d; Codex diff review round 4), lifted by decision 6
+// (C:\bt_d6\survey\S4.md, "Refusals that are (i) only"; RULING R2): the interpreter evaluates the low
+// bound 100 / z first (integer division by zero); the C++ lane forces p for the high bound ahead of it
+// and reports p's integer modulo by zero. Both are failures of the one fold statement, so which one is
+// reported is not specified: the pin holds what both share. It was refused, BL7004.
+type I = Idx<2>
+let xs: Array<Int64 like I> = [2, 3]
+let z = 0
+let p = method_for(xs) <@> lambda(x) -> 200 % (x - 3)
+let result = reduce(method_for((100 / z)..p(0)) <@> lambda(k) -> k, (+), 0)
+// ABORT: BL8013

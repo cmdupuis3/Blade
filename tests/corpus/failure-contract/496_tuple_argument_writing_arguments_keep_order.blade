@@ -1,0 +1,16 @@
+// TEST: Tuple Argument: Two Writing Arguments Keep Their Written Order
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer F2 (lane v, the LLVM lane's tuple-parameter call); RULING R1 (a), R3.
+// The tuple component bump(0) is written first and runs first (it returns 1), then
+// bump(10) (12): r = 12 * 100 + 1 = 1201. The first LLVM form ran the second argument
+// first (r = 1102).
+// Lanes today: all three agree.
+// ----------------------------------------------------------------------------
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(q: Int64) -> Int64 = { cnt(0) = cnt(0) + 1
+    cnt(0) + q }
+function h(k: (Int64, Int64), q: Int64) -> Int64 = q * 100 + k[0]
+let r = h((bump(0), 2), bump(10))
+// EXPECT: cnt = [2]
+// EXPECT: r = 1201

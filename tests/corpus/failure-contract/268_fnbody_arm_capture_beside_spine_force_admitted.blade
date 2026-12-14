@@ -1,0 +1,22 @@
+// TEST: Function Body Arm Capture Beside A Spine Force Admitted
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: the second boundary of 260 (S2's c11); lead
+// ruling L11; RULING R2 (the top-level rule's admission U(S)).
+// The untaken arm's fold captures `forcing`, which cannot be forced inside
+// the arm -- but the statement also reads `forcing` on its spine, so every
+// run that completes the statement forces it; forcing it when the statement
+// starts is an admissible evaluation. Admitted (here the map does not fail:
+// r = 2; were it to fail, the statement fails in every lane).
+// ----------------------------------------------------------------------------
+type A = Array<Float64 like Idx<1>>
+let mut backing: A = [4.0]
+let forcing = method_for(backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
+let v: Array<Int64 like Idx<1>> = [1]
+function f(x: Float64) -> Int64 = {
+    let a = (if x > 0.0 then reduce(v, lambda(p, q) -> p + q + forcing(0), 0) else 0) + forcing(0)
+    a
+}
+let r = f(-2.0)
+// EXPECT: backing = [4.0]
+// EXPECT: v = [1]
+// EXPECT: r = 2

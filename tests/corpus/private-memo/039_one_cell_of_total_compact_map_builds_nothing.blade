@@ -1,0 +1,16 @@
+// TEST: private-memo 039 cells of total compact maps read from their eager slots
+// Decision-6 round, wave 3, group (iii) (lane c), lead ruling L25: the C++ lane's private memo holds a COMPACT pool
+// (SymIdx / AntisymIdx / HermitianIdx, the storage `allocate` gives the map's own index types), and a `__bfr` read of a
+// TOTAL map is now served by an EAGER slot (lead ruling L30): the reads run once per cell of a traversal.
+// `gs` (Sym) and `ga` (Antisym) cannot fail: each is filled once, at its binding, into a compact slot, and
+// every read is a canonicalized load (the pair ordered and, Antisym, signed, zero on the diagonal).
+// `blade plan` shows it: `[private-memo-emit v1] gs: applied [applied (C++, eager): ... a compact pool ...]`,
+// the same for `ga`, and the one-cell read declined (a repeatable read). Lanes: C++ and the interpreter agree.
+type J = Idx<63>
+type N = Idx<8>
+let src = method_for(range<N>) <@> lambda(i) -> Float64(i) |> compute
+let v = method_for(range<J>) <@> lambda(i) -> 0.5 + 0.25 * Float64(i) |> compute
+let gs = method_for(v, v) <@> lambda(a: Float64, b: Float64) where comm(a, b) -> a * b + 1.0
+let ga = method_for(v, v) <@> lambda(a: Float64, b: Float64) where anticomm(a, b) -> a - b
+let ys = method_for(src) <@> lambda(x) -> x + gs(7, 3) + ga(7, 3) + ga(3, 7) + ga(5, 5) |> compute
+// EXPECT: ys = [3.8125, 4.8125, 5.8125, 6.8125, 7.8125, 8.8125, 9.8125, 10.8125]

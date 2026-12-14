@@ -1,0 +1,14 @@
+// TEST: a rank-2 spine read by its own fold kernel with axes = 2 and a writing seed (rejects)
+// ----------------------------------------------------------------------------
+// Refused at the write (BL4005, formalism 10.2, the borrow): p is an uncomputed map over m; the seed
+// writes m, and both the fold over p and the later read w = p(0, 0) use p after that write. `reduce(p,
+// k, seed, axes = 2)` over the NAMED deferred map p has a kernel that reads p(0, 0); a kernel reads
+// privately where it executes the read, which neither stores p nor ends its borrow. (Gap G233 once
+// folded a snapshot of p here.)
+// ----------------------------------------------------------------------------
+//
+let mut m: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let p = method_for(m) <@> lambda(v) -> v + 1.0
+let s = reduce(p, lambda(a, b) -> a + b + p(0, 0), { m(0, 0) = 10.0; Float64(0) }, axes = 2)
+let w = p(0, 0)
+// ERROR: BL4005 @ 11:1

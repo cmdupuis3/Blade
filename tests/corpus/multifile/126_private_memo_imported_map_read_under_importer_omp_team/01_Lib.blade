@@ -1,0 +1,13 @@
+// TEST: Private Memo Imported Map Read Under An Importer Omp Team
+// MODULE: MemoLib
+// ----------------------------------------------------------------------------
+// Decision-6 round, the private memo v1 across modules (reviewer pass 2): here the importer's `omp` kernel
+// calls the library function, so a private read is reachable from a parallel body whose traversal sits in
+// ANOTHER module's top-level code. The library's plan names no fill point outside the team there, so the
+// slot takes fill mode locked: the first executing read fills it under a critical section.
+// ----------------------------------------------------------------------------
+module MemoLib
+type I = Idx<3>
+let x: Array<Int64 like I> = [1, 2, 4]
+let g = method_for(x) <@> lambda(v) -> 840 / v
+function rd(q: Int64) -> Int64 = q + g(2)

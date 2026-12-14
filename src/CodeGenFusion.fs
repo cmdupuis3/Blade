@@ -813,30 +813,24 @@ let composeStageKernels (ctx: CodeGenContext) (composition: IRExpr) : IRExpr lis
     stages composition
 
 /// The stage kernels whose deferred captures an APPLIED composition forces in
-/// its prelude, before its traversal (gap G242): the interpreter runs the
-/// stages as successive traversals, each capture forced at its own stage's
-/// start (G115), so a later stage's capture may move to the prelude only when
-/// every EARLIER stage kernel is closed-total (Blade.IRTotality: nothing the
-/// earlier stages run can fail first, Codex diff review 5f64f352 finding 3).
-/// A capture of a stage after a possibly-failing one is not forced here (the
-/// program keeps today's emission; recorded in G242).
+/// its prelude, before its traversal (gap G242): EVERY stage's. The
+/// interpreter runs the stages as successive traversals, each capture forced
+/// at its own stage's start (G115), so a later stage's capture moves ahead of
+/// the earlier stages' cells. That is admissible (decision 6, R2: a capture's
+/// evaluation against the traversal that captures it): each stage's prelude
+/// forces its captures even over zero cells, so every completing evaluation
+/// forces them all (the same values, the same print set); the capture depends
+/// on nothing an earlier stage computes, and a stage kernel that writes a
+/// captured map's input is refused by the borrow rule (BL4005). It was the
+/// prefix of closed-total stages (Codex diff review 5f64f352 finding 3), and a
+/// capture behind a stage that may fail was refused, BL7004.
 let composeStagesForcedAtPrelude (ctx: CodeGenContext) (composition: IRExpr) : IRExpr list =
-    let isD (id: IRId) = ctx.DeferredComputations.ContainsKey id
-    let dOf (id: IRId) = Map.tryFind id ctx.DeferredComputations
-    let total (k: IRExpr) =
-        match resolveCallable k with
-        | Some kc -> (match Blade.IRTotality.auditCallable resolveCallable dOf isD kc [] with Ok () -> true | Error _ -> false)
-        | None -> false
-    let rec pick (prefixTotal: bool) (ks: IRExpr list) =
-        match ks with
-        | [] -> []
-        | k :: rest -> (if prefixTotal then [ k ] else []) @ pick (prefixTotal && total k) rest
-    pick true (composeStageKernels ctx composition)
+    composeStageKernels ctx composition
 
 /// The deferred bindings a stage kernel of an applied composition captures
-/// that are STILL deferred where the composition is emitted -- a later
-/// stage's capture after a possibly-failing stage (composeStagesForcedAtPrelude
-/// leaves it unforced), or a consumer with no capture prelude: the stage's
+/// that are STILL deferred where the composition is emitted -- at a consumer
+/// with no capture prelude (composeStagesForcedAtPrelude names every stage, so
+/// a consumer that has one forced them all): the stage's
 /// lifted kernel would forward an undeclared name (BL9002), so genComposeApply
 /// refuses instead (fable review of wave 9, F4; gap G242).
 let composeUnforcedStageCaptures (ctx: CodeGenContext) (composition: IRExpr) : string list =
@@ -902,9 +896,8 @@ let genComposeApply
         let names = unforced |> List.map (fun n -> $"`{n}`") |> String.concat ", "
         (codegenError ctx ind
             ($"a pipeline stage captures the deferred map {names}, which is not forced before the pipeline runs: \
-a stage after a stage that may fail cannot have it forced ahead of that stage's traversal, and this lane has no \
-per-stage capture prelude for it (gap G242). Force it first (`let m = <it> |> compute`) and capture `m`, \
-or make the earlier stages' kernels total"), ctx)
+the pipeline is applied where the C++ lane has no capture prelude for its stages (gap G242). Force it first \
+(`let m = <it> |> compute`) and capture `m`"), ctx)
     | _ ->
     match resolvedComposition with
     | IRComposeObj (obj1, obj2) ->
@@ -1214,10 +1207,13 @@ let tryGenMergedCompute (ctx: CodeGenContext) (name: string) (infos: ApplyInfo l
         // nest is bounded by the leaves' shared traversal, and a leaf's OTHER
         // operands (`zip(a, b)` beside a leaf over `a`) were never compared.
         // Every leaf's guard runs before the merged nest; a later leaf's guard
-        // is hoisted ahead of the earlier leaves' cells, so it is admitted only
-        // when every earlier leaf's kernel is closed-total (the interpreter
-        // runs the leaves one after another: an earlier leaf's failing cell
-        // would otherwise be overtaken). Otherwise the fusion is refused here.
+        // is hoisted ahead of the earlier leaves' cells (the interpreter runs
+        // the leaves one after another). That is admissible (decision 6, R2:
+        // two legs of a join): the guard reads only stored extents, nothing an
+        // earlier leaf computes, and every leaf runs whenever the tree does, so
+        // a run that completes is unchanged and a failing one still fails at
+        // the tree's statement. (It was refused behind an earlier leaf whose
+        // kernel may fail: gap G265.)
         let leafGuards =
             List.map2 (fun (info: ApplyInfo) (cg: LoopNestCodeGen) ->
                 // a STORED operand only: a deferred operand of a leaf is not
@@ -1227,12 +1223,6 @@ let tryGenMergedCompute (ctx: CodeGenContext) (name: string) (infos: ApplyInfo l
                     match List.tryItem pos info.Arrays with
                     | Some (IRVar (id, _)) -> not (Map.containsKey id ctx.DeferredComputations)
                     | _ -> false)) infos leafCgs
-        let leafTotal (info: ApplyInfo) =
-            Blade.IRTotality.auditApply resolveCallable (fun id -> Map.tryFind id ctx.DeferredComputations)
-                (fun id -> Map.containsKey id ctx.DeferredComputations) info = Ok ()
-        let guardHoistBlocked =
-            leafGuards |> List.indexed |> List.exists (fun (k, g) ->
-                k > 0 && not g.IsEmpty && (infos |> List.take k |> List.exists (leafTotal >> not)))
         let guardLines = List.concat leafGuards
         let backends = infos |> List.map classifyLeafBackend
         // Deterministic deallocation, site 2: `declCode` below is built EAGERLY
@@ -1311,9 +1301,7 @@ let tryGenMergedCompute (ctx: CodeGenContext) (name: string) (infos: ApplyInfo l
         // Loop structure (bounds/triangularity) must agree regardless of
         // backend. THEN the per-level backend must agree at each shared level:
         // shared levels are one physical header, so one backend.
-        if guardHoistBlocked then
-            Error "a later leaf co-iterates operands whose extents are known only at run time, and an earlier leaf's kernel may fail: hoisting its BL8011 extent check ahead of the earlier leaf's cells would change the failure order -- force the leaves separately with |> compute (gap G265)"
-        elif not guardLines.IsEmpty && not (backends |> List.forall isHostBackend) then
+        if not guardLines.IsEmpty && not (backends |> List.forall isHostBackend) then
             Error "device co-fusion of leaves whose co-iterated operands have run-time extents is not supported (no BL8011 extent check on that path) -- force the leaves separately with |> compute (gap G265)"
         else
         checkMergeCompatible leafCgs |> Result.bind (fun _primary ->
@@ -1861,7 +1849,7 @@ let collectDeferredPositionalReads (ctx: CodeGenContext) (root: IRExpr) : IRId l
              | Some rk ->
                  for cap in rk.Callable.Captures do
                      match Map.tryFind cap.Id ctx.DeferredComputations with
-                     | Some (IRApplyCombinator _ | IRComposeApply _ | IRFunctorMap _ | IRGuard _ | IRChoice _ | IRFallback _ | IRVar _) ->
+                     | Some (IRApplyCombinator _ | IRComposeApply _ | IRFunctorMap _ | IRGuard _ | IRChoice _ | IRFallback _ | IRVar _) when not (isDeferredCaptureMarker cap.Id) ->
                          if seen.Add cap.Id then ordered.Add cap.Id
                      | _ -> ()
              | None -> ())
@@ -1877,6 +1865,42 @@ let collectDeferredPositionalReads (ctx: CodeGenContext) (root: IRExpr) : IRId l
         | other -> childrenOf other |> List.iter walk
     walk root
     List.ofSeq ordered
+
+/// THE SPINE AND THE CONDITIONAL PARTS of a statement value (decision 6, R3).
+/// `onNode` sees every node a completing evaluation of the value reaches
+/// unless an earlier failure stops it (pre-order); `onConditional` receives,
+/// unvisited, each part it need not reach: an `if` / `match` arm (and a case
+/// guard), a guard's body, a choice's or a fallback's right operand, the right
+/// operand of `&&` / `||`, a loop's body (it may run zero times), and -- the
+/// lets of a block are statements (R1 (d)) -- a nested block's statements after
+/// its first. A failure, a force or a print the value moves to its start is
+/// admissible only from the spine: from a conditional part it could fire where
+/// no evaluation reaches it, or in a later statement. Like the other statement
+/// walkers it uses the generic ExprShape children: callable bodies run at
+/// their calls and are not visited.
+let rec visitStatementSpine (onNode: IRExpr -> unit) (onConditional: IRExpr -> unit) (value: IRExpr) : unit =
+    value |> visitTopDown (fun e ->
+        onNode e
+        let spine (x: IRExpr) = visitStatementSpine onNode onConditional x
+        match e with
+        | IRIf (c, t, el) -> spine c; onConditional t; onConditional el; false
+        | IRMatch (s, cases) ->
+            spine s
+            cases |> List.iter (fun mc -> Option.iter onConditional mc.Guard; onConditional mc.Body)
+            false
+        | IRGuard (c, b) -> spine c; onConditional b; false
+        | IRChoice (l, r) | IRFallback (l, r) -> spine l; onConditional r; false
+        | IRBinOp (_, (IRAnd | IROr), l, r, _) -> spine l; onConditional r; false
+        | IRForRange (_, lo, hi, body) -> spine lo; spine hi; onConditional body; false
+        | IRLet (_, v, b) -> spine v; onConditional b; false
+        | IRSequence (first :: rest) -> spine first; List.iter onConditional rest; false
+        | _ -> true)
+
+/// The conditional parts of a statement value (visitStatementSpine).
+let conditionalPartsOf (value: IRExpr) : IRExpr list =
+    let parts = System.Collections.Generic.List<IRExpr>()
+    visitStatementSpine ignore parts.Add value
+    List.ofSeq parts
 
 /// THE BY-NAME OPERAND SLOTS of a statement value (review row T18, borrow
 /// round): the positions collectDeferredPositionalReads notes -- a call
@@ -1977,12 +2001,20 @@ let namedComputeSlotsIn (ctx: CodeGenContext) (excluded: Set<IRId>) (value: IREx
 /// Only the kernel's own capture list is consulted -- the array INPUTS are
 /// forced separately by the consumer, and a nested still-deferred binding
 /// the body never names is left alone.
+///
+/// A deferred MODULE value is no such capture any more (decision 6, L18 / L22
+/// (3)): its capture entry is a marker, never forwarded, and the kernel's body
+/// evaluates it privately where a cell executes the use -- nothing is forced at
+/// a traversal's prelude or at a closure's formation under the map's own name,
+/// and the map does not print because a callable captured it. What remains is a
+/// deferred value the callable takes as a PARAMETER (a map local to a top-level
+/// block, a deferred tuple): forced so the forward names a declared array.
 let collectDeferredKernelCaptures (ctx: CodeGenContext) (kernel: IRExpr) : IRId list =
     match resolveKernel kernel with
     | Some rk ->
         rk.Callable.Captures
         |> List.map (_.Id)
-        |> List.filter (fun id -> Map.containsKey id ctx.DeferredComputations)
+        |> List.filter (fun id -> Map.containsKey id ctx.DeferredComputations && not (isDeferredCaptureMarker id))
         |> List.distinct
     | None -> []
 

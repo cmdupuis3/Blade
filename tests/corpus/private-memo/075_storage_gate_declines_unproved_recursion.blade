@@ -1,0 +1,21 @@
+// TEST: private-memo 075 a recursive callable is fresh-returning only once its proof completes
+// Lead ruling L26: `build` returns a local array literal or its own result. Its freshness rests on itself, and the
+// fixpoint counts a call only once the callee is proved, so a recursion without a completed proof answers
+// "not proved fresh"; with a write in the program, `private-memo v1` declines `g` (conservative: the values
+// are the memo-off run's, which here equal the memo-on ones).
+type I = Idx<4>
+let arr: Array<Int64 like I> = [1, 2, 3, 4]
+let g = method_for(arr) <@> lambda(v) -> v * 10
+function build(n: Int32) -> Array<Int64 like I> = {
+    let base: Array<Int64 like I> = [5, 6, 7, 8]
+    if n <= 0 then base else build(n - 1)
+}
+function rd(i: Nat<I>) -> Int64 = g(i)
+let a = rd(2)
+let mut w = build(2) |> compute
+w(0) = 100
+let b = rd(2)
+let d = w(0)
+// EXPECT: a = 30
+// EXPECT: b = 30
+// EXPECT: d = 100

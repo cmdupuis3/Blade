@@ -2057,21 +2057,41 @@ let bodyLocalBinding (name: string) (env: TypeEnv) =
 
 /// Is `name` a CAPTURE of the lambda currently being inferred -- visible here,
 /// but bound outside the innermost enclosing body, so `buildCaptures` will put
-/// it in the lambda's `Captures` and codegen will forward it by name at every
-/// call site?
+/// it in the lambda's `Captures`?
+///
+/// What the capture entry MEANS depends on the binding. A binding of an
+/// enclosing body or a top-level block is forwarded by name at every call
+/// site (the C++ lane materializes a deferred one at that boundary:
+/// collectDeferredKernelCaptures). A MODULE-LEVEL deferred map is not
+/// forwarded at all (decision 6, lead rulings L18 and L22): its entry is only
+/// the marker "this body names it", and the body reads it privately where it
+/// runs, as a named function's body does. A clause that relies on the
+/// forwarding asks `capturedMaterializedBinding` below, not this.
 ///
 /// Gated on `InLambdaBody`, NOT `InCallableBody`, because only a lambda has a
 /// capture list: a NAMED function's `Captures` is always empty (IRCallable),
-/// and the module bindings its body spells are served by main-local emission /
-/// the S0 declaration hoist instead. Widening this to every callable body
-/// silently breaks that path -- a named function reading a deferred binding by
-/// name has nothing to materialize it (`function g(w) = w * reduce(c, (+))`
-/// over a deferred `c` emits `c[0]` with no definition of `c`).
+/// and the module bindings its body spells are read by name there.
 ///
 /// False at module level, like `bodyLocalBinding` -- there is no body, so a
 /// name is neither body-local nor captured.
 let capturedOuterBinding (name: string) (env: TypeEnv) =
     env.InLambdaBody && Map.containsKey name env.OuterScope
+
+/// Is `name` a capture the C++ lane MATERIALIZES at the boundary that forwards
+/// it -- a `capturedOuterBinding` that is NOT a module-level let
+/// (`SharedTables.ModuleLetBinders`)? A module map's capture is a marker,
+/// never forwarded (L18, L22), so every clause that treats a capture as
+/// already built (a fold that declines to splice its producer,
+/// TypeCheckInferReduce.alreadyMaterializedLet; a join leg that splices a copy
+/// instead of keeping the name, TypeCheckInfer.inferReductionJoin) reads a
+/// captured module let exactly as a named function's body reads it: the
+/// lambda and its named twin get one IR and one cost. A binding of an
+/// enclosing body or a top-level block keeps the forwarding reading.
+let capturedMaterializedBinding (name: string) (env: TypeEnv) =
+    capturedOuterBinding name env
+    && not (match Map.tryFind name env.OuterScope with
+            | Some vi -> env.Shared.ModuleLetBinders.Contains vi.VarId
+            | None -> false)
 
 let registerTypeDef name info (env: TypeEnv) =
     { env with TypeDefs = Map.add name info env.TypeDefs }

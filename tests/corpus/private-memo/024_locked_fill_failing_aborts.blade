@@ -1,0 +1,18 @@
+// TEST: private-memo 024 locked fill that fails aborts inside the team (aborts)
+// Decision-6 round, wave 3, group (iii) landing B (lane c): the private memo's C++ emission (m_scratch EMISSION.md).
+// Fill mode locked: `gi` divides by zero at its cell 2. The omp traversal in `par` runs over ONE cell (a one-extent
+// index type: the critical section stays in the emission and exactly one thread runs it, so the failing fill, its
+// message and its frames do not depend on thread timing); that thread fills the slot under the critical section and
+// the fill fails there: the statement `let ys = par(r1)` fails (BL8013) and `s0` never prints. Single fault. The
+// locked fill over a many-cell team is the value witness 023. Lanes: C++, LLVM and interpreter all abort BL8013.
+type I = Idx<6>
+type One = Idx<1>
+let r1: Array<Float64 like One> = [1.0]
+let ri: Array<Int64 like I> = [1, 2, 0, 4, 5, 6]
+let gi = method_for(ri) <@> lambda(v) -> 60 / v
+let s0 = 3
+function h(q: Float64) -> Float64 = q + Float64(gi(1))
+function par(xs: Array<Float64 like One>) -> Array<Float64 like One> = method_for(xs) <@> lambda(x) where omp(x: 1) -> h(x) |> compute
+let ys = par(r1)
+let s9 = 4
+// ABORT: BL8013

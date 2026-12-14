@@ -1,0 +1,12 @@
+// TEST: A Lambda Folding A Module Map In An Untaken Arm
+// ----------------------------------------------------------------------------
+// Decision 6 wave 3, rule (c) / L22 (W3 contract row S3): a lambda body is a function body, so a fold // over a module map in an arm the call does not take evaluates nothing. g2 never prints (a callable read // it). Agree today: LLVM, interpreter; the C++ lane formation-forces the marker (group iii).
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 0, 2, 0, 1]
+let g2 = method_for(r1) <@> lambda(v) -> 10 / v
+function h(w: Array<Int64 like I>) -> Int64 = w(0)
+let f = lambda(q: Int64) -> if q > 0 then reduce(g2, (+)) else q
+let s0 = f(0)
+// EXPECT: r1 = [1, 0, 2, 0, 1]
+// EXPECT: s0 = 0

@@ -1,0 +1,19 @@
+// TEST: private-memo 017 a block-let loop object whose kernel reads the map
+// Decision-6 round, lead rulings L18 / L19: the block's `L = object_for(..)` holds a kernel that reads `g2`
+// privately per cell (L18); the plan counts that use (`lambda in L`) and the borrow judgment counts the
+// loop object's application as a use of `g2`. Twin: 018 (a write to `r1` between two applications: BL4005).
+// The module-level force `g0` keeps `g2` printing in every lane, before and after the kernel change.
+type I = Idx<3>
+let r1: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let mut tally: Array<Float64 like I> = [0.0, 0.0, 0.0]
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+let g0 = g2(0)
+let s = {
+    let L = object_for(lambda(x: Float64) -> x + g2(0))
+    reduce(L <@> r1 |> compute, (+))
+}
+tally(0) = s
+let t = tally(0)
+// EXPECT: s = 18.0
+// EXPECT: t = 18.0
+// EXPECT: g0 = 4.0

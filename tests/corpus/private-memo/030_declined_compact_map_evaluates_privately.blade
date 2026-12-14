@@ -1,0 +1,14 @@
+// TEST: private-memo 030 a map the C++ lane does not build is declined and evaluated privately
+// Decision-6 round, wave 3, group (iii) landing B (lane c): the private memo's C++ emission (m_scratch EMISSION.md).
+// `g` is admitted by the plan but its storage is a compact SymIdx pool: the C++ lane declines it with the
+// census line `[private-memo-emit v1] g: declined -- not built in the C++ lane (its storage is not a dense
+// pool ...)` (`blade plan`) and every call evaluates it privately, as with BLADE_PRIVATE_MEMO=0.
+// Lanes: C++, LLVM and interpreter (same values).
+type S = SymIdx<2, 3>
+let m = method_for(range<S>) <@> lambda(i, j) -> Float64(i * 10 + j) |> compute
+let g = method_for(m) <@> lambda(v) -> v * 2.0
+function f(i: Int64) -> Float64 = g(i, 1)
+let a = f(0) + f(2)
+// EXPECT: a = 24.0
+
+

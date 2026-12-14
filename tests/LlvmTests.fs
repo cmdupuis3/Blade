@@ -614,7 +614,11 @@ let memberHoistRoutes : MemberHoistRoute list =
       row "index-types" "Compaction fusion T4c: the antijoin `!contains` certified, two companions" [ "drop" ] 0 None
       row "memfree" "Memfree Inline Sparse Gather In Every Scalar Position" [] 0 (Some "a sparse-index initializer")
       row "reynolds" "Reynolds Dedup Sees Contains" [] 0 None
-      row "reynolds" "Reynolds Antisym Dedup Sees Contains" [] 0 None ]
+      row "reynolds" "Reynolds Antisym Dedup Sees Contains" [] 0 None
+      // the reviewer's third pass on lane i2 (T3): the searched array is a
+      // snapshot of a name the value rebinds; a function rebinding a module
+      // array is outside the LLVM lane
+      row "failure-contract" "A Membership Test Whose Value Rebinds The Array Searches The Array It Was Given" [] 0 (Some "a function rebinding a whole module-level array") ]
 
 /// The table covers EXACTLY the corpus's contains programs: every non-reject
 /// file of every single-file corpus directory whose source calls `contains(`
@@ -1424,8 +1428,22 @@ let total = reduce(row, (+), 0.0)
     // evaluates each canonical cell once and weights it, so it must never run
     // over a source whose evaluation writes (it would drop evaluations: the
     // logical walk prints total 10 / counter 4, the orbit arm printed 8 / 3).
-    // The writing virtual source takes the logical walk; a pure virtual source
-    // keeps the orbit form; a MATERIALIZED writing source is stored data.
+    // A MATERIALIZED writing source is stored data.
+    //
+    // This lane's orbit-class fold (tryOrbitFold) was reached only through a
+    // kernel's read of a DEFERRED cell-congruent producer, forced before the
+    // fold. A kernel now reads a deferred value privately where a cell executes
+    // the read (formalism 10.2): the read is a read-helper call, so the pure
+    // deferred source takes the licensed logical walk, and the orbit-class fold
+    // over such a source is not recovered in this round (the owner's decision,
+    // ledger G373). A STORED source (`|> compute`) takes the licensed
+    // accumulator chain in this lane (the C++ lane's compact forms are not
+    // emitted here), so no positive orbit control is left for this shape. The
+    // fact keeps what holds: no source of the shape takes the orbit-class fold,
+    // and the named writer folds exactly like its `|> compute` twin: the same
+    // fast-math flag sets on the fold's `fadd`s, with a fold present in each
+    // (so the comparison is not between two empty answers). Its counter (stored once at its let, 3) is
+    // pinned in every lane by corpus loops/524.
     (let orbit (body: string) (forced: string) = $"""
 type I = Idx<2>
 let x = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute
@@ -1443,16 +1461,25 @@ let seen = G(0)
      // named writer and the materialized one must emit the same fold.
      let writer = "{\n    G(0) = G(0) + 1.0\n    G(0)\n}"
      let orbitLine = "the logical sum over the pool of"
-     let name = "G41-13 / G45: a named writing orbit source is stored at its let; the pure virtual source keeps the orbit fold"
+     let name = "G41-13 / G45: a named writing orbit source folds like its stored twin; a deferred source read by a kernel takes no orbit-class fold"
+     // the fast-math flag sets of the fold's `fadd`s (the writer programs fold
+     // Float32 cells, so `float` as well as `double`)
+     let chainFlags (ll: string) =
+         (instructionsOnly ll).Split('\n')
+         |> Array.choose (fun s ->
+             let m = System.Text.RegularExpressions.Regex.Match(s, @"= fadd ((?:[a-z]+ )*)(?:float|double) ")
+             if m.Success then Some (m.Groups[1].Value.Trim()) else None)
+         |> Array.distinct |> Array.sort |> List.ofArray
      match emitUnder [] "g4113w" (orbit writer ""), emitUnder [] "g4113p" (orbit "v * 2.0" ""),
            emitUnder [] "g4113m" (orbit writer " |> compute") with
      | Error e, _, _ | _, Error e, _ | _, _, Error e -> fail name e
      | Ok w, Ok p, Ok m ->
-         if not (p.Contains orbitLine) then fail name "pure virtual control: no orbit-class fold (the control is vacuous)"
-         elif String.IsNullOrWhiteSpace m then fail name "materialized writing control: no module emitted"
-         elif w.Contains orbitLine <> m.Contains orbitLine then
+         if p.Contains orbitLine then fail name "the pure deferred source took the orbit-class fold (a kernel read of it is private: ledger G373 says this form is not recovered)"
+         elif w.Contains orbitLine || m.Contains orbitLine then fail name "a writing source took the orbit-class fold (it would drop evaluations)"
+         elif List.isEmpty (chainFlags m) then fail name "materialized writing control: no floating-point fold emitted (the comparison would be vacuous)"
+         elif chainFlags w <> chainFlags m then
              fail name "the named writing source and its `|> compute` twin took different fold forms (is the named one still virtual?)"
-         else pass name "named writer folds like its materialized twin; pure virtual source: orbit-class fold")
+         else pass name ($"""named writer folds like its materialized twin (fadd flags {String.concat " / " (chainFlags m)}); no orbit-class fold over a writing or a kernel-read deferred source"""))
 
     // ---- gap G42: the three-leaf join projections run NATIVELY here ---------
     // corpus tuples/032's shape must be emitted by this lane, not handed back
@@ -2203,23 +2230,63 @@ let one = contains(evens, Int64(44))
                         if got <> r.Hosts then fail name ($"""hosts [{String.concat ", " got}], want [{String.concat ", " r.Hosts}]""")
                         else pass name ($"""{String.concat ", " got}: init -> report -> probes -> fini"""))
 
-    printSubHeader "call argument order (gap G57; G79's run checks are runLlvmCallOrderRunTests)"
-    // G57: the ordered path (a call holding an explicit compute and a bare
-    // deferred argument) needs the call to be its statement's WHOLE value in
-    // main; nested in an expression it is refused by name, fail closed.
-    let nestedOrdered =
+    printSubHeader "call argument order (gap G57; the run checks are runLlvmCallOrderRunTests)"
+    // G57 (decision 6, survey S1 "LLVM lane decline"): a call holding an
+    // explicit compute and a bare deferred argument, NESTED in an expression
+    // at an unconditional position, takes the ordinary path -- its bare
+    // argument is forced at the statement's start, which moves only which
+    // failure of the statement is reported (RULING R2). It was refused by
+    // name; the run of it is runLlvmCallOrderRunTests'. In a CONDITIONAL
+    // position (an `if` arm) the hoist would cross the condition (R3): still
+    // refused by name.
+    let nestedMixed (wrap: string -> string) =
         "type Row = Idx<1>\n"
         + "let a: Array<Int64 like Row> = [1]\n"
         + "let z: Array<Int64 like Row> = [0]\n"
         + "let bad = method_for(z) <@> lambda(v) -> 1 / v\n"
         + "let good = method_for(a) <@> lambda(v) -> v + 1\n"
         + "function h(k: Int64, p: Array<Int64 like Row>, q: Array<Int64 like Row>) -> Int64 = k + p(0) + q(0)\n"
+        + "function u(j: Int64) -> Int64 = {\n    let s = " + wrap "h(a((a(0) : Row)), bad, good |> compute)" + "\n    s\n}\n"
         + "let r = 1 + h(a((a(0) : Row)), bad, good |> compute)\n"
-    (match emitUnder [] "facts" nestedOrdered with
-     | Error e when e.Contains "the ordered argument path needs the call to be a statement's whole value" ->
-         pass "g57_ordered_call_nested_in_an_expression_refuses" "refused by name"
-     | Error e -> fail "g57_ordered_call_nested_in_an_expression_refuses" ("refused for another reason: " + e)
-     | Ok _ -> fail "g57_ordered_call_nested_in_an_expression_refuses" "emitted (the hoisted force would run before the cast)")
+        + "let r2 = u(1)\n"
+    (match emitUnder [] "facts" (nestedMixed (fun call -> "1 + " + call)) with
+     | Ok _ -> pass "g57_nested_mixed_call_emits" "emitted natively (top level and function body)"
+     | Error e -> fail "g57_nested_mixed_call_emits" e)
+    (match emitUnder [] "facts" (nestedMixed (fun call -> "if j > 0 then 1 + " + call + " else 0")) with
+     // (since lane f of the decision-6 round the LOWERING refuses this arm first, BL6002: a
+     // whole-array argument of a module-named map that may fail, off the spine of a body
+     // statement; either refusal keeps the hoist from crossing the condition)
+     | Error e when e.Contains "in a conditional position whose bare deferred array argument"
+                    || e.Contains "forces the deferred computation `bad` as a whole-array call argument" ->
+         pass "g57_nested_mixed_call_in_an_arm_refuses" "refused by name"
+     | Error e -> fail "g57_nested_mixed_call_in_an_arm_refuses" ("refused for another reason: " + e)
+     | Ok _ -> fail "g57_nested_mixed_call_in_an_arm_refuses" "emitted (the hoisted force would cross the arm's condition)")
+    // THE PRIVATE MEMO, this lane's emission (decision 6, L13 / L18; EMISSION.md;
+    // corpus private-memo/040): a lambda called three times folds the whole module
+    // map g2 privately -- one module global slot and one i1 flag, every use tests
+    // the flag and the not-yet-filled branch fills it; with the gate off
+    // (BLADE_PRIVATE_MEMO=0) no slot, today's private evaluation per call. A
+    // census of the emitted code, not an execution count.
+    let memoSource =
+        "type I = Idx<5>\n"
+        + "let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0]\n"
+        + "let g2 = method_for(r1) <@> lambda(v) -> Int64(floor(10.0 / (v + 1.0)))\n"
+        + "function h(w: Array<Int64 like I>) -> Int64 = w(0) + w(4)\n"
+        + "let f = lambda(q: Int64) -> h(g2) + q\n"
+        + "let a = f(1) + f(2) + f(3)\n"
+    let count (pat: string) (ll: string) = System.Text.RegularExpressions.Regex.Matches(ll, pat).Count
+    (match emitUnder [] "facts" memoSource, emitUnder [ ("BLADE_PRIVATE_MEMO", Some "0") ] "facts" memoSource with
+     | Ok on, Ok off ->
+         let slots = count @"@blade_memo_\d+ = internal global ptr null" on
+         let flags = count @"@blade_memo_\d+_f = internal global i1 false" on
+         let tests = count @"load i1, ptr @blade_memo_\d+_f" on
+         let sets = count @"store i1 true, ptr @blade_memo_\d+_f" on
+         if slots = 1 && flags = 1 && tests = 3 && sets = 3 && count "@blade_memo_" off = 0 then
+             pass "private_memo_lazy_slot_llvm" "one slot and flag; three uses, each flag-guarded; none with the gate off"
+         else
+             let offCount = count "@blade_memo_" off
+             fail "private_memo_lazy_slot_llvm" ($"slots {slots}, flags {flags}, flag tests {tests}, fills {sets}; gate off: {offCount} slot mentions")
+     | Error e, _ | _, Error e -> fail "private_memo_lazy_slot_llvm" e)
     // G75: a function body evaluates a deferred module map privately; a call
     // from main BEFORE any force is taken, and one AFTER main forced the map
     // is taken too (borrow round, lane x: under the borrow rule no write can
@@ -2450,18 +2517,22 @@ let one = contains(evens, Int64(44))
     { Block = "LLVM Fact Layer"; Passed = passed; Failed = failed; Skipped = 0
       FailedNames = failedNames }
 
-/// Gap G79: an ORDINARY call (no `|> compute` argument) with two failing
-/// arguments evaluates them LEFT TO RIGHT in the llvm lane -- the checked cast
-/// (BL8006) before the later division by zero (BL8013) -- on the out-of-line
-/// and the capturing-inline path alike (the interpreter agrees; the C++ lane's
-/// order is unspecified there, g++ runs right to left: the open G79 row). Run,
-/// not read: the emitted guard order is not the executed order.
+/// Call arguments that WRITE keep their left-to-right order (decision 6,
+/// RULING R1 (e); survey S1 entries S1-W1 and G79 (h)): `bump` writes
+/// `cnt(0) += 1` through a `mut` parameter and returns it; the other argument
+/// reads `cnt(0)`. `f(bump(cnt), cnt(0))` reads the bumped cell (r = 11) and
+/// `1 + f(cnt(0), bump(cnt))` the old one (r = 2), on the out-of-line and the
+/// capturing-inline path alike (the inlined `f` adds `base(0)` = 100). The
+/// llvm lane was right on these; they pinned which of two FAILURES came first
+/// (BL8006 before BL8013), which decision 6 leaves unspecified (R2). Run, not
+/// read. And the nested mixed call (gap G57) the lane used to decline runs
+/// natively with the interpreter's value (survey S1 m02: r = 9).
 ///
 /// Its own block, NOT the fact layer: `test llvm goldens` (the fact layer's
 /// CI step, on Linux) is the toolchain-free gate and must spawn no compiler.
 /// Skipped without clang.
 let runLlvmCallOrderRunTests () : BlockResult =
-    printHeader "LLVM Call Argument Order (G79, compiled and run)"
+    printHeader "LLVM Call Argument Order (write order and G57, compiled and run)"
     let block = "LLVM Call Argument Order"
     let mutable passed = 0
     let mutable failed = 0
@@ -2474,15 +2545,23 @@ let runLlvmCallOrderRunTests () : BlockResult =
         failed <- failed + 1
         failedNames <- failedNames @ [ name ]
         resultLine Fail name detail
-    let ordinaryCall (inlined: bool) =
+    let writeOrder (inlined: bool) (rhs: string) =
+        "type One = Idx<1>\n"
+        + "let mut cnt: Array<Int64 like One> = [0]\n"
+        + "let base: Array<Int64 like One> = [100]\n"
+        + (if inlined then "let f = lambda(p: Int64, q: Int64) -> p * 10 + q + base(0)\n"
+           else "function f(p: Int64, q: Int64) -> Int64 = p * 10 + q\n")
+        + "function bump(c: mut Array<Int64 like One>) -> Int64 = {\n    c(0) = c(0) + 1\n    c(0)\n}\n"
+        + "let r = " + rhs + "\n"
+    let nestedMixed =
         "type Row = Idx<1>\n"
-        + "let a: Array<Int64 like Row> = [1]\n"
-        + "let z: Array<Int64 like Row> = [0]\n"
-        + "let base: Array<Int64 like Row> = [100]\n"
-        + (if inlined then "let f = lambda(k: Int64, m: Int64) -> k + m + base(0)\n"
-           else "function f(k: Int64, m: Int64) -> Int64 = k + m\n")
-        + "let r = f(a((a(0) : Row)), 1 / z(0))\n"
-    let firstAbort name (source: string) (want: string) =
+        + "let a: Array<Int64 like Row> = [0]\n"
+        + "let good = method_for(a) <@> lambda(v) -> v + 1\n"
+        + "let good2 = method_for(a) <@> lambda(v) -> v + 7\n"
+        + "function h(k: Int64, p: Array<Int64 like Row>, q: Array<Int64 like Row>) -> Int64 = k + p(0) + q(0)\n"
+        + "let r = 1 + h(a((a(0) : Row)), good2, good |> compute)\n"
+    // the program must emit natively, run to completion and print `want`
+    let printsValue name (source: string) (want: string) =
         match Build.resolveClang () with
         | None -> skipped <- skipped + 1; resultLine Skip name "no clang (BLADE_LLVM_CLANG)"
         | Some _ ->
@@ -2500,13 +2579,17 @@ let runLlvmCallOrderRunTests () : BlockResult =
             | Ok exe ->
                 match runExeCapture exe with
                 | Error e -> fail name e
-                | Ok (code, _, err) ->
-                    let first = err.Replace("\r\n", "\n").Split('\n') |> Array.tryFind (fun l -> l.StartsWith "error[")
-                    match first with
-                    | Some l when code <> 0 && l.StartsWith ("error[" + want + "]") -> pass name l
-                    | other -> fail name ($"exit {code}, first error {other}, wanted {want}")
-    firstAbort "g79_ordinary_call_left_to_right_out_of_line" (ordinaryCall false) "BL8006"
-    firstAbort "g79_ordinary_call_left_to_right_inlined" (ordinaryCall true) "BL8006"
+                | Ok (code, out, err) ->
+                    let lines = out.Replace("\r\n", "\n").Split('\n') |> Array.map _.Trim()
+                    let printed = (stripTiming out).Replace("\n", "; ")
+                    if code <> 0 then fail name ($"exit {code}: {(err.Trim())}")
+                    elif lines |> Array.contains want then pass name want
+                    else fail name ($"printed [{printed}], wanted {want}")
+    printsValue "write_order_bump_then_read_out_of_line" (writeOrder false "f(bump(cnt), cnt(0))") "r = 11"
+    printsValue "write_order_bump_then_read_inlined" (writeOrder true "f(bump(cnt), cnt(0))") "r = 111"
+    printsValue "write_order_read_then_bump_nested_out_of_line" (writeOrder false "1 + f(cnt(0), bump(cnt))") "r = 2"
+    printsValue "write_order_read_then_bump_nested_inlined" (writeOrder true "1 + f(cnt(0), bump(cnt))") "r = 102"
+    printsValue "g57_nested_mixed_call_runs_native" nestedMixed "r = 9"
     printFooter block [ $"{passed} passed"; $"{failed} failed"; $"{skipped} skipped" ]
     { Block = block; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = failedNames }
 
@@ -3280,8 +3363,11 @@ let s = method_for(v, v) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
 /// `tuples` with the argument-order fix (gap G304): its call- and
 /// member-order programs (G57-G62, G75, G79) used to be walked only by the
 /// nightly `--llvm-backend` lane, so two wrong values went unseen there.
+/// `failure-contract` with decision 6 (2026-12-08): its programs hold what
+/// stays contract when a statement fails (that it fails, and in which
+/// statement; no failure from an untaken arm), in every lane.
 /// Every other category is reachable standalone with `blade test llvm <category>`.
-let defaultCategories = [ "basic"; "functions"; "loops"; "symmetry"; "index-types"; "reynolds"; "recursive-arrays"; "sql-group-by"; "domains"; "sibling-folds"; "tuples"; "multifile" ]
+let defaultCategories = [ "basic"; "functions"; "loops"; "symmetry"; "index-types"; "reynolds"; "recursive-arrays"; "sql-group-by"; "domains"; "sibling-folds"; "tuples"; "multifile"; "failure-contract" ]
 
 /// The MULTI-FILE categories (tests/corpus/<dir>/<test>/*.blade): each test is
 /// lowered as ONE program through `lowerMultiSourceCaptured`, the lowering the
@@ -3319,7 +3405,7 @@ let private clearArtifacts (dir: string) (stems: string list) =
 /// observe state the other left on a shared tree.
 /// `lower` produces a FRESH lowering on every call (each lane consumes its
 /// own, see below).
-let private runCaseWith (dir: string) (name: string) (lower: unit -> Result<Blade.IR.IRProgram, 'e>) : CaseOutcome =
+let private runCaseWith (dir: string) (name: string) (abortPins: string list) (lower: unit -> Result<Blade.IR.IRProgram, 'e>) : CaseOutcome =
     let stem = Build.sanitizeFileName name
     let cppStem = "llvmdiff_cpp_" + stem
     let llStem = "llvmdiff_ll_" + stem
@@ -3329,6 +3415,15 @@ let private runCaseWith (dir: string) (name: string) (lower: unit -> Result<Blad
         // place a dropped runtime guard (BL8006, BL8013, ...) can show up --
         // skipping these is how the group_keys guards went missing unseen.
         let isAbortProbe = name.EndsWith "(aborts)"
+        // An `(aborts)` probe whose `// ABORT:` pin is an ALTERNATION
+        // (`A || B`) says its failing statement has more than one admissible
+        // failure (decision 6: which one is reported is unspecified). For it
+        // the lanes are not compared error line against error line (lead
+        // ruling L5): both must exit nonzero, each must satisfy the test's
+        // pins, and stdout -- what the program printed before the error -- is
+        // compared as for any program. Every other probe keeps the strict
+        // comparison below (exit code and `error[` / `-->` lines equal).
+        let byPins = isAbortProbe && Blade.Tests.Expect.hasAbortAlternation abortPins
         if name.EndsWith "(rejects)" then
             SkippedCase "a reject probe (nothing to compare)"
         else
@@ -3398,9 +3493,17 @@ let private runCaseWith (dir: string) (name: string) (lower: unit -> Result<Blad
                 err.Replace("\r\n", "\n").Split('\n')
                 |> Array.filter (fun l -> l.StartsWith "error[" || l.StartsWith "  --> ")
                 |> List.ofArray
+            let pinsHold (out: string) (err: string) = Blade.Tests.Expect.abortPinsHold (out + "\n" + err) abortPins
             match runExeCapture llExe with
             | Error e -> FailedCase ($"llvm run failed ({llFile}): {e}")
-            | Ok (code, _, err) when cppCode <> 0 && (code <> cppCode || abortLines err <> abortLines cppErr) ->
+            | Ok (code, _, _) when byPins && cppCode <> 0 && code = 0 ->
+                let shownCpp = String.concat " / " (abortLines cppErr)
+                FailedCase ($"the C++ lane aborts and the llvm lane exits 0 ({llFile}); C++: {shownCpp}")
+            | Ok (code, llOut, err) when byPins && cppCode <> 0 && not (pinsHold cppOut cppErr && pinsHold llOut err) ->
+                let show (e: string) = String.concat " / " (abortLines e)
+                let which = if pinsHold cppOut cppErr then "the llvm lane" else "the C++ lane"
+                FailedCase ($"""{which} misses a pin of {String.concat " ; " abortPins} -- cpp exits {cppCode} with [{show cppErr}]; llvm exits {code} with [{show err}] ({llFile})""")
+            | Ok (code, _, err) when not byPins && cppCode <> 0 && (code <> cppCode || abortLines err <> abortLines cppErr) ->
                 let show (e: string) = String.concat " / " (abortLines e)
                 FailedCase ($"abort differs -- cpp exits {cppCode} with [{show cppErr}]; llvm exits {code} with [{show err}] ({llFile})")
             | Ok (code, _, err) when code <> 0 && cppCode = 0 ->
@@ -3411,7 +3514,8 @@ let private runCaseWith (dir: string) (name: string) (lower: unit -> Result<Blad
                     // Keep only what a reader would want: matched artifacts
                     // are regenerable and 300 of them fill a scratch dir.
                     clearArtifacts dir [ cppStem; llStem ]
-                    Matched (if cppCode <> 0 then "both lanes aborted with the same error"
+                    Matched (if cppCode <> 0 && byPins then "both lanes aborted, each satisfying the pins (an alternation: either failure is admissible)"
+                             elif cppCode <> 0 then "both lanes aborted with the same error"
                              elif stripTiming cppOut = "" then "agreed, but neither lane printed a value"
                              else "")
                 | Error diffs ->
@@ -3420,12 +3524,17 @@ let private runCaseWith (dir: string) (name: string) (lower: unit -> Result<Blad
     with ex -> FailedCase ($"harness exception: {ex.Message}")
 
 let private runCase (dir: string) (name: string) (source: string) : CaseOutcome =
-    runCaseWith dir name (fun () -> fst (Lowering.lowerCaptured source))
+    runCaseWith dir name (Blade.Tests.Expect.parseAbortExpectations source) (fun () -> fst (Lowering.lowerCaptured source))
 
 /// runCase over a MULTI-FILE test: the member files lowered as one program
 /// (the corpus runner and `test interp` lower it the same way).
 let private runMultiCase (dir: string) (name: string) (files: (string * string) list) : CaseOutcome =
-    runCaseWith dir name (fun () -> fst (Blade.Runtime.runOnLargeStack (fun () -> Lowering.lowerMultiSourceCaptured files)))
+    runCaseWith dir name (files |> List.collect (snd >> Blade.Tests.Expect.parseAbortExpectations)) (fun () ->
+        // lowered on its own large-stack thread: install its plan tables in THIS
+        // flow, where both emitters run (as a single-file lowering leaves them)
+        let (lowered, plans) = Blade.Runtime.runOnLargeStack (fun () -> (fst (Lowering.lowerMultiSourceCaptured files), Blade.OptimizePlans.plans ()))
+        Blade.OptimizePlans.updatePlans (fun _ -> plans)
+        lowered)
 
 /// The differential sweep over a category list.
 let runLlvmDifferentialTestsFor (categories: string list) : BlockResult =
@@ -3516,62 +3625,69 @@ let runLlvmDifferentialTestsFor (categories: string list) : BlockResult =
 let runLlvmDifferentialTests () : BlockResult =
     runLlvmDifferentialTestsFor defaultCategories
 
-/// Gap G60 (review codex-diff-W4B-B-2 finding 1): ordinary positional reads
-/// of a deferred module map inside a top-level BLOCK keep the statement's
-/// force boundary in the llvm lane -- forced at the START of the whole
-/// statement, as the C++ lane's block pre-pass forces them -- so the two
-/// compiled lanes agree on the value twin (the write after the force: r = 15,
-/// g = [10, 5]) and the first-failure twin (g's BL8013 before the block's
-/// earlier cast). The interpreter evaluates both at the read (r = 7; BL8006):
-/// the inherited C++ / interpreter order gap is OPEN in G60, so these twins
-/// are C++-vs-LLVM differentials here rather than corpus files (`test interp`
-/// would fail them). Skipped without clang or g++.
+/// Gap G60's block-hoist members (decision 6: survey S2 entry "G77 / G60
+/// (block hoist)", S1 X3). The lets of a top-level BLOCK are statements
+/// (RULING R1 (d)): a deferred map a later let reads is forced at THAT let,
+/// after every earlier let's effects and failures. Each twin runs in THREE
+/// lanes -- the interpreter (the reference reading), the llvm lane and the
+/// C++ lane -- and each lane is held to the CONTRACT, not to another lane: an
+/// abort twin must fail in the EARLIER let (its code and line pinned, the
+/// interpreter's verdict); a value twin must complete with the interpreter's
+/// stdout (values and print set). These twins used to pin the C++ and llvm
+/// lanes agreeing on the LATER let's failure (both forced every read of the
+/// block at the statement's start), and their value twins wrote an input of
+/// a printing map, which the borrow rule now refuses (BL4005). Skipped
+/// without clang or g++.
 let runLlvmBlockForceTwins () : BlockResult =
-    printHeader "LLVM Block Force Boundary (C++ vs llvm, G60)"
+    printHeader "LLVM Block Force Boundary (interpreter, llvm and C++ vs the contract, G60)"
     let block = "LLVM Block Force Boundary"
-    let twins =
-        [ "block_reads_after_write_keep_statement_boundary",
-          "type Row = Idx<2>\nlet mut x: Array<Int64 like Row> = [1, 2]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    x(0) = 5\n    g(0) + g(1)\n}\n"
-          "block_reads_after_failing_statement_keep_statement_boundary (aborts)",
-          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    let early = x((x(0) + 5 : Row))\n    g(0) + g(1) + early\n}\n"
-          // codex-diff-W4B-B-3 finding 1: an alias AND later direct reads --
-          // the pre-pass forces g at the statement start, the alias copies
-          "block_alias_with_later_reads_keeps_statement_boundary",
-          "type Row = Idx<2>\nlet mut x: Array<Int64 like Row> = [1, 2]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    x(0) = 5\n    let b = g\n    g(0) + g(1)\n}\n"
-          "block_alias_with_later_reads_after_failing_statement (aborts)",
-          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    let early = x((x(0) + 5 : Row))\n    let b = g\n    g(0) + g(1) + early\n}\n"
-          // finding 2: a tuple INITIALIZER inside the block is covered by the
-          // pre-pass, not member-ordered
-          "block_tuple_initializer_keeps_statement_boundary",
-          "type Row = Idx<2>\nlet mut x: Array<Int64 like Row> = [1, 2]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    x(0) = 5\n    let t = (Int64(0), g(0) + g(1))\n    t[0] + t[1]\n}\n"
-          "block_tuple_initializer_after_failing_statement (aborts)",
-          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    let early = x((x(0) + 5 : Row))\n    let t = (Int64(0), g(0) + g(1))\n    t[0] + t[1] + early\n}\n"
-          // codex-diff-W4B-B-4 finding 1: prodsum operands are pre-pass reads
-          "block_alias_with_later_prodsum_keeps_statement_boundary",
-          "type Row = Idx<2>\nlet mut x: Array<Int64 like Row> = [1, 2]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    x(0) = 5\n    let b = g\n    prodsum(g, g)\n}\n"
-          "block_alias_with_later_prodsum_after_failing_statement (aborts)",
-          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    let early = x((x(0) + 5 : Row))\n    let b = g\n    prodsum(g, g) + early\n}\n"
-          // finding 2: an alias of g must not suppress h's statement-start force
-          "block_alias_of_one_map_reads_of_another",
-          "type Row = Idx<2>\nlet mut x: Array<Int64 like Row> = [1, 2]\nlet g = method_for(x) <@> lambda(v) -> v + 1\nlet h = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    x(0) = 5\n    let b = g\n    h(0) + h(1) + b(0) + b(1)\n}\n"
+    let failing = "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\n"
+    let total = "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 2]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\n"
+    // Some (code, line): the statement that must fail; None: a value twin
+    let twins : (string * string * (string * int) option) list =
+        [ "block_reads_after_failing_let (aborts)",
+          failing + "let r = {\n    let early = x((x(0) + 5 : Row))\n    g(0) + g(1) + early\n}\n", Some ("BL8006", 5)
+          // codex-diff-W4B-B-3 finding 1: an alias AND later direct reads
+          "block_alias_with_later_reads_after_failing_let (aborts)",
+          failing + "let r = {\n    let early = x((x(0) + 5 : Row))\n    let b = g\n    g(0) + g(1) + early\n}\n", Some ("BL8006", 5)
+          // finding 2: a tuple INITIALIZER inside the block
+          "block_tuple_initializer_after_failing_let (aborts)",
+          failing + "let r = {\n    let early = x((x(0) + 5 : Row))\n    let t = (Int64(0), g(0) + g(1))\n    t[0] + t[1] + early\n}\n", Some ("BL8006", 5)
+          // codex-diff-W4B-B-4 finding 1: prodsum operands are positional reads
+          "block_alias_with_later_prodsum_after_failing_let (aborts)",
+          failing + "let r = {\n    let early = x((x(0) + 5 : Row))\n    let b = g\n    prodsum(g, g) + early\n}\n", Some ("BL8006", 5)
+          // finding 2: an alias of g must not suppress h's force
+          "block_alias_of_one_map_reads_of_another_after_failing_let (aborts)",
+          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet g = method_for(x) <@> lambda(v) -> v + 1\nlet h = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    let early = x((x(0) + 5 : Row))\n    let b = g\n    h(0) + h(1) + b(0) + b(1) + early\n}\n", Some ("BL8006", 6)
           // codex-diff-W4B-B-5 finding 1: a TOTAL kernel over a FAILING
-          // deferred input is not "cannot fail"; every collected map is
-          // forced up front in collector order (h, then later)
+          // deferred input is not "cannot fail": the first let forces h, whose
+          // input bad fails (at bad), before the tail's `later` could
           "block_total_kernel_over_failing_input_forced_in_order (aborts)",
-          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet bad = method_for(x) <@> lambda(v) -> 10 / v\nlet h = method_for(bad) <@> lambda(v) -> v + 1\nlet later = method_for(x) <@> lambda(v) -> x((v + 5 : Row))\nlet r = {\n    let first = h(0)\n    first + h(1) + later(0) + later(1)\n}\n"
+          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet bad = method_for(x) <@> lambda(v) -> 10 / v\nlet h = method_for(bad) <@> lambda(v) -> v + 1\nlet later = method_for(x) <@> lambda(v) -> x((v + 5 : Row))\nlet r = {\n    let first = h(0)\n    first + h(1) + later(0) + later(1)\n}\n", Some ("BL8013", 3)
+          // a block's assignment is a statement too (g reads w, not y)
+          "block_assignment_before_later_read (aborts)",
+          "type Row = Idx<2>\nlet mut y: Array<Int64 like Row> = [7, 8]\nlet x: Array<Int64 like Row> = [1, 0]\nlet w: Array<Int64 like Row> = [0, 3]\nlet g = method_for(w) <@> lambda(v) -> 10 / v\nlet r = {\n    y(0) = 5 / x(1)\n    g(0) + g(1)\n}\n", Some ("BL8013", 7)
+          "block_reads_values",
+          total + "let r = {\n    let early = x((x(0) : Row))\n    g(0) + g(1) + early\n}\n", None
+          "block_alias_with_later_reads_values",
+          total + "let r = {\n    let b = g\n    g(0) + g(1) + b(0)\n}\n", None
+          "block_tuple_initializer_values",
+          total + "let r = {\n    let t = (Int64(0), g(0) + g(1))\n    t[0] + t[1]\n}\n", None
+          "block_alias_with_later_prodsum_values",
+          total + "let r = {\n    let b = g\n    prodsum(g, g) + b(0)\n}\n", None
+          "block_alias_of_one_map_reads_of_another_values",
+          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 2]\nlet g = method_for(x) <@> lambda(v) -> v + 1\nlet h = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    let b = g\n    h(0) + h(1) + b(0) + b(1)\n}\n", None
           "block_total_kernel_over_input_values",
-          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 2]\nlet bad = method_for(x) <@> lambda(v) -> 10 / v\nlet h = method_for(bad) <@> lambda(v) -> v + 1\nlet later = method_for(x) <@> lambda(v) -> x((v - 1 : Row))\nlet r = {\n    let first = h(0)\n    first + h(1) + later(0) + later(1)\n}\n"
-          "block_alias_of_one_map_reads_of_another_after_failing_statement (aborts)",
-          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet g = method_for(x) <@> lambda(v) -> v + 1\nlet h = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    let early = x((x(0) + 5 : Row))\n    let b = g\n    h(0) + h(1) + b(0) + b(1) + early\n}\n" ]
+          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 2]\nlet bad = method_for(x) <@> lambda(v) -> 10 / v\nlet h = method_for(bad) <@> lambda(v) -> v + 1\nlet later = method_for(x) <@> lambda(v) -> x((v - 1 : Row))\nlet r = {\n    let first = h(0)\n    first + h(1) + later(0) + later(1)\n}\n", None ]
+    let lanes = [ "interp"; "llvm"; "c++" ]
+    let skipAll (why: string) =
+        printfn "Skipped: %s" why
+        let n = twins.Length * lanes.Length
+        printFooter block [ "0 passed"; "0 failed"; $"{n} skipped" ]
+        { Block = block; Passed = 0; Failed = 0; Skipped = n; FailedNames = [] }
     match Build.resolveClang () with
-    | None ->
-        printfn "Skipped: no clang found."
-        printFooter block [ "0 passed"; "0 failed"; $"{twins.Length} skipped" ]
-        { Block = block; Passed = 0; Failed = 0; Skipped = twins.Length; FailedNames = [] }
-    | Some _ when not Build.capabilities.Value.HasGpp ->
-        printfn "Skipped: requires g++ for the C++ oracle lane."
-        printFooter block [ "0 passed"; "0 failed"; $"{twins.Length} skipped" ]
-        { Block = block; Passed = 0; Failed = 0; Skipped = twins.Length; FailedNames = [] }
+    | None -> skipAll "no clang found."
+    | Some _ when not Build.capabilities.Value.HasGpp -> skipAll "requires g++ for the C++ lane."
     | Some _ ->
     let dir = outputDir
     Directory.CreateDirectory dir |> ignore
@@ -3581,11 +3697,85 @@ let runLlvmBlockForceTwins () : BlockResult =
     let mutable failed = 0
     let mutable skipped = 0
     let mutable names = []
-    for (name, src) in twins do
-        match runCase dir name src with
-        | Matched note -> passed <- passed + 1; resultLine Pass name (if note = "" then "C++ and llvm agree (whole stdout / abort identity)" else note)
-        | SkippedCase why -> skipped <- skipped + 1; resultLine Skip name why
-        | FailedCase why -> failed <- failed + 1; names <- names @ [ name ]; resultLine Fail name why
+    // a fresh lowering per lane: each consumer installs its own analysis
+    // context over the IR it reads (runCaseWith's rule)
+    let lowered (source: string) =
+        match fst (Lowering.lowerCaptured source) with
+        | Error e -> Error ("the front end refuses the twin: " + e)
+        | Ok ir ->
+            match IRValidate.validateIR ir with
+            | Error _ -> Error "IR validation refuses the twin"
+            | Ok ir -> Ok ir
+    // Ok (exit, stdout, stderr), or Error (skip reason)
+    let runLane (lane: string) (name: string) (source: string) : Result<int * string * string, string> =
+        let stem = "blockforce_" + (lane.Replace("+", "p")) + "_" + Build.sanitizeFileName name
+        match lowered source with
+        | Error e -> Error e
+        | Ok ir ->
+        match lane with
+        | "interp" ->
+            let r = Blade.Runtime.runOnLargeStack (fun () -> Blade.Interp.Run.runProgram ir name Blade.Interp.Value.defaultLimits)
+            Ok (r.ExitCode, r.Stdout, r.Stderr)
+        | "llvm" ->
+            match EmitLlvm.tryEmitProgramNamed stem ir with
+            | Error reason -> Error ("llvm lane refused: " + reason)
+            | Ok ll ->
+                clearArtifacts dir [ stem ]
+                let llFile = Path.Combine(dir, stem + ".ll")
+                File.WriteAllText(llFile, ll)
+                match Build.compileLlvmProgram llFile dir with
+                | Error e when Build.BuildFailure.isSkip e -> Error ("skip: " + Build.BuildFailure.text e)
+                | Error e -> Error ("llvm compile: " + Build.BuildFailure.text e)
+                | Ok exe -> runExeCapture exe
+        | _ ->
+            let (cppCode, _warnings) = CodeGen.genSelfContainedProgramFromIR ir stem
+            let unhandled = CodeGen.takeUnhandledIRNodeDiagnostics ()
+            let refusals = CodeGen.takeCodegenRefusalDiagnostics cppCode
+            if not unhandled.IsEmpty || not refusals.IsEmpty then Error "the C++ lane refuses the twin"
+            else
+            clearArtifacts dir [ stem ]
+            let cppFile = Path.Combine(dir, stem + ".cpp")
+            File.WriteAllText(cppFile, cppCode)
+            match Build.compileCpp cppFile dir with
+            | Error e when Build.BuildFailure.isSkip e -> Error ("skip: " + Build.BuildFailure.text e)
+            | Error e -> Error ("C++ compile: " + Build.BuildFailure.text e)
+            | Ok exe -> runExeCapture exe
+    let firstLine (prefix: string) (err: string) =
+        err.Replace("\r\n", "\n").Split('\n') |> Array.tryFind (fun l -> l.StartsWith prefix)
+    for (name, src, want) in twins do
+        let mutable reference = ""
+        for lane in lanes do
+            let label = $"{name} [{lane}]"
+            match runLane lane name src with
+            | Error why ->
+                // a lane that refuses or cannot build the twin fails it (every
+                // twin runs in every lane), except a missing toolchain piece
+                if why.StartsWith "skip: " then
+                    skipped <- skipped + 1; resultLine Skip label why
+                else failed <- failed + 1; names <- names @ [ label ]; resultLine Fail label why
+            | Ok (code, out, err) ->
+                let verdict =
+                    match want with
+                    | Some (bl, line) ->
+                        let e = defaultArg (firstLine "error[" err) "(none)"
+                        let at = defaultArg (firstLine "  --> " err) "(none)"
+                        if code = 0 then Error "completed; the earlier let must fail"
+                        elif not (e.StartsWith ($"error[{bl}]")) then Error ($"first error {e}, wanted {bl}")
+                        elif not (at.TrimEnd().EndsWith ($":{line}")) then Error ($"located {at}, wanted line {line}")
+                        else Ok ($"{bl} at line {line}, the earlier statement")
+                    | None ->
+                        let e = defaultArg (firstLine "error[" err) "(none)"
+                        if code <> 0 then Error ($"exit {code}: {e}")
+                        elif lane = "interp" then
+                            reference <- out
+                            Ok "completes (the reference stdout)"
+                        else
+                            match compareRunsLabeled "interp" lane 3 reference out with
+                            | Ok () -> Ok "the interpreter's values and print set"
+                            | Error diffs -> Error ("stdout differs from the interpreter: " + String.concat " | " diffs)
+                match verdict with
+                | Ok note -> passed <- passed + 1; resultLine Pass label note
+                | Error why -> failed <- failed + 1; names <- names @ [ label ]; resultLine Fail label why
     printFooter block [ $"{passed} passed"; $"{failed} failed"; $"{skipped} skipped" ]
     { Block = block; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = names }
 
@@ -4586,7 +4776,26 @@ let private mustNativeFixtures : (string * string) list =
       // reads -- (rejects) probes now; their twins 213 and 214 write UNRELATED
       // storage, so the same ordered path (out of line and inlined) runs.
       "tuples", "213_call_bare_deferred_alias_after_unrelated_write.blade"
-      "tuples", "214_inlined_call_bare_deferred_alias_after_unrelated_write.blade" ]
+      "tuples", "214_inlined_call_bare_deferred_alias_after_unrelated_write.blade"
+      // Decision 6: programs the lane declined only for failure order run
+      // natively now -- the inlined call forcing an ignored bare argument
+      // (S1-N1), block lets as statements, the nested mixed call (G57), the
+      // later-stage pipeline capture (G242 (2)), the fold whose later operand's
+      // capture hoists (G207 (iii)) and the let-rec step's block alias (G60 (a))
+      "failure-contract", "132_inlined_call_forces_and_prints_ignored_bare_argument.blade"
+      "failure-contract", "136_block_lets_force_and_print_in_order.blade"
+      "failure-contract", "137_nested_mixed_call_values.blade"
+      "failure-contract", "138_nested_mixed_call_function_body_values.blade"
+      "failure-contract", "139_nested_mixed_inlined_call_values.blade"
+      "failure-contract", "141_fold_private_operands_with_later_capture_values.blade"
+      "failure-contract", "143_let_rec_step_block_alias_values.blade"
+      // LEAD L9: an element assignment evaluates its value before its subscripts
+      "failure-contract", "145_element_assignment_value_before_subscript.blade"
+      "failure-contract", "146_element_assignment_writing_subscript_after_value.blade"
+      // wave 2: a computed call argument prints the map it reads (reviewer probe l01)
+      "failure-contract", "147_computed_call_argument_prints_the_map_it_reads.blade"
+      "loops", "899_pipeline_later_stage_capture_value.blade"
+      "functions", "764_pipeline_later_stage_capture_after_failing_stage.blade" ]
 
 let runLlvmMustNativeTestsFor (categories: string list) : BlockResult =
     let block = "LLVM Must-Native"

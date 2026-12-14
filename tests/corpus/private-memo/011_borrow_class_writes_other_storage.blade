@@ -1,0 +1,16 @@
+// TEST: private-memo 011 the borrow judgment admits a call that writes OTHER storage
+// Decision-6 round, lead ruling L19 (the memo's proof is the borrow judgment): `run` reads `seen` privately and
+// calls `bump`, which writes `other` through a `mut` parameter -- storage `seen` does not read. The old
+// never-written closure declined the memo for it (a statement naming the storage writes something); the borrow
+// judgment accepts the program, so `private-memo v1` admits `seen`. Twin: 014 (the write hits `seen`'s input).
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [1]
+let mut other: Array<Int64 like Row> = [0]
+let seen = method_for(a) <@> lambda(v) -> v * 10
+function bump(c: mut Array<Int64 like Row>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+function run() -> Int64 = bump(other) + seen(0)
+let r = run() + run()
+// EXPECT: r = 23

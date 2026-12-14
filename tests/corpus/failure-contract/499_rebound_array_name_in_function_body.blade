@@ -1,0 +1,25 @@
+// TEST: Rebound Array Name Before A Rebinding Argument In A Function Body
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer N1 (lane i2); LEAD.md L10 (corrected), L20; RULING R1 (a), (e).
+// A name that an assignment REBINDS is read where it is written: an earlier argument
+// naming it is the value from before a later argument's rebinding.
+// The same call as a function's body (the function body's own ordered split of the arguments):
+// f(1) = 30107 and, with arr3 reset to [3] and a read of an array the rebinding does not touch,
+// g(1) = 30100.
+// The C++ lane gave 70107 and 70100.
+// ----------------------------------------------------------------------------
+type One = Idx<1>
+function rd3(a: Array<Int64 like One>, k: Int64, s: Int64) -> Int64 = a(0) * 10000 + k * 100 + s
+let mut arr3: Array<Int64 like One> = [3]
+let mut other: Array<Int64 like One> = [0]
+function swap3(q: Int64) -> Int64 = { arr3 = [7]
+    q }
+function f(q: Int64) -> Int64 = rd3(arr3, swap3(q), arr3(0))
+function g(q: Int64) -> Int64 = rd3(arr3, swap3(q), other(0))
+let r = f(1)
+let r2 = { arr3 = [3]
+    g(1) }
+// EXPECT: arr3 = [7]
+// EXPECT: other = [0]
+// EXPECT: r = 30107
+// EXPECT: r2 = 30100

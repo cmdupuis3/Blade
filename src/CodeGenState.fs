@@ -179,6 +179,11 @@ type CodeGenContext = {
     /// binding they attach to. Empty unless BLADE_TILE_CACHE is set.
     TilePlans: Map<string, TilePlan>
     TileReads: Map<IRId, TilePlan>
+    /// The callable whose BODY is being emitted (None: main's top level). Set by
+    /// CodeGen.genFuncDef / genFuncDefAsLambda for their body; read by the private
+    /// memo's emission (decision 6, private-memo v1): a force inside a callable body
+    /// is a private use the plan may serve from its slot.
+    MemoCallable: IRId option
     /// Accumulated code generation warnings (unsupported IR nodes, fallbacks, etc.)
     Warnings: string list ref
 }
@@ -579,6 +584,48 @@ type internal EmissionChannels =
       /// See the note at `streamedLeaksCell` in CodeGenState.fs.
       StreamedLeaks: (string * string * string) list ref }
 
+/// ONE SLOT OF THE PRIVATE MEMO the C++ lane builds (decision 6, private-memo v1;
+/// m_scratch EMISSION.md section 3). File-scope static storage: a dense pool
+/// wrapper, its own extents table and a filled flag, declared ahead of every
+/// function (CodeGen.memoSlotDecls) so a file-scope function, a main-local lambda
+/// and a lifted kernel all reach the same slot; filled at the first executed
+/// private use (CodeGenBinding.memoServedForce) and freed at main's exit
+/// (CodeGen.memoSlotFrees). `Locked`: the flag is a `std::atomic<bool>` and every
+/// use fills double-checked under `#pragma omp critical(blade_memo_<id>)` (fill
+/// mode locked). `Served`: the callables whose private forces the slot
+/// serves -- the plan's listed uses and what IRMono derived from them (a lane may
+/// serve fewer uses than the plan lists, never more).
+type MemoSlot =
+    { Plan: Blade.OptimizePlans.PrivateMemoPlan
+      /// The map's array type (the alias class root's).
+      Type: IRType
+      Slot: string
+      Flag: string
+      Ext: string
+      Elem: string
+      /// The pool's skeleton rank (one level per flat subscript).
+      Rank: int
+      /// The slot's C++ wrapper type (`cppArrayTypeStr` of the map's type).
+      CppType: string
+      /// A COMPACT pool (SymIdx / AntisymIdx / HermitianIdx groups, lead ruling L25):
+      /// filled through the stored-copy form of its storage kind, freed by the
+      /// routine that storage kind's allocate pairs with (`Free`).
+      Compact: bool
+      /// A compact slot's free at main's exit (`routine<args>`), set by the first
+      /// fill emitted; a dense slot's is the dense `deallocate`.
+      Free: string ref
+      Locked: bool
+      /// EAGER (lead ruling L30, fill mode eager: the whole fill is proved total):
+      /// filled once at the map's binding in its module's top-level code
+      /// (CodeGen.genModuleBinding), unguarded; no flag is declared and every use
+      /// reads the slot with no test, as a stored array.
+      Eager: bool
+      Served: Set<IRId>
+      /// The served callables whose holder is a deep COPY of the slot (the plan's
+      /// `mustCopyIn` of the listed callable, or of the listed origin a derived
+      /// callable comes from): a use there escapes or may write the value.
+      CopyIn: Set<IRId> }
+
 /// Tables one binding's emission leaves for a later binding, the print pass or a scope exit.
 type internal EmissionTables =
     { /// Ids of module-level DEFERRED bindings codegen actually FORCED (materialized
@@ -649,6 +696,47 @@ type internal EmissionTables =
       /// with a refusal sentinel settled exactly like a streamed leak. Removal on ANY
       /// force keeps the check conservative (no refusal of a name some scope stores).
       DeferredUnstored: Map<IRId, string> ref
+      /// THE READ HELPERS of this program (decision 6, Lowering's `__bfr` shape: no
+      /// captures, one subscript of a deferred module binder by exactly its own
+      /// parameters) -> the binder they read, as `IRVar (d, its type)`, whether or
+      /// not CodeGen.rewriteOneCellReads rewrote the body. A recogniser that reads a
+      /// kernel's cell reads asks it back (CodeGenBinding.tryGenOrbitActionCpp).
+      ReadHelperMaps: Map<IRId, IRExpr> ref
+      /// The callables that read a deferred module map privately (a read helper or
+      /// a body naming the map), named ONLY as the head of a call (never passed,
+      /// stored or returned as a value) and never recursive: a main-local one is
+      /// bound as a plain C++ lambda (`auto`), not a type-erased `std::function`,
+      /// so its call inlines (CodeGen.genFuncDefAsLambdaCore).
+      PlainCallables: Set<IRId> ref
+      /// THE SLOT READERS (the private memo's run-time loop versioning): per read
+      /// helper served by a built slot, (the helper's C++ name, its reader's -- a
+      /// file-scope function that reads the cell from the slot with no flag test --
+      /// and the C++ test that the slot is filled). CodeGen.installMemoSlotReaders.
+      MemoSlotReaders: (string * string * string) list ref
+      /// The maps whose EAGER fill is being emitted (CodeGenBinding.memoFillLines):
+      /// a force of one of them inside its own fill evaluates it, never its slot.
+      MemoFilling: Set<IRId> ref
+      /// THE PROGRAM'S TOP-LEVEL BINDINGS for the totality reading
+      /// (CodeGenBinding.deferredBinderIsTotal, routed change 2 of lane m): id ->
+      /// (proved stored by OptimizeStorage.storedArrayProof in its own module, its
+      /// value). A streamed provider read is never proved stored: its store is read
+      /// while a map over it is traversed. None for an id no module binds (a local
+      /// of a function body). Installed per program assembly (CodeGen).
+      TopLevelStored: (IRId -> (bool * IRExpr) option) ref
+      /// THE DEFERRED MODULE VALUES A CALLABLE MAY NAME (decision 6, L18 / L22): module
+      /// binding id -> its deferred value, for every module let of a map (or another
+      /// deferred form) with no `|> compute`. A callable's capture of one is a MARKER
+      /// ("this body names deferred module map d"), never a parameter: the body evaluates d
+      /// privately where its executing statement uses it, as a named function's body does
+      /// (CodeGen.genFuncDef, captureParamDecls, CodeGenExprSupport.captureForwardArgs).
+      /// Installed once per program by CodeGen.installDeferredCaptureValues.
+      DeferredCaptureValues: Map<IRId, IRExpr> ref
+      /// THE PRIVATE MEMO'S SLOTS THIS PROGRAM BUILDS (decision 6, private-memo v1,
+      /// m_scratch EMISSION.md): every member of an admitted alias class -> its slot,
+      /// for the plans the C++ lane builds (a declined plan has no entry: its uses
+      /// evaluate privately, as with the gate off). Installed once per program by
+      /// CodeGen.installPrivateMemoSlots.
+      MemoSlots: Map<IRId, MemoSlot> ref
       /// The LU column-major companions THIS program emitted (gap G109, round 4
       /// wave 4 lane K; Blade.Optimize.LuCompanionTable admits, the C++ emitter
       /// builds): factor binding id -> the C++ name of the `blade_lu_cm` object
@@ -808,6 +896,13 @@ let internal newCppEmission () : CppEmission =
             GroupingStaticRows = ref Map.empty
             StreamedBindings = ref Map.empty
             DeferredUnstored = ref Map.empty
+            DeferredCaptureValues = ref Map.empty
+            ReadHelperMaps = ref Map.empty
+            PlainCallables = ref Set.empty
+            MemoSlotReaders = ref []
+            MemoFilling = ref Set.empty
+            TopLevelStored = ref (fun _ -> None)
+            MemoSlots = ref Map.empty
             LuCompanion = ref Map.empty
             RecReplayActive = ref None
             StreamBufDecls = ref Set.empty
@@ -2016,6 +2111,201 @@ let noteDeferredStored (id: IRId) : unit =
     let cell = deferredUnstoredCell ()
     if Map.containsKey id cell.Value then cell.Value <- Map.remove id cell.Value
 
+/// The deferred value of a module binding a callable may capture (the marker table,
+/// CppEmission.Tables.DeferredCaptureValues); None for anything else.
+let deferredCaptureValue (id: IRId) : IRExpr option = Map.tryFind id (emission ()).Tables.DeferredCaptureValues.Value
+
+/// Install the marker table of the program being emitted.
+let setDeferredCaptureValues (m: Map<IRId, IRExpr>) : unit = (emission ()).Tables.DeferredCaptureValues.Value <- m
+
+/// Is this capture a deferred-module-value MARKER (never a parameter)?
+let isDeferredCaptureMarker (id: IRId) : bool = Map.containsKey id (emission ()).Tables.DeferredCaptureValues.Value
+
+/// The read helpers of the program being emitted -> the binder each reads.
+let readHelperMaps () : Map<IRId, IRExpr> = (emission ()).Tables.ReadHelperMaps.Value
+
+/// Install the read-helper table (CodeGen.rewriteOneCellReads).
+let setReadHelperMaps (m: Map<IRId, IRExpr>) : unit = (emission ()).Tables.ReadHelperMaps.Value <- m
+
+/// The read helpers bound as a plain C++ lambda (CodeGen.rewriteOneCellReads).
+let plainCallables () : Set<IRId> = (emission ()).Tables.PlainCallables.Value
+
+/// Install them (CodeGen.rewriteOneCellReads).
+let setPlainCallables (s: Set<IRId>) : unit = (emission ()).Tables.PlainCallables.Value <- s
+
+/// Install the slot readers (CodeGen.installMemoSlotReaders).
+let setMemoSlotReaders (rs: (string * string * string) list) : unit = (emission ()).Tables.MemoSlotReaders.Value <- rs
+
+/// RUN-TIME LOOP VERSIONING ON THE SLOT FLAGS (the private memo, the review's
+/// cost defect, item 3). A traversal cell's rendered body that calls read helpers
+/// served by built slots has a HOT twin: the same text with each such call a call
+/// of the helper's slot reader (no flag test, no fill). Returns (the C++ test that
+/// every slot the body reads is filled, the hot body), or None when the body calls
+/// no such helper. The twin is taken only where that test holds at run time, and
+/// then each read is exactly what the helper would return: the slot holds the
+/// map's cells (a filled slot is never refilled or written).
+let memoHotBody (body: string) : (string * string) option =
+    let hits =
+        (emission ()).Tables.MemoSlotReaders.Value
+        |> List.filter (fun (helper, _, _) ->
+            System.Text.RegularExpressions.Regex.IsMatch(body, @"(?<![A-Za-z0-9_])" + System.Text.RegularExpressions.Regex.Escape helper + @"\("))
+    if hits.IsEmpty then None
+    else
+        let hot =
+            hits |> List.fold (fun (b: string) (helper, reader, _) ->
+                System.Text.RegularExpressions.Regex.Replace(b, @"(?<![A-Za-z0-9_])" + System.Text.RegularExpressions.Regex.Escape helper + @"\(", reader + "(")) body
+        let test = hits |> List.map (fun (_, _, t) -> t) |> List.distinct |> String.concat " && "
+        Some (test, hot)
+
+/// A traversal LOOP versioned on the slot flags: `emit lo hi body` writes the loop
+/// over [lo, hi) with cell body `body`. When the body reads slot-served helpers
+/// (memoHotBody): the first cell runs the body as written if a slot is not yet
+/// filled (it fills the slots it reads, or fails exactly where the loop would);
+/// then the remaining cells run the hot body if every slot is filled, else the
+/// body as written. Only a run-time fact (the flags) selects the hot loop. The
+/// cells run in the same order and each once; a licensed fold splits its first
+/// cell off, an unlicensed one keeps its ascending chain. `hiName` is the loop's
+/// upper bound, already declared; the lines declare `__rlo` in the caller's
+/// block.
+let memoVersionedLoop (ind: string) (hiName: string) (body: string) (emit: string -> string -> string -> string list) : string list option =
+    match memoHotBody body with
+    | None -> None
+    | Some (test, hot) ->
+        Some (
+            [ $"{ind}size_t __rlo = 0;"
+              $"{ind}if (BLADE_UNLIKELY(!({test})) && {hiName} > 0) {{" ]
+            @ (emit "0" "1" body |> List.map (fun s -> ind + "    " + s))
+            @ [ $"{ind}    __rlo = 1;"
+                $"{ind}}}"
+                $"{ind}if ({test}) {{" ]
+            @ (emit "__rlo" hiName hot |> List.map (fun s -> ind + "    " + s))
+            @ [ $"{ind}}} else {{" ]
+            @ (emit "__rlo" hiName body |> List.map (fun s -> ind + "    " + s))
+            @ [ $"{ind}}}" ])
+
+/// Install the private memo's built slots of the program being emitted (by every
+/// member of each alias class).
+let setMemoSlots (m: Map<IRId, MemoSlot>) : unit = (emission ()).Tables.MemoSlots.Value <- m
+
+/// Every built slot once (by its map), in map-id order.
+let memoSlots () : MemoSlot list =
+    (emission ()).Tables.MemoSlots.Value |> Map.toList |> List.map snd |> List.distinctBy _.Plan.MapId |> List.sortBy _.Plan.MapId
+
+/// The slot that serves a private force of `id` inside the body of `callable`
+/// (None at main's top level, for a callable the plan does not list, for a map
+/// the lane does not build).
+let memoSlotServing (id: IRId) (callable: IRId option) : MemoSlot option =
+    match callable, Map.tryFind id (emission ()).Tables.MemoSlots.Value with
+    | Some c, Some s when s.Served.Contains c -> Some s
+    // an EAGER slot is filled at the map's binding, before anything after it in
+    // program order can force the map: every force reads it (main's statements
+    // and an unlisted callable through a copy, memoServedForce), except the
+    // force inside its own fill
+    | _, Some s when s.Eager && not ((emission ()).Tables.MemoFilling.Value.Contains s.Plan.MapId) -> Some s
+    | _ -> None
+
+/// Install the program's top-level storage facts from every module (the shared
+/// proof, OptimizeStorage.storedArrayProof, in the module that binds each id).
+let installTopLevelStored (modules: IRModule list) : unit =
+    let owner = System.Collections.Generic.Dictionary<IRId, IRModule * IRBinding>()
+    for m in modules do
+        for b in m.Bindings do
+            if not (owner.ContainsKey b.Id) then owner[b.Id] <- (m, b)
+    let proofs = System.Collections.Generic.Dictionary<string, IRBinding -> Result<string * IRBinding list, string>>()
+    let verdicts = System.Collections.Generic.Dictionary<IRId, bool>()
+    (emission ()).Tables.TopLevelStored.Value <-
+        fun id ->
+            match owner.TryGetValue id with
+            | true, (m, b) ->
+                let stored =
+                    match verdicts.TryGetValue id with
+                    | true, v -> v
+                    | _ ->
+                        let pf =
+                            match proofs.TryGetValue m.Name with
+                            | true, pf -> pf
+                            | _ ->
+                                let pf = Blade.OptimizeStorage.storedArrayProof m
+                                proofs[m.Name] <- pf
+                                pf
+                        let v = Result.isOk (pf b)
+                        verdicts[id] <- v
+                        v
+                Some (stored, b.Value)
+            | _ -> None
+
+/// The top-level storage fact of `id` (installTopLevelStored); None for a local.
+let topLevelStored (id: IRId) : (bool * IRExpr) option = (emission ()).Tables.TopLevelStored.Value id
+
+/// Is a slot's fill being emitted? (Its producer writes nothing and keeps
+/// nothing: condition 4 of the plan, so a slot it reads is read in place.)
+let memoFillActive () : bool = not (emission ()).Tables.MemoFilling.Value.IsEmpty
+
+/// Run `f` while the eager fill of `slot` is being emitted.
+let withMemoFilling (slot: MemoSlot) (f: unit -> 'T) : 'T =
+    let cell = (emission ()).Tables.MemoFilling
+    let saved = cell.Value
+    cell.Value <- Set.add slot.Plan.MapId saved
+    try f () finally cell.Value <- saved
+
+/// The slot of `id`'s alias class, whoever forces it (the module-level force).
+let memoSlotOf (id: IRId) : MemoSlot option = Map.tryFind id (emission ()).Tables.MemoSlots.Value
+
+/// `body` (already indented for its depth: `ind` + 4 lazy, `ind` + 12 locked) run
+/// once, the first time control reaches it: the slot's filled-flag guard. LAZY: a
+/// plain flag test (every use is serial). LOCKED (fill mode locked): an acquire load, then the double-checked fill under
+/// `#pragma omp critical(blade_memo_<id>)` and a release store -- a use inside
+/// a team fills at most once, and a failing fill panics there (the runtime's
+/// first-thread-wins panic). With thread emission off the critical section is
+/// not written (no team can run).
+let memoGuarded (ind: string) (slot: MemoSlot) (body: string list) : string list =
+    let f = slot.Flag
+    // the slow path is an out-of-line lambda run once (BLADE_COLD_LAMBDA), so the
+    // use is one flag test and one read and inlines into a traversal's cell
+    if slot.Eager then
+        // EAGER: run where it stands (the map's binding), once, unguarded
+        [ $"{ind}{{" ] @ body @ [ $"{ind}}}" ]
+    elif not slot.Locked then
+        [ $"{ind}if (BLADE_UNLIKELY(!{f})) [&]() BLADE_COLD_LAMBDA {{" ] @ body @ [ $"{ind}    {f} = true;"; $"{ind}}}();" ]
+    else
+        [ $"{ind}if (BLADE_UNLIKELY(!{f}.load(std::memory_order_acquire))) [&]() BLADE_COLD_LAMBDA {{" ]
+        @ (if ompThreadEmissionEnabled () then [ $"{ind}    #pragma omp critical(blade_memo_{slot.Plan.MapId})" ] else [])
+        @ [ $"{ind}    {{"
+            $"{ind}        if (!{f}.load(std::memory_order_relaxed)) {{" ]
+        @ body
+        @ [ $"{ind}            {f}.store(true, std::memory_order_release);"
+            $"{ind}        }}"
+            $"{ind}    }}"
+            $"{ind}}}();" ]
+
+/// Copy the stored dense array `src` (a C++ name) into the slot: the slot owns
+/// its pool and its extents table, so nothing `src` shares (a borrowed extents
+/// table, a scope's free, a later move) reaches it.
+let memoStoreLines (ind: string) (slot: MemoSlot) (src: string) : string list =
+    let t = $"typename promote<{slot.Elem}, {slot.Rank}>::type"
+    [ $"{ind}for (size_t __blade_memo_r = 0; __blade_memo_r < {slot.Rank}; __blade_memo_r++) {slot.Ext}[__blade_memo_r] = {src}.extents[__blade_memo_r];"
+      $"{ind}{slot.Slot} = {{ allocate<{t}, nullptr>({slot.Ext}), {slot.Ext} }};"
+      $"{ind}{{ const size_t __blade_memo_n = count_leaves<{t}, nullptr>({slot.Ext}); if (__blade_memo_n > 0) std::copy_n(pool_base({src}.data), __blade_memo_n, pool_base({slot.Slot}.data)); }}" ]
+
+/// The file-scope declarations of a slot (ahead of every function).
+let memoSlotDeclLines (slot: MemoSlot) : string list =
+    let p = slot.Plan
+    [ $"// private-memo v1 (decision 6): the slot of `{p.MapName}`, fill mode {Blade.OptimizePrivateMemo.fillModeName p.FillMode}, held to the end of main"
+      $"static {slot.CppType} {slot.Slot} = {{ nullptr, nullptr }};"
+      $"static size_t {slot.Ext}[{slot.Rank}] = {{ 0 }};" ]
+    @ (if slot.Eager then []
+       elif slot.Locked then [ $"static std::atomic<bool> {slot.Flag}{{false}};" ]
+       else [ $"static bool {slot.Flag} = false;" ])
+
+/// The free of a filled slot at main's exit (L16: held to the end of main). An
+/// eager slot has no flag: its pool is non-null once its binding ran.
+let memoSlotFreeLines (ind: string) (slot: MemoSlot) : string list =
+    let filled = if slot.Eager then $"{slot.Slot}.data != nullptr" elif slot.Locked then $"{slot.Flag}.load()" else slot.Flag
+    if slot.Compact && slot.Free.Value = "" then []   // no fill was emitted: nothing to free
+    else
+    let free = if slot.Compact then slot.Free.Value else $"deallocate<typename promote<{slot.Elem}, {slot.Rank}>::type, nullptr>"
+    [ $"{ind}if ({filled}) {free}({slot.Slot}.data, {slot.Slot}.extents);" ]
+
 /// Treat `names` as declared until the handle is disposed: a lifted function
 /// receives each capture as a parameter of that name.
 let maskDeferredNames (names: string list) : System.IDisposable =
@@ -2154,6 +2444,7 @@ let emptyContext () = {
     MutableArrayLets = Set.empty
     TilePlans = Map.empty
     TileReads = Map.empty
+    MemoCallable = None
     Warnings = ref []
 }
 

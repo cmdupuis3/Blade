@@ -1,0 +1,26 @@
+// TEST: Function Body Nested Block Later Spine Read (aborts)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f, review finding F1 inside one statement (lead
+// ruling L11; RULING R1 (d): the lets of a block are statements).
+// A block nested in a body statement: its first let reads `forcing` in an
+// untaken arm, its last reads it on the block's spine, a let between them
+// divides by zero. A read in a nested block's lets does not exempt the
+// statement's off-spine uses: the arm's read is placed, and the first
+// failure is the division's (BL8013), as in the interpreter.
+// ----------------------------------------------------------------------------
+type A = Array<Float64 like Idx<1>>
+let mut backing: A = [-1.0]
+let forcing = method_for(backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
+let v: A = [1.0]
+let zz: Array<Int64 like Idx<1>> = [0]
+function f(x: Float64) -> Int64 = {
+    let s = 1 + {
+        let t = if x > 0.0 then forcing(0) else 1
+        let b = 5 / zz(0)
+        let c = forcing(0)
+        t + b + c
+    }
+    s
+}
+let r = f(-2.0)
+// ABORT: integer division by zero

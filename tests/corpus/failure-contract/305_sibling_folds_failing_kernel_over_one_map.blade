@@ -1,0 +1,18 @@
+// TEST: Sibling folds over one deferred map, one kernel may fail: that fold keeps its serial chain
+// ----------------------------------------------------------------------------
+// Decision 6, lead ruling L3, survey S4's G51 (b), RULING R3. Two folds of one uncomputed
+// map: the sibling-fold pass does not join a fold whose kernel may fail (its own admission),
+// so each fold is emitted on its own, and the first one -- a comm kernel that may fail --
+// used to take the K-lane form (BL8014 in the default C++ build only). It keeps the serial
+// chain now; the `(+)` fold keeps its fast form.
+// ----------------------------------------------------------------------------
+type I = Idx<4000>
+let big: Float64 = 9.0e18
+let neg: Float64 = -9.5e18
+let nil: Float64 = 0.0
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> (if i == 0 then big else (if i == 1 then neg else nil)) |> compute
+let m = method_for(x) <@> lambda(v) -> v
+let s1 = reduce(m, lambda(p: Float64, q: Float64) where comm(p, q) -> Float64(Int64(floor(p + q))), 0.0)
+let s2 = reduce(m, (+))
+// EXPECT: s1 = -5e+17
+// EXPECT: s2 = -5e+17

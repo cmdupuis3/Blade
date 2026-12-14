@@ -25,8 +25,13 @@
 //                 difference there is a compiler bug, not the borrow class.
 //   FAILURE-ONLY  the difference is ONLY where or whether a failure fires
 //                 (one reading fails and the other does not, or both fail
-//                 differently): decision 6 of the deep-review page is not
-//                 decided (R6), so it is its own column, never a value verdict.
+//                 differently): its own column, never a value verdict. Reading
+//                 A evaluates an uncomputed value at its BINDING, which no
+//                 admissible evaluation does when nothing in that statement
+//                 forces it, so A's failures say nothing about the failure
+//                 contract (decision 6, 2026-12-08: which failure of one
+//                 statement is reported is unspecified; that a statement
+//                 fails, and which statement, is not).
 //   UNSUPPORTED   the interpreter skipped the program under either reading
 //                 (interp-unsupported, an interpreter fault, or the time limit).
 // Programs the front end refuses (reject probes, refused sources) are counted
@@ -154,12 +159,15 @@ let private readingTimeoutMs () : int =
 /// Run.runProgramPrinting), returning the outcome and the uncomputed
 /// bindings the walk printed.
 let runReadingPrinting (reading: Blade.Interp.Value.DeferReading) (printDeferred: Set<string> option)
-                       (program: IRProgram) (name: string) : ReadingOutcome * Set<string> =
+                       (plans: Blade.OptimizePlans.OptimizerPlans) (program: IRProgram) (name: string) : ReadingOutcome * Set<string> =
     let limit = readingTimeoutMs ()
-    let task = Task.Run(fun () -> Run.runProgramPrinting reading printDeferred program name Blade.Interp.Value.defaultLimits)
+    // the program's own plan tables in the walk's flow (Runner.withLoweredPlans)
+    let task = Task.Run(fun () -> withLoweredPlans plans (fun () -> Run.runProgramPrinting reading printDeferred program name Blade.Interp.Value.defaultLimits))
     if not (task.Wait limit) then (Skipped (sprintf "timed out (>%gs)" (float limit / 1000.0)), Set.empty)
     else
         let (r, printed) = task.Result
+        // the transport check (lead ruling L27): a foreign table fails the test
+        requirePlanTransport r
         if r.ExitCode = Run.ExitOk then (Ran (printedEntries r.Stdout), printed)
         elif r.ExitCode = Run.ExitPanic then (Failed (r.Stderr.Trim()), Set.empty)
         elif r.ExitCode = Run.ExitUnsupported then (Skipped (firstLine r.Stderr), Set.empty)
@@ -167,15 +175,15 @@ let runReadingPrinting (reading: Blade.Interp.Value.DeferReading) (printDeferred
 
 /// One interpreter walk under `reading` (no print set: under a reading no
 /// uncomputed binding prints).
-let runReading (reading: Blade.Interp.Value.DeferReading) (program: IRProgram) (name: string) : ReadingOutcome =
-    fst (runReadingPrinting reading None program name)
+let runReading (reading: Blade.Interp.Value.DeferReading) (plans: Blade.OptimizePlans.OptimizerPlans) (program: IRProgram) (name: string) : ReadingOutcome =
+    fst (runReadingPrinting reading None plans program name)
 
 /// The uncomputed bindings the interpreter's OWN schedule prints for a
 /// program (COMMON R5 as rewritten: printing is a use, and a binding prints
 /// under a reading exactly when it prints today). Empty when today's run
 /// fails or is skipped.
-let todaysPrintSet (program: IRProgram) (name: string) : Set<string> =
-    snd (runReadingPrinting Blade.Interp.Value.ReadingToday None program name)
+let todaysPrintSet (plans: Blade.OptimizePlans.OptimizerPlans) (program: IRProgram) (name: string) : Set<string> =
+    snd (runReadingPrinting Blade.Interp.Value.ReadingToday None plans program name)
 
 /// Run a front-end pass for READING A: the type checker keeps the NAME of an
 /// uncomputed map a fold reads (TypeCheckInferReduce.frontEndReadingAtBinding)
@@ -204,20 +212,21 @@ let withReadingAFrontEnd (f: unit -> 'T) : 'T =
 /// binding prints under both readings exactly when today's schedule prints it
 /// -- reading A the cells evaluated at its binding, reading B the cells
 /// evaluated at the end of the program -- and what it prints is compared.
-let judgeProgram (programA: Result<IRProgram, string>) (programB: IRProgram) (name: string) : Verdict =
+let judgeProgram (programA: Result<IRProgram * Blade.OptimizePlans.OptimizerPlans, string>) (programB: IRProgram)
+                 (plansB: Blade.OptimizePlans.OptimizerPlans) (name: string) : Verdict =
     underPipelineLock (fun () ->
-        let printSet = Some (todaysPrintSet programB name)
+        let printSet = Some (todaysPrintSet plansB programB name)
         let a =
             match programA with
-            | Ok pa -> fst (runReadingPrinting Blade.Interp.Value.ReadingAtBinding printSet pa name)
-            | Error _ -> fst (runReadingPrinting Blade.Interp.Value.ReadingAtBinding printSet programB name)
-        let b = fst (runReadingPrinting Blade.Interp.Value.ReadingAtUse printSet programB name)
+            | Ok (pa, plansA) -> fst (runReadingPrinting Blade.Interp.Value.ReadingAtBinding printSet plansA pa name)
+            | Error _ -> fst (runReadingPrinting Blade.Interp.Value.ReadingAtBinding printSet plansB programB name)
+        let b = fst (runReadingPrinting Blade.Interp.Value.ReadingAtUse printSet plansB programB name)
         judge (programWritesNothing programB) a b)
 
 /// A program's front end: the validated IR of the reading-A pass (or why it
 /// refused) and of the ordinary pass, or why the ordinary pass refused.
 type private FrontEnd =
-    | Lowered of Result<IRProgram, string> * IRProgram
+    | Lowered of Result<IRProgram * Blade.OptimizePlans.OptimizerPlans, string> * IRProgram * Blade.OptimizePlans.OptimizerPlans
     | Refused of string
 
 /// How many programs are in flight at once (front end ahead + the walk).
@@ -259,10 +268,11 @@ let private runDirectory (strict: bool) (tmpRoot: string) (dir: string) (fail: s
                     else
                         let lower () =
                             underPipelineLock (fun () ->
-                                let (lowered, _) = Blade.Runtime.runOnLargeStack (fun () -> Blade.Lowering.lowerMultiSourceCaptured files)
-                                lowered |> Result.bind (fun ir -> Blade.IRValidate.validateIR ir |> Result.mapError (String.concat "; ")))
+                                // the plans read in the lowering's own flow (withLoweredPlans)
+                                let (lowered, plans) = Blade.Runtime.runOnLargeStack (fun () -> (fst (Blade.Lowering.lowerMultiSourceCaptured files), Blade.OptimizePlans.plans ()))
+                                lowered |> Result.bind (fun ir -> Blade.IRValidate.validateIR ir |> Result.mapError (String.concat "; ")) |> Result.map (fun ir -> (ir, plans)))
                         match lower () with
-                        | Ok ir -> Lowered (withReadingAFrontEnd lower, ir)
+                        | Ok (ir, plans) -> Lowered (withReadingAFrontEnd lower, ir, plans)
                         | Error e -> Refused (firstLine e)))
             |> Array.ofList
         else
@@ -274,7 +284,9 @@ let private runDirectory (strict: bool) (tmpRoot: string) (dir: string) (fail: s
                     else
                         let r = runFullTest name source tmpRoot false
                         match r.IRResult with
-                        | Ok ir -> Lowered (withReadingAFrontEnd (fun () -> (runFullTest name source tmpRoot false).IRResult), ir)
+                        | Ok ir ->
+                            let rA () = let ra = runFullTest name source tmpRoot false in ra.IRResult |> Result.map (fun p -> (p, ra.LoweredPlans))
+                            Lowered (withReadingAFrontEnd rA, ir, r.LoweredPlans)
                         | Error e -> Refused (firstLine e)))
             |> Array.ofList
     let fronts = runAhead items (fun (_, fe) -> fe ())
@@ -287,16 +299,17 @@ let private runDirectory (strict: bool) (tmpRoot: string) (dir: string) (fail: s
         let (name, _) = items[i]
         match fronts i with
         | Refused _ -> refused <- refused + 1
-        | Lowered (irA, ir) ->
-            match judgeProgram irA ir name with
-            | Agree -> agree <- agree + 1
-            | FailureOnly d ->
+        | Lowered (irA, ir, plans) ->
+            match (try Ok (judgeProgram irA ir plans name) with PlanTransportMissing problem -> Error problem) with
+            | Error problem -> fail name problem
+            | Ok Agree -> agree <- agree + 1
+            | Ok (FailureOnly d) ->
                 failureOnly <- failureOnly + 1
                 resultLine Pass name ("FAILURE-ONLY: " + d)
-            | Unsupported d ->
+            | Ok (Unsupported d) ->
                 unsupported <- unsupported + 1
                 resultLine Skip name ("UNSUPPORTED: " + d)
-            | Differ (b, va, vb, noWrites) as v ->
+            | Ok (Differ (b, va, vb, noWrites) as v) ->
                 differ.Add((name, v))
                 let tag = if noWrites then "DIFFER (NO-WRITES: a compiler bug)" else "DIFFER"
                 let detail = $"{tag}: `{b}` is `{firstLine va}` under A, `{firstLine vb}` under B"
@@ -420,20 +433,20 @@ let runOracleOnFile (path: string) : int =
     let tmpRoot = Path.Combine(Path.GetTempPath(), $"blade_borrow_oracle_{Diagnostics.Process.GetCurrentProcess().Id}")
     Directory.CreateDirectory tmpRoot |> ignore
     let r = runFullTest name source tmpRoot false
-    let rA = withReadingAFrontEnd (fun () -> (runFullTest name source tmpRoot false).IRResult)
+    let rA = withReadingAFrontEnd (fun () -> runFullTest name source tmpRoot false)
     (try Directory.Delete(tmpRoot, true) with _ -> ())
     match r.IRResult with
     | Error e ->
         printfn "%s: refused by the front end: %s" name (firstLine e)
         1
     | Ok ir ->
-        let printSet = Some (underPipelineLock (fun () -> todaysPrintSet ir name))
+        let printSet = Some (underPipelineLock (fun () -> todaysPrintSet r.LoweredPlans ir name))
         let show (label: string) (reading: Blade.Interp.Value.DeferReading) =
-            let program =
-                match reading, rA with
-                | Blade.Interp.Value.ReadingAtBinding, Ok irA -> irA
-                | _ -> ir
-            let o = underPipelineLock (fun () -> fst (runReadingPrinting reading printSet program name))
+            let (program, plans) =
+                match reading, rA.IRResult with
+                | Blade.Interp.Value.ReadingAtBinding, Ok irA -> (irA, rA.LoweredPlans)
+                | _ -> (ir, r.LoweredPlans)
+            let o = underPipelineLock (fun () -> fst (runReadingPrinting reading printSet plans program name))
             printfn "--- %s ---" label
             (match o with
              | Ran entries -> for (n, v) in entries do printfn "%s = %s" n v

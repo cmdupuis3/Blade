@@ -1,0 +1,16 @@
+// TEST: A Block Alias And Later Reads After A Failing Let Fail At The Let (aborts)
+// Survey S2 entry "G77 / G60 (block hoist)", S1 X3, S4 T8 / T12; RULING R1 (d): the lets of a block are
+// statements. The C++ lane forced every deferred read of a top-level block before ANY of its lets, so a
+// later let's map failed (BL8013) before an earlier let's cast; each read is now forced just before the
+// let that reads it (lane c, decision-6 round).
+// The block aliases g (`let b = g`, a forcing use) and reads it after the failing let.
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 0]
+let g = method_for(x) <@> lambda(v) -> 10 / v
+let r = {
+    let early = x((x(0) + 5 : Row))
+    let b = g
+    g(0) + g(1) + early
+}
+// ABORT: BL8006
+// ABORT: index cast out of range

@@ -5376,24 +5376,37 @@ let rec internal occursOutsideBlessedPositions (mid: IRId) (e: IRExpr) : bool =
         match c with
         | IRVar (id, _) when id = mid -> false
         | _ -> scan c
+    // A blessed slot whose SIBLINGS may write is not a transient read: the
+    // reference reading takes the name's storage before the sibling runs (L10,
+    // decision-6 reviewer N1), and the C++ lane keeps that order by copying
+    // the wrapper ahead of the sibling (`auto __ord1 = arr3; __ord1[swap3(0)]`,
+    // renderIndexExpr's write order) -- a copy that shares the pool, so a
+    // rebinding copied INTO that pool would show through it (`arr3(swap3(0))`
+    // read 7 for 3). Such an occurrence disqualifies, as a bare name does.
+    let blessedUnlessSiblingsWrite (c: IRExpr) (siblings: IRExpr list) =
+        match c with
+        | IRVar (id, _) when id = mid -> siblings |> List.exists exprMayWrite
+        | _ -> scan c
     match e with
     | IRVar (id, _) -> id = mid
     | IRAssign (target, value) ->
         (match target with
          | LVVar _ -> false                              // the whole-array write itself
-         | LVIndex (b, idxs) -> blessed b || (idxs |> List.exists scan)
+         | LVIndex (b, idxs) -> blessedUnlessSiblingsWrite b idxs || (idxs |> List.exists scan)
          | _ -> scan target)
         || scan value
     | IRIndex (b, idxs, _) ->
         // A FULL read yields a scalar and copies the cell out; a PARTIAL read
         // yields a sub-view that ALIASES the pool (memfree/016's `brow = STG(0)`).
         let isFullRead = (inferExprType e).IsIRTScalar
-        (if isFullRead then blessed b else scan b) || (idxs |> List.exists scan)
+        (if isFullRead then blessedUnlessSiblingsWrite b idxs else scan b) || (idxs |> List.exists scan)
     | IRExtent (b, _) -> blessed b
     | IRReduce (a, k, i) ->
-        blessed a || scan k || (match i with Some x -> scan x | None -> false)
-    | IRReduceCompute (c, k, i) -> blessed c || scan k || scan i
-    | IRProdSum args -> args |> List.exists blessed
+        blessedUnlessSiblingsWrite a (k :: Option.toList i) || scan k || (match i with Some x -> scan x | None -> false)
+    | IRReduceCompute (c, k, i) -> blessedUnlessSiblingsWrite c [ k; i ] || scan k || scan i
+    | IRProdSum args ->
+        args |> List.indexed |> List.exists (fun (j, a) ->
+            blessedUnlessSiblingsWrite a (args |> List.indexed |> List.filter (fun (m, _) -> m <> j) |> List.map snd))
     | ExprShape (children, _) -> children |> List.exists scan
 
 /// Module-level mut array bindings eligible for copy-into-place, mapped to the

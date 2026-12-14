@@ -1,0 +1,13 @@
+// TEST: A Fold Kernel Reading A Map Of Its Own Spine, Then A Write (rejects)
+// Refused at the write (BL4005, formalism 10.2, the borrow): p is an uncomputed
+// map over x, and w = p(0) reads it after the write to x. The fold over p has a
+// kernel that reads extents(q), where q is a deferred map of p; a kernel reads
+// privately where it executes the read, which neither stores p nor ends its
+// borrow. (Gap G214 once forced p under its own name here.)
+let mut x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let p = method_for(x) <@> lambda(v) -> v * 2.0
+let q = method_for(p) <@> lambda(v) -> v + 1.0
+let s = reduce(p, lambda(a, b) -> a + b + Float64(extents(q)), 0.0)
+x(0) = 10.0
+let w = p(0)
+// ERROR: BL4005 @ 10:1

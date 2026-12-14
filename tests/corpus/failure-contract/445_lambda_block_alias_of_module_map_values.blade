@@ -1,0 +1,12 @@
+// TEST: A Lambda Aliasing A Module Map In A Block
+// Wave 3 group (iii) (lane c), LEAD.md L12 / L18 / L22, RULING R1 (a), R3: a deferred module map a callable
+// uses is evaluated PRIVATELY where the executing statement uses it -- never at the closure's formation or a
+// traversal's prelude under its own name -- so it does not print because a callable read it; the lambda
+// twin gives what the named-function twin gives. Agrees today: C++ (lane c). The interpreter and the LLVM lane still print g2 (groups (ii), (iv)).
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 5, 2, 5, 1]
+let g2 = method_for(r1) <@> lambda(v) -> 10 / v
+function h(w: Array<Int64 like I>) -> Int64 = w(0)
+let fx = lambda(q: Int64) -> { let t = g2; t(2) + q }
+let s = fx(0)
+// EXPECT: s = 5

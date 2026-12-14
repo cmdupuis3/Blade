@@ -1,0 +1,14 @@
+// TEST: private-memo 027 a fill in an untaken arm never runs
+// Decision-6 round, wave 3, group (iii) landing B (lane c): the private memo's C++ emission (m_scratch EMISSION.md).
+// The only use of the failing map `gi` is in the arm `f` never takes, so the fill never runs and the
+// program completes; `gi` does not print (a private use never prints, L13).
+// Lanes: C++ (memo built), LLVM and interpreter complete with the same values.
+type I = Idx<5>
+let ri: Array<Int64 like I> = [1, 2, 0, 4, 5]
+let gi = method_for(ri) <@> lambda(v) -> 60 / v
+function f(k: Int64) -> Int64 = if k > 0 then gi(0) + k else k
+let a = f(0) + f(-1) + f(-5)
+let c = 7
+// EXPECT: ri = [1, 2, 0, 4, 5]
+// EXPECT: a = -6
+// EXPECT: c = 7

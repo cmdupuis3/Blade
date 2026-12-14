@@ -1,0 +1,20 @@
+// TEST: borrow a write between two kernel uses of a map (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f: the borrow judgment narrowed to the rule (formalism
+// 10.2, "A callable body reads privately"; L18, L22): a map that only a callable
+// body or a kernel reads is used where a call or a cell EXECUTES the read and
+// never prints because of it, so its borrow window ends at its last executed
+// use, not at the end of the program.
+// A second traversal whose kernel reads g2 follows the write: g2 is still used
+// after it, so the write is refused at the write.
+// ----------------------------------------------------------------------------
+type I = Idx<3>
+let mut y: Array<Float64 like I> = [2.0, 0.0, 1.0]
+let g2 = method_for(y) <@> lambda(v) -> v + 1.0
+let zs: Array<Float64 like I> = [0.0, 1.0, 2.0]
+let c = method_for(zs) <@> lambda(z) -> z + g2(0) |> compute
+y(0) = 9.0
+let d = method_for(zs) <@> lambda(z) -> z + g2(0) |> compute
+// ERROR: BL4005 @ 15:1
+// ERROR-CONTAINS: is still used after it (at 16:1)
+// REJECT-AT: lower

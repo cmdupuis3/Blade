@@ -369,6 +369,12 @@ let recReplay =
 let recFold =
     gateOn "BLADE_REC_FOLD" []
         "Folds riding a windowed recurrence: a let rec read only by folds is a ring, each fold advancing per row."
+let privateMemo =
+    gateOn "BLADE_PRIVATE_MEMO" []
+        "Private memo: a deferred module map evaluated privately inside callable bodies is filled once, at its first executed forcing use, and kept."
+let oneCellRead =
+    gateOn "BLADE_ONE_CELL_READ" []
+        "One cell of a total map: a read helper over a plain map that cannot fail evaluates the kernel at the read cell instead of the whole map."
 let orbitActions =
     gateOn "BLADE_ORBIT_ACTIONS" [ v "strict" "strict builds only (a licensed build keeps the licensed walk)" ]
         "The rank-2 row orbit action: one pass over the canonical cells feeds every weighted row chain."
@@ -671,7 +677,7 @@ let all : Knob list =
       joinProducer; streamGroupFold; streamMaskReplay; sortTerminal; streamFoldFuse
       keyedProjection; transposeElide; callElide; recompute; recWindow; groupView
       groupRowmap; sinkAlias; sinkStream; assemblyDest; modeProductDest; haloCache
-      foldState; recReplay; recFold; syrkTile; antisymTile; simplexTile; tileTune
+      foldState; recReplay; recFold; privateMemo; oneCellRead; syrkTile; antisymTile; simplexTile; tileTune
       orbitFold; domainDiagonal; foldLanes; foldRowSlots; orbitScatter; orbitPull
       orbitActions; joinThreads; march; fpContract; stdlib; printSelection; printForm; printBits
       tileCache; tileCacheVerbose; runRecord; poolRetain; ownedMove; workspaceCensus

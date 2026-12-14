@@ -1,0 +1,14 @@
+// TEST: A Pipeline Over Zero Cells Never Reads A Later Stage's Failing Capture
+// Survey S3 entry "G242 (1)" (lifted by lane c); the owner's L18 (a stage kernel reads a deferred map
+// privately where a cell executes the read; nothing is forced at the pipeline's prelude) and RULING R3. The
+// pipeline runs over ZERO cells, so the second stage never executes its read of d2 and nothing fails: ys is
+// empty in every lane, and d2 does not print because only a kernel read it. (It was an (aborts) test while
+// every stage's captures were forced in the pipeline's prelude.)
+let other: Array<Int64 like Idx<1>> = [0]
+let d2 = method_for(other) <@> lambda(e: Int64) -> 16 / e
+let e0: Array<Int64 like Idx<0>> = []
+let k = object_for(lambda(v: Int64) -> 8 / v) >>@ object_for(lambda(v: Int64) -> v + d2(0))
+let ys = k <@> e0 |> compute
+// EXPECT: other = [0]
+// EXPECT: e0 = []
+// EXPECT: ys = []

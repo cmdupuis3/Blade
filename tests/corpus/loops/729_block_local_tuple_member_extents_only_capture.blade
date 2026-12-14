@@ -1,0 +1,13 @@
+// TEST: a block-local map copied as a tuple member does not evaluate its extents-only capture
+// Gap G216 (round 4 wave 8): the tuple value (p, 1) evaluates its deferred
+// member p as a copy (formalism 10.2), and p's kernel reads the failing
+// deferred d only through extents. It was an (aborts) test while the copy
+// forced that capture. Under the owner's L18 a kernel reads a deferred value
+// privately where a cell executes the read; extents(d) reads no cell, so d (a
+// division by zero at cell 1) is never evaluated and nothing fails (RULING
+// R3): z = 1 in every lane.
+let x: Array<Int64 like Idx<3>> = [1, 0, 3]
+let d = method_for(x) <@> lambda(v) -> 10 / v
+let z = { let p = method_for(x) <@> lambda(v) -> v + extents(d); let t = (p, 1); t[1] }
+// EXPECT: x = [1, 0, 3]
+// EXPECT: z = 1

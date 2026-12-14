@@ -1,0 +1,19 @@
+// TEST: private-memo 080 one cell of an offset anonymous range read by a lambda
+// Decision-6 round, F3 of the wave review (lane c): a read of ONE cell of a total map (`one-cell-read v1`,
+// CodeGen.rewriteOneCellReads) evaluates the kernel at the cell, and an operand that is an anonymous range
+// `lo..hi` has the value lo + k at position k: `g` over `3..7` at position 3 is 6, `gn` over `-2..2` at
+// position 0 is -2 (the C++ lane passed the position, 3 and 0). `blade plan`: `one-cell-read v1 g: applied`, and,
+// every private read of each map being one cell, `private-memo-emit v1`: declined -- no slot. Same values with
+// BLADE_ONE_CELL_READ=0, in the LLVM lane and the interpreter.
+let g = method_for(3..7) <@> lambda(i) -> Float64(i) * 2.5
+let h = lambda(k: Int64) -> g(k) + 1.0
+let a = h(0)
+let c = h(3)
+let gn = method_for(-2..2) <@> lambda(i) -> Float64(i) * 2.5
+let hn = lambda(k: Int64) -> gn(k) + 1.0
+let p = hn(0)
+let q = hn(3)
+// EXPECT: a = 8.5
+// EXPECT: c = 16.0
+// EXPECT: p = -4.0
+// EXPECT: q = 3.5

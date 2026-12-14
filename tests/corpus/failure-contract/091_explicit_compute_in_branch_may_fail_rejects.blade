@@ -1,0 +1,14 @@
+// TEST: An Explicit Compute Of A Map That May Fail In A Branch Of A Statement Is Refused (rejects)
+// Survey S4 entry "Refusals that are (i) only" (T18): the lift stops at the statement's spine. `q |> compute` in
+// an `if` arm would be evaluated before the statement, where the untaken arm need not reach it (RULING R3),
+// and q may fail, so the C++ lane keeps the coded refusal (BL7004). The interpreter and the LLVM lane run it
+// (r = 5).
+// REJECT-AT: codegen
+// ERROR-CONTAINS: in a branch of a larger expression
+// WARN-CODEGEN: in a branch of a larger expression
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [0]
+let q = method_for(a) <@> lambda(v) -> 10 / v
+function h1(p: Array<Int64 like Row>) -> Int64 = p(0)
+function run(k: Int64) -> Int64 = if k > 10 then h1(q |> compute) + 1 else k
+let r = run(5)

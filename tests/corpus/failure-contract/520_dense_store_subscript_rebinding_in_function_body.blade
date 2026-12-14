@@ -1,0 +1,30 @@
+// TEST: A Dense Element Store Whose Subscript Rebinds Its Array, Rank 2 And In A Function Body
+// ----------------------------------------------------------------------------
+// Decision-6 round, the reviewer's third pass on lane i2 (LEAD.md L10, L20; RULING R1 (a), (e)).
+// T1: the dense rank-2 store lands in the old array (a = 60 * 100 + 10 = 6010; the C++ lane gave 710 on
+// master); in a function body the store target is the store's own spelling, not the read renderer, which
+// is no lvalue once it orders its base (BL9002 on the previous build; master stored into the copied-in-
+// place pool and read 5): st(1) = 20.
+// ----------------------------------------------------------------------------
+// WARN: BL4003
+type I = Idx<3>
+type J = Idx<2>
+let mut m2: Array<Int64 like J, I> = [[1, 2, 3], [4, 5, 6]]
+function swm(q: Int64) -> Int64 = {
+    m2 = [[10, 20, 30], [40, 50, 60]]
+    q
+}
+m2(swm(1), 2) = 7
+let a = m2(1, 2) * 100 + m2(0, 0)
+let mut arr: Array<Int64 like I> = [1, 2, 3]
+function sw(q: Int64) -> Int64 = {
+    arr = [10, 20, 30]
+    q
+}
+function st(q: Int64) -> Int64 = {
+    arr(sw(q)) = 5
+    arr(1)
+}
+let c = st(1)
+// EXPECT: a = 6010
+// EXPECT: c = 20

@@ -1,0 +1,18 @@
+// TEST: Kernel Lambda Untaken Arm Whole Argument
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, lead ruling L22 (the named function is the
+// reference for every use shape; rule (c), RULING R3).
+// A map KERNEL lambda (L18: a kernel body is a function body) passes the
+// failing map g2 whole to a call in an arm no cell takes: placed with the array
+// helper as in a named function body, so no cell forces g2 and k is r1.
+// (Was BL6002: the map's form could not be inlined.) Lanes today
+// (claude/d6-f-off): C++, LLVM and the interpreter agree.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 0, 2, 0, 1]
+let g2 = method_for(r1) <@> lambda(v) -> 10 / v
+function h(w: Array<Int64 like I>) -> Int64 = w(0)
+let k = method_for(r1) <@> lambda(v) -> if v > 5 then h(g2) else v
+let kk = k |> compute
+// EXPECT: r1 = [1, 0, 2, 0, 1]
+// EXPECT: kk = [1, 0, 2, 0, 1]

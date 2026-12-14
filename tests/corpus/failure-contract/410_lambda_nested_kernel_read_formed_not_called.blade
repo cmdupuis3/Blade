@@ -1,0 +1,19 @@
+// TEST: Lambda Nested Kernel Read Formed Not Called
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, lead ruling L22 (the named function is the
+// reference for every use shape; rule (c), RULING R3).
+// A top-level lambda whose body maps over r1 with a NESTED kernel lambda reading
+// the failing map g2 by position. The nested read becomes a read helper; the
+// outer lambda then names g2 nowhere, so its capture entry is stale and is
+// trimmed (lane f, the nested-callable trim): formed and never called, nothing
+// is read and nothing fails (the named-function twin is 411). With the stale
+// entry the C++ lane forced g2 where the lambda was formed (BL8013).
+// Lanes today (claude/d6-f-off): C++, LLVM and the interpreter agree.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 0, 2, 0, 1]
+let g2 = method_for(r1) <@> lambda(v) -> 10 / v
+let f = lambda(q: Int64) -> reduce(method_for(r1) <@> lambda(x) -> x + g2(2), (+)) + q
+let s = 1
+// EXPECT: r1 = [1, 0, 2, 0, 1]
+// EXPECT: s = 1

@@ -1,0 +1,35 @@
+// TEST: A Block-Local Deferred Tuple Destructured In Function, Lambda And Kernel Bodies Reads Only The Read Member
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer finding F2 (fourth pass, lane f): destructured.
+// A tuple of module maps bound in a callable body stays deferred (formalism
+// 10.2, G58); a projection `tp[k]` reads member k there, and a member never
+// projected is never evaluated (`bad` divides by zero at cell 1). The C++ lane
+// read the tuple's undeclared name (BL9002) where the LLVM lane and the
+// interpreter ran; IRDeferredTupleProj now substitutes the member at each
+// projection, and at each read of a destructured name, in the tuple's scope.
+// ----------------------------------------------------------------------------
+type S = Idx<4>
+let z: Array<Int64 like S> = [1, 0, 2, 4]
+let x: Array<Int64 like S> = [1, 2, 4, 8]
+let ys: Array<Int64 like S> = [10, 20, 30, 40]
+let bad = method_for(z) <@> lambda(v) -> 840 / v
+let bad2 = method_for(z) <@> lambda(v) -> 420 / v
+let g = method_for(x) <@> lambda(v) -> 840 / v
+let g2 = method_for(x) <@> lambda(v) -> 420 / v
+function ft(v: Int64) -> Int64 = { let (p, q) = (bad, g)
+    if v > 1000 then p(1) else v + q(0) }
+let r1 = ft(1)
+let lt = lambda(v: Int64) -> {
+    let w = { let (p, q) = (bad, g)
+        if v > 1000 then p(1) else q(0) }
+    w + v }
+let r2 = lt(1)
+let r3 = method_for(ys) <@> lambda(v) -> { let (p, q) = (g, g2)
+    p(0) + q(1) + v } |> compute
+function fb(v: Int64) -> Int64 = { let (p, q) = (g, g2)
+    p(0) + q(1) + v }
+let r4 = fb(1)
+// EXPECT: r1 = 841
+// EXPECT: r2 = 841
+// EXPECT: r3 = [1060, 1070, 1080, 1090]
+// EXPECT: r4 = 1051
