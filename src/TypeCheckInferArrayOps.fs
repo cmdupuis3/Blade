@@ -27,6 +27,22 @@ open Blade.TypeCheckInferApply
 open Blade.TypeCheckInferEntries
 open Blade.TypeCheckInferRecArray
 
+/// The element rule of the dense linear-algebra markers (matmul, solve, lu, lu_solve): every float operand is Float32 or
+/// Float64 and they are ONE width -- the op computes at its operands' width and returns it (formalism 2.4); two widths
+/// are refused as everywhere else (BL3020: nothing converts implicitly). `operands` are (role, element) pairs.
+let private linalgElemRule (what: string) (spelled: string) (operands: (string * IRType) list) : Result<unit, TypeError> =
+    let isReal (t: IRType) = match t with IRTScalar (ETFloat64 | ETFloat32) -> true | _ -> false
+    match operands |> List.tryFind (fun (_, t) -> not (isReal t)) with
+    | Some _ -> Error (BuiltinArgErr $"{what}: {spelled} must have Float32 or Float64 elements (Array<Float64 like Idx<n>, ...>, or Float32).")
+    | None ->
+        match operands with
+        | (r0, t0) :: rest ->
+            match rest |> List.tryFind (fun (_, t) -> t <> t0) with
+            | Some (r1, t1) ->
+                Error (ImplicitNumericMix $"implicit numeric conversion: {what}: {r0} has {ppIRType t0} elements and {r1} has {ppIRType t1} elements, and Blade converts nothing implicitly. Convert one of them with the type in call position -- {ppIRType t0}(x) or {ppIRType t1}(x).")
+            | None -> Ok ()
+        | [] -> Ok ()
+
 let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEnv) (args: Expr list) : TypeResult<TypedExpr> =
     args |> List.map (inferExpr env) |> sequenceResults |> Result.bind (fun tArgs ->
         // R13: an operand in storage prodsum has no loop for is refused first,
@@ -598,7 +614,7 @@ and inferMatmul ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) leftE ri
     // The checks below fix the intrinsic's domain:
     //   * two operands, each rank-2 with two PLAIN axes (a compact/symmetric
     //     rank-2 operand cannot unify with two separate Idx slots);
-    //   * both element types Float64 -- blade_gemm is dgemm/native-double only;
+    //   * both element types one real width, Float32 or Float64 (`linalgElemRule`);
     //   * the contracted extents agree, when both are statically known.
     // The math elaborator already rejects a shape mismatch with its own
     // message before inference runs; these are the backstop for a marker
@@ -612,10 +628,9 @@ and inferMatmul ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) leftE ri
             if not (plainRank2 lTy) || not (plainRank2 rTy) then
                 Error (BuiltinArgErr "matmul: both arguments must be rank-2 dense matrices (m x k and k x n, two plain index axes each).")
             else
-            let isFloat64 (t: IRType) = match t with IRTScalar ETFloat64 -> true | _ -> false
-            if not (isFloat64 lTy.ElemType) || not (isFloat64 rTy.ElemType) then
-                Error (BuiltinArgErr "matmul: both arguments must have Float64 elements (Array<Float64 like Idx<m>, Idx<k>>).")
-            else
+            match linalgElemRule "matmul" "both arguments" [ ("A", lTy.ElemType); ("B", rTy.ElemType) ] with
+            | Error e -> Error e
+            | Ok () ->
                 let lInner = lTy.IndexTypes[1].Extent
                 let rOuter = rTy.IndexTypes[0].Extent
                 let innerMismatch =
@@ -750,10 +765,10 @@ and inferSolve ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (matrixE:
     // the ROUTE (and thus the precision letter), but it cannot decline an
     // operand this function accepted.
     //
-    // Float64 ONLY, matching `inferMatmul`'s surface rule rather than eigh's
-    // four precisions. Widening is a real option (dgesv has s/c/z siblings)
-    // but it is a LANGUAGE decision about what the emitted native arm must
-    // then also cover byte-identically, so it is not taken silently here.
+    // Float32 or Float64 (`linalgElemRule`, matmul's and lu's rule too): the
+    // solve works at its operands' width and returns it; the native arm and
+    // its interpreter twin compute at that width (one float rounding per
+    // operation at Float32), the LAPACK route takes `sgesv` / `dgesv`.
     //
     // As with matmul, the math elaborator already rejected a shape mismatch
     // with its own message before inference runs; these are the backstop for a
@@ -779,10 +794,9 @@ and inferSolve ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (matrixE:
             elif aTy.IsVirtual || bTy.IsVirtual then
                 Error (BuiltinArgErr "solve: both arguments must be materialized arrays -- a virtual (range / reverse) view has no pool for the factorization to read; bind it with |> compute first.")
             else
-            let isFloat64 (t: IRType) = match t with IRTScalar ETFloat64 -> true | _ -> false
-            if not (isFloat64 aTy.ElemType) || not (isFloat64 bTy.ElemType) then
-                Error (BuiltinArgErr "solve: both arguments must have Float64 elements (Array<Float64 like Idx<n>, Idx<n>> and Array<Float64 like Idx<n>>).")
-            else
+            match linalgElemRule "solve" "both arguments" [ ("A", aTy.ElemType); ("b", bTy.ElemType) ] with
+            | Error e -> Error e
+            | Ok () ->
                 // EXTENT AGREEMENT, checked only where BOTH sides are statically
                 // known -- the same discipline `inferMatmul`'s contracted-extent
                 // check uses, and for the same reason: unify never compares
@@ -830,9 +844,10 @@ and inferLu ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (matrixE: Ex
                 Error (BuiltinArgErr "lu: A must be a rank-2 dense SQUARE matrix (two plain index axes, Array<Float64 like Idx<n>, Idx<n>>).")
             elif aTy.IsVirtual then
                 Error (BuiltinArgErr "lu: A must be a materialized array -- a virtual (range / reverse) view has no pool for the factorization to read; bind it with |> compute first.")
-            elif (match aTy.ElemType with IRTScalar ETFloat64 -> false | _ -> true) then
-                Error (BuiltinArgErr "lu: A must have Float64 elements (Array<Float64 like Idx<n>, Idx<n>>).")
             else
+            match linalgElemRule "lu" "A" [ ("A", aTy.ElemType) ] with
+            | Error e -> Error e
+            | Ok () ->
                 let n0 = aTy.IndexTypes[0].Extent
                 let n1 = aTy.IndexTypes[1].Extent
                 let disagree (l: IRExpr) (r: IRExpr) =
@@ -866,7 +881,6 @@ and inferLuSolve ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (luE: E
                 a.IndexTypes.Length = 2 && a.IndexTypes |> List.forall (fun ix -> ix.Rank <= 1)
             let plainRank1 (a: IRArrayType) =
                 a.IndexTypes.Length = 1 && a.IndexTypes.Head.Rank <= 1
-            let isF64 (t: IRType) = match t with IRTScalar ETFloat64 -> true | _ -> false
             let isI64 (t: IRType) = match t with IRTScalar ETInt64 -> true | _ -> false
             if not (plainRank2 lTy) then
                 Error (BuiltinArgErr $"{what}: LU must be the rank-2 dense square factor `m.lu(A)` returns (Array<Float64 like Idx<n>, Idx<n>>).")
@@ -876,9 +890,10 @@ and inferLuSolve ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (luE: E
                 Error (BuiltinArgErr $"{what}: b must be a rank-1 dense vector (Array<Float64 like Idx<n>>).")
             elif lTy.IsVirtual || pTy.IsVirtual || bTy.IsVirtual then
                 Error (BuiltinArgErr $"{what}: every argument must be a materialized array; bind a virtual view with |> compute first.")
-            elif not (isF64 lTy.ElemType) || not (isF64 bTy.ElemType) then
-                Error (BuiltinArgErr $"{what}: LU and b must have Float64 elements.")
             else
+            match linalgElemRule what "LU and b" [ ("LU", lTy.ElemType); ("b", bTy.ElemType) ] with
+            | Error e -> Error e
+            | Ok () ->
                 let n0 = lTy.IndexTypes[0].Extent
                 let n1 = lTy.IndexTypes[1].Extent
                 let pn = pTy.IndexTypes.Head.Extent
@@ -1512,6 +1527,10 @@ and inferReplicate ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) count
                 | ArrayElem arrTy ->
                     mkArrayLike { arrTy with IndexTypes = seqIdx :: arrTy.IndexTypes }
                 | IRTScalar et ->
+                    mkArrayArrow [seqIdx] (IRTScalar et) None
+                // `replicate(n, pure(c))` over a scalar c: c's element (G461: it fell to the Float64 fallback below, a
+                // Float32 or integer constant included).
+                | IRTComputation (IRTScalar et) ->
                     mkArrayArrow [seqIdx] (IRTScalar et) None
                 | _ ->
                     // Same fallback as the sequence case above.

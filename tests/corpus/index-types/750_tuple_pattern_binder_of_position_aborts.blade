@@ -1,0 +1,8 @@
+// TEST: A tuple pattern's binder of a position is checked (aborts)
+// A leaf of a tuple pattern over a computed scrutinee is unproven (G475).
+// ABORT: BL8006
+type I = Idx<5>
+let u: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]
+function h(i: Nat<I>) -> Float64 = match (i + 1, 0) with
+    | (k, _) -> u(k)
+let a = h((4 : I))

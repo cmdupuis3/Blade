@@ -265,17 +265,41 @@ namespace blade_lapack {
     // is spelled once (`CodeGen.solveSingularMessage`) and shared with the
     // native arm rather than duplicated in a header that includes no runtime.
 
-    inline int blade_solve_d(size_t n, double** Arows, const double* b, double* x) {
-        std::vector<double> a(n * n);
+    // The LAPACK routines by scalar: one overload per width, so each adapter below is ONE template whose float and
+    // double instances are the `_s` / `_d` entry points the emitter names (an op works at its operands' width).
+    namespace detail {
+        inline lapack_int gesv(lapack_int n, float* a, lapack_int* ipiv, float* x) {
+            return LAPACKE_sgesv(LAPACK_COL_MAJOR, n, 1, a, n, ipiv, x, n);
+        }
+        inline lapack_int gesv(lapack_int n, double* a, lapack_int* ipiv, double* x) {
+            return LAPACKE_dgesv(LAPACK_COL_MAJOR, n, 1, a, n, ipiv, x, n);
+        }
+        inline lapack_int getrf(lapack_int n, float* a, lapack_int* ipiv) {
+            return LAPACKE_sgetrf(LAPACK_COL_MAJOR, n, n, a, n, ipiv);
+        }
+        inline lapack_int getrf(lapack_int n, double* a, lapack_int* ipiv) {
+            return LAPACKE_dgetrf(LAPACK_COL_MAJOR, n, n, a, n, ipiv);
+        }
+        inline lapack_int getrs(char trans, lapack_int n, const float* a, const lapack_int* ipiv, float* x) {
+            return LAPACKE_sgetrs(LAPACK_COL_MAJOR, trans, n, 1, a, n, ipiv, x, n);
+        }
+        inline lapack_int getrs(char trans, lapack_int n, const double* a, const lapack_int* ipiv, double* x) {
+            return LAPACKE_dgetrs(LAPACK_COL_MAJOR, trans, n, 1, a, n, ipiv, x, n);
+        }
+    }
+
+    template <typename T>
+    inline int blade_solve_t(size_t n, T** Arows, const T* b, T* x) {
+        std::vector<T> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[j * n + i] = Arows[i][j];   // row-major in -> col-major scratch
         for (size_t i = 0; i < n; i++) x[i] = b[i];
         std::vector<lapack_int> ipiv(n ? n : 1);
-        lapack_int info = LAPACKE_dgesv(LAPACK_COL_MAJOR, (lapack_int)n, 1,
-                                        a.data(), (lapack_int)n, ipiv.data(),
-                                        x, (lapack_int)n);
+        lapack_int info = detail::gesv((lapack_int)n, a.data(), ipiv.data(), x);
         return (int)info;
     }
+    inline int blade_solve_s(size_t n, float** Arows, const float* b, float* x) { return blade_solve_t<float>(n, Arows, b, x); }
+    inline int blade_solve_d(size_t n, double** Arows, const double* b, double* x) { return blade_solve_t<double>(n, Arows, b, x); }
 
     // lu -- the factorization KEPT: `m.lu(A)` -> (LU, piv) through ?getrf, then
     // `m.lu_solve[_t](LU, piv, b)` through ?getrs. The row-major <-> column-major
@@ -284,86 +308,108 @@ namespace blade_lapack {
     // Within one program the factor and its solves take the same arm (the gate
     // is process-wide), so a routed factor is never consumed natively.
 
-    inline int blade_lu_d(size_t n, double** Arows, double** LUrows, int64_t* piv) {
-        std::vector<double> a(n * n);
+    template <typename T>
+    inline int blade_lu_t(size_t n, T** Arows, T** LUrows, int64_t* piv) {
+        std::vector<T> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[j * n + i] = Arows[i][j];
         std::vector<lapack_int> ipiv(n ? n : 1);
-        lapack_int info = LAPACKE_dgetrf(LAPACK_COL_MAJOR, (lapack_int)n, (lapack_int)n,
-                                         a.data(), (lapack_int)n, ipiv.data());
+        lapack_int info = detail::getrf((lapack_int)n, a.data(), ipiv.data());
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) LUrows[i][j] = a[j * n + i];
         for (size_t k = 0; k < n; k++) piv[k] = (int64_t)ipiv[k] - 1;
         return (int)info;
     }
+    inline int blade_lu_s(size_t n, float** Arows, float** LUrows, int64_t* piv) { return blade_lu_t<float>(n, Arows, LUrows, piv); }
+    inline int blade_lu_d(size_t n, double** Arows, double** LUrows, int64_t* piv) { return blade_lu_t<double>(n, Arows, LUrows, piv); }
 
-    inline int blade_lu_solve_d(size_t n, double** LUrows, const int64_t* piv, const double* b, double* x, int trans) {
-        std::vector<double> a(n * n);
+    template <typename T>
+    inline int blade_lu_solve_t(size_t n, T** LUrows, const int64_t* piv, const T* b, T* x, int trans) {
+        std::vector<T> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[j * n + i] = LUrows[i][j];
         std::vector<lapack_int> ipiv(n ? n : 1);
         for (size_t k = 0; k < n; k++) ipiv[k] = (lapack_int)(piv[k] + 1);
         for (size_t i = 0; i < n; i++) x[i] = b[i];
-        lapack_int info = LAPACKE_dgetrs(LAPACK_COL_MAJOR, trans ? 'T' : 'N', (lapack_int)n, 1,
-                                         a.data(), (lapack_int)n, ipiv.data(), x, (lapack_int)n);
+        lapack_int info = detail::getrs(trans ? 'T' : 'N', (lapack_int)n, a.data(), ipiv.data(), x);
         return (int)info;
+    }
+    inline int blade_lu_solve_s(size_t n, float** LUrows, const int64_t* piv, const float* b, float* x, int trans) {
+        return blade_lu_solve_t<float>(n, LUrows, piv, b, x, trans);
+    }
+    inline int blade_lu_solve_d(size_t n, double** LUrows, const int64_t* piv, const double* b, double* x, int trans) {
+        return blade_lu_solve_t<double>(n, LUrows, piv, b, x, trans);
     }
 
     // THE COLUMN-MAJOR COMPANION (gap G109, round 4 wave 4 lane K; plan rule `lu-companion v1`, gate
     // BLADE_LU_COMPANION). `?getrs` cannot read the row-major factor in place -- viewed column-major that buffer is the
-    // TRANSPOSE of the combined L\U, the reverse of the layout `?getrs` wants -- so `blade_lu_solve_d` above rebuilds
-    // the column-major factor (8 n^2 bytes, an O(n^2) strided transpose) on EVERY right-hand side. When the compiler
+    // TRANSPOSE of the combined L\U, the reverse of the layout `?getrs` wants -- so `blade_lu_solve_t` above rebuilds
+    // the column-major factor (n^2 cells, an O(n^2) strided transpose) on EVERY right-hand side. When the compiler
     // proves the factor value is never written (Optimize.planLuCompanion: the never-written closure), the factor keeps
     // the `?getrf` scratch it already built instead of discarding it, with LAPACK's own pivots, and each admitted
     // solve hands that SAME buffer to `?getrs`. The factor bits and pivots are exactly the ones the copy rebuilds
     // (the row-major value is a copy of this buffer and the copy is its exact inverse), so every solve is bitwise
-    // what `blade_lu_solve_d` computes -- and bitwise `m.solve` (`?gesv` = `?getrf` + `?getrs`).
+    // what `blade_lu_solve_t` computes -- and bitwise `m.solve` (`?gesv` = `?getrf` + `?getrs`).
     //
     // A RELEASED (or never-built) companion answers through the copying path: the emitter releases it after the
     // last solve the plan admitted, and a solve emitted later than planned still gets the right value.
-    struct blade_lu_cm {
+    template <typename T>
+    struct blade_lu_cm_t {
         size_t n = 0;
-        std::vector<double> a;            // column-major L\U, exactly ?getrf's output
+        std::vector<T> a;                 // column-major L\U, exactly ?getrf's output
         std::vector<lapack_int> ipiv;     // LAPACK's 1-based pivots
     };
+    using blade_lu_cm = blade_lu_cm_t<double>;
+    using blade_lu_cm_s = blade_lu_cm_t<float>;
 
-    inline int blade_lu_keep_d(size_t n, double** Arows, double** LUrows, int64_t* piv, blade_lu_cm& cm) {
+    template <typename T>
+    inline int blade_lu_keep_t(size_t n, T** Arows, T** LUrows, int64_t* piv, blade_lu_cm_t<T>& cm) {
         cm.n = n;
-        cm.a.assign(n * n, 0.0);
+        cm.a.assign(n * n, T(0));
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) cm.a[j * n + i] = Arows[i][j];
         cm.ipiv.assign(n ? n : 1, 0);
-        lapack_int info = LAPACKE_dgetrf(LAPACK_COL_MAJOR, (lapack_int)n, (lapack_int)n,
-                                         cm.a.data(), (lapack_int)n, cm.ipiv.data());
+        lapack_int info = detail::getrf((lapack_int)n, cm.a.data(), cm.ipiv.data());
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) LUrows[i][j] = cm.a[j * n + i];
         for (size_t k = 0; k < n; k++) piv[k] = (int64_t)cm.ipiv[k] - 1;
         return (int)info;
     }
-
-    inline int blade_lu_solve_cm_d(size_t n, const blade_lu_cm& cm, double** LUrows, const int64_t* piv,
-                                   const double* b, double* x, int trans) {
-        if (cm.n != n || cm.a.size() != n * n || n == 0) return blade_lu_solve_d(n, LUrows, piv, b, x, trans);
-        for (size_t i = 0; i < n; i++) x[i] = b[i];
-        lapack_int info = LAPACKE_dgetrs(LAPACK_COL_MAJOR, trans ? 'T' : 'N', (lapack_int)n, 1,
-                                         cm.a.data(), (lapack_int)n, cm.ipiv.data(), x, (lapack_int)n);
-        return (int)info;
+    inline int blade_lu_keep_s(size_t n, float** Arows, float** LUrows, int64_t* piv, blade_lu_cm_s& cm) {
+        return blade_lu_keep_t<float>(n, Arows, LUrows, piv, cm);
+    }
+    inline int blade_lu_keep_d(size_t n, double** Arows, double** LUrows, int64_t* piv, blade_lu_cm& cm) {
+        return blade_lu_keep_t<double>(n, Arows, LUrows, piv, cm);
     }
 
-    inline void blade_lu_cm_release(blade_lu_cm& cm) {
-        std::vector<double>().swap(cm.a);
+    template <typename T>
+    inline int blade_lu_solve_cm_t(size_t n, const blade_lu_cm_t<T>& cm, T** LUrows, const int64_t* piv,
+                                   const T* b, T* x, int trans) {
+        if (cm.n != n || cm.a.size() != n * n || n == 0) return blade_lu_solve_t<T>(n, LUrows, piv, b, x, trans);
+        for (size_t i = 0; i < n; i++) x[i] = b[i];
+        lapack_int info = detail::getrs(trans ? 'T' : 'N', (lapack_int)n, cm.a.data(), cm.ipiv.data(), x);
+        return (int)info;
+    }
+    inline int blade_lu_solve_cm_s(size_t n, const blade_lu_cm_s& cm, float** LUrows, const int64_t* piv,
+                                   const float* b, float* x, int trans) {
+        return blade_lu_solve_cm_t<float>(n, cm, LUrows, piv, b, x, trans);
+    }
+    inline int blade_lu_solve_cm_d(size_t n, const blade_lu_cm& cm, double** LUrows, const int64_t* piv,
+                                   const double* b, double* x, int trans) {
+        return blade_lu_solve_cm_t<double>(n, cm, LUrows, piv, b, x, trans);
+    }
+
+    template <typename T>
+    inline void blade_lu_cm_release(blade_lu_cm_t<T>& cm) {
+        std::vector<T>().swap(cm.a);
         std::vector<lapack_int>().swap(cm.ipiv);
         cm.n = 0;
     }
 
     // NOT PROVIDED, and why.
     //
-    // OTHER PRECISIONS OF `solve` (`sgesv` / `cgesv` / `zgesv`). They exist and
-    // would drop straight in, but `TypeCheck.inferSolve` pins the surface at
-    // real Float64 -- and widening it means the NATIVE arm must widen too, in
-    // both the emitted C++ and the interpreter twin, since those two are held
-    // to byte-identity. That makes it a language decision with a differential
-    // cost, not a precision swap, so it is not taken here silently.
+    // THE COMPLEX PRECISIONS OF `solve` (`cgesv` / `zgesv`). `TypeCheck.inferSolve` takes the two REAL widths (the
+    // `_s` / `_d` entry points above); a complex system would widen the native arm and its interpreter twin too.
     //
     // MULTIPLE RIGHT-HAND SIDES (a rank-2 `b`). `?gesv` already takes `nrhs`,
     // so this layer would change by one argument. What stops it is one level

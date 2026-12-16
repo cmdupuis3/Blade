@@ -774,6 +774,11 @@ type internal EmissionHandoffs =
       /// by its C++ output name, set around the statement-form `genApplyCombinator`
       /// call and cleared right after.
       CompactRowPending: System.Collections.Generic.Dictionary<string, Blade.Optimize.CompactRowPlan>
+      /// How many loop nests have declared scalar pre-reads (G429): the number is
+      /// part of the local's name, so two nests of one scope never declare the
+      /// same name and the nest needs no brace of its own (what it declares for
+      /// later statements, a hot-row array, stays visible).
+      PreReadNests: int ref
       /// Per sibling-map group id, this emission's state of the group (SibEmission,
       /// above; the sibling-maps section of CodeGenLoopNest.fs).
       SiblingEmission: System.Collections.Generic.Dictionary<int, SibEmission>
@@ -911,6 +916,7 @@ let internal newCppEmission () : CppEmission =
       Handoffs =
           { HotRowPending = System.Collections.Generic.Dictionary<string, Blade.Optimize.HotRowPlan>()
             CompactRowPending = System.Collections.Generic.Dictionary<string, Blade.Optimize.CompactRowPlan>()
+            PreReadNests = ref 0
             SiblingEmission = System.Collections.Generic.Dictionary<int, SibEmission>()
             SiblingPending = System.Collections.Generic.Dictionary<string, int * int>()
             ReduceRangeHolders = System.Collections.Generic.Dictionary<IRExpr, string>(HashIdentity.Reference)

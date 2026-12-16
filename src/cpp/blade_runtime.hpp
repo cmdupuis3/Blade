@@ -1025,6 +1025,13 @@ namespace blade_rt {
     s = s +         (1.0 / 12.0)      / p;
     return r + blade_libm_log(x) - 0.5 / x - s;
   }
+  // At Float32 (D4, formalism 2.4): the Float64 series, rounded once -- as accurate as a float result can be (the
+  // double is good to ~1e-15 relative) and the interpreter's VFloat32 arm does the same. An integer argument keeps
+  // the double overload (it would otherwise be ambiguous between the two).
+  inline float lgamma(float x) { return static_cast<float>(lgamma(static_cast<double>(x))); }
+  inline float digamma(float x) { return static_cast<float>(digamma(static_cast<double>(x))); }
+  template <class I, std::enable_if_t<std::is_integral_v<I>, int> = 0> inline double lgamma(I x) { return lgamma(static_cast<double>(x)); }
+  template <class I, std::enable_if_t<std::is_integral_v<I>, int> = 0> inline double digamma(I x) { return digamma(static_cast<double>(x)); }
 }
 #define BLADE_FRAME(fn, file, line) blade_rt::Scope __blade_frame_(fn, file, line)
 #else

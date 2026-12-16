@@ -1,0 +1,13 @@
+// TEST: Static Extent Claim Past Budget Proved
+// A claim on arrays whose declared extent is past the 4096-cell sampling
+// budget is settled by PROOF at the declared shape: extents(a) is the
+// declared 5000, so the branch is decided, and the taken arm is equal as
+// polynomials. The evaluator never samples at a shape the type excludes;
+// before, this claim was UNEVALUATED ("past the sampling budget").
+type I = Idx<5000>
+function f(a: Array<Float64 like I>, b: Array<Float64 like I>) where comm(a, b) -> Float64 =
+    if extents(a) == 5000 then reduce(a, (+)) + reduce(b, (+)) else reduce(a, (+))
+let X = Float64(0..5000)
+let Y = 0.5 * Float64(0..5000)
+let r = f(X, Y)
+// EXPECT: r = 18746250.0

@@ -1,6 +1,6 @@
 # Plan: test tiers -- a fast integration suite in front of the unit suite
 
-> **Status (2026-11-14): DESIGN, nothing built.** Four read-only investigations (two Fable, two
+> **Status (2026-11-14): DESIGN; its first steps are BUILT and on master since 2026-11-15 (44b537d3), see below.** Four read-only investigations (two Fable, two
 > Opus) surveyed the harness, the corpus and the hand-written test blocks. No test was run for
 > this plan: every timing below was read out of existing runner logs (`C:\bt_drf\results\*.log`),
 > on a box that was busy at the time, and is marked MEASURED (a logged number) or ESTIMATED.

@@ -1,0 +1,35 @@
+// TEST: A Float32 loss through ML ops differentiates at Float32 and agrees with its Float64 twin
+// The training path at Float32 (G484, G480): ml.linear and ml.gated elaborate
+// to Float32 routines for Float32 weights, and ad.grad differentiates the
+// loss at Float32. The Float64 twin starts from the same (Float32-rounded)
+// weights; every gradient component agrees to a few Float32 ulps.
+import ml as ml
+import ad as ad
+let static s2 = [(0, 0, 2)]
+let x: Array<Float32 like Idx<2>> = [0.5, -1.25]
+let x64: Array<Float64 like Idx<2>> = [0.5, -1.25]
+function loss(w: Array<Float32 like Idx<4>>) -> Float32 = {
+    let h = ml.linear(s2, s2, w, x)
+    let g = ml.gated(s2, h)
+    g(0) * g(0) + g(1) * g(1)
+}
+function loss64(w: Array<Float64 like Idx<4>>) -> Float64 = {
+    let h = ml.linear(s2, s2, w, x64)
+    let g = ml.gated(s2, h)
+    g(0) * g(0) + g(1) * g(1)
+}
+let w0: Array<Float32 like Idx<4>> = [0.3, -0.2, 0.7, 0.4]
+let w064 = Float64(w0)
+let mut dw: Array<Float32 like Idx<4>> = [0.0, 0.0, 0.0, 0.0]
+let mut dw64: Array<Float64 like Idx<4>> = [0.0, 0.0, 0.0, 0.0]
+let l = ad.grad(loss)(w0, dw)
+let l64 = ad.grad(loss64)(w064, dw64)
+let rel = abs(Float64(dw) - dw64)
+let agree = reduce(rel, (+)) <= 16.0 * 1.2e-7 * reduce(abs(dw64), (+)) && abs(Float64(l) - l64) <= 8.0 * 1.2e-7 * l64
+// EXPECT: x = [0.5, -1.25]
+// EXPECT: x64 = [0.5, -1.25]
+// EXPECT: w0 = [0.3, -0.2, 0.7, 0.4]
+// EXPECT: dw = [0.166385, -0.415963, -0.0295083, 0.0737707]
+// EXPECT: l = 0.0621627
+// EXPECT: l64 = 0.0621626611434782
+// EXPECT: agree = true

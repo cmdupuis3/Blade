@@ -893,7 +893,11 @@ let private recWindowCorpusTable : (string * Result<string, string> list) list =
       "042_ring_declines_dense_coverage.blade", [ Error "dense coverage" ]
       "043_ring_declines_while_guard.blade", [ Error "a `while` guard" ]
       "044_ring_snapshot_seed_row_and_final.blade", [ Ok "snapshots of rows 0, 99" ]
-      "045_ring_function_body_final_row.blade", [ Ok "snapshots of rows 59" ] ]
+      "045_ring_function_body_final_row.blade", [ Ok "snapshots of rows 59" ]
+      // G428: rows spelled with `let static` values, and the names that hide one
+      "078_constant_row_window.blade",
+        [ Ok "snapshots of rows 3, 9"; Error "not a compile-time constant"; Error "not a compile-time constant"
+          Error "module scope: `m` is read at a row that is not a compile-time constant"; Ok "snapshots of rows 9" ] ]
 
 let private recWindowCorpusCases () : bool list =
     let dir = System.IO.Path.Combine("tests", "corpus", "recursive-arrays")
@@ -919,6 +923,24 @@ let private recWindowCorpusCases () : bool list =
             if ok then resultLine Pass name $"{mine.Length} rec-window decision(s) as pinned"
             else resultLine Fail name $"wanted {want}; saw: {seen}"
             yield ok ]
+
+/// G429: a captured scalar a kernel reads only in an arm is read once before
+/// the loop (a conditional load through the capture's reference kept the loop
+/// scalar); a kernel that writes it keeps its own ordered reads.
+let private scalarPreReadCases () : bool list =
+    let path = System.IO.Path.Combine("tests", "corpus", "loops", "958_captured_scalar_read_in_an_arm.blade")
+    let name = "scalar_pre_read: an arm's captured scalar is a local before the loop, a written one is not"
+    if not (System.IO.File.Exists path) then
+        resultLine Fail name $"missing {path}"; [ false ]
+    else
+    match cppOfSource name (System.IO.File.ReadAllText path) with
+    | Error e -> resultLine Fail name e; [ false ]
+    | Ok cpp ->
+        let reads (s: string) = System.Text.RegularExpressions.Regex.Matches(cpp, $@"__cap\d+_\d+ = {s};").Count
+        let got = [ reads "base"; reads "low"; reads "g"; reads "on"; reads "count" ]
+        let ok = (got = [ 2; 1; 1; 1; 0 ])
+        resultLine (if ok then Pass else Fail) name $"pre-reads of base, low, g, on, count: {got}"
+        [ ok ]
 
 /// The flagship case's EMISSION, both ways: windowed, the C++ allocates the
 /// 2-row ring (extents { 2, 2, 2 }) and no 200-row buffer, and indexes it
@@ -973,6 +995,8 @@ let private recFoldCorpusTable : (string * Result<string, string> list) list =
       "057_fold_ring_declines_captured_trajectory.blade", [ Error "the trajectory is named outside its block: a callable" ]
       "058_fold_ring_declines_seed_after_recursion.blade", [ Error "seed" ]
       "059_fold_ring_declines_lag_past_extent.blade", [ Error "at or beyond the recursion's extent" ]
+      // G431: a map that reads a fixed cell of each row rides the sweep
+      "079_fold_ring_fixed_cell_of_each_row.blade", [ Ok "a row map of the trajectory"; Ok "a row map of the trajectory"; Error "not a pure total" ]
       "060_fold_ring_declines_escaping_row_view.blade", [ Error "may write storage other than its own row stores" ]
       "061_fold_ring_declines_future_offset_past_extent.blade", [ Error "not `n - c`, `n + c` or `n`" ]
       "062_fold_ring_declines_read_in_range_extent.blade", [ Error "inside a type's extent" ]
@@ -13781,6 +13805,7 @@ let runOptimizeTests () =
           // decision, and the ring's emission both ways.
           yield! recWindowCorpusCases ()
           yield! recWindowEmission ()
+          yield! scalarPreReadCases ()
           yield! recReplayCorpusCases ()
           yield! recReplayEmission ()
           yield! atDrawFoldCases ()

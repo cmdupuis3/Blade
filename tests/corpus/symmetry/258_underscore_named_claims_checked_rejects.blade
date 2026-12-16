@@ -1,0 +1,10 @@
+// TEST: Underscore Named Claims Checked (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: with the two exchanged
+// A claim is judged whatever its names are spelled: only the compiler's own
+// copies (`f__share1`) and eta wrappers (`lambda(__k) -> f(__k)`, by their
+// whole shape) leave the verdict to their source. Before, a function named
+// with `__` or a kernel parameter spelled `__x` was neither recorded nor
+// checked further; fma(x, x, y) is 3 at (1, 2) and 5 at (2, 1).
+function f__g(x: Float64, y: Float64) where comm(x, y) -> Float64 = fma(x, x, y)
+let r = f__g(1.0, 2.0)

@@ -1,0 +1,27 @@
+// TEST: Second order at Float32: jvp over jvp and over grad agree with the Float64 twin
+// ad.jvp(ad.jvp(f)) and ad.jvp(ad.grad(f)) of a Float32 function are
+// Float32 all the way (G480); each value matches the Float64 function's to a
+// few Float32 ulps.
+import ad
+function f(x: Float32) -> Float32 = x * x * sin(x)
+function f64(x: Float64) -> Float64 = x * x * sin(x)
+let x0: Float32 = 1.25
+let (p, t, tp, tt) = ad.jvp(ad.jvp(f))(x0, Float32(1.0), Float32(1.0), Float32(0.0))
+let (p6, t6, tp6, tt6) = ad.jvp(ad.jvp(f64))(1.25, 1.0, 1.0, 0.0)
+let (hp, hg, ht, htg) = ad.jvp(ad.grad(f))(x0, Float32(1.0))
+let near = lambda(a: Float32, b: Float64) -> abs(Float64(a) - b) <= 8.0 * 1.2e-7 * abs(b)
+let agree = near(p, p6) && near(t, t6) && near(tt, tt6) && near(hg, t6) && near(htg, tt6)
+// EXPECT: x0 = 1.25
+// EXPECT: p = 1.48279
+// EXPECT: t = 2.86515
+// EXPECT: tp = 2.86515
+// EXPECT: tt = 1.99179
+// EXPECT: p6 = 1.4827884677431
+// EXPECT: t6 = 2.86515273963157
+// EXPECT: tp6 = 2.86515273963157
+// EXPECT: tt6 = 1.99179258294441
+// EXPECT: hp = 1.48279
+// EXPECT: hg = 2.86515
+// EXPECT: ht = 2.86515
+// EXPECT: htg = 1.99179
+// EXPECT: agree = true

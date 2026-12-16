@@ -433,7 +433,7 @@ let private crossProcCallee : IRCallable =
     { Id = 99; Name = "f"; SourceName = "f"
       Params = [arrP; xP]; RetType = boolTy; Body = fBody
       IsStatic = false
-      IsCommutative = false; CommGroups = []; AntisymGroups = []
+      IsCommutative = false; CommGroups = []; AntisymGroups = []; FoldAssoc = FoldAssocUnjudged
       Parallelism = []; IsOmpParallel = false; IsCudaKernel = false; CudaBlockSize = 256; IsMpiParallel = false; IsArityPoly = false; ArityParam = None
       IsRepro = false
       Captures = []; SignParities = []

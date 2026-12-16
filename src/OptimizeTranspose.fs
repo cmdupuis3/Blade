@@ -1006,7 +1006,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
             match tnStrictFold strictRule (admission {
                       do! tnKernelNoReproDemand (reproVetoed c) kname
                       do! tnKernelNoOrderedWrite (mayWrite c.Body) kname
-                      do! tnKernelLicensed (c.IsCommutative || not c.CommGroups.IsEmpty || (builtinOp c).IsSome) kname }) with
+                      do! tnKernelLicensed (foldClauseLicensed c || (builtinOp c).IsSome) kname }) with
             | Error why -> Error why
             | Ok () ->
             match IRTotality.auditCallable resolveExpr deferredOf isDeferredId c [] with

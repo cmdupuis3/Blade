@@ -284,7 +284,7 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
             || (match c.Body with
                 | CallOfNamed (fid, _, _, _) -> (match Map.tryFind fid callableById with Some g -> g.IsRepro | None -> false)
                 | _ -> false)
-        not vetoed && (c.IsCommutative || not c.CommGroups.IsEmpty || (builtinOp c).IsSome)
+        not vetoed && (foldClauseLicensed c || (builtinOp c).IsSome)
     // A lifted peel kernel is named after its binding (`lambda in s`); a
     // function-body let has no other source name in the IR.
     let labelOf (c: IRCallable) =

@@ -160,13 +160,11 @@ let zonkVarInfo (subst: Subst) (v: TypedVarInfo) : TypedVarInfo =
 //
 // POSITIONS. Arithmetic on an index value is a POSITION (a plain integer),
 // never an index value: `i + 3` with `i : Nat<X>` is not proven to lie in X.
-// An ANNOTATED operand already refuses the arithmetic (inferArithType's
-// IndexTypeArithForbidden); an unannotated kernel parameter is still an open
-// variable when its body is typed, so the node took the variable's type and
-// became `Nat<X>` once the parameter met the iteration -- the loophole that
-// let `u(i + 3)` read past u. Its type is not rewritten (the binding, the
-// kernel return and the apply output all carry the same variable); instead
-// the guard below trusts no type at all, only a closed PROVEN list.
+// The node is TYPED `Nat<X>` all the same -- inferArithType gives a position
+// its left operand's type, annotated or not (G289), and an unannotated
+// kernel parameter's node takes the variable that becomes `Nat<X>` -- so
+// the type is no proof: the guard below trusts no type at all, only a
+// closed PROVEN list (once that typing let `u(i + 3)` read past u).
 //
 // GUARDS. A subscript into a slot of a NAMED index type is either PROVEN or
 // CHECKED. Proven is a closed list: an integer literal (judged at compile
@@ -256,6 +254,16 @@ type SubscriptGuardCtx = {
     /// OUTER slot came from, by that slot's id (SharedTables.GroupOuters): what
     /// its group count, each group's length and its key type are read from.
     GroupOuter: IRId -> TypedExpr option
+    /// THE PROVEN BINDERS (formalism 3.10's closed list, G475): a user variable
+    /// is a proven index only when its binder was GIVEN proof at one of the
+    /// sites that may give it -- a named function's parameter (its callers are
+    /// judged), a lambda parameter a range feeds, a TStmtForIn loop variable,
+    /// a single-name `let` of a proven value, a match arm binding a proven
+    /// variable whole. Every other binder -- a match pattern's binders over a
+    /// computed scrutinee, a destructured leaf, a data-fed parameter, and any
+    /// binding form added later -- is unproven by default (fail closed).
+    /// Compiler-synthesized `__` names keep their own stand-down.
+    Proven: System.Collections.Generic.HashSet<IRId>
 }
 
 /// A USER index type's values (a compiler tag -- a halo window, a `__`
@@ -388,6 +396,23 @@ let private unprovenVar (vid: IRId) =
     | Some ctx -> ctx.Positions.Contains vid
     | None -> false
 
+/// May a VARIABLE be trusted as a proven index? Only one whose binder was
+/// given proof (SubscriptGuardCtx.Proven) or a compiler-synthesized `__` name
+/// (its desugarer owns it) -- and in either case not one recorded as holding
+/// an unproven value (Positions).
+let private provenVar (name: string) (vid: IRId) =
+    match subscriptGuardCtx.Value with
+    | Some ctx ->
+        not (ctx.Positions.Contains vid)
+        && (ctx.Proven.Contains vid || (name.StartsWith "__" && not (isUserProvenanceName name)))
+    | None -> true
+
+/// Give a binder proof (one of the closed list's sites).
+let private giveProof (vid: IRId) =
+    match subscriptGuardCtx.Value with
+    | Some ctx -> ctx.Proven.Add vid |> ignore
+    | None -> ()
+
 /// Is `e` PROVEN to be a position of the index type named `tag` (see the
 /// section note)? `tag = None` asks "proven for SOME named index type" (a let
 /// binding, whose later use decides the slot).
@@ -404,7 +429,7 @@ let rec private isProvenIndex (tag: string option) (e: TypedExpr) : bool =
     // compile time, and as an index-typed VALUE it is `-1`, group_by's
     // "excluded" key -- a `let` holding it is unproven, its reads guarded.
     | TNegIntLit _ -> false
-    | TExprVar (_, vid, _) -> tagOk e.Type && not (unprovenVar vid)
+    | TExprVar (name, vid, _) -> tagOk e.Type && provenVar name vid
     // an index cast / subscript guard already emitted
     | TExprBlock (stmts, Some _) when stmts |> List.exists (function
                                         | TStmtExpr { Kind = TExprConstraintCheck (_, "BL8006", _) } -> true
@@ -1475,6 +1500,22 @@ let private guardIndexArgs (f: TypedExpr) (args: TypedExpr list) : TypedExpr lis
 /// wrapper `lambda(__k) -> wt(__k)`: marking `__k` makes the call argument
 /// unproven, and guardIndexArgs guards it against `wt`'s `Nat<I>` parameter
 /// (the function body keeps trusting its parameter, as for every caller).
+/// A `mask` predicate's or a `sort` key's parameters receive the operand's
+/// CELLS -- data, unless a range feeds them (RangeFedParams) -- whatever they
+/// are spelled: a user may name one `__k`, which the compiler-name stand-down
+/// would otherwise trust (G476, the class review of G475).
+let private noteDataPredicateParams (subst: Subst) (kernel: TypedExpr) : unit =
+    match subscriptGuardCtx.Value, kernel.Kind with
+    | Some ctx, TExprLambda li ->
+        for p in li.Params do
+            // The AD sort-as-permutation key (GradExpand: `__spk`, `__spi`) reads its own
+            // identity permutation, in range by construction -- the one compiler-made
+            // predicate parameter; its spelling is the only mark it has (G477).
+            if not (ctx.RangeFedParams.Contains p.VarId) && p.Name <> "__spk" && p.Name <> "__spi"
+               && userIndexValue (zonkType subst p.Type) then
+                ctx.Positions.Add p.VarId |> ignore
+                ctx.DataVars.Add p.VarId |> ignore
+    | _ -> ()
 let private noteDataKernelParams (subst: Subst) (info: TypedApplyInfo) : unit =
     match subscriptGuardCtx.Value with
     | Some ctx when not info.IsComposeApply ->
@@ -1722,7 +1763,9 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
         | TExprFallback (a, b) -> TExprFallback (z a, z b)
         | TExprCompose (op, a, b) -> TExprCompose (op, z a, z b)
         | TExprGuard (c, b) -> TExprGuard (z c, z b)
-        | TExprMask (a, p) -> TExprMask (z a, z p)
+        | TExprMask (a, p) ->
+            noteDataPredicateParams subst p
+            TExprMask (z a, z p)
         | TExprCompound (d, m) -> TExprCompound (z d, z m)
         | TExprSparse (v, k) -> TExprSparse (z v, z k)
         | TExprIntersect (a, b) -> TExprIntersect (z a, z b)
@@ -1741,7 +1784,9 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
         | TExprUngroupRows (rows, offs, src) -> TExprUngroupRows (zs rows, offs, src)
         | TExprSegmentsGrid _ -> expr.Kind
         | TExprUngroupGrid (g, srcs, b) -> TExprUngroupGrid (z g, srcs, b)
-        | TExprSort (a, k) -> TExprSort (z a, z k)
+        | TExprSort (a, k) ->
+            noteDataPredicateParams subst k
+            TExprSort (z a, z k)
         | TExprReduce (a, k, i) -> TExprReduce (z a, z k, Option.map z i)
         | TExprProdSum args -> TExprProdSum (List.map z args)
         | TExprTranspose (a, d1, d2) -> TExprTranspose (z a, d1, d2)
@@ -1891,6 +1936,25 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
             TExprLet (name, vid, value', z body)
         | TExprMatch (scr, cases) ->
             let scr' = z scr
+            // A pattern binder is unproven by default (G475): `match i + 1 with
+            // | k -> u(k)` binds a POSITION. Only an arm that binds a proven
+            // VARIABLE whole (`match i with | k -> ..`) passes the proof on.
+            let wholeProven =
+                match scr'.Kind with
+                | TExprVar _ -> isProvenIndex None scr'
+                | _ -> false
+            for c in cases do
+                match c.Pattern.Kind with
+                | TPatVar (_, id) | TPatGuarded ({ Kind = TPatVar (_, id) }, _) when wholeProven -> giveProof id
+                | _ ->
+                    // Every other pattern binder holds an unproven value, whatever its
+                    // spelling: a user may write a `__` name, which the compiler-name
+                    // stand-down would otherwise trust (Codex review of G475).
+                    match subscriptGuardCtx.Value with
+                    | Some ctx ->
+                        for (_, id, ty) in c.Pattern.Bindings do
+                            if userIndexValue (zt ty) && not (ctx.Proven.Contains id) then ctx.Positions.Add id |> ignore
+                    | None -> ()
             TExprMatch (scr', cases |> List.map (fun c ->
                 let c' = zonkMatchCase subst c
                 { c' with Pattern = foldEnumKeyPattern scr'.Type c'.Pattern }))
@@ -1977,6 +2041,8 @@ and notePosition (vid: IRId) (bindingTy: IRType) (value: TypedExpr) : unit =
     match subscriptGuardCtx.Value with
     | Some ctx when (taggedIndexInner bindingTy).IsSome && not (isProvenIndex None value) ->
         ctx.Positions.Add vid |> ignore
+    // A single-name `let` of a proven value is proven (G475's giving site).
+    | Some ctx when isProvenIndex None value -> ctx.Proven.Add vid |> ignore
     | _ -> ()
 
 and zonkMatchCase (subst: Subst) (case: TypedMatchCase) : TypedMatchCase =
@@ -2010,6 +2076,8 @@ and zonkStmt (subst: Subst) (stmt: TypedStmt) : TypedStmt =
     | TStmtForIn (name, vid, lo, hi, body) ->
         let lo' = zonkExpr subst lo
         let hi' = zonkExpr subst hi
+        // The compiler's own loop variable (no surface loop exists, BL1003).
+        giveProof vid
         // G192 (2): a loop variable is a COORDINATE when the compiler named
         // it, and has static bounds [lo, hi) over literal bounds -- unless the
         // body assigns it (fail closed; no surface loop exists, BL1003).
@@ -2062,6 +2130,8 @@ and zonkLambdaInfo (subst: Subst) (info: TypedLambdaInfo) : TypedLambdaInfo =
                 && not (ctx.RangeFedParams.Contains p.VarId)
                 && userIndexValue (zonkType subst p.Type) then
                  ctx.Positions.Add p.VarId |> ignore
+             // A range-fed parameter is proven (G475's giving site).
+             if ctx.RangeFedParams.Contains p.VarId then ctx.Proven.Add p.VarId |> ignore
              // A compiler-named parameter is one of its COORDINATES (G192 (2)).
              if p.Name.StartsWith "__" && not (isUserProvenanceName p.Name) then
                  ctx.CoordVars.Add p.VarId |> ignore
@@ -2074,6 +2144,9 @@ and zonkLambdaInfo (subst: Subst) (info: TypedLambdaInfo) : TypedLambdaInfo =
 
 /// Zonk a TypedFunctionDecl
 let zonkFunctionDecl (subst: Subst) (decl: TypedFunctionDecl) : TypedFunctionDecl =
+    // A named function's parameter is proven: its callers pass through the
+    // call judgment's checks (G475's giving site).
+    for p in decl.Params do giveProof p.VarId
     { decl with
         Params = decl.Params |> List.map (zonkParam subst)
         ReturnType = zonkType subst decl.ReturnType

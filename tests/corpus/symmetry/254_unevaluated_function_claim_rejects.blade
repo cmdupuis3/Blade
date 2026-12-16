@@ -1,0 +1,11 @@
+// TEST: Unevaluated Function Claim (rejects)
+// ERROR: BL4023
+// ERROR-CONTAINS: cannot be checked
+// The function-claim twin of symmetry/253: a declared function whose value
+// reads a cell of a captured array it writes.
+let mut B: Array<Float64 like Idx<4>> = [0.0, 0.0, 0.0, 0.0]
+function f(a: Float64, b: Float64) where comm(a, b) -> Float64 = {
+    B(1) = a * b
+    B(1) + a + b
+}
+let r = f(1.0, 2.0)

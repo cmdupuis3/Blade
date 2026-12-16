@@ -6,8 +6,10 @@
 /// which Blade.ElabShapes answers for every domain elaborator: a declared annotation (a let, a parameter, a function
 /// return type, an ascription), an array literal / cast / static range / computed range map, the result of an elaborated
 /// call (`m.eigh(S)`, `sp.fft(x)`, a call nested in the argument), or an alias, destructured component or projection of
-/// any of those. A user-DECLARED element is judged as before #62 (the checker, the marker gates, the generated routine);
-/// an element this pass inferred must be Float64.
+/// any of those. Every op works at the WIDTH of its operands and returns that width (Float32 or Float64,
+/// `ElabShapes.elemWidth`; an unannotated float literal is a Float32 operand); two widths in one call are refused
+/// (BL3020); a user-declared element of another type is judged as before #62 (the checker, the marker gates, the
+/// generated routine).
 ///
 ///   m.matmul(A, B)                 -- m x k . k x n -> m x n
 ///   m.solve(A, b)                  -- A.x = b by partial-pivoted LU, A n x n, b n -> x n
@@ -37,17 +39,40 @@ open Blade.Math.Decls
 let private steer =
     "math ops specialize the generated routine to the extents at compile time, so annotate the binding (`let x: Array<Float64 like Idx<n>, Idx<m>> = ...`) or ascribe the argument (`(e : Array<Float64 like Idx<n>, Idx<m>>)`)"
 
-/// The static extents of an op's array argument. Its element follows ElabShapes.requireFloat64: a USER-declared element
-/// is the op's to accept as before #62 (the checker, the marker gates -- TypeCheck.inferMatmul / inferSolve / inferLu /
-/// inferEigh's classifyEigh -- and the generated routines judge it; a Hermitian Complex128 eigh is the synthesized
-/// Jacobi with the LAPACK gate off), and an element this pass INFERRED must be Float64, refused here with the reason.
+/// The static extents of an op's array argument. Its element follows ElabShapes.elemWidth: Float32 or Float64, or a
+/// USER-declared element the op accepts as before #62 (the checker, the marker gates -- TypeCheck.inferMatmul /
+/// inferSolve / inferLu / inferEigh's classifyEigh -- and the generated routines judge it; a Hermitian Complex128 eigh
+/// is the synthesized Jacobi with the LAPACK gate off); any other INFERRED element is refused here with the reason.
 let private dimsOf (env: Env) (scope: Scope) (what: string) (e: Expr) : Result<int list, string> =
     arrayShape env scope what steer e |> Result.bind (fun (label, s) ->
         staticExtents what label s |> Result.bind (fun dims ->
-            requireFloat64 env what label s |> Result.map (fun () -> dims)))
+            elemWidth env what label s |> Result.map (fun _ -> dims)))
 
 /// The marker ops use the same rule (kept as its own name: the marker routes are where the checker owns the element).
 let private dimsOfMarker = dimsOf
+
+/// The width an op computes at (formalism 2.4: the width of its operands, returned at that width): the agreed width
+/// of its array operands as `elemWidth` reads them, two different widths refused (BL3020). An inline float-literal
+/// operand takes the width of the others, as a literal adapts to its partner; an op whose array operands are all
+/// literals takes their default (Float32, or Float64 for a value outside Float32's range).
+let private opWidth (env: Env) (scope: Scope) (what: string) (arrays: Expr list) : Result<Prec, string> =
+    let shaped (es: Expr list) =
+        es |> List.fold (fun acc e ->
+            acc |> Result.bind (fun xs ->
+                match shapeOf env scope e with
+                | Ok (VArray s) -> Ok (xs @ [ (labelOf env e, s) ])
+                // Not an array here: the op's own shape check reports it with its message.
+                | Ok _ -> Ok xs
+                | Error why when (decodeRefusal why).IsSome -> Error why
+                | Error _ -> Ok xs)) (Ok [])
+    let (lits, others) = arrays |> List.partition isFloatArrayLiteral
+    shaped others |> Result.bind (fun os ->
+        agreedWidth env what os |> Result.bind (fun w ->
+            match w with
+            | Some w -> Ok (precOf w)
+            | None ->
+                shaped lits |> Result.bind (fun ls ->
+                    agreedWidth env what ls |> Result.map (fun w -> precOf (defaultArg w W64)))))
 /// A marker's array operands are emitted by codegen as stored arrays, never as an inline literal (no IRArrayLit operand),
 /// so an inline array literal operand of a marker op is refused here with the fix. (Binding it to a compiler temporary
 /// instead would need hygienic names and would move its evaluation ahead of the earlier operands.)
@@ -83,6 +108,11 @@ let private staticInt (statics: StaticEnv) (what: string) (e: Expr) : Result<int
 
 let private opList = "matmul, solve, lu, lu_solve, lu_solve_t, svd, eigh, eig, unfold, mode_product, hosvd"
 
+/// The width part of a generated routine's fingerprint: one routine per (op, shape, config, width).
+let private widthKey (p: Prec) = widthName p.Width
+/// eigh's fingerprint, shared by `m.eigh` and hosvd's per-mode helper so the two reuse one routine.
+let private eighKey (p: Prec) (n: int) (sweeps: int) : objnull = box (n, sweeps, widthKey p)
+
 /// Optional trailing SWEEPS argument shared by svd/eigh.
 let private sweepsArg (statics: StaticEnv) (what: string) (rest: Expr list) : Result<int, string> =
     match rest with
@@ -95,10 +125,22 @@ let private sweepsArg (statics: StaticEnv) (what: string) (rest: Expr list) : Re
 /// Elaborate one qualified op call. Arguments arrive already rewritten (a nested elaborated call first).
 let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: Expr list) : Result<Expr, string> =
     let statics = env.Statics
-    // As written: a marker op refuses a BARE inline literal operand (refuseLiteralOperands); the synthesized routines take
-    // Float64 arrays, so an inline float-literal argument takes that width there.
+    // As written: a marker op refuses a BARE inline literal operand (refuseLiteralOperands); a synthesized routine
+    // takes arrays of the op's width, so an inline float-literal argument is ascribed at that width there.
     let written = args
-    let args = args |> List.map ascribeFloatLiteral
+    // The array operands of each op (the rest are static configs), whose agreed width the op computes at.
+    let arrayArgs =
+        match op, args with
+        | ("matmul" | "solve"), [ a; b ] -> [ a; b ]
+        | ("lu_solve" | "lu_solve_t"), [ _; b ] -> [ b ]
+        | ("lu_solve" | "lu_solve_t"), [ lu; _; b ] -> [ lu; b ]
+        | "mode_product", [ x; u; _ ] -> [ x; u ]
+        | _, a :: _ -> [ a ]
+        | _, [] -> []
+    match opWidth env scope op arrayArgs with
+    | Error e -> Error e
+    | Ok p ->
+    let args = args |> List.map (ascribeFloatLiteralNamed (widthName p.Width))
     match op, args with
     | "matmul", [aE; bE] ->
         refuseLiteralOperands env scope "matmul" written |> Result.bind (fun () ->
@@ -167,7 +209,7 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
         dimsOf env scope "svd" aE |> Result.bind (fun dims ->
             match dims with
             | [m; n] when m >= n ->
-                ensure st (fingerprint "svd" (box (m, n, sweeps))) "svd" (fun nm -> Ok (svdDecl nm m n sweeps))
+                ensure st (fingerprint "svd" (box (m, n, sweeps, widthKey p))) "svd" (fun nm -> Ok (svdDecl p nm m n sweeps))
                 |> Result.map (fun nm -> syn (ExprApp (v nm, [aE])))
             | [m; n] ->
                 Error $"svd: m < n unsupported ({m}x{n}); svd the transpose (transpose(A, [0, 1])) and swap U/V"
@@ -194,7 +236,7 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
                 if markerRoute then
                     refuseLiteralOperands env scope "eigh" (List.truncate 1 written) |> Result.map (fun () -> syn (ExprApp (v "__math_eigh", [aE])))
                 else
-                    ensure st (fingerprint "eigh" (box (n, sweeps))) "eigh" (fun nm -> Ok (eighDecl nm n sweeps))
+                    ensure st (fingerprint "eigh" (eighKey p n sweeps)) "eigh" (fun nm -> Ok (eighDecl p nm n sweeps))
                     |> Result.map (fun nm -> syn (ExprApp (v nm, [aE])))
             | [n; n2] -> Error $"eigh: the argument must be square (got {n}x{n2}); symmetry is assumed, not checked"
             | _ -> Error "eigh: the argument must be rank-2 square (Array<Float64 like Idx<n>, Idx<n>>, symmetric)"))
@@ -211,7 +253,7 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
                             if mi >= 1 then Ok mi else Error "eig: MAXITER must be >= 1")
                     | _ -> Error "eig: at most one MAXITER argument"
                 maxIterRes |> Result.bind (fun maxIter ->
-                    ensure st (fingerprint "eig" (box (n, maxIter))) "eig" (fun nm -> Ok (eigDecl nm n maxIter))
+                    ensure st (fingerprint "eig" (box (n, maxIter, widthKey p))) "eig" (fun nm -> Ok (eigDecl p nm n maxIter))
                     |> Result.map (fun nm -> syn (ExprApp (v nm, [aE]))))
             | [n; n2] -> Error $"eig: the argument must be square (got {n}x{n2})"
             | _ -> Error "eig: the argument must be rank-2 square (Array<Float64 like Idx<n>, Idx<n>>)")
@@ -225,7 +267,7 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
             elif mode < 0 || mode >= r then
                 Error $"unfold: MODE must be in 0..{r - 1} for a rank-{r} tensor (got {mode})"
             else
-                ensure st (fingerprint "unfold" (box (dims, mode))) "unfold" (fun nm -> Ok (unfoldDecl nm dims mode))
+                ensure st (fingerprint "unfold" (box (dims, mode, widthKey p))) "unfold" (fun nm -> Ok (unfoldDecl p nm dims mode))
                 |> Result.map (fun nm -> syn (ExprApp (v nm, [xE])))))
     | "unfold", _ -> Error "unfold: expected unfold(X, MODE) with a static MODE"
     | "mode_product", [xE; uE; modeE] ->
@@ -240,8 +282,8 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
             else
                 match uDims with
                 | [jOut; im] when im = dims[mode] ->
-                    ensure st (fingerprint "mode_product" (box (dims, mode, jOut))) "mode_product"
-                        (fun nm -> Ok (modeProductDecl nm dims mode jOut))
+                    ensure st (fingerprint "mode_product" (box (dims, mode, jOut, widthKey p))) "mode_product"
+                        (fun nm -> Ok (modeProductDecl p nm dims mode jOut))
                     |> Result.map (fun nm -> syn (ExprApp (v nm, [xE; uE])))
                 | [_; im] ->
                     Error $"mode_product: U's second extent must match the mode-{mode} extent (U is ..x{im}, mode extent is {dims[mode]})"
@@ -270,21 +312,21 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
                         // calls of the same shape share one generated function.
                         let gramNames =
                             [ for mode in 0 .. r - 1 ->
-                                ensureT st (fingerprint "gram" (box (dims, mode))) "hosvd" (fun nm -> gramDecl nm dims mode) ]
+                                ensureT st (fingerprint "gram" (box (dims, mode, widthKey p))) "hosvd" (fun nm -> gramDecl p nm dims mode) ]
                         let eighNames =
                             [ for mode in 0 .. r - 1 ->
-                                ensureT st (fingerprint "eigh" (box (dims[mode], defaultSweeps))) "eigh" (fun nm -> eighDecl nm dims[mode] defaultSweeps) ]
+                                ensureT st (fingerprint "eigh" (eighKey p dims[mode] defaultSweeps)) "eigh" (fun nm -> eighDecl p nm dims[mode] defaultSweeps) ]
                         // Successive core shapes: mode n contracts against dims-with-earlier-modes-already-truncated.
                         let mutable curDims = dims
                         let mptNames =
                             [ for mode in 0 .. r - 1 ->
                                 let dcur = curDims
-                                let nm = ensureT st (fingerprint "mpt" (box (dcur, mode, ranks[mode]))) "hosvd"
-                                            (fun nm -> modeProdTDecl nm dcur mode ranks[mode])
+                                let nm = ensureT st (fingerprint "mpt" (box (dcur, mode, ranks[mode], widthKey p))) "hosvd"
+                                            (fun nm -> modeProdTDecl p nm dcur mode ranks[mode])
                                 curDims <- dcur |> List.mapi (fun k d -> if k = mode then ranks[mode] else d)
                                 nm ]
-                        ensure st (fingerprint "hosvd" (box (dims, ranks))) "hosvd"
-                            (fun nm -> Ok (hosvdDecl nm dims ranks gramNames eighNames mptNames))
+                        ensure st (fingerprint "hosvd" (box (dims, ranks, widthKey p))) "hosvd"
+                            (fun nm -> Ok (hosvdDecl p nm dims ranks gramNames eighNames mptNames))
                         |> Result.map (fun nm -> syn (ExprApp (v nm, [xE])))))
     | "hosvd", _ -> Error "hosvd: expected hosvd(X) or hosvd(X, R1, ..., RN) with static ranks"
     | _ -> Error $"math: unknown op '{op}' (available: {opList})"
@@ -302,6 +344,16 @@ let private dense (elem: TypeExpr) (idxs: TypeExpr list) (extents: int option li
 
 let private float64Ty = TyNamed ("Float64", [])
 
+/// A marker result's element: its operand's declared element (every marker op returns its operand's width).
+let private elemOfOperand (s: ArrayShape) = match s.Elem with ElemDeclared t | ElemDefault (t, _) -> t | _ -> float64Ty
+
+/// eigh's eigenvalue element: the operand's REAL counterpart (Complex128 -> Float64, Complex64 -> Float32).
+let private realOfElem (aliases: Map<string, TypeExpr>) (t: TypeExpr) =
+    match resolveTop aliases t with
+    | TyComplex128 | TyNamed ("Complex128", _) -> float64Ty
+    | TyComplex64 | TyNamed ("Complex64", _) -> TyNamed ("Float32", [])
+    | _ -> t
+
 /// Register the math surface ops and markers with the shared shape oracle. Idempotent; TypeCheck runs it (with every
 /// domain's) before the FIRST elaboration pass, so a pass that runs before math can read a math call's result shape.
 let registerShapes () =
@@ -313,19 +365,22 @@ let registerShapes () =
             markerOperand env scope bE |> Result.bind (fun b ->
                 match a.Idxs, b.Idxs with
                 | [ i0; _ ], [ _; j1 ] ->
-                    let elem = match a.Elem with ElemDeclared t -> t | _ -> float64Ty
-                    dense elem [ i0; j1 ] [ a.Extents[0]; b.Extents[1] ]
+                    dense (elemOfOperand a) [ i0; j1 ] [ a.Extents[0]; b.Extents[1] ]
                 | _ -> Error "matmul's operands are not rank-2"))
         | _ -> Error "matmul expects two operands")
     registerMarker "__math_solve" "the result of the nested solve call" (fun env scope args ->
         match args with
-        | [ _; bE ] -> markerOperand env scope bE |> Result.bind (fun b -> dense float64Ty b.Idxs b.Extents)
+        | [ aE; bE ] ->
+            markerOperand env scope aE |> Result.bind (fun a ->
+            markerOperand env scope bE |> Result.bind (fun b -> dense (elemOfOperand a) b.Idxs b.Extents))
         | _ -> Error "solve expects two operands")
     for marker in [ "__math_lu_solve"; "__math_lu_solve_t" ] do
         let label = if marker = "__math_lu_solve" then "lu_solve" else "lu_solve_t"
         registerMarker marker $"the result of the nested {label} call" (fun env scope args ->
             match args with
-            | [ _; _; bE ] -> markerOperand env scope bE |> Result.bind (fun b -> dense float64Ty b.Idxs b.Extents)
+            | [ luE; _; bE ] ->
+                markerOperand env scope luE |> Result.bind (fun lu ->
+                markerOperand env scope bE |> Result.bind (fun b -> dense (elemOfOperand lu) b.Idxs b.Extents))
             | _ -> Error $"{label} expects three operands")
     registerMarker "__math_lu" "the result of the nested lu call" (fun env scope args ->
         match args with
@@ -333,7 +388,7 @@ let registerShapes () =
             markerOperand env scope aE |> Result.bind (fun a ->
                 match a.Idxs with
                 | [ i0; _ ] ->
-                    Ok (VTuple [ dense float64Ty a.Idxs a.Extents
+                    Ok (VTuple [ dense (elemOfOperand a) a.Idxs a.Extents
                                  dense (TyNamed ("Int64", [])) [ i0 ] [ a.Extents[0] ] ])
                 | _ -> Error "lu's operand is not rank-2")
         | _ -> Error "lu expects one operand")
@@ -343,8 +398,8 @@ let registerShapes () =
             markerOperand env scope aE |> Result.bind (fun a ->
                 match a.Idxs with
                 | [ i0; _ ] ->
-                    let elem = match a.Elem with ElemDeclared t -> t | _ -> float64Ty
-                    Ok (VTuple [ dense elem a.Idxs a.Extents; dense float64Ty [ i0 ] [ a.Extents[0] ] ])
+                    let elem = elemOfOperand a
+                    Ok (VTuple [ dense elem a.Idxs a.Extents; dense (realOfElem env.Aliases elem) [ i0 ] [ a.Extents[0] ] ])
                 | _ -> Error "eigh's operand is not a dense rank-2 matrix")
         | _ -> Error "eigh expects one operand")
 

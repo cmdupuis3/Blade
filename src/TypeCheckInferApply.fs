@@ -66,7 +66,7 @@ type ApplyGroups =
 /// (`blade plan`, `ide check`). Under `reynolds` the clause is an iteration
 /// licence, recorded as such and never checked. Complex pairs stay
 /// unevaluated (the evaluator has no complex numbers).
-let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arrayTypes: IRArrayType list)
+let kernelClaimCheck (env: TypeEnv) (owner: string) (ps: TypedParam list) (body: TypedExpr) (arrayTypes: IRArrayType list)
                      (stage3Pairs: Blade.Deduce.Parity list) (commGroups: int list list) (antisymGroups: int list list)
                      (isReynolds: bool) (kernelSpan: Span) (shapeOf: IRId -> Blade.Deduce.SampleShape) (record: bool)
                      : TypeError option =
@@ -90,12 +90,33 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
         | IRTScalar (ETInt32 | ETInt64) -> true
         | ArrayElem arr -> intElemT arr.ElemType
         | _ -> false
-    // A synthesized wrapper's (`__k`) clause is its function's, recorded at the decl.
-    let recordable = record && not (ps |> List.exists (fun p -> p.Name.StartsWith "__"))
+    // A synthesized eta wrapper's clause (`lambda(__k) -> f(__k)`, a named
+    // function as a kernel) is its function's, judged and recorded at the
+    // declaration. Recognised by its whole shape, not by a `__` spelling a
+    // user may write.
+    let recordable =
+        let rec peel (x: TypedExpr) =
+            match x.Kind with
+            | TExprCompute y | TExprPure y | TExprBlock ([], Some y) -> peel y
+            | _ -> x
+        let isEtaWrapper =
+            not ps.IsEmpty
+            && ps |> List.forall (fun p -> p.Name.StartsWith "__")
+            && (match (peel body).Kind with
+                | TExprApp ({ Kind = TExprVar _ }, args) ->
+                    args.Length = ps.Length
+                    && List.forall2 (fun (a: TypedExpr) (p: TypedParam) ->
+                        match a.Kind with
+                        | TExprVar (_, id, _) -> id = p.VarId
+                        | _ -> false) args ps
+                | _ -> false)
+        record && not isEtaWrapper
     // The claim is judged on the kernel's VALUE: writes it does not read are
     // set aside and named in the verdict (claimValueApartFromWrites).
     let (body, written) = claimValueApartFromWrites env body
-    let writeNote = claimWriteNote written
+    let writeNote = claimWriteNote written + claimFollowedNote body
+    // A value that reads state earlier calls left is not judged (G447).
+    let stale = Blade.Deduce.staleStateRead (ps |> List.map (_.VarId)) body
     let groupText (kw: string) (g: int list) =
         let names = g |> List.distinct |> List.sort |> List.filter (fun k -> k >= 0 && k < ps.Length) |> List.map (fun k -> ps[k].Name)
         $"""{kw}({String.concat ", " names})"""
@@ -104,6 +125,9 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
     let pairOutcome (negate: bool) (provedLaw: Blade.Deduce.Parity)
                     (mk: string * string * string -> TypeError) (p: int, q: int)
                     : Result<string * string, TypeError> =
+      match stale with
+      | Some n -> Ok (ClaimVerdicts.unevaluated, ClaimVerdicts.staleReason n)
+      | None ->
         let resolver (cid: IRId) =
             match env.Shared.FuncSignParities.TryGetValue cid with
             | true, sp -> Some sp
@@ -112,7 +136,7 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
             match shapeOf id with
             | Blade.Deduce.SampleArray (r, _, _, _) -> Some r
             | Blade.Deduce.SampleScalar -> Some 0
-            | Blade.Deduce.SampleUnsupported _ -> None
+            | Blade.Deduce.SampleTuple _ | Blade.Deduce.SampleUnsupported _ -> None
         let scalarParams =
             ps |> List.filter (fun x ->
                 match IR.stripUnits (env.Shared.Subst.Resolve x.Type) with
@@ -171,7 +195,7 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
         elif isReynolds then
             if recordable then
                 for g in groups do
-                    ClaimVerdicts.record kernelSpan "<kernel>" (groupText kw g) ClaimVerdicts.licence
+                    ClaimVerdicts.record kernelSpan owner (groupText kw g) ClaimVerdicts.licence
                         "under reynolds the clause is an iteration licence over the symmetrized kernel, not a claim about the kernel"
             None
         else
@@ -186,23 +210,54 @@ let kernelClaimCheck (env: TypeEnv) (ps: TypedParam list) (body: TypedExpr) (arr
             match walk (claimedPairs groups |> List.filter valid) [] with
             | Error e -> Some e
             | Ok results ->
-                if recordable then
-                    for g in groups do
+                // One verdict per declared group; an UNEVALUATED one is refused
+                // (BL4023, ClaimVerdicts.refuses) in the pass that records.
+                if not recordable then None
+                else
+                    groups |> List.fold (fun (first: TypeError option) g ->
                       let members = g |> List.distinct |> List.sort |> List.filter (fun k -> k >= 0 && k < ps.Length)
                       // A group naming fewer than two parameters claims nothing.
-                      if members.Length >= 2 then
+                      if members.Length < 2 then first
+                      else
                         let mine =
                             results |> List.choose (fun ((p, q), (v, r)) ->
                                 if List.contains p members && List.contains q members then
                                     Some ($"{ps[p].Name}, {ps[q].Name}", v, r)
                                 else None)
                         let (v, r) = ClaimVerdicts.combine mine
-                        ClaimVerdicts.record kernelSpan "<kernel>" (groupText kw g) v (r + writeNote)
-                None
+                        let refusal = ClaimVerdicts.recordOrRefuse kernelSpan owner (groupText kw g) v (if ClaimVerdicts.refuses v then r else r + writeNote)
+                        Option.orElse refusal first) None
     check "comm" commGroups false Blade.Deduce.PInv CommContradictsWitness
     |> Option.orElseWith (fun () ->
         check "anticomm" antisymGroups true Blade.Deduce.PNeg AnticommContradictsWitness)
 
+/// THE CLAIM CHECK OF A FOLD KERNEL (ledger G444; the owner's decision 2): a
+/// `where comm` / `where anticomm` on the lambda a `reduce` folds with gets a
+/// verdict by the same machinery as a loop-object kernel's -- REFUTED is
+/// BL4013, UNEVALUATED BL4023, and it is recorded under `claims:`. Each
+/// parameter is sampled by its own type (a fold folds cells, or rows of a
+/// rank the type says). Run once the fold is typed, so the parameters are
+/// unified with the operand's cells. A named function as the kernel (its eta
+/// wrapper) is judged at its declaration. Whether the claim licenses
+/// REASSOCIATING the fold is a separate question (associativity,
+/// Deduce.proveFoldAssociative at lowering).
+let foldKernelClaimCheck (env: TypeEnv) (tKernel: TypedExpr) : TypeError option =
+    match tKernel.Kind with
+    | TExprLambda li when not (List.isEmpty li.CommGroups && List.isEmpty li.AntisymGroups) ->
+        let resolver (cid: IRId) =
+            match env.Shared.FuncSignParities.TryGetValue cid with
+            | true, sp -> Some sp
+            | _ -> None
+        let stage3 = Blade.Deduce.deduceAdjacentPairs (witnessInlineFn env) resolver li.Params li.Body
+        let shapeOf (id: IRId) =
+            match li.Params |> List.tryFind (fun p -> p.VarId = id) with
+            | Some p -> witnessShapeOf env p.Type None
+            | None -> Blade.Deduce.SampleScalar
+        // An anticomm group rides CommGroups too (Lowering); the check takes
+        // the comm groups that are not anticomm ones.
+        let commOnly = li.CommGroups |> List.filter (fun g -> not (List.contains g li.AntisymGroups))
+        kernelClaimCheck env "<fold kernel>" li.Params li.Body [] stage3 commOnly li.AntisymGroups false tKernel.Span shapeOf true
+    | _ -> None
 /// The kernel's grid shape, all of it known once buildApplyKernelGrid has computed it (the input ranks come
 /// from buildApplyKernelShape, the rest from buildApplyKernelGrid): handed to buildApplyKernelBody,
 /// buildApplyBodyUnits and buildApplyResult. A carrier, never compared (see ApplyOperands).
@@ -952,7 +1007,7 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
     // the check again with rows sampled as rows and records the verdicts.
     let kernelSpan = if tKernel.Span = noSpan then tLoop.Span else tKernel.Span
     let commWitnessError () =
-        kernelClaimCheck env lambdaInfo.Params lambdaInfo.Body arrayTypes stage3Pairs commGroups lambdaInfo.AntisymGroups
+        kernelClaimCheck env "<kernel>" lambdaInfo.Params lambdaInfo.Body arrayTypes stage3Pairs commGroups lambdaInfo.AntisymGroups
             isReynolds kernelSpan (fun _ -> Blade.Deduce.SampleScalar) false
     let contradictsIn (groups: int list list) (wanted: Blade.Deduce.Parity)
                       (needsComplexPair: bool) (mk: string -> string -> TypeError) =
@@ -2077,7 +2132,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
     do! requireNone
             (if List.isEmpty lambdaInfo.CommGroups && List.isEmpty lambdaInfo.AntisymGroups then None
              else
-                 kernelClaimCheck env lambdaInfo.Params lambdaInfo.Body arrayTypes applyGroups.Stage3Pairs
+                 kernelClaimCheck env "<kernel>" lambdaInfo.Params lambdaInfo.Body arrayTypes applyGroups.Stage3Pairs
                      lambdaInfo.CommGroups lambdaInfo.AntisymGroups isReynolds
                      (if tKernel.Span = noSpan then tLoop.Span else tKernel.Span)
                      (fun id -> defaultArg (Map.tryFind id claimShapes) Blade.Deduce.SampleScalar) true)

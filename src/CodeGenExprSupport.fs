@@ -828,6 +828,16 @@ let withCaptureNames (policy: CaptureNamePolicy) (captures: CaptureInfo list) (n
         | CapturesAreParameters -> Map.add c.Id c.Name m
         | EnclosingNamesWin -> if Map.containsKey c.Id m then m else Map.add c.Id c.Name m) names
 
+/// Whole-identifier-token occurrence test. For code already
+/// rendered to text, where the question is whether it NAMES something: a
+/// registered allocation in genFuncBody's fallthrough return (`return r;`,
+/// `return std::make_tuple(r0, r1);`), a match arm's binder in its body. A
+/// substring test would false-positive on `r_extents` or `rows`.
+let containsIdentToken (text: string) (name: string) : bool =
+    System.Text.RegularExpressions.Regex.IsMatch(
+        text,
+        "(?<![A-Za-z0-9_])" + System.Text.RegularExpressions.Regex.Escape(name) + "(?![A-Za-z0-9_])")
+
 /// Resolve a capture to the C++ identifier naming it in the SCOPE where the
 /// forwarding closure is emitted. A capture's `Name` is its SOURCE name,
 /// correct for params/module-level bindings, but a block-local `let` is
@@ -1839,12 +1849,38 @@ let foldKernelReproVetoed (callable: IRCallable) : bool =
 /// the LLVM fast-math flags -- would change what the program does, not just
 /// its rounding (gap G41). The front end's BL4005 ban covers only a PARALLEL
 /// body, and a `comm` fold kernel is not one.
+///
+/// A CLAUSE licence (`comm`, or a deduced commutativity) needs ASSOCIATIVITY
+/// too, proved over the integers / reals (ledger G444,
+/// Deduce.proveFoldAssociative, grafted as `FoldAssoc`): a commutative kernel
+/// that is not associative (`(a + b) / 2.0`) keeps the ascending serial
+/// chain in every lane and build. A builtin operator body is associative by
+/// itself.
 let foldReorderLicensed (callable: IRCallable) : bool =
+    not (foldKernelReproVetoed callable)
+    && not (callableMayWrite callable)
+    && ((foldKernelBuiltinOp callable).IsSome
+        || foldClauseLicensed callable)
+
+
+/// The licence as the CLAUSES state it, before associativity (G444): what a
+/// fold's other refusals are judged against, so a kernel that may fail is
+/// reported as such (`foldReassocRefusal`) whether or not it is also
+/// unproved associative. Never an admission on its own.
+let foldReorderClaimed (callable: IRCallable) : bool =
     not (foldKernelReproVetoed callable)
     && not (callableMayWrite callable)
     && (callable.IsCommutative
         || not (List.isEmpty callable.CommGroups)
         || (foldKernelBuiltinOp callable).IsSome)
+
+/// Why a fold whose clauses claim the licence does not have it: the kernel is
+/// not proved associative (G444). None when it is licensed or claims nothing.
+let foldAssocRefusal (callable: IRCallable) : string option =
+    if not (foldReorderClaimed callable) || foldReorderLicensed callable then None
+    else
+        let why = match callable.FoldAssoc with FoldAssocNotProved why -> why | _ -> "associativity not proved"
+        Some $"{why}; the `comm` licence alone does not reassociate a fold, G444"
 
 /// The `blade plan` fold-form text of a fold `foldReorderLicensed` refuses,
 /// naming the write when that is the reason.
@@ -1855,7 +1891,10 @@ let unlicensedFoldForm (callable: IRCallable) : string =
         // the kernel's own `where repro`, or the ENCLOSING repro function's
         // demand its lifted kernel inherits (Lowering's InRepro; gap G74)
         "serial (no reorder licence: a `where repro` demand -- the kernel's own or its enclosing function's -- keeps the ordered chain)"
-    else "serial (no reorder licence)"
+    else
+        match foldAssocRefusal callable with
+        | Some why -> $"serial ({why})"
+        | None -> "serial (no reorder licence)"
 
 /// An operand's extent along `dim`, as a C++ expression: the LITERAL when the
 /// operand's own index record carries one, else the runtime `.extents[dim]`

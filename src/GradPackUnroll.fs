@@ -667,7 +667,7 @@ let internal lowerGroupedPeels (ctx: Ctx) (fd: FunctionDecl) (body: Expr) : Expr
     let bIx = syn (ExprGuard (inRange, bAt))
     // The Int64 group count meets the Float64 values: converted explicitly
     // (formalism 2.4 converts nothing implicitly).
-    let nAt = asF64 (syn (ExprApp (v gnName, [bIx])))
+    let nAt = asW ctx.Width (syn (ExprApp (v gnName, [bIx])))
     let vAt = syn (ExprApp (v vName, [v giName]))
     let wAt = weight |> Option.map (fun we -> syn (ExprApp (we, [bIx])))
     let phi =
@@ -679,7 +679,7 @@ let internal lowerGroupedPeels (ctx: Ctx) (fd: FunctionDecl) (body: Expr) : Expr
         // count is sum_g n_g (weighted: sum_g w_g * n_g), so each surviving
         // ROW contributes exactly its group's weight -- and no `v` at all,
         // which is why the gradient wrt the values is identically zero.
-        | PKCount, None -> f64Lit 1.0
+        | PKCount, None -> wLit ctx.Width 1.0
         | PKCount, Some wa -> wa
     let needsCounts = (match pk with PKMean _ -> true | _ -> false)
     // The init contribution, folded in EXACTLY rather than approximated:
@@ -690,7 +690,7 @@ let internal lowerGroupedPeels (ctx: Ctx) (fd: FunctionDecl) (body: Expr) : Expr
             (match weight with
              | None -> mul ie (fLit (float ng))
              | Some we -> mul ie (syn (ExprReduce (we, syn (ExprSection OpAdd), None, None))))
-        | _ -> f64Lit 0.0
+        | _ -> wLit ctx.Width 0.0
     let emitted =
         [ yield StmtLet { Mutability = BindLet; Pattern = synPat (PatVar gbName); Type = None
                           Value = syn (ExprGroupBucket (v gkName)) }

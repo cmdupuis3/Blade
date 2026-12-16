@@ -1,0 +1,7 @@
+// TEST: abs of a generic value divided by a Float64 is refused at a Float32 instance (rejects)
+// abs keeps its operand's width, so `abs(b(0)) / Float64(2.0)` records the same demand as `b(0) / Float64(2.0)`: a
+// Float32 instance would mix widths silently (G466, on master too; fixed by G490).
+function relerr(a: T^1, b: T^1) = abs(b(0)) / Float64(2.0)
+let x: Array<Float32 like Idx<3>> = [1.0, 2.0, 3.0]
+let e = relerr(x, x)
+// ERROR: BL3019

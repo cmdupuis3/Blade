@@ -472,7 +472,6 @@
          extracts. Needs MLPermSpec (the rank cap) and must precede
          MLElaborate, which runs the judgment at the equiv/galilean seam. -->
     <Compile Include="src/ml/compiler/MLPerm.fs" />
-    <Compile Include="src/ml/compiler/MLElaborate.fs" />
     <!-- PPL compiler layer (Blade.Ppl.*): moment/comoment formers and
          declared independence, elaborated to plain Blade source. Lives
          under src/ppl/compiler/; the MomentAlgebra reference project is a
@@ -486,6 +485,8 @@
          expression-level elaborators. Needs Ast, StaticEval and Diagnostics only; must precede PplElaborate, the
          first consumer in compile order. -->
     <Compile Include="src/ElabShapes.fs" />
+    <!-- MLElaborate follows the shape oracle: an ML op's width is its operands' (ElabShapes.shapeOf, G484). -->
+    <Compile Include="src/ml/compiler/MLElaborate.fs" />
     <Compile Include="src/ppl/compiler/PplElaborate.fs" />
     <!-- Linear-algebra dispatch classification (Phase 5 of
          docs/plan-cpp-perf-exploitation.md): IR node / loop-nest shape ->

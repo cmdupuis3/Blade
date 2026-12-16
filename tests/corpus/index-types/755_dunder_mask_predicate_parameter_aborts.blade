@@ -1,0 +1,11 @@
+// TEST: A mask predicate parameter spelled like a compiler name reads data checked (aborts)
+// `ks + 1` holds positions of I (5 among them); a mask predicate receives the
+// cells -- data -- so `u(__k)` is checked whatever the parameter is called
+// (G476; master read u(5) past its end).
+// ABORT: BL8006
+type I = Idx<5>
+let u: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]
+type J = Idx<3>
+let ks: Array<Nat<I> like J> = [(1 : I), (3 : I), (4 : I)]
+let ks2 = ks + 1
+let m = mask(ks2, lambda(__k) -> u(__k) > 0.0)

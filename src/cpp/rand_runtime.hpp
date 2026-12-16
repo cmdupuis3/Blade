@@ -69,6 +69,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cmath>
+#include <limits>
 #include <random>
 #include <vector>
 // The transcendentals below go through blade_runtime.hpp's no-fold
@@ -601,5 +602,61 @@ inline void categorical_at(int64_t* out, size_t n, int64_t key, int64_t stream, 
 inline int64_t categorical_at_one(int64_t key, int64_t stream, int64_t index, const double* w, size_t k) {
     int64_t v; categorical_at(&v, 1, key, stream, index, w, k); return v;
 }
+
+// FLOAT32 DRAWS (D4, formalism 2.4: a draw takes its context's width). The Float32 draw of an address is DEFINED
+// from the Float64 draw of the same address (same key, stream, sample index, the parameters widened exactly), so the
+// Float64 draws -- and every pin on them -- are untouched, and a Float32 fill is the same sample at a lower width:
+//   * uniform: the TOP 24 of its 53 bits (the double truncated to 24 bits), so it stays in [0, 1) -- rounding to
+//     nearest would turn every draw above 1 - 2^-25 into 1.0;
+//   * every other family: the Float64 draw rounded once to nearest, except where that rounding would land on an end
+//     the draw never takes: a positive draw does not round to 0 (it takes the smallest positive Float32), a beta draw
+//     below 1 does not round to 1 (it takes 1 - 2^-24), and a finite draw does not round to an infinity (it takes
+//     +-FLT_MAX). Integer-valued families (poisson, bernoulli) are exact below 2^24.
+inline float f32_uniform(double u) {
+    return static_cast<float>(std::floor(u * 16777216.0) * (1.0 / 16777216.0));
+}
+inline float f32_draw(double d, bool unit_interval) {
+    float f = static_cast<float>(d);
+    if (d > 0.0 && f == 0.0f) return std::nextafter(0.0f, 1.0f);
+    if (unit_interval && d < 1.0 && f == 1.0f) return std::nextafter(1.0f, 0.0f);
+    if (std::isfinite(d) && std::isinf(f)) return d > 0.0 ? std::numeric_limits<float>::max() : -std::numeric_limits<float>::max();
+    return f;
+}
+// The Float32 fills: the Float64 fill into a scratch, then the conversion above, cell by cell.
+#define BLADE_RAND_F32(NAME, CONV, PARAMS, ARGS)                                         \
+    inline void NAME##_f32(float* out, size_t n, int64_t key PARAMS) {                   \
+        std::vector<double> t(n ? n : 1);                                                \
+        NAME(t.data(), n, key ARGS);                                                     \
+        for (size_t i = 0; i < n; ++i) out[i] = CONV;                                    \
+    }
+#define BLADE_RAND_COMMA ,
+BLADE_RAND_F32(uniform, f32_uniform(t[i]), , )
+BLADE_RAND_F32(normal, f32_draw(t[i], false), , )
+BLADE_RAND_F32(exponential, f32_draw(t[i], false), BLADE_RAND_COMMA double rate, BLADE_RAND_COMMA rate)
+BLADE_RAND_F32(gamma, f32_draw(t[i], false), BLADE_RAND_COMMA double shape BLADE_RAND_COMMA double rate, BLADE_RAND_COMMA shape BLADE_RAND_COMMA rate)
+BLADE_RAND_F32(poisson, f32_draw(t[i], false), BLADE_RAND_COMMA double lam, BLADE_RAND_COMMA lam)
+BLADE_RAND_F32(bernoulli, f32_draw(t[i], false), BLADE_RAND_COMMA double p, BLADE_RAND_COMMA p)
+BLADE_RAND_F32(beta, f32_draw(t[i], true), BLADE_RAND_COMMA double a BLADE_RAND_COMMA double b, BLADE_RAND_COMMA a BLADE_RAND_COMMA b)
+#define BLADE_RAND_AT_ADDR BLADE_RAND_COMMA int64_t stream BLADE_RAND_COMMA int64_t offset
+#define BLADE_RAND_AT_ARGS BLADE_RAND_COMMA stream BLADE_RAND_COMMA offset
+BLADE_RAND_F32(uniform_at, f32_uniform(t[i]), BLADE_RAND_AT_ADDR, BLADE_RAND_AT_ARGS)
+BLADE_RAND_F32(normal_at, f32_draw(t[i], false), BLADE_RAND_AT_ADDR, BLADE_RAND_AT_ARGS)
+BLADE_RAND_F32(exponential_at, f32_draw(t[i], false), BLADE_RAND_AT_ADDR BLADE_RAND_COMMA double rate, BLADE_RAND_AT_ARGS BLADE_RAND_COMMA rate)
+BLADE_RAND_F32(gamma_at, f32_draw(t[i], false), BLADE_RAND_AT_ADDR BLADE_RAND_COMMA double shape BLADE_RAND_COMMA double rate, BLADE_RAND_AT_ARGS BLADE_RAND_COMMA shape BLADE_RAND_COMMA rate)
+BLADE_RAND_F32(poisson_at, f32_draw(t[i], false), BLADE_RAND_AT_ADDR BLADE_RAND_COMMA double lam, BLADE_RAND_AT_ARGS BLADE_RAND_COMMA lam)
+BLADE_RAND_F32(bernoulli_at, f32_draw(t[i], false), BLADE_RAND_AT_ADDR BLADE_RAND_COMMA double p, BLADE_RAND_AT_ARGS BLADE_RAND_COMMA p)
+BLADE_RAND_F32(beta_at, f32_draw(t[i], true), BLADE_RAND_AT_ADDR BLADE_RAND_COMMA double a BLADE_RAND_COMMA double b, BLADE_RAND_AT_ARGS BLADE_RAND_COMMA a BLADE_RAND_COMMA b)
+#undef BLADE_RAND_AT_ADDR
+#undef BLADE_RAND_AT_ARGS
+#undef BLADE_RAND_COMMA
+#undef BLADE_RAND_F32
+// ONE Float32 sample of an `_at` family: the Float32 fill at n = 1.
+inline float uniform_at_f32_one(int64_t key, int64_t stream, int64_t index) { float v; uniform_at_f32(&v, 1, key, stream, index); return v; }
+inline float normal_at_f32_one(int64_t key, int64_t stream, int64_t index) { float v; normal_at_f32(&v, 1, key, stream, index); return v; }
+inline float exponential_at_f32_one(int64_t key, int64_t stream, int64_t index, double rate) { float v; exponential_at_f32(&v, 1, key, stream, index, rate); return v; }
+inline float gamma_at_f32_one(int64_t key, int64_t stream, int64_t index, double shape, double rate) { float v; gamma_at_f32(&v, 1, key, stream, index, shape, rate); return v; }
+inline float poisson_at_f32_one(int64_t key, int64_t stream, int64_t index, double lam) { float v; poisson_at_f32(&v, 1, key, stream, index, lam); return v; }
+inline float bernoulli_at_f32_one(int64_t key, int64_t stream, int64_t index, double p) { float v; bernoulli_at_f32(&v, 1, key, stream, index, p); return v; }
+inline float beta_at_f32_one(int64_t key, int64_t stream, int64_t index, double a, double b) { float v; beta_at_f32(&v, 1, key, stream, index, a, b); return v; }
 
 } // namespace blade_rand

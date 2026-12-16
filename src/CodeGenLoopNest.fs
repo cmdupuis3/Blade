@@ -1433,6 +1433,53 @@ type ReynoldsResult = {
 /// For Reynolds kernels, generates the sum over all permutations of the kernel parameters,
 /// deduplicating structurally equivalent permutations via canonical keys.
 
+/// SCALAR PRE-READS (G429). A captured scalar reaches a kernel through a
+/// reference (a `[&]` closure, a `T&` parameter). Read only in an arm of an
+/// `if` / `match`, or right of `&&` / `||`, it is a CONDITIONAL load, which
+/// g++ cannot turn into a masked one, so the loop stays scalar. Reading it once
+/// before the loop changes no value when the kernel writes nothing: a scalar
+/// read cannot fail, and nothing in the loop can change the cell. Returns the
+/// local declarations to emit before the loop and the name map that reads them.
+/// Only a plain emitted name of a scalar number or Bool is taken (a deferred
+/// value's marker, a memo slot or any spelled expression keeps its own read).
+/// `nest` numbers the local's name: 0 in a form that declares it inside its own
+/// brace, the compilation's next number for a nest emitted without one.
+let internal scalarPreReads (nest: unit -> int) (codeGen: LoopNestCodeGen) (names: Map<int, string>) : string list * Map<int, string> =
+    let body =
+        match resolveCallable codeGen.KernelExpr with
+        | Some c -> c.Body
+        | None -> codeGen.KernelExpr
+    let conditional =
+        let mutable ids = Set.empty
+        let take (e: IRExpr) = ids <- Set.union ids (collectVarRefsIR e)
+        iterIRExpr (fun e ->
+            match e with
+            | IRIf (_, a, b) -> take a; take b
+            | IRMatch (_, _) -> take e
+            | IRBinOp (_, (IRAnd | IROr), _, b, _) -> take b
+            | _ -> ()) body
+        ids
+    let candidates =
+        codeGen.Captures |> List.choose (fun c ->
+            let scalar =
+                match stripUnits c.Type with
+                | IRTScalar ((ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETBool) as et) -> Some (irTypeToCpp (IRTScalar et))
+                | _ -> None
+            match scalar with
+            | Some cpp when conditional.Contains c.Id && not (isDeferredCaptureMarker c.Id) ->
+                let spelled = Map.tryFind c.Id names |> Option.defaultValue c.Name
+                let plain =
+                    spelled <> "" && not (System.Char.IsDigit spelled[0])
+                    && spelled |> Seq.forall (fun ch -> ch = '_' || System.Char.IsLetterOrDigit ch)
+                if plain then Some (c.Id, cpp, spelled) else None
+            | _ -> None)
+        |> List.distinctBy (fun (id, _, _) -> id)
+    if candidates.IsEmpty || exprMayWrite codeGen.KernelExpr then ([], names)
+    else
+        let nestNo = nest ()
+        (candidates |> List.map (fun (id, cpp, spelled) -> $"{cpp} __cap{id}_{nestNo} = {spelled};"),
+         candidates |> List.fold (fun m (id, _, _) -> Map.add id $"__cap{id}_{nestNo}" m) names)
+
 let genKernelExprWithReynolds
     (kernelExpr: IRExpr)
     (kernelParams: IRParam list)
@@ -2982,7 +3029,13 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
 /// site goes through here; only genApplyCombinator's provider-aware paths
 /// use genLoopNestStreamed directly.
 let genLoopNestStreamed (streamed: Map<string, ProviderReadSpec>) (codeGen: LoopNestCodeGen) (outerNames: Map<int, string>) (indent: int) : string list =
-    genLoopNestStreamedCore None None streamed codeGen outerNames indent
+    let nestNumber () =
+        let cell = (emission ()).Handoffs.PreReadNests
+        cell.Value <- cell.Value + 1
+        cell.Value
+    let (preReads, names) = scalarPreReads nestNumber codeGen outerNames
+    (preReads |> List.map (fun d -> String.replicate indent "    " + d))
+    @ genLoopNestStreamedCore None None streamed codeGen names indent
 
 /// Only the segment caller that certified the final body/peels supplies this.
 let internal genLoopNestWindowed (plan: Rank1WindowReads) (streamed: Map<string, ProviderReadSpec>)
@@ -3428,6 +3481,8 @@ let internal flatElementwisePlanOf
             let nameMap = paramFinalNames |> Map.fold (fun acc k v -> Map.add k v acc) outerNames
             let nameMap =
                 withCaptureNames EnclosingNamesWin codeGen.Captures nameMap
+            let (preReads, nameMap) = scalarPreReads (fun () -> 0) codeGen nameMap
+            let operandDecls = operandDecls @ preReads
             let body =
                 genKernelExprWithReynolds codeGen.KernelExpr codeGen.KernelParams
                                           false false nameMap paramFinalNames
@@ -6555,16 +6610,6 @@ let setAllocOwner (owner: IRId option) : unit =
     match currentAllocScope () with
     | None -> ()
     | Some frame -> frame.CurrentOwner <- owner
-
-/// Whole-identifier-token occurrence test. Used only by genFuncBody's fallthrough
-/// return arm, where the returned expression is already rendered to text and the
-/// question is whether it NAMES a registered allocation (`return r;`,
-/// `return std::make_tuple(r0, r1);`) -- a substring test would false-positive on
-/// `r_extents` or `rows`.
-let containsIdentToken (text: string) (name: string) : bool =
-    System.Text.RegularExpressions.Regex.IsMatch(
-        text,
-        "(?<![A-Za-z0-9_])" + System.Text.RegularExpressions.Regex.Escape(name) + "(?![A-Za-z0-9_])")
 
 /// Render one frame's frees at `ind`. Iteration is over the newest-first
 /// list, i.e. registration-reverse order. An allocation is skipped when its

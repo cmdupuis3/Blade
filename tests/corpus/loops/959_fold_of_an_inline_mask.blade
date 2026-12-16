@@ -1,0 +1,22 @@
+// TEST: A fold over a conversion of an inline mask counts its true cells
+// A fold streams the map it folds, so the map's operand has no let of its own:
+// a mask (or a sort) written in place reached the nest unmaterialized and the
+// program ended in BL9002 (G458). It is bound ahead of the fold.
+// EXPECT: n = 3
+// EXPECT: both = 2
+// EXPECT: w = 3.0
+// EXPECT: c = 3
+// EXPECT: digits = 24690
+// EXPECT: rows = [2, 1]
+// EXPECT: a = 3
+// EXPECT: b = 15
+let xs: Array<Int64 like Idx<5>> = [3, 1, 2, 5, 4]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 2)), (+))
+let both = reduce(Int64(mask(xs, lambda(x) -> x > 2) && mask(xs, lambda(x) -> x < 5)), (+))
+let w = reduce(Float64(mask(xs, lambda(x) -> x > 2)), (+))
+function count_big(v: T^1) = reduce(Int64(mask(v, lambda(x) -> x > 2)), (+))
+let c = count_big(xs)
+let digits = reduce(sort(xs, lambda(x) -> x) * 2, lambda(p, q) -> p * 10 + q)
+let m: Array<Int64 like Idx<2>, Idx<3>> = [[1, 5, 6], [2, 3, 1]]
+let rows = method_for(m) <@> lambda(row: Array<Int64 like Idx<3>>) -> reduce(Int64(mask(row, lambda(x) -> x > 2)), (+)) |> compute
+let a, b = reduce((method_for(mask(xs, lambda(x) -> x > 2)) <@> lambda(t) -> Int64(t)) <&!> (method_for(xs) <@> lambda(x) -> x), (+))

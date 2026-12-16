@@ -287,6 +287,12 @@ type GenericObligation =
     /// variable `var`: typed as the base, so the same judgment, refused at the
     /// exponent (the only generic operand).
     | GOPowBase of var: int * baseElem: ElemType
+    /// `T(n)`: a TYPE VARIABLE in cast position converts to the instance's
+    /// element type (the owner's D4 ruling, 2026-12-15). It is defined for
+    /// floating-point instances only -- Float32, Float64, Complex64,
+    /// Complex128 -- so an integer, Bool or String instance of `var` is
+    /// refused at the call. `head` is the variable's spelling.
+    | GOFloatInstanceCast of var: int * head: string
 
 /// AN ARROW APPLICATION (formalism 4.3): `c(0)` whose head `c` was a still-open
 /// variable when the application was typed -- an unannotated parameter of a
@@ -497,6 +503,10 @@ type TypeEnv = {
     /// Cleared on entering a callable body (enterCallableBody): a kernel's own
     /// applications are not that boundary.
     DenseAscription: bool
+    /// The width a CONTEXT gives a rand draw (D4, formalism 2.4: a draw takes its context's width as a literal does --
+    /// a binding's annotation, a return type; a cast is none, it converts -- G469): set by checkExpr over a `__rand_` call whose expected element
+    /// is Float32 or Float64 and by a cast of one, read once by the rand arm (inferRandFamilyCall). None elsewhere.
+    RandContextWidth: ElemType option
     /// The declaration being checked: its (declared or fresh) parameter and
     /// return types; [] outside a declaration body. The call judgment links a
     /// callee's instantiated copy only to variables REACHABLE from these (the
@@ -697,6 +707,11 @@ and SharedTables() =
     /// through when a kernel calls one (D12, Deduce.checkSwapLaw).
     /// Shared by reference.
     member val FuncWitnessBodies : System.Collections.Generic.Dictionary<IRId, IRId list * TypedExpr> = System.Collections.Generic.Dictionary<IRId, IRId list * TypedExpr>() with get
+    /// Every name the program assigns anywhere (Unfold.assignedNamesOf, filled
+    /// by checkProgram): a binding of such a name holds no body in
+    /// FuncWitnessBodies / FuncPackBodies -- a prover would read the body it
+    /// had first, not the one a call reaches (G448). Shared by reference.
+    member val AssignedNames : System.Collections.Generic.HashSet<string> = System.Collections.Generic.HashSet<string>() with get
     /// Function BINDER ID -> (name, pack parameter id, pack parameter name,
     /// every parameter id, typed body) of a PURE function with ONE `Poly`
     /// pack parameter: the pack bodies the claim witness unrolls when a pack
@@ -1031,6 +1046,7 @@ let emptyEnv () = {
     ProgramModules = []
     CurrentGenericObligations = None
     DenseAscription = false
+    RandContextWidth = None
     CurrentSignature = []
     Shared = SharedTables()
 }
@@ -1373,8 +1389,8 @@ let private formatTypeErrorRaw (err: TypeError) : string =
     | ArgTypeMismatch (pos, func, expTy, actTy) ->
         $"argument {pos} of {func}: type mismatch: the parameter is declared {expTy} but the argument is {actTy}. A call site performs no conversion between these -- pass a value of the declared type, or change the parameter's declared type."
     | CaretHeadSpelling msg -> msg
-    | DenseCaretCompactArg (pos, func, rank, expTy, actTy) ->
-        $"argument {pos} of {func}: type mismatch: the parameter is declared {expTy} -- a built-in element type under a caret is a DENSE array (plain axes) -- but the argument is {actTy}, whose storage is compact (symmetric, antisymmetric, Hermitian, orbit or masked). A call never densifies: declare the parameter `T^{rank}` to accept any symmetry class, or pass a dense array."
+    | DenseCaretCompactArg (pos, func, expTy, actTy) ->
+        $"argument {pos} of {func}: type mismatch: the parameter is declared {expTy} -- a caret is a DENSE array (plain axes) -- but the argument is {actTy}, whose storage is compact (symmetric, antisymmetric, Hermitian, orbit or masked). A call never densifies: declare the parameter with the argument's own type, `{actTy}`, or pass a dense array (`decompact`)."
     | InvalidArrayCapture name -> $"Lambda cannot capture array '{name}'"
     | InvalidApplication funcTy ->
         $"a value of type {ppIRType funcTy} is applied to arguments, but only functions and arrays take arguments. (A co-iteration kernel receives each operand's cell, already indexed, and then the loop indices: `for (A, B) in range<I, J> <@> lambda(a, b, i, j) -> a * b`.)"
@@ -1397,8 +1413,6 @@ let private formatTypeErrorRaw (err: TypeError) : string =
     | SubscriptOutOfRange (v, Some n, slot) -> $"the literal position {v} is out of range for {slot}, whose extent is {n} (valid positions are 0 .. {n - 1L}). A literal position is checked at compile time."
     | SubscriptOutOfRange (v, None, slot) -> $"the literal position {v} is out of range for {slot}: a position is never negative."
     | SubscriptTupleForm slot -> $"a tuple subscript into {slot}, which indexes FLAT: one integer position per subscript. A symmetric group over a compound S-space (`cov <@> (B, B)` over `Array<T like X, Y, Time>`) is `SymIdx<g, |X|*|Y|>`, read `calc(p, q)` with p = x * |Y| + y (row-major over the compound). Tuple subscripts are SparseIdx keys (formalism 3.2)."
-    | CrossNominalIndexArith (left, right) -> $"Cross-nominal index-type arithmetic: cannot combine values of distinct index domains '{left}' and '{right}'."
-    | CrossAnonIndexArith (left, right) -> $"Cross-nominal index-type arithmetic: cannot combine values of distinct anonymous index domains (#{left} vs #{right})."
     | CompoundTupleForm rank -> $"Compound arrays take FLAT positional subscripts like SymIdx: write B(c0, ..., c{rank - 1}), not the tuple form B((c0, ..., c{rank - 1})) -- and wildcards (`_`) are not accepted on a compound axis. Partial/wildcard reads (pinning some coordinates, gathering the matches) are a SparseIdx feature: build the valid tuples as a SparseIdx<keys> and index S((c0, _, ...)) there (formalism 3.5)."
     | CompoundUnderSupplied (rank, got) -> $"Compound index under-supplied: this array's compound axis has rank {rank} (mask is {rank}-dimensional), so it needs {rank} flat subscripts B(c0, ..., c{rank - 1}); got {got}. Partial reads are a SparseIdx feature (formalism 3.5)."
     | CompoundOverSupplied (rank, got) -> $"Compound index over-supplied: this array's compound axis has rank {rank} (mask is {rank}-dimensional) and consumes {rank} flat subscripts (plus one per trailing dim); got {got} total."
@@ -1587,6 +1601,11 @@ complex half)." where_
     | CommContradictsBody (p1, p2) -> $"`where comm({p1}, {p2})` contradicts the kernel body, which is provably ANTIcommutative under that swap (f({p2}, {p1}) = -f({p1}, {p2})): triangular storage would silently corrupt half the output. Remove the comm clause, or wrap the kernel in reynolds(...) if a signed iteration license over the permutation sum is what you intend."
     | CommContradictsWitness (p1, p2, w) -> $"`where comm({p1}, {p2})` contradicts the kernel body, which is provably NOT commutative under that swap: {w}. Triangular storage would compute one of the two and answer the other's reads with it. Remove the comm clause (dense storage computes both triangles), or wrap the kernel in reynolds(...) if symmetrizing it is what you intend."
     | AnticommContradictsWitness (p1, p2, w) -> $"`where anticomm({p1}, {p2})` contradicts the kernel body, which is provably NOT anticommutative under that swap: {w}. Strict-triangular storage would answer the mirrored reads with the negation of a value the body does not produce. Remove the anticomm clause (dense storage computes both triangles), or wrap the kernel in reynolds(..., Antisymmetric) if antisymmetrizing it is what you intend."
+    | ClaimUnevaluated (owner, claim, reason) when owner = "<fold kernel>" ->
+        $"`where {claim}` on this fold kernel cannot be checked: neither deduction proves it nor the counterexample evaluator can run the body ({reason}). An unchecked claim would license reordering the fold on trust. Rewrite the construct the checker stops at into one it reads, or drop the clause: without it the fold runs in order, the ascending left fold."
+    | ClaimUnevaluated (owner, claim, reason) ->
+        let on = if owner = "<kernel>" then "this kernel" else $"`{owner}`"
+        $"`where {claim}` on {on} cannot be checked: neither deduction proves it nor the counterexample evaluator can run the body ({reason}). An unchecked claim would decide the storage on trust, and a false one returns wrong values. Rewrite the construct the checker stops at into one it reads, drop the clause (dense storage is always right), or wrap the kernel in reynolds(...), which symmetrizes it and makes the clause an iteration licence."
     | AnticommDiagonalNonzero (p1, p2, w) -> $"`where anticomm({p1}, {p2})` contradicts the kernel body on the DIAGONAL: {w}. Strict-triangular storage has no diagonal cell and answers every ({p1} = {p2}) read with 0, so the clause asserts a zero diagonal -- the sign law alone does not force one (f(a, a) = -f(a, a) also holds at Int64.MinValue under wrapping arithmetic), and a body can obey the law off the diagonal and differ on it. Remove the anticomm clause (dense storage computes the diagonal), or make the body vanish where {p1} = {p2}."
     | AntisymmContradictsBody (p1, p2) -> $"`where anticomm({p1}, {p2})` contradicts the kernel body, which is provably COMMUTATIVE under that swap (f({p2}, {p1}) = f({p1}, {p2})): strict-triangular anticommutative storage would drop the diagonal and negate half the output. Remove the anticomm clause (use `where comm({p1}, {p2})` for the symmetric triangle), or wrap the kernel in reynolds(..., Antisymmetric) if a signed antisymmetrization is what you intend."
     | CommContradictsConjBody (p1, p2) -> $"`where comm({p1}, {p2})` contradicts the kernel body, which provably CONJUGATES under that swap (f({p2}, {p1}) = conj(f({p1}, {p2}))): symmetric storage recovers mirrored cells by IDENTITY, so every read across the diagonal would return the stored value un-conjugated -- the imaginary part of half the output silently flips sign. Remove the comm clause (dense storage computes both triangles); if the symmetric real part is what you intend, real(...) of this kernel IS commutative; if a Hermitian Gram matrix is the goal, `gram(A, A)` routes to Hermitian storage, whose mirrored reads conjugate."
@@ -1723,7 +1742,7 @@ the array's flat storage holds them in." shape detail
         $"rank mismatch: this generic value must be a scalar -- its elementwise result (a comparison or cast of it) is used as a scalar in the function (a declared scalar return such as `-> Bool`, or an `if` condition) -- but it is given {got}. A call neither broadcasts nor reduces rank: drop the scalar return annotation so the result follows the argument's rank (comparison and arithmetic are elementwise at every rank), or pass a scalar."
     | ProviderImportByModule (suggestion, providers) -> $"provider modules are imported by module name -- write `import {suggestion} as <alias>` (the Providers.* spelling was removed; registered providers: {providers})"
     | ProviderNoSelectiveImport pname -> $"provider module '{pname}' does not support selective import -- use `import {pname} as <alias>` and call <alias>.load/read/write"
-    | IndexTypeArithForbidden name -> $"Arithmetic on index type '{name}' is not permitted. Index types are nominal labels -- for value-level arithmetic on positions, use virtual array iteration (which produces plain ints); for new index types derived from arithmetic, type-level construction is a separate workstream not yet implemented."
+    | IndexTypeArithForbidden name -> $"an index value of '{name}' is an integer (an Int64 carrying its index type), and it does not combine with a non-integer operand: Blade converts nothing implicitly. Convert it with the type in call position -- Float64(i) -- or convert the other operand to an integer."
     | BuiltinArgErr msg | ArgCountErr msg | TypeMismatchErr msg | InvalidApplicationErr msg
     | PatternErr msg | UnitMagnitudeErr msg | ExtentErr msg | UnknownAxisPathErr msg
     | ConstraintErr msg | StaticEvalErr msg | IndexTypeErr msg | DistAlgebraErr msg
@@ -1892,6 +1911,9 @@ let diagnosticOfCompileError (e: CompileError) : Blade.Diagnostics.Diagnostic =
             | CommContradictsBody _ | AntisymmContradictsBody _ | CommContradictsWitness _
             | AnticommContradictsWitness _ | AnticommDiagonalNonzero _
             | CommContradictsConjBody _ | AntisymmContradictsConjBody _ -> "BL4013"
+            // Own code, not BL4013's: nothing is disproved -- the claim is
+            // outside what the checker reads, and is refused rather than trusted.
+            | ClaimUnevaluated _ -> "BL4023"
             // Same family, other direction: nothing is DECLARED here -- the
             // output would inherit the input's compact class, and the
             // deduction can't certify the kernel commutes with its mirror
@@ -1924,10 +1946,10 @@ let diagnosticOfCompileError (e: CompileError) : Blade.Diagnostics.Diagnostic =
             | PplConstraintNeedsImport _
             | UnknownWhereConstraint _ -> "BL4001"
             | DistOrderCompileTime _ -> "BL4002"
-            | IndexTagMismatchNamed _ | IndexTagMismatchAnon _ | IndexCastForeignTag _ | CrossNominalIndexArith _
+            | IndexTagMismatchNamed _ | IndexTagMismatchAnon _ | IndexCastForeignTag _
             | SubscriptNotIntegral _ | SubscriptOutOfRange _ | SubscriptTupleForm _ | EnumIdxUnknownKey _
             | SubscriptIsRange _ | EnumKeyObserved _
-            | CrossAnonIndexArith _ | IndexTypeArithForbidden _ | IrrepsIdxArgMismatch _
+            | IndexTypeArithForbidden _ | IrrepsIdxArgMismatch _
             | BlockSpecArgMismatch _
             | CompoundTupleForm _ | CompoundUnderSupplied _ | CompoundOverSupplied _
             | SparseBareWildcard _ | SparseWildcardArity _ | SparseAllFree _
@@ -1999,8 +2021,23 @@ let compileErrorOfDiagnostic (extraContext: string list) (d: Blade.Diagnostics.D
       Context = d.Context @ extraContext
       Code = Some d.Code }
 
+/// A LOCAL of the same spelling as a module's `let static` (or static
+/// function) hides it: StaticEval reads both maps by NAME, so an entry left
+/// behind would answer for the local -- `replicate(len, 1)` over a parameter
+/// `len` would count with the module's `len` (G425).
+let hideStatic (name: string) (env: TypeEnv) =
+    if env.StaticValues.ContainsKey name || env.StaticFunctions.ContainsKey name then
+        { env with StaticValues = Map.remove name env.StaticValues
+                   StaticFunctions = Map.remove name env.StaticFunctions }
+    else env
+
+/// Bind `name`, hiding a static of that name when the binding is a local one.
+/// The static's own binding keeps its entry: it happens at module level,
+/// ReadOnly, and a module name is unique (BL2009). The one ReadOnly local
+/// outside a callable body, a match arm's binder, hides it at its own site.
 let bindVar name info (env: TypeEnv) =
-    { env with Variables = Map.add name info env.Variables }
+    let env = { env with Variables = Map.add name info env.Variables }
+    if env.InCallableBody || info.Assign <> ReadOnly then hideStatic name env else env
 
 let bindVarSimple name varId ty env =
     bindVar name { VarId = varId; Type = ty; Identity = None
@@ -2038,7 +2075,8 @@ let enterCallableBody env =
     { env with
         OuterScope = Map.foldBack Map.add env.Variables env.OuterScope
         InCallableBody = true
-        DenseAscription = false }
+        DenseAscription = false
+        RandContextWidth = None }
 
 /// Was `name` bound INSIDE the callable body currently being inferred?
 ///

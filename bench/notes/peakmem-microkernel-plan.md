@@ -1,6 +1,8 @@
 # Peak memory and bandwidth microkernel plan
 
-Status: PLANNED, 2026-10-21. Repository evidence starts at `667250cd`; concurrent speed
+Status: PLAN of 2026-10-21, worked through in round 4 (waves 1 to 10, on master since
+2026-11-19): [peakmem-coverage.md](peakmem-coverage.md) says per family what is covered, partial or
+not covered. The text below is the plan as written. Repository evidence starts at `667250cd`; concurrent speed
 work may advance the checkout. This is a measurement and implementation backlog, with
 60 proposed workload families, plus the companion's 18 composed pipeline experiments.
 No new kernel, compiler change, or performance result is claimed here. Existing mechanisms

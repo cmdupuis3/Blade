@@ -1,0 +1,8 @@
+// TEST: An abstract caret parameter refuses an antisymmetric packed array (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: AntisymIdx<2, 3>
+// Even the identity body handed back a dense reading of the packed pool (G435).
+let a: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let s = method_for(a, a) <@> lambda(x, y) where anticomm(x, y) -> x - y |> compute
+function same(m: T^2) = m
+let q = same(s)

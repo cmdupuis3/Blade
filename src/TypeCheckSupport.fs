@@ -2926,7 +2926,7 @@ let rec internal substInferVars (mapping: Map<int, IRType>) (ty: IRType) : IRTyp
 let internal instantiateOpenVarsWithMap (subst: Subst) (quantified: int -> bool) (tys: IRType list)
                                         : IRType list * Set<int> * Map<int, int> =
     let resolved = tys |> List.map subst.Resolve
-    // An element-cast result's SOURCES are part of it (a chained result,
+    // An element-cast (or real-counterpart) result's SOURCES are part of it (a chained result,
     // `Float64(x) > 0.5`, is "(T with element Float64) with element Bool"):
     // a source no type mentions -- the inner cast's variable -- is copied too,
     // or the copy's relation pointed at the DECLARATION's variable and never
@@ -2934,7 +2934,7 @@ let internal instantiateOpenVarsWithMap (subst: Subst) (quantified: int -> bool)
     let rec withSources (fuel: int) (vs: Set<int>) =
         let more =
             vs |> Seq.collect (fun v ->
-                subst.GetElemCastSources v
+                (subst.GetElemCastSources v @ subst.GetRealPartSources v)
                 |> List.collect (fun s -> freeInferVars subst (subst.Resolve (IRTInfer s)) |> Set.toList))
             |> Set.ofSeq
         let next = Set.union vs more
@@ -2957,6 +2957,7 @@ let internal instantiateOpenVarsWithMap (subst: Subst) (quantified: int -> bool)
         let copyOf = Map.ofList pairs
         for (v, fid) in pairs do
             subst.CopyElemCast(v, fid, fun s -> Map.tryFind s copyOf |> Option.defaultValue s)
+            subst.CopyRealPart(v, fid, fun s -> Map.tryFind s copyOf |> Option.defaultValue s)
         let mapping = pairs |> List.map (fun (v, fid) -> (v, IRTInfer fid)) |> Map.ofList
         (resolved |> List.map (substInferVars mapping), pairs |> List.map snd |> Set.ofList, Map.ofList pairs)
 
@@ -3105,7 +3106,23 @@ let internal numericMixMessage (opName: string) (offender: TypedExpr) (oe: ElemT
         | TExprVar (n, _, _) when not (n.StartsWith "__") -> n
         | _ -> if offIsArray then "xs" else "x"
     let article (s: string) = if s.StartsWith "I" then "an" else "a"
+    // An INDEX VALUE (`i: Nat<I>`, a cast `(1 : I)`) is an integer carrying
+    // its index type (G289): named as such, never as a literal to respell.
+    let tagOf (t: IRType) =
+        match IR.stripUnits t with
+        | IRTIdxTagged (_, IRefNamed n) -> Some n
+        | IRTIdxTagged (_, IRefAnon _) -> Some "an anonymous index type"
+        | _ -> None
+    let indexTag =
+        match IR.stripUnits offender.Type with
+        | ArrayElem arr -> tagOf arr.ElemType
+        | t -> tagOf t
+    let litText (k: TypedExprKind) = if indexTag.IsSome then None else litText k
     let what =
+        match indexTag with
+        | Some tag when not offIsArray -> $"an index value of {tag} (an {oS})"
+        | Some tag -> $"an array of index values of {tag} ({oS} elements)"
+        | None ->
         match litText offender.Kind with
         | Some lit -> $"the {oS} literal `{lit}`"
         | None -> if offIsArray then $"an array of {oS} elements" else $"{article oS} {oS} value"
@@ -3148,6 +3165,11 @@ let internal operandMixElem (env: TypeEnv) (t: IRType) : (ElemType * bool) optio
     | ArrayElem arr ->
         (match IR.stripUnits (env.Shared.Subst.Resolve arr.ElemType) with
          | IRTScalar et -> Some (et, true)
+         // An array of index values (`range<I>`, a key column) holds integers.
+         | IRTIdxTagged (inner, _) ->
+             (match IR.stripUnits (env.Shared.Subst.Resolve inner) with
+              | IRTScalar et -> Some (et, true)
+              | _ -> None)
          | _ -> None)
     | IRTInfer v -> env.Shared.Subst.GetElemCast v |> Option.map (fun (_, tgt) -> (tgt, false))
     | _ -> None
@@ -3720,6 +3742,9 @@ let internal recordGenericMixObligation (env: TypeEnv) (op: BinOp) (tL: TypedExp
         // result), so its comparison or arithmetic with a float is no mix.
         let fractional (te: TypedExpr) =
             match te.Kind with
+            // abs keeps its operand's width (the real counterpart, Subst.RealPartVar): no fraction, so its mix with a
+            // float of another width is the ordinary demand (G466).
+            | TExprUnaryOp (OpMath "abs", _) -> false
             | TExprUnaryOp (OpMath _, _) | TExprBinOp (_, OpMath2 _, _, _) -> true
             | _ -> false
         let genericElemVarOf (te: TypedExpr) = if fractional te then None else genericElemVar te.Type
@@ -3911,9 +3936,11 @@ let internal judgeNumericMix (env: TypeEnv) (op: BinOp) (l: TypedExpr) (r: Typed
                                 | Some ((ETInt32 | ETInt64), _) -> true
                                 | _ -> false)
                         | _ -> false)
+                // The message names an index value as one (its type resolved).
+                let resolved (e: TypedExpr) = { e with Type = env.Shared.Subst.Resolve e.Type }
                 (match numericMixOffender le (constLike l) re (constLike r) with
-                 | Some true -> Some (true, numericMixMessage opName l le lArr re)
-                 | Some false -> Some (false, numericMixMessage opName r re rArr le)
+                 | Some true -> Some (true, numericMixMessage opName (resolved l) le lArr re)
+                 | Some false -> Some (false, numericMixMessage opName (resolved r) re rArr le)
                  | None -> None)
             | _ -> None
 
@@ -3949,6 +3976,7 @@ let internal genericObligationVar (ob: GenericObligation) : int =
     | GONumericOperand (v, _, _) -> v
     | GOBoolOperand (v, _) -> v
     | GOKeyObserve (v, _) -> v
+    | GOFloatInstanceCast (v, _) -> v
 
 /// `^`'s exponent rule (formalism 2.4): the power is typed as the BASE, which
 /// is exact for any integer exponent (repeated squaring in the base's type)
@@ -3978,9 +4006,20 @@ let internal judgeGenericObligationsCore (env: TypeEnv) (fname: string) (obligat
         | IRTInfer r -> Some r
         | _ -> None
     let isInt = function ETInt32 | ETInt64 -> true | _ -> false
+    // A real-counterpart variable (Subst.RealPartVar: `abs(x)` over `x: T`) no signature names is judged at its
+    // source's instance, made real (D4).
+    let instanceVia (r: int) =
+        match instanceOf r with
+        | Some e -> Some e
+        | None ->
+            match env.Shared.Subst.GetRealPartSources r with
+            | [ s ] ->
+                rootOf s |> Option.bind instanceOf
+                |> Option.map (function ETComplex64 -> ETFloat32 | ETComplex128 -> ETFloat64 | e -> e)
+            | _ -> None
     obligations |> List.tryPick (fun ob ->
         let vid = genericObligationVar ob
-        match rootOf vid |> Option.bind instanceOf with
+        match rootOf vid |> Option.bind instanceVia with
         | None -> None
         | Some src ->
             match ob with
@@ -4119,6 +4158,12 @@ let internal judgeGenericObligationsCore (env: TypeEnv) (fname: string) (obligat
                                        + "and Blade converts nothing implicitly. Compare the argument explicitly at the call (`n != 0`)."))
             | GOBoolOperand _ -> None
             | GOKeyObserve _ -> None
+            | GOFloatInstanceCast (_, head) ->
+                (match src with
+                 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 -> None
+                 | _ ->
+                     let srcS = ppIRType (IRTScalar src)
+                     Some (InvalidCast ($"'{fname}' converts a value to its type variable ({head}(x): the instance's element type), which is defined for floating-point instances only -- Float32, Float64, Complex64, Complex128 -- and this call makes {head}'s element {srcS}. Convert the argument at the call: {fname}(Float64(xs)) (Float64(x) for a scalar).")))
             | GOElemAgree (_, other, opName) ->
                 match rootOf other |> Option.bind instanceOf with
                 | Some src2 when src2 <> src ->
@@ -4392,6 +4437,8 @@ let internal propagateGenericObligations (env: TypeEnv) (tFunc: TypedExpr)
                      callerVar v |> Option.iter (fun c -> acc.Add(GOKeyObserve (c, o)))
                  | GOPowBase (v, b) ->
                      callerVar v |> Option.iter (fun c -> acc.Add(GOPowBase (c, b)))
+                 | GOFloatInstanceCast (v, h) ->
+                     callerVar v |> Option.iter (fun c -> acc.Add(GOFloatInstanceCast (c, h)))
                  | GOPowExponent (v, w) ->
                      // Each side the caller passes its own variable to stays
                      // an obligation; a side it passes a concrete element
@@ -4557,9 +4604,13 @@ let rec internal argPairClash (subst: Subst) (copies: Set<int>) (widen: bool) (l
         match subst.GetArityConstraint pid, a with
         // A caret claims RANK; unify's pin counts index SLOTS. A compact
         // group (`SymIdx<2, n>`) is one slot of rank 2, so a packed array
-        // meets a `T^2` parameter by rank -- what the direct seam always
-        // accepted (`concreteRankOf`). Accepted without binding.
-        | Some k, ArrayElem aa when aa.IndexTypes.Length <> k && concreteRankOf subst a = Some k -> None
+        // meets a `T^2` parameter by rank only. REFUSED (G435): the variable
+        // was accepted here without binding, so nothing told the body about
+        // the packing, and its one instance is compiled for dense storage --
+        // `function sq(a: T^2) = a * a` over a SymIdx array allocated and read
+        // the result as dense cells and printed uninitialized memory. A body
+        // that looks at the parameter's shape already refused the argument.
+        | Some k, ArrayElem aa when aa.IndexTypes.Length <> k && concreteRankOf subst a = Some k -> mismatch ()
         | _ -> viaUnify p (stripUnitsDeep subst a)
     | IRTInfer _, _ -> None
     | IRTIdxTagged (pi, IRefAny), _ -> recur widen litKind pi (stripTagAnnotation a)
@@ -5275,7 +5326,9 @@ let internal arrowObligationClash (env: TypeEnv) (tFunc: TypedExpr) (paramTys: I
             | _ -> s
         for KeyValue (v, c) in mapping do
             match c with
-            | IRTInfer cid -> subst.CopyElemCast(v, cid, remapVar)
+            | IRTInfer cid ->
+                subst.CopyElemCast(v, cid, remapVar)
+                subst.CopyRealPart(v, cid, remapVar)
             | _ -> ()
         let inst (t: IRType) = substInferVars mapping (subst.Resolve t)
         // An instance argument still open as a declaration literal: read at its
@@ -6709,7 +6762,7 @@ let private tryProductFrameSubscript (env: TypeEnv) (tFunc: TypedExpr) (tArgs: T
         let flatArity = flatSubscriptArity arrTy.IndexTypes
         let perDimArity = perDimSubscriptArity arrTy.IndexTypes
         if got <> perDimArity then
-            Error (SubscriptArity (ppIRType headTy, flatArity, perDimArity, got))
+            Error (SubscriptArity (ppIRType (env.Shared.Subst.Resolve headTy), flatArity, perDimArity, got))
         else
         // Every factor's extent must be static: zonk folds the d-tuples to
         // compound positions with it, and guards each coordinate against it.
@@ -7468,8 +7521,8 @@ let private judgedClashError (env: TypeEnv) (calleeDesc: string) (paramTys: IRTy
          // A CONCRETE-ELEMENT caret parameter (`Float64^2`) is
          // dense: its axes are the unnamed, unknown-extent plain
          // axes TypeLower's TyAbstractArray arm mints. Handed a
-         // compact-storage argument, say so and name `T^k`
-         // rather than leave a bare "declared X but got Y".
+         // compact-storage argument, say so and name the concrete
+         // type rather than leave a bare "declared X but got Y".
          let isAbstractDenseAxis (ix: IRIndexType) =
              ix.IxKind = IxKPlain && ix.Tag.IsNone && ix.Symmetry = SymNone && ix.Rank = 1
              && (match ix.Extent with IRParam ("?", _, _) -> true | _ -> false)
@@ -7477,11 +7530,15 @@ let private judgedClashError (env: TypeEnv) (calleeDesc: string) (paramTys: IRTy
              ix.Rank > 1 || ix.Symmetry <> SymNone
              || (match ix.IxKind with IxKCompound | IxKCompoundDynamic | IxKSparse -> true | _ -> false)
          match IR.stripUnits pTy, IR.stripUnits aTy with
+         // An abstract `T^k` the body never shaped (argPairClash's caret arm).
+         | IRTInfer pid, ArrayElem aa when aa.IndexTypes |> List.exists isCompactAxis ->
+             let rank = env.Shared.Subst.GetArityConstraint pid |> Option.defaultValue aa.IndexTypes.Length
+             Error (DenseCaretCompactArg (i + 1, calleeDesc, $"T^{rank}", pp2))
          | ArrayElem pa, ArrayElem aa
                  when not pa.IndexTypes.IsEmpty
                       && pa.IndexTypes |> List.forall isAbstractDenseAxis
                       && aa.IndexTypes |> List.exists isCompactAxis ->
-             Error (DenseCaretCompactArg (i + 1, calleeDesc, pa.IndexTypes.Length, pp1, pp2))
+             Error (DenseCaretCompactArg (i + 1, calleeDesc, pp1, pp2))
          | _ ->
          Error (ArgTypeMismatch (i + 1, calleeDesc, pp1, pp2)))
 
@@ -8082,7 +8139,7 @@ let private instantiatedReturn (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedEx
             // Transitively: a chained result (`Float64(x) > 0.5`)
             // has an elem-cast copy as its source.
             let rec reachedViaSources (fuel: int) (v: int) =
-                let srcs = env.Shared.Subst.GetElemCastSources v
+                let srcs = env.Shared.Subst.GetElemCastSources v @ env.Shared.Subst.GetRealPartSources v
                 fuel > 0 && not srcs.IsEmpty
                 && srcs |> List.forall (fun s ->
                     freeInferVars env.Shared.Subst (env.Shared.Subst.Resolve (IRTInfer s))
@@ -9701,13 +9758,15 @@ let witnessInlineFn (env: TypeEnv) (fid: IRId) : (IRId list * TypedExpr) option 
 /// no writes, output, external reads or unknown callees; it may fail, which
 /// the witness evaluates as a panic) and NON-RECURSIVE body with no pack
 /// parameter qualifies. Anything else stays opaque to the witness (trusted).
-let recordWitnessBody (env: TypeEnv) (fid: IRId) (paramIds: IRId list) (hasPack: bool)
+let recordWitnessBody (env: TypeEnv) (name: string) (fid: IRId) (paramIds: IRId list) (hasPack: bool)
                       (effects: Blade.Effects.EffectSummary) (body: TypedExpr) : unit =
     let rec mentions (e: TypedExpr) =
         match e.Kind with
         | TExprVar (_, vid, _) when vid = fid -> true
         | _ -> typedExprChildren e |> List.exists mentions
-    if hasPack || not (Blade.Effects.isRepeatable effects) || mentions body then
+    // A name the program assigns anywhere has no body (G448): a call may
+    // reach a later value.
+    if hasPack || not (Blade.Effects.isRepeatable effects) || mentions body || env.Shared.AssignedNames.Contains name then
         env.Shared.FuncWitnessBodies.Remove fid |> ignore
     else
         env.Shared.FuncWitnessBodies[fid] <- (paramIds, body)
@@ -9762,6 +9821,11 @@ let witnessShapeOf (env: TypeEnv) (t: IRType) (rankHint: int option) : Blade.Ded
                 | Some k -> k
                 | None -> defaultArg (env.Shared.Subst.GetRankLowerBound id) 0
         if k > 0 then Blade.Deduce.SampleArray (k, None, [], []) else Blade.Deduce.SampleScalar
+    // A tuple of Int / Float scalars (a fold's accumulator of several
+    // statistics, G449): sampled member by member.
+    | IRTTuple ts when not ts.IsEmpty
+                       && ts |> List.forall (fun m -> match elemInt m with Ok (Some _) -> true | _ -> false) ->
+        Blade.Deduce.SampleTuple (ts |> List.map (fun m -> match elemInt m with Ok k -> k | Error _ -> None))
     // A cell type with a row rank from the context: the apply binds rows of
     // that rank (the checker can type an elementwise partner of a row as
     // its cell -- `a * a * b` -- while the loop still hands it the row).
@@ -9843,6 +9907,17 @@ let claimWriteNote (written: string list) : string =
         let shown = names |> List.map (fun n -> $"`{n}`") |> String.concat ", "
         $"; judged on the value, which does not read what the body writes ({shown})"
 
+/// The clause a verdict carries when the value READS what its body writes
+/// (deep review 2, decision 2): the writes are followed in order, both orders
+/// starting from one state; what they leave behind is not part of the claim,
+/// as for writes set aside (the claim already changes how often they run).
+let claimFollowedNote (judged: TypedExpr) : string =
+    match Blade.Deduce.assignedNames judged with
+    | [] -> ""
+    | names ->
+        let shown = names |> List.map (fun n -> $"`{n}`") |> String.concat ", "
+        $"; the body's writes ({shown}) are followed in order, both orders starting from one state, and the state they leave is not judged"
+
 /// The declaration-level validation of `where comm(...)` / `where anticomm(...)`
 /// against the body (formalism 4): a pair the parity tables PROVE wrong
 /// (CommContradictsBody and its anticomm / conj twins) or one a concrete
@@ -9906,13 +9981,18 @@ let declSymmetryContradiction (env: TypeEnv) (owner: string) (ownerSpan: Span) (
             // The claim is judged on the body's VALUE: writes it does not read
             // are set aside and named in the verdict (claimValueApartFromWrites).
             let (judged, written) = claimValueApartFromWrites env tBody
-            let writeNote = claimWriteNote written
+            let writeNote = claimWriteNote written + claimFollowedNote judged
+            // A value that reads state earlier calls left is not judged (G447).
+            let stale = Blade.Deduce.staleStateRead (typedParams |> List.map (_.VarId)) judged
             // Each claimed pair's outcome (Error = the refusal, which stops
             // the walk); a group's verdict is recorded once every pair of
             // every group has passed (TypeCheckIde.ClaimVerdicts).
             let pairOutcome (negate: bool) (provedLaw: Blade.Deduce.Parity)
                             (mk: string * string * string -> TypeError) (p: int, q: int)
                             : Result<string * string, TypeError> =
+              match stale with
+              | Some n -> Ok (ClaimVerdicts.unevaluated, ClaimVerdicts.staleReason n)
+              | None ->
                 let resolver (cid: IRId) =
                     match env.Shared.FuncSignParities.TryGetValue cid with
                     | true, sp -> Some sp
@@ -9928,7 +10008,7 @@ let declSymmetryContradiction (env: TypeEnv) (owner: string) (ownerSpan: Span) (
                     match shapeOf id with
                     | Blade.Deduce.SampleArray (r, _, _, _) -> Some r
                     | Blade.Deduce.SampleScalar -> Some 0
-                    | Blade.Deduce.SampleUnsupported _ -> None
+                    | Blade.Deduce.SampleTuple _ | Blade.Deduce.SampleUnsupported _ -> None
                 let scalarParams =
                     typedParams |> List.filter (fun x ->
                         match IR.stripUnits (env.Shared.Subst.Resolve x.Type) with
@@ -9955,7 +10035,7 @@ let declSymmetryContradiction (env: TypeEnv) (owner: string) (ownerSpan: Span) (
                 // copy of a declaration (`f__share1`) leaves a proved comm pair to the
                 // original, which evaluated the same body (anticomm keeps its diagonal run).
                 let outcome =
-                    if bodyElemIsComplex || (owner.Contains "__" && proof.IsSome && not negate) then None
+                    if bodyElemIsComplex || (ClaimVerdicts.isDeclCopy owner && proof.IsSome && not negate) then None
                     else
                         Some (Blade.Deduce.checkSwapLaw (witnessInlineFn env) (fun _ vid -> vid) shapeOf env.Shared.Subst.Resolve a.VarId b.VarId (others |> List.map (_.VarId)) negate false
                                   (isIntTy a.Type && isIntTy b.Type) judged)
@@ -9988,10 +10068,13 @@ let declSymmetryContradiction (env: TypeEnv) (owner: string) (ownerSpan: Span) (
                     | _ -> false
                 // A group holding a pack is the pack witness's claim
                 // (TypeCheckInferDecl records it).
-                for g in groups |> List.filter (fun g -> not (g |> List.exists (fun k -> k >= 0 && k < n && isPack k))) do
+                groups
+                |> List.filter (fun g -> not (g |> List.exists (fun k -> k >= 0 && k < n && isPack k)))
+                |> List.fold (fun (first: TypeError option) g ->
                   let members = g |> List.distinct |> List.sort |> List.filter (fun k -> k >= 0 && k < n)
                   // A group naming fewer than two parameters claims nothing (BL4001 says so).
-                  if members.Length >= 2 then
+                  if members.Length < 2 then first
+                  else
                     let mine =
                         results |> List.choose (fun ((p, q), (v, r)) ->
                             if List.contains p members && List.contains q members then
@@ -9999,16 +10082,17 @@ let declSymmetryContradiction (env: TypeEnv) (owner: string) (ownerSpan: Span) (
                             else None)
                     let (v, r) = ClaimVerdicts.combine mine
                     let names = members |> List.map (fun k -> typedParams[k].Name) |> String.concat ", "
-                    ClaimVerdicts.record claimSpan owner $"{kw}({names})" v (r + writeNote)
+                    // An UNEVALUATED verdict is refused (BL4023, ClaimVerdicts.refuses).
+                    Option.orElse (ClaimVerdicts.recordOrRefuse claimSpan owner $"{kw}({names})" v (if ClaimVerdicts.refuses v then r else r + writeNote)) first) None
             match walk false Blade.Deduce.PInv CommContradictsWitness (groupPairs commGroups) [] with
             | Error e -> Some e
             | Ok commResults ->
                 match walk true Blade.Deduce.PNeg AnticommContradictsWitness (groupPairs antisymGroups) [] with
                 | Error e -> Some e
                 | Ok antiResults ->
-                    recordGroups "comm" commGroups commResults
-                    recordGroups "anticomm" antisymGroups antiResults
-                    None)
+                    let c = recordGroups "comm" commGroups commResults
+                    let a = recordGroups "anticomm" antisymGroups antiResults
+                    Option.orElse a c)
     contradiction
 
 /// The root binder of an assignment target -- `g`, `g(i)`, `s.f(i)`, `t[0]`.
@@ -11242,6 +11326,53 @@ let rec internal recLitOrdinal (e: Expr) : int64 option =
     | ExprKind.ExprTyped (inner, _) -> recLitOrdinal inner
     | _ -> None
 
+/// Every name an expression or statement BINDS anywhere inside it (lets,
+/// lambda parameters, match arms, recursive arrays, for-in variables).
+let rec internal recBindersOf (e: Expr) : Set<string> =
+    let mutable names = Set.empty
+    let add (ns: string seq) = names <- Set.union names (Set.ofSeq ns)
+    Blade.Unfold.mapExprPre (fun x ->
+        (match x.Kind with
+         | ExprKind.ExprLambda (ps, _, _) -> add (ps |> List.map _.Name)
+         | ExprKind.ExprMatch (_, cases) -> for c in cases do add (Blade.StaticEval.collectPatternBindings c.Pattern)
+         | ExprKind.ExprRecArray d ->
+             add [ d.Name; d.PrefixVar; d.StepVar ]
+             d.SeedArm |> Option.iter (fun (s, _) -> add [ s ])
+         | ExprKind.ExprBlock (ss, _) -> for s in ss do names <- Set.union names (recStmtBinders s)
+         | _ -> ())
+        None) e |> ignore
+    names
+/// recBindersOf over one statement, its own binders included.
+and internal recStmtBinders (s: Stmt) : Set<string> =
+    match s with
+    | StmtSpanned (inner, _) -> recStmtBinders inner
+    | StmtLet b -> Set.union (Blade.StaticEval.collectPatternBindings b.Pattern) (recBindersOf b.Value)
+    | StmtAssign (lhs, _, rhs) -> Set.union (recBindersOf lhs) (recBindersOf rhs)
+    | StmtExpr e -> recBindersOf e
+    | StmtForIn (v, r, body) ->
+        Set.unionMany (Set.singleton v :: recBindersOf r :: (body |> List.map recStmtBinders))
+
+/// CONSTANT ORDINALS (G428): `NAME((len - 1 : Pos), rest...)` with `len` a
+/// `let static` becomes the literal it evaluates to, so the window reads the
+/// row it names. `shadowed` holds every name bound in the code being
+/// rewritten: an ordinal naming one of them may not mean the static, and is
+/// left as written (the window then declines).
+let internal recOrdinalFolder (evalInt: Expr -> int64 option) (name: string) (shadowed: Set<string>) : Expr -> Expr option =
+    let rec fold (e: Expr) : Expr option =
+        match e.Kind with
+        | ExprKind.ExprTyped (inner, t) -> fold inner |> Option.map (fun i -> mkExpr e.Span (ExprTyped (i, t)))
+        | _ when not (Set.isEmpty (Set.intersect (collectFreeVars Set.empty e) shadowed)) -> None
+        | _ -> evalInt e |> Option.map (fun v -> mkExpr e.Span (ExprLit (LitInt v)))
+    let rec f (x: Expr) : Expr option =
+        match x.Kind with
+        | ExprKind.ExprApp (({ Kind = ExprKind.ExprVar v } as head), args)
+                when v = name && not args.IsEmpty && (recLitOrdinal args.Head).IsNone ->
+            match fold args.Head with
+            | Some lit -> Some (mkExpr x.Span (ExprApp (head, lit :: (args.Tail |> List.map (Blade.Unfold.mapExprPre f)))))
+            | None -> None
+        | _ -> None
+    f
+
 /// Does the name occur anywhere in this expression (shadowing ignored)?
 let internal recMentions (name: string) (e: Expr) : bool =
     let mutable found = false
@@ -11320,7 +11451,7 @@ let internal recArrayTailReads (name: string) (tail: Stmt list) (final: Expr opt
             | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar v }, args) when v = name && not args.IsEmpty ->
                 (match recLitOrdinal args.Head with
                  | Some p when p >= 0L -> reads.Add p
-                 | _ -> fail $"`{name}` is read at a row that is not a literal ordinal")
+                 | _ -> fail $"`{name}` is read at a row that is not a compile-time constant")
                 args.Tail |> List.iter scan
                 Some x
             | ExprKind.ExprVar v when v = name -> fail $"`{name}` is used whole (an alias, an argument or a value)"; Some x

@@ -2,8 +2,10 @@
 // Decision-6 round, L25 (1) (lane v): g is anticomm and may fail (AntisymIdx<2, 4> storage: 6 cells, no
 // diagonal); the slot holds the packed pool, a read below the diagonal takes the stored cell's negation and
 // a diagonal read is zero, as any stored antisymmetric read. Values equal with BLADE_PRIVATE_MEMO=0.
+// (The divisor was a + b: at a = b = 0 that body panics where strict storage answers 0, a false
+// anticomm the literal-directed samples refute, BL4013; a * a + b * b + 1 is never zero.)
 type N = Idx<4>
 let src: Array<Int64 like N> = [1, 2, 3, 4]
-let g = method_for(src, src) <@> lambda(a: Int64, b: Int64) where anticomm(a, b) -> (a - b) * (120 / (a + b))
+let g = method_for(src, src) <@> lambda(a: Int64, b: Int64) where anticomm(a, b) -> (a - b) * (120 / (a * a + b * b + 1))
 let ys = method_for(src) <@> lambda(v) -> g((v % 4 : N), ((v * 3) % 4 : N)) * 100 + g(((v * 3) % 4 : N), (v % 4 : N)) * 10 + g((v % 4 : N), (v % 4 : N)) |> compute
-// EXPECT: ys = [-3600, 0, 3600, 0]
+// EXPECT: ys = [-900, 0, 900, 0]

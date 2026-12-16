@@ -1,0 +1,30 @@
+// TEST: ad.grad of a Float32 function computes at Float32
+// A derivative is computed at the width of the function's own parameters
+// (the owner's decision D4, G480): the cotangents, the seed and the rule
+// coefficients of a Float32 function are Float32, so its gradient is a
+// Float32 tuple. Checked against central differences at a step fit for
+// Float32 (h = 1e-2: truncation ~1e-4, rounding ~1e-5 relative) and against
+// the Float64 gradient of the same function to a few Float32 ulps.
+import ad
+function f(x: Float32, y: Float32) -> Float32 = x * x * y + sin(y)
+function f64(x: Float64, y: Float64) -> Float64 = x * x * y + sin(y)
+let x0: Float32 = 1.5
+let y0: Float32 = 2.0
+let (v, gx, gy) = ad.grad(f)(x0, y0)
+let (v64, gx64, gy64) = ad.grad(f64)(1.5, 2.0)
+let h: Float32 = 0.01
+let fdx = (f(x0 + h, y0) - f(x0 - h, y0)) / (2.0 * h)
+let fdy = (f(x0, y0 + h) - f(x0, y0 - h)) / (2.0 * h)
+let fd_ok = abs(gx - fdx) <= 0.001 * abs(gx) && abs(gy - fdy) <= 0.001 * abs(gy)
+let f64_ok = abs(Float64(gx) - gx64) <= 8.0 * 1.2e-7 * abs(gx64) && abs(Float64(gy) - gy64) <= 8.0 * 1.2e-7 * abs(gy64)
+// EXPECT: x0 = 1.5
+// EXPECT: y0 = 2.0
+// EXPECT: v = 5.4093
+// EXPECT: gx = 6.0
+// EXPECT: gy = 1.83385
+// EXPECT: v64 = 5.40929742682568
+// EXPECT: gx64 = 6.0
+// EXPECT: gy64 = 1.83385316345286
+// EXPECT: h = 0.01
+// EXPECT: fd_ok = true
+// EXPECT: f64_ok = true

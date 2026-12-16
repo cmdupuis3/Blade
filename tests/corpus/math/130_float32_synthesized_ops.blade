@@ -1,0 +1,61 @@
+// TEST: Math synthesized ops at Float32: svd, eigh, eig, unfold, mode_product, hosvd
+// Each generated routine is the Float32 instance of its generator (one
+// generator, the width a parameter): float buffers, float literals, and the
+// width's own tolerances (a Float64 tolerance in a Float32 Jacobi or QR loop
+// would never be met, and its convergence verdict would panic BL8008). The
+// accuracy pins compare each Float32 result with the Float64 result over the
+// same (rounded) input, relative to the largest entry: values within 16 ulp
+// of Float32 (16 * 1.19e-7), vectors within 64 ulp (they carry 1/gap). Only
+// those verdicts and exact cases print: a raw Float32 cell's last printed
+// digit depends on the build's contraction, which differs between lanes.
+import math as m
+type N = Idx<9>
+function big(x: Array<Float64 like N>) -> Float64 = reduce(abs(x), lambda(p, q) -> if p > q then p else q)
+function big2(x: Array<Float64 like N, N>) -> Float64 = reduce(reduce(abs(x), lambda(p, q) -> if p > q then p else q), lambda(p, q) -> if p > q then p else q)
+function rel1(x: Array<Float32 like N>, y: Array<Float64 like N>) -> Float64 = big(Float64(x) - y) / big(y)
+function rel2(x: Array<Float32 like N, N>, y: Array<Float64 like N, N>) -> Float64 = big2(Float64(x) - y) / big2(y)
+let (eigh_ok, svd_ok, eig_ok, hosvd_ok) = {
+    let S64: Array<Float64 like N, N> = method_for(range<N>, range<N>) <@> lambda(i, j) -> if i == j then 10.0 + Float64(i) else 1.0 / (1.0 + Float64(i + j)) |> compute
+    let G64: Array<Float64 like N, N> = method_for(range<N>, range<N>) <@> lambda(i, j) -> if i == j then 12.0 + Float64(i) else 0.5 * sin(Float64(3 * i + j)) |> compute
+    let S32 = Float32(S64)
+    let G32 = Float32(G64)
+    let S64r = Float64(S32)
+    let G64r = Float64(G32)
+    let vals: Float64 = 16.0 * 1.19e-7
+    let vecs: Float64 = 64.0 * 1.19e-7
+    let (Q32, L32) = m.eigh(S32)
+    let (Q64, L64) = m.eigh(S64r)
+    let e1 = rel1(L32, L64) <= vals && rel2(Q32, Q64) <= vecs
+    let (U32, sv32, V32) = m.svd(G32)
+    let (U64, sv64, V64) = m.svd(G64r)
+    let e2 = rel1(sv32, sv64) <= vals && rel2(U32, U64) <= vecs && rel2(V32, V64) <= vecs
+    let (re32, im32) = m.eig(G32)
+    let (re64, im64) = m.eig(G64r)
+    let im_max = big(Float64(im32))
+    let e3 = rel1(re32, re64) <= vals && im_max == 0.0
+    let (C32, P32, R32) = m.hosvd(G32)
+    let (C64, P64, R64) = m.hosvd(G64r)
+    let e4 = rel2(C32, C64) <= vecs
+    (e1, e2, e3, e4)
+}
+// EXPECT: eigh_ok = true
+// EXPECT: svd_ok = true
+// EXPECT: eig_ok = true
+// EXPECT: hosvd_ok = true
+
+// Exact cases: a diagonal operand never rotates, and an unfolding or a mode
+// product of small integers is exact at either width.
+let D: Array<Float32 like Idx<3>, Idx<3>> = [[2.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 1.0]]
+let (DU, DS, DV) = m.svd(D)
+let (DQ, DL) = m.eigh(D)
+let (Dre, Dim) = m.eig(D)
+let T: Array<Float32 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let M: Array<Float32 like Idx<2>, Idx<2>> = [[1.0, 1.0], [0.0, 2.0]]
+let Tu = m.unfold(T, 1)
+let Tm = m.mode_product(T, M, 0)
+let widths: (Array<Float32 like Idx<3>>, Array<Float32 like Idx<3>>, Array<Float32 like Idx<3>>, Array<Float32 like Idx<3>, Idx<2>>, Array<Float32 like Idx<2>, Idx<3>>) = (DS, DL, Dre, Tu, Tm)
+// EXPECT: DS = [3.0, 2.0, 1.0]
+// EXPECT: DL = [3.0, 2.0, 1.0]
+// EXPECT: Dre = [3.0, 2.0, 1.0]
+// EXPECT: Tu = [[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]]
+// EXPECT: Tm = [[5.0, 7.0, 9.0], [8.0, 10.0, 12.0]]

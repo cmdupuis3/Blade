@@ -1,0 +1,13 @@
+// TEST: Match Literal Scrutinee False Comm (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: with the two exchanged
+// The twin of symmetry/246 whose arm for x + y == 1 returns x: f(0, 1) = 0
+// but f(1, 0) = 1. The fixed sample pools never sum to 1; the samples drawn
+// from the body's own literals and their neighbours do, so the claim is
+// refused rather than left CONSISTENT and trusted.
+let A: Array<Int32 like Idx<5>> = [0, 1, -1, 2, 3]
+let K = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> (match x + y with
+    | 0 -> 0
+    | 1 -> x
+    | _ -> x * y) |> compute
+let k12 = K(1, 2)

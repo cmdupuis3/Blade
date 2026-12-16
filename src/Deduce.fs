@@ -427,6 +427,258 @@ let rec private substVar (v: IRId) (repl: TypedExpr) (e: TypedExpr) : TypedExpr 
 let private isRewritable (e: TypedExpr) : bool =
     (substVar System.Int32.MinValue e e).IsSome
 
+/// The immediate sub-expressions of the node kinds the claim checker reads
+/// (statements' expressions included); None for any other kind.
+let private claimChildren (e: TypedExpr) : TypedExpr list option =
+    match e.Kind with
+    | TExprLit _ | TExprVar _ | TExprSection _ | TExprArity _ | TExprWildcard
+    | TExprZero | TExprRange _ | TExprReverse _ | TExprQualified _ -> Some []
+    | TExprBinOp (_, _, l, r) | TExprTupleIndex (l, r) | TExprComplexLit (l, r) | TExprDotDot (l, r) -> Some [ l; r ]
+    | TExprUnaryOp (_, x) | TExprExtents x | TExprArrayNegate x | TExprArrayConjugate x
+    | TExprCompute x | TExprPure x | TExprField (x, _, _) -> Some [ x ]
+    | TExprApp (f, args) -> Some (f :: args)
+    | TExprIndex (a, idxs, _) -> Some (a :: idxs)
+    | TExprTuple es | TExprSequence es | TExprStack es | TExprZip es | TExprProdSum es | TExprArrayLit (es, _) -> Some es
+    | TExprFma (a, b, c) | TExprIf (a, b, c) -> Some [ a; b; c ]
+    | TExprReduce (a, k, i) -> Some (a :: k :: Option.toList i)
+    | TExprLet (_, _, v, b) -> Some [ v; b ]
+    | TExprLambda li -> Some [ li.Body ]
+    | TExprApply info -> Some (info.Kernel :: info.Arrays)
+    | TExprMatch (s, cases) ->
+        Some (s :: (cases |> List.collect (fun c -> c.Body :: Option.toList c.Guard @ patGuardExprs c.Pattern)))
+    | TExprAssign (l, r) -> Some [ l; r ]
+    | TExprBlock (stmts, fin) ->
+        let ofStmt (s: TypedStmt) =
+            match s with
+            | TStmtLet b -> Some [ b.Value ]
+            | TStmtExpr x -> Some [ x ]
+            | TStmtAssign (l, r) -> Some [ l; r ]
+            | TStmtForIn _ -> None
+        let parts = stmts |> List.map ofStmt
+        if parts |> List.forall Option.isSome then Some ((parts |> List.collect Option.get) @ Option.toList fin) else None
+    | _ -> None
+
+/// Does the expression write (an assignment anywhere in it, a lambda's body
+/// included)? A node kind the claim checker does not read answers true.
+let rec private exprMayWrite (e: TypedExpr) : bool =
+    StackGuard.check "type checking" e.Span
+    match e.Kind with
+    | TExprAssign _ -> true
+    | TExprBlock (stmts, _) when stmts |> List.exists (function TStmtAssign _ | TStmtForIn _ -> true | _ -> false) -> true
+    | _ ->
+        match claimChildren e with
+        | Some cs -> cs |> List.exists exprMayWrite
+        | None -> true
+
+/// SCRATCH ARRAYS (read after write, deep review 2 decision 2): the rank-1
+/// array literals a body binds with `let` and then writes cell by cell. One
+/// is evaluated with its writes only when every other use of its name reads
+/// it -- a one-subscript read, a write's target, a `reduce` / `extents`
+/// operand or an operand of a loop-object apply (implicit lifting) -- so no
+/// second name or view can alias it.
+let private scratchArraysOf (body: TypedExpr) : Set<IRId> =
+    let cands = System.Collections.Generic.HashSet<IRId>()
+    let written = System.Collections.Generic.HashSet<IRId>()
+    let rec peel (x: TypedExpr) =
+        match x.Kind with
+        | TExprCompute y | TExprPure y | TExprBlock ([], Some y) -> peel y
+        | _ -> x
+    let isLit (v: TypedExpr) =
+        match (peel v).Kind with
+        | TExprArrayLit (es, _) -> not es.IsEmpty && es |> List.forall (fun x -> match (peel x).Kind with TExprArrayLit _ -> false | _ -> true)
+        | _ -> false
+    let target (lhs: TypedExpr) =
+        match lhs.Kind with
+        | TExprIndex ({ Kind = TExprVar (_, id, _) }, [ _ ], _) | TExprApp ({ Kind = TExprVar (_, id, _) }, [ _ ]) -> written.Add id |> ignore
+        | _ -> ()
+    // TAILCALLS-OFF: recurses over the body; StackGuard line.
+    let rec scan (e: TypedExpr) =
+        StackGuard.check "type checking" e.Span
+        match e.Kind with
+        | TExprLet (_, vid, v, _) when isLit v -> cands.Add vid |> ignore
+        | TExprAssign (l, _) -> target l
+        | TExprBlock (stmts, _) ->
+            for s in stmts do
+                match s with
+                | TStmtLet b when isLit b.Value -> cands.Add b.VarId |> ignore
+                | TStmtAssign (l, _) -> target l
+                | _ -> ()
+        | _ -> ()
+        match claimChildren e with
+        | Some cs -> List.iter scan cs
+        | None -> ()
+    let ids = (StackGuard.abstainWhenTooDeep (fun () -> scan body; true) (fun () -> false), Set.ofSeq cands |> Set.intersect (Set.ofSeq written))
+    match ids with
+    | false, _ -> Set.empty
+    | true, ids when ids.IsEmpty -> Set.empty
+    | true, ids ->
+        let mine (x: TypedExpr) = match x.Kind with TExprVar (_, id, _) -> ids.Contains id | _ -> false
+        // TAILCALLS-OFF: recurses over the body; StackGuard line.
+        let rec ok (e: TypedExpr) : bool =
+            StackGuard.check "type checking" e.Span
+            match e.Kind with
+            | TExprVar (_, id, _) -> not (ids.Contains id)
+            | TExprIndex (a, [ i ], _) | TExprApp (a, [ i ]) when mine a -> ok i
+            | TExprAssign (l, r) -> okTarget l && ok r
+            | TExprReduce (a, k, i) when mine a -> ok k && Option.forall ok i
+            | TExprExtents a when mine a -> true
+            | TExprApply info -> ok info.Kernel && info.Arrays |> List.forall (fun a -> mine a || ok a)
+            | TExprBlock (stmts, fin) ->
+                stmts |> List.forall (fun s ->
+                    match s with
+                    | TStmtLet b -> ok b.Value
+                    | TStmtExpr x -> ok x
+                    | TStmtAssign (l, r) -> okTarget l && ok r
+                    | TStmtForIn _ -> false)
+                && Option.forall ok fin
+            | _ ->
+                match claimChildren e with
+                | Some cs -> List.forall ok cs
+                | None -> ids |> Set.forall (fun id -> not (usesVar id e))
+        and okTarget (l: TypedExpr) =
+            match l.Kind with
+            | TExprIndex (a, [ i ], _) | TExprApp (a, [ i ]) when mine a -> ok i
+            | _ -> ok l
+        if StackGuard.abstainWhenTooDeep (fun () -> ok body) (fun () -> false) then ids else Set.empty
+
+/// The names a body assigns (whole or through a cell), in first-write order.
+let assignedNames (body: TypedExpr) : string list =
+    let names = System.Collections.Generic.List<string>()
+    let rec root (l: TypedExpr) =
+        match l.Kind with
+        | TExprVar (n, _, _) -> Some n
+        | TExprIndex (a, _, _) | TExprApp (a, _) | TExprField (a, _, _) | TExprTupleIndex (a, _) -> root a
+        | _ -> None
+    let note (l: TypedExpr) = root l |> Option.iter (fun n -> if not (names.Contains n) then names.Add n)
+    // TAILCALLS-OFF: recurses over the body; StackGuard line.
+    let rec scan (e: TypedExpr) =
+        StackGuard.check "type checking" e.Span
+        match e.Kind with
+        | TExprAssign (l, _) -> note l
+        | TExprBlock (stmts, _) -> for s in stmts do (match s with TStmtAssign (l, _) -> note l | _ -> ())
+        | _ -> ()
+        match claimChildren e with
+        | Some cs -> List.iter scan cs
+        | None -> ()
+    StackGuard.abstainWhenTooDeep (fun () -> scan body; List.ofSeq names) (fun () -> List.ofSeq names)
+
+/// A VALUE THAT DEPENDS ON EARLIER CALLS (ledger G447). A body that writes a
+/// binding it does not bind itself -- a captured `let mut`, a captured
+/// array's cell -- and reads it before writing it, unconditionally and on
+/// every path, returns what EARLIER calls left there: `{ G = G + 1; G * 100
+/// + x + y }`, `{ let old = G; G = x; old }`. One call's two argument orders
+/// start from one state, but compact storage changes which calls happen and
+/// in what order, so no claim about the value can be judged. Some name when
+/// the body may read such a binding before a whole, top-level write of it;
+/// a call of a function or a lambda while one is unwritten counts as a read
+/// (a callee may read it). `bound` are the kernel's parameters.
+let staleStateRead (bound: IRId list) (body: TypedExpr) : string option =
+    let run () =
+        let binders = System.Collections.Generic.HashSet<IRId>(bound)
+        let written = System.Collections.Generic.Dictionary<IRId, string>()
+        let rec root (l: TypedExpr) =
+            match l.Kind with
+            | TExprVar (n, id, _) -> Some (n, id)
+            | TExprIndex (a, _, _) | TExprApp (a, _) | TExprField (a, _, _) | TExprTupleIndex (a, _) -> root a
+            | _ -> None
+        let rec pat (p: TypedPattern) =
+            match p.Kind with
+            | TPatVar (_, id) -> binders.Add id |> ignore
+            | TPatTuple ps -> List.iter pat ps
+            | TPatCons (h, tl) -> pat h; pat tl
+            | TPatVariant (_, Some q, _) | TPatGuarded (q, _) -> pat q
+            | TPatStruct (_, flds) -> flds |> List.iter (snd >> pat)
+            | _ -> ()
+        // TAILCALLS-OFF: recurses over the body; StackGuard line.
+        let rec scan (e: TypedExpr) =
+            StackGuard.check "type checking" e.Span
+            match e.Kind with
+            | TExprAssign (l, _) -> root l |> Option.iter (fun (n, id) -> written[id] <- n)
+            | TExprLet (_, id, _, _) -> binders.Add id |> ignore
+            | TExprLambda li -> for p in li.Params do binders.Add p.VarId |> ignore
+            | TExprMatch (_, cases) -> for c in cases do pat c.Pattern
+            | TExprBlock (stmts, _) ->
+                for s in stmts do
+                    match s with
+                    | TStmtLet b -> binders.Add b.VarId |> ignore
+                    | TStmtAssign (l, _) -> root l |> Option.iter (fun (n, id) -> written[id] <- n)
+                    | _ -> ()
+            | _ -> ()
+            match claimChildren e with
+            | Some cs -> List.iter scan cs
+            | None -> ()
+        scan body
+        let captured = written |> Seq.filter (fun kv -> not (binders.Contains kv.Key)) |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> List.ofSeq
+        if captured.IsEmpty then None
+        else
+            let fresh = System.Collections.Generic.HashSet<IRId>()
+            let unwritten () = captured |> List.filter (fun (id, _) -> not (fresh.Contains id))
+            // The first unwritten captured binding `e` may read: a mention
+            // (not as a write's target), or any call while one is unwritten.
+            // TAILCALLS-OFF: recurses over one expression; StackGuard line.
+            let rec reads (e: TypedExpr) : string option =
+                StackGuard.check "type checking" e.Span
+                let pending = unwritten ()
+                if pending.IsEmpty then None
+                else
+                    match e.Kind with
+                    | TExprVar (_, id, _) -> pending |> List.tryFind (fun (i, _) -> i = id) |> Option.map snd
+                    | TExprApp ({ Kind = TExprVar (_, fid, _) }, _) when not (binders.Contains fid) && not (pending |> List.exists (fun (i, _) -> i = fid)) ->
+                        Some (snd pending.Head)
+                    | TExprAssign (l, r) -> readsTarget l |> Option.orElse (reads r)
+                    | TExprBlock (stmts, fin) ->
+                        stmts |> List.tryPick (fun s ->
+                            match s with
+                            | TStmtLet b -> reads b.Value
+                            | TStmtExpr x -> reads x
+                            | TStmtAssign (l, r) -> readsTarget l |> Option.orElse (reads r)
+                            | TStmtForIn _ -> Some (snd pending.Head))
+                        |> Option.orElse (fin |> Option.bind reads)
+                    | _ ->
+                        match claimChildren e with
+                        | Some cs -> cs |> List.tryPick reads
+                        | None -> Some (snd pending.Head)
+            // A write's target is not a read of its root; its subscripts are.
+            and readsTarget (l: TypedExpr) : string option =
+                match l.Kind with
+                | TExprVar _ -> None
+                | TExprIndex (a, idxs, _) -> readsTarget a |> Option.orElse (idxs |> List.tryPick reads)
+                | TExprApp (a, idxs) -> readsTarget a |> Option.orElse (idxs |> List.tryPick reads)
+                | _ -> reads l
+            let rec peel (x: TypedExpr) =
+                match x.Kind with
+                | TExprBlock ([], Some y) | TExprCompute y | TExprPure y -> peel y
+                | _ -> x
+            let wholeWrite (s: TypedStmt) =
+                match s with
+                | TStmtAssign ({ Kind = TExprVar (_, id, _) }, r) | TStmtExpr { Kind = TExprAssign ({ Kind = TExprVar (_, id, _) }, r) } -> Some (id, r)
+                | _ -> None
+            match (peel body).Kind with
+            | TExprBlock (stmts, fin) ->
+                let rec go (ss: TypedStmt list) =
+                    match ss with
+                    | [] -> fin |> Option.bind reads
+                    | s :: rest ->
+                        match wholeWrite s with
+                        | Some (id, r) ->
+                            (match reads r with
+                             | Some n -> Some n
+                             | None ->
+                                 if captured |> List.exists (fun (i, _) -> i = id) then fresh.Add id |> ignore
+                                 go rest)
+                        | None ->
+                            let r =
+                                match s with
+                                | TStmtLet b -> reads b.Value
+                                | TStmtExpr x -> reads x
+                                | TStmtAssign (l, rhs) -> readsTarget l |> Option.orElse (reads rhs)
+                                | TStmtForIn _ -> (match unwritten () with [] -> None | (_, n) :: _ -> Some n)
+                            match r with
+                            | Some n -> Some n
+                            | None -> go rest
+                go stmts
+            | _ -> reads body
+    StackGuard.abstainWhenTooDeep run (fun () -> Some "a binding the body writes")
 /// Duplication cap: a leaf, or one operator over leaves (`x - y` = 3 nodes).
 /// SINGLE-use bindings inline unconditionally, so this governs only the duplicating case.
 let private smallValueSize = 3
@@ -489,34 +741,81 @@ let private reduceBlock (orig: TypedExpr) (stmts: TypedStmt list) (final: TypedE
                 fin
         else orig
 
-/// A `match` whose every arm is irrefutable -- a binder or a wildcard, with
-/// at most one guard -- and whose last arm has no guard, as the `if` chain
-/// over those guards, the binder replaced by the scrutinee (deep review 2,
-/// the claim residue: symmetry/034). None for any other match.
+/// A `match` as the `if` chain of its arms (the claim provers only,
+/// `claimForm`): each arm's TEST is the conjunction of its pattern's tests on
+/// the scrutinee -- a literal is `scrut == lit` (`true` / `false` the
+/// scrutinee or its negation), a tuple pattern over a tuple scrutinee tests
+/// each component -- then its pattern guards and its arm guard, its binders
+/// replaced by the scrutinee (or the component) they bind. The last arm must
+/// test nothing, or be the Bool literal an earlier untested-guard arm
+/// leaves (`| true -> .. | false -> ..`). A scrutinee that writes is not
+/// duplicated. None for any other match (deep review 2: symmetry/034, and the
+/// owner's decision 2 for literal patterns).
 let private matchAsIf (e: TypedExpr) (scrut: TypedExpr) (cases: TypedMatchCase list) : TypedExpr option =
-    let rec armOf (p: TypedPattern) : (IRId option * TypedExpr list) option =
+    let boolT : IRType = IRTScalar ETBool
+    let eqLit (s: TypedExpr) (lit: Literal) : TypedExpr =
+        match lit with
+        | LitBool true -> s
+        | LitBool false -> { s with Kind = TExprUnaryOp (OpNot, s); Type = boolT }
+        | _ -> { s with Kind = TExprBinOp (Elementwise, OpEq, s, { s with Kind = TExprLit lit }); Type = boolT }
+    // (binder substitutions, tests, guards) of one pattern against `s`.
+    let rec armOf (p: TypedPattern) (s: TypedExpr) : ((IRId * TypedExpr) list * TypedExpr list * TypedExpr list) option =
         match p.Kind with
-        | TPatWild -> Some (None, [])
-        | TPatVar (_, id) -> Some (Some id, [])
-        | TPatGuarded (inner, g) -> armOf inner |> Option.map (fun (b, gs) -> (b, gs @ [ g ]))
+        | TPatWild -> Some ([], [], [])
+        | TPatVar (_, id) -> Some ([ (id, s) ], [], [])
+        | TPatLit ((LitInt _ | LitFloat _ | LitBool _) as lit) -> Some ([], [ eqLit s lit ], [])
+        | TPatTuple ps ->
+            (match s.Kind with
+             | TExprTuple es when es.Length = ps.Length ->
+                 let parts = List.map2 armOf ps es
+                 if parts |> List.forall Option.isSome then
+                     let parts = parts |> List.map Option.get
+                     Some (parts |> List.collect (fun (b, _, _) -> b),
+                           parts |> List.collect (fun (_, t, _) -> t),
+                           parts |> List.collect (fun (_, _, g) -> g))
+                 else None
+             | _ -> None)
+        | TPatGuarded (inner, g) -> armOf inner s |> Option.map (fun (b, ts, gs) -> (b, ts, gs @ [ g ]))
         | _ -> None
+    let conj (cs: TypedExpr list) : TypedExpr option =
+        match cs with
+        | [] -> None
+        | c :: rest -> Some (rest |> List.fold (fun acc x -> { acc with Kind = TExprBinOp (Elementwise, OpAnd, acc, x); Type = boolT }) c)
+    let substAll (subs: (IRId * TypedExpr) list) (x: TypedExpr) =
+        subs |> List.fold (fun acc (id, v) -> acc |> Option.bind (substVar id v)) (Some x)
     let arms =
         cases |> List.map (fun c ->
-            armOf c.Pattern |> Option.bind (fun (binder, gs) ->
+            armOf c.Pattern scrut |> Option.bind (fun (subs, tests, gs) ->
                 let guards = gs @ Option.toList c.Guard
-                let sub (x: TypedExpr) =
-                    match binder with
-                    | Some id -> substVar id scrut x
-                    | None -> Some x
-                match guards, sub c.Body with
-                | [], Some body -> Some (None, body)
-                | [ g ], Some body -> sub g |> Option.map (fun g' -> (Some g', body))
+                let gsSub = guards |> List.map (substAll subs)
+                match substAll subs c.Body with
+                | Some body when gsSub |> List.forall Option.isSome ->
+                    Some (tests, conj (tests @ (gsSub |> List.map Option.get)), body)
                 | _ -> None))
+    // The chain tests each scrutinee member where an arm reads it, and drops
+    // a member no arm tests: a scrutinee that writes is neither duplicated
+    // nor dropped (the match is left as it is).
+    let tested = (match scrut.Kind with TExprTuple es -> es | _ -> [ scrut ])
     if List.isEmpty arms || arms |> List.exists Option.isNone then None
+    elif tested |> List.exists (fun s -> exprMayWrite s || not (isRewritable s)) then None
     else
         match List.rev (arms |> List.map Option.get) with
-        | (None, last) :: earlier when earlier |> List.forall (fun (g, _) -> g.IsSome) ->
-            Some (earlier |> List.fold (fun acc (g, body) -> { e with Kind = TExprIf (g.Value, body, acc) }) last)
+        | (_, None, last) :: earlier when earlier |> List.forall (fun (_, g, _) -> g.IsSome) ->
+            Some (earlier |> List.fold (fun acc (_, g, body) -> { e with Kind = TExprIf (g.Value, body, acc) }) last)
+        // `| true -> a | false -> b` (either order): the last literal is what
+        // an earlier unguarded arm on the other literal leaves.
+        | ([ lastTest ], Some g, last) :: earlier
+            when obj.ReferenceEquals (lastTest, g)
+                 && earlier |> List.forall (fun (_, g, _) -> g.IsSome)
+                 && earlier |> List.exists (fun (ts, g, _) ->
+                        match ts, g with
+                        | [ t ], Some g' when obj.ReferenceEquals (t, g') ->
+                            (match t.Kind, lastTest.Kind with
+                             | TExprUnaryOp (OpNot, a), _ -> obj.ReferenceEquals (a, scrut) && obj.ReferenceEquals (lastTest, scrut)
+                             | _, TExprUnaryOp (OpNot, b) -> obj.ReferenceEquals (b, scrut) && obj.ReferenceEquals (t, scrut)
+                             | _ -> false)
+                        | _ -> false) ->
+            Some (earlier |> List.fold (fun acc (_, g, body) -> { e with Kind = TExprIf (g.Value, body, acc) }) last)
         | _ -> None
 
 /// Normalize binding forms so every walker below sees a binding-free tree
@@ -576,10 +875,67 @@ let rec private flattenWith (matchIf: bool) (e: TypedExpr) : TypedExpr =
 
 let private flattenBindings (e: TypedExpr) : TypedExpr = flattenWith false e
 
-/// THE FORM THE CLAIM PROVERS READ (`provePair`): bindings flattened and an
-/// irrefutable guarded `match` as its `if` chain. A body too deep is itself.
+/// The binding forms are flattened only in a body that does not write: a
+/// substituted `let` would move a read across a write (or duplicate one).
+let private flattenPure (e: TypedExpr) : TypedExpr =
+    if exprMayWrite e then e else flattenBindings e
+
+/// READ AFTER WRITE, for the provers (deep review 2, decision 2): a body
+/// that is one block of plain `let`s and whole-variable assignments,
+/// followed in order -- each name's current value is an expression over
+/// the values the body started from, a captured `let mut` read before any
+/// write being its initial value, the one state both orders of the claim
+/// start from -- becomes its final value with every read replaced by the
+/// value current at that point (`{ G = G + 1; a + b + G }` is `a + b + (G +
+/// 1)`). Only call-free statements: a call, a lambda or a loop could read a
+/// written name somewhere this substitution does not see. Anything else is
+/// left as it is (the provers then abstain; the evaluator follows the writes).
+let private writesAsValues (body: TypedExpr) : TypedExpr =
+    let rec peel (x: TypedExpr) =
+        match x.Kind with
+        | TExprBlock ([], Some y) -> peel y
+        | _ -> x
+    // TAILCALLS-OFF: recurses over one statement's expression; StackGuard line.
+    let rec callFree (e: TypedExpr) =
+        StackGuard.check "type checking" e.Span
+        match e.Kind with
+        | TExprApp _ | TExprLambda _ | TExprApply _ | TExprAssign _ | TExprMatch _ -> false
+        | TExprBlock (ss, _) when ss |> List.exists (function TStmtLet _ -> false | _ -> true) -> false
+        | _ ->
+            match claimChildren e with
+            | Some cs -> List.forall callFree cs
+            | None -> false
+    match (peel body).Kind with
+    | TExprBlock (stmts, Some final) when stmts |> List.exists (function TStmtAssign _ | TStmtExpr { Kind = TExprAssign _ } -> true | _ -> false) ->
+        // Simultaneous substitution: every bound or written name is first
+        // replaced by a placeholder no binder holds, then each placeholder by
+        // the name's current value (which reads only starting values).
+        let placeholder (k: int) = System.Int32.MinValue + 4096 + k
+        let subst (cur: (IRId * TypedExpr) list) (e: TypedExpr) : TypedExpr option =
+            let step1 =
+                cur |> List.indexed |> List.fold (fun acc (k, (id, v)) ->
+                    acc |> Option.bind (substVar id { v with Kind = TExprVar ("__ssa", placeholder k, None) })) (Some e)
+            cur |> List.indexed |> List.fold (fun acc (k, (_, v)) -> acc |> Option.bind (substVar (placeholder k) v)) step1
+        let set (id: IRId) (v: TypedExpr) (cur: (IRId * TypedExpr) list) =
+            if cur |> List.exists (fun (i, _) -> i = id) then cur |> List.map (fun (i, w) -> if i = id then (i, v) else (i, w))
+            else cur @ [ (id, v) ]
+        let rec go (cur: (IRId * TypedExpr) list) (ss: TypedStmt list) : TypedExpr option =
+            match ss with
+            | [] -> if callFree final then subst cur final else None
+            | TStmtLet b :: rest when b.Destructure = DSPositional && List.isEmpty b.SubBindings && List.isEmpty b.PostChecks && callFree b.Value ->
+                subst cur b.Value |> Option.bind (fun v -> go (set b.VarId v cur) rest)
+            | (TStmtAssign ({ Kind = TExprVar (_, id, _) }, rhs) | TStmtExpr { Kind = TExprAssign ({ Kind = TExprVar (_, id, _) }, rhs) }) :: rest
+                when callFree rhs ->
+                subst cur rhs |> Option.bind (fun v -> go (set id v cur) rest)
+            | _ -> None
+        defaultArg (go [] stmts) body
+    | _ -> body
+
+/// THE FORM THE CLAIM PROVERS READ (`provePair`): straight-line writes
+/// followed (`writesAsValues`), bindings flattened and a `match` as its `if`
+/// chain (`matchAsIf`). A body too deep is itself.
 let claimForm (body: TypedExpr) : TypedExpr =
-    StackGuard.abstainWhenTooDeep (fun () -> flattenWith true body) (fun () -> body)
+    StackGuard.abstainWhenTooDeep (fun () -> flattenWith true (writesAsValues body)) (fun () -> body)
 
 /// Is the body a POLYNOMIAL in what it reads: literals, variables, `+ - *`,
 /// negation, conj / real / imag and a small literal power -- no division, no
@@ -1096,12 +1452,55 @@ let ringInlineBudget = 64
 /// past this the normal form abstains (symmetry/035).
 let ringVisitCap = 50000
 
+/// The static extent of a rank-1 array type with one plain axis whose extent
+/// is a literal (`Array<T like Idx<9>>` -> 9), else None.
+let staticRank1Extent (resolve: IRType -> IRType) (t: IRType) : int64 option =
+    match stripUnits (resolve t) with
+    | ArrayElem at ->
+        (match at.IndexTypes with
+         | [ ix ] when ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1 ->
+             (match ix.Extent with
+              | IRLit (IRLitInt n) when n >= 0L -> Some n
+              | _ -> None)
+         | _ -> None)
+    | _ -> None
+
+/// Does the expression bind nothing (no lambda, `let`, match, loop or block
+/// statement)? Only such a callee body is expanded in place by the case
+/// split (`expandCallIn`): a copy of a body with binders inside another
+/// copy would share binder ids.
+let rec private binderFree (e: TypedExpr) : bool =
+    StackGuard.check "type checking" e.Span
+    match e.Kind with
+    | TExprLambda _ | TExprLet _ | TExprMatch _ | TExprApply _ -> false
+    | TExprBlock (stmts, _) when not stmts.IsEmpty -> false
+    | _ ->
+        match claimChildren e with
+        | Some cs -> List.forall binderFree cs
+        | None -> false
+
+/// A call of a function `inlineFn` resolves, with a binder-free body, as that
+/// body with the arguments substituted for the parameters simultaneously (so
+/// an argument that reads a variable named like a parameter keeps its own).
+let private expandCallIn (inlineFn: IRId -> (IRId list * TypedExpr) option) (e: TypedExpr) : TypedExpr option =
+    match e.Kind with
+    | TExprApp ({ Kind = TExprVar (_, fid, _) }, args) ->
+        (match inlineFn fid with
+         | Some (ps, fbody) when ps.Length = args.Length && binderFree fbody ->
+             let ph (k: int) = System.Int32.MinValue + 12000 + k
+             let step1 =
+                 List.zip ps args |> List.indexed |> List.fold (fun acc (k, (p, a)) ->
+                     acc |> Option.bind (substVar p { a with Kind = TExprVar ("__arg", ph k, None) })) (Some fbody)
+             args |> List.indexed |> List.fold (fun acc (k, a) -> acc |> Option.bind (substVar (ph k) a)) step1
+         | _ -> None)
+    | _ -> None
+
 // TAILCALLS-OFF: `nfWith` recurses over the body (and every inlined callee
 // body); it carries a StackGuard line, and `ringPairLaws` abstains (no proof)
 // when the guard trips.
 let private polyNormalFormWith (inlineFn: IRId -> (IRId list * TypedExpr) option)
                                (arrayKey: string -> IRId -> IRId) (condOf: TypedExpr -> bool option)
-                               (resolve: IRType -> IRType)
+                               (pinOf: IRId -> Q option) (resolve: IRType -> IRType)
                                (canon: IRId -> IRId) (ren0: IRId -> IRId) (body: TypedExpr) : Poly option =
     let maxSize = ringTermCap
     let mutable budget = ringInlineBudget
@@ -1138,6 +1537,17 @@ let private polyNormalFormWith (inlineFn: IRId -> (IRId list * TypedExpr) option
         w t
     let mutable saw32 = false
     let mutable saw64 = false
+    // The argument of each `sqrt` / `log` atom made, by key: sqrt(p) * sqrt(p)
+    // is p and exp(log(p)) is p wherever they are defined (a NaN is not a
+    // Blade value) -- what makes a hypot or a log-sum-exp fold associative.
+    let atomArg = System.Collections.Generic.Dictionary<string, Poly>()
+    let singleAtom (p: Poly) =
+        if p.Count = 1 then
+            let kv = Seq.head p
+            match kv.Key with
+            | [ k ] when kv.Value = Rat.one -> Some k
+            | _ -> None
+        else None
     let rec nfWith (ren: IRId -> IRId) (e: TypedExpr) : Poly option =
         StackGuard.check "type checking" e.Span
         visits <- visits + 1
@@ -1213,7 +1623,12 @@ let private polyNormalFormWith (inlineFn: IRId -> (IRId list * TypedExpr) option
         match e.Kind with
         | TExprLit (LitInt v) -> Some (Pn.constQ (Rat.ofInt v))
         | TExprLit (LitFloat f) -> Rat.ofFloat f |> Option.map Pn.constQ
-        | TExprVar (_, id, _) -> Some (Pn.atom $"v{ren id}")
+        // A variable the case split has pinned to a constant (`x == 3` taken
+        // true in this case) is that constant.
+        | TExprVar (_, id, _) ->
+            (match pinOf (ren id) with
+             | Some q -> Some (Pn.constQ q)
+             | None -> Some (Pn.atom $"v{ren id}"))
         | TExprBlock ([], Some f) | TExprCompute f | TExprPure f -> nf f
         // A binding the flattener kept (a duplicating value): substituted
         // here regardless, the term cap bounding the growth.
@@ -1226,7 +1641,12 @@ let private polyNormalFormWith (inlineFn: IRId -> (IRId list * TypedExpr) option
         | TExprBinOp (Elementwise, OpSub, l, r) ->
             (match nf l, nf r with Some a, Some b -> guard (Pn.add a (Pn.neg b)) | _ -> None)
         | TExprBinOp (Elementwise, OpMul, l, r) ->
-            (match nf l, nf r with Some a, Some b -> mulC a b | _ -> None)
+            (match nf l, nf r with
+             | Some a, Some b ->
+                 (match singleAtom a, singleAtom b with
+                  | Some ka, Some kb when ka = kb && ka.StartsWith "sqrt[" && atomArg.ContainsKey ka -> Some atomArg[ka]
+                  | _ -> mulC a b)
+             | _ -> None)
         | TExprBinOp (Elementwise, OpCaret, l, { Kind = TExprLit (LitInt n) }) when n >= 0L && n <= 8L ->
             (match nf l with
              | Some a ->
@@ -1249,6 +1669,8 @@ let private polyNormalFormWith (inlineFn: IRId -> (IRId list * TypedExpr) option
         | TExprBinOp (Elementwise, ((OpDiv | OpMod) as op), l, r) when isIntNode e || isIntNode l || isIntNode r ->
             fn (if op = OpDiv then "idiv" else "imod") [ l; r ]
         | TExprUnaryOp (OpNeg, x) | TExprArrayNegate x -> nf x |> Option.map Pn.neg
+        | TExprUnaryOp (OpMath "exp", x) when (match nf x |> Option.bind singleAtom with Some k -> k.StartsWith "log[" && atomArg.ContainsKey k | None -> false) ->
+            nf x |> Option.bind singleAtom |> Option.map (fun k -> atomArg[k])
         | TExprUnaryOp (OpMath name, x) ->
             let even = [ "abs"; "cos"; "cosh" ]
             let odd = [ "sin"; "tan"; "tanh"; "asin"; "atan"; "sinh" ]
@@ -1262,7 +1684,9 @@ let private polyNormalFormWith (inlineFn: IRId -> (IRId list * TypedExpr) option
                  let t = Pn.atom (name + "[" + Pn.render c + "]")
                  Some (if flipped then Pn.neg t else t)
              | Some a when List.contains name continuous ->
-                 Some (Pn.atom (name + "[" + Pn.render a + "]"))
+                 let key = name + "[" + Pn.render a + "]"
+                 if name = "sqrt" || name = "log" then atomArg[key] <- a
+                 Some (Pn.atom key)
              | Some a when isIntNode x ->
                  // floor / ceil of an integer are the identity; any other
                  // intrinsic of an exact integer argument is a function of it.
@@ -1274,9 +1698,15 @@ let private polyNormalFormWith (inlineFn: IRId -> (IRId list * TypedExpr) option
             // of the exact value; a float-to-integer cast is discontinuous.
             (match Blade.Types.castTargetOf name with
              | Some (ETFloat32 | ETFloat64) -> nf x |> Option.map (fun a -> Pn.atom ("cast" + name + "[" + Pn.render a + "]"))
+             // A type-variable cast (`T(n)`) converts to a floating instance's element: a function of the exact value.
+             | None -> nf x |> Option.map (fun a -> Pn.atom ("cast" + name + "[" + Pn.render a + "]"))
              | Some ((ETInt32 | ETInt64) as t) when isIntNode x && intWidth x.Type = (if t = ETInt32 then 32 else 64) ->
                  nf x |> Option.map (fun a -> Pn.atom ("cast" + name + "[" + Pn.render a + "]"))
              | _ -> None)
+        // The extent of a rank-1 array whose type declares it statically is
+        // that constant: the type excludes every other extent.
+        | TExprExtents a when (match staticRank1Extent resolve a.Type with Some _ -> true | None -> false) ->
+            staticRank1Extent resolve a.Type |> Option.map (fun n -> Pn.constQ (Rat.ofInt n))
         | TExprExtents a ->
             nfWith (ren >> canon) a |> Option.map (fun p -> Pn.atom ("extents[" + Pn.render p + "]"))
         | TExprReduce (arr, { Kind = TExprSection ((OpAdd | OpMul) as op) }, init) ->
@@ -1296,6 +1726,27 @@ let private polyNormalFormWith (inlineFn: IRId -> (IRId list * TypedExpr) option
                 prod |> Option.map (fun p -> Pn.atom ("sum[" + Pn.render p + "]"))
             else None
         | TExprIndex (a, idxs, _) -> readAtom a idxs
+        // A tuple member: of a tuple written in place (or a call whose body
+        // is one), that member; of a variable, an atom of the variable and
+        // the position -- the swap renames the variable, so `p[0] + q[0]` is
+        // judged member by member (G449).
+        | TExprTupleIndex (tup, { Kind = TExprLit (LitInt k) }) ->
+            let rec members (x: TypedExpr) (depth: int) : TypedExpr list option =
+                match x.Kind with
+                | TExprTuple es -> Some es
+                | TExprBlock ([], Some y) | TExprCompute y | TExprPure y -> members y depth
+                | TExprApp _ when depth < 16 ->
+                    (match expandCallIn inlineFn x with
+                     | Some y -> members (flattenBindings y) (depth + 1)
+                     | None -> None)
+                | _ -> None
+            (match members tup 0 with
+             | Some es when k >= 0L && k < int64 es.Length -> nf es[int k]
+             | Some _ -> None
+             | None ->
+                 match tup.Kind with
+                 | TExprVar (_, id, _) -> Some (Pn.atom $"v{ren id}[{k}]")
+                 | _ -> None)
         // `if` only under a condition oracle (the case split): the arm it picks.
         | TExprIf (c, t, f) ->
             (match condOf c with
@@ -1371,7 +1822,7 @@ let private polyNormalFormWith (inlineFn: IRId -> (IRId list * TypedExpr) option
 
 let private polyNormalForm (inlineFn: IRId -> (IRId list * TypedExpr) option)
                            (canon: IRId -> IRId) (ren0: IRId -> IRId) (body: TypedExpr) : Poly option =
-    polyNormalFormWith inlineFn (fun _ v -> v) (fun _ -> None) id canon ren0 body
+    polyNormalFormWith inlineFn (fun _ v -> v) (fun _ -> None) (fun _ -> None) id canon ren0 body
 
 /// The ring prover's verdict on each adjacent pair of `parms` (formalism 4,
 /// "the ring normal form"): Some PInv / Some PNeg when the two expansions
@@ -1381,7 +1832,7 @@ let private polyNormalForm (inlineFn: IRId -> (IRId list * TypedExpr) option)
 let ringPairLawsWith (inlineFn: IRId -> (IRId list * TypedExpr) option) (arrayKey: string -> IRId -> IRId)
                      (resolve: IRType -> IRType)
                      (pairs: (IRId * IRId) list) (body: TypedExpr) : Parity option list =
-    let polyNormalForm inl canon ren b = polyNormalFormWith inl arrayKey (fun _ -> None) resolve canon ren b
+    let polyNormalForm inl canon ren b = polyNormalFormWith inl arrayKey (fun _ -> None) (fun _ -> None) resolve canon ren b
     let run () =
         let body = flattenBindings body
         // A quick refusal first: a body outside the fragment fails the same way
@@ -1408,42 +1859,170 @@ let ringPairLaws (inlineFn: IRId -> (IRId list * TypedExpr) option)
                  (pairs: (IRId * IRId) list) (body: TypedExpr) : Parity option list =
     ringPairLawsWith inlineFn (fun _ v -> v) id pairs body
 
-/// THE CASE SPLIT (lane s, batch 3). A body whose `if` conditions are
-/// comparisons between two of its own SCALAR parameters is piecewise
-/// polynomial: in each WEAK ORDERING of the parameters those conditions
-/// mention (2 -> 3 orderings, 3 -> 13, 4 -> 75; more than 4, or a condition
-/// of any other form, abstains) every condition is a constant, equal
+/// THE CASE SPLIT (lane s, batch 3; free conditions, deep review 2 decision
+/// 2). A body whose `if` conditions are comparisons between two of its own
+/// SCALAR parameters is piecewise polynomial: in each WEAK ORDERING of the
+/// parameters those conditions mention (2 -> 3 orderings, 3 -> 13, 4 -> 75;
+/// more than 4 abstains) every such condition is a constant, equal
 /// parameters are one value, and body(x, y) and body(y, x) are polynomials
-/// the ring normal form compares (the swap permutes the ordering). Every
-/// ordering agreeing is a proof: exact for integers; for floats up to the
-/// sign of a zero (a NaN is not a value a Blade program holds). Under
-/// `negate` the two must be opposite in every ordering, which on the
+/// the ring normal form compares (the swap permutes the ordering).
+///
+/// Every OTHER condition is a FREE CONDITION, keyed by `conditionKey`: its
+/// structure with each variable named by the actual input it reads on that
+/// side (after the swap and the ordering's representative), the operands of
+/// `+ * == !=` sorted and `>` / `>=` written as `<` / `<=` -- only exchanges
+/// IEEE arithmetic makes exactly, so two conditions with one key take one
+/// truth value at every input, floats included. Within an ordering, every
+/// assignment of true / false to the free conditions the two normal forms
+/// ask for is tried (at most `caseSplitFreeCap` of them, else no proof); one
+/// assignment serves body(x, y) and body(y, x) together, so a condition the
+/// swap leaves unchanged (`x + y == 0`) selects the same arm on both sides,
+/// and one it permutes (`x == 0` against `y == 0`) is split into cases.
+/// An assignment that makes `v == c` true PINS the variable to the constant
+/// c in the normal forms (an integer, or a non-zero float: a float zero has
+/// two signs); two pins of one variable to different constants are an
+/// impossible case. An integer comparison of two constants is decided.
+/// Every case agreeing is a proof: exact for integers; for floats up to the
+/// sign of a zero (a NaN is not a value a Blade program holds). In an
+/// ordering that makes two FLOAT parameters one value, a free condition or a
+/// division abstains: +0 and -0 are equal and still differ under `1 / x`.
+/// Under `negate` the two must be opposite in every case, which on the
 /// ordering where the pair is equal makes that case zero.
-let caseSplitLaw (inlineFn: IRId -> (IRId list * TypedExpr) option) (arrayKey: string -> IRId -> IRId)
-                 (resolve: IRType -> IRType) (scalarParams: IRId list) (pi: IRId) (pj: IRId) (negate: bool) (body: TypedExpr) : bool =
+let caseSplitFreeCap = 6
+
+/// The structural key of a pure condition (see caseSplitLaw), variables named
+/// through `ren`; None outside the keyed fragment.
+let private conditionKey (ren: IRId -> IRId) (arrayKey: string -> IRId -> IRId) (c: TypedExpr) : string option =
+    let opText (op: BinOp) =
+        let case, _ = Microsoft.FSharp.Reflection.FSharpValue.GetUnionFields(op, typeof<BinOp>)
+        case.Name
+    let unText (op: UnaryOp) =
+        match op with
+        | OpMath n | OpCast n -> n
+        | _ ->
+            let case, _ = Microsoft.FSharp.Reflection.FSharpValue.GetUnionFields(op, typeof<UnaryOp>)
+            case.Name
+    let inv = System.Globalization.CultureInfo.InvariantCulture
+    let rec key (e: TypedExpr) : string option =
+        StackGuard.check "type checking" e.Span
+        let both (l: TypedExpr) (r: TypedExpr) = match key l, key r with Some a, Some b -> Some (a, b) | _ -> None
+        match e.Kind with
+        | TExprLit (LitInt v) -> Some ("i" + v.ToString(inv))
+        | TExprLit (LitFloat f) -> Some ("f" + f.ToString("R", inv))
+        | TExprLit (LitBool b) -> Some (if b then "true" else "false")
+        | TExprVar (_, id, _) -> Some $"v{ren id}"
+        | TExprBlock ([], Some x) | TExprCompute x | TExprPure x -> key x
+        | TExprBinOp (Elementwise, op, l, r) ->
+            both l r |> Option.map (fun (a, b) ->
+                match op with
+                // Commutative in IEEE arithmetic too: the operands are sorted.
+                | OpAdd | OpMul | OpEq | OpNeq ->
+                    let (p, q) = if System.String.CompareOrdinal(a, b) <= 0 then (a, b) else (b, a)
+                    $"({p} {opText op} {q})"
+                | OpGt -> $"({b} OpLt {a})"
+                | OpGe -> $"({b} OpLe {a})"
+                | _ -> $"({a} {opText op} {b})")
+        | TExprUnaryOp (op, x) -> key x |> Option.map (fun a -> $"{unText op}({a})")
+        | TExprExtents x -> key x |> Option.map (fun a -> $"extents({a})")
+        | TExprIndex ({ Kind = TExprVar (n, id, _) }, idxs, _) ->
+            let ks = idxs |> List.map key
+            if ks |> List.forall Option.isSome then
+                Some ($"v{ren (arrayKey n id)}(" + (ks |> List.map Option.get |> String.concat ", ") + ")")
+            else None
+        | _ -> None
+    StackGuard.abstainWhenTooDeep (fun () -> key c) (fun () -> None)
+
+/// The case split's engine: do `bodyL` (variables read as themselves) and
+/// `bodyR` (variables renamed by `mapR`) agree -- or, under `negate`, sum to
+/// zero -- in every case? caseSplitLaw compares a body with its swap; the
+/// associativity proof (proveFoldAssociative) f(f(a, b), c) with f(a, f(b, c)).
+/// `pairVars`: variables added to the ordering when one of them is in it;
+/// `canonP`: the identification `extents` reads (the swapped pair's shape).
+let private caseSplitCore (inlineFn: IRId -> (IRId list * TypedExpr) option) (arrayKey: string -> IRId -> IRId)
+                          (resolve: IRType -> IRType) (scalarParams: IRId list) (pairVars: IRId list) (mapR: IRId -> IRId)
+                          (canonP: IRId -> IRId) (negate: bool) (bodyL: TypedExpr) (bodyR: TypedExpr) : bool =
     let run () =
-        let body = flattenBindings body
+        let bodyL = flattenBindings bodyL
+        let bodyR = flattenBindings bodyR
+        let isFloatT (t: IRType) =
+            match stripUnits (resolve t) with
+            | IRTScalar (ETFloat32 | ETFloat64) | IRTIdxTagged (IRTScalar (ETFloat32 | ETFloat64), _) -> true
+            | _ -> false
+        let intWidthOf (t: IRType) =
+            match stripUnits (resolve t) with
+            | IRTScalar ETInt32 | IRTIdxTagged (IRTScalar ETInt32, _) -> 32
+            | IRTScalar ETInt64 | IRTIdxTagged (IRTScalar ETInt64, _) -> 64
+            | _ -> 0
+        let floatVars = System.Collections.Generic.HashSet<IRId>()
+        // TAILCALLS-OFF: recurses over one condition; StackGuard line.
+        let rec readsArray (e: TypedExpr) : bool =
+            StackGuard.check "type checking" e.Span
+            match e.Kind with
+            | TExprVar _ -> (match stripUnits (resolve e.Type) with ArrayElem _ -> true | _ -> false)
+            // A one-cell read of an array is a scalar.
+            | TExprIndex ({ Kind = TExprVar _ } as a, idxs, _) ->
+                (match stripUnits (resolve a.Type) with
+                 | ArrayElem at when at.IndexTypes |> List.sumBy (fun ix -> max 1 ix.Rank) = idxs.Length -> List.exists readsArray idxs
+                 | _ -> true)
+            | TExprApply _ | TExprLambda _ -> true
+            | _ ->
+                match claimChildren e with
+                | Some cs -> List.exists readsArray cs
+                | None -> true
         let cmpVars (c: TypedExpr) =
             match c.Kind with
-            | TExprBinOp (_, (OpLt | OpLe | OpGt | OpGe | OpEq | OpNeq), { Kind = TExprVar (_, a, _) }, { Kind = TExprVar (_, b, _) })
-                when a <> b && List.contains a scalarParams && List.contains b scalarParams -> Some (a, b)
+            | TExprBinOp (_, (OpLt | OpLe | OpGt | OpGe | OpEq | OpNeq), ({ Kind = TExprVar (_, a, _) } as va), ({ Kind = TExprVar (_, b, _) } as vb))
+                when a <> b && List.contains a scalarParams && List.contains b scalarParams ->
+                (if isFloatT va.Type then floatVars.Add a |> ignore)
+                (if isFloatT vb.Type then floatVars.Add b |> ignore)
+                Some (a, b)
             | _ -> None
-        // The conditions' variables (a condition of another form makes the
-        // oracle answer None at it, and the normal form abstains there).
+        // The conditions' variables (a condition of another form is a free
+        // condition, decided per case below).
         let vars = System.Collections.Generic.List<IRId>()
         let mutable anyIf = false
         // TAILCALLS-OFF: `collect` recurses over the body; StackGuard line,
         // and the whole split abstains when it trips.
+        let mutable condExpansions = 0
+        let rec condVars (c: TypedExpr) =
+            match c.Kind with
+            | TExprUnaryOp (OpNot, x) -> condVars x
+            | TExprBinOp (_, (OpAnd | OpOr), l, r) -> condVars l; condVars r
+            // A comparison whose operand is itself an `if` (a selection: `max(max(a,
+            // b), c)` inlined) compares one of the branches: collect each.
+            | TExprBinOp (m, ((OpLt | OpLe | OpGt | OpGe | OpEq | OpNeq) as op), ({ Kind = TExprIf (c', t, f) }), r) ->
+                condVars c'
+                condVars { c with Kind = TExprBinOp (m, op, t, r) }
+                condVars { c with Kind = TExprBinOp (m, op, f, r) }
+            | TExprBinOp (m, ((OpLt | OpLe | OpGt | OpGe | OpEq | OpNeq) as op), l, ({ Kind = TExprIf (c', t, f) })) ->
+                condVars c'
+                condVars { c with Kind = TExprBinOp (m, op, l, t) }
+                condVars { c with Kind = TExprBinOp (m, op, l, f) }
+            // ... or a call read in place (`max(max(a, b), c)` through a function).
+            | TExprBinOp (m, ((OpLt | OpLe | OpGt | OpGe | OpEq | OpNeq) as op), l, r)
+                when condExpansions < 64 && ((expandCallIn inlineFn l).IsSome || (expandCallIn inlineFn r).IsSome) ->
+                condExpansions <- condExpansions + 1
+                let ex (x: TypedExpr) = defaultArg (expandCallIn inlineFn x) x
+                condVars { c with Kind = TExprBinOp (m, op, ex l, ex r) }
+            | _ ->
+                match cmpVars c with
+                | Some (a, b) -> (if not (vars.Contains a) then vars.Add a); (if not (vars.Contains b) then vars.Add b)
+                | None -> ()
+        let mutable expansions = 0
         let rec collect (e: TypedExpr) =
             StackGuard.check "type checking" e.Span
             match e.Kind with
             | TExprIf (c, t, f) ->
                 anyIf <- true
-                (match cmpVars c with
-                 | Some (a, b) -> (if not (vars.Contains a) then vars.Add a); (if not (vars.Contains b) then vars.Add b)
-                 | None -> ())
+                condVars c
                 collect t
                 collect f
+            // A call through `inlineFn` is read in place (its conditions are
+            // the case split's too), within a budget.
+            | TExprApp ({ Kind = TExprVar _ }, args) when expansions < 64 && (expandCallIn inlineFn e).IsSome ->
+                expansions <- expansions + 1
+                List.iter collect args
+                collect (expandCallIn inlineFn e).Value
             | TExprBinOp (_, _, l, r) -> collect l; collect r
             | TExprUnaryOp (_, x) | TExprCompute x | TExprPure x | TExprExtents x | TExprArrayNegate x -> collect x
             | TExprBlock (_, Some x) -> collect x
@@ -1454,55 +2033,283 @@ let caseSplitLaw (inlineFn: IRId -> (IRId list * TypedExpr) option) (arrayKey: s
             | TExprLambda li -> collect li.Body
             | TExprApply info -> List.iter collect info.Arrays; collect info.Kernel
             | _ -> ()
-        collect body
+        collect bodyL
+        collect bodyR
         if not anyIf then false
         else
-            for v in [ pi; pj ] do
-                if vars.Contains pi || vars.Contains pj then
+            for v in pairVars do
+                if pairVars |> List.exists vars.Contains then
                     if not (vars.Contains v) && List.contains v scalarParams then vars.Add v
             let vs = List.ofSeq vars
             let n = vs.Length
-            if n = 0 || n > 4 then false
+            let swap = mapR
+            if n > 4 then false
+            elif vs |> List.exists (fun v -> not (List.contains (swap v) vs)) then false
             else
-                let swap (v: IRId) = if v = pi then pj elif v = pj then pi else v
-                if vs |> List.exists (fun v -> not (List.contains (swap v) vs)) then false
-                else
-                    // Every rank map onto 0..m-1 (a weak ordering).
-                    let rec maps (rest: IRId list) : Map<IRId, int> list =
-                        match rest with
-                        | [] -> [ Map.empty ]
-                        | v :: more -> maps more |> List.collect (fun m -> List.init n (fun r -> Map.add v r m))
-                    let weak =
-                        maps vs |> List.filter (fun m ->
-                            let used = m |> Map.toList |> List.map snd |> List.distinct
-                            used |> List.forall (fun r -> r < used.Length))
-                    let canonP (v: IRId) = if v = pj then pi else v
-                    weak |> List.forall (fun rank ->
-                        let repOf (v: IRId) =
-                            match Map.tryFind v rank with
-                            | Some r -> vs |> List.find (fun w -> rank[w] = r)
-                            | None -> v
-                        let oracle (m: IRId -> IRId) (c: TypedExpr) =
-                            match cmpVars c with
-                            | Some (a, b) ->
-                                (match Map.tryFind (m a) rank, Map.tryFind (m b) rank with
-                                 | Some x, Some y ->
-                                     (match c.Kind with
-                                      | TExprBinOp (_, OpLt, _, _) -> Some (x < y)
-                                      | TExprBinOp (_, OpLe, _, _) -> Some (x <= y)
-                                      | TExprBinOp (_, OpGt, _, _) -> Some (x > y)
-                                      | TExprBinOp (_, OpGe, _, _) -> Some (x >= y)
-                                      | TExprBinOp (_, OpEq, _, _) -> Some (x = y)
-                                      | _ -> Some (x <> y))
-                                 | _ -> None)
-                            | None -> None
-                        let lhs = polyNormalFormWith inlineFn arrayKey (oracle id) resolve canonP repOf body
-                        let rhs = polyNormalFormWith inlineFn arrayKey (oracle swap) resolve canonP (swap >> repOf) body
-                        match lhs, rhs with
-                        | Some a, Some b ->
-                            if negate then (Pn.add a b).IsEmpty else (Pn.add a (Pn.neg b)).IsEmpty
-                        | _ -> false)
+                // Every rank map onto 0..m-1 (a weak ordering); none to make
+                // when no condition compares two parameters.
+                let rec maps (rest: IRId list) : Map<IRId, int> list =
+                    match rest with
+                    | [] -> [ Map.empty ]
+                    | v :: more -> maps more |> List.collect (fun m -> List.init n (fun r -> Map.add v r m))
+                let weak =
+                    maps vs |> List.filter (fun m ->
+                        let used = m |> Map.toList |> List.map snd |> List.distinct
+                        used |> List.forall (fun r -> r < used.Length))
+                weak |> List.forall (fun rank ->
+                    let repOf (v: IRId) =
+                        match Map.tryFind v rank with
+                        | Some r -> vs |> List.find (fun w -> rank[w] = r)
+                        | None -> v
+                    // Two float parameters made one value: +0 and -0 are equal
+                    // and differ under a division, so free conditions and
+                    // divisions abstain in this ordering.
+                    let mergedFloat =
+                        vs |> List.exists (fun a ->
+                            floatVars.Contains a && vs |> List.exists (fun b -> b <> a && rank[a] = rank[b]))
+                    // Per case: the free conditions the normal forms asked for
+                    // and could not answer (the first is split next), and what
+                    // each key pins.
+                    let mutable missing : string option = None
+                    let pinOfKey = System.Collections.Generic.Dictionary<string, (IRId * Q) option>()
+                    let rec oracle (m: IRId -> IRId) (assign: Map<string, bool>) (pins: Map<IRId, Q>) (c: TypedExpr) : bool option =
+                        let ren = m >> repOf
+                        match c.Kind with
+                        | TExprLit (LitBool b) -> Some b
+                        | TExprBlock ([], Some x) -> oracle m assign pins x
+                        | TExprUnaryOp (OpNot, x) -> oracle m assign pins x |> Option.map not
+                        | TExprBinOp (_, OpAnd, l, r) ->
+                            (match oracle m assign pins l with
+                             | Some false -> Some false
+                             | Some true -> oracle m assign pins r
+                             | None -> None)
+                        | TExprBinOp (_, OpOr, l, r) ->
+                            (match oracle m assign pins l with
+                             | Some true -> Some true
+                             | Some false -> oracle m assign pins r
+                             | None -> None)
+                        // A comparison of a selection (`if p then x else y`) whose
+                        // own condition this case decides compares that branch.
+                        | TExprBinOp (bm, ((OpLt | OpLe | OpGt | OpGe | OpEq | OpNeq) as op), l, r)
+                            when (let sel (x: TypedExpr) = (match x.Kind with TExprIf _ -> true | _ -> false) || (expandCallIn inlineFn x).IsSome
+                                  sel l || sel r) ->
+                            let rec pick (depth: int) (x: TypedExpr) : TypedExpr option =
+                                match x.Kind with
+                                | TExprIf (c', t, f) ->
+                                    (match oracle m assign pins c' with
+                                     | Some true -> pick depth t
+                                     | Some false -> pick depth f
+                                     | None -> None)
+                                | _ ->
+                                    match (if depth < 16 then expandCallIn inlineFn x else None) with
+                                    | Some x' -> pick (depth + 1) x'
+                                    | None -> Some x
+                            let pick = pick 0
+                            (match pick l, pick r with
+                             | Some l', Some r' -> oracle m assign pins { c with Kind = TExprBinOp (bm, op, l', r') }
+                             | _ -> None)
+                        | _ ->
+                        match cmpVars c with
+                        | Some (a, b) ->
+                            (match Map.tryFind (m a) rank, Map.tryFind (m b) rank with
+                             | Some x, Some y ->
+                                 (match c.Kind with
+                                  | TExprBinOp (_, OpLt, _, _) -> Some (x < y)
+                                  | TExprBinOp (_, OpLe, _, _) -> Some (x <= y)
+                                  | TExprBinOp (_, OpGt, _, _) -> Some (x > y)
+                                  | TExprBinOp (_, OpGe, _, _) -> Some (x >= y)
+                                  | TExprBinOp (_, OpEq, _, _) -> Some (x = y)
+                                  | _ -> Some (x <> y))
+                             | _ -> None)
+                        | None ->
+                            // An integer comparison of two constants (after the
+                            // pins and the static extents) is decided: integer
+                            // normal forms are exact, and a constant within the
+                            // width is the value itself.
+                            let decided =
+                                match c.Kind with
+                                | TExprBinOp (_, ((OpLt | OpLe | OpGt | OpGe | OpEq | OpNeq) as op), l, r)
+                                    when intWidthOf l.Type > 0 && intWidthOf l.Type = intWidthOf r.Type ->
+                                    let w = intWidthOf l.Type
+                                    let constOf (x: TypedExpr) =
+                                        match polyNormalFormWith inlineFn arrayKey (oracle m assign pins) (fun v -> Map.tryFind v pins) resolve canonP ren x with
+                                        | Some p when p.IsEmpty -> Some System.Numerics.BigInteger.Zero
+                                        | Some p when p.Count = 1 && (p |> Seq.head).Key.IsEmpty && (p |> Seq.head).Value.Den.IsOne ->
+                                            Some (p |> Seq.head).Value.Num
+                                        | _ -> None
+                                    let inRange (v: System.Numerics.BigInteger) =
+                                        if w = 32 then v >= System.Numerics.BigInteger(System.Int32.MinValue) && v <= System.Numerics.BigInteger(System.Int32.MaxValue)
+                                        else v >= System.Numerics.BigInteger(System.Int64.MinValue) && v <= System.Numerics.BigInteger(System.Int64.MaxValue)
+                                    (match constOf l, constOf r with
+                                     | Some a, Some b when inRange a && inRange b ->
+                                         Some (match op with
+                                               | OpLt -> a < b
+                                               | OpLe -> a <= b
+                                               | OpGt -> a > b
+                                               | OpGe -> a >= b
+                                               | OpEq -> a = b
+                                               | _ -> a <> b)
+                                     | _ -> None)
+                                | _ -> None
+                            match decided with
+                            | Some b -> Some b
+                            | None when mergedFloat -> None
+                            // A free condition is ONE truth value: a condition
+                            // that reads an array (a kernel's cell parameter
+                            // replaced by its operand inside a map) varies cell
+                            // by cell, and is never one.
+                            | None when readsArray c -> None
+                            | None ->
+                                // An integer `l == r` / `l != r` is named by l - r
+                                // up to sign in the ring normal form: in wrapping
+                                // integers l = r exactly when l - r = 0, so
+                                // `x - y == 0` and `y - x == 0` are one condition.
+                                let intEq =
+                                    match c.Kind with
+                                    | TExprBinOp (_, ((OpEq | OpNeq) as op), l, r) when intWidthOf l.Type > 0 && intWidthOf l.Type = intWidthOf r.Type ->
+                                        let nfOf (x: TypedExpr) = polyNormalFormWith inlineFn arrayKey (fun _ -> None) (fun _ -> None) resolve canonP ren x
+                                        (match nfOf l, nfOf r with
+                                         | Some a, Some b ->
+                                             let (d, _) = Pn.canonicalSign (Pn.add a (Pn.neg b))
+                                             let isNeq = (op = OpNeq)
+                                             Some ($"eq{intWidthOf l.Type}[{Pn.render d}]", isNeq)
+                                         | _ -> None)
+                                    | _ -> None
+                                let keyed =
+                                    match intEq with
+                                    | Some (k, neg) -> Some (k, neg)
+                                    | None -> conditionKey ren arrayKey c |> Option.map (fun k -> (k, false))
+                                match keyed with
+                                | None -> None
+                                | Some (k, negated) ->
+                                    if not (pinOfKey.ContainsKey k) then
+                                        // `v == c` pins v when the equality is taken true
+                                        // (the key names the equality, under `!=` too
+                                        // when it is an integer one).
+                                        let pinOfLit (v: TypedExpr) (lit: TypedExpr) =
+                                            match v.Kind, lit.Kind with
+                                            | TExprVar (_, id, _), TExprLit (LitInt i) when intWidthOf v.Type > 0 -> Some (ren id, Rat.ofInt i)
+                                            | TExprVar (_, id, _), TExprLit (LitFloat f) when isFloatT v.Type && f <> 0.0 ->
+                                                Rat.ofFloat f |> Option.map (fun q -> (ren id, q))
+                                            | _ -> None
+                                        let pin =
+                                            match c.Kind with
+                                            | TExprBinOp (_, OpEq, l, r) -> pinOfLit l r |> Option.orElse (pinOfLit r l)
+                                            | TExprBinOp (_, OpNeq, l, r) when negated -> pinOfLit l r |> Option.orElse (pinOfLit r l)
+                                            | _ -> None
+                                        pinOfKey[k] <- pin
+                                    match Map.tryFind k assign with
+                                    | Some b -> Some (b <> negated)
+                                    | None ->
+                                        if missing.IsNone then missing <- Some k
+                                        None
+                    let rec cases (assign: Map<string, bool>) (depth: int) : bool =
+                        // The pins of this case; two pins of one variable to
+                        // different constants make it impossible (it holds vacuously).
+                        let pinList =
+                            assign |> Map.toList |> List.choose (fun (k, b) ->
+                                if b then (match pinOfKey.TryGetValue k with | true, Some p -> Some p | _ -> None) else None)
+                        let conflict =
+                            pinList |> List.exists (fun (v, q) -> pinList |> List.exists (fun (w, q') -> v = w && q <> q'))
+                        if conflict then true
+                        else
+                            let pins = Map.ofList pinList
+                            missing <- None
+                            let lhs = polyNormalFormWith inlineFn arrayKey (oracle id assign pins) (fun v -> Map.tryFind v pins) resolve canonP repOf bodyL
+                            let rhs = polyNormalFormWith inlineFn arrayKey (oracle swap assign pins) (fun v -> Map.tryFind v pins) resolve canonP (swap >> repOf) bodyR
+                            match lhs, rhs, missing with
+                            | Some a, Some b, _ ->
+                                let hasDivision (p: Poly) = p |> Seq.exists (fun (KeyValue (ms, _)) -> ms |> List.exists (fun k -> k.Contains "inv["))
+                                if mergedFloat && (hasDivision a || hasDivision b) then false
+                                elif negate then (Pn.add a b).IsEmpty
+                                else (Pn.add a (Pn.neg b)).IsEmpty
+                            | _, _, Some k when depth < caseSplitFreeCap ->
+                                cases (Map.add k true assign) (depth + 1) && cases (Map.add k false assign) (depth + 1)
+                            | _ -> false
+                    cases Map.empty 0)
     StackGuard.abstainWhenTooDeep run (fun () -> false)
+
+let caseSplitLaw (inlineFn: IRId -> (IRId list * TypedExpr) option) (arrayKey: string -> IRId -> IRId)
+                 (resolve: IRType -> IRType) (scalarParams: IRId list) (pi: IRId) (pj: IRId) (negate: bool) (body: TypedExpr) : bool =
+    let swap (v: IRId) = if v = pi then pj elif v = pj then pi else v
+    let canonP (v: IRId) = if v = pj then pi else v
+    caseSplitCore inlineFn arrayKey resolve scalarParams [ pi; pj ] swap canonP negate body body
+
+/// ASSOCIATIVITY OF A FOLD KERNEL (ledger G444): the licence to reassociate a
+/// fold needs f(f(a, b), c) = f(a, f(b, c)) besides commutativity. Judged
+/// over the integers / reals, as the licensed-fold policy reads `+` and `*`
+/// (rounding is not a counterexample): PROVED when the two are equal as
+/// polynomials (the ring normal form, calls inlined through `inlineFn`), or
+/// equal by cases on the order of a, b and c and the other conditions (the
+/// case split: a maximum or a minimum by one comparison). Anything else is not
+/// proved, and the fold keeps its ascending serial chain.
+let proveFoldAssociative (inlineFn: IRId -> (IRId list * TypedExpr) option) (resolve: IRType -> IRType)
+                         (p0: TypedParam) (p1: TypedParam) (body: TypedExpr) : FoldAssociativity =
+    let run () =
+      // A kernel that writes is never a reorder licence (its applications are
+      // ordered side effects): nothing to prove.
+      if exprMayWrite body then FoldAssocNotProved "associativity not judged: the kernel writes" else
+        let body = claimForm body
+        // The kernel is a function `fk` the normal form inlines at each use
+        // (substituting arguments BEFORE an inner use is expanded, so a binder
+        // of the body is never captured by a copy of itself).
+        let fkId = System.Int32.MinValue + 8200
+        let cId = System.Int32.MinValue + 8192
+        let at (k: TypedExprKind) (t: IRType) : TypedExpr = { Kind = k; Type = t; Span = body.Span }
+        // fk's own parameters are fresh ids, so an argument that reads a or b
+        // is never renamed by the substitution of the other parameter.
+        let (q0, q1) = (System.Int32.MinValue + 8210, System.Int32.MinValue + 8211)
+        let fkBody =
+            substVar p0.VarId (at (TExprVar (p0.Name, q0, None)) p0.Type) body
+            |> Option.bind (substVar p1.VarId (at (TExprVar (p1.Name, q1, None)) p1.Type))
+        let inl (id: IRId) =
+            if id = fkId then fkBody |> Option.map (fun fb -> ([ q0; q1 ], fb)) else inlineFn id
+        let fk = at (TExprVar ("__fold_kernel", fkId, None)) body.Type
+        let app (args: TypedExpr list) = at (TExprApp (fk, args)) body.Type
+        let a = at (TExprVar (p0.Name, p0.VarId, None)) p0.Type
+        let b = at (TExprVar (p1.Name, p1.VarId, None)) p1.Type
+        let c = at (TExprVar ("c", cId, None)) p1.Type
+        let lhs = app [ app [ a; b ]; c ]
+        let rhs = app [ a; app [ b; c ] ]
+        let nf (x: TypedExpr) = polyNormalFormWith inl (fun _ v -> v) (fun _ -> None) (fun _ -> None) resolve id id x
+        let rec peelT (x: TypedExpr) =
+            match x.Kind with
+            | TExprBlock ([], Some y) | TExprCompute y | TExprPure y -> peelT y
+            | _ -> x
+        // A TUPLE-valued kernel (an accumulator of several statistics) is
+        // associative exactly when every member of the composed kernel is
+        // (G449): member k of f(f(a, b), c) against member k of f(a, f(b, c)).
+        let members =
+            match (peelT body).Kind with
+            | TExprTuple es when not es.IsEmpty -> Some es
+            | _ -> None
+        let equalPolys (l: TypedExpr) (r: TypedExpr) =
+            match nf l, nf r with
+            | Some a, Some b -> (Pn.add a (Pn.neg b)).IsEmpty
+            | _ -> false
+        match members with
+        | Some es ->
+            let idx (x: TypedExpr) (k: int) (t: IRType) =
+                at (TExprTupleIndex (x, at (TExprLit (LitInt (int64 k))) (IRTScalar ETInt64))) t
+            if es |> List.mapi (fun k m -> equalPolys (idx lhs k m.Type) (idx rhs k m.Type)) |> List.forall id then
+                FoldAssocProved "every member of f(f(a, b), c) equals that of f(a, f(b, c)) as polynomials (the ring normal form; floats up to rounding)"
+            else FoldAssocNotProved "associativity not proved: a member of f(f(a, b), c) and of f(a, f(b, c)) are not equal as polynomials"
+        | None ->
+        match nf lhs, nf rhs with
+        | Some l, Some r when (Pn.add l (Pn.neg r)).IsEmpty ->
+            FoldAssocProved "f(f(a, b), c) and f(a, f(b, c)) are equal as polynomials (the ring normal form; floats up to rounding)"
+        | _ ->
+            // A scalar parameter (a generic one too: an array never reaches an
+            // `if` condition) takes part in the orderings of the case split.
+            let ordered (t: IRType) =
+                match stripUnits (resolve t) with
+                | ArrayElem _ | IRTTuple _ -> false
+                | _ -> true
+            let scalars = if ordered p0.Type && ordered p1.Type then [ p0.VarId; p1.VarId; cId ] else []
+            if not scalars.IsEmpty && caseSplitCore inl (fun _ v -> v) resolve scalars [] id id false lhs rhs then
+                FoldAssocProved "f(f(a, b), c) and f(a, f(b, c)) are equal by cases on the order of a, b and c (a selection by comparison: a maximum or a minimum)"
+            else FoldAssocNotProved "associativity not proved: f(f(a, b), c) and f(a, f(b, c)) are not equal as polynomials or by cases"
+    StackGuard.abstainWhenTooDeep run (fun () -> FoldAssocNotProved "associativity not proved: a kernel body too deep to compose")
 
 /// Deduce the swap parity of each ADJACENT parameter pair of a fixed-arity
 /// kernel: n params yield n-1 entries (empty for arity < 2), matching the
@@ -1625,13 +2432,28 @@ let transposedKernelLaw (inlineFn: IRId -> (IRId list * TypedExpr) option) (reso
 /// Every deductive prover on one CLAIMED pair (adjacent or not), in order:
 /// the parity tables, the ring normal form (array identities by
 /// `arrayKey`), the transposed law from the kernel, the case split.
-let provePair (inlineFn: IRId -> (IRId list * TypedExpr) option) (arrayKey: string -> IRId -> IRId)
+let rec provePair (inlineFn: IRId -> (IRId list * TypedExpr) option) (arrayKey: string -> IRId -> IRId)
               (resolve: IRType -> IRType)
               (resolver: IRId -> SignParity list option) (rankOf: IRId -> int option) (scalarParams: IRId list)
               (pi: IRId) (pj: IRId) (negate: bool) (body: TypedExpr) : ProofKind option =
     let wanted = if negate then PNeg else PInv
     // A claim is proved on its claim form (a guarded `match` read as `if`).
     let body = claimForm body
+    let rec peelT (x: TypedExpr) =
+        match x.Kind with
+        | TExprBlock ([], Some y) | TExprCompute y | TExprPure y -> peelT y
+        | _ -> x
+    match (peelT body).Kind with
+    // A TUPLE value obeys the law exactly when every member does (G449).
+    | TExprTuple es when not es.IsEmpty ->
+        let ks = es |> List.map (provePair inlineFn arrayKey resolve resolver rankOf scalarParams pi pj negate)
+        if ks |> List.forall Option.isSome then
+            let ks = ks |> List.map Option.get
+            Some (if ks |> List.forall ((=) ProofMirror) then ProofMirror
+                  elif ks |> List.exists ((=) ProofCases) then ProofCases
+                  else ProofRing)
+        else None
+    | _ ->
     if tablesPairLaw resolver pi pj body = wanted then Some ProofMirror
     elif ringPairLawsWith inlineFn arrayKey resolve [ (pi, pj) ] body = [ Some wanted ] then Some ProofRing
     else
@@ -1717,6 +2539,8 @@ type WitnessVal =
     /// A sampled array, or a value computed from one: its cells along the
     /// leading axis, each a scalar or a lower-rank WArr.
     | WArr of WitnessVal list
+    /// A tuple of values (a fold kernel's accumulator of several statistics, G449).
+    | WTup of WitnessVal list
 
 /// A 2.4 panic raised while evaluating a witness sample (the message names it).
 exception private WitnessPanic of string
@@ -1805,6 +2629,7 @@ let rec private renderWitnessVal (v: WitnessVal) : string =
     | WFloat f -> f.ToString("G6", inv)
     | WBool b -> if b then "true" else "false"
     | WArr cs -> "[" + (cs |> List.map renderWitnessVal |> String.concat ", ") + "]"
+    | WTup cs -> "(" + (cs |> List.map renderWitnessVal |> String.concat ", ") + ")"
 
 /// The scalar kind a node's type pins, if it is concrete.
 [<TailCall>]
@@ -1843,6 +2668,8 @@ type SampleShape =
     /// the group's law: equal under every permutation of the group's
     /// subscripts, or signed by the permutation with a zero where two repeat.
     | SampleArray of rank: int * elemInt: bool option * axes: int option list * sym: (int * int * int) list
+    /// A tuple of scalars, each member's kind (Some true: an integer).
+    | SampleTuple of members: bool option list
     | SampleUnsupported of what: string
 
 /// ROWS AND REDUCTIONS (lane s, deep review 2 row L12). A parameter of rank
@@ -1864,6 +2691,11 @@ type SampleShape =
 /// kernels stay exact Int64 throughout. Anything the evaluator does not
 /// model exactly answers "no evaluation" -- the claim is UNEVALUATED, never
 /// refuted by an approximation.
+/// A match scrutinee the evaluator holds: a scalar, or a tuple written in place.
+type private MatchVal =
+    | MScalar of WitnessVal
+    | MTuple of MatchVal list
+
 let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                              (arrayKey: string -> IRId -> IRId)
                              (shapeOf: IRId -> SampleShape)
@@ -1871,7 +2703,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                              (pi: IRId) (pj: IRId) (others: IRId list) (negate: bool)
                              (skipSwap: bool) (isInt: bool) (body: TypedExpr)
                              : SwapLawOutcome =
-    let body = flattenBindings body
+    let body = flattenPure body
     // Every kind below is read off the RESOLVED type: an open variable at the
     // lambda seam may be an Int32 the arithmetic must wrap at 32 bits.
     let witnessKindOf (t: IRType) = witnessKindOf (resolve t)
@@ -2108,13 +2940,13 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
         | WInt i -> float i
         | WFloat f -> f
         | WBool b -> if b then 1.0 else 0.0
-        | WArr _ -> nan
+        | WArr _ | WTup _ -> nan
     let truthy (v: WitnessVal) =
         match v with
         | WBool b -> b
         | WInt i -> i <> 0L
         | WFloat f -> f <> 0.0
-        | WArr _ -> false
+        | WArr _ | WTup _ -> false
     // Integer `^`: exact modulo 2^64 (Numerics.intPow64At).
     let intPow (b: int64) (e: int64) =
         if e < 0L then panic "integer power with a negative exponent"
@@ -2267,6 +3099,8 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
              | Some ETInt32, WInt i -> Some (WInt (int64 (int32 i)))
              | Some ETInt64, WInt _ -> Some a
              | Some (ETFloat32 | ETFloat64), _ -> Some (WFloat (asFloat a))
+             // A type-variable cast (`T(n)`): a conversion to a floating instance's element, here a real one.
+             | None, _ -> Some (WFloat (asFloat a))
              | _ -> blocked (describeConstruct e))
         | _ -> blocked (describeConstruct e)
     // Read a sampled array at integer coordinates (a partial read yields the
@@ -2307,6 +3141,21 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
         compactGroups t |> List.exists (fun (s, c) -> d > s && d < s + c)
     // A `let` of a lambda inside the body: applied where the body calls it.
     let localLambdas = System.Collections.Generic.Dictionary<IRId, TypedLambdaInfo>()
+    // READ AFTER WRITE: what the body has written in this evaluation (a
+    // name's last write), emptied before each one, so both orders of a
+    // claim start from the same state -- a captured `let mut` from its one
+    // sampled value. A binding (a `let`, a parameter, a pattern binder)
+    // starts its name afresh.
+    let store = System.Collections.Generic.Dictionary<IRId, WitnessVal>()
+    let bindFresh (m: Map<IRId, WitnessVal>) (id: IRId) (v: WitnessVal) =
+        store.Remove id |> ignore
+        Map.add id v m
+    // The value of a statement-only block or an assignment (never read: such
+    // a value has no claim of its own).
+    let unitVal = WBool false
+    let blockedU (what: string) : unit option = blocked what |> Option.map ignore
+    // The arrays the body makes and writes cell by cell (scratchArraysOf).
+    let scratch = scratchArraysOf body
     // TAILCALLS-OFF: `ev` recurses over the body, every inlined callee body
     // and every kernel it applies; StackGuard line at its head, and
     // `checkSwapLaw` answers UNEVALUATED when the guard trips.
@@ -2321,6 +3170,8 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
         | TExprLit (LitInt v) -> Some (WInt v)
         | TExprLit (LitFloat v) -> Some (WFloat v)
         | TExprLit (LitBool b) -> Some (WBool b)
+        // A name the body has written reads what was last written to it.
+        | TExprVar (_, id, _) when store.ContainsKey id -> Some store[id]
         | TExprVar (_, id, _) when locals.ContainsKey id -> Some locals[id]
         | TExprVar (_, id, _) when id = pi -> Some (pairVal curX e)
         | TExprVar (_, id, _) when id = pj -> Some (pairVal curY e)
@@ -2338,6 +3189,14 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                           fixedArrays[key] <- v
                           Some v)
              | SampleUnsupported what -> blocked what
+             // A tuple held fixed: each member an other-parameter value.
+             | SampleTuple ks ->
+                 (match fixedSeen.TryGetValue id with
+                  | true, v -> Some v
+                  | _ ->
+                      let v = WTup (ks |> List.mapi (fun m k -> otherVal (fixedIdx[id] + 3 * m) (defaultArg k isInt)))
+                      fixedSeen[id] <- v
+                      Some v)
              | SampleScalar ->
                  match fixedSeen.TryGetValue id with
                  | true, v -> Some v
@@ -2368,35 +3227,38 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
             go rest
         | TExprLet (_, vid, value, rest) ->
             (match go value with
-             | Some v -> ev (Map.add vid v locals) rest
+             | Some v -> ev (bindFresh locals vid v) rest
              | None -> None)
-        | TExprBlock (stmts, Some f) when stmts |> List.forall (function
-                                            | TStmtLet b -> b.Destructure = DSPositional && List.isEmpty b.SubBindings && List.isEmpty b.PostChecks
-                                            | _ -> false) ->
-            let rec bindAll (ls: Map<IRId, WitnessVal>) (ss: TypedStmt list) =
-                match ss with
-                | [] -> ev ls f
-                | TStmtLet ({ Value = { Kind = TExprLambda li } } as b) :: rest ->
-                    localLambdas[b.VarId] <- li
-                    bindAll ls rest
-                | TStmtLet b :: rest ->
-                    (match ev ls (flattenBindings b.Value) with
-                     | Some v -> bindAll (Map.add b.VarId v ls) rest
-                     | None -> None)
-                | _ :: _ -> blocked "a block with statements"
-            bindAll locals stmts
-        // A write the value may read is an ordered side effect the claim
-        // cannot be judged across. (A write the value does NOT read was set
-        // aside before the body came here: TypeCheckSupport.claimValueApartFromWrites.)
-        | TExprBlock (stmts, _) when stmts |> List.exists (function TStmtAssign _ | TStmtForIn _ | TStmtExpr { Kind = TExprAssign _ } -> true | _ -> false) ->
-            blocked "a write the value may read"
-        | TExprAssign _ -> blocked "a write the value may read"
+        // READ AFTER WRITE (deep review 2, decision 2): a block's statements
+        // run in order -- a `let` binds, an assignment writes the store, an
+        // expression statement runs for its effect -- and a later read sees
+        // the last write (a write the value does NOT read was set aside
+        // before the body came here: TypeCheckSupport.claimValueApartFromWrites).
+        | TExprBlock (stmts, final) when not (List.isEmpty stmts) -> evBlock locals stmts final
+        | TExprBlock ([], None) -> Some unitVal
+        | TExprAssign (lhs, rhs) -> evAssign locals lhs rhs |> Option.map (fun () -> unitVal)
+        // A rank-1 (or nested) array literal: its cells (a scratch array the
+        // body may then write).
+        | TExprArrayLit (es, _) when not es.IsEmpty
+                                     && (match stripUnits (resolve e.Type) with
+                                         | ArrayElem at -> at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
+                                         | _ -> false) ->
+            goAll es |> Option.map WArr
+        // `&&` / `||` on scalars evaluate their right operand only when the
+        // left does not decide (it may panic or write).
+        | TExprBinOp (Elementwise, ((OpAnd | OpOr) as op), l, r) ->
+            (match go l with
+             | None -> None
+             | Some (WArr _ as a) -> go r |> Option.bind (lift2 (scalarBinOp kind op e) a)
+             | Some a when op = OpAnd && not (truthy a) -> Some (WBool false)
+             | Some a when op = OpOr && truthy a -> Some (WBool true)
+             | Some a -> go r |> Option.bind (lift2 (scalarBinOp kind op e) a))
         // A lambda applied in place.
         | TExprApp ({ Kind = TExprLambda li }, args) when li.Params.Length = args.Length ->
             (match goAll args with
              | Some vs ->
-                 let ls = List.fold2 (fun (m: Map<IRId, WitnessVal>) (p: TypedParam) v -> Map.add p.VarId v m) locals li.Params vs
-                 ev ls (flattenBindings li.Body)
+                 let ls = List.fold2 (fun (m: Map<IRId, WitnessVal>) (p: TypedParam) v -> bindFresh m p.VarId v) locals li.Params vs
+                 ev ls (flattenPure li.Body)
              | None -> None)
         // A call of a lambda the body bound with `let`.
         | TExprApp ({ Kind = TExprVar (_, lid, _) }, args) when localLambdas.ContainsKey lid ->
@@ -2405,19 +3267,30 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
             else
                 (match goAll args with
                  | Some vs ->
-                     let ls = List.fold2 (fun (m: Map<IRId, WitnessVal>) (p: TypedParam) v -> Map.add p.VarId v m) locals li.Params vs
-                     ev ls (flattenBindings li.Body)
+                     let ls = List.fold2 (fun (m: Map<IRId, WitnessVal>) (p: TypedParam) v -> bindFresh m p.VarId v) locals li.Params vs
+                     ev ls (flattenPure li.Body)
                  | None -> None)
         | TExprApply info -> evApply locals e info
         // A `match` on a scalar: literal, wildcard and binder patterns (a
         // pattern guard or an arm guard evaluated with the binder bound), the
         // first arm that matches, in order. No arm matching is not evaluated.
         | TExprMatch (scrut, cases) ->
-            (match go scrut with
+            // The scrutinee: a scalar, or a tuple written in place (each
+            // member evaluated, in order).
+            let rec scrutOf (s: TypedExpr) : MatchVal option =
+                match s.Kind with
+                | TExprTuple es ->
+                    let rs = es |> List.map scrutOf
+                    if rs |> List.forall Option.isSome then Some (MTuple (rs |> List.map Option.get)) else None
+                | _ ->
+                    match go s with
+                    | None -> None
+                    | Some (WArr _) -> blocked "a match on an array" |> Option.map MScalar
+                    | Some v -> Some (MScalar v)
+            (match scrutOf scrut with
              | None -> None
-             | Some (WArr _) -> blocked "a match on an array"
-             | Some sv ->
-                 let litMatches (lit: Literal) =
+             | Some mv ->
+                 let litMatches (lit: Literal) (sv: WitnessVal) =
                      match lit, sv with
                      | LitInt n, WInt v -> Some (n = v)
                      | LitInt n, WFloat v -> Some (float n = v)
@@ -2425,17 +3298,22 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                      | LitFloat f, WInt v -> Some (f = float v)
                      | LitBool b, WBool v -> Some (b = v)
                      | _ -> None
-                 let rec bindPat (pat: TypedPattern) (ls: Map<IRId, WitnessVal>) : Result<Map<IRId, WitnessVal> option, unit> =
-                     match pat.Kind with
-                     | TPatWild -> Ok (Some ls)
-                     | TPatVar (_, id) -> Ok (Some (Map.add id sv ls))
-                     | TPatLit lit ->
-                         (match litMatches lit with
+                 let rec bindPat (pat: TypedPattern) (v: MatchVal) (ls: Map<IRId, WitnessVal>) : Result<Map<IRId, WitnessVal> option, unit> =
+                     match pat.Kind, v with
+                     | TPatWild, _ -> Ok (Some ls)
+                     | TPatVar (_, id), MScalar sv -> Ok (Some (bindFresh ls id sv))
+                     | TPatLit lit, MScalar sv ->
+                         (match litMatches lit sv with
                           | Some true -> Ok (Some ls)
                           | Some false -> Ok None
                           | None -> Error ())
-                     | TPatGuarded (inner, g) ->
-                         (match bindPat inner ls with
+                     | TPatTuple ps, MTuple vs when ps.Length = vs.Length ->
+                         List.zip ps vs |> List.fold (fun acc (p, x) ->
+                             match acc with
+                             | Ok (Some m) -> bindPat p x m
+                             | other -> other) (Ok (Some ls))
+                     | TPatGuarded (inner, g), _ ->
+                         (match bindPat inner v ls with
                           | Ok (Some ls') ->
                               (match ev ls' g with
                                | Some gv -> if truthy gv then Ok (Some ls') else Ok None
@@ -2446,7 +3324,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                      match cs with
                      | [] -> blocked "a match no arm of which matches the sample"
                      | c :: rest ->
-                         match bindPat c.Pattern locals with
+                         match bindPat c.Pattern mv locals with
                          | Error () -> blocked "a match pattern the evaluator does not run"
                          | Ok None -> tryArms rest
                          | Ok (Some ls) ->
@@ -2466,6 +3344,29 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
         // `|> compute` on a scalar is the identity (the parser binds a
         // trailing `|> compute` into the last branch of a kernel's `if`).
         | TExprCompute inner | TExprPure inner -> go inner
+        // A tuple and a member of one (G449).
+        | TExprTuple es when not es.IsEmpty -> goAll es |> Option.map WTup
+        | TExprTupleIndex (tup, { Kind = TExprLit (LitInt k) }) ->
+            (match go tup with
+             | Some (WTup vs) when k >= 0L && k < int64 vs.Length -> Some vs[int k]
+             | Some _ -> blocked "a member of a value that is not a tuple the evaluator holds"
+             | None -> None)
+        // fma(a, b, c): one rounding for floats (FusedMultiplyAdd), the
+        // wrapping a * b + c for integers.
+        | TExprFma (a, b, c) ->
+            (match go a, go b, go c with
+             | Some x, Some y, Some z ->
+                 let scalarFma (p: WitnessVal) (q: WitnessVal) (r: WitnessVal) : WitnessVal option =
+                     match p, q, r with
+                     | WInt i, WInt j, WInt k ->
+                         scalarBinOp kind OpMul e (WInt i) (WInt j) |> Option.bind (fun m -> scalarBinOp kind OpAdd e m (WInt k))
+                     | (WInt _ | WFloat _), (WInt _ | WFloat _), (WInt _ | WFloat _) ->
+                         Some (WFloat (System.Math.FusedMultiplyAdd (asFloat p, asFloat q, asFloat r)))
+                     | _ -> blocked "fma of a value that is not a number"
+                 (match x, y, z with
+                  | (WInt _ | WFloat _), (WInt _ | WFloat _), (WInt _ | WFloat _) -> scalarFma x y z
+                  | _ -> blocked "fma over arrays")
+             | _ -> None)
         | TExprBinOp (Elementwise, op, l, r) ->
             (match go l, go r with
              | Some a, Some b -> lift2 (scalarBinOp kind op e) a b
@@ -2532,7 +3433,10 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
         // rewritable world answers None, as an unevaluable kernel does.
         | TExprApp ({ Kind = TExprVar (fname, fid, _) }, args) when inlineDepth < 16 ->
             inlineBudget <- inlineBudget + 1
-            if inlineBudget > 256 then blocked "a call chain past the inlining budget" else
+            if inlineBudget > 256 then blocked "a call chain past the inlining budget"
+            // The callee's parameters are replaced by the argument expressions:
+            // an argument that writes would run once per use.
+            elif args |> List.exists exprMayWrite then blocked $"a call to `{fname}` with an argument that writes" else
             (match inlineFn fid with
              | Some (ps, fbody) when ps.Length = args.Length ->
                  let substituted =
@@ -2560,8 +3464,77 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
     /// Does this expression evaluate to a sampled array (so a read of it is
     /// a positional read the evaluator answers)? A parameter or lambda
     /// parameter sampled as an array, or a non-variable array expression.
+    /// A block's statements in order (READ AFTER WRITE), then its value.
+    and evBlock (locals: Map<IRId, WitnessVal>) (stmts: TypedStmt list) (final: TypedExpr option) : WitnessVal option =
+        let rec step (ls: Map<IRId, WitnessVal>) (ss: TypedStmt list) =
+            match ss with
+            | [] ->
+                (match final with
+                 | Some f -> ev ls f
+                 | None -> Some unitVal)
+            | TStmtLet b :: rest when b.Destructure = DSPositional && List.isEmpty b.SubBindings && List.isEmpty b.PostChecks ->
+                (match b.Value.Kind with
+                 | TExprLambda li ->
+                     localLambdas[b.VarId] <- li
+                     store.Remove b.VarId |> ignore
+                     step ls rest
+                 | _ ->
+                     match ev ls (flattenPure b.Value) with
+                     | Some v -> step (bindFresh ls b.VarId v) rest
+                     | None -> None)
+            | (TStmtAssign (lhs, rhs) | TStmtExpr { Kind = TExprAssign (lhs, rhs) }) :: rest ->
+                (match evAssign ls lhs rhs with
+                 | Some () -> step ls rest
+                 | None -> None)
+            | TStmtExpr x :: rest ->
+                (match ev ls x with
+                 | Some _ -> step ls rest
+                 | None -> None)
+            | _ :: _ -> blocked "a statement the evaluator does not run (a destructuring or mutual `let`)"
+        step locals stmts
+    /// One write: a whole name (a local, a captured `let mut`) takes the
+    /// value; a cell of a scratch array (scratchArraysOf) is replaced. A
+    /// write into any other array -- a captured one, a parameter, a view --
+    /// could reach storage another name reads, and is not evaluated.
+    and evAssign (locals: Map<IRId, WitnessVal>) (lhs: TypedExpr) (rhs: TypedExpr) : unit option =
+        match lhs.Kind with
+        | TExprVar (_, id, _) ->
+            (match ev locals rhs with
+             | Some v ->
+                 store[id] <- v
+                 Some ()
+             | None -> None)
+        | TExprIndex ({ Kind = TExprVar (name, id, _) }, [ ix ], _) | TExprApp ({ Kind = TExprVar (name, id, _) }, [ ix ]) ->
+            if not (scratch.Contains id) then blockedU $"a write into `{name}`, an array the body does not make"
+            else
+                // The subscript and the value first (either may write the
+                // array), then the array as it is at the write.
+                match ev locals ix with
+                | None -> None
+                | Some (WInt k) ->
+                    (match ev locals rhs with
+                     | None -> None
+                     | Some v ->
+                         let current =
+                             match store.TryGetValue id with
+                             | true, w -> Some w
+                             | _ -> Map.tryFind id locals
+                         match current with
+                         | Some (WArr cs) when k >= 0L && k < int64 cs.Length ->
+                             store[id] <- WArr (cs |> List.mapi (fun i c -> if int64 i = k then v else c))
+                             Some ()
+                         | Some (WArr _) -> blockedU "a write outside the scratch array's extent"
+                         | _ -> blockedU "a write into a scratch array the evaluator does not hold")
+                | Some _ -> blockedU "a write into a scratch array at a non-integer coordinate"
+        | TExprIndex ({ Kind = TExprVar (name, _, _) }, _, _) | TExprApp ({ Kind = TExprVar (name, _, _) }, _) ->
+            blockedU $"a write into `{name}`, an array the body does not make"
+        | _ -> blockedU "a write through a field, a view or a tuple member"
     and isSampled (locals: Map<IRId, WitnessVal>) (arrE: TypedExpr) : bool =
         match arrE.Kind with
+        | TExprVar (_, id, _) when store.ContainsKey id ->
+            (match store[id] with
+             | WArr _ -> true
+             | _ -> false)
         | TExprVar (_, id, _) ->
             (match Map.tryFind id locals with
              | Some (WArr _) -> true
@@ -2593,7 +3566,9 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
             ev (List.fold2 (fun (m: Map<IRId, WitnessVal>) p v -> Map.add p v m) locals ps vs) body
         let kernel : (WitnessVal list -> WitnessVal option) option =
             match info.Kernel.Kind with
-            | TExprLambda li when li.Params.Length = n ->
+            // A kernel that writes runs once per cell in an order the
+            // evaluator does not model: not evaluated.
+            | TExprLambda li when li.Params.Length = n && not (exprMayWrite li.Body) ->
                 let b = flattenBindings li.Body
                 Some (bindRun (li.Params |> List.map (_.VarId)) b)
             | TExprSection op when n = 2 ->
@@ -2657,7 +3632,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
         let step : (WitnessVal -> WitnessVal -> WitnessVal option) option =
             match kernel.Kind with
             | TExprSection op -> Some (fun a b -> lift2 (scalarBinOp kind op kernel) a b)
-            | TExprLambda info when info.Params.Length = 2 ->
+            | TExprLambda info when info.Params.Length = 2 && not (exprMayWrite info.Body) ->
                 let p0 = info.Params[0].VarId
                 let p1 = info.Params[1].VarId
                 let kbody = flattenBindings info.Body
@@ -2696,6 +3671,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
     /// One evaluation: Ok value, Error panic message, or None (no evaluation).
     let run (a: Choice<float, WitnessVal>) (b: Choice<float, WitnessVal>) : Result<WitnessVal, string> option =
         inlineBudget <- 0
+        store.Clear()
         curX <- a
         curY <- b
         try ev Map.empty body |> Option.map Ok
@@ -2703,7 +3679,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
     let rec finite (v: WitnessVal) =
         match v with
         | WFloat f -> System.Double.IsFinite f
-        | WArr cs -> cs |> List.forall finite
+        | WArr cs | WTup cs -> cs |> List.forall finite
         | _ -> true
     // The wrapping negation the law is stated in, at the RESULT's width: in
     // Int32, the negation of Int32.MinValue is itself.
@@ -2713,6 +3689,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
         | WInt i -> WInt (if resultIs32 then int64 (0 - int32 i) else 0L - i)
         | WFloat f -> WFloat (-f)
         | WArr cs -> WArr (cs |> List.map negV)
+        | WTup cs -> WTup (cs |> List.map negV)
         | b -> b
     // The tolerance: integers and booleans exactly; floats within 1e-9
     // relative (absolute below magnitude 1) -- every sample is a small
@@ -2723,8 +3700,8 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
         match expected, v with
         | WInt p, WInt q -> p = q
         | WBool p, WBool q -> p = q
-        | WArr xs, WArr ys -> xs.Length = ys.Length && List.forall2 lawHolds xs ys
-        | WArr _, _ | _, WArr _ -> false
+        | WArr xs, WArr ys | WTup xs, WTup ys -> xs.Length = ys.Length && List.forall2 lawHolds xs ys
+        | WArr _, _ | _, WArr _ | WTup _, _ | _, WTup _ -> false
         | _ ->
             let p = asFloat expected
             let q = asFloat v
@@ -2751,7 +3728,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                     (match shapeOf id with
                      | SampleArray (r, _, _, _) -> Some r
                      | SampleScalar -> Some 0
-                     | SampleUnsupported _ -> None)
+                     | SampleTuple _ | SampleUnsupported _ -> None)
                 | _ -> None
             let posOf (id: IRId) =
                 info.Arrays |> List.tryFindIndex (fun op -> match op.Kind with TExprVar (_, v, _) -> v = id | _ -> false)
@@ -2826,10 +3803,48 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
     let shapeY = shapeOf pj
     // A second scale (above 10 and below -10) reaches bodies whose domain is
     // shifted (`sqrt(a - 10.0)`).
+    // LITERAL-DIRECTED SAMPLES: a body that tests its inputs against
+    // constants (`match x + y with | 1 -> x`, `if a == 3`) differs from its
+    // swap only near those constants, which the fixed pools rarely reach.
+    // Every pair of distinct values from the body's literals, their
+    // neighbours and -1, 0, 1 (at most 12 values) is sampled too, and each
+    // such value on the diagonal.
+    let directed : float list =
+        let found = System.Collections.Generic.List<float>()
+        // Up to 2^53, where every integer is exact (a literal near the end of
+        // the Int32 range is where a body that tests it differs).
+        let add (v: float) = if System.Double.IsFinite v && abs v <= 9007199254740992.0 && not (found.Contains v) then found.Add v
+        let rec pat (p: TypedPattern) =
+            match p.Kind with
+            | TPatLit (LitInt n) -> add (float n)
+            | TPatLit (LitFloat f) -> add f
+            | TPatTuple ps -> List.iter pat ps
+            | TPatGuarded (inner, _) -> pat inner
+            | _ -> ()
+        // TAILCALLS-OFF: recurses over the body; StackGuard line.
+        let rec scan (e: TypedExpr) =
+            StackGuard.check "type checking" e.Span
+            match e.Kind with
+            | TExprLit (LitInt n) -> add (float n)
+            | TExprLit (LitFloat f) -> add f
+            | TExprMatch (_, cases) -> cases |> List.iter (fun c -> pat c.Pattern)
+            | _ -> ()
+            match claimChildren e with
+            | Some cs -> List.iter scan cs
+            | None -> ()
+        StackGuard.abstainWhenTooDeep (fun () -> scan body) (fun () -> ())
+        let lits = found |> Seq.truncate 4 |> List.ofSeq
+        if lits.IsEmpty then []
+        else
+            lits @ (lits |> List.collect (fun v -> [ v - 1.0; v + 1.0 ])) @ [ -1.0; 0.0; 1.0 ]
+            |> List.filter (fun v -> not isInt || v = System.Math.Floor v)
+            |> List.distinct |> List.truncate 12
+    let directedPairs = [ for a in directed do for b in directed do if a < b then yield (a, b) ]
     let scalarSamples =
-        if isInt then [ (2.0, 1.0); (1.0, 3.0); (3.0, 5.0); (-2.0, 7.0); (4.0, 9.0); (12.0, 15.0); (-13.0, -11.0) ]
-        else [ (2.0, 1.0); (1.0, 3.0); (0.5, 4.0); (-1.5, 2.5); (3.0, 5.0); (12.0, 15.0); (-13.0, -11.0) ]
-    let scalarDiagonal = if isInt then [ 2.0; -3.0; 5.0; 12.0; -13.0 ] else [ 2.0; -1.5; 0.5; 12.0; -13.0 ]
+        (if isInt then [ (2.0, 1.0); (1.0, 3.0); (3.0, 5.0); (-2.0, 7.0); (4.0, 9.0); (12.0, 15.0); (-13.0, -11.0) ]
+         else [ (2.0, 1.0); (1.0, 3.0); (0.5, 4.0); (-1.5, 2.5); (3.0, 5.0); (12.0, 15.0); (-13.0, -11.0) ])
+        @ directedPairs
+    let scalarDiagonal = (if isInt then [ 2.0; -3.0; 5.0; 12.0; -13.0 ] else [ 2.0; -1.5; 0.5; 12.0; -13.0 ]) @ directed
     // Rows: both at one shape -- every axis of length 1, 2, 3, each with the
     // integer-valued and then the fractional value set.
     // A declared static shape is sampled at exactly that shape (never at one
@@ -2869,6 +3884,15 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
         | SampleScalar, SampleScalar ->
             Ok (scalarSamples |> List.map (fun (a, b) -> (noSetup, Choice1Of2 a, Choice1Of2 b)),
                 scalarDiagonal |> List.map (fun a -> (noSetup, Choice1Of2 a)))
+        // Two tuples of one arity (a fold's accumulators, G449): member m of a
+        // sample is the scalar seed shifted by 3 * m, so the members differ.
+        | SampleTuple kx, SampleTuple ky when kx.Length = ky.Length ->
+            let tup (ks: bool option list) (v: float) =
+                WTup (ks |> List.mapi (fun m k ->
+                    let x = v + 3.0 * float m
+                    if defaultArg k isInt then WInt (int64 x) else WFloat x))
+            Ok (scalarSamples |> List.map (fun (a, b) -> (noSetup, Choice2Of2 (tup kx a), Choice2Of2 (tup ky b))),
+                scalarDiagonal |> List.map (fun a -> (noSetup, Choice2Of2 (tup kx a))))
         | SampleArray (rx, _, _, sx), SampleArray (ry, _, _, sy) when rx = ry && sx <> sy ->
             Error "two parameters of different storage classes"
         | SampleArray (rx, ex, lx, sx), SampleArray (ry, ey, ly, _) when rx = ry ->
@@ -2894,6 +3918,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                 match sh with
                 | SampleScalar -> "a scalar"
                 | SampleArray (r, _, _, _) -> $"rank {r}"
+                | SampleTuple ks -> $"a tuple of {ks.Length}"
                 | SampleUnsupported w -> w
             Error $"two parameters of different shapes ({txt shapeX} and {txt shapeY})"
     // Every sample is tried (a refutation at any one decides), counting the
@@ -2956,7 +3981,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                         | WInt i -> i = 0L
                         | WBool _ -> true   // a boolean body has no sign law to store
                         | WFloat f -> not (System.Double.IsFinite f) || abs f <= 1e-9 * (max 1.0 magnitude)
-                        | WArr cs -> cs |> List.forall isZero
+                        | WArr cs | WTup cs -> cs |> List.forall isZero
                     // Under the transposed reading the diagonal law is
                     // f(a, a) = -(f(a, a) with the axes exchanged).
                     let holds =

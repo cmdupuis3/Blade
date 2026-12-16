@@ -1133,9 +1133,10 @@ let windowRecFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: I
         && not c.IsCudaKernel && not c.IsMpiParallel && not c.IsArityPoly && scalarTy c.RetType
     // A row kernel K of a rank-2 trajectory: its one parameter is the row.
     // Total when IRTotality admits its body with the row bound as a plain
-    // value, or the body is one of the two row forms that whitelist does not
+    // value, or the body is one of the three row forms that whitelist does not
     // list: a fold over the row (non-empty static extent, or seeded) whose
-    // kernel and seed are total, and the self-dot / dot of the row.
+    // kernel and seed are total, the self-dot / dot of the row, and a read of
+    // one cell at a literal inside the row's static extent (G431).
     let rowKernelTotal (rowCells: int64) (k: IRCallable) =
         match k.Params with
         | [ p ] ->
@@ -1167,6 +1168,9 @@ let windowRecFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: I
                         lit
                     | IRProdSum args when not args.IsEmpty && args |> List.forall isRow ->
                         if not floatRow then ok <- false
+                        lit
+                    | IRIndex (r, [ IRLit (IRLitInt c) ], _) when isRow r ->
+                        if c < 0L || c >= rowCells then ok <- false
                         lit
                     | _ -> x) k.Body
             ok

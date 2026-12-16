@@ -1,0 +1,17 @@
+// TEST: ad.vjp of a Float32 function accumulates J^T w at Float32
+// ad/101 at Float32 (G480): the seed w, the buffer and the cotangents are
+// the function's own width.
+import ad as ad
+type A = Array<Float32 like Idx<2>>
+function f(x: A) -> A = {
+    let y: A = [x(0) * x(1), x(0) + x(1)]
+    y
+}
+let x0: A = [Float32(2.0), Float32(3.0)]
+let w: A = [Float32(1.0), Float32(10.0)]
+let mut dx: A = [Float32(1.0), Float32(10.0)]
+let yv = ad.vjp(f)(x0, w, dx)
+// EXPECT: x0 = [2.0, 3.0]
+// EXPECT: w = [1.0, 10.0]
+// EXPECT: yv = [6.0, 5.0]
+// EXPECT: dx = [14.0, 22.0]

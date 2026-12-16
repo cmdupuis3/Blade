@@ -768,9 +768,13 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                     | _ -> raise (InterpUnsupported "rand.categorical_at weights did not evaluate to an array")
                 VInt ((RandMirror.drawsCategoricalAt kind key stream index w 1)[0])
             | None ->
-                match (if pars.IsEmpty then RandMirror.drawAtOneUnchecked kind key stream index else None) with
-                | Some v -> VFloat v
-                | None -> VFloat ((RandMirror.drawsAt kind key stream index (pars |> List.map toF64) 1)[0])
+                // A Float32 sample (the _f32 kind): the Float64 sample of the same address, converted (RandMirror.f32Of).
+                let (baseKind, is32) = Blade.Rand.Elaborate.splitWidth kind
+                let d =
+                    match (if pars.IsEmpty then RandMirror.drawAtOneUnchecked baseKind key stream index else None) with
+                    | Some v -> v
+                    | None -> (RandMirror.drawsAt baseKind key stream index (pars |> List.map toF64) 1)[0]
+                if is32 then VFloat32 (RandMirror.f32Of baseKind d) else VFloat d
         | _ -> raise (InterpUnsupported "malformed IRRandAt")
 
     // `&&` / `||` short-circuit exactly like the emitted C++ (CodeGen.fs:782):

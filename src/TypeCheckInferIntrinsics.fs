@@ -332,10 +332,39 @@ and inferAbsCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg: E
             (match env.CurrentGenericObligations with
              | Some acc when env.Shared.Subst.IsPolymorphicId vid -> acc.Add(GONumericOperand (vid, "abs()", false))
              | _ -> ())
-            Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) tArg.Type)
+            // abs of a complex is real: over a GENERIC operand the result is the operand's real counterpart (Subst.
+            // RealPartVar) -- the operand's type at a real instance, the component width at a complex one. A `T^k`
+            // operand (k >= 1) is given its array shape first, so the counterpart is its ELEMENT's: an array-shaped
+            // counterpart minted later (a fold over the result) would carry a fresh element with no relation (D4).
+            // Only a SIGNATURE variable is shaped (a `T^k` parameter, or an array operation over one that keeps its
+            // type): a late-typed call result (`abs(lmean(v))`) is a scalar whose variable may carry an arity constraint
+            // it does not own, and shaping it would make that call's own scalars arrays (functions/198, G491).
+            let inSignature =
+                env.CurrentSignature |> List.exists (fun t -> (freeInferVars env.Shared.Subst (env.Shared.Subst.Resolve t)).Contains vid)
+            match env.Shared.Subst.GetArityConstraint vid with
+            | Some k when k >= 1 && inSignature && env.Shared.Subst.IsPolymorphicId vid ->
+                requireArrayArgMinRank env tArg "abs" k |> Result.map (fun arr ->
+                    let elemR =
+                        match IR.stripUnits (env.Shared.Subst.Resolve arr.ElemType) with
+                        | IRTInfer eid when env.Shared.Subst.IsPolymorphicId eid -> env.Shared.Subst.RealPartVar eid
+                        | IRTScalar ETComplex64 -> IRTScalar ETFloat32
+                        | IRTScalar ETComplex128 -> IRTScalar ETFloat64
+                        | _ -> arr.ElemType
+                    mkTyped (TExprUnaryOp (OpMath "abs", tArg)) (mkArrayLike { arr with ElemType = elemR }))
+            | _ ->
+            let resTy = if env.Shared.Subst.IsPolymorphicId vid then env.Shared.Subst.RealPartVar vid else tArg.Type
+            Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) resTy)
         | IRTUnitAnnotated (IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64), _) as t ->
             // abs preserves the operand's unit annotation -- a unitful
             // scalar is a perfectly good abs operand.
+            Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) t)
+        // An index value is an integer carrying its index type (G289): abs
+        // of it is a POSITION of that type, as the unannotated kernel
+        // parameter's `abs(i - 2)` has always been typed.
+        | IRTIdxTagged (inner, (IRefNamed _ | IRefAnon _)) as t
+            when (match IR.stripUnits (env.Shared.Subst.Resolve inner) with
+                  | IRTScalar (ETInt32 | ETInt64) -> true
+                  | _ -> false) ->
             Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) t)
         | ArrayElem arr ->
             // ARRAY operand: lift elementwise, same rule as the math
@@ -357,6 +386,19 @@ and inferAbsCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg: E
                  Error (enumKeyStorageRefusal "abs()" (enumKeyStorageKind env tArg.Type))
              | t when intEnumValueType env t && (lookupVar "Int64" env).IsNone ->
                  (match inferExpr env (mkExpr arg.Span (ExprApp (mkExpr arg.Span (ExprVar "abs"), [ enumKeyCastAst arg ]))) with Ok t -> Ok t | Error e -> Error e)
+             // An array of index values (`range<I> - 2`, a key column): each
+             // element is an integer, abs of it a position (G289).
+             | IRTIdxTagged (inner, (IRefNamed _ | IRefAnon _)) as t
+                 when not (intEnumValueType env t)
+                      && (match IR.stripUnits (env.Shared.Subst.Resolve inner) with
+                          | IRTScalar (ETInt32 | ETInt64) -> true
+                          | _ -> false) ->
+                 let sp = arg.Span
+                 let synth =
+                     mkExpr sp (ExprCompute (mkExpr sp (ExprBinOp (Elementwise, OpApply,
+                         mkExpr sp (ExprMethodFor [arg]),
+                         mkExpr sp (ExprVar "abs")))))
+                 (match inferExpr env synth with Ok t -> Ok t | Error e -> Error e)
              | other ->
                  Error (AbsNeedsNumericScalar $"an array of {ppIRType other} elements"))
         | other ->
@@ -622,6 +664,10 @@ and inferRandFamilyCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Chec
     // right after the key -- the stream key and the sample offset -- and
     // the runtime kind is the base kind with the suffix, so codegen and
     // the interpreter mirror dispatch on the name alone.
+    // The width a CONTEXT gives the draw (TypeEnv.RandContextWidth), read once here: the operands are typed with it
+    // cleared.
+    let ctxWidth = env.RandContextWidth
+    let env = { env with RandContextWidth = None }
     let indexed = fn.EndsWith "_at"
     let baseFn = if indexed then fn.Substring(0, fn.Length - 3) else fn
     let kind0, nPars, hasWeights =
@@ -707,13 +753,40 @@ and inferRandFamilyCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Chec
                 |> Result.bind pinWeights
                 |> Result.map Some
         weightsResult |> Result.bind (fun tWeights ->
-        // Params check against Float64 (an int literal promotes; an
-        // array-typed argument is refused by the check, not silently taken).
+        // THE DRAW'S WIDTH (D4, formalism 2.4): a context's (an annotation, a return type; a cast converts, G469), else a float
+        // parameter's -- a parameter NAMED by a Float32 binding makes a Float32 draw -- else Float64, the default
+        // (no existing program changes). categorical's draws are subscripts (Int64) and take no width.
+        let varWidth (p: Expr) : ElemType option =
+            match p.Kind with
+            | ExprKind.ExprVar n ->
+                (match lookupVar n env with
+                 | Some vi ->
+                     (match IR.stripUnits (env.Shared.Subst.Resolve vi.Type) with
+                      | IRTScalar ((ETFloat32 | ETFloat64) as et) -> Some et
+                      | _ -> None)
+                 | None -> None)
+            | _ -> None
+        let width : TypeResult<ElemType> =
+            if kind0 = "categorical" then Ok ETFloat64
+            else
+                let fromPars = parArgs |> List.choose varWidth |> List.distinct
+                match ctxWidth, fromPars with
+                | Some w, ps when ps |> List.exists (fun p -> p <> w) ->
+                    let other = ps |> List.find (fun p -> p <> w)
+                    Error (ImplicitNumericMix ($"implicit numeric conversion: rand.{kind}: its context takes {ppIRType (IRTScalar w)} draws and a parameter is a {ppIRType (IRTScalar other)}, and Blade converts nothing implicitly -- convert the parameter with the type in call position, {ppIRType (IRTScalar w)}(p)."))
+                | Some w, _ -> Ok w
+                | None, [ w ] -> Ok w
+                | None, [] -> Ok ETFloat64
+                | None, _ ->
+                    Error (ImplicitNumericMix ($"implicit numeric conversion: rand.{kind}: its parameters are a Float32 and a Float64, and Blade converts nothing implicitly -- convert one with the type in call position."))
+        // Params check against the draw's width (an integer is refused, a float literal adapts; an array-typed
+        // argument is refused by the check, not silently taken).
         let parResults =
+            width |> Result.bind (fun w ->
             parArgs |> List.fold (fun acc p ->
                 acc |> Result.bind (fun ps ->
-                    checkExpr env (IRTScalar ETFloat64) p |> Result.map (fun tp -> ps @ [tp])))
-                (Ok [])
+                    checkExpr env (IRTScalar w) p |> Result.map (fun tp -> ps @ [tp])))
+                (Ok []))
         // The address channel: both Int64; a literal stream outside one
         // counter word or a literal negative offset is refused here (the
         // runtime aborts on the non-literal ones, BL8001, both lanes).
@@ -742,7 +815,10 @@ and inferRandFamilyCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Chec
                       Symmetry = SymNone; Tag = None; IxKind = IxKPlain; Kind = SDimension; Dependencies = [] })
             // Element type: Int64 for categorical (its draws are indices),
             // Float64 for every other family.
-            let elemTy = if kind0 = "categorical" then IRTScalar ETInt64 else IRTScalar ETFloat64
+            let drawWidth = match width with Ok w -> w | Error _ -> ETFloat64
+            let elemTy = if kind0 = "categorical" then IRTScalar ETInt64 else IRTScalar drawWidth
+            // A Float32 fill is its family's kind with the width suffix (Rand.Elaborate.splitWidth).
+            let kind = if drawWidth = ETFloat32 then kind + Blade.Rand.Elaborate.float32Suffix else kind
             let arrTy = mkArrayArrow indices elemTy None
             // AN ADDRESSED DRAW AS AN EXPRESSION (D13): its samples are a
             // pure function of their addresses, so wherever the fill
@@ -822,12 +898,14 @@ and inferRandFamilyCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Chec
 // categorical. The guards ride on the enclosing block.
 and inferRandSampleAt ({ InferEntries.InferExpr = inferExpr; InferEntries.CheckExpr = checkExpr }) (env: TypeEnv) (kind: string) (rest: Expr list) (keyE: Expr) (sE: Expr) (iE: Expr) : TypeResult<TypedExpr> =
     let isCat = kind = "categorical_at"
+    // A Float32 sample (the _f32 kind of a Float32 draw): its parameters and value at Float32.
+    let w = if snd (Blade.Rand.Elaborate.splitWidth kind) then ETFloat32 else ETFloat64
     let weightsE, parEs = if isCat then (List.tryHead rest, List.tail rest) else (None, rest)
     checkExpr env (IRTScalar ETInt64) keyE |> Result.bind (fun tKey ->
     checkExpr env (IRTScalar ETInt64) sE |> Result.bind (fun tS ->
     checkExpr env (IRTScalar ETInt64) iE |> Result.bind (fun tI ->
     parEs |> List.fold (fun acc p ->
-                acc |> Result.bind (fun ps -> checkExpr env (IRTScalar ETFloat64) p |> Result.map (fun tp -> ps @ [ tp ])))
+                acc |> Result.bind (fun ps -> checkExpr env (IRTScalar w) p |> Result.map (fun tp -> ps @ [ tp ])))
              (Ok [])
     |> Result.bind (fun tPars ->
         let tW =
@@ -839,7 +917,7 @@ and inferRandSampleAt ({ InferEntries.InferExpr = inferExpr; InferEntries.CheckE
                     | ArrayElem { IndexTypes = [ { Extent = IRLit (IRLitInt k) } ] } when k > 0L -> Ok (Some (tw, int k))
                     | _ -> Error (BuiltinArgErr "rand.categorical_at: the weights must be a rank-1 Float64 array of static extent"))
         tW |> Result.map (fun tWeights ->
-            let ty = if isCat then IRTScalar ETInt64 else IRTScalar ETFloat64
+            let ty = if isCat then IRTScalar ETInt64 else IRTScalar w
             mkTyped (TExprRandGen (kind, tKey, tPars, tWeights, Some (tS, tI), [], None)) ty)))))
 
 // ---- __display_emit(head, quoted, data, metaTail): display module ----

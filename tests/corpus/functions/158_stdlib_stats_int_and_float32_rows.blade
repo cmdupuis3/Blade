@@ -1,35 +1,38 @@
-// TEST: stdlib stats over integer and Float32 rows
+// TEST: stdlib stats over Float32 rows and converted integer rows
 // ============================================================================
-// `mean(row: T^1) -> T^0 = reduce(row, (+)) / extents(row)` over an Int64 row
-// was INTEGER division: `mean([1, 2, 4])` printed 2, `variance` 1, and
-// `stddev` passed `check` and died in g++ (`T^0 = sqrt(Int)`). The stats
-// module now converts in its own body -- `Float64(reduce(row, (+)))`, a
-// GENERIC cast judged per call -- so every real row gives a Float64, a Float64
-// row computes exactly what it did (the casts are identities), and the kernel
-// form over integer rows agrees with the direct form.
+// mean / variance / stddev work at the width of the row they are given (the
+// owner's D4 ruling, formalism 2.4): a Float32 row is a Float32 mean, summed
+// by the Float32 fold, and divided by the count converted with the
+// type-variable cast `T(extents(row))`; a Float64 row is a Float64 mean. An
+// INTEGER row has no floating width, so it is refused at the call (BL3019,
+// functions/1325) and the caller converts it -- `mean(Float64(xi))` -- the
+// value the module computed for it before.
 // ============================================================================
 from stats import mean, variance, stddev
 
 let xi = Int64([1, 2, 4])
-let mi = mean(xi)
+let mi = mean(Float64(xi))
 // EXPECT: mi = 2.33333333333333
-let vi = variance(xi)
+let vi = variance(Float64(xi))
 // EXPECT: vi = 1.55555555555556
-let si = stddev(xi)
+let si = stddev(Float64(xi))
 // EXPECT: si = 1.24721912892465
 
 let xs: Array<Float32 like Idx<3>> = [1.0, 2.0, 4.0]
 let ms = mean(xs)
-// EXPECT: ms = 2.33333333333333
 let vs = variance(xs)
-// EXPECT: vs = 1.55555555555556
+let ss = stddev(xs)
+let widths: (Float32, Float32, Float32) = (ms, vs, ss)
+// EXPECT: ms = 2.33333
+// EXPECT: vs = 1.55556
+// EXPECT: ss = 1.24722
 
 let xf = Float64([1.0, 2.0, 4.0])
 let mf = mean(xf)
 // EXPECT: mf = 2.33333333333333
 
 let R = Int64([[1, 2, 4], [3, 3, 4]])
-let rowmeans = method_for(R) <@> mean |> compute
+let rowmeans = method_for(Float64(R)) <@> mean |> compute
 // EXPECT: rowmeans = [2.33333333333333, 3.33333333333333]
-let again = mean(Int64([2, 3]))
+let again = mean(Float64([2, 3]))
 // EXPECT: again = 2.5

@@ -1,0 +1,25 @@
+// TEST: loglik, bayes, sample and an independent zero block over Float32 data compute at Float32
+// D4: the data's width decides (formalism 2.4); the sample draws at Float32 are the Float64 draws of the same key
+// rounded (rand/037), the posterior is a Float32 tower, the declared-independent cross block a Float32 zero block.
+import ppl as ppl
+type S = Idx<5>
+let x: Array<Float32 like S> = [1.2, 0.7, 2.3, 0.4, 1.9]
+let ll = ppl.loglik(gamma(Float32(2.0), Float32(1.5)), x)
+let lln = ppl.loglik(gaussian(Float32(1.0), Float32(0.5)), x)
+let post = ppl.bayes(gaussian(Float32(0.0), Float32(1.0)), gaussian_lik(Float32(0.25)), x, 2)
+let pm = ppl.cumulant(post, 1)
+let ps = ppl.sample(gaussian(Float32(1.0), Float32(4.0)), 7, 4)
+let pe = ppl.sample(exponential(Float32(2.0)), 7, 4)
+let gd = ppl.gamma(Float32(3.0), Float32(2.0), 3)
+let sa = ppl.dist_sample_approx(gd, 7, 4)
+let X: Array<Float32 like Idx<2>, S> = [[1.0, 2.0, 3.0, 4.0, 5.0], [1.0, 2.0, 3.0, 4.0, 6.0]]
+let Y: Array<Float32 like Idx<2>, S> = [[2.0, 1.0, 3.0, 4.0, 5.0], [1.0, 2.0, 0.0, 4.0, 6.0]]
+let _ = ppl.independent(X, Y)
+let z: Array<Float32 like Idx<2>, Idx<2>> = ppl.comoments(X, Y)
+// EXPECT: ll = -5.31123
+// EXPECT: lln = -5.85182
+// EXPECT: pm = [1.2381]
+// EXPECT: ps = [0.494781, 2.85097, -2.22086, 1.80155]
+// EXPECT: pe = [0.92307, 0.568294, 0.0915044, 0.890069]
+// EXPECT: sa = [2.37005, 1.77223, 0.652751, 2.31791]
+// EXPECT: z = [[0.0, 0.0], [0.0, 0.0]]

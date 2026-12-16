@@ -448,6 +448,12 @@ and IRCallable = {
     // reynolds antisymmetrization path (its own flag on IRReynolds) is
     // untouched.
     AntisymGroups: int list list
+    // Is the kernel associative, as a fold's reorder licence needs besides
+    // commutativity (ledger G444; Types.FoldAssociativity). Grafted by the
+    // two construction sites that have a typed body (Lowering's lambda and
+    // function lowering); FoldAssocUnjudged everywhere else, which
+    // foldReorderLicensed reads as "not proved" for a clause licence.
+    FoldAssoc: FoldAssociativity
     // Per-(param-index, dim-count) detail from an `omp(...)` clause.
     // IsOmpParallel is the derived "requested OpenMP" opt-in flag driving
     // loop parallelization (buildLoopNestCodeGen).
@@ -1089,6 +1095,21 @@ let (|FuncElem|_|) (ty: IRType) =
 /// and no identity -- the unified-IR function form.
 let mkFuncArrow (args: IRType list) (ret: IRType) : IRType =
     IRTArrow (args |> List.map SVal, ret, None)
+
+/// THE TYPE-VARIABLE CAST'S CARRIER (`T(x)` in a generic body, formalism 2.4): the target is the instance's element,
+/// which only monomorphization knows, so the cast travels as an application of the ZERO of a function type whose
+/// result is that (still open) element -- a typed leaf head every IR walk already treats as a value, and whose types
+/// monomorphization substitutes like any other. IRMono.resolveTypeVarCastsModule turns each into an ordinary IRCast
+/// once the result is a concrete element; none survives monomorphization.
+let typeVarCastCarrier (arg: IRExpr) (argTy: IRType) (resultTy: IRType) (loc: SrcLoc) : IRExpr =
+    IRAppAt (IRZero (mkFuncArrow [ argTy ] resultTy), [ arg ], resultTy, loc)
+
+/// A type-variable cast's carrier: (operand, result type, location).
+[<return: Struct>]
+let (|TypeVarCast|_|) (e: IRExpr) =
+    match e with
+    | IRAppAt (IRZero (IRTArrow ([ SVal _ ], _, None)), [ arg ], resultTy, loc) -> ValueSome (arg, resultTy, loc)
+    | _ -> ValueNone
 
 /// Validate the shape constraints on an IRTArrow's slot list and result:
 ///   1. If any slot is SIdxVirt, all slots from that point on must be too
@@ -2087,6 +2108,16 @@ type CallableOptions =
 let defaultLambdaOptions : CallableOptions =
     { NameOverride = None; IdOverride = None; IsStatic = false; IsArityPoly = false; ArityParam = None }
 
+/// A fold kernel's CLAUSE licence to reorder (ledger G444): a `comm` clause
+/// (or a deduced commutativity) AND a proof of associativity
+/// (`FoldAssoc`). The one reading every fold admission shares beside its
+/// builtin-operator test (CodeGenExprSupport.foldReorderLicensed and the
+/// optimizer's licence checks).
+let foldClauseLicensed (c: IRCallable) : bool =
+    (c.IsCommutative || not (List.isEmpty c.CommGroups))
+    && (match c.FoldAssoc with
+        | FoldAssocProved _ -> true
+        | FoldAssocUnjudged | FoldAssocNotProved _ -> false)
 /// The single builder for an IRCallable -- the merged construction point for
 /// source-level functions and lambdas. `opts` carries the fields that differ
 /// between the two (name, id, static, arity-poly); captures, return type,
@@ -2130,6 +2161,7 @@ let mkCallable
         // that has it (Lowering.lowerTypedLambda, from the lambda's
         // where-clause); every other callable-building site is comm-only.
         AntisymGroups = []
+        FoldAssoc = FoldAssocUnjudged
         Parallelism = parallelism
         IsOmpParallel = isOmpParallel
         IsCudaKernel = isCudaKernel
@@ -3616,9 +3648,15 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
          // of a Float32 is the double function rounded once to float, and
          // sqrt / floor / ceil / abs are the float operations); the magnitude
          // of a Complex64 is its component width.
+         // abs of an INTEGER (or of an index value, a position) keeps its
+         // integer type, as TypeCheck types it (std::abs over int64_t): read
+         // as Float64, `abs(n) ^ 2` rendered the float power into an Int64
+         // (G473).
          | IRMath "abs" ->
              (match stripUnits (typeOf operand) with
               | IRTScalar (ETFloat32 | ETComplex64) -> IRTScalar ETFloat32
+              | IRTScalar (ETInt32 | ETInt64)
+              | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), _) -> typeOf operand
               | _ -> IRTScalar ETFloat64)
          | IRMath _ ->
              (match typeOf operand with
@@ -3632,7 +3670,11 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
         (match stripUnits (typeOf a), stripUnits (typeOf b), stripUnits (typeOf c) with
          | IRTScalar ETFloat32, IRTScalar ETFloat32, IRTScalar ETFloat32 -> IRTScalar ETFloat32
          | _ -> IRTScalar ETFloat64)
-    | IRRandAt (kind, _, _) -> if kind = "categorical_at" then IRTScalar ETInt64 else IRTScalar ETFloat64
+    | IRRandAt (kind, _, _) ->
+        if kind = "categorical_at" then IRTScalar ETInt64
+        // A Float32 draw's kind carries the width suffix (Rand.Elaborate.float32Suffix).
+        elif kind.EndsWith "_f32" then IRTScalar ETFloat32
+        else IRTScalar ETFloat64
     | IRComplex (re, _) ->
         // Complex type derived from component width: Float32 -> Complex64,
         // Float64 -> Complex128. Reports as a scalar (NOT a tuple) -- that's
@@ -4257,9 +4299,9 @@ let rec exprTypeIfKnown (expr: IRExpr) : IRType option =
     // call site's types came from), read on the unit-STRIPPED element: a
     // unit annotation erases at codegen and `unifyParamWithArg` sees through
     // it, so the binding learned is the same element either way. Where
-    // `typeOf`'s IR-level rule disagrees with TypeCheck (`abs` of an integer
-    // keeps its type; `typeOf` says Float64) the arm follows TypeCheck, since
-    // the specialization must match the value the call site actually passes.
+    // `typeOf`'s IR-level rule could disagree with TypeCheck the arm follows
+    // TypeCheck, since the specialization must match the value the call site
+    // actually passes.
     | IRUnaryOp (op, x) ->
         (match op, exprTypeIfKnown x with
          // Sign and conjugation preserve the operand's type exactly, array

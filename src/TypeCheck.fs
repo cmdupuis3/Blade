@@ -224,6 +224,46 @@ and rangeFedLambdaParamsWithBounds (modul: TypedModule)
         | _ -> ()
     (fed, bounds)
 
+/// The user variables some statement of the module ASSIGNS (`j = e`, `j += e`,
+/// a tuple target's leaves), collected BEFORE zonk for the same reason as the
+/// range feeds: Zonk's subscript guard never trusts one as a proven index
+/// (G474). `let j = i` of a proven `i` was proof at every use of `j`, so
+/// `j = j + 100; u(j)` read past u unguarded -- and a closure formed before
+/// the assignment reads the new value too, so the whole binding is unproven,
+/// not only the uses after it. Compiler-synthesized `__` names keep their own
+/// stand-down.
+and assignedUserVariables (modul: TypedModule) : System.Collections.Generic.HashSet<IRId> =
+    let acc = System.Collections.Generic.HashSet<IRId>()
+    let rec target (l: TypedExpr) =
+        match l.Kind with
+        | TExprVar (name, vid, _) when not (name.StartsWith "__") -> acc.Add vid |> ignore
+        | TExprTuple es -> es |> List.iter target
+        | _ -> ()
+    let rec stmt (s: TypedStmt) =
+        match s with
+        | TStmtAssign (l, _) -> target l
+        | TStmtForIn (_, _, _, _, body) -> body |> List.iter stmt
+        | TStmtLet _ | TStmtExpr _ -> ()
+    // A binding's struct-constraint checks (PostChecks) are bodies of their
+    // own that zonk visits and the generic children do not (Codex review).
+    let rec walk (e: TypedExpr) =
+        (match e.Kind with
+         | TExprAssign (l, _) -> target l
+         | TExprBlock (stmts, _) ->
+             stmts |> List.iter stmt
+             for s in stmts do
+                 match s with
+                 | TStmtLet b -> for (_, pc) in b.PostChecks do walk pc
+                 | _ -> ()
+         | _ -> ())
+        for c in typedExprChildren e do walk c
+    for d in modul.Decls do
+        for e in declExprs d do walk e
+        match d with
+        | TDeclLet b | TDeclStatic b -> for (_, pc) in b.PostChecks do walk pc
+        | _ -> ()
+    acc
+
 /// LET-POLYMORPHISM FOR A LAMBDA'S ARROW PARAMETER (formalism 4.3).
 ///
 /// `let u = lambda(c) -> c(0) + 1.0` applies its unannotated parameter, so `c`
@@ -377,14 +417,6 @@ let private generalizeArrowLetLambdas (decls: Located<Decl> list) : Located<Decl
 /// every application of `o` (gap G205 remainder).
 let private instantiateLetLambdaKernels (imports: ImportDecl list) (decls: Located<Decl> list) : Located<Decl> list =
     let mapPre = Blade.Unfold.mapExprPre
-    let rootName (e: Expr) =
-        let rec go (e: Expr) =
-            match e.Kind with
-            | ExprKind.ExprVar n -> Some n
-            | ExprKind.ExprApp (f, _) -> go f
-            | ExprKind.ExprField (x, _) | ExprKind.ExprTupleIndex (x, _) | ExprKind.ExprTyped (x, _) -> go x
-            | _ -> None
-        go e
     let scopesOf (d: Decl) : Expr list =
         let fnScopes (f: FunctionDecl) = f.Body :: (f.Params |> List.choose (_.Default))
         match d with
@@ -393,24 +425,8 @@ let private instantiateLetLambdaKernels (imports: ImportDecl list) (decls: Locat
         | DeclImpl impl -> impl.Methods |> List.collect fnScopes
         | DeclType (TyDeclStruct (_, _, _, cs, _)) | DeclType (TyDeclMutualGroup (_, cs)) -> cs
         | DeclType _ | DeclInterface _ | DeclUnit _ | DeclImport _ -> []
-    // every name the module ASSIGNS (`x = ..`, `A(i) = ..`, `p.f = ..`)
-    let assigned =
-        let acc = System.Collections.Generic.HashSet<string>()
-        let rec stmts (ss: Stmt list) =
-            for s in ss do
-                match unwrapStmt s with
-                | StmtAssign (l, _, _) -> rootName l |> Option.iter (acc.Add >> ignore)
-                | StmtForIn (_, _, body) -> stmts body
-                | _ -> ()
-        for d in decls do
-            for e in scopesOf d.Value do
-                mapPre (fun x ->
-                    (match x.Kind with
-                     | ExprKind.ExprAssign (l, _) -> rootName l |> Option.iter (acc.Add >> ignore)
-                     | ExprKind.ExprBlock (ss, _) -> stmts ss
-                     | _ -> ())
-                    None) e |> ignore
-        acc
+    // every name the module ASSIGNS (the shared test, G448)
+    let assigned = Blade.Unfold.assignedNamesOf decls
     // every name any binder of declaration `d` binds (a superset is safe)
     let bindersOf (d: Decl) : System.Collections.Generic.HashSet<string> =
         let acc = System.Collections.Generic.HashSet<string>()
@@ -583,7 +599,9 @@ let private instantiateLetLambdaKernels (imports: ImportDecl list) (decls: Locat
 /// it, lambdas and blocks included, to ANY target -- a write to local storage
 /// counts, as in the IR closure), and whether it names foreign code (a
 /// qualified name, or a name an import binds: another module's bodies are not
-/// judged here). A WRITING definition is one that does any of that, or names
+/// judged here). A recursive array (`let rec`) counts as an assignment: its
+/// desugar writes the rows into a buffer, which is an assignment to the IR
+/// closure, and this proof must be the stricter one (G426). A WRITING definition is one that does any of that, or names
 /// a writing definition (least fixpoint). For seeds S (the root, the alias's
 /// source, the alias; for a CALL root also every top-level name the root's
 /// declaration reaches through references, transitively -- a call's result
@@ -651,7 +669,7 @@ let private storedAliasWriteProof (decls: Located<Decl> list) (imports: ImportDe
             let rec scan (e: Expr) =
                 mapPre (fun x ->
                     (match x.Kind with
-                     | ExprKind.ExprAssign _ -> assigns <- true
+                     | ExprKind.ExprAssign _ | ExprKind.ExprRecArray _ -> assigns <- true
                      | ExprKind.ExprBlock (ss, _) -> stmts ss
                      | ExprKind.ExprQualified _ -> qualified <- true
                      | ExprKind.ExprLambda (ps, _, _) -> for p in ps do Option.iter scan p.Default
@@ -738,7 +756,7 @@ let private storedAliasWriteProof (decls: Located<Decl> list) (imports: ImportDe
         | Some i ->
             let (_, _, assigns, foreign) = facts[i]
             let how =
-                if assigns then "holds an assignment (a write to local storage counts: the copy it relies on is the one an identity-transparent alias removes)"
+                if assigns then "holds an assignment or a recursive array, whose rows are assignments (a write to local storage counts: the copy it relies on is the one an identity-transparent alias removes)"
                 elif foreign then "names another module's code or a qualified name (its writes are not judged here)"
                 else $"""names a definition that may write ({named (Set.intersect (refsTop[i]) writingNames)})"""
             let hit = Set.intersect (refsTop[i]) members
@@ -1134,7 +1152,10 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
         let rangeFedSet, rangeFedBounds = rangeFedLambdaParamsWithBounds typedModule
         subscriptGuardCtx.Value <-
             Some { FreshId = (fun () -> currentEnv.Shared.Builder.FreshId())
-                   Positions = System.Collections.Generic.HashSet<IRId>()
+                   // An assigned variable holds whatever was last written:
+                   // never a proven index (G474).
+                   Positions = assignedUserVariables typedModule
+                   Proven = System.Collections.Generic.HashSet<IRId>()
                    DataVars = System.Collections.Generic.HashSet<IRId>()
                    EnumKeyErrors = enumKeyErrorSink
                    RangeFedParams = rangeFedSet
@@ -1367,6 +1388,9 @@ let private providerTypeClashErrors (env: TypeEnv) (program: Program) : CompileE
 let checkProgram (program: Program) : TypedProgram * IRBuilder * CompileError list * string list =
     Blade.Types.StoredAliasIdentity.reset ()
     let env = emptyEnv ()
+    // A binding assigned anywhere has no body for a prover (G448).
+    for m in program.Modules do
+        for n in Blade.Unfold.assignedNamesOf m.Decls do env.Shared.AssignedNames.Add n |> ignore
     let mutable modules = []
     let mutable allErrors = []
     let mutable moduleExports = Map.empty<string, TypeModuleExport>
@@ -1873,6 +1897,7 @@ and private typeCheckStages (program: Program) : Result<TypedProgram * IRBuilder
     Blade.Ppl.Elaborate.registerShapes ()
     Blade.Math.Elaborate.registerShapes ()
     Blade.Spectra.Elaborate.registerShapes ()
+    Blade.ML.Elaborate.registerShapes ()
     match Blade.ProviderDesugar.expand program with
     | Error diags -> Error (diags |> List.map (compileErrorOfDiagnostic ["provider checkout desugar"]))
     | Ok program ->

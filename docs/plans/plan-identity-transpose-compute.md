@@ -2,9 +2,9 @@
 
 Status: DESIGN revised 2026-10-24 (Claude, after review and a Codex consultation;
 the original draft is Codex's, on `codex/structural-transpose-proofs` at c6a9b8b3,
-base master 361504b6). WAVES 1-3 BUILT 2026-10-25 on
-`claude/structural-transpose-proofs-review-f6bd01` (a fast-forward of the Codex branch
-with master 65c81f5d merged in): every phase P1-P5 has its entry and its remainder
+base master 361504b6). WAVES 1-3 BUILT 2026-10-25 and ON MASTER
+(`BLADE_TRANSPOSE_ELIDE`, `BLADE_COMPUTE_ELIDE`, `BLADE_CALL_ELIDE`, `BLADE_RECOMPUTE`,
+`src/CostModel.fs`; the branch was `claude/structural-transpose-proofs-review-f6bd01`): every phase P1-P5 has its entry and its remainder
 marked BUILT in §6 (P1 in three steps: the alias classes, the sharing partition with the
 declared-layout, AD and sampler rules; P2 the normal form with actions, named chains and
 licensed absorption; P3/P4 compute and call elision in bodies, across modules and in
@@ -477,7 +477,7 @@ the where omp fused terminal fold a stored base in source order only in a licens
 build with a licensed, write-free, IRTotality-total kernel; strict folds decline
 naming the rule; a computed top-level pointwise map over a transposed operand becomes
 the range map over the output's axes gathering X(j, i), in every build. The 2.2
-relation: (A, transpose(A)) keeps the all-distinct partition (recorded); a SymIdx
+relation: f(A, transpose(A)) keeps the all-distinct partition (recorded); a SymIdx
 operand's erased transpose takes the shared instance. Corpus index-types/556-565.
 Open: partial reductions over a transposed operand (each output's cell set is a
 column), named chains and pointwise absorption inside function bodies, a surviving

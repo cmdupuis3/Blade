@@ -1,0 +1,7 @@
+// TEST: A function whose signature mixes Float32 and Float64 is refused by ad.jvp (rejects)
+// The forward twin of ad/189 (G480).
+// ERROR: BL5501
+// ERROR-CONTAINS: not all one float width
+import ad
+function f(x: Float32, y: Float64) -> Float64 = Float64(x) * y
+let r = ad.jvp(f)(Float32(3.0), 2.0, Float32(1.0), 0.0)

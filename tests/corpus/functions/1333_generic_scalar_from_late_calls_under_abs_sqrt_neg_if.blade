@@ -1,0 +1,44 @@
+// TEST: generic scalars built from late-typed calls under abs, sqrt, negation and if, at five element types
+// abs of a generic value is its real counterpart (formalism 2.4); a T^k PARAMETER is shaped first so a fold over
+// abs keeps the relation (G465), but a late-typed CALL result (lmean(v)) is a scalar and is never shaped -- doing so
+// made lmean's own seed an array (functions/198, BL6002; G491). Each body below at Int64, Float32, Float64,
+// Float64<m> and Complex128 where its operations are defined.
+function lmean(row: T^1) -> T^0 = reduce(row, (+)) / reduce(row ^ 0, (+))
+function lsum(row: T^1) -> T^0 = reduce(row, (+))
+function scaled(v: T^1) -> T^1 = sqrt(lmean(v * v)) * v
+function shifted(v: T^1) -> T^1 = v + abs(lmean(v) - lsum(v))
+function spread(v: T^0, w: T^1) -> T^0 = abs(lmean(w)) + abs(v)
+function negpick(v: T^1, c: Bool) -> T^1 = v - (if c then -lmean(v) else abs(lsum(v)))
+function absfold(a: T^1, b: T^1) = reduce(abs(a - b), (+)) + abs(lmean(a))
+// At a complex instance the fold's abs is bound first: the direct spelling's result is typed complex (G493, open).
+function absfoldc(a: T^1, b: T^1) = { let d = abs(a - b); reduce(d, (+)) + abs(lmean(a)) }
+let i64 = Int64([1, 2, 3, 4])
+let f32: Array<Float32 like Idx<3>> = [Float32(1.0), Float32(2.0), Float32(6.0)]
+let f64 = Float64([1.0, 2.0, 3.0, 6.0])
+Unit m
+let um: Array<Float64<m> like Idx<3>> = [1.0, 2.0, 6.0]
+let cz: Array<Complex128 like Idx<2>> = [complex(3.0, 4.0), complex(0.0, 1.0)]
+let a1 = shifted(i64)
+let a2 = shifted(f32)
+let a3 = shifted(f64)
+let a4 = shifted(um)
+let b2 = scaled(f32)
+let b3 = scaled(f64)
+let c1 = spread(Int64(-2), i64)
+let c3 = spread(Float64(-2.0), f64)
+let d2 = negpick(f32, true)
+let d4 = negpick(um, false)
+let e3 = absfold(f64, Float64([0.0, 0.0, 0.0, 0.0]))
+let e5 = absfoldc(cz, cz)
+// EXPECT: a1 = [9, 10, 11, 12]
+// EXPECT: a2 = [7.0, 8.0, 12.0]
+// EXPECT: a3 = [10.0, 11.0, 12.0, 15.0]
+// EXPECT: a4 = [7.0, 8.0, 12.0]
+// EXPECT: b2 = [3.69685, 7.39369, 22.1811]
+// EXPECT: b3 = [3.53553390593274, 7.07106781186548, 10.6066017177982, 21.2132034355964]
+// EXPECT: c1 = 4
+// EXPECT: c3 = 5.0
+// EXPECT: d2 = [4.0, 5.0, 9.0]
+// EXPECT: d4 = [-8.0, -7.0, -3.0]
+// EXPECT: e3 = 15.0
+// EXPECT: e5 = 2.91547594742265

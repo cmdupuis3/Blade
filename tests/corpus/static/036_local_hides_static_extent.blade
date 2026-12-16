@@ -1,0 +1,15 @@
+// TEST: a local that takes a let static's name is not the static (rejects)
+// G425. The recursion ran over the module's three rows (p = 6) where the local
+// says six.
+let static k = 3
+function f() -> Int64 = {
+    let k = 6
+    let rec x: Array<Int64 like Idx<k>> =
+        match x with
+        | zero -> zero
+        | zero :: s -> zero :: 1
+        | prefix :: n -> prefix :: prefix(n - 1) + 1
+    reduce(x, (+))
+}
+let p = f()
+// ERROR: BL3030

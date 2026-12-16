@@ -1720,7 +1720,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
             || (match c.Body with
                 | CallOfNamed (fid, _, _, _) -> (match Map.tryFind fid funcs with Some g -> g.IsRepro | None -> false)
                 | _ -> false)
-        not vetoed && (c.IsCommutative || not c.CommGroups.IsEmpty || (builtinOp c).IsSome)
+        not vetoed && (foldClauseLicensed c || (builtinOp c).IsSome)
     let plainAxis (at: IRArrayType) : (int64 * IRIndexType) option =
         if at.IsVirtual then None else
         match at.IndexTypes with

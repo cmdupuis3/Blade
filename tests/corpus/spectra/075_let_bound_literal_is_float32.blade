@@ -1,0 +1,10 @@
+// TEST: Spectra fft of a let-bound float literal is a Float32 fft
+// The literal keeps its default width, Float32 (formalism 2.4), and a
+// spectra op works at the width of its operand: the spectrum is Complex64,
+// computed in float (it used to be refused, BL5400, because the ops took
+// Float64 only).
+import spectra as sp
+let x = [1.0, 2.0, 3.0, 4.0]
+let X = sp.fft(x)
+let w: Array<Complex64 like Idx<4>> = X
+// EXPECT: X = [(10.0,0.0), (-2.0,2.0), (-2.0,0.0), (-2.0,-2.0)]

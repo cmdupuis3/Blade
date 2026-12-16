@@ -1,0 +1,10 @@
+// TEST: Math op over two widths is refused, nothing converted (rejects)
+// An op works at the width of its operands; a Float32 matrix beside a
+// Float64 right-hand side names no width, and Blade converts nothing
+// implicitly (formalism 2.4): BL3020, with the casts that would fix it.
+// ERROR: BL3020
+// ERROR-CONTAINS: solve: 'A' has Float32 elements and 'b' has Float64 elements
+import math as m
+let A: Array<Float32 like Idx<2>, Idx<2>> = [[4.0, 2.0], [2.0, 2.0]]
+let b: Array<Float64 like Idx<2>> = [6.0, 4.0]
+let x = m.solve(A, b)

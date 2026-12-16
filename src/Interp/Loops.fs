@@ -912,7 +912,9 @@ and private forceSequence (st: InterpState) (env: Env) (elems: IRExpr list) (wra
         VArray { ElemType = first.ElemType; IndexTypes = first.IndexTypes; Extents = outExtents; Data = SNested rows }
     | _ ->
         // Scalar children: rank-1 array of the child values (via storeOfValues).
-        let et = match childVals with (VFloat _) :: _ -> ETFloat64 | (VInt _) :: _ -> ETInt64 | _ -> ETFloat64
+        // The cells' own element type (G494: every type but Int64 was stored as Float64, so an Int32 or Bool
+        // `replicate(n, c) |> compute` read back as a float and printed 0 / false).
+        let et = match childVals with v :: _ -> N.scalarElem v |> Option.defaultValue ETFloat64 | [] -> ETFloat64
         VArray (A.mkDenseArray (IRTScalar et) [] [| int64 elems.Length |] (A.storeOfValues (IRTScalar et) (Array.ofList childVals)))
 
 // ----------------------------------------------------------------------------

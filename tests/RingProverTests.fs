@@ -465,10 +465,15 @@ let runRingProverTests () : BlockResult =
     let (j7, _) = checkSrc "type I = Idx<3>\nlet A: Array<Int64 like I> = [2, -1, 5]\nlet R = method_for(A, A) <@> lambda(__a, __b) where anticomm(__a, __b) -> 1 / (__a - __b) |> compute\n"
     record (refusedIn j7 && j7.Contains "DIAGONAL") "review 7: an anticomm kernel with `__` parameter names keeps its diagonal check" ""
     // 8. A declared extent of any size is never sampled at lengths 1, 2, 3:
-    //    past the budget the claim is UNEVALUATED, not refused at [2] / [1].
+    //    past the budget the claim is settled by proof at the declared shape
+    //    (`extents(a)` is the declared 2000000, the branch decided), and one
+    //    no prover reads is refused BL4023, never sampled at [2] / [1].
     let (j8, ms8) = checkSrc "type I = Idx<2000000>\nfunction f(a: Array<Float64 like I>, b: Array<Float64 like I>) where comm(a, b) =\n    if extents(a) == 2000000 then reduce(a, (+)) + reduce(b, (+)) else reduce(a, (+))\n"
-    record (not (refusedIn j8) && j8.Contains "past the sampling budget" && ms8 < 10000L)
-        "review 8: a declared extent past the budget leaves the claim UNEVALUATED (never sampled at a shape the type excludes)" $"{ms8} ms"
+    record (not (refusedIn j8) && provedIn j8 && ms8 < 10000L)
+        "review 8: a claim on a declared extent past the budget is proved at that shape (never sampled at a shape the type excludes)" $"{ms8} ms"
+    let (j8b, _) = checkSrc "type I = Idx<2000000>\nfunction f(a: Array<Float64 like I>, b: Array<Float64 like I>) where comm(a, b) =\n    2.0 * reduce(a, (+)) + reduce(b, (+))\n"
+    record (not (refusedIn j8b) && j8b.Contains "BL4023" && j8b.Contains "past the sampling budget")
+        "review 8b: a claim past the budget that no prover reads is refused BL4023, naming the budget" ""
     // 9. THE ALL-ARITY PACK PROOFS: the fold template over an empty-pack base
     //    (`| 0 -> c`), and the wrapper over a fold deduced symmetric (declared
     //    or not). A wrapper over a fold that is NOT symmetric is never PROVED.
@@ -494,10 +499,20 @@ let runRingProverTests () : BlockResult =
         "residue A1: a kernel that counts its calls is PROVED on its value, the write named" ""
     let (ja2, _) = checkSrc (writing "a - b")
     record (refusedIn ja2) "residue A2: a false claim behind a write is refused" ""
+    // A3. A value that reads what the body writes is judged with the writes
+    //     followed in order (decision 2): W + 1 is the same on both sides.
     let (ja3, _) = checkSrc (writing "a + b + W")
-    record (not (provedIn ja3) && not (refusedIn ja3) && ja3.Contains "a write the value may read")
-        "residue A3: a value that reads what the body writes is not judged apart from the write" ""
-    // B. An irrefutable guarded `match` is read as its `if` chain.
+    // A3. A value that reads W as earlier calls left it (W = W + 1 reads it
+    //     before writing it) depends on the call history, which compact
+    //     storage changes: refused BL4023 (G447), never judged.
+    record (not (provedIn ja3) && ja3.Contains "BL4023" && ja3.Contains "may depend on earlier calls")
+        "residue A3: a value that reads state earlier calls left is refused BL4023" ""
+    // A4. Written before it is read, on every path: the writes are followed.
+    let fresh (value: string) = arr3 + "let m = method_for(I, I) <@> lambda(a, b) where comm(a, b) -> {\n    W = 0\n    W = W + a\n    " + value + "\n} |> compute\n"
+    let (ja4, _) = checkSrc (fresh "W + b")
+    record (provedIn ja4 && ja4.Contains "are followed in order") "residue A4: a value that reads what the body wrote first is judged with the writes followed" ""
+    let (ja5, _) = checkSrc (fresh "W * 2 + b")
+    record (refusedIn ja5) "residue A5: a false claim whose value reads what the body wrote first is refused" ""    // B. An irrefutable guarded `match` is read as its `if` chain.
     let (jb1, _) = checkSrc "function pick(x, y) where anticomm(x, y) = match x + y with\n    | s if x > y -> x - y\n    | _ -> -(y - x)\nlet r = pick(Float64(5.0), Float64(2.0))\n"
     record (provedIn jb1 && jb1.Contains "by cases") "residue B1: a claim behind a match guard on the pair is PROVED by cases" ""
     let (jb2, _) = checkSrc "function pick(x, y) where anticomm(x, y) = match x + y with\n    | s if x > y -> x * y\n    | _ -> x * y + 1.0\nlet r = pick(Float64(5.0), Float64(2.0))\n"

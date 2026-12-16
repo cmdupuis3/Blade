@@ -74,7 +74,7 @@ let fixedNames : string list = [
 /// run of identifier characters.
 let familyPatterns : string list = [
     "__af_*"; "__ak_*"; "__apool_*"; "__aw#o_*"; "__aw#p_*"; "__bfh#_@"; "__bl_member_#_#"
-    "__cep_T_*"; "__cep_acc_*"; "__cep_had_*"; "__cep_part_*"; "__cfc_#"; "__cpsrc_*"; "__cp#"; "__crc#_*"
+    "__cap#_#"; "__cep_T_*"; "__cep_acc_*"; "__cep_had_*"; "__cep_part_*"; "__cfc_#"; "__cpsrc_*"; "__cp#"; "__crc#_*"
     "__crl#"; "__cuda_@"; "__c#"
     "__dc@_F"; "__dc@_S#"; "__dc@_a"; "__dc@_b"; "__dc@_g#_#"; "__dc@_g#_#_log"; "__dc@_p"; "__dc@_p#"
     "__dc@_t"; "__dc@_z"; "__dc@_*#"; "__d#"

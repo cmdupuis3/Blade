@@ -297,7 +297,9 @@ type EarthArray = Array<Float64 like LatIdx, LonIdx>
   part of the type. A subscript is either proven (a literal, an iteration index or parameter of
   exactly that type, a cast/guard) or checked at run time (BL8006), in every lane, for named and
   anonymous slots alike (`docs/formalism.md` §3.10). Iterate with `range<I>` / `halo<I, ...>` to
-  get the proofs.
+  get the proofs. An index value is an Int64 carrying its index type as a unit: `i + 1`,
+  `(k * 8) / 4`, `i - j` are POSITIONS of the left operand's type (never proven; checked as
+  subscripts), annotated (`i: Nat<I>`) or not; beside a float it is BL3020 (`Float64(i)`).
 - `()` is application/indexing (curried); `[]` is ONLY tuple/pack structural access
   (`t[0]`, `args[k]`), never array indexing.
 - A tuple is a value: `(g, 1.0)` evaluates every deferred map member AT CONSTRUCTION, as
@@ -377,7 +379,9 @@ type EarthArray = Array<Float64 like LatIdx, LonIdx>
 - `where` clauses carry kernel metadata: `comm(a, b)` / `anticomm(...)` (interchangeable
   args), `omp(x: n)` (parallelism license, depth-capped), `cuda`, `tdim({...})`. A bare
   `omp` on a `reduce` kernel licenses fold reordering and requires commutativity (else
-  BL4016), and is emitted vectorized/laned by default — unless its kernel may fail (an integer
+  BL4016) — and, for a kernel that is not a builtin `+`/`*`, ASSOCIATIVITY proved (ring normal
+  form or by cases: `(a + b) / 2.0` keeps the serial chain, G444; the fold kernel's `comm` claim
+  gets its verdict like any claim) — and is emitted vectorized/laned by default — unless its kernel may fail (an integer
   `/` `%`, a float→int cast, a checked read, a call not proved total): then the serial chain,
   since a licence reorders values, never failures; `BLADE_FP_REPRO=1` restores the serial
   association everywhere. A fold that is the WHOLE value of its own `let` threads in a
@@ -526,10 +530,16 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   printed by `blade plan` (`claims:`): PROVED (mirror-exact by the parity tables, or equal as polynomials by the ring normal form),
   REFUTED (BL4013, a counterexample -- rows are sampled as rows), CONSISTENT (no counterexample,
   not proved), UNEVALUATED (the evaluator stops at a named construct), LICENCE (`reynolds`).
-  A CONSISTENT or UNEVALUATED claim is TRUSTED: a false one returns wrong values. No claim in
-  the corpus, the examples or the docs is left in either state: a new one that lands there is a
-  checker gap to close (formalism §4 lists the rules, `blade test ring-prover` holds them), not
-  a claim to leave trusted.
+  An UNEVALUATED claim is REFUSED, BL4023 (rewrite the construct, drop the clause, or
+  `reynolds`); a CONSISTENT one is still TRUSTED, and a false one returns wrong values
+  (`ClaimVerdicts.refuses` is the one line deciding which verdicts are refused). The evaluator
+  follows writes in order (a read after a write sees it, both orders from one state; a value that
+  reads a captured mutable before writing it on every path depends on earlier calls: BL4023, G447),
+  reads no body of a reassigned name (G448), holds tuples, and runs
+  `match` on scalars and tuples; the provers read a match as its `if` chain. A CONSISTENT claim in
+  the corpus, the examples or the docs (symmetry/244's scratch array is the one kept on purpose) is a
+  checker gap to close (formalism §4 lists the rules, `blade test ring-prover` holds them), not a claim to
+  leave trusted.
 - **Named runtime functions can self-recurse; mutual recursion is rejected (BL2001)** — a
   body sees only names bound before it. Restructure into one function, or make both
   `static function`s (compile-time, may mutually recurse).

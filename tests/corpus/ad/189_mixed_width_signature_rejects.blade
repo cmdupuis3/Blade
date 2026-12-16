@@ -1,0 +1,10 @@
+// TEST: A function whose signature mixes Float32 and Float64 is refused by ad.grad (rejects)
+// A derivative is computed at the width of the function's own parameters
+// (G480): a Float32 parameter beside a Float64 result has no one width for
+// its cotangents. Convert at the call site or declare the signature at one
+// width (the body may convert inline, ad/188).
+// ERROR: BL5500
+// ERROR-CONTAINS: not all one float width
+import ad
+function f(x: Float32) -> Float64 = Float64(x) * Float64(x)
+let r = ad.grad(f)(Float32(3.0))

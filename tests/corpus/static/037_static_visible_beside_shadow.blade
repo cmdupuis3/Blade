@@ -1,0 +1,22 @@
+// TEST: a let static stays the static outside the body that hides its name
+// G425, the control: the parameter and the local hide `len` in their own
+// bodies only, and a top-level block's local only in that block.
+let static len = 5
+function hidden(len: Int64) -> Int64 = reduce(0..len, (+))
+function seen() -> Int32 = {
+    let xs = replicate(len, 1) |> compute
+    reduce(xs, (+))
+}
+let in_block = {
+    let len: Int64 = 3
+    reduce(0..len, (+))
+}
+let after = replicate(len, 2) |> compute
+let xs: Array<Int64 like Idx<len>> = [1, 2, 3, 4, 5]
+let h = hidden(4)
+let s = seen()
+// EXPECT: in_block = 3
+// EXPECT: after = [2, 2, 2, 2, 2]
+// EXPECT: xs = [1, 2, 3, 4, 5]
+// EXPECT: h = 6
+// EXPECT: s = 5

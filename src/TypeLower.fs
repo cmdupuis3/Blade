@@ -98,6 +98,14 @@ let evalStaticIntExpr (env: TypeEnv) (expr: Expr) : int option =
         | Ok (StaticEval.SVInt v) -> Some (int v)
         | _ -> None
 
+/// The full Int64 value of an integer expression over literals, `let static`
+/// values and static functions; None for anything else (a float included --
+/// evalConstExpr would truncate one).
+let evalStaticInt64Expr (env: TypeEnv) (expr: Expr) : int64 option =
+    match StaticEval.evalExpr (staticEnvOf env) StaticEval.maxSteps expr with
+    | Ok (StaticEval.SVInt v) -> Some v
+    | _ -> None
+
 /// Evaluate an expression to its raw StaticValue under the same full static
 /// contract as evalStaticIntExpr. For type arguments whose payload is
 /// structured rather than an int (the IrrepsIdx spec: an array of triples,

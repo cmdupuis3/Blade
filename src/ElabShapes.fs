@@ -321,14 +321,25 @@ let private literalShape (e: Expr) : Shaped =
 /// is fixed by its context (formalism 2.4), and every routine the elaborators generate takes Float64 -- the ascription
 /// states that context for the intrinsic markers too (`__math_matmul` has no parameter to adapt to). Anything else is
 /// returned unchanged.
-let ascribeFloatLiteral (e: Expr) : Expr =
+let ascribeFloatLiteralNamed (elemName: string) (e: Expr) : Expr =
     match e.Kind with
     | ExprKind.ExprArrayLit _ ->
         match literalDims e with
         | Some (dims, leaves) when leaves |> List.forall isFloatLeaf ->
-            inheritSpan e (ExprTyped (e, TyArray (TyNamed ("Float64", []), dims |> List.map litIdx)))
+            inheritSpan e (ExprTyped (e, TyArray (TyNamed (elemName, []), dims |> List.map litIdx)))
         | _ -> e
     | _ -> e
+
+let ascribeFloatLiteral (e: Expr) : Expr = ascribeFloatLiteralNamed "Float64" e
+
+/// Is this an inline float array literal (as written) -- the operand `ascribeFloatLiteralNamed` would ascribe?
+let isFloatArrayLiteral (e: Expr) : bool =
+    match e.Kind with
+    | ExprKind.ExprArrayLit _ ->
+        match literalDims e with
+        | Some (_, leaves) -> leaves |> List.forall isFloatLeaf
+        | None -> false
+    | _ -> false
 
 /// Shape inference for COMPUTED arrays: `method_for(range<...>) <@> kernel [|> compute]` has no declared TyArray, but
 /// its iteration space IS its shape -- one axis per range slot, halo slots shrunk to their interior (interior = n - (hi
@@ -591,6 +602,24 @@ let bindParam (env: Env) (sc: Scope) (name: string) (ty: TypeExpr option) : Scop
 
 // The query the elaborators make
 
+// Coded refusals. An op's refusal leaves its domain as the domain's code (BL5200 for math); a refusal that IS a
+// language rule keeps that rule's code -- two widths in one call is BL3020, as everywhere else. The code rides in
+// the message text (the elaborators' error channel is a string), written and read only by these two functions, and
+// is passed through unwrapped wherever a message is wrapped (arrayShape, scratchShape).
+let private codedMark = "\u0001"
+
+/// A refusal with its own diagnostic code, carried through an elaborator's string error channel.
+let codedRefusal (code: string) (message: string) : string = $"{codedMark}{code}{codedMark}{message}"
+
+/// The code and message of a refusal `codedRefusal` made; None for an ordinary one.
+let decodeRefusal (message: string) : (string * string) option =
+    if message.StartsWith codedMark then
+        let rest = message.Substring codedMark.Length
+        match rest.IndexOf codedMark with
+        | k when k > 0 -> Some (rest.Substring (0, k), rest.Substring (k + codedMark.Length))
+        | _ -> None
+    else None
+
 /// The array shape of an op's operand, or the coded message's text: `{what}: {label} has no static array shape --
 /// {why}; {steer}`. `steer` is the domain's sentence on WHY it needs the shape and how to supply one.
 let arrayShape (env: Env) (scope: Scope) (what: string) (steer: string) (e: Expr) : Result<string * ArrayShape, string> =
@@ -600,6 +629,7 @@ let arrayShape (env: Env) (scope: Scope) (what: string) (steer: string) (e: Expr
     | Ok (VTuple cs) ->
         Error $"{what}: {label} is a tuple of {cs.Length} values, not an array -- destructure it (`let (a, b) = ...`) or project one component (`t[0]`)"
     | Ok VScalar -> Error $"{what}: {label} is not an array"
+    | Error why when (decodeRefusal why).IsSome -> Error why
     | Error why -> Error $"{what}: {label} has no static array shape -- {why}; {steer}"
 
 /// Every axis's static extent, or the message naming the operand.
@@ -613,7 +643,111 @@ let isFloat64Elem (aliases: Map<string, TypeExpr>) (ty: TypeExpr) =
     | TyFloat64 | TyNamed (("Float64" | "Float" | "Double"), _) -> true
     | _ -> false
 
-/// For an op whose generated routine takes Float64 (math, sgs): the operand must be known to be Float64 -- a literal
+/// Is this element Float32 (units and aliases seen through)?
+let isFloat32Elem (aliases: Map<string, TypeExpr>) (ty: TypeExpr) =
+    match resolveTop aliases ty with
+    | TyFloat32 | TyNamed ("Float32", _) -> true
+    | _ -> false
+
+/// The real width a domain op computes at: its operands' (formalism 2.4: an op works at the width of its operands and
+/// returns that width; Complex64 goes with Float32, Complex128 with Float64).
+type FloatWidth =
+    | W32
+    | W64
+
+let widthName (w: FloatWidth) = match w with W32 -> "Float32" | W64 -> "Float64"
+let complexWidthName (w: FloatWidth) = match w with W32 -> "Complex64" | W64 -> "Complex128"
+
+let private scalarIntrinsics =
+    set [ "exp"; "log"; "sqrt"; "abs"; "sin"; "cos"; "tan"; "tanh"; "floor"; "ceil"; "lgamma"; "pow"; "min"; "max" ]
+
+/// The float width of a SCALAR expression as far as an elaborator can read it before type checking (D4): a width cast
+/// `Float32(e)` / `Float64(e)`, an ascription, a name `lookup` answers (a module scalar, an array whose element it
+/// reads, a function's declared return), arithmetic and the float intrinsics over those. A literal reads nothing (it
+/// takes its context's width) and so does anything else; None leaves the choice to the caller.
+let rec scalarWidth (lookup: string -> FloatWidth option) (e: Expr) : FloatWidth option =
+    let first (es: Expr list) = es |> List.tryPick (scalarWidth lookup)
+    let ofName (n: string) = match n with "Float32" -> Some W32 | "Float64" -> Some W64 | _ -> None
+    match e.Kind with
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar c }, [ _ ]) when (ofName c).IsSome -> ofName c
+    | ExprKind.ExprTyped (_, TyNamed (n, [])) -> ofName n
+    | ExprKind.ExprTyped (_, TyFloat32) -> Some W32
+    | ExprKind.ExprTyped (_, TyFloat64) -> Some W64
+    | ExprKind.ExprVar n -> lookup n
+    | ExprKind.ExprBinOp (_, (OpAdd | OpSub | OpMul | OpDiv | OpCaret), a, b) -> first [ a; b ]
+    | ExprKind.ExprUnaryOp (OpNeg, a) -> scalarWidth lookup a
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, args) when Set.contains f scalarIntrinsics -> first args
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, _) -> lookup f
+    | ExprKind.ExprIf (_, t, f) -> first [ t; f ]
+    | _ -> None
+
+/// A float-literal-only scalar expression (float literals, integer literals beside them, arithmetic): its binding is a
+/// Float32 VARIABLE by the literal default (formalism 2.4) when nothing else fixes it.
+let isFloatLiteralScalar (e: Expr) : bool =
+    // A literal that does not fit Float32 (overflow, or a nonzero value that rounds to zero) defaults to Float64.
+    let fits32 (x: float) = x = 0.0 || (let f = float32 x in f <> 0.0f && not (System.Single.IsInfinity f))
+    let rec lits (e: Expr) : (bool * bool) option =   // (all literal arithmetic, saw a float literal)
+        match e.Kind with
+        | ExprKind.ExprLit (LitFloat x) when not (fits32 x) -> None
+        | ExprKind.ExprLit (LitFloat _) -> Some (true, true)
+        | ExprKind.ExprLit (LitInt _) -> Some (true, false)
+        | ExprKind.ExprUnaryOp (OpNeg, a) -> lits a
+        | ExprKind.ExprBinOp (_, (OpAdd | OpSub | OpMul | OpDiv), a, b) ->
+            match lits a, lits b with
+            | Some (_, fa), Some (_, fb) -> Some (true, fa || fb)
+            | _ -> None
+        | _ -> None
+    match lits e with
+    | Some (_, sawFloat) -> sawFloat
+    | None -> false
+
+/// A float-literal-only scalar expression with a leaf that does not fit Float32: its binding defaults to Float64.
+let isWideFloatLiteralScalar (e: Expr) : bool =
+    let rec lits (e: Expr) : bool option =   // Some sawWide when the tree is literal arithmetic
+        match e.Kind with
+        | ExprKind.ExprLit (LitFloat x) ->
+            Some (not (x = 0.0 || (let f = float32 x in f <> 0.0f && not (System.Single.IsInfinity f))))
+        | ExprKind.ExprLit (LitInt _) -> Some false
+        | ExprKind.ExprUnaryOp (OpNeg, a) -> lits a
+        | ExprKind.ExprBinOp (_, (OpAdd | OpSub | OpMul | OpDiv), a, b) ->
+            match lits a, lits b with
+            | Some wa, Some wb -> Some (wa || wb)
+            | _ -> None
+        | _ -> None
+    lits e = Some true
+
+/// THE element width of an op's operand (the one question every generator asks before it spells a type): Float32 --
+/// declared, or an unannotated float literal's default -- is W32; Float64 is W64. Any other USER-declared element is
+/// the op's to accept as before #62 (W64: the checker and the generated routine judge it, a Hermitian Complex128 eigh
+/// among them); any other INFERRED element is refused here with the fix.
+let elemWidth (env: Env) (what: string) (label: string) (s: ArrayShape) : Result<FloatWidth, string> =
+    match s.Elem with
+    | ElemDeclared t | ElemDefault (t, _) when isFloat32Elem env.Aliases t -> Ok W32
+    | ElemDeclared t when isFloat64Elem env.Aliases t -> Ok W64
+    | _ when s.UserElem -> Ok W64
+    | ElemDeclared _ ->
+        Error $"{what}: {label} does not have Float32 or Float64 elements (the op takes real float arrays)"
+    | ElemDefault (_, note) ->
+        Error $"{what}: {label} does not have float elements -- {note}; write float literals (`1.0`) or annotate it (`let x: Array<Float64 like Idx<n>, ...> = ...`)"
+    | ElemUnknown why | ElemComputed why ->
+        Error $"{what}: the element type of {label} is not statically known ({why}); annotate it (`let x: Array<Float64 like Idx<n>, ...> = ...`)"
+
+/// One width for an op's operands, as `elemWidth` reads each: two different widths are refused (BL3020, nothing
+/// converts implicitly). `operands` are (label, shape) pairs of the NON-literal array operands.
+let agreedWidth (env: Env) (what: string) (operands: (string * ArrayShape) list) : Result<FloatWidth option, string> =
+    operands |> List.fold (fun acc (label, s) ->
+        acc |> Result.bind (fun (seen: (string * FloatWidth) option) ->
+            elemWidth env what label s |> Result.bind (fun w ->
+                match seen with
+                | Some (l0, w0) when w0 <> w ->
+                    Error (codedRefusal "BL3020"
+                             $"implicit numeric conversion: {what}: {l0} has {widthName w0} elements and {label} has {widthName w} elements, and Blade converts nothing implicitly. Convert one of them with the type in call position -- {widthName w0}(x) or {widthName w}(x)")
+                | Some _ -> Ok seen
+                | None -> Ok (Some (label, w)))))
+        (Ok None)
+    |> Result.map (Option.map snd)
+
+/// For an op whose generated routine takes Float64 (sgs): the operand must be known to be Float64 -- a literal
 /// defaulted to Float32, a complex spectrum, a computed map or a declared Float32 array is refused HERE, with the fix,
 /// rather than reaching the checker as a mismatch against the generated routine's parameter (whose message would
 /// name the routine's internal name).
@@ -837,6 +971,8 @@ let scratchShape (scratchPrefix: string) (elab: ElabOpFn) : DomainShapeFn =
         let env' = withGen env (genLookup st)
         match elab st env' scope op args with
         | Ok e -> shapeOf env' scope e
+        // A coded refusal is the language's, not a shape question: it travels unwrapped, so the code survives.
+        | Error msg when (decodeRefusal msg).IsSome -> Error msg
         | Error msg -> Error $"the op itself is refused ({msg})"
 
 // The rewrite walker (one copy for every expression-level domain elaborator)
@@ -1113,4 +1249,5 @@ let expandDomain (path: string) (prefix: string) (code: string) (elab: ElabOpFn)
         (Ok [])
     |> Result.map (fun ms -> { program with Modules = ms })
     |> Result.mapError (fun msg ->
+        let (code, msg) = defaultArg (decodeRefusal msg) (code, msg)
         [ Blade.Diagnostics.mkError code (Blade.Diagnostics.Codes.phaseOfCode code) (synthSpan ()) msg ])

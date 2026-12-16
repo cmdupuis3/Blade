@@ -1,0 +1,7 @@
+// TEST: An annotated index value beside a float is refused as an integer is (rejects)
+// An index value is an integer (formalism 2.4, 3.10): `i * 0.5` converts
+// nothing implicitly, BL3020, exactly as the unannotated kernel parameter;
+// `Float64(i) * 0.5` is the conversion.
+// ERROR: BL3020 @ 6:55
+type I = Idx<5>
+let d = method_for(range<I>) <@> lambda(i: Nat<I>) -> i * 0.5 |> compute

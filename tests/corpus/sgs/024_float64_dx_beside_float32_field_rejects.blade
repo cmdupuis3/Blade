@@ -1,0 +1,7 @@
+// TEST: sgs.grad of a Float32 field with a Float64 spacing is refused (rejects)
+// D4: the former works at the field's width; a Float64 dx is an implicit conversion at the call (BL3020).
+import sgs as sgs
+let U: Array<Float32 like Idx<3>, Idx<4>, Idx<4>, Idx<4>> = method_for(range<Idx<3>, Idx<4>, Idx<4>, Idx<4>>) <@> lambda(c, i, j, k) -> Float32(c) + Float32(i) |> compute
+let dx: Float64 = 0.5
+let G = sgs.grad(U, dx)
+// ERROR: BL3020

@@ -108,10 +108,25 @@ let isComplexMathIntrinsic (name: string) : bool = Set.contains name complexMath
 // `syn` stamps each node with the ambient `synthSpan` (set to the
 // differentiated decl's span in expand).
 let internal fLit (v: float) = syn (ExprLit (LitFloat v))
-/// AD's materialized cotangents/tangents use Float64, including a zero buffer
-/// with no typed operand from which literal-width inference could learn it.
+/// THE WIDTH A DERIVATIVE IS COMPUTED AT (the owner's decision D4, G480): the
+/// width of the differentiated function's own parameters and result --
+/// Float64, or Float32 with its cotangents, tangents, seeds, zero buffers and
+/// rule coefficients all Float32. One value per
+/// synthesis request (`Ctx.Width`), threaded to every generator site; the
+/// Float64 record spells exactly what the transform always emitted.
+type internal AdWidth =
+    { /// The real element type every synthesized float is ascribed.
+      Ty: TypeExpr
+      /// Its cast spelling, `Float64(e)` / `Float32(e)`.
+      Name: string }
+
+let internal adW64 : AdWidth = { Ty = TyFloat64; Name = "Float64" }
+let internal adW32 : AdWidth = { Ty = TyFloat32; Name = "Float32" }
+
+/// A float literal ascribed the working width (a zero buffer, a seed): there
+/// is no typed operand from which literal-width inference could learn it.
 /// Keep ordinary fLit flexible for the scalar derivative simplifiers.
-let internal f64Lit (value: float) = syn (ExprTyped (fLit value, TyFloat64))
+let internal wLit (w: AdWidth) (value: float) = syn (ExprTyped (fLit value, w.Ty))
 let internal iLit (n: int64) = syn (ExprLit (LitInt n))
 let internal v (name: string) = syn (ExprVar name)
 let internal add a b = syn (ExprBinOp (Elementwise, OpAdd, a, b))
@@ -120,16 +135,48 @@ let internal mul a b = syn (ExprBinOp (Elementwise, OpMul, a, b))
 let internal div a b = syn (ExprBinOp (Elementwise, OpDiv, a, b))
 let internal pow a b = syn (ExprBinOp (Elementwise, OpCaret, a, b))
 let internal neg a = syn (ExprUnaryOp (OpNeg, a))
-/// `Float64(e)` -- the explicit conversion the mixing rule (formalism 2.4)
+/// `Float64(e)` (at the working width, `Float32(e)` under a Float32 function) -- the explicit conversion the mixing rule (formalism 2.4)
 /// requires where a rule's coefficient may be an integer: the power rule's
 /// `e * b^(e - 1)` over an Int exponent `k` is `Float64(k) * b^(Float64(k) - 1.0)`.
 /// The identity on a Float64 value; AD differentiates a float-target cast as
 /// the identity map (GradSweeps' cast arm). A float literal needs no cast.
-let internal asF64 (e: Expr) =
+let internal asW (w: AdWidth) (e: Expr) =
     match e.Kind with
     | ExprKind.ExprLit (LitFloat _) -> e
-    | _ -> syn (ExprApp (syn (ExprVar "Float64"), [e]))
+    | _ -> syn (ExprApp (syn (ExprVar w.Name), [e]))
 let internal call name args = syn (ExprApp (v name, args))
+
+/// The real float width a value is NAMED at by a cast on its arithmetic spine
+/// (`Float64(x) * Float64(x)` is Float64), or None when nothing names one
+/// (the value is then at the function's own width, every float of the
+/// signature being one width). The cast rule of the reverse sweep reads it
+/// (G481), and so does the refusal of a local at another width.
+let rec internal castWidthOf (e: Expr) : string option =
+    match e.Kind with
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar ("Float32" | "Float64" as n) }, [ _ ]) -> Some n
+    | ExprKind.ExprBinOp (_, (OpAdd | OpSub | OpMul | OpDiv), l, r) ->
+        (match castWidthOf l with
+         | Some w -> Some w
+         | None -> castWidthOf r)
+    | ExprKind.ExprBinOp (_, OpCaret, b, _) -> castWidthOf b
+    | ExprKind.ExprUnaryOp (OpNeg, x) | ExprKind.ExprPure x | ExprKind.ExprCompute x -> castWidthOf x
+    // An ascription names its width (`let y: Float64 = ...`).
+    | ExprKind.ExprTyped (_, (TyFloat64 | TyNamed ("Float64", _))) -> Some "Float64"
+    | ExprKind.ExprTyped (_, (TyFloat32 | TyNamed ("Float32", _))) -> Some "Float32"
+    | ExprKind.ExprTyped (x, _) -> castWidthOf x
+    // An intrinsic computes at its operands' width (`fma`, `atan2`, `sqrt`).
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, args)
+        when isMathIntrinsic f || isBinaryMathIntrinsic f || isTernaryMathIntrinsic f ->
+        args |> List.tryPick castWidthOf
+    | _ -> None
+
+/// The width record a cast name spells, for a rule coefficient built beside
+/// a value of that width (the power rule's `Float64(k)` under `Float64(x) ^ k`).
+let internal widthNamed (fallback: AdWidth) (name: string option) : AdWidth =
+    match name with
+    | Some "Float64" -> adW64
+    | Some "Float32" -> adW32
+    | _ -> fallback
 /// `e - 1` in the exponent's OWN numeric type: the power rule's base term
 /// `e * b^(e - 1)` must raise `b` by the same ALGORITHM the primal used, and
 /// `^` is polymorphic in its exponent (formalism 2.4): Float^Int is the
@@ -276,6 +323,9 @@ type internal Ctx = {
     /// (kernel name, arity), holding the SHAPE over canonical slot names.
     /// Same request-scoping rationale as `NormMemo`.
     PackMemo: System.Collections.Generic.Dictionary<string * int, Expr>
+    /// The width this request differentiates at (G480): set per request from
+    /// the function's declared types (Grad.synthesize*), Float64 otherwise.
+    Width: AdWidth
 }
 
 /// Every identifier the program being synthesized spells (references and
@@ -884,13 +934,13 @@ let internal convertBody (fname: string) (body: Expr) : Result<NStmt list * Expr
 let internal (|ConstFill|_|) (e: Expr) =
     match e.Kind with
     | ExprKind.ExprCompute { Kind = ExprKind.ExprReplicate (cnt, { Kind = ExprKind.ExprPure { Kind = ExprKind.ExprLit lit } }) }
-    | ExprKind.ExprCompute { Kind = ExprKind.ExprReplicate (cnt, { Kind = ExprKind.ExprPure { Kind = ExprKind.ExprTyped ({ Kind = ExprKind.ExprLit lit }, TyFloat64) } }) } -> Some (cnt, lit)
+    | ExprKind.ExprCompute { Kind = ExprKind.ExprReplicate (cnt, { Kind = ExprKind.ExprPure { Kind = ExprKind.ExprTyped ({ Kind = ExprKind.ExprLit lit }, (TyFloat64 | TyFloat32)) } }) } -> Some (cnt, lit)
     | _ -> None
 
 /// A ConstFill of the same count with the fill value zeroed.
-let internal zeroFill (cnt: Expr) : Expr =
+let internal zeroFill (w: AdWidth) (cnt: Expr) : Expr =
     let re k = inheritSpan cnt k
-    re (ExprCompute (re (ExprReplicate (cnt, re (ExprPure (f64Lit 0.0))))))
+    re (ExprCompute (re (ExprReplicate (cnt, re (ExprPure (wLit w 0.0))))))
 
 /// The constant zero fill the pipeline synthesizes (`zeroFill`, or the tape
 /// start of a recursive array, gap G118), spelled as the zero FORMER
@@ -902,20 +952,20 @@ let internal zeroFill (cnt: Expr) : Expr =
 /// a 100,001-step recurrence tape and cotangent took minutes to `check`.
 /// The former is O(1) AST, lowered as a dense fill loop -- the spelling
 /// TypeCheckInfer `zerosOver` and `zeroFillOfDims` (G68) already use.
-/// Same values: +0.0 in every cell. Only the pipeline Float64 zero
-/// (`f64Lit 0.0`, an ascribed literal) is matched; a user fill is untouched.
-let internal (|LargeZeroFill|_|) (e: Expr) : int64 option =
+/// Same values: +0.0 in every cell. Only the pipeline zero (`wLit w 0.0`,
+/// an ascribed literal at either width) is matched; a user fill is untouched.
+let internal (|LargeZeroFill|_|) (e: Expr) : (int64 * TypeExpr) option =
     match e with
     | { Kind = ExprKind.ExprCompute { Kind = ExprKind.ExprReplicate ({ Kind = ExprKind.ExprLit (LitInt n) },
-                                                                       { Kind = ExprKind.ExprPure { Kind = ExprKind.ExprTyped ({ Kind = ExprKind.ExprLit (LitFloat z) }, TyFloat64) } }) } }
-        when n > 4096L && z = 0.0 && not (System.Double.IsNegative z) -> Some n
+                                                                       { Kind = ExprKind.ExprPure { Kind = ExprKind.ExprTyped ({ Kind = ExprKind.ExprLit (LitFloat z) }, ((TyFloat64 | TyFloat32) as ty)) } }) } }
+        when n > 4096L && z = 0.0 && not (System.Double.IsNegative z) -> Some (n, ty)
     | _ -> None
 
-let internal zeroFormerOfCount (n: int64) : Expr =
+let internal zeroFormerOfCount (n: int64) (ty: TypeExpr) : Expr =
     let ps : LambdaParam list = [ { Name = "__zfill"; Type = None; Default = None; NameSpan = noSpan } ]
     syn (ExprCompute (syn (ExprBinOp (Elementwise, OpApply,
                                       syn (ExprMethodFor [ syn (ExprRange [ TyIdx (syn (ExprLit (LitInt n))) ]) ]),
-                                      syn (ExprLambda (ps, None, syn (ExprTyped (syn (ExprLit (LitFloat 0.0)), TyFloat64))))))))
+                                      syn (ExprLambda (ps, None, syn (ExprTyped (syn (ExprLit (LitFloat 0.0)), ty))))))))
 
 /// The C1 LINEAR CLOSURE: combinator forms that only REINDEX or WRAP, so
 /// their tangent is the same form applied to the tangents of their

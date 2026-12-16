@@ -170,6 +170,14 @@ module ClaimVerdicts =
     let consistent = "CONSISTENT"
     let unevaluated = "UNEVALUATED"
     let licence = "LICENCE"
+    /// WHICH VERDICTS ARE REFUSED (the owner's decision 2 of deep review 2:
+    /// a claim outside what the checker reads is refused, BL4023, not
+    /// trusted). The one place the choice lives: CONSISTENT stays accepted
+    /// for now -- adding `|| v = consistent` would refuse it too.
+    let refuses (v: string) = v = unevaluated
+    /// The reason of a claim whose value reads state earlier calls left (G447).
+    let staleReason (name: string) =
+        $"the value may depend on earlier calls: it reads `{name}` before the body has written the whole of it on every path, so it can return what earlier calls left there, and compact storage changes which calls happen and in what order"
     /// The plan rule the records carry.
     let rule = "symmetry-claim"
     /// Worst first: a group's verdict is the worst of its pairs'.
@@ -179,23 +187,35 @@ module ClaimVerdicts =
         elif v = consistent then 2
         elif v = licence then 1
         else 0
+    /// A compiler-made copy of a declaration (`t__share1`,
+    /// TypeCheckInferDecl's sharing copies) repeats its source's claim. Named
+    /// by that suffix exactly: a user or module name with `__` in it
+    /// (`Lib__f`) is a claim of its own.
+    let isDeclCopy (owner: string) =
+        System.Text.RegularExpressions.Regex.IsMatch(owner, "__share[0-9]+$")
     let record (span: Span) (owner: string) (claim: string) (verdict: string) (reason: string) =
-      // A compiler-made copy of a declaration (`t__share1`) repeats its
-      // source's claim: the source's record is the one.
-      if not (owner.Contains "__") then
+      // A copy's source holds the record.
+      if not (isDeclCopy owner) then
         IdeDeductions.addClaim { CSpan = span; COwner = owner; CClaim = claim; CVerdict = verdict; CReason = reason }
         Blade.Effects.Decisions.record
             { Rule = rule; Version = 1; Span = span
               Subject = $"{claim} on {owner}"
               Outcome = Blade.Effects.Applied
               Evidence = [ $"verdict: {verdict}"; $"reason: {reason}" ] }
+    /// Record one claim's verdict and answer its refusal (BL4023) when
+    /// `refuses` says so. A compiler-made copy (`t__share1`) is its source's
+    /// claim: neither recorded nor refused twice.
+    let recordOrRefuse (span: Span) (owner: string) (claim: string) (verdict: string) (reason: string) : TypeError option =
+        record span owner claim verdict reason
+        if refuses verdict && not (isDeclCopy owner) then Some (ClaimUnevaluated (owner, claim, reason))
+        else None
     /// The two kinds of proof. The parity tables prove a MIRROR-EXACT law:
     /// both orders of the body are the same floating-point computation. The
     /// ring normal form proves equality as polynomials: exact for (wrapping)
     /// integers, and for floats up to rounding, because it reassociates.
     let provedMirror = "mirror-exact (the parity tables: both orders are the same floating-point computation)"
     let provedRing = "equal as polynomials (the ring normal form: exact for integers; floats up to rounding)"
-    let provedCases = "equal by cases on the order of the parameters (exact for integers; for floats up to the sign of a zero)"
+    let provedCases = "equal by cases on the order of the parameters and the truth of the other conditions (exact for integers; for floats up to the sign of a zero)"
     /// The reason text of a proof of one pair.
     let rec proofText (k: Blade.Deduce.ProofKind) : string =
         match k with

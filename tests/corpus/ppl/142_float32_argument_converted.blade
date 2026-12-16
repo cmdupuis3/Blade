@@ -1,5 +1,8 @@
-// TEST: PPL converts a Float32 argument to Float64
+// TEST: a Float32 evaluation point makes the log-density a Float32 one
 import ppl as ppl
+// D4 (formalism 2.4): a former works at its operands' width, so a Float32 VARIABLE passed as the evaluation point
+// makes the log-density Float32 (the literal parameters take its width). Before D4 it was CONVERTED to Float64 and
+// the pin was -1.75551212244156, the widened Float32 0.1. The earlier note, kept for that history:
 // Round 6 (numeric defaults): PPL computes in Float64 this round, and a user
 // scalar the elaborator hoists is read through a Float64 cast -- so a Float32
 // VARIABLE passed as an evaluation point (or weight, or family parameter) is
@@ -8,4 +11,4 @@ import ppl as ppl
 // 0.1 (-1.75551212348465, ppl/141).
 let w: Float32 = 0.1
 let lp = ppl.logpdf(gaussian(1.5, 2.0), w)
-// EXPECT: lp = -1.75551212244156
+// EXPECT: lp = -1.75551

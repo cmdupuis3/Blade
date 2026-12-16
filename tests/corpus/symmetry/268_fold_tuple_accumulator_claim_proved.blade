@@ -1,0 +1,12 @@
+// TEST: Fold Tuple Accumulator Claim Proved
+// A fold whose accumulator is a tuple of statistics: the evaluator holds
+// tuple values, and the provers judge member by member (ledger G449) --
+// comm on each member under the swap, associativity on each member of the
+// composed kernel. Before, the claim stopped at the tuple (BL4023 in this
+// round; trusted on master).
+let A = Float64(0..20) * 0.5 + 1.0
+let P = method_for(A) <@> lambda(x) -> (x, x * 2.0) |> compute
+let s = reduce(P, lambda(p, q) where comm(p, q) -> (p[0] + q[0], p[1] + q[1] * 1.0))
+let (s0, s1) = s
+// EXPECT: s0 = 115.0
+// EXPECT: s1 = 230.0

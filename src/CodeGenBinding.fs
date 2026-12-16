@@ -7057,7 +7057,7 @@ and genReduceBindingInner (ctx: CodeGenContext) (binding: IRBinding) (builder: I
     // keeps the serial chain, and the plan and the omp census say why.
     let foldFailRefusal =
         match resolveCallable kernelExpr with
-        | Some c when c.Params.Length = 2 && fpReassocEnabled () && foldReorderLicensed c ->
+        | Some c when c.Params.Length = 2 && fpReassocEnabled () && foldReorderClaimed c ->
             foldReassocRefusal ctx.DeferredComputations c
         | _ -> None
     let parallelFold =
@@ -7129,6 +7129,10 @@ and genReduceBindingInner (ctx: CodeGenContext) (binding: IRBinding) (builder: I
         // Decision 6 (L3): the kernel may fail, so no team.
         | Some c when c.Params.Length = 2 && c.IsOmpParallel && foldFailRefusal.IsSome ->
             [ $"{ind}// {(ompSuppressedPhrase (foldReassocOmpReason foldFailRefusal.Value))}" ]
+        // G444: a `comm` licence reorders only a kernel proved associative.
+        | Some c when c.Params.Length = 2 && c.IsOmpParallel && not (foldReorderLicensed c)
+                      && not (callableMayWrite c) && (foldKernelBuiltinOp c).IsNone ->
+            [ $"{ind}// {(ompSuppressedPhrase (foldAssocRefusal c |> Option.defaultWith (fun () -> unlicensedFoldForm c)))}" ]
         // The BUILD-WIDE twin of the veto above: BLADE_FP_REPRO=1 is `where
         // repro` on every fold kernel at once, so an `omp` request it declines
         // gets the same census line, naming the knob.
@@ -9324,7 +9328,9 @@ and private genReduceComputeSingleLeaf (ctx: CodeGenContext) (binding: IRBinding
     // licence reorders VALUES, not failures. Read only in a build that
     // reorders: the repro build's chunk plan and row slots are unchanged.
     let foldFailRefusal =
-        if not (fpReassocEnabled ()) || not licensedByClause then None
+        // Judged against the clause licence before associativity (G444), so
+        // a kernel that may fail is reported as such.
+        if not (fpReassocEnabled ()) || not (foldReorderClaimed callable && not mapBodyWrites) then None
         else foldReassocRefusal ctx.DeferredComputations callable
     let licensedFold = licensedByClause && foldFailRefusal.IsNone
     // G51 (Codex diff review of W1-A2, finding 1): a team over
@@ -10229,8 +10235,8 @@ and private genReduceFoldNestLines (ctx: CodeGenContext) (ind: string) (name: st
                    Some $"threaded complete rows (repro): {rows} row folds into indexed slots, the outer chain serial in ascending order from its seed"
                | _ -> None
            let form =
-               if mapBodyWrites then "serial (the map kernel writes a captured binding: its evaluations are ordered side effects; no lane, simd or thread form)" elif not (foldReorderLicensed callable) then unlicensedFoldForm callable
-               elif foldFailRefusal.IsSome then foldReassocSerialForm foldFailRefusal.Value
+               if mapBodyWrites then "serial (the map kernel writes a captured binding: its evaluations are ordered side effects; no lane, simd or thread form)" elif foldFailRefusal.IsSome then foldReassocSerialForm foldFailRefusal.Value
+               elif not (foldReorderLicensed callable) then unlicensedFoldForm callable
                elif rowSlotsForm.IsSome then rowSlotsForm.Value
                elif not (fpReassocEnabled ()) then "serial (repro)"
                elif cg.FoldChunk.IsSome && ompThreadEmissionEnabled () then
@@ -10279,7 +10285,9 @@ and private genReduceFoldNestLines (ctx: CodeGenContext) (ind: string) (name: st
                            "the map kernel writes a captured binding; a fold licence does not make the map's body race-safe (Path B would run it on a team)"
                        elif rowViewOuterCensus.IsSome then rowViewOuterCensus.Value
                        elif foldFailRefusal.IsSome then foldReassocOmpReason foldFailRefusal.Value
-                       else "the fold's outermost level is not a plain rectangular sweep, so it cannot be chunked per thread (Path B)"
+                       else
+                           foldAssocRefusal callable
+                           |> Option.defaultValue "the fold's outermost level is not a plain rectangular sweep, so it cannot be chunked per thread (Path B)"
                    // BLOCK form: a kernel-body fold's lines are
                    // space-joined into a one-line IIFE.
                    [ $"{ind}/* {(ompSuppressedPhrase why)} */" ]

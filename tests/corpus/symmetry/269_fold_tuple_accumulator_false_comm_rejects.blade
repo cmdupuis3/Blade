@@ -1,0 +1,8 @@
+// TEST: Fold Tuple Accumulator False Comm (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: with the two exchanged
+// The twin of symmetry/268 whose second member is p[1] - q[1]: not
+// commutative, refused member by member (ledger G449).
+let A = Float64(0..20) * 0.5 + 1.0
+let P = method_for(A) <@> lambda(x) -> (x, x * 2.0) |> compute
+let s = reduce(P, lambda(p, q) where comm(p, q) -> (p[0] + q[0], p[1] - q[1]))

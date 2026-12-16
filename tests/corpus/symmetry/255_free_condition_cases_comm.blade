@@ -1,0 +1,12 @@
+// TEST: Free Condition Cases Comm
+// Conditions that compare a parameter with a constant are free conditions of
+// the case split: x == 2 and y == 2 each true or false, a true one pinning
+// its parameter to 2. f(2, b) = b, f(b, 2) = b: PROVED by cases.
+let A: Array<Int32 like Idx<5>> = [0, 1, -1, 2, 3]
+let K = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> if x == 2 then y else if y == 2 then x else x + y |> compute
+let k34 = K(3, 4)
+let k43 = K(4, 3)
+let k31 = K(3, 1)
+// EXPECT: k34 = 3
+// EXPECT: k43 = 3
+// EXPECT: k31 = 1

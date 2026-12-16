@@ -360,55 +360,55 @@ let private tables : (string * (string * string option) list * (string * string)
       ("Toolchain.getWithOrigin", [ ("BLADE_BLAS_PREFER", Some " ") ], None, "Env \" \"")
       ("Toolchain.getWithOrigin", [ ("BLADE_BLAS_PREFER", Some " ") ], Some [ ("BLADE_BLAS_PREFER", "") ], "Env \" \"")
       ("Toolchain.getWithOrigin", [ ("BLADE_BLAS_PREFER", Some " ") ], Some [ ("BLADE_BLAS_PREFER", "native") ], "Env \" \"")
-      ("Build.optFlags", [ ("BLADE_MARCH", None); ("BLADE_FP_CONTRACT", None) ], None, "\"-O3 -march=native -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", None); ("BLADE_FP_CONTRACT", Some "") ], None, "\"-O3 -march=native -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", None); ("BLADE_FP_CONTRACT", Some "off") ], None, "\"-O3 -march=native -ffp-contract=off -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", None); ("BLADE_FP_CONTRACT", Some "fast") ], None, "\"-O3 -march=native -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", None); ("BLADE_FP_CONTRACT", Some " on ") ], None, "\"-O3 -march=native -ffp-contract=on -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", None); ("BLADE_FP_CONTRACT", Some "Off") ], None, "\"-O3 -march=native -ffp-contract=Off -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", None); ("BLADE_FP_CONTRACT", Some "0") ], None, "\"-O3 -march=native -ffp-contract=0 -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some ""); ("BLADE_FP_CONTRACT", None) ], None, "\"-O3 -march=native -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some ""); ("BLADE_FP_CONTRACT", Some "") ], None, "\"-O3 -march=native -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some ""); ("BLADE_FP_CONTRACT", Some "off") ], None, "\"-O3 -march=native -ffp-contract=off -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some ""); ("BLADE_FP_CONTRACT", Some "fast") ], None, "\"-O3 -march=native -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some ""); ("BLADE_FP_CONTRACT", Some " on ") ], None, "\"-O3 -march=native -ffp-contract=on -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some ""); ("BLADE_FP_CONTRACT", Some "Off") ], None, "\"-O3 -march=native -ffp-contract=Off -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some ""); ("BLADE_FP_CONTRACT", Some "0") ], None, "\"-O3 -march=native -ffp-contract=0 -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some "off"); ("BLADE_FP_CONTRACT", None) ], None, "\"-O3 -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some "off"); ("BLADE_FP_CONTRACT", Some "") ], None, "\"-O3 -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some "off"); ("BLADE_FP_CONTRACT", Some "off") ], None, "\"-O3 -ffp-contract=off -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some "off"); ("BLADE_FP_CONTRACT", Some "fast") ], None, "\"-O3 -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some "off"); ("BLADE_FP_CONTRACT", Some " on ") ], None, "\"-O3 -ffp-contract=on -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some "off"); ("BLADE_FP_CONTRACT", Some "Off") ], None, "\"-O3 -ffp-contract=Off -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some "off"); ("BLADE_FP_CONTRACT", Some "0") ], None, "\"-O3 -ffp-contract=0 -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " Off "); ("BLADE_FP_CONTRACT", None) ], None, "\"-O3 -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " Off "); ("BLADE_FP_CONTRACT", Some "") ], None, "\"-O3 -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " Off "); ("BLADE_FP_CONTRACT", Some "off") ], None, "\"-O3 -ffp-contract=off -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " Off "); ("BLADE_FP_CONTRACT", Some "fast") ], None, "\"-O3 -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " Off "); ("BLADE_FP_CONTRACT", Some " on ") ], None, "\"-O3 -ffp-contract=on -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " Off "); ("BLADE_FP_CONTRACT", Some "Off") ], None, "\"-O3 -ffp-contract=Off -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " Off "); ("BLADE_FP_CONTRACT", Some "0") ], None, "\"-O3 -ffp-contract=0 -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some "znver3"); ("BLADE_FP_CONTRACT", None) ], None, "\"-O3 -march=znver3 -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some "znver3"); ("BLADE_FP_CONTRACT", Some "") ], None, "\"-O3 -march=znver3 -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some "znver3"); ("BLADE_FP_CONTRACT", Some "off") ], None, "\"-O3 -march=znver3 -ffp-contract=off -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some "znver3"); ("BLADE_FP_CONTRACT", Some "fast") ], None, "\"-O3 -march=znver3 -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some "znver3"); ("BLADE_FP_CONTRACT", Some " on ") ], None, "\"-O3 -march=znver3 -ffp-contract=on -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some "znver3"); ("BLADE_FP_CONTRACT", Some "Off") ], None, "\"-O3 -march=znver3 -ffp-contract=Off -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some "znver3"); ("BLADE_FP_CONTRACT", Some "0") ], None, "\"-O3 -march=znver3 -ffp-contract=0 -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " haswell "); ("BLADE_FP_CONTRACT", None) ], None, "\"-O3 -march=haswell -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " haswell "); ("BLADE_FP_CONTRACT", Some "") ], None, "\"-O3 -march=haswell -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " haswell "); ("BLADE_FP_CONTRACT", Some "off") ], None, "\"-O3 -march=haswell -ffp-contract=off -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " haswell "); ("BLADE_FP_CONTRACT", Some "fast") ], None, "\"-O3 -march=haswell -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " haswell "); ("BLADE_FP_CONTRACT", Some " on ") ], None, "\"-O3 -march=haswell -ffp-contract=on -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " haswell "); ("BLADE_FP_CONTRACT", Some "Off") ], None, "\"-O3 -march=haswell -ffp-contract=Off -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " haswell "); ("BLADE_FP_CONTRACT", Some "0") ], None, "\"-O3 -march=haswell -ffp-contract=0 -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " "); ("BLADE_FP_CONTRACT", None) ], None, "\"-O3 -march= -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " "); ("BLADE_FP_CONTRACT", Some "") ], None, "\"-O3 -march= -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " "); ("BLADE_FP_CONTRACT", Some "off") ], None, "\"-O3 -march= -ffp-contract=off -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " "); ("BLADE_FP_CONTRACT", Some "fast") ], None, "\"-O3 -march= -ffp-contract=fast -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " "); ("BLADE_FP_CONTRACT", Some " on ") ], None, "\"-O3 -march= -ffp-contract=on -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " "); ("BLADE_FP_CONTRACT", Some "Off") ], None, "\"-O3 -march= -ffp-contract=Off -fno-math-errno -fwrapv\"")
-      ("Build.optFlags", [ ("BLADE_MARCH", Some " "); ("BLADE_FP_CONTRACT", Some "0") ], None, "\"-O3 -march= -ffp-contract=0 -fno-math-errno -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", None); ("BLADE_FP_CONTRACT", None) ], None, "\"-O3 -march=native -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", None); ("BLADE_FP_CONTRACT", Some "") ], None, "\"-O3 -march=native -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", None); ("BLADE_FP_CONTRACT", Some "off") ], None, "\"-O3 -march=native -ffp-contract=off -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", None); ("BLADE_FP_CONTRACT", Some "fast") ], None, "\"-O3 -march=native -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", None); ("BLADE_FP_CONTRACT", Some " on ") ], None, "\"-O3 -march=native -ffp-contract=on -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", None); ("BLADE_FP_CONTRACT", Some "Off") ], None, "\"-O3 -march=native -ffp-contract=Off -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", None); ("BLADE_FP_CONTRACT", Some "0") ], None, "\"-O3 -march=native -ffp-contract=0 -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some ""); ("BLADE_FP_CONTRACT", None) ], None, "\"-O3 -march=native -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some ""); ("BLADE_FP_CONTRACT", Some "") ], None, "\"-O3 -march=native -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some ""); ("BLADE_FP_CONTRACT", Some "off") ], None, "\"-O3 -march=native -ffp-contract=off -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some ""); ("BLADE_FP_CONTRACT", Some "fast") ], None, "\"-O3 -march=native -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some ""); ("BLADE_FP_CONTRACT", Some " on ") ], None, "\"-O3 -march=native -ffp-contract=on -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some ""); ("BLADE_FP_CONTRACT", Some "Off") ], None, "\"-O3 -march=native -ffp-contract=Off -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some ""); ("BLADE_FP_CONTRACT", Some "0") ], None, "\"-O3 -march=native -ffp-contract=0 -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some "off"); ("BLADE_FP_CONTRACT", None) ], None, "\"-O3 -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some "off"); ("BLADE_FP_CONTRACT", Some "") ], None, "\"-O3 -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some "off"); ("BLADE_FP_CONTRACT", Some "off") ], None, "\"-O3 -ffp-contract=off -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some "off"); ("BLADE_FP_CONTRACT", Some "fast") ], None, "\"-O3 -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some "off"); ("BLADE_FP_CONTRACT", Some " on ") ], None, "\"-O3 -ffp-contract=on -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some "off"); ("BLADE_FP_CONTRACT", Some "Off") ], None, "\"-O3 -ffp-contract=Off -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some "off"); ("BLADE_FP_CONTRACT", Some "0") ], None, "\"-O3 -ffp-contract=0 -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " Off "); ("BLADE_FP_CONTRACT", None) ], None, "\"-O3 -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " Off "); ("BLADE_FP_CONTRACT", Some "") ], None, "\"-O3 -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " Off "); ("BLADE_FP_CONTRACT", Some "off") ], None, "\"-O3 -ffp-contract=off -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " Off "); ("BLADE_FP_CONTRACT", Some "fast") ], None, "\"-O3 -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " Off "); ("BLADE_FP_CONTRACT", Some " on ") ], None, "\"-O3 -ffp-contract=on -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " Off "); ("BLADE_FP_CONTRACT", Some "Off") ], None, "\"-O3 -ffp-contract=Off -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " Off "); ("BLADE_FP_CONTRACT", Some "0") ], None, "\"-O3 -ffp-contract=0 -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some "znver3"); ("BLADE_FP_CONTRACT", None) ], None, "\"-O3 -march=znver3 -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some "znver3"); ("BLADE_FP_CONTRACT", Some "") ], None, "\"-O3 -march=znver3 -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some "znver3"); ("BLADE_FP_CONTRACT", Some "off") ], None, "\"-O3 -march=znver3 -ffp-contract=off -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some "znver3"); ("BLADE_FP_CONTRACT", Some "fast") ], None, "\"-O3 -march=znver3 -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some "znver3"); ("BLADE_FP_CONTRACT", Some " on ") ], None, "\"-O3 -march=znver3 -ffp-contract=on -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some "znver3"); ("BLADE_FP_CONTRACT", Some "Off") ], None, "\"-O3 -march=znver3 -ffp-contract=Off -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some "znver3"); ("BLADE_FP_CONTRACT", Some "0") ], None, "\"-O3 -march=znver3 -ffp-contract=0 -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " haswell "); ("BLADE_FP_CONTRACT", None) ], None, "\"-O3 -march=haswell -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " haswell "); ("BLADE_FP_CONTRACT", Some "") ], None, "\"-O3 -march=haswell -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " haswell "); ("BLADE_FP_CONTRACT", Some "off") ], None, "\"-O3 -march=haswell -ffp-contract=off -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " haswell "); ("BLADE_FP_CONTRACT", Some "fast") ], None, "\"-O3 -march=haswell -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " haswell "); ("BLADE_FP_CONTRACT", Some " on ") ], None, "\"-O3 -march=haswell -ffp-contract=on -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " haswell "); ("BLADE_FP_CONTRACT", Some "Off") ], None, "\"-O3 -march=haswell -ffp-contract=Off -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " haswell "); ("BLADE_FP_CONTRACT", Some "0") ], None, "\"-O3 -march=haswell -ffp-contract=0 -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " "); ("BLADE_FP_CONTRACT", None) ], None, "\"-O3 -march= -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " "); ("BLADE_FP_CONTRACT", Some "") ], None, "\"-O3 -march= -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " "); ("BLADE_FP_CONTRACT", Some "off") ], None, "\"-O3 -march= -ffp-contract=off -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " "); ("BLADE_FP_CONTRACT", Some "fast") ], None, "\"-O3 -march= -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " "); ("BLADE_FP_CONTRACT", Some " on ") ], None, "\"-O3 -march= -ffp-contract=on -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " "); ("BLADE_FP_CONTRACT", Some "Off") ], None, "\"-O3 -march= -ffp-contract=Off -fno-math-errno -fno-trapping-math -fwrapv\"")
+      ("Build.optFlags", [ ("BLADE_MARCH", Some " "); ("BLADE_FP_CONTRACT", Some "0") ], None, "\"-O3 -march= -ffp-contract=0 -fno-math-errno -fno-trapping-math -fwrapv\"")
       ("Build.llvmOptFlags", [ ("BLADE_MARCH", None) ], None, "\"-O3 -march=native -fno-math-errno -fwrapv\"")
       ("Build.llvmOptFlags", [ ("BLADE_MARCH", Some "") ], None, "\"-O3 -march=native -fno-math-errno -fwrapv\"")
       ("Build.llvmOptFlags", [ ("BLADE_MARCH", Some "1") ], None, "\"-O3 -march=1 -fno-math-errno -fwrapv\"")
@@ -651,7 +651,7 @@ let private tablesT12 : (string * (string * string option) list * string) list =
     [ for march, flag in [ (None, " -march=native"); (Some "", " -march=native"); (Some "off", ""); (Some " Off ", "")
                            (Some "znver3", " -march=znver3"); (Some " haswell ", " -march=haswell"); (Some " ", " -march=") ] ->
         ("Build.optFlags", [ ("BLADE_MARCH", march); ("BLADE_FP_CONTRACT", Some "Off") ],
-         "\"-O3" + flag + " -ffp-contract=off -fno-math-errno -fwrapv\"") ]
+         "\"-O3" + flag + " -ffp-contract=off -fno-math-errno -fno-trapping-math -fwrapv\"") ]
 
 // ---------------------------------------------------------------------------
 // K16, second part: the readers the rest of src/ held (Optimize*, CodeGen*,
@@ -903,7 +903,7 @@ let private k16bTables : (string * K16bReader * string * (string * string option
       ("OptimizePoolReuse.runtimeOn (inline)", K16bInline "poolReuseRuntimeOn", "BLADE_POOL_REUSE", [  ],
        [ "true"; "false" ], "000000000000000000000000000000000010000000000000000000000000")
       ("Build.optFlags", K16bFn ("Blade.Build", "optFlags", [  ]), "BLADE_FP_CONTRACT", [ ("BLADE_MARCH", Some "off") ],
-       [ "\"-O3 -ffp-contract=fast -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract= -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=1 -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=0 -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=on -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=OFF -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=Off -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=off -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=true -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=False -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=yes -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=no -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=NO -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=2 -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=3 -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=4 -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=8 -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=16 -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=64 -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=65 -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=-1 -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=5 -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=garbage -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=lanes -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=4x4 -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=paired -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=6x8 -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=strict -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=TOP -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=top -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=nostream -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=streamed -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=chain -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=literal -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=stencil -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=always -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=b4 -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=gather -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=unshared -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=licensed -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=linear -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=bitmap -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=hash -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=auto -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=prefer -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=FAST -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=body -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=none -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=native -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=library -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=mkl -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=C:\\\\abs -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=rel\\\\dir -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=/abs -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=fmf:off -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=-fmf -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=a, b;c -fno-math-errno -fwrapv\""; "\"-O3 -ffp-contract=root=C:\\\\k16spool,mem=1M,disk=2M -fno-math-errno -fwrapv\"" ], "00123456789abcdefghijklmnopqrstuvwxyzABCDEFGHI0JKLMNOPQRSTUV")
+       [ "\"-O3 -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract= -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=1 -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=0 -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=on -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=OFF -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=Off -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=off -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=true -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=False -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=yes -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=no -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=NO -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=2 -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=3 -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=4 -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=8 -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=16 -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=64 -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=65 -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=-1 -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=5 -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=garbage -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=lanes -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=4x4 -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=paired -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=6x8 -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=strict -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=TOP -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=top -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=nostream -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=streamed -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=chain -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=literal -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=stencil -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=always -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=b4 -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=gather -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=unshared -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=licensed -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=linear -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=bitmap -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=hash -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=auto -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=prefer -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=FAST -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=body -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=none -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=native -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=library -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=mkl -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=C:\\\\abs -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=rel\\\\dir -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=/abs -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=fmf:off -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=-fmf -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=a, b;c -fno-math-errno -fno-trapping-math -fwrapv\""; "\"-O3 -ffp-contract=root=C:\\\\k16spool,mem=1M,disk=2M -fno-math-errno -fno-trapping-math -fwrapv\"" ], "00123456789abcdefghijklmnopqrstuvwxyzABCDEFGHI0JKLMNOPQRSTUV")
     ]
 
 /// The INTENDED changes (review row T12: one parser per knob, the registry's,
@@ -952,19 +952,19 @@ let private k16bT12Groups : (string * string * string option list) list =
        [ Some "0"; Some " off "; Some " true "; Some "False"; Some "yes"; Some "no"; Some " NO "; Some "2"; Some "3"; Some "4"; Some "8"; Some "16"; Some "64"; Some "65"; Some "-1"; Some " 5 "; Some "garbage"; Some "lanes"; Some " 4x4 "; Some "paired"; Some "6x8"; Some "strict"; Some " TOP "; Some "top"; Some "nostream"; Some "streamed"; Some "chain"; Some "literal"; Some "stencil"; Some "always"; Some "b4"; Some "gather"; Some "unshared"; Some "licensed"; Some "linear"; Some "bitmap"; Some "hash"; Some "auto"; Some "prefer"; Some "body"; Some "none"; Some "native"; Some "library"; Some "mkl"; Some "C:\\abs"; Some "rel\\dir"; Some "/abs"; Some "fmf:off"; Some "-fmf"; Some "a, b;c"; Some "root=C:\\k16spool,mem=1M,disk=2M" ])
       ("OptimizeSort.contractOff (inline)", "true",
        [ Some "0"; Some " off "; Some " true "; Some "False"; Some "yes"; Some "no"; Some " NO "; Some "2"; Some "3"; Some "4"; Some "8"; Some "16"; Some "64"; Some "65"; Some "-1"; Some " 5 "; Some "garbage"; Some "lanes"; Some " 4x4 "; Some "paired"; Some "6x8"; Some "strict"; Some " TOP "; Some "top"; Some "nostream"; Some "streamed"; Some "chain"; Some "literal"; Some "stencil"; Some "always"; Some "b4"; Some "gather"; Some "unshared"; Some "licensed"; Some "linear"; Some "bitmap"; Some "hash"; Some "auto"; Some "prefer"; Some "body"; Some "none"; Some "native"; Some "library"; Some "mkl"; Some "C:\\abs"; Some "rel\\dir"; Some "/abs"; Some "fmf:off"; Some "-fmf"; Some "a, b;c"; Some "root=C:\\k16spool,mem=1M,disk=2M" ])
-      ("Build.optFlags", "\"-O3 -ffp-contract=fast -fno-math-errno -fwrapv\"",
+      ("Build.optFlags", "\"-O3 -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv\"",
        [ Some " "; Some "FAST" ])
-      ("Build.optFlags", "\"-O3 -ffp-contract=off -fno-math-errno -fwrapv\"",
+      ("Build.optFlags", "\"-O3 -ffp-contract=off -fno-math-errno -fno-trapping-math -fwrapv\"",
        [ Some "OFF"; Some "Off" ])
-      ("Build.optFlags", "\"-O3 -ffp-contract=false -fno-math-errno -fwrapv\"",
+      ("Build.optFlags", "\"-O3 -ffp-contract=false -fno-math-errno -fno-trapping-math -fwrapv\"",
        [ Some "False" ])
-      ("Build.optFlags", "\"-O3 -ffp-contract=no -fno-math-errno -fwrapv\"",
+      ("Build.optFlags", "\"-O3 -ffp-contract=no -fno-math-errno -fno-trapping-math -fwrapv\"",
        [ Some " NO " ])
-      ("Build.optFlags", "\"-O3 -ffp-contract=top -fno-math-errno -fwrapv\"",
+      ("Build.optFlags", "\"-O3 -ffp-contract=top -fno-math-errno -fno-trapping-math -fwrapv\"",
        [ Some " TOP " ])
-      ("Build.optFlags", "\"-O3 -ffp-contract=c:\\\\abs -fno-math-errno -fwrapv\"",
+      ("Build.optFlags", "\"-O3 -ffp-contract=c:\\\\abs -fno-math-errno -fno-trapping-math -fwrapv\"",
        [ Some "C:\\abs" ])
-      ("Build.optFlags", "\"-O3 -ffp-contract=root=c:\\\\k16spool,mem=1m,disk=2m -fno-math-errno -fwrapv\"",
+      ("Build.optFlags", "\"-O3 -ffp-contract=root=c:\\\\k16spool,mem=1m,disk=2m -fno-math-errno -fno-trapping-math -fwrapv\"",
        [ Some "root=C:\\k16spool,mem=1M,disk=2M" ])
     ]
 

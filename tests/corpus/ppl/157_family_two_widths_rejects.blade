@@ -1,0 +1,9 @@
+// TEST: a family whose parameters have two widths is refused (rejects)
+// D4: one former, one width; Float32 mu beside a Float64 s2 is BL3020, nothing is converted.
+import ppl as ppl
+type S = Idx<5>
+let x: Array<Float32 like S> = [1.2, 0.7, 2.3, 0.4, 1.9]
+let mu: Float32 = 0.5
+let s2: Float64 = 2.0
+let g = ppl.gaussian(mu, s2, 2)
+// ERROR: BL3020

@@ -187,8 +187,7 @@ function comoment_prod(a: Poly<T^1>) where comm(a) -> T^1 = {
 }
 let x = [1.0, 2.0, 3.0]
 let y = [2.0, 4.0, 6.0]
-// stats.mean computes in Float64; convert at this kernel boundary.
-let centered = comoment_prod(Float64(x), Float64(y))
+let centered = comoment_prod(x, y)
 // EXPECT: centered = [2.0, 0.0, 2.0]
 ```
 

@@ -31,6 +31,18 @@ type KernelSignParity =
     | KspEven     // provably f(.., -x, ..) =  f(.., x, ..) in that parameter
     | KspUnknown  // neither provable
 
+/// Is a two-parameter kernel ASSOCIATIVE, as a fold's reorder licence needs
+/// (ledger G444): f(f(a, b), c) = f(a, f(b, c)) over the integers / reals,
+/// rounding not a counterexample (the licensed-fold policy). Judged by
+/// Deduce.proveFoldAssociative where a callable is lowered with a `comm`
+/// licence and a body that is not a builtin operator; read by
+/// CodeGenExprSupport.foldReorderLicensed, the one fold admission.
+type FoldAssociativity =
+    /// Not judged: no clause licence to stand on, or a builtin operator body.
+    | FoldAssocUnjudged
+    | FoldAssocProved of how: string
+    | FoldAssocNotProved of why: string
+
 /// Placement (membership + ranking) class for index types -- the Level-1
 /// axis, orthogonal to the symmetry-transform axis (SymmetryClass): which
 /// tuples are stored and how a tuple ranks to a flat offset.

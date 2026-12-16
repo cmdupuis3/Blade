@@ -1342,6 +1342,8 @@ and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedE
     | TExprApply info -> nestedApplyElemUnits env bound info
     // `compute` is unit-transparent: it forces a computation to a value.
     | TExprCompute inner -> kernelBodyUnits env bound inner
+    // A whole-array negation or conjugate changes no unit (c * conj(c) over meters cells is meters^2).
+    | TExprArrayNegate inner | TExprArrayConjugate inner -> kernelBodyUnits env bound inner
     | _ -> Ok None
 
 /// Derive, ONCE per declaration, how a function builds its return's unit out of
@@ -1455,6 +1457,8 @@ and nestedOperandElemUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e:
         unitRulesForOpWith op lu ru (Some r)))
     | TExprUnaryOp (op, inner) ->
         nestedOperandElemUnits env bound inner |> Result.bind (unitRulesForUnaryOp op)
+    // A whole-array negation or conjugate keeps its operand's cells' unit.
+    | TExprArrayNegate inner | TExprArrayConjugate inner -> nestedOperandElemUnits env bound inner
     | TExprVar (_, varId, _) ->
         match Map.tryFind varId bound with
         | Some u -> Ok u
@@ -1613,54 +1617,68 @@ Bool) and combine the results, or compare tuples of scalars.")
         // Extract unit annotations if present
         let lUnits = IR.getUnits leftTy
         let rUnits = IR.getUnits rightTy
-        // A WILDCARD-tagged operand is arithmetic-transparent. The ban below
-        // exists because an index type is a nominal label for a particular
-        // space, and the escape hatch it points at -- "value-level position
-        // arithmetic is reachable via virtual array iteration, which produces
-        // plain ints" -- is exactly what a `Base<_>` parameter is consuming.
-        // Declining to name the space is declining the label, so there is no
-        // space to mis-mix and nothing to preserve: strip the wildcard here
-        // and the operand promotes, unit-checks and shapes like its bare
-        // inner type everywhere downstream.
-        //
-        // Concrete tags are untouched: `Nat<Lat> * 2.0` still errors. Note
-        // this also makes the annotated form agree with the UNANNOTATED one,
-        // which has always allowed the arithmetic by accident of ordering --
-        // an unannotated kernel param is still an inference variable when its
-        // body is typed, and only unifies with Nat<Lat> afterwards.
+        // A WILDCARD-tagged operand (`Base<_>`) declined to name its space, so
+        // there is no label to keep: strip it here and the operand promotes,
+        // unit-checks and shapes like its bare inner type everywhere
+        // downstream (a plain integer, not a position of any index type).
         let stripAnyTag t =
             match t with
             | IRTIdxTagged (inner, IRefAny) -> inner
             | _ -> t
-        let lBare = IR.stripUnits leftTy |> stripAnyTag
-        let rBare = IR.stripUnits rightTy |> stripAnyTag
-        // No arithmetic on index types (named OR anonymous). Per the
-        // formalism's nominal-type discipline, index types are nominal
-        // labels -- arithmetic on them serves no useful purpose:
-        // (1) value-level position arithmetic is reachable via virtual
-        // array iteration, which produces plain ints; (2) type-level
-        // construction of new index types from arithmetic is a separate
-        // (deferred) workstream. So we simply reject. Post-Option-C, all
-        // index references (named or anonymous, value or element position)
-        // are represented uniformly as IRTIdxTagged.
-        // Floats: by the same principle, index types are completely
-        // incompatible with floating point -- no `Idx + Float` either.
+        let lTagged = IR.stripUnits leftTy |> stripAnyTag
+        let rTagged = IR.stripUnits rightTy |> stripAnyTag
+        // ARITHMETIC ON AN INDEX VALUE IS A POSITION (formalism 3.10, the
+        // owner's decision on G289): an index value is an integer that
+        // carries its index type as a unit, so the operator computes on the
+        // integer and the result is a POSITION -- never a proven index value
+        // (the subscript guard trusts no type, Zonk's closed proven list).
+        // The result keeps the LEFT operand's type: `i + 1` is a position of
+        // `i`'s index type and `1 - i` a plain integer -- exactly what the
+        // unannotated kernel parameter has always given (the node takes the
+        // left operand's variable), so an annotation never changes the
+        // verdict. Two index values of different types combine the same way
+        // (`i - j` keeps `i`'s type), as the unannotated form does. Beside a
+        // non-integer (a float, a Bool) the value stays an integer and is
+        // refused like any integer would be (the mixing rule, BL3020, fires
+        // first in inferBinOp; IndexTypeArithForbidden is the backstop here).
+        let unTag (t: IRType) =
+            match t with
+            | IRTIdxTagged (inner, (IRefNamed _ | IRefAnon _)) -> IR.stripUnits inner
+            | _ -> t
+        let lBare = unTag lTagged
+        let rBare = unTag rTagged
         let isIndexType (t: IRType) = t.IsIRTIdxTagged
+        let isIntegerScalar (t: IRType) =
+            match t with
+            | IRTScalar (ETInt32 | ETInt64) -> true
+            | _ -> false
         let indexTypeName t =
             match t with
             | IRTIdxTagged (_, IRefNamed n) -> n
             | IRTIdxTagged (_, IRefAnon _) -> "<anonymous Idx>"
             | _ -> "?"
+        // The non-integer partner the backstop refuses: a resolved scalar
+        // that is not an integer (an open variable is judged once decided).
+        let nonIntegerPartner (t: IRType) =
+            match t with
+            | IRTScalar et -> not (isIntegerScalar (IRTScalar et))
+            | ArrayElem arr ->
+                (match IR.stripUnits arr.ElemType |> unTag with
+                 | IRTScalar et -> not (isIntegerScalar (IRTScalar et))
+                 | _ -> false)
+            | _ -> false
         let indexArithErr =
-            match lBare, rBare with
-            | IRTIdxTagged (_, IRefNamed ln), IRTIdxTagged (_, IRefNamed rn) when ln <> rn ->
-                Some (CrossNominalIndexArith (ln, rn))
-            | IRTIdxTagged (_, IRefAnon (lid, _)), IRTIdxTagged (_, IRefAnon (rid, _)) when lid <> rid ->
-                Some (CrossAnonIndexArith (lid, rid))
-            | l, r when isIndexType l || isIndexType r ->
-                let n = if isIndexType l then indexTypeName l else indexTypeName r
-                Some (IndexTypeArithForbidden n)
+            match lTagged, rTagged with
+            | l, _ when isIndexType l && nonIntegerPartner rBare -> Some (IndexTypeArithForbidden (indexTypeName l))
+            | _, r when isIndexType r && nonIntegerPartner lBare -> Some (IndexTypeArithForbidden (indexTypeName r))
             | _ -> None
+        // The position's type: the left operand's index type when the
+        // integer result is a scalar (an array result -- `i + xs` -- is the
+        // array's, its elements typed by the array rule).
+        let asPosition (result: IRType) =
+            match lTagged with
+            | IRTIdxTagged _ when isIntegerScalar result -> lTagged
+            | _ -> result
         match indexArithErr with
         | Some err -> Error err
         | None ->
@@ -1779,6 +1797,7 @@ Bool) and combine the results, or compare tuples of scalars.")
                 | _ -> lBare
         // Apply unit rules based on operation (shared with the array
         // kernel-synthesis paths in inferBinOp)
+        let bareResult = asPosition bareResult
         unitRulesForOpWith op lUnits rUnits rExpr |> Result.map (function
             | Some u -> IRTUnitAnnotated (bareResult, u)
             | None -> bareResult)

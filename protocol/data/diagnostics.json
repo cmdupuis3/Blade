@@ -867,6 +867,19 @@
         "docs/formalism.md"
       ]
     },
+    "BL4023": {
+      "title": "symmetry claim outside what the checker reads",
+      "explanation": "Every `where comm(...)` / `where anticomm(...)` claim gets one verdict (formalism 4): PROVED by deduction, REFUTED by a concrete counterexample (BL4013), CONSISTENT when the counterexample evaluator ran and found none, LICENCE under reynolds, or UNEVALUATED when no prover reads the body and the evaluator stops at a construct it does not run -- a write into an array the body does not make, a match on a sum-type value, a structured parameter, a declared extent past the sampling budget. A claim decides the storage (a triangle, a strict triangle), and an unchecked one that is false returns wrong values, so an UNEVALUATED claim is refused instead of trusted (the owner's decision 2 of deep review 2). The message names the kernel or function, the clause and the construct the checker stopped at.",
+      "fix": "Rewrite the construct the checker stops at into one it reads (follow the writes in a local or a scratch array, match on scalars or tuples of scalars), drop the clause (dense storage is always right), or wrap the kernel in reynolds(...), which symmetrizes it and makes the clause an iteration licence.",
+      "examples": [
+        "tests/corpus/symmetry/253_unevaluated_kernel_claim_rejects.blade",
+        "tests/corpus/symmetry/254_unevaluated_function_claim_rejects.blade",
+        "tests/corpus/symmetry/257_unevaluated_past_budget_claim_rejects.blade"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
     "BL5000": {
       "title": "ml elaboration error",
       "explanation": "The `ml` domain elaborator refused a construct: a non-static configuration where a compile-time spec is required, a gated block reached in the wrong order, a bad derivation order, or an op whose arguments do not fit its spec.",

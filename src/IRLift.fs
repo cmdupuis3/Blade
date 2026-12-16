@@ -1214,6 +1214,42 @@ let rec private computationOperands (comp: IRExpr) : IRExpr list =
     | IRLet (_, v, body) -> v :: computationOperands body
     | _ -> [ comp ]
 
+/// A FOLDED computation's array operands that have no inline rendering (a mask,
+/// a sort, ...): a map's own let materializes them beside the output, but a fold
+/// that streams the map has no such let, so the nest read an `arr<i>` nothing
+/// declared and `reduce(Int64(mask(xs, p)), (+))` ended in BL9002 (G458). Each
+/// is bound ahead of the fold -- the operand stage, before the seed -- in
+/// operand order. Only the traversed operands of the fold's own maps: a choice
+/// or a guard decides at run time whether its side runs, and keeps it.
+// WALKER: rule -- every other computation keeps its operands where they are (a choice or guard side may not run), safe because an operand left in place is the form every other map already has
+let rec private hoistFoldedOperands (builder: IRBuilder) (comp: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+    let hoistArrays (arrays: IRExpr list) =
+        let parts =
+            arrays |> List.map (fun a ->
+                if isStatementShaped a then
+                    let id = builder.FreshId()
+                    let ty = typeOf a
+                    ([ (id, ty, a) ], IRVar (id, ty))
+                else ([], a))
+        (parts |> List.collect fst, parts |> List.map snd)
+    let both a b rebuild =
+        let (ba, a') = hoistFoldedOperands builder a
+        let (bb, b') = hoistFoldedOperands builder b
+        (ba @ bb, rebuild (a', b'))
+    match comp with
+    | IRApplyCombinator info ->
+        let (binds, arrays) = hoistArrays info.Arrays
+        (binds, (if binds.IsEmpty then comp else IRApplyCombinator { info with Arrays = arrays }))
+    | IRComposeApply info ->
+        let (binds, arrays) = hoistArrays info.InputArrays
+        (binds, (if binds.IsEmpty then comp else IRComposeApply { info with InputArrays = arrays }))
+    | IRFunctorMap (f, c) ->
+        let (binds, c') = hoistFoldedOperands builder c
+        (binds, (if binds.IsEmpty then comp else IRFunctorMap (f, c')))
+    | IRFusion (a, b) -> both a b IRFusion
+    | IRParallel (a, b, x) -> both a b (fun (a', b') -> IRParallel (a', b', x))
+    | _ -> ([], comp)
+
 let private refuseFoldRebindingItsOperand (lc: LiftContext) (operands: IRExpr list) (kernelAndSeed: IRExpr list) : unit =
     let reads (x: IRId) =
         lc.Reaches (fun n ->
@@ -1546,7 +1582,8 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         // the computation's own kernels run during the traversal; its array
         // operands (a materialized mask, a snapshot) are evaluated before it
         refuseFoldRebindingItsOperand lc (computationOperands comp') (kernel' :: seed' :: computationKernels comp')
-        IRReduceCompute (comp', kernel', seed')
+        let (operandBinds, compFinal) = hoistFoldedOperands builder comp'
+        wrapLets operandBinds (IRReduceCompute (compFinal, kernel', seed'))
     | IRProdSum args ->
         // Every operand slot can hold an inline form; lift each so codegen
         // reads .extents off named bindings. `liftDeferredOperand`, not

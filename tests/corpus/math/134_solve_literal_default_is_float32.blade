@@ -1,0 +1,11 @@
+// TEST: Math solve over unannotated float literals is a Float32 solve
+// Review row L5: an unannotated float literal is a Float32 (formalism 2.4),
+// and a module operation works at the width of its operands, so a let-bound
+// literal system solves at Float32 -- it used to be refused (BL5200) because
+// the ops took Float64 only. The system is exact in binary.
+import math as m
+let A = [[4.0, 2.0], [2.0, 2.0]]
+let b = [6.0, 4.0]
+let x = m.solve(A, b)
+let wx: Array<Float32 like Idx<2>> = x
+// EXPECT: x = [1.0, 1.0]

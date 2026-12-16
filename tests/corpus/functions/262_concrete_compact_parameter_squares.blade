@@ -1,0 +1,13 @@
+// TEST: A parameter declared with the packed type takes the packed array
+// The positive twin of 260 and 261: the square of an antisymmetric array is
+// symmetric, and both triangles read the same cell.
+// EXPECT: upper = 9.0
+// EXPECT: lower = 9.0
+// EXPECT: diag = 0.0
+let a: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let s = method_for(a, a) <@> lambda(x, y) where anticomm(x, y) -> x - y |> compute
+function sq(m: Array<Float64 like AntisymIdx<2, 3>>) = m * m
+let q = sq(s)
+let upper = q(0, 2)
+let lower = q(2, 0)
+let diag = q(1, 1)

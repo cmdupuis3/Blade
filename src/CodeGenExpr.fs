@@ -1839,30 +1839,29 @@ and renderMatchExpr (subst: SubstMap) (names: Map<IRId, string>) scrutinee cases
     /// same shape, and match chains are short.
     let renderArm (case: IRMatchCase) (restStr: string) : string =
         let (tests, allBinds) = patCompile scrut (Some scrutTy) case.Pattern
-        let binds =
-            match case.Pattern with
-            | IRPatVar id ->
-                // Economy preserved byte-for-byte from the emitter this
-                // replaced: a TOP-LEVEL binder nobody reads emits neither a
-                // declaration nor the IIFE that would carry it, so `| x -> 1`
-                // stays the bare body it has always been.
-                let used =
-                    (collectVarRefsIR case.Body).Contains id
-                    || (case.Guard
-                        |> Option.map (fun g -> (collectVarRefsIR g).Contains id)
-                        |> Option.defaultValue false)
-                if used then allBinds else []
-            | _ -> allBinds
-        let names' = binds |> List.fold (fun acc (id, name, _) -> Map.add id name acc) names
+        let names' = allBinds |> List.fold (fun acc (id, name, _) -> Map.add id name acc) names
         let bodyStr = exprToCppCore subst names' case.Body
         // The guard runs AFTER the binders (it may read them) and falls
         // through to the next arm when false -- on the last arm that is the
         // abort. A guard on a variant arm used to be dropped on the floor
         // here, taking the arm unconditionally.
+        let guardStr = case.Guard |> Option.map (exprToCppCore subst names')
         let guarded =
-            match case.Guard with
-            | Some g -> $"({(exprToCppCore subst names' g)} ? {bodyStr} : {restStr})"
+            match guardStr with
+            | Some g -> $"({g} ? {bodyStr} : {restStr})"
             | None -> bodyStr
+        let binds =
+            match case.Pattern with
+            | IRPatVar _ ->
+                // A TOP-LEVEL binder nobody reads emits neither a declaration
+                // nor the IIFE that would carry it, so `| x -> 1` stays the
+                // bare body it has always been. "Reads" is decided on the
+                // RENDERED text: the body's own references miss a lambda's
+                // captures and the extents its types carry (`| n ->
+                // reduce(0..n, (+))`), which left the name undeclared (G433).
+                allBinds |> List.filter (fun (_, name, _) ->
+                    containsIdentToken bodyStr name || (guardStr |> Option.exists (fun g -> containsIdentToken g name)))
+            | _ -> allBinds
         let bound =
             if List.isEmpty binds then guarded
             else
@@ -2117,7 +2116,8 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
         // fold kernel proved unable to fail (the statement form's audit,
         // Blade.IRTotality.foldReassocAudit); otherwise the serial chain.
         let foldFail =
-            if fpReassocEnabled () && foldReorderLicensed callable then
+            // against the clause licence before associativity (G444)
+            if fpReassocEnabled () && foldReorderClaimed callable then
                 match Blade.IRTotality.foldReassocAudit resolveCallable (fun _ -> None) (fun _ -> false) callable with
                 | Ok () -> None
                 | Error why -> Some why
@@ -4935,7 +4935,14 @@ and materializeMatmulForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
                 let pgemmCall =
                     $"blade_pgemm::dgemm_nn((size_t)({mExtent}), (size_t)({kExtent}), (size_t)({nExtent}), ({lName}).data, ({rName}).data, {varName}.data, {threadedArg});"
                 let lit (s: string) = match System.Int64.TryParse s with | true, v -> Some v | _ -> None
+                let isDouble = (la.ElemType = IRTScalar ETFloat64)
                 match lit mExtent, lit kExtent, lit nExtent with
+                | Some m, Some k, Some n when not isDouble ->
+                    // The packed kernel is double only; a Float32 product keeps the i-t-j loop at its own width.
+                    recordCodegenDecision "microkernel" varName
+                        (Blade.Effects.Declined "the packed gemm kernel is double only: a Float32 product runs the i-t-j loop in float")
+                        [ "packed gemm"; $"M={m} K={k} N={n}" ]
+                    itjLoop ()
                 | Some m, Some k, Some n when packedGemmWorth m k n ->
                     (packedGemmUsedCell ()).Value <- true
                     recordCodegenDecision "microkernel" varName Blade.Effects.Applied
@@ -5127,6 +5134,9 @@ and materializeLuFormWith (subst: SubstMap) (names: Map<IRId, string>) (varName:
     (match inferExprType mExpr with
      | ArrayElem aa ->
         let elemStr = irTypeToCpp aa.ElemType
+        // The companion's scalar: blade_lu_cm (double) / blade_lu_cm_s (float), with its _d / _s adapters.
+        let precLetter = if aa.ElemType = IRTScalar ETFloat32 then "s" else "d"
+        let luCmType = if precLetter = "s" then "blade_lu_cm_s" else "blade_lu_cm"
         let nExtent = $"{aName}.extents[0]"
         let nName = $"{varName}__n"
         let luName = $"{varName}__lu"
@@ -5156,14 +5166,14 @@ and materializeLuFormWith (subst: SubstMap) (names: Map<IRId, string>) (varName:
             match shimEntry, companion with
             | Some _, Some (fid, cmName) ->
                 noteLuCompanion fid cmName
-                [ $"blade_lapack::blade_lu_cm {cmName}; /* lu-companion: the column-major factor kept for the solves (gap G109) */" ]
+                [ $"blade_lapack::{luCmType} {cmName}; /* lu-companion: the column-major factor kept for the solves (gap G109) */" ]
             | _ -> []
         let body =
             match shimEntry with
             | Some _ when not companionDecl.IsEmpty ->
                 let cmName = snd companion.Value
                 [ $"const size_t {nName} = {nExtent};"
-                  $"/* lapack dispatch: lu(A) -> (LU, piv), dense square operand, column-major factor kept */ int {infoName} = blade_lapack::blade_lu_keep_d({nName}, {aName}.data, {luName}.data, {pivName}.data, {cmName});"
+                  $"/* lapack dispatch: lu(A) -> (LU, piv), dense square operand, column-major factor kept */ int {infoName} = blade_lapack::blade_lu_keep_{precLetter}({nName}, {aName}.data, {luName}.data, {pivName}.data, {cmName});"
                   $$"""if ({{infoName}} != 0) { {{panicLine}} }""" ]
             | Some entry ->
                 [ $"const size_t {nName} = {nExtent};"
@@ -5220,6 +5230,7 @@ and materializeLuSolveFormWith (subst: SubstMap) (names: Map<IRId, string>) (var
     (match inferExprType lExpr, inferExprType rExpr with
      | ArrayElem la, ArrayElem _ ->
         let outElemStr = irTypeToCpp la.ElemType
+        let precLetter = if la.ElemType = IRTScalar ETFloat32 then "s" else "d"
         let nExtent = $"{lName}.extents[0]"
         let extentsName = $"{varName}_extents"
         let nName = $"{varName}__n"
@@ -5241,7 +5252,7 @@ and materializeLuSolveFormWith (subst: SubstMap) (names: Map<IRId, string>) (var
             match shimEntry with
             | Some _ when companion.IsSome ->
                 [ $"const size_t {nName} = {nExtent};"
-                  $"/* lapack dispatch: lu_solve(LU, piv, b) -> x, {modeWord}, reads the column-major companion */ int {infoName} = blade_lapack::blade_lu_solve_cm_d({nName}, {companion.Value}, {lName}.data, {pName}.data, {bName}.data, {varName}.data, {transArg});"
+                  $"/* lapack dispatch: lu_solve(LU, piv, b) -> x, {modeWord}, reads the column-major companion */ int {infoName} = blade_lapack::blade_lu_solve_cm_{precLetter}({nName}, {companion.Value}, {lName}.data, {pName}.data, {bName}.data, {varName}.data, {transArg});"
                   $$"""if ({{infoName}} != 0) { blade_rt::panic("BL8007", "lu_solve: the stored factorization is invalid", {{declPanicArgs ()}}); }""" ]
             | Some entry ->
                 [ $"const size_t {nName} = {nExtent};"

@@ -1,0 +1,39 @@
+// TEST: a map that reads a fixed cell of each row rides the sweep
+// G431. `lambda(row) -> row(3)` is total when the literal is inside the row's
+// static extent, so the trajectory is a ring (`blade plan`, rec-fold-ring), as
+// it already was for a fold of the row. A computed position keeps its check
+// and the whole trajectory.
+type S = Idx<12>
+type I = Idx<4>
+let fs: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let ns: Array<Int64 like I> = [10, 20, 30, 45]
+function column() -> Array<Float64 like S> = {
+    let rec w: Array<Float64 like S, I> =
+        match w with
+        | zero -> zero
+        | zero :: t -> zero :: fs
+        | prefix :: t -> prefix :: prefix(t - 1) + 0.5
+    method_for(w) <@> lambda(row: Array<Float64 like I>) -> row(3) |> compute
+}
+function spread() -> Array<Int64 like S> = {
+    let rec w: Array<Int64 like S, I> =
+        match w with
+        | zero -> zero
+        | zero :: t -> zero :: ns
+        | prefix :: t -> prefix :: prefix(t - 1) * 2
+    method_for(w) <@> lambda(row: Array<Int64 like I>) -> row(3) - row(0) + reduce(row, (+)) |> compute
+}
+function computed(k: Int64) -> Array<Int64 like S> = {
+    let rec w: Array<Int64 like S, I> =
+        match w with
+        | zero -> zero
+        | zero :: t -> zero :: ns
+        | prefix :: t -> prefix :: prefix(t - 1) + 1
+    method_for(w) <@> lambda(row: Array<Int64 like I>) -> row((reduce(row, (+)) % 4 : I)) |> compute
+}
+let c = column()
+let s = spread()
+let k = computed(1)
+// EXPECT: c = [4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0, 9.5]
+// EXPECT: s = [140, 280, 560, 1120, 2240, 4480, 8960, 17920, 35840, 71680, 143360, 286720]
+// EXPECT: k = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]

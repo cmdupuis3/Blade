@@ -4659,11 +4659,26 @@ and private emitUnary (c: Ctx) (op: IRUnaryOp) (x: IRExpr) : Val =
     | IRMath name ->
         (match Map.tryFind name libmUnary with
          | Some fn ->
+             let v = emitExpr c x
+             match name, v.Ty with
+             // abs of an INTEGER is the integer magnitude at the operand's
+             // width (std::abs over int64_t / int32_t; TypeCheck and
+             // IR.typeOf keep the type, G473), never fabs through a double,
+             // which rounds past 2^53. Wrapping at the minimum, as negation.
+             | "abs", (ScI64 | ScI32) ->
+                 let t = llTy v.Ty
+                 let neg = freshReg c
+                 ln c (renderBin { Dest = neg; Opcode = "sub"; Flags = ""; Ty = v.Ty; Lhs = "0"; Rhs = v.Reg })
+                 let isNeg = freshReg c
+                 ln c ($"{isNeg} = icmp slt {t} {v.Reg}, 0")
+                 let dest = freshReg c
+                 ln c ($"{dest} = select i1 {isNeg}, {t} {neg}, {t} {v.Reg}")
+                 { Reg = dest; Ty = v.Ty }
+             | _ ->
              // A Float32 operand: the double function rounded ONCE to float
              // (formalism 2.4; blade_libm's float overloads). For sqrt / floor
              // / ceil / fabs that IS the float operation (correctly rounded,
              // and a double carries every float exactly), so one rule serves.
-             let v = emitExpr c x
              let res = callLibm1 c fn (coerce c ScF64 v)
              if v.Ty = ScF32 then coerce c ScF32 res else res
          | None when name = "lgamma" || name = "digamma" ->
@@ -11787,7 +11802,7 @@ and private emitReduceComputeBody (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExp
             (a, cl, ty, slot, foldFmfDecorable c cl)) arrs legKernels seeds
     // THE ORDER: the C++ lane's decision (CodeGenExprSupport.domainFoldOrder).
     // ONE leg only, as there: a fused join of several folds keeps the lex nest
-    // (lade plan says so), so the lanes never walk different orders.
+    // (blade plan says so), so the lanes never walk different orders.
     let diagonal =
         match domainShape, plans with
         | Some plan, [ (a, cl, _, _, licensed) ] when licensed && kernels.Length = 1 ->

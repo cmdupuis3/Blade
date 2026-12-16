@@ -500,6 +500,22 @@ let drawsCategoricalAt (kind: string) (key: int64) (stream: int64) (offset: int6
         else
             int64 (categoricalIndex cum k u))
 
+// FLOAT32 DRAWS (rand_runtime.hpp `f32_uniform` / `f32_draw`): the Float32 draw of an address is defined from the
+// Float64 draw of the same address -- uniform keeps its top 24 bits (so it stays below 1), every other family is
+// rounded once to nearest, except that a positive draw does not round to 0, a beta draw below 1 does not round to 1,
+// and a finite draw does not round to an infinity.
+
+/// The Float32 draw of a family (its kind without the width suffix) from the Float64 draw `d` of the same address.
+let f32Of (baseKind: string) (d: float) : float32 =
+    let fam = if baseKind.EndsWith "_at" then baseKind.Substring(0, baseKind.Length - 3) else baseKind
+    if fam = "uniform" then float32 (System.Math.Floor (d * 16777216.0) * (1.0 / 16777216.0))
+    else
+        let f = float32 d
+        if d > 0.0 && f = 0.0f then System.MathF.BitIncrement 0.0f
+        elif fam = "beta" && d < 1.0 && f = 1.0f then System.MathF.BitDecrement 1.0f
+        elif System.Double.IsFinite d && System.Single.IsInfinity f then (if d > 0.0 then System.Single.MaxValue else -System.Single.MaxValue)
+        else f
+
 // RandomFillSpec executor.
 
 /// A filled random array: the flat, row-major pool plus its extents. Mirrors

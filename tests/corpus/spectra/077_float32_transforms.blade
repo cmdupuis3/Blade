@@ -1,0 +1,66 @@
+// TEST: Spectra at Float32: fft, ifft, fft2, ifft2, power, polyspec
+// Each generated transform is the Float32 instance of its generator (one
+// generator, the width a parameter): a Float32 signal has a Complex64
+// spectrum, the baked twiddle, chirp and kernel tables are rounded once to
+// Float32, and the butterflies run in float. The accuracy pins compare each
+// Float32 result with the Float64 result over the same (rounded) input,
+// relative to the largest magnitude: within 32 ulp of Float32 (32 * 1.19e-7;
+// an fft's rounding grows with log2 n). Only those verdicts print -- a raw
+// Float32 cell's last digit follows the lane's contraction.
+import spectra as sp
+type N = Idx<64>
+type M = Idx<60>
+function big(x: Array<Float64 like N>) -> Float64 = reduce(abs(x), lambda(p, q) -> if p > q then p else q)
+function bigc(x: Array<Complex128 like N>) -> Float64 = reduce(abs(x), lambda(p, q) -> if p > q then p else q)
+function bigm(x: Array<Complex128 like M>) -> Float64 = reduce(abs(x), lambda(p, q) -> if p > q then p else q)
+let (fft_ok, bluestein_ok, ifft_ok, power_ok, poly_ok, fft2_ok) = {
+    let tol: Float64 = 32.0 * 1.19e-7
+    let x64: Array<Float64 like N> = method_for(range<N>) <@> lambda(i) -> sin(0.3 * Float64(i)) + 0.25 * cos(1.7 * Float64(i)) |> compute
+    let x32 = Float32(x64)
+    let xr = Float64(x32)
+    let X32 = sp.fft(x32)
+    let X64 = sp.fft(xr)
+    let e1 = bigc(Complex128(X32) - X64) / bigc(X64) <= tol
+    let y64: Array<Float64 like M> = method_for(range<M>) <@> lambda(i) -> cos(0.7 * Float64(i)) |> compute
+    let y32 = Float32(y64)
+    let Y32 = sp.fft(y32)
+    let Y64 = sp.fft(Float64(y32))
+    let e2 = bigm(Complex128(Y32) - Y64) / bigm(Y64) <= tol
+    let back = sp.ifft(X32)
+    let e3 = big(Float64(back) - xr) / big(xr) <= tol
+    let p32 = sp.power(x32)
+    let p64 = sp.power(xr)
+    let e4 = big(Float64(p32) - p64) / big(p64) <= tol
+    let s: Array<Float32 like Idx<8>> = [0.5, -1.25, 2.0, 0.75, -0.5, 1.5, -2.25, 3.0]
+    let b32 = sp.polyspec(s, s, s)
+    let b64 = sp.polyspec(Float64(s), Float64(s), Float64(s))
+    let db = reduce(reduce(abs(Complex128(b32) - b64), lambda(p, q) -> if p > q then p else q), lambda(p, q) -> if p > q then p else q)
+    let mb = reduce(reduce(abs(b64), lambda(p, q) -> if p > q then p else q), lambda(p, q) -> if p > q then p else q)
+    let e5 = db / mb <= tol
+    let f64: Array<Float64 like Idx<6>, Idx<5>> = method_for(range<Idx<6>, Idx<5>>) <@> lambda(i, j) -> sin(Float64(i) + 0.5 * Float64(j)) |> compute
+    let f32 = Float32(f64)
+    let F32 = sp.fft2(f32)
+    let F64 = sp.fft2(Float64(f32))
+    let g32 = sp.ifft2(F32)
+    let dF = reduce(reduce(abs(Complex128(F32) - F64), lambda(p, q) -> if p > q then p else q), lambda(p, q) -> if p > q then p else q)
+    let mF = reduce(reduce(abs(F64), lambda(p, q) -> if p > q then p else q), lambda(p, q) -> if p > q then p else q)
+    let dg = reduce(reduce(abs(Float64(g32) - Float64(f32)), lambda(p, q) -> if p > q then p else q), lambda(p, q) -> if p > q then p else q)
+    let e6 = dF / mF <= tol && dg <= tol
+    (e1, e2, e3, e4, e5, e6)
+}
+// EXPECT: fft_ok = true
+// EXPECT: bluestein_ok = true
+// EXPECT: ifft_ok = true
+// EXPECT: power_ok = true
+// EXPECT: poly_ok = true
+// EXPECT: fft2_ok = true
+
+// Exact cases: an impulse and a constant at Float32, Complex64 spectra.
+let imp: Array<Float32 like Idx<8>> = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+let one: Array<Float32 like Idx<6>> = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+let I = sp.fft(imp)
+let O = sp.fft(one)
+let widths: (Array<Complex64 like Idx<8>>, Array<Complex64 like Idx<6>>) = (I, O)
+let o0 = real(O(0))
+// EXPECT: I = [(1.0,0.0), (1.0,0.0), (1.0,0.0), (1.0,0.0), (1.0,0.0), (1.0,0.0), (1.0,0.0), (1.0,0.0)]
+// EXPECT: o0 = 6.0

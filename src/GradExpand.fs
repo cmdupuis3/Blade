@@ -1183,8 +1183,8 @@ let internal expandRecArray (fname: string) (ctx: Ctx)
         // emits it as the zero former. Same values: +0.0 in every cell, each
         // overwritten before it is read. The small case keeps the literal.
         let zeros =
-            if n > 4096 then zeroFill (iLit (int64 n))
-            else syn (ExprArrayLit (List.replicate n (f64Lit 0.0)))
+            if n > 4096 then zeroFill ctx.Width (iLit (int64 n))
+            else syn (ExprArrayLit (List.replicate n (wLit ctx.Width 0.0)))
         let bufLet = StmtLet { Mutability = BindMut; Pattern = synPat (PatVar bufName); Type = None; Value = zeros }
         let stepVar = def.StepVar
         let prefixVar = def.PrefixVar
@@ -1310,7 +1310,7 @@ let rec internal hoistReduces (fname: string) (ctx: Ctx) (extents: Map<string, i
         let initE =
             match initOpt with
             | Some ie -> ie
-            | None -> if secOp = OpMul then f64Lit 1.0 else f64Lit 0.0
+            | None -> if secOp = OpMul then wLit ctx.Width 1.0 else wLit ctx.Width 0.0
         let combine acc el = syn (ExprBinOp (Elementwise, secOp, acc, el))
         let accName = fresh ctx "__red"
         let accLet = StmtLet { Mutability = BindMut; Pattern = synPat (PatVar accName); Type = None; Value = initE }
@@ -1537,10 +1537,10 @@ let rec internal staticDimsOf (ctx: Ctx) (denv: Map<string, int list>) (e: Expr)
     | _ -> None
 
 /// Zero array literal for a dims list (rank-general).
-let rec internal zerosOfDims (dims: int list) : Expr =
+let rec internal zerosOfDims (w: AdWidth) (dims: int list) : Expr =
     match dims with
-    | [] -> f64Lit 0.0
-    | n :: rest -> syn (ExprArrayLit (List.replicate n (zerosOfDims rest)))
+    | [] -> wLit w 0.0
+    | n :: rest -> syn (ExprArrayLit (List.replicate n (zerosOfDims w rest)))
 
 /// The ZERO FILL a combinator-built diff local's cotangent buffer starts from
 /// (C6; gap register G68): `method_for(range<Idx<d1>, ..>) <@> lambda(..) ->
@@ -1554,14 +1554,14 @@ let rec internal zerosOfDims (dims: int list) : Expr =
 /// +0.0 in every cell.
 let internal zeroFillOfDims (ctx: Ctx) (dims: int list) : Expr =
     match dims with
-    | [] -> f64Lit 0.0
+    | [] -> wLit ctx.Width 0.0
     | _ ->
         let slots = dims |> List.map (fun d -> TyIdx (iLit (int64 d)))
         let ps : LambdaParam list =
             dims |> List.map (fun _ -> { Name = fresh ctx "__zf"; Type = None; Default = None; NameSpan = noSpan })
         syn (ExprCompute (syn (ExprBinOp (Elementwise, OpApply,
                                           syn (ExprMethodFor [ syn (ExprRange slots) ]),
-                                          syn (ExprLambda (ps, None, f64Lit 0.0))))))
+                                          syn (ExprLambda (ps, None, wLit ctx.Width 0.0))))))
 
 /// Nested accumulation loops over `dims`: lhs(idx...) += rhs(idx...).
 let internal accumLoop (ctx: Ctx) (dims: int list)

@@ -132,7 +132,7 @@ let planStreamGroupAggregate (programFuncs: IRCallable list) (programBindingName
             || (match c.Body with
                 | CallOfNamed (fid, _, _, _) -> (match Map.tryFind fid funcs with Some g -> g.IsRepro | None -> false)
                 | _ -> false)
-        not vetoed && (c.IsCommutative || not c.CommGroups.IsEmpty || (builtinOp c).IsSome)
+        not vetoed && (foldClauseLicensed c || (builtinOp c).IsSome)
     let scalarOf (t: IRType) = match stripUnits t with IRTScalar et -> Some et | _ -> None
     let enabled = streamGroupAggEnabled ()
     let selection = printSelectionNames ()

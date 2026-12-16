@@ -1,0 +1,12 @@
+// TEST: grad of a Float32 function at literal arguments computes at Float32
+// ============================================================================
+// A derivative is computed at the width of the function's own parameters
+// (the owner's decision D4, G480; until then this program was refused
+// BL5500 "Float32 AD is not supported yet"): the literal argument adapts to
+// the Float32 parameter and the value and derivative are Float32.
+// ============================================================================
+import ad as ad
+function f(x: Float32) -> Float32 = x * x
+let (fv, dfdx) = ad.grad(f)(2.0)
+// EXPECT: fv = 4.0
+// EXPECT: dfdx = 4.0

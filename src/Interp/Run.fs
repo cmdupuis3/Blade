@@ -322,8 +322,14 @@ let private materializeRandGen (state: Core.InterpState) (root: Env) (binding: I
             | Some (wExpr, k), Some (s, o) ->
                 let w = weightsPool (Core.evalExpr state root wExpr) k
                 SInt (RandMirror.drawsCategoricalAt kind key s o w (int card))
-            | None, Some (s, o) -> SFloat (RandMirror.drawsAt kind key s o pars (int card))
-            | None, None -> SFloat (RandMirror.draws kind key pars (int card))
+            | None, _ ->
+                // A Float32 fill (the _f32 kind): the Float64 draws of the same addresses, converted (RandMirror.f32Of).
+                let (baseKind, is32) = Blade.Rand.Elaborate.splitWidth kind
+                let ds =
+                    match address with
+                    | Some (s, o) -> RandMirror.drawsAt baseKind key s o pars (int card)
+                    | None -> RandMirror.draws baseKind key pars (int card)
+                if is32 then SFloat32 (ds |> Array.map (RandMirror.f32Of baseKind)) else SFloat ds
         state.Cells <- state.Cells + card
         VArray (ArrayOps.mkDenseArray arrTy.ElemType arrTy.IndexTypes (Array.ofList extents) store)
     | _ -> raise (Core.InterpUnsupported "rand binding is not an array type")

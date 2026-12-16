@@ -1414,8 +1414,8 @@ let evalMath (name: string) (v: Value) : Value =
         // transcendentals, and exactly std::sqrt/floor/ceil(float) for the
         // correctly rounded ones (the arithmetic contract, docs/formalism.md
         // section 2.4). The node type stays Float64; the VALUE is float's.
-        // lgamma/digamma take double on both sides (blade_rt::lgamma(double)).
-        | VFloat32 f when name <> "lgamma" && name <> "digamma" ->
+        // lgamma/digamma too (D4): the Float64 series, rounded once -- blade_rt's float overloads.
+        | VFloat32 f ->
             VFloat (float (float32 (math1 name (float f))))
         | other -> VFloat (math1 name (asF64 other))
 

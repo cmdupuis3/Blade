@@ -115,6 +115,13 @@ let private sysF64 =
     + "let A: Array<Float64 like Idx<3>, Idx<3>> = [[1.0, 1.0, 1.0], [2.0, 4.0, 1.0], [1.0, 0.0, 2.0]]\n"
     + "let bv: Array<Float64 like Idx<3>> = [6.0, 13.0, 7.0]\n"
 
+/// The same system at Float32: the ops work at their operands' width, so it takes the `_s` (`?gesv` / `?getrf` /
+/// `?getrs` single) entry points and float buffers.
+let private sysF32 =
+    "import math as m\n"
+    + "let A: Array<Float32 like Idx<3>, Idx<3>> = [[1.0, 1.0, 1.0], [2.0, 4.0, 1.0], [1.0, 0.0, 2.0]]\n"
+    + "let bv: Array<Float32 like Idx<3>> = [6.0, 13.0, 7.0]\n"
+
 /// The pivot-scan line the NATIVE LU arm emits and nothing else does. Pinned by
 /// name in both directions below, because "did we dispatch" is otherwise
 /// invisible for solve in a way it is not for eigh: BOTH arms of solve produce a
@@ -242,6 +249,23 @@ let private emissionCases : (string * bool * string * string list * string list)
          "double x__lu__stk[64];"
          "if (x__n <= 8) { x__lu = x__lu__stk; }" ],
        [ lapackInclude; "blade_lapack::"; "__math_solve"; "LAPACKE_" ])
+      // Float32: the same two arms at the operands' width -- `sgesv` gate on, the
+      // native LU over float buffers gate off (never a double working copy).
+      ("solve_f32_routes_to_sgesv", true,
+       sysF32 + "let x = m.solve(A, bv)\n",
+       [ lapackInclude; "blade_lapack::blade_solve_s(x__n, A.data, bv.data, x.data);"; "Array<float, 1> x" ],
+       [ "blade_solve_d"; "__math_solve"; nativeLuMarker ])
+      ("solve_f32_gate_off_is_native_lu_in_float", false,
+       sysF32 + "let x = m.solve(A, bv)\n",
+       [ nativeLuMarker; nativePivotTieBreak; "float x__lu__stk[64];" ],
+       [ lapackInclude; "blade_lapack::"; "double x__lu" ])
+      ("lu_f32_routes_to_sgetrf_sgetrs_with_companion", true,
+       sysF32 + "let f = m.lu(A)\nlet x = m.lu_solve(f, bv)\nlet y = m.lu_solve_t(f, x)\n",
+       [ "blade_lapack::blade_lu_cm_s f__lucm;"
+         "blade_lapack::blade_lu_keep_s(f__n, A.data, f__lu.data, f__piv.data, f__lucm)"
+         "blade_lapack::blade_lu_solve_cm_s(x__n, f__lucm,"
+         "blade_lapack::blade_lu_cm_release(f__lucm);" ],
+       [ "blade_lu_keep_d"; "blade_lu_solve_cm_d"; "blade_lapack::blade_lu_cm f__lucm" ])
       // A solve program with the gate on names the LAPACK header and NOT the
       // BLAS one -- the converse of `blas_program_carries_no_lapack_dependency`
       // below, asserted for the second LAPACK routine because `lapackUsedCell`
@@ -430,11 +454,11 @@ let private rejectionCases : (string * string * string) list =
       // Unlike eigh's rejections, none of these is about symmetry: `?gesv`
       // factorizes any square matrix, so what is left to refuse is exactly
       // shape and element type, and each is named separately.
-      ("solve_rejects_non_float64_elements",
+      ("solve_rejects_complex_elements",
        "let A: Array<Complex128 like Idx<2>, Idx<2>> = [[complex(1.0, 0.0), complex(0.0, 0.0)], [complex(0.0, 0.0), complex(1.0, 0.0)]]\n"
        + "let bv: Array<Complex128 like Idx<2>> = [complex(1.0, 0.0), complex(2.0, 0.0)]\n"
        + "let x = __math_solve(A, bv)\n",
-       "Float64 elements")
+       "must have Float32 or Float64 elements")
       // A rank-2 COMPACT operand: one index slot of arity 2, not two plain
       // axes. Declined rather than densified, because LU overwrites its copy
       // with a factor that is NOT symmetric -- a packed pool is the wrong shape

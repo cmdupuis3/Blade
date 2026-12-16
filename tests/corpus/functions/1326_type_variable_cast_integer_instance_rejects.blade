@@ -1,0 +1,9 @@
+// TEST: a type-variable cast T(n) in a user generic, at Float32 / Float64 instances, and its refusals (rejects)
+// ERROR: BL3019
+// ERROR-CONTAINS: 'avg' converts a value to its type variable
+// A type variable in cast position converts to the instance's element type
+// (formalism 2.4); the restriction to floating-point instances is the cast's
+// own, judged at each call -- here the Int32 instance.
+function avg(row: T^1) = reduce(row, (+)) / T(extents(row))
+let a: Array<Int32 like Idx<2>> = [1, 2]
+let m = avg(a)

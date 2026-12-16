@@ -553,7 +553,10 @@ let fusedFoldSimdPlan (streamed: Map<string, ProviderReadSpec>) (allCgs: LoopNes
         | _ -> false
     if not (fpReassocEnabled ()) then Error (serialFoldForm ())
     elif legs |> List.exists (fun (_, c, _) -> not (foldReorderLicensed c)) then
-        Error "serial (a leg has no reorder licence; one traversal has one order)"
+        // A leg whose clause licence lacks the associativity proof (G444) says so.
+        if legs |> List.exists (fun (_, c, _) -> not (foldReorderLicensed c) && foldReorderClaimed c) then
+            Error "serial (a leg's kernel is not proved associative: its `comm` licence alone does not reassociate a fold, G444; one traversal has one order)"
+        else Error "serial (a leg has no reorder licence; one traversal has one order)"
     elif not (Map.isEmpty streamed) then Error "serial (streamed source)"
     elif not (allCgs |> List.forall headOk) then
         Error "serial (multi-level or non-rectangular nest: no vectorized form for a fused fold over it yet)"
@@ -606,6 +609,8 @@ let joinedFoldThreadPlan (tag: string) (request: string option)
             | Some (i, (_, c, _, _, _)) ->
                 if foldKernelReproVetoed c then
                     Error $"leg {i}'s fold kernel is `where repro` (its order is the contract), so the joined traversal cannot be split across threads; the other legs' licences do not transfer"
+                elif foldReorderClaimed c then
+                    Error $"leg {i}'s fold kernel is not proved associative (its `comm` licence alone does not reassociate a fold, G444), so the joined traversal cannot be split across threads; the other legs' licences do not transfer"
                 else
                     Error $"leg {i}'s fold kernel has no reorder licence (no builtin body, no comm), so the joined traversal cannot be split across threads; the other legs' licences do not transfer"
             | None ->

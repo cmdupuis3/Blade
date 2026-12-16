@@ -402,7 +402,7 @@ let internal expandEagerMap (fname: string) (ctx: Ctx)
             StmtLet { Mutability = BindMut
                       Pattern = synPat (PatVar name)
                       Type = keptAnnot
-                      Value = zerosOfDims dims }
+                      Value = zerosOfDims ctx.Width dims }
         let write =
             StmtExpr (syn (ExprAssign (syn (ExprApp (v name, idxVars)), body')))
         let loops =
@@ -522,7 +522,7 @@ let internal expandPartialFold (fname: string) (ctx: Ctx) (dimsOf: string -> int
                     StmtLet { Mutability = BindMut
                               Pattern = synPat (PatVar name)
                               Type = keptAnnot
-                              Value = zerosOfDims resDims }
+                              Value = zerosOfDims ctx.Width resDims }
                 let write = StmtExpr (syn (ExprAssign (target, add target read)))
                 let loops =
                     List.foldBack2 (fun nm n inner ->
@@ -1076,24 +1076,24 @@ let internal classifyParam (fname: string) (ctx: Ctx) (p: ParamDecl) : Result<Pa
         | _ -> Ok NonDiff
 
 /// Zero value matching an array literal's (or constant fill's) shape.
-let rec internal zerosLikeLiteral (e: Expr) : Expr option =
+let rec internal zerosLikeLiteral (w: AdWidth) (e: Expr) : Expr option =
     match e with
     | { Kind = ExprKind.ExprArrayLit elems } ->
         let zs = elems |> List.map (fun el ->
-            match zerosLikeLiteral el with
+            match zerosLikeLiteral w el with
             | Some z -> z
-            | None -> f64Lit 0.0)
+            | None -> wLit w 0.0)
         Some (inheritSpan e (ExprArrayLit zs))
-    | ConstFill (cnt, _) -> Some (zeroFill cnt)
+    | ConstFill (cnt, _) -> Some (zeroFill w cnt)
     | _ -> None
 
 /// Zero value for a differentiable param's declared type (arrays need
 /// literal extents in v1 -- callers allocate those buffers, so this is only
 /// used for LOCAL d-vars, which come from literals instead).
-let internal zerosOfType (fname: string) (t: TypeExpr) : Result<Expr, string> =
+let internal zerosOfType (w: AdWidth) (fname: string) (t: TypeExpr) : Result<Expr, string> =
     let rec go t =
         match t with
-        | _ when isFloatTy t -> Ok (f64Lit 0.0)
+        | _ when isFloatTy t -> Ok (wLit w 0.0)
         | TyArray (elem, idxs) ->
             let folded =
                 idxs |> traverseR (fun ix ->

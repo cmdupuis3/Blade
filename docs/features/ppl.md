@@ -106,15 +106,25 @@ this arc). Sections 2.7-2.13 are the P1-P5 additions: named families and
 their densities, exact and approximate sampling, the two MCMC engines and
 their diagnostics, and closed-form/exact multivariate inference.
 
-**Numeric width (round 6).** PPL computes in Float64 this round. Every user
-scalar a former hoists into a synthesized binding -- a mixture weight, a family
-parameter, an evaluation point, a chain's start, scale or step -- is read
-through `Float64(...)` (an RNG key through `Int64(...)`). So a literal argument
-takes Float64 exactly, as if annotated (`ppl.dist_mix(1.0, d1, 2.0, d2)`,
-`ppl.logpdf(gaussian(1.5, 2.0), 0.1)`: corpus `ppl/141`), and a Float32 or
-Int32 VARIABLE passed there is CONVERTED, not refused (`ppl/142`); so is an integer
-weight or parameter (`ppl.dist_mix(1, d1, 2, d2)`), which the mixing rule used to refuse. A
-width-generic PPL is a follow-up.
+**Numeric width (round 6, D4).** Every former computes at ONE width
+(formalism 2.4): its data's (a source array, a sample vector, a chain), a
+sampler's latent (`lp(x: Float32)` runs a Float32 chain), a tower's, or what
+the compiler reads of its scalar parameters -- an annotated binding, a cast, a
+float-literal binding (a Float32 variable), a declared return, a model
+function's parameters. With nothing to read it is Float64, as before: every
+user scalar a former hoists into a synthesized binding -- a mixture weight, a
+family parameter, an evaluation point, a chain's start, scale or step -- is
+read through a cast to that width (an RNG key through `Int64(...)`), so a
+literal argument takes Float64 exactly, as if annotated
+(`ppl.dist_mix(1.0, d1, 2.0, d2)`, `ppl.logpdf(gaussian(1.5, 2.0), 0.1)`:
+corpus `ppl/141`). A Float32 variable makes the former Float32 (`ppl/142`,
+`154`-`156`); two widths in one former are refused, BL3020 (`ppl/157`-`160`);
+an integer weight or parameter is converted (`ppl.dist_mix(1, d1, 2, d2)`), and
+so is a parameter whose width the compiler cannot read (a call result) at a
+Float64 former; at a Float32 one it must already be Float32 (a Float64 value is
+refused, not narrowed).
+`lgamma` / `digamma` at Float32 are the Float64 series rounded once; a Float32
+log-likelihood or chain sum is an ordinary Float32 fold (no wider accumulator).
 
 ### 2.1 Estimators
 
@@ -346,16 +356,16 @@ quadratic likelihood, prior over `{0, 1, 2}`):
 ```blade
 type TimeIdx = Idx<3>
 let A: Array<Float64 like Idx<1>, TimeIdx> = [[0.0, 1.0, 2.0]]
-let vhat = 1.6
+let vhat: Float64 = 1.6
 let d = ppl.dist(A, 4)   // order-4 prior
 let evidence = ppl.dist_expect(d, 1.0 - 0.2*vhat*vhat, 0.4*vhat, 0.0 - 0.2)
 let post = ppl.dist_reweight(d, 1.0 - 0.2*vhat*vhat, 0.4*vhat, 0.0 - 0.2)
 // degree-2 weight: order-4 prior -> order-2 posterior
 let p1 = ppl.cumulant(post, 1)
 let p2 = ppl.cumulant(post, 2)
-// EXPECT: evidence = 0.794666687647502
-// EXPECT: p1 = [1.2013423145663]
-// EXPECT: p2 = [0.570199528875265]
+// EXPECT: evidence = 0.794666666666667
+// EXPECT: p1 = [1.20134228187919]
+// EXPECT: p2 = [0.570199540561236]
 ```
 
 Tests: `ppl/043-048`.

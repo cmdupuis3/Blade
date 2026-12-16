@@ -1,0 +1,11 @@
+// TEST: A Float64 local inside a Float32 function is refused by ad.grad (rejects)
+// The local y would get a cotangent at the function's width, Float32, and
+// meet a Float64 value (G481). Keep the conversion inline, as ad/188 does.
+// ERROR: BL5500
+// ERROR-CONTAINS: the local 'y' is Float64
+import ad
+function f(x: Float32) -> Float32 = {
+    let y = Float64(x)
+    Float32(y * y)
+}
+let r = ad.grad(f)(Float32(1.5))

@@ -1,0 +1,9 @@
+// TEST: A position of an annotated index value into another named slot is refused (rejects)
+// `i + 1` keeps i's index type I (formalism 3.10, G289), so into vJ's J slot
+// two named tags disagree, as for the unannotated kernel parameter
+// (index-types/338). The conversion is spelled `vJ((i + 1 : J))`.
+// ERROR: BL4003 @ 8:62
+type I = Idx<5>
+type J = Idx<4>
+let vJ: Array<Float64 like J> = [1.0, 2.0, 3.0, 4.0]
+let d = method_for(range<I>) <@> lambda(i: Nat<I>) -> vJ(i + 1) |> compute

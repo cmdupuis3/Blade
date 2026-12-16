@@ -1371,6 +1371,14 @@ let matmulArray (left: BladeArray) (right: BladeArray) (outType: IRType) : Blade
         out
     | _ -> raise (ArrayOpUnsupported "matmul: output type is not an array")
 
+/// One arithmetic result at the element's width: identity at Float64, one float32 rounding at Float32 -- the double
+/// operation of two float32 operands rounded once to float32 IS the float32 operation for + - * / (formalism 2.4: one
+/// float32 rounding per operation), so the twins below compute at the width the C++ arm computes at.
+let private widthRound (elem: IRType) : float -> float =
+    match elemThrough elem with
+    | Some ETFloat32 -> fun x -> float (float32 x)
+    | _ -> id
+
 /// solve(A, b) -> x with A.x = b: the general dense linear solve by
 /// partial-pivoted LU (`materializeSolveForm`; the C++ side is the same loop
 /// nest, or one `blade_lapack::blade_solve` call under the LAPACK gate).
@@ -1406,6 +1414,7 @@ let matmulArray (left: BladeArray) (right: BladeArray) (outType: IRType) : Blade
 let solveArray (matrix: BladeArray) (rhs: BladeArray) (outType: IRType) : BladeArray =
     match outType with
     | ArrayElem outArr ->
+        let rnd = widthRound outArr.ElemType
         let n = if matrix.Extents.Length >= 1 then int (matrix.Extents[0]) else 0
         // Working copy + right-hand side, in the compiled arm's own order: the
         // whole row of `lu`, then that row's `x` cell.
@@ -1435,20 +1444,21 @@ let solveArray (matrix: BladeArray) (rhs: BladeArray) (outType: IRType) : BladeA
                     lu[p * n + j] <- t
                 let xt = x[k] in x[k] <- x[p]; x[p] <- xt
             for i in k + 1 .. n - 1 do
-                let f = lu[i * n + k] / lu[k * n + k]
+                let f = rnd (lu[i * n + k] / lu[k * n + k])
                 lu[i * n + k] <- f
                 for j in k + 1 .. n - 1 do
-                    lu[i * n + j] <- lu[i * n + j] - f * lu[k * n + j]
-                x[i] <- x[i] - f * x[k]
+                    lu[i * n + j] <- rnd (lu[i * n + j] - rnd (f * lu[k * n + j]))
+                x[i] <- rnd (x[i] - rnd (f * x[k]))
         // Back substitution, k descending.
         for kk in n .. -1 .. 1 do
             let k = kk - 1
             let mutable s = x[k]
             for j in k + 1 .. n - 1 do
-                s <- s - lu[k * n + j] * x[j]
-            x[k] <- s / lu[k * n + k]
+                s <- rnd (s - rnd (lu[k * n + j] * x[j]))
+            x[k] <- rnd (s / lu[k * n + k])
         let out = allocDense outArr.ElemType outArr.IndexTypes [| int64 n |]
-        for i in 0 .. n - 1 do writeCell out [ int64 i ] (VFloat (x[i]))
+        let narrow = narrowToElem outArr.ElemType
+        for i in 0 .. n - 1 do writeCell out [ int64 i ] (narrow (VFloat (x[i])))
         out
     | _ -> raise (ArrayOpUnsupported "solve: output type is not an array")
 
@@ -1459,6 +1469,7 @@ let solveArray (matrix: BladeArray) (rhs: BladeArray) (outType: IRType) : BladeA
 let luArrays (matrix: BladeArray) (outType: IRType) : BladeArray * BladeArray =
     match outType with
     | IRTTuple [ ArrayElem luArr; ArrayElem pivArr ] ->
+        let rnd = widthRound luArr.ElemType
         let n = if matrix.Extents.Length >= 1 then int (matrix.Extents[0]) else 0
         let lu = Array.zeroCreate<float> (n * n)
         let piv = Array.zeroCreate<int64> n
@@ -1484,13 +1495,14 @@ let luArrays (matrix: BladeArray) (outType: IRType) : BladeArray * BladeArray =
                     lu[k * n + j] <- lu[p * n + j]
                     lu[p * n + j] <- t
             for i in k + 1 .. n - 1 do
-                let f = lu[i * n + k] / lu[k * n + k]
+                let f = rnd (lu[i * n + k] / lu[k * n + k])
                 lu[i * n + k] <- f
                 for j in k + 1 .. n - 1 do
-                    lu[i * n + j] <- lu[i * n + j] - f * lu[k * n + j]
+                    lu[i * n + j] <- rnd (lu[i * n + j] - rnd (f * lu[k * n + j]))
         let luOut = allocDense luArr.ElemType luArr.IndexTypes [| int64 n; int64 n |]
+        let narrow = narrowToElem luArr.ElemType
         for i in 0 .. n - 1 do
-            for j in 0 .. n - 1 do writeCell luOut [ int64 i; int64 j ] (VFloat (lu[i * n + j]))
+            for j in 0 .. n - 1 do writeCell luOut [ int64 i; int64 j ] (narrow (VFloat (lu[i * n + j])))
         let pivOut = allocDense pivArr.ElemType pivArr.IndexTypes [| int64 n |]
         for k in 0 .. n - 1 do writeCell pivOut [ int64 k ] (VInt (piv[k]))
         (luOut, pivOut)
@@ -1503,6 +1515,7 @@ let luArrays (matrix: BladeArray) (outType: IRType) : BladeArray * BladeArray =
 let luSolveArray (lu: BladeArray) (piv: BladeArray) (rhs: BladeArray) (transposed: bool) (outType: IRType) : BladeArray =
     match outType with
     | ArrayElem outArr ->
+        let rnd = widthRound outArr.ElemType
         let n = if lu.Extents.Length >= 1 then int (lu.Extents[0]) else 0
         let l (i: int) (j: int) = toF64v (indexArray lu [VInt (int64 i); VInt (int64 j)])
         let pv (k: int) =
@@ -1518,25 +1531,25 @@ let luSolveArray (lu: BladeArray) (piv: BladeArray) (rhs: BladeArray) (transpose
                 if p <> k then
                     let t = x[k] in x[k] <- x[p]; x[p] <- t
                 for i in k + 1 .. n - 1 do
-                    x[i] <- x[i] - l i k * x[k]
+                    x[i] <- rnd (x[i] - rnd (l i k * x[k]))
             for kk in n .. -1 .. 1 do
                 let k = kk - 1
                 let mutable s = x[k]
                 for j in k + 1 .. n - 1 do
-                    s <- s - l k j * x[j]
-                x[k] <- s / l k k
+                    s <- rnd (s - rnd (l k j * x[j]))
+                x[k] <- rnd (s / l k k)
         else
             let y = Array.zeroCreate<float> n
             for k in 0 .. n - 1 do
                 let mutable s = x[k]
                 for j in 0 .. k - 1 do
-                    s <- s - l j k * y[j]
-                y[k] <- s / l k k
+                    s <- rnd (s - rnd (l j k * y[j]))
+                y[k] <- rnd (s / l k k)
             for kk in n .. -1 .. 1 do
                 let k = kk - 1
                 let mutable s = y[k]
                 for j in k + 1 .. n - 1 do
-                    s <- s - l j k * y[j]
+                    s <- rnd (s - rnd (l j k * y[j]))
                 y[k] <- s
             for kk in n .. -1 .. 1 do
                 let k = kk - 1
@@ -1545,7 +1558,8 @@ let luSolveArray (lu: BladeArray) (piv: BladeArray) (rhs: BladeArray) (transpose
                     let t = y[k] in y[k] <- y[p]; y[p] <- t
             for i in 0 .. n - 1 do x[i] <- y[i]
         let out = allocDense outArr.ElemType outArr.IndexTypes [| int64 n |]
-        for i in 0 .. n - 1 do writeCell out [ int64 i ] (VFloat (x[i]))
+        let narrow = narrowToElem outArr.ElemType
+        for i in 0 .. n - 1 do writeCell out [ int64 i ] (narrow (VFloat (x[i])))
         out
     | _ -> raise (ArrayOpUnsupported "lu_solve: output type is not an array")
 

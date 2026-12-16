@@ -1,0 +1,43 @@
+// TEST: Arithmetic on an annotated index value is the position the unannotated one gives
+// An index value is an Int64 carrying its index type (formalism 3.10, G289):
+// with the kernel parameter's type WRITTEN (`i: Nat<I>`), with a cast
+// `(1 : I)`, a `Nat<I>` let or a `Nat<I>` function parameter, the arithmetic
+// is the same position the unannotated kernel parameter gives -- same
+// verdict, same value. Each `...a` binding pins the annotated form, each
+// `...u` its unannotated twin.
+type I = Idx<5>
+type J = Idx<4>
+let n: Int64 = 2
+let adda = method_for(range<I>) <@> lambda(i: Nat<I>) -> i + 1 |> compute
+let addu = method_for(range<I>) <@> lambda(i) -> i + 1 |> compute
+let scla = method_for(range<I>) <@> lambda(i: Nat<I>) -> (i * 8) / 4 - i % 2 |> compute
+let sclu = method_for(range<I>) <@> lambda(i) -> (i * 8) / 4 - i % 2 |> compute
+let nega = method_for(range<I>) <@> lambda(i: Nat<I>) -> abs(-i + n) ^ 2 |> compute
+let negu = method_for(range<I>) <@> lambda(i) -> abs(-i + n) ^ 2 |> compute
+let diffa = method_for(range<I, I>) <@> lambda(i: Nat<I>, j: Nat<I>) -> (i - j) * Int64(i < j) |> compute
+let diffu = method_for(range<I, I>) <@> lambda(i, j) -> (i - j) * Int64(i < j) |> compute
+let crossa = method_for(range<I, J>) <@> lambda(i: Nat<I>, j: Nat<J>) -> i - j |> compute
+let crossu = method_for(range<I, J>) <@> lambda(i, j) -> i - j |> compute
+let c = (1 : I) + 1
+let p: Nat<I> = 2
+let q = 10 - p * 3
+function next(i: Nat<I>) -> Int64 = i + 1
+let r = next((4 : I))
+let h = lambda(v) -> v + 1
+let s = h((3 : I))
+// EXPECT: n = 2
+// EXPECT: adda = [1, 2, 3, 4, 5]
+// EXPECT: addu = [1, 2, 3, 4, 5]
+// EXPECT: scla = [0, 1, 4, 5, 8]
+// EXPECT: sclu = [0, 1, 4, 5, 8]
+// EXPECT: nega = [4, 1, 0, 1, 4]
+// EXPECT: negu = [4, 1, 0, 1, 4]
+// EXPECT: diffa = [[0, -1, -2, -3, -4], [0, 0, -1, -2, -3], [0, 0, 0, -1, -2], [0, 0, 0, 0, -1], [0, 0, 0, 0, 0]]
+// EXPECT: diffu = [[0, -1, -2, -3, -4], [0, 0, -1, -2, -3], [0, 0, 0, -1, -2], [0, 0, 0, 0, -1], [0, 0, 0, 0, 0]]
+// EXPECT: crossa = [[0, -1, -2, -3], [1, 0, -1, -2], [2, 1, 0, -1], [3, 2, 1, 0], [4, 3, 2, 1]]
+// EXPECT: crossu = [[0, -1, -2, -3], [1, 0, -1, -2], [2, 1, 0, -1], [3, 2, 1, 0], [4, 3, 2, 1]]
+// EXPECT: c = 2
+// EXPECT: p = 2
+// EXPECT: q = 4
+// EXPECT: r = 5
+// EXPECT: s = 4

@@ -4,7 +4,9 @@
 /// STATIC shape (this pass runs before type inference and the generated former is specialized to the extents), which
 /// Blade.ElabShapes answers for every domain elaborator: a declared annotation, an array literal / cast, the result of an
 /// elaborated call (`sgs.box_filter(sgs.grad(U, DX), W)`-style nesting, a math call surviving to this pass in surface
-/// form), or an alias, destructured component or projection of any of those. A user-declared field element is judged as before #62; an inferred one must be Float64.
+/// form), or an alias, destructured component or projection of any of those. The formers work at the FIELD's width (D4:
+/// Float32 or Float64, its declared element or a literal's default; formalism 2.4), and the generated routine takes that
+/// width; any other element is refused with the fix.
 ///
 ///   sgs.grad(U, DX)        -- (3, n, n, n) -> (3, 3, n, n, n): G(c,d,i,j,k)
 ///                             = d_d u_c, 2nd-order central diff, periodic
@@ -71,15 +73,15 @@ let private galileanStamp (boostParams: string list) (fd: FunctionDecl) : Functi
 
 let private opList = "grad, box_filter, stress"
 
-/// The (3, n, n, n) cubic-field shape every sgs former reads.
-let private fieldShape (env: Env) (scope: Scope) (what: string) (uE: Expr) : Result<int, string> =
+/// The (3, n, n, n) cubic-field shape every sgs former reads, and the width it works at (the field's element, D4).
+let private fieldShape (env: Env) (scope: Scope) (what: string) (uE: Expr) : Result<int * Blade.Math.Decls.Prec, string> =
     arrayShape env scope what steer uE |> Result.bind (fun (label, s) ->
     staticExtents what label s |> Result.bind (fun dims ->
-    requireFloat64 env what label s |> Result.bind (fun () ->
+    elemWidth env what label s |> Result.bind (fun w ->
         match dims with
-        | [ 3; a; b; c ] when a = b && b = c -> Ok a
+        | [ 3; a; b; c ] when a = b && b = c -> Ok (a, Blade.Math.Decls.precOf w)
         | [ 3; _; _; _ ] -> Error $"{what}: the field must be cubic (Idx<3> then three equal spatial extents)"
-        | _ -> Error $"{what}: the field must be Array<Float64 like Idx<3>, Idx<n>, Idx<n>, Idx<n>> (component-first, space-last)")))
+        | _ -> Error $"{what}: the field must be Array<Float64 like Idx<3>, Idx<n>, Idx<n>, Idx<n>> or its Float32 twin (component-first, space-last)")))
 
 let private tileArg (env: Env) (what: string) (n: int) (wE: Expr) : Result<int, string> =
     staticInt env.Statics (what + " W") wE |> Result.bind (fun w ->
@@ -88,32 +90,33 @@ let private tileArg (env: Env) (what: string) (n: int) (wE: Expr) : Result<int, 
         else Ok w)
 
 let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: Expr list) : Result<Expr, string> =
-    // Every generated routine takes Float64 arrays: an inline float-literal argument takes that width.
-    let args = args |> List.map ascribeFloatLiteral
+    // Every generated routine takes the field's width (D4): an inline float-literal argument takes that width.
+    let atWidth (p: Blade.Math.Decls.Prec) (e: Expr) = ascribeFloatLiteralNamed (widthName p.Width) e
+    let widthKey (p: Blade.Math.Decls.Prec) = widthName p.Width
     match op, args with
     | "grad", [ uE; dxE ] ->
-        fieldShape env scope "grad" uE |> Result.map (fun n ->
+        fieldShape env scope "grad" uE |> Result.map (fun (n, p) ->
             // Boost-variant in `u`: every emitted cell is (u(..+1..) - u(..-1..)) / (2 dx), a difference of two reads of
             // the SAME field, so the central-difference weights sum to zero and constant U0 cancels identically at every
             // grid point (`dx` is held-fixed). Exactly MLGalilean's axiom `sgs.grad(U, DX) : U any -> BInv`.
-            let nm = ensureT st (fingerprint "grad" (box n)) "grad" (fun nm -> galileanStamp [ "u" ] (gradDecl nm n))
-            syn (ExprApp (syn (ExprVar nm), [ uE; dxE ])))
+            let nm = ensureT st (fingerprint "grad" (box (n, widthKey p))) "grad" (fun nm -> galileanStamp [ "u" ] (gradDecl p nm n))
+            syn (ExprApp (syn (ExprVar nm), [ atWidth p uE; atWidth p dxE ])))
     | "grad", _ -> Error "grad: expected grad(U, DX) with DX the grid spacing"
     | "box_filter", [ uE; wE ] ->
-        fieldShape env scope "box_filter" uE |> Result.bind (fun n ->
+        fieldShape env scope "box_filter" uE |> Result.bind (fun (n, p) ->
         tileArg env "box_filter" n wE |> Result.map (fun w ->
-            let nm = ensureT st (fingerprint "box_filter" (box (n, w))) "box_filter" (fun nm -> boxFilterDecl nm n w)
-            syn (ExprApp (syn (ExprVar nm), [ uE ]))))
+            let nm = ensureT st (fingerprint "box_filter" (box (n, w, widthKey p))) "box_filter" (fun nm -> boxFilterDecl p nm n w)
+            syn (ExprApp (syn (ExprVar nm), [ atWidth p uE ]))))
     | "box_filter", _ -> Error "box_filter: expected box_filter(U, W)"
     | "stress", [ uE; wE ] ->
-        fieldShape env scope "stress" uE |> Result.bind (fun n ->
+        fieldShape env scope "stress" uE |> Result.bind (fun (n, p) ->
         tileArg env "stress" n wE |> Result.map (fun w ->
             // Boost-variant in `u`: each packed slot is the SECOND CENTRAL comoment over the filter cell,
             // prodsum(u_a, u_b)/T - mu_a*mu_b. Under u -> u + U0 the raw moment picks up
             // U0_a*mu_b + U0_b*mu_a + U0_a*U0_b and the product of means picks up precisely the same, so the difference is
             // unchanged: a central moment of any order >= 2 is boost-invariant, matching MLGalilean's axiom.
-            let nm = ensureT st (fingerprint "stress" (box (n, w))) "stress" (fun nm -> galileanStamp [ "u" ] (stressDecl nm n w))
-            syn (ExprApp (syn (ExprVar nm), [ uE ]))))
+            let nm = ensureT st (fingerprint "stress" (box (n, w, widthKey p))) "stress" (fun nm -> galileanStamp [ "u" ] (stressDecl p nm n w))
+            syn (ExprApp (syn (ExprVar nm), [ atWidth p uE ]))))
     | "stress", _ -> Error "stress: expected stress(U, W)"
     | _ -> Error $"sgs: unknown op '{op}' (available: {opList})"
 

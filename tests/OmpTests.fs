@@ -396,19 +396,21 @@ let private ompReduceCases : (string * string * string list * string list) list 
       // analysis (IRTotality) does not prove a body with local assignments,
       // fresh scratch arrays or a let-rec callee: these keep the serial chain,
       // with the totality census line instead of the write one (an IRTotality
-      // gap in the ledger, not a write).
+      // gap in the ledger, not a write). The claim checker must READ each
+      // kernel's value (BL4023, decision 2 of deep review 2): a write it cannot
+      // follow is one the value does not read.
       ("map_licence_fold_kernel_local_scalar_serial_totality_gap",
        g41Pre1 + g41Fold1 "{ let mut q = a; q = q + b; q }",
        [g41TotalityCensus], [g41WriteCensus])
       ("map_licence_fold_kernel_fresh_scratch_serial_totality_gap",
-       g41Pre1 + g41Fold1 "{ let mut s = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute; s((0 : K)) = a; s((1 : K)) = b; s((0 : K)) + s((1 : K)) }",
+       g41Pre1 + g41Fold1 "{ let mut s: Array<Float64 like K> = [0.0, 0.0]; s((0 : K)) = a; s((1 : K)) = b; s((0 : K)) + s((1 : K)) }",
        [g41TotalityCensus], [g41WriteCensus])
       ("map_licence_fold_kernel_local_alias_serial_totality_gap",
        g41Pre1 + g41Fold1 "{ let mut s = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute; let u = s; u((0 : K)) = a + b; s((0 : K)) }",
        [g41TotalityCensus], [g41WriteCensus])
       ("map_licence_fold_kernel_callee_fills_fresh_scratch_serial_totality_gap",
        g41Pre1 + "function fill(buf: mut Array<Float64 like K>, v: Float64) -> Float64 = {\n    buf((0 : K)) = v\n    v\n}\n"
-       + g41Fold1 "{\n    let mut scratch = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute\n    fill(scratch, a + b)\n}",
+       + g41Fold1 "{\n    let mut scratch = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute\n    let q = fill(scratch, a + b)\n    a + b\n}",
        [g41TotalityCensus], [g41WriteCensus])
       // REBINDING (Codex re-review, finding 9): `t` starts as fresh scratch,
       // then is rebound to a row VIEW of G -- every later store through `t`
@@ -417,12 +419,20 @@ let private ompReduceCases : (string * string * string list * string list) list 
        g41Pre2 + g41FoldW "{\n    let mut t = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute\n    t = G((0 : K))\n    t((0 : K)) = t((0 : K)) + 1.0\n    a + b\n}",
        [g41WriteCensus], g41NoTeam)
       ("map_licence_fold_kernel_rebound_fresh_to_fresh_serial_totality_gap",
-       g41Pre1 + g41Fold1 "{\n    let mut t = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute\n    t = method_for(range<K>) <@> lambda(k) -> Float64(1.0) |> compute\n    t((0 : K)) = a + b\n    t((0 : K))\n}",
+       g41Pre1 + g41Fold1 "{\n    let mut t = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute\n    t = method_for(range<K>) <@> lambda(k) -> Float64(1.0) |> compute\n    t((0 : K)) = a + b\n    a + b\n}",
        [g41TotalityCensus], [g41WriteCensus])
       ("map_licence_fold_kernel_callee_local_let_rec_serial_totality_gap",
        g41Pre1 + "function tri(v: Float64) -> Float64 = {\n    let rec r: Array<Float64 like K> =\n        match r with\n        | zero -> zero\n        | zero :: s -> zero :: v\n        | prefix :: n -> prefix :: prefix(n - 1) + v\n    reduce(r, (+))\n}\n"
        + g41Fold1 "tri(a + b)",
        [g41TotalityCensus], [g41WriteCensus])
+      // G444: the census names ASSOCIATIVITY when that is what keeps a licensed
+      // fold serial -- over a deferred map and over a stored array alike.
+      ("omp_fold_kernel_not_associative_deferred",
+       "type I = Idx<4001>\nlet s = reduce(method_for(range<I>) <@> lambda(i) -> Float64(i), lambda(a, b) where comm(a, b), omp -> (a + b) / 2.0, 0.0)\n",
+       ["[omp] requested but emitted serial: associativity not proved"], ["not a plain rectangular sweep"; "BLADE_OMP_PARALLEL_NUM_THREADS("])
+      ("omp_fold_kernel_not_associative_stored",
+       "let A = Float64(0..4001) * 0.5\nlet s = reduce(A, lambda(a, b) where comm(a, b), omp -> (a + b) / 2.0)\n",
+       ["[omp] requested but emitted serial: associativity not proved"], ["emitted serial: serial"; "blade_fold::chunk_lo"])
       ("map_licence_fold_kernel_callee_fills_captured_stays_serial",
        g41Pre1 + "function fill(buf: mut Array<Float64 like K>, v: Float64) -> Float64 = {\n    buf((0 : K)) = v\n    v\n}\n"
        + g41FoldW "{ fill(G, a + b) }",
@@ -1514,11 +1524,12 @@ let private rowSlotCases : (string * (string * string) list * string * (Blade.Ef
        rowViewApplied, "repro: a non-builtin comm-declared inner kernel is admitted (total)",
        [ "__rslot_s[__i0] = " ], [ reproCensus ])
       // THE OUTER KERNEL'S TOTALITY (finding 1): a comm-declared outer kernel
-      // that may panic (a float -> int cast, BL8014) gets NO team in the
+      // that may panic (a float -> int cast, BL8014; the value itself is `p + q`,
+      // so the kernel is proved associative, G444) gets NO team in the
       // licensed build -- neither the helper arm nor the general Path B chunk
       // form -- with the census line; the repro row slots decline it by name.
       ("row_view_outer_kernel_may_panic_licensed_no_team", [],
-       rowViewSrc 521 "reduce(u(i), (+))" "lambda(p, q) where comm(p, q), omp -> Float64(Int64(floor(p + q)))",
+       rowViewSrc 521 "reduce(u(i), (+))" "lambda(p, q) where comm(p, q), omp -> { let n = Int64(floor(p + q)); p + q }",
        (fun d -> d.Rule = "fold-form"
                  && (match d.Outcome with
                      | Blade.Effects.Declined why -> why.StartsWith "row-view helper arm: the outer fold kernel is outside the closed totality whitelist (body may panic (float -> int cast))"
@@ -1527,7 +1538,7 @@ let private rowSlotCases : (string * (string * string) list * string * (Blade.Ef
        [ "[omp] requested but emitted serial: the outer fold kernel is outside the closed totality whitelist (body may panic (float -> int cast))" ],
        [ "blade_fold::sum<"; "BLADE_OMP_PARALLEL_NUM_THREADS"; "__rpart" ])
       ("row_view_outer_kernel_may_panic_repro_declined", repro,
-       rowViewSrc 521 "reduce(u(i), (+))" "lambda(p, q) where comm(p, q), omp -> Float64(Int64(floor(p + q)))",
+       rowViewSrc 521 "reduce(u(i), (+))" "lambda(p, q) where comm(p, q), omp -> { let n = Int64(floor(p + q)); p + q }",
        declined "the outer fold kernel is outside the row-slot whitelist (body may panic (float -> int cast))",
        "repro: the row slots decline a panicking outer kernel by name",
        [ reproCensus ], [ "__rslot" ])

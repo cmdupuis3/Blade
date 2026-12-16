@@ -1,0 +1,29 @@
+// TEST: Elementwise arithmetic and folds over arrays of index values
+// `range<I>` and a key column are arrays of index values (integers carrying
+// I, formalism 3.10, G289): `+`, `abs` and a fold compute on the integers;
+// `Float64(...)` converts them for float arithmetic. `abs` of an integer is
+// an integer, so its power is the exact integer one (G473: the C++ lane
+// rendered the float power into an Int64, BL9002; the LLVM lane took abs
+// through a double, which rounds past 2^53).
+type I = Idx<5>
+type J = Idx<3>
+let keys: Array<Nat<I> like J> = [(1 : I), (3 : I), (4 : I)]
+let shifted = keys + 1
+let dist = abs(range<I> - 2)
+let total = reduce(range<I>, (+))
+let ksum = reduce(keys, (+))
+let half = Float64(range<I>) * 0.5
+let m: Int64 = -3
+let sq = abs(m) ^ 2
+let big: Int64 = -9007199254740993
+let babs = abs(big)
+// EXPECT: keys = [1, 3, 4]
+// EXPECT: shifted = [2, 4, 5]
+// EXPECT: dist = [2, 1, 0, 1, 2]
+// EXPECT: total = 10
+// EXPECT: ksum = 8
+// EXPECT: half = [0.0, 0.5, 1.0, 1.5, 2.0]
+// EXPECT: m = -3
+// EXPECT: sq = 9
+// EXPECT: big = -9007199254740993
+// EXPECT: babs = 9007199254740993

@@ -358,14 +358,12 @@ and inferArithJudged (ie: InferEntries) (env: TypeEnv) (op: BinOp) (mode: BinOpM
     // a generic body's own variables, per instance (GOPromotion /
     // GOBroadcastElem / GOElemAgree).
     let mixRefusal =
-        // An index-typed operand (`Nat<I>`) beside a float is the
-        // nominal rule's refusal (inferArithType's indexArithErr),
-        // which keeps its own code; the mixing rule judges the rest.
-        let idxTagged (t: IRType) =
-            match IR.stripUnits t with
-            | IRTIdxTagged (_, r) -> r <> IRefAny
-            | _ -> false
-        if (mode = Elementwise || mode = Outer) && not (idxTagged lRes || idxTagged rRes) then
+        // An index-typed operand (`Nat<I>`) is an integer here
+        // (operandMixElem reads its representation): beside a float it is
+        // refused exactly as an integer is, with `Float64(i)` as the
+        // conversion -- the verdict the unannotated kernel parameter gets
+        // from the post-zonk sweep (G289).
+        if mode = Elementwise || mode = Outer then
             judgeNumericMix env op tL tR
             |> Option.map (fun (leftOff, msg) -> ((if leftOff then left.Span else right.Span), msg))
         else None

@@ -17,29 +17,32 @@ module Blade.Spectra.Decls
 open Blade.Ast
 open Blade.Math.Decls
 
+/// The complex element at the routine's width: Complex64 beside Float32, Complex128 beside Float64.
+let cplxTy (p: Prec) = match p.Width with Blade.ElabShapes.W32 -> TyComplex64 | Blade.ElabShapes.W64 -> TyComplex128
+
 // Complex AST helpers (Float64 pair -> native Complex128)
 
 /// complex(re, im) from arbitrary Float64 exprs -- the surface constructor call (typecheck intrinsic, infers Complex128).
 /// Generated decls never shadow the name, so the intrinsic always resolves.
 let cplx (re: Expr) (im: Expr) = syn (ExprApp (v "complex", [re; im]))
-let cplxLit (re: float) (im: float) = cplx (fLit re) (fLit im)
+let cplxLit (p: Prec) (re: float) (im: float) = cplx (fLitP p re) (fLitP p im)
 /// A zero-initialized flat complex work array in O(1) text: the complex twin of MathDecls.zerosLit.
-let cplxZerosLit (n: int) =
+let cplxZerosLit (p: Prec) (n: int) =
     let ps : LambdaParam list = [ { Name = "__zi"; Type = None; Default = None; NameSpan = noSpan } ]
     syn (ExprCompute (syn (ExprBinOp (Elementwise, OpApply,
                                       syn (ExprMethodFor [ syn (ExprRange [ TyIdx (iLit n) ]) ]),
-                                      syn (ExprLambda (ps, None, cplxLit 0.0 0.0))))))
-let cplxArrLit (pairs: (float * float) list) =
-    syn (ExprArrayLit (pairs |> List.map (fun (re, im) -> cplxLit re im)))
+                                      syn (ExprLambda (ps, None, cplxLit p 0.0 0.0))))))
+let cplxArrLit (p: Prec) (pairs: (float * float) list) =
+    syn (ExprArrayLit (pairs |> List.map (fun (re, im) -> cplxLit p re im)))
 let intArrLit (xs: int list) = syn (ExprArrayLit (xs |> List.map iLit))
 let conjE e = syn (ExprUnaryOp (OpConj, e))
 let realE e = syn (ExprApp (v "real", [e]))
 let imagE e = syn (ExprApp (v "imag", [e]))
 let modE a b = syn (ExprBinOp (Elementwise, OpMod, a, b))
-let tyCplxArr (n: int) = TyArray (TyComplex128, [ TyIdx (iLit n) ])
+let tyCplxArr (p: Prec) (n: int) = TyArray ((cplxTy p), [ TyIdx (iLit n) ])
 /// Rank-N dense complex tensor type.
-let tyCplxTensor (dims: int list) =
-    TyArray (TyComplex128, dims |> List.map (fun d -> TyIdx (iLit d)))
+let tyCplxTensor (p: Prec) (dims: int list) =
+    TyArray ((cplxTy p), dims |> List.map (fun d -> TyIdx (iLit d)))
 
 // FFT structure helpers -- MUST match spectra/Fft.fs (oracle) exactly
 let isPow2 (n: int) = n > 0 && (n &&& (n - 1)) = 0
@@ -89,15 +92,15 @@ let quarterCos (n: int) : float list =
 /// negations only, so no runtime trig and no rounding. It replaces an n/2-entry complex literal (the bulk of a large
 /// fft's emitted C++). `sgn` = -1.0 forward, +1.0 inverse. The oracle's `pow2Twiddles` performs the same selection.
 /// Needs n >= 4 (n/4 >= 1); n = 2 keeps the literal table.
-let pow2TwiddleStmts (tabName: string) (qName: string) (n: int) (sgn: float) : Stmt list =
+let pow2TwiddleStmts (p: Prec) (tabName: string) (qName: string) (n: int) (sgn: float) : Stmt list =
     let q4 = n / 4
     let jv = v "j"
     let le = cmp OpLe jv (iLit q4)
     let neg e = syn (ExprUnaryOp (OpNeg, e))
     let re = ifE (le, idx qName jv, neg (idx qName (sub (iLit (n / 2)) jv)))
     let s0 = ifE (le, idx qName (sub (iLit q4) jv), idx qName (sub jv (iLit q4)))
-    [ sLet qName (syn (ExprArrayLit (quarterCos n |> List.map fLit)))
-      sLetMut tabName (cplxZerosLit (n / 2))
+    [ sLet qName (syn (ExprArrayLit (quarterCos n |> List.map (fLitP p))))
+      sLetMut tabName (cplxZerosLit p (n / 2))
       sFor "j" 0 (n / 2) [ sAssign (idx tabName jv) (cplx re (if sgn < 0.0 then neg s0 else s0)) ] ]
 
 /// Inverse-synthesis twiddle table entries j = 0 .. m-1: e^(+2*pi*i*j/n).
@@ -188,23 +191,23 @@ let private batchedButterflies (buf: string) (tw: string) (m: int) (batches: int
 /// unnormalized). `batches` independent vectors: `readIn g j` is element j of vector g (a complex Expr), and
 /// `writeOut g k value` stores the k-th output of vector g. `pre` prefixes every binding so two passes in one body do
 /// not collide. Work buffers are flat (`batches` runs of length m).
-let bluesteinStmts (pre: string) (n: int) (batches: int) (sgn: float)
+let bluesteinStmts (p: Prec) (pre: string) (n: int) (batches: int) (sgn: float)
                    (readIn: Expr -> Expr -> Expr) (writeOut: Expr -> Expr -> Expr -> Stmt) : Stmt list =
     let m = nextPow2 (2 * n - 1)
     let stages = fftStages m
     let nm name = pre + name
     let at (buf: string) (g: Expr) (i: Expr) = idx (nm buf) (add (mul g (iLit m)) i)
-    [ sLet (nm "c") (cplxArrLit (bluesteinChirp n sgn))
-      sLet (nm "bh") (cplxArrLit (bluesteinKernel n m sgn)) ]
-    @ pow2TwiddleStmts (nm "twf") (nm "qf") m (-1.0)
-    @ pow2TwiddleStmts (nm "twi") (nm "qi") m 1.0
+    [ sLet (nm "c") (cplxArrLit p (bluesteinChirp n sgn))
+      sLet (nm "bh") (cplxArrLit p (bluesteinKernel n m sgn)) ]
+    @ pow2TwiddleStmts p (nm "twf") (nm "qf") m (-1.0)
+    @ pow2TwiddleStmts p (nm "twi") (nm "qi") m 1.0
     @ [ // Chirp-weighted input, zero-padded to m.
-        sLetMut (nm "z") (cplxZerosLit (batches * m))
+        sLetMut (nm "z") (cplxZerosLit p (batches * m))
         sFor "g" 0 batches
           [ sFor "j" 0 n
               [ sAssign (at "z" (v "g") (v "j")) (mul (readIn (v "g") (v "j")) (idx (nm "c") (v "j"))) ] ]
         // Forward FFT_m: gather through the bit-reversal permutation, then the butterflies.
-        sLetMut (nm "a") (cplxZerosLit (batches * m))
+        sLetMut (nm "a") (cplxZerosLit p (batches * m))
         sFor "g" 0 batches
           [ sFor "i" 0 m
               [ sAssign (at "a" (v "g") (v "i")) (at "z" (v "g") (bitrevE stages (v "i"))) ] ] ]
@@ -214,7 +217,7 @@ let bluesteinStmts (pre: string) (n: int) (batches: int) (sgn: float)
           [ sFor "k" 0 m
               [ sAssign (at "a" (v "g") (v "k")) (mul (at "a" (v "g") (v "k")) (idx (nm "bh") (v "k"))) ] ]
         // Inverse FFT_m (unnormalized: inverse twiddles), gather then butterflies.
-        sLetMut (nm "d") (cplxZerosLit (batches * m))
+        sLetMut (nm "d") (cplxZerosLit p (batches * m))
         sFor "g" 0 batches
           [ sFor "i" 0 m
               [ sAssign (at "d" (v "g") (v "i")) (at "a" (v "g") (bitrevE stages (v "i"))) ] ] ]
@@ -230,19 +233,19 @@ let bluesteinStmts (pre: string) (n: int) (batches: int) (sgn: float)
 /// (the one-term table DFT). Stages are statically
 /// unrolled in F#: a runtime stage loop would need the multiplicative loop-carried scalar `len = len*2`, which Grad's
 /// loop discipline rejects (spectra elaborates BEFORE Grad) -- do not "simplify" this back into a loop.
-let fftDecl (name: string) (n: int) : FunctionDecl =
+let fftDecl (p: Prec) (name: string) (n: int) : FunctionDecl =
     let body =
         if isPow2 n && n >= 2 then
             let stages = fftStages n
             let twStmts =
-                if n >= 4 then pow2TwiddleStmts "tw" "qc" n (-1.0)
-                else [ sLet "tw" (cplxArrLit (fwdTwiddles n (n / 2))) ]
+                if n >= 4 then pow2TwiddleStmts p "tw" "qc" n (-1.0)
+                else [ sLet "tw" (cplxArrLit p (fwdTwiddles n (n / 2))) ]
             let stmts =
                 twStmts
-                @ [ sLetMut "sx" (cplxZerosLit n)
+                @ [ sLetMut "sx" (cplxZerosLit p n)
                     // Gather copy-in through the bit-reversal permutation (gather, not scatter -- the oracle mirrors this).
                     sFor "i" 0 n
-                      [ sAssign (idx "sx" (v "i")) (cplx (idx "x" (bitrevE stages (v "i"))) (fLit 0.0)) ] ]
+                      [ sAssign (idx "sx" (v "i")) (cplx (idx "x" (bitrevE stages (v "i"))) (fLitP p 0.0)) ] ]
                 @ [ for st in 1 .. stages do
                       let len = 1 <<< st
                       let half = len / 2
@@ -258,36 +261,36 @@ let fftDecl (name: string) (n: int) : FunctionDecl =
             blockE (stmts, Some (v "sx"))
         elif n >= 3 then
             let stmts =
-                [ sLetMut "sx" (cplxZerosLit n) ]
-                @ bluesteinStmts "bf_" n 1 (-1.0)
-                    (fun _ j -> cplx (idx "x" j) (fLit 0.0))
+                [ sLetMut "sx" (cplxZerosLit p n) ]
+                @ bluesteinStmts p "bf_" n 1 (-1.0)
+                    (fun _ j -> cplx (idx "x" j) (fLitP p 0.0))
                     (fun _ k value -> sAssign (idx "sx" k) value)
             blockE (stmts, Some (v "sx"))
         else
             // n = 1: the one-term table DFT, X(0) = x(0).
             let stmts =
-                [ sLet "tw" (cplxArrLit (fwdTwiddles n n))
-                  sLetMut "sx" (cplxZerosLit n)
+                [ sLet "tw" (cplxArrLit p (fwdTwiddles n n))
+                  sLetMut "sx" (cplxZerosLit p n)
                   sFor "k" 0 n
                     [ sFor "i" 0 n
                         [ sLet "t" (modE (mul (v "k") (v "i")) (iLit n))
                           sAccum (idx "sx" (v "k"))
-                                 (mul (cplx (idx "x" (v "i")) (fLit 0.0)) (idx "tw" (v "t"))) ] ] ]
+                                 (mul (cplx (idx "x" (v "i")) (fLitP p 0.0)) (idx "tw" (v "t"))) ] ] ]
             blockE (stmts, Some (v "sx"))
-    mkFunc name [ ("x", tyFloatArr n) ] (tyCplxArr n) body
+    mkFunc name [ ("x", tyArrP p [ n ]) ] (tyCplxArr p n) body
 
 // ifft -- real inverse synthesis (carries the 1/n), any n
 //
 // Power-of-2 n (>= 2) runs the SAME radix-2 butterfly as `fft` on the complex spectrum with the inverse twiddles
 // (e^(+2*pi*i*j/n)), then keeps the real part and scales by 1/n: O(n log n), where it used to take the naive O(n^2)
 // synthesis at every n. Other n >= 3 take Bluestein with the inverse chirp (real part / n); n = 1 the one-term table.
-let ifftDecl (name: string) (n: int) : FunctionDecl =
+let ifftDecl (p: Prec) (name: string) (n: int) : FunctionDecl =
     let stmts =
         if isPow2 n && n >= 2 then
             let stages = fftStages n
-            (if n >= 4 then pow2TwiddleStmts "tw" "qc" n 1.0
-             else [ sLet "tw" (cplxArrLit (invTwiddles n (n / 2))) ])
-            @ [ sLetMut "sx" (cplxZerosLit n)
+            (if n >= 4 then pow2TwiddleStmts p "tw" "qc" n 1.0
+             else [ sLet "tw" (cplxArrLit p (invTwiddles n (n / 2))) ])
+            @ [ sLetMut "sx" (cplxZerosLit p n)
                 sFor "i" 0 n
                   [ sAssign (idx "sx" (v "i")) (idx "xs" (bitrevE stages (v "i"))) ] ]
             @ [ for st in 1 .. stages do
@@ -302,34 +305,34 @@ let ifftDecl (name: string) (n: int) : FunctionDecl =
                           sLet "p0" (idx "sx" (v "p"))
                           sAssign (idx "sx" (v "p")) (add (v "p0") (v "t"))
                           sAssign (idx "sx" (v "q")) (sub (v "p0") (v "t")) ] ] ]
-            @ [ sLetMut "xo" (zerosLit n)
+            @ [ sLetMut "xo" (zerosLitP p n)
                 sFor "i" 0 n
-                  [ sAssign (idx "xo" (v "i")) (divE (realE (idx "sx" (v "i"))) (fLit (float n))) ] ]
+                  [ sAssign (idx "xo" (v "i")) (divE (realE (idx "sx" (v "i"))) (fLitP p (float n))) ] ]
         elif n >= 3 then
-            [ sLetMut "xo" (zerosLit n) ]
-            @ bluesteinStmts "bi_" n 1 1.0
+            [ sLetMut "xo" (zerosLitP p n) ]
+            @ bluesteinStmts p "bi_" n 1 1.0
                 (fun _ j -> idx "xs" j)
-                (fun _ k value -> sAssign (idx "xo" k) (divE (realE value) (fLit (float n))))
+                (fun _ k value -> sAssign (idx "xo" k) (divE (realE value) (fLitP p (float n))))
         else
-            [ sLet "tw" (cplxArrLit (invTwiddles n n))
-              sLetMut "xo" (zerosLit n)
+            [ sLet "tw" (cplxArrLit p (invTwiddles n n))
+              sLetMut "xo" (zerosLitP p n)
               sFor "i" 0 n
                 [ sFor "k" 0 n
                     [ sLet "t" (modE (mul (v "k") (v "i")) (iLit n))
                       sAccum (idx "xo" (v "i")) (realE (mul (idx "xs" (v "k")) (idx "tw" (v "t")))) ]
                   // Post-loop rescale: non-additive ARRAY-cell write (Grad-legal; only scalars carry the additive restriction).
-                  sAssign (idx "xo" (v "i")) (divE (idx "xo" (v "i")) (fLit (float n))) ] ]
-    mkFunc name [ ("xs", tyCplxArr n) ] (tyFloatArr n) (blockE (stmts, Some (v "xo")))
+                  sAssign (idx "xo" (v "i")) (divE (idx "xo" (v "i")) (fLitP p (float n))) ] ]
+    mkFunc name [ ("xs", tyCplxArr p n) ] (tyArrP p [ n ]) (blockE (stmts, Some (v "xo")))
 
 // power -- |FFT(x)|^2 per bin (real)
 //
 // DECLARATIVE (P3-24): a map over the bins of the transform, each cell re^2 + im^2 of its bin in the order the loop it
 // replaced computed it -- written straight into the result, no zero-filled work array.
-let powerDecl (name: string) (n: int) (fftName: string) : FunctionDecl =
+let powerDecl (p: Prec) (name: string) (n: int) (fftName: string) : FunctionDecl =
     let xk = idx "sx" (v "k")
     let stmts = [ sLet "sx" (syn (ExprApp (v fftName, [ v "x" ]))) ]
     let cell = add (mul (realE xk) (realE xk)) (mul (imagE xk) (imagE xk))
-    mkFunc name [ ("x", tyFloatArr n) ] (tyFloatArr n) (blockE (stmts, Some (mapRanges [ n ] [ "k" ] cell)))
+    mkFunc name [ ("x", tyArrP p [ n ]) ] (tyArrP p [ n ]) (blockE (stmts, Some (mapRanges [ n ] [ "k" ] cell)))
 
 // polyspec -- order-k cross-polyspectrum (order = call-site arity)
 
@@ -337,7 +340,7 @@ let powerDecl (name: string) (n: int) (fftName: string) : FunctionDecl =
 /// entirely in this F# generator: k fft calls and a statically-unrolled complex product chain. DECLARATIVE (P3-24): the
 /// result is a map over its (k-1) frequency ranges, each cell the same left-associated product chain the loop nest
 /// stored (((X_1 * X_2) * ...) * conj(X_k)), written straight into the rank-(k-1) result -- no flat work array, no reshape.
-let polyspecDecl (name: string) (n: int) (k: int) (fftName: string) : FunctionDecl =
+let polyspecDecl (p: Prec) (name: string) (n: int) (k: int) (fftName: string) : FunctionDecl =
     let outDims = List.replicate (k - 1) n
     let fvars = [ for j in 0 .. k - 2 -> $"f{j}" ]
     let ffts =
@@ -346,8 +349,8 @@ let polyspecDecl (name: string) (n: int) (k: int) (fftName: string) : FunctionDe
         [ 2 .. k - 1 ] |> List.fold (fun acc j -> mul acc (idx $"s{j}" (v $"f{j - 1}"))) (idx "s1" (v "f0"))
     let sm = modE (fvars |> List.map v |> List.reduce add) (iLit n)
     let cell = mul chain (conjE (idx $"s{k}" sm))
-    let ps = [ for i in 1 .. k -> ($"x{i}", tyFloatArr n) ]
-    mkFunc name ps (tyCplxTensor outDims) (blockE (ffts, Some (mapRanges outDims fvars cell)))
+    let ps = [ for i in 1 .. k -> ($"x{i}", tyArrP p [ n ]) ]
+    mkFunc name ps (tyCplxTensor p outDims) (blockE (ffts, Some (mapRanges outDims fvars cell)))
 
 // fft2 / ifft2 -- separable 2-D DFT over a rank-2 field
 //
@@ -371,7 +374,7 @@ let polyspecDecl (name: string) (n: int) (k: int) (fftName: string) : FunctionDe
 // (the ulp contract), and both Blade lanes run this same IR.
 
 let private negE e = syn (ExprUnaryOp (OpNeg, e))
-let private floatArrLit (xs: float list) = syn (ExprArrayLit (xs |> List.map fLit))
+let private floatArrLit (p: Prec) (xs: float list) = syn (ExprArrayLit (xs |> List.map (fLitP p)))
 
 /// A zero-filled rank-2 r x c array with cells `cell`, in O(1) source text (the rank-2 twin of zerosLit): the transform
 /// writes its result straight into it, cell by cell, so no flat work buffer has to outlive a reshape kernel.
@@ -384,7 +387,7 @@ let private zeros2 (r: int) (c: int) (cell: Expr) =
 
 /// The split radix-2 twiddle tables `{pre}wr` / `{pre}wi` = e^(sgn*2*pi*i*j/n), j = 0 .. n/2-1, read from the
 /// quarter-wave cosine literal by pow2TwiddleStmts' exact symmetries (the same values, as two Float64 arrays). n >= 4.
-let private splitTwiddleStmts (pre: string) (n: int) (sgn: float) : Stmt list =
+let private splitTwiddleStmts (p: Prec) (pre: string) (n: int) (sgn: float) : Stmt list =
     let q4 = n / 4
     let qn = pre + "qc"
     let jn = pre + "tj"
@@ -392,9 +395,9 @@ let private splitTwiddleStmts (pre: string) (n: int) (sgn: float) : Stmt list =
     let le = cmp OpLe jv (iLit q4)
     let re = ifE (le, idx qn jv, negE (idx qn (sub (iLit (n / 2)) jv)))
     let s0 = ifE (le, idx qn (sub (iLit q4) jv), idx qn (sub jv (iLit q4)))
-    [ sLet qn (floatArrLit (quarterCos n))
-      sLetMut (pre + "wr") (zerosLit (n / 2))
-      sLetMut (pre + "wi") (zerosLit (n / 2))
+    [ sLet qn (floatArrLit p (quarterCos n))
+      sLetMut (pre + "wr") (zerosLitP p (n / 2))
+      sLetMut (pre + "wi") (zerosLitP p (n / 2))
       sFor jn 0 (n / 2)
         [ sAssign (idx (pre + "wr") jv) re
           sAssign (idx (pre + "wi") jv) (if sgn < 0.0 then negE s0 else s0) ] ]
@@ -449,12 +452,12 @@ let private pow2Stages (pre: string) (n: int) (bN: int) (rN: string) (iN: string
 /// (the radix-2 path gathers through the bit-reversal), so it must be a pure read of in-range cells for every
 /// 0 <= k < n. Returns the statements and the names of the result buffers (re, im): element k of vector b at k*bN + b,
 /// natural order. `pre` prefixes every binding, so several transforms coexist in one body.
-let rec private batchDft (pre: string) (n: int) (bN: int) (sgn: float) (load: Expr -> Expr -> Expr * Expr)
+let rec private batchDft (p: Prec) (pre: string) (n: int) (bN: int) (sgn: float) (load: Expr -> Expr -> Expr * Expr)
     : Stmt list * string * string =
     let rN, iN = pre + "re", pre + "im"
     let kn, bn = pre + "k", pre + "b"
     let at (k: Expr) (b: Expr) = add (mul k (iLit bN)) b
-    let alloc size = [ sLetMut rN (zerosLit size); sLetMut iN (zerosLit size) ]
+    let alloc size = [ sLetMut rN (zerosLitP p size); sLetMut iN (zerosLitP p size) ]
     let cmulInto (dst: Expr) (a0: Expr) (a1: Expr) (c0: Expr) (c1: Expr) =
         [ sAssign (idx rN dst) (sub (mul a0 c0) (mul a1 c1))
           sAssign (idx iN dst) (add (mul a0 c1) (mul a1 c0)) ]
@@ -465,7 +468,7 @@ let rec private batchDft (pre: string) (n: int) (bN: int) (sgn: float) (load: Ex
         let krn = pre + "kr"
         let re, im = load (v krn) (v bn)
         let stmts =
-            (if n >= 4 then splitTwiddleStmts pre n sgn else [])
+            (if n >= 4 then splitTwiddleStmts p pre n sgn else [])
             @ alloc (n * bN)
             @ [ sFor kn 0 n
                   [ sLet krn (bitrevE (fftStages n) (v kn))
@@ -485,12 +488,12 @@ let rec private batchDft (pre: string) (n: int) (bN: int) (sgn: float) (load: Ex
         let jn = nm "j"
         let xr, xi = load (v jn) (v bn)
         let weigh =
-            [ sLet cr (floatArrLit (List.map fst chirp))
-              sLet ci (floatArrLit (List.map snd chirp))
-              sLet hr (floatArrLit (List.map fst kern))
-              sLet hi (floatArrLit (List.map snd kern))
-              sLetMut zr (zerosLit (n * bN))
-              sLetMut zi (zerosLit (n * bN))
+            [ sLet cr (floatArrLit p (List.map fst chirp))
+              sLet ci (floatArrLit p (List.map snd chirp))
+              sLet hr (floatArrLit p (List.map fst kern))
+              sLet hi (floatArrLit p (List.map snd kern))
+              sLetMut zr (zerosLitP p (n * bN))
+              sLetMut zi (zerosLitP p (n * bN))
               sFor jn 0 n
                 [ sLet (nm "c0") (idx cr (v jn))
                   sLet (nm "c1") (idx ci (v jn))
@@ -502,9 +505,9 @@ let rec private batchDft (pre: string) (n: int) (bN: int) (sgn: float) (load: Ex
                       sAssign (idx zi (at (v jn) (v bn)))
                               (add (mul (v (nm "x0")) (v (nm "c1"))) (mul (v (nm "x1")) (v (nm "c0")))) ] ] ]
         let fS, ar, ai =
-            batchDft (nm "f_") m bN (-1.0) (fun k b ->
+            batchDft p (nm "f_") m bN (-1.0) (fun k b ->
                 let inside = cmp OpLt k (iLit n)
-                ifE (inside, idx zr (at k b), fLit 0.0), ifE (inside, idx zi (at k b), fLit 0.0))
+                ifE (inside, idx zr (at k b), fLitP p 0.0), ifE (inside, idx zi (at k b), fLitP p 0.0))
         let conv =
             [ sFor kn 0 m
                 [ sLet (nm "h0") (idx hr (v kn))
@@ -516,7 +519,7 @@ let rec private batchDft (pre: string) (n: int) (bN: int) (sgn: float) (load: Ex
                               (sub (mul (v (nm "a0")) (v (nm "h0"))) (mul (v (nm "a1")) (v (nm "h1"))))
                       sAssign (idx ai (at (v kn) (v bn)))
                               (add (mul (v (nm "a0")) (v (nm "h1"))) (mul (v (nm "a1")) (v (nm "h0")))) ] ] ]
-        let iS, dr, di = batchDft (nm "v_") m bN 1.0 (fun k b -> idx ar (at k b), idx ai (at k b))
+        let iS, dr, di = batchDft p (nm "v_") m bN 1.0 (fun k b -> idx ar (at k b), idx ai (at k b))
         let out =
             alloc (n * bN)
             @ [ sFor kn 0 n
@@ -529,24 +532,24 @@ let rec private batchDft (pre: string) (n: int) (bN: int) (sgn: float) (load: Ex
         weigh @ fS @ conv @ iS @ out, rN, iN
 
 /// fft2 -- unnormalized forward 2-D DFT of a real r x c field, complex output.
-let fft2Decl (name: string) (r: int) (c: int) : FunctionDecl =
+let fft2Decl (p: Prec) (name: string) (r: int) (c: int) : FunctionDecl =
     let w = c / 2 + 1
     let pN = (r + 1) / 2
     // Row pass: pair b carries row 2b (real part) and row 2b+1 (imaginary part; zero past the last row when r is odd).
     let rowLoad (k: Expr) (b: Expr) =
         let i0 = mul b (iLit 2)
         let i1 = add i0 (iLit 1)
-        let odd = if r % 2 = 1 then ifE (cmp OpLt i1 (iLit r), idx2 "x" i1 k, fLit 0.0) else idx2 "x" i1 k
+        let odd = if r % 2 = 1 then ifE (cmp OpLt i1 (iLit r), idx2 "x" i1 k, fLitP p 0.0) else idx2 "x" i1 k
         idx2 "x" i0 k, odd
-    let rowS, zr, zi = batchDft "fr_" c pN (-1.0) rowLoad
+    let rowS, zr, zi = batchDft p "fr_" c pN (-1.0) rowLoad
     // Separation into the half spectrum H (r x w, row-major): X1 for the even row of the pair, X2 for the odd one.
     let zAt (k: Expr) = add (mul k (iLit pN)) (v "pb")
     let hAt (i: Expr) (k: Expr) = add (mul i (iLit w)) k
-    let half x = mul (fLit 0.5) x
+    let half x = mul (fLitP p 0.5) x
     let z0, z1, m0, m1 = v "z0", v "z1", v "m0", v "m1"
     let sep =
-        [ sLetMut "hr" (zerosLit (r * w))
-          sLetMut "hi" (zerosLit (r * w))
+        [ sLetMut "hr" (zerosLitP p (r * w))
+          sLetMut "hi" (zerosLitP p (r * w))
           sFor "i" 0 r
             [ sLet "pb" (divE (v "i") (iLit 2))
               sLet "ev" (cmp OpEq (modE (v "i") (iLit 2)) (iLit 0))
@@ -559,10 +562,10 @@ let fft2Decl (name: string) (r: int) (c: int) : FunctionDecl =
                   sAssign (idx "hr" (hAt (v "i") (v "k"))) (ifE (v "ev", half (add z0 m0), half (add z1 m1)))
                   sAssign (idx "hi" (hAt (v "i") (v "k"))) (ifE (v "ev", half (sub z1 m1), half (sub m0 z0))) ] ] ]
     // Column pass over the w kept columns.
-    let colS, cr, ci = batchDft "fc_" r w (-1.0) (fun i j -> idx "hr" (hAt i j), idx "hi" (hAt i j))
+    let colS, cr, ci = batchDft p "fc_" r w (-1.0) (fun i j -> idx "hr" (hAt i j), idx "hi" (hAt i j))
     // Output: the kept columns directly, the rest from the conjugate mirror X(i, l) = conj X((r-i) mod r, c-l).
     let out =
-        [ sLetMut "po" (zeros2 r c (cplxLit 0.0 0.0))
+        [ sLetMut "po" (zeros2 r c (cplxLit p 0.0 0.0))
           sFor "i" 0 r
             ([ sLet "ii" (ifE (cmp OpEq (v "i") (iLit 0), iLit 0, sub (iLit r) (v "i")))
                sFor "l" 0 w
@@ -573,26 +576,26 @@ let fft2Decl (name: string) (r: int) (c: int) : FunctionDecl =
                           sAssign (idx2 "po" (v "i") (v "l"))
                                   (cplx (idx cr (hAt (v "ii") (v "ll"))) (negE (idx ci (hAt (v "ii") (v "ll"))))) ] ]
                 else [])) ]
-    mkFunc name [ ("x", tyFloatTensor [ r; c ]) ] (tyCplxTensor [ r; c ]) (blockE (rowS @ sep @ colS @ out, Some (v "po")))
+    mkFunc name [ ("x", tyArrP p [ r; c ]) ] (tyCplxTensor p [ r; c ]) (blockE (rowS @ sep @ colS @ out, Some (v "po")))
 
 /// ifft2 -- real inverse synthesis of an r x c complex spectrum (carries the 1/(r*c), applied once at copy-out).
-let ifft2Decl (name: string) (r: int) (c: int) : FunctionDecl =
+let ifft2Decl (p: Prec) (name: string) (r: int) (c: int) : FunctionDecl =
     let w = c / 2 + 1
     let pN = (r + 1) / 2
     let mirror (n: int) (e: Expr) = ifE (cmp OpEq e (iLit 0), iLit 0, sub (iLit n) e)
-    let half x = mul (fLit 0.5) x
+    let half x = mul (fLitP p 0.5) x
     // Column pass over the w kept columns of the Hermitian part H.
     let colLoad (i: Expr) (j: Expr) =
         let a = idx2 "xs" i j
         let b = idx2 "xs" (mirror r i) (mirror c j)
         half (add (realE a) (realE b)), half (sub (imagE a) (imagE b))
-    let colS, yr, yi = batchDft "ic_" r w 1.0 colLoad
+    let colS, yr, yi = batchDft p "ic_" r w 1.0 colLoad
     // Row pass: pair b is Y(2b) + i*Y(2b+1), each row's missing half read from its conjugate mirror.
     let yAt (i: Expr) (k: Expr) = add (mul i (iLit w)) k
     let rowLoad (k: Expr) (b: Expr) =
         let i0 = mul b (iLit 2)
         let i1 = add i0 (iLit 1)
-        let guard e = if r % 2 = 1 then ifE (cmp OpLt i1 (iLit r), e, fLit 0.0) else e
+        let guard e = if r % 2 = 1 then ifE (cmp OpLt i1 (iLit r), e, fLitP p 0.0) else e
         let y0r kk = idx yr (yAt i0 kk)
         let y0i kk = idx yi (yAt i0 kk)
         let y1r kk = guard (idx yr (yAt i1 kk))
@@ -601,14 +604,14 @@ let ifft2Decl (name: string) (r: int) (c: int) : FunctionDecl =
         let kk = sub (iLit c) k
         ifE (lo, sub (y0r k) (y1i k), add (y0r kk) (y1i kk)),
         ifE (lo, add (y0i k) (y1r k), sub (y1r kk) (y0i kk))
-    let rowS, zr, zi = batchDft "ir_" c pN 1.0 rowLoad
-    let scale = fLit (1.0 / float (r * c))
+    let rowS, zr, zi = batchDft p "ir_" c pN 1.0 rowLoad
+    let scale = fLitP p (1.0 / float (r * c))
     let zAt (j: Expr) = add (mul j (iLit pN)) (v "pb")
     let out =
-        [ sLetMut "po" (zeros2 r c (fLit 0.0))
+        [ sLetMut "po" (zeros2 r c (fLitP p 0.0))
           sFor "i" 0 r
             [ sLet "pb" (divE (v "i") (iLit 2))
               sLet "ev" (cmp OpEq (modE (v "i") (iLit 2)) (iLit 0))
               sFor "j" 0 c
                 [ sAssign (idx2 "po" (v "i") (v "j")) (mul (ifE (v "ev", idx zr (zAt (v "j")), idx zi (zAt (v "j")))) scale) ] ] ]
-    mkFunc name [ ("xs", tyCplxTensor [ r; c ]) ] (tyFloatTensor [ r; c ]) (blockE (colS @ rowS @ out, Some (v "po")))
+    mkFunc name [ ("xs", tyCplxTensor p [ r; c ]) ] (tyArrP p [ r; c ]) (blockE (colS @ rowS @ out, Some (v "po")))

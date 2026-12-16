@@ -171,7 +171,7 @@ let rec walk (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr 
     // stream key is truncated to its counter word, the range checks are
     // separate statements before the map. Families with parameters (a NaN
     // poisson rate loops) and categorical (a weights scan) stay refused.
-    | IRRandAt (("uniform_at" | "normal_at"), args, None) -> all args
+    | IRRandAt (("uniform_at" | "normal_at" | "uniform_at_f32" | "normal_at_f32"), args, None) -> all args
     // A let of a CALLABLE (`let h = lambda(x) -> a + x` in a kernel body): naming
     // a callable evaluates nothing, so the binding cannot fail; each application
     // through the name is audited at its call (IRApp), where the name resolves

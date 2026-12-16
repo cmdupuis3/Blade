@@ -1,9 +1,11 @@
-// TEST: Math svd: unannotated float literal argument rejects with steering (rejects)
-// ERROR: BL5200
-// ERROR-CONTAINS: defaults to Float32
-// Math ops read a STATIC shape; a let-bound literal has one, but its
-// elements take their DEFAULT width, Float32 (formalism 2.4), and math ops
-// take Float64 -- the refusal says so and names the annotation (#62).
+// TEST: Math svd: an unannotated float literal argument is a Float32 svd
+// Math ops work at the width of their operands (formalism 2.4): a let-bound
+// literal keeps its Float32 default, and the svd runs, and returns, at
+// Float32 -- the generated routine is the Float32 instance (it used to be
+// refused here, BL5200, because the ops took Float64 only; review row L5).
 import math as m
 let A = [[3.0, 0.0], [4.0, 5.0]]
 let (U, S, V) = m.svd(A)
+// EXPECT: S = [6.7082, 2.23607]
+// EXPECT: U = [[0.316228, 0.948683], [0.948683, -0.316228]]
+// EXPECT: V = [[0.707107, 0.707107], [0.707107, -0.707107]]

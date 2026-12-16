@@ -28,7 +28,9 @@
 ///
 /// `key` is an Int64 stream key (same key => same draws). The distribution parameters are ordinary RUNTIME Float64
 /// expressions -- they need not be static, and are evaluated once per fill. `shape` is a static int or a list of static
-/// ints (`let static` names or literals) and is always the LAST argument. Every family yields Float64 elements,
+/// ints (`let static` names or literals) and is always the LAST argument. A draw takes its CONTEXT's width (D4,
+/// formalism 2.4: an annotation, a parameter or return type -- a cast converts the Float64 draw, G469) or its float parameter's, Float64 with neither; the
+/// Float32 draw of an address is defined from the Float64 draw of it (rand_runtime.hpp `f32_draw`). Every family yields float elements,
 /// including the integer-valued poisson/bernoulli (see cpp/rand_runtime.hpp for why) -- except `categorical`, which
 /// yields Int64 because its draws are subscripts. `categorical`'s `W` is a rank-1 Float64 array (unnormalized weights
 /// are fine) with a STATIC extent, not a scalar; it is the one array-valued parameter in the surface.
@@ -166,7 +168,16 @@ type ParamDomain =
 /// domain), positions counted among the family's scalar parameters in
 /// surface order. `categorical`'s array parameter is not listed: its
 /// weights keep the documented clamp (a negative/NaN weight reads as 0).
+/// A Float32 fill's runtime kind: the family's kind with this suffix (`uniform_at_f32`). The Float32 draw of an
+/// address is defined from the Float64 draw of the same address (rand_runtime.hpp `f32_draw`, formalism 2.4).
+let float32Suffix = "_f32"
+
+/// The Float64 family of a runtime kind, and whether the fill is the Float32 one.
+let splitWidth (kind: string) : string * bool =
+    if kind.EndsWith float32Suffix then (kind.Substring(0, kind.Length - float32Suffix.Length), true) else (kind, false)
+
 let paramGuards (kind: string) : (int * string * ParamDomain) list =
+    let kind = fst (splitWidth kind)
     let fam = if kind.EndsWith "_at" then kind.Substring(0, kind.Length - 3) else kind
     match fam with
     | "exponential" -> [ (0, "rate", Positive) ]
@@ -200,7 +211,7 @@ let paramGuardMessage (kind: string) (pname: string) (d: ParamDomain) : string =
         | Positive -> "a finite number > 0"
         | NonNegative -> "a finite number >= 0"
         | UnitInterval -> "in [0, 1]"
-    $"rand.{kind}: parameter '{pname}' must be {want}"
+    $"rand.{fst (splitWidth kind)}: parameter '{pname}' must be {want}"
 
 /// Elaborate one qualified rand op. `keyE` and the distribution parameters are passed through verbatim
 /// (they are runtime Float64 expressions); the shape becomes trailing int-literal args.

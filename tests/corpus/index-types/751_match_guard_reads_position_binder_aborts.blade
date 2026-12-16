@@ -1,0 +1,9 @@
+// TEST: A match guard reading a position binder is checked (aborts)
+// The guard sees the same unproven binder as the arm (G475).
+// ABORT: BL8006
+type I = Idx<5>
+let u: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]
+function h(i: Nat<I>) -> Float64 = match i + 1 with
+    | k if u(k) > 0.0 -> 1.0
+    | _ -> 0.0
+let a = h((4 : I))

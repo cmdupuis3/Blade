@@ -1,0 +1,15 @@
+// TEST: ad.jvp of a Float32 function computes its tangent at Float32
+// The tangent, its seed and the rule coefficients are Float32 (G480);
+// checked against a central difference at a Float32 step.
+import ad
+function f(x: Float32) -> Float32 = x * x * x + exp(x)
+let x0: Float32 = 2.0
+let (y, t) = ad.jvp(f)(x0, Float32(1.0))
+let h: Float32 = 0.01
+let fd = (f(x0 + h) - f(x0 - h)) / (2.0 * h)
+let fd_ok = abs(t - fd) <= 0.001 * abs(t)
+// EXPECT: x0 = 2.0
+// EXPECT: y = 15.3891
+// EXPECT: t = 19.3891
+// EXPECT: h = 0.01
+// EXPECT: fd_ok = true

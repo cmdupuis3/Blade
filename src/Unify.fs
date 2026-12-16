@@ -91,7 +91,7 @@ type TypeError =
     /// parameter (`Float64^2`, dense plain axes) handed a compact-storage
     /// array (SymIdx, AntisymIdx, HermitianIdx, OrbIdx, CompoundIdx, ...). A
     /// call never densifies; the message names the dense reading and `T^k`.
-    | DenseCaretCompactArg of pos: int * func: string * rank: int * expected: string * actual: string
+    | DenseCaretCompactArg of pos: int * func: string * expected: string * actual: string
     /// BL1004 (the parser's ill-formed-type-spelling code, which `Float64^r`
     /// gets): a caret on a DECLARED type that names no array -- the head is
     /// itself an array type, or the rank is not a literal. Decided at typecheck
@@ -164,8 +164,6 @@ type TypeError =
     /// `SymIdx<k, <I1, ..., Id>>` written with a factor that is not a rank-1
     /// dense index type.
     | SymProductFactorNotDense of factor: string
-    | CrossNominalIndexArith of left: string * right: string
-    | CrossAnonIndexArith of left: int * right: int
     | IndexTypeArithForbidden of name: string
     | IrrepsIdxArgMismatch of pos: int * expected: string * actual: string
     /// The family-level twin of the above: a direct-application mismatch
@@ -500,6 +498,10 @@ type TypeError =
     // wrap), and a body can obey the law off the diagonal and lie on it.
     // Same code (BL4013).
     | AnticommDiagonalNonzero of param1: string * param2: string * witness: string
+    // A `comm` / `anticomm` claim neither deduction nor the counterexample
+    // evaluator could settle (verdict UNEVALUATED, TypeCheckIde.ClaimVerdicts.refuses):
+    // the owner's decision 2 refuses it instead of trusting it. BL4023.
+    | ClaimUnevaluated of owner: string * claim: string * reason: string
     | AntisymmContradictsBody of param1: string * param2: string
     // The Hermitian third of the pair-swap contradiction family: the body
     // provably CONJUGATES under the swap (f(y,x) = conj(f(x,y)), deduced
@@ -852,6 +854,17 @@ type Subst() =
     /// (`a: T, b: U`) give the shape of whichever is an array -- the other
     /// broadcasts -- so the entry has a second source here; and a comparison
     /// drops the operand's unit (a cast keeps it).
+    /// REAL COUNTERPARTS of a generic value (D4, 2026-12-15): `abs(x)` over `x: T` is "T with its element made real" --
+    /// the identity at a real instance, the component width at a complex one (Complex64 -> Float32, Complex128 ->
+    /// Float64), the shape and unit kept. A fresh variable `r` is recorded here as `r -> T` and bound when `T`
+    /// resolves (SettleRealPart), as an element cast is; a call's copy of the pair follows (CopyRealPart).
+    let mutable realParts : Map<int, int> = Map.empty
+    let mutable realPartMemo : Map<int, int> = Map.empty
+    /// The real-counterpart variables being settled right now (a reentrancy guard, not state).
+    let mutable realPartsSettling : Set<int> = Set.empty
+    /// A var-to-var bind of two real counterparts keeps one relation in `realParts`; the other source is kept here
+    /// (survivor, source) so the declaration still requires both sources' real parts to agree (D4, G465).
+    let mutable realPartExtras : (int * int) list = []
     let mutable elemCastPartner : Map<int, int> = Map.empty
     let mutable elemCastDropUnits : Set<int> = Set.empty
     let mutable elemBoolMemo : Map<int * int * ElemType, int> = Map.empty
@@ -881,7 +894,13 @@ type Subst() =
     /// variables it shares with its environment (SharedTables.FuncSigVarRange).
     member _.NextId = nextId
 
-    member _.Bind(id, ty) =
+    member this.Bind(id, ty) =
+        // A real-counterpart relation (Subst.RealPartVar) travels with a var-to-var bind on EVERY path that binds, not
+        // only unify's (D4, G491: a fold's result bound through another path lost it, so a complex row's abs fold
+        // came back complex).
+        (match ty with
+         | IRTInfer id2 when id2 <> id -> this.MoveRealPart(id, id2)
+         | _ -> ())
         // POLYMORPHIC MARK PROPAGATION (var-to-var only). The mark says "zonk
         // must keep this var open; IR-phase HM monomorphization substitutes
         // it per call site". When a marked var defers to ANOTHER var the mark
@@ -1137,6 +1156,80 @@ type Subst() =
                 | None -> None
         | None -> None
 
+    /// The real counterpart of the open variable `src` (see `realParts`): one per source, polymorphic when `src` is.
+    member this.RealPartVar(src: int) : IRType =
+        match Map.tryFind src realPartMemo with
+        | Some r when (this.TryFind r).IsNone -> IRTInfer r
+        | _ ->
+            match this.Fresh() with
+            | IRTInfer r ->
+                realParts <- Map.add r src realParts
+                realPartMemo <- Map.add src r realPartMemo
+                if Set.contains src polymorphicIds then polymorphicIds <- Set.add r polymorphicIds
+                IRTInfer r
+            | t -> t
+
+    /// A var-to-var bind of 'fromId' to 'toId': the survivor inherits 'fromId''s real-counterpart relation, unless it
+    /// has one, or IS the source (a real counterpart equal to its source is no relation: a real instance).
+    member _.MoveRealPart(fromId: int, toId: int) =
+        match Map.tryFind fromId realParts with
+        | Some src when src <> toId && not (Map.containsKey toId realParts) ->
+            realParts <- Map.add toId src realParts
+            realPartMemo <- Map.add src toId realPartMemo
+        | Some src when src <> toId && Map.tryFind toId realParts <> Some src ->
+            realPartExtras <- (toId, src) :: realPartExtras
+        | _ -> ()
+
+    /// The source of a real-counterpart variable (none for any other variable).
+    member _.GetRealPartSources(id: int) : int list = match Map.tryFind id realParts with Some s -> [ s ] | None -> []
+
+    /// Every (counterpart, source) relation whose counterpart was minted at or after `lo` (one declaration's), the
+    /// merged ones included (`realPartExtras`).
+    member _.RealPartPairs(lo: int) : (int * int) list =
+        [ for KeyValue (r, s) in realParts do if r >= lo then yield (r, s)
+          for (r, s) in realPartExtras do if r >= lo then yield (r, s) ]
+
+    /// Instantiation: `toId` (the copy of `fromId`) is the real counterpart of `remap source`.
+    member this.CopyRealPart(fromId: int, toId: int, remap: int -> int) =
+        match Map.tryFind fromId realParts with
+        | Some src ->
+            // The source as it stands now (a variable it was bound to since), so the copy follows the CALL's copy of it.
+            let leaf = match IR.stripUnits (this.Resolve (IRTInfer src)) with IRTInfer l -> l | _ -> src
+            let src' = remap leaf
+            realParts <- Map.add toId src' realParts
+            if not (Map.containsKey src' realPartMemo) then realPartMemo <- Map.add src' toId realPartMemo
+        | None -> ()
+
+    /// An unbound real-counterpart variable whose source now has a shape is bound here to that shape with its element
+    /// made real (an array's still-open element becomes that element's own real counterpart).
+    member private this.SettleRealPart(id: int) : IRType option =
+        match Map.tryFind id realParts with
+        // Being settled already (the source was unified with its own real counterpart): nothing to bind yet.
+        | Some _ when Set.contains id realPartsSettling -> None
+        | Some src ->
+          realPartsSettling <- Set.add id realPartsSettling
+          try
+            let rec realOf (t: IRType) : IRType option =
+                match t with
+                | IRTInfer v -> Some (this.RealPartVar v)
+                | IRTScalar ETComplex64 -> Some (IRTScalar ETFloat32)
+                | IRTScalar ETComplex128 -> Some (IRTScalar ETFloat64)
+                | IRTScalar _ -> Some t
+                | IRTUnitAnnotated (inner, u) -> realOf inner |> Option.map (fun r -> IRTUnitAnnotated (r, u))
+                | ArrayElem arr -> realOf (this.Resolve arr.ElemType) |> Option.map (fun e -> mkArrayLike { arr with ElemType = e })
+                | _ -> None
+            match this.Resolve (IRTInfer src) with
+            | IRTInfer _ | IRTUnitAnnotated (IRTInfer _, _) -> None
+            | srcTy ->
+                match realOf srcTy with
+                | Some r ->
+                    map <- Map.add id r map
+                    Some r
+                | None -> None
+          finally
+            realPartsSettling <- Set.remove id realPartsSettling
+        | None -> None
+
     member _.CopyPolymorphic(fromId: int, toId: int) =
         if Set.contains fromId polymorphicIds then
             polymorphicIds <- Set.add toId polymorphicIds
@@ -1209,6 +1302,14 @@ type Subst() =
     member _.IsTypeVar(name: string) : bool =
         Set.contains name knownTypeVarNames
 
+    /// The variables the declaration in scope spells with this name: (variable, caret arity) per spelling met so far
+    /// (`T` is arity 0, `T^1` arity 1). Read by the type-variable cast `T(x)`.
+    member _.TypeVarsNamed(name: string) : (IRType * int) list =
+        typeVarScope |> Map.toList |> List.choose (fun (key, v) ->
+            match key.LastIndexOf '^' with
+            | k when k > 0 && key.Substring (0, k) = name -> Some v
+            | _ -> None)
+
     member _.PushTypeVarScope() : Map<string, IRType * int> * Set<string> =
         let savedScope = typeVarScope
         let savedNames = knownTypeVarNames
@@ -1229,15 +1330,18 @@ type Subst() =
     member _.Snapshot() : obj =
         Blade.Nullness.boxed (map, typeVarScope, arityConstraints, literalDefaults, wideDefaultVars, knownTypeVarNames, polymorphicIds,
              rankLowerBounds, indexDefaults, paramDefaults,
-             (elemCasts, elemCastMemo, elemCastPartner, elemCastDropUnits, elemBoolMemo, scalarPins), elemHints)
+             (elemCasts, elemCastMemo, elemCastPartner, elemCastDropUnits, elemBoolMemo, scalarPins), (elemHints, realParts, realPartMemo, realPartExtras))
 
     member _.Restore(s: obj) =
-        let (m, tvs, ac, ld, wd, kn, poly, rlb, idd, pd, (ec, ecm, ecp, ecd, ebm, sp), eh) =
+        let (m, tvs, ac, ld, wd, kn, poly, rlb, idd, pd, (ec, ecm, ecp, ecd, ebm, sp), (eh, rp, rpm, rpx)) =
             unbox<Map<int, IRType> * Map<string, IRType * int> * Map<int, int> * Map<int, ElemType> * Set<int> * Set<string>
                   * Set<int> * Map<int, int> * Set<int> * Map<int, ElemType>
                   * (Map<int, int * ElemType> * Map<int * ElemType, int> * Map<int, int> * Set<int>
-                     * Map<int * int * ElemType, int> * Set<int>) * Map<int, ElemType>> s
+                     * Map<int * int * ElemType, int> * Set<int>) * (Map<int, ElemType> * Map<int, int> * Map<int, int> * (int * int) list)> s
         elemHints <- eh
+        realParts <- rp
+        realPartMemo <- rpm
+        realPartExtras <- rpx
         map <- m
         typeVarScope <- tvs
         arityConstraints <- ac
@@ -1269,9 +1373,9 @@ type Subst() =
             | Some next -> this.WalkInferChain(next, hops + 1)
             | None ->
                 PerfCounters.resolveChain hops
-                if elemCasts.IsEmpty then t
+                if elemCasts.IsEmpty && realParts.IsEmpty then t
                 else
-                    match this.SettleElemCast id with
+                    match this.SettleElemCast id |> Option.orElseWith (fun () -> this.SettleRealPart id) with
                     | Some r -> this.Resolve r
                     | None -> t
         | other ->
@@ -1288,9 +1392,9 @@ type Subst() =
             match this.TryFind id with
             | Some ty' -> this.Resolve ty'
             | None ->
-                if elemCasts.IsEmpty then ty
+                if elemCasts.IsEmpty && realParts.IsEmpty then ty
                 else
-                    match this.SettleElemCast id with
+                    match this.SettleElemCast id |> Option.orElseWith (fun () -> this.SettleRealPart id) with
                     | Some r -> this.Resolve r
                     | None -> ty
         | IRTTuple ts -> IRTTuple (ts |> List.map this.Resolve)
@@ -1558,7 +1662,11 @@ let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
             // body's boundary `T` against the decl's fresh retType var demoted
             // `T` to a monomorphic Float64 function silently.
             (match ty with
-             | IRTInfer id2 -> subst.CopyPolymorphic(id, id2)
+             | IRTInfer id2 ->
+                 subst.CopyPolymorphic(id, id2)
+                 // ...and a real-counterpart relation (abs(x) over x: T) to the survivor, or a call's
+                 // instantiation would no longer copy it.
+                 subst.MoveRealPart(id, id2)
              | _ -> ())
             // Rank lower bound (stage-2 deduction): validate/propagate before
             // any bind. A too-low-rank array or a scalar violates the bound;

@@ -151,7 +151,11 @@ tuple, a function or the unit value: `+ - * / % ^`, the outer forms `[+]`
 comparison of one with a number (`true == 1`, `"a" < 2`); BL3001 (BL3007 for
 an intrinsic). The one arithmetic operator a non-number takes is `+` between
 two Strings, which joins them; two Bools, two Strings or two tuples still
-compare with each other. A Bool is not a number; convert it explicitly with a
+compare with each other. An index value IS a number: an integer that carries
+its index type the way a quantity carries its unit, so arithmetic on it is
+integer arithmetic and its result a *position* (§3.10, "Positions and
+casts"), annotated or not; beside a float it is refused as any integer is
+(BL3020, `Float64(i)` converts it). A Bool is not a number; convert it explicitly with a
 numeric cast: `Int64(b)` / `Float64(b)` is 1 / 0 (1.0 / 0.0, and `(1.0, 0.0)`
 for a complex target), element by element over a mask (`Float64(m)`), so
 `reduce(Int64(m), (+))` counts a mask's true cells. The logical
@@ -171,6 +175,28 @@ non-number; a NUMERIC argument decided only later leaves the parameter to its
 default width (an open finding of R10: a deferred constraint would give it the
 argument's width).
 
+**Derivatives keep the width** (the owner's decision D4, G480). `ad.grad`,
+`ad.vjp` and `ad.jvp` -- and their compositions, `ad.jvp(ad.grad(f))`,
+`ad.jvp(ad.jvp(f))` -- compute at the width of the differentiated
+function's own signature: a Float32 function has Float32 cotangents,
+tangents, accumulators, seeds and zero buffers, and returns Float32
+derivatives; a Float64 one is unchanged. A signature naming both widths
+(`f(x: Float32) -> Float64`) is refused (BL5500 / BL5501): convert at the
+call site or inside the body. Inside the body a conversion between widths
+differentiates as the conversion back -- the reverse sweep hands
+`Float32(Float64(x) * Float64(x))`'s operand the cotangent `Float64(c)` and x
+`Float32(...)` (G481), the forward sweep casts the tangent forward -- and a
+LOCAL bound at the other width is refused with that reason (keep the
+conversion inline). Complex parameters are not differentiable at either
+width.
+
+The domain operations follow the same rule: an `ml` op works at the width of
+its array operands and returns it -- Float32 weights and features select a
+Float32 routine, whose coefficient tables are computed once in the compiler at
+Float64 and rounded to Float32 where they are emitted -- and two widths in one
+call are BL3020 (G484). The equivariance certificates are exact (rational and
+radical arithmetic over the program's coefficients), so they hold or fail the
+same way at either width.
 **Arithmetic semantics — one contract, every lane.** The compiled program
 (g++), the interpreter (`src/Interp/Numerics.fs`), the LLVM lane
 (`src/EmitLlvm.fs` + `src/cpp/blade_llvm_shim.c`) and compile-time static
@@ -331,9 +357,9 @@ may differ in the last ulp.
 *Fold association.* A fold is a left fold in ascending storage order (the
 `reduce` rule); that is its meaning, and the interpreter evaluates exactly that
 chain. A fold whose source carries a REORDER LICENCE -- a recognised builtin
-`+`/`*` body, a declared `comm`, `where omp` on the kernel (which requires one
-of the two, BL4016), and `prodsum` / reduction-join legs over builtin folds --
-is EMITTED in its fastest licensed form by default (since 2026-10-17): an
+`+`/`*` body, a declared `comm` on a kernel PROVED ASSOCIATIVE, `where omp` on
+the kernel (which requires one of the two, BL4016), and `prodsum` /
+reduction-join legs over builtin folds -- is EMITTED in its fastest licensed form by default (since 2026-10-17): an
 `omp simd reduction`, a K-lane multi-accumulator sweep, or -- for a DOT-CLASS
 fold (`prodsum`, and a `(+)` fold whose body is a product of the level's
 rank-1 peels) -- the explicit K-lane VECTOR tree of `blade_fold_lanes.hpp`
@@ -346,7 +372,14 @@ opens no team (`BLADE_OMP_THREADS=1`) still vectorizes the licensed fold. The
 result is the serial fold up to reassociation -- deterministic for a fixed
 binary (the lane form for a fixed K; the simd form for the vectorizer's
 width), not bit-reproducible across compilers or flags. A fold with no licence
-is the serial chain in every build. A licence reorders VALUES, never failures:
+is the serial chain in every build. A `comm` licence needs ASSOCIATIVITY too
+(ledger G444): f(f(a, b), c) = f(a, f(b, c)) over the integers / reals
+(rounding is not a counterexample), proved by the ring normal form or by cases
+on the order of a, b and c (a maximum, a minimum); a commutative kernel not
+proved associative (`(a + b) / 2.0`) keeps the serial chain in every lane and
+build, `blade plan` saying `fold-form ... declined -- serial (associativity not
+proved ...)` (`symmetry/261`, `262`). The `comm` claim itself gets its verdict
+as any claim's (§4). A licence reorders VALUES, never failures:
 a reassociated form applies the kernel to operand pairs the serial chain never
 forms, so it is taken only when the fold KERNEL is proved unable to fail (the
 compiler's totality analysis, which fails closed: a panic of the table above, a
@@ -501,6 +534,80 @@ Int32 parameter as it is; any other Int64 argument there is BL3020 at the call
 (`Int32(x)` at the call, or declare the parameter Int64). A literal adapts only
 within its own class.
 
+**A module operation works at its operands' width.** A domain module's
+operation (`import math`: `matmul`, `solve`, `lu`, `lu_solve`, `lu_solve_t`,
+`svd`, `eigh`, `eig`, `unfold`, `mode_product`, `hosvd`; `import spectra`: `fft`, `ifft`, `fft2`, `ifft2`, `power`, `polyspec`; the stdlib's `stats`) computes at the width
+of its float operands and returns that width: Float32 operands give a Float32
+result computed in float (one float32 rounding per operation, every lane;
+LAPACK's single-precision routine where that route is taken), Float64 operands
+a Float64 one, and the routine's tolerances and iteration thresholds are that
+width's own. An unannotated float literal operand is a Float32 one (its
+default); an inline literal argument takes the width of the other operands, as
+a literal takes its partner's. Two widths in one call (`m.solve` of a Float32
+matrix and a Float64 vector) are refused, BL3020, like any mixing -- nothing
+is computed in the other width. Complex follows its component width
+(Complex64 with Float32, Complex128 with Float64): `eigh` of a Complex64
+Hermitian matrix has Float32 eigenvalues.
+
+**The type-variable cast.** In a generic body a type variable in cast
+position converts a scalar to the instance's element type: `T(n)` names the
+declaration's variable `T` (a scalar `x: T`, or the element of a caret `row:
+T^1`), so `function mean(row: T^1) = reduce(row, (+)) / T(extents(row))`
+divides at the row's own width. The conversion is defined for floating-point
+instances only -- Float32, Float64, Complex64, Complex128 -- and the
+restriction is the cast's: an instance at an integer, Bool or String element
+is refused at the call (BL3019, naming the function and the conversion the
+caller writes, `mean(Float64(xs))`). An integer or a float of another width
+converts as the written cast of that type would, into a complex as `(value,
+0)`; a complex operand is refused (project it first). Like every cast it
+carries its operand's unit, so a count converted at a `Float64<meters>`
+instance is a plain number. `abs(x)` over a generic `x: T` is typed as T's
+REAL counterpart -- T itself at a real instance, the component width at a
+complex one -- and `conj` of a real value is the value, so `abs(reduce(c *
+conj(c), (+)))` spells |c|^2 once for real and complex rows (the stdlib's
+`variance`).
+
+**A rand draw takes its context's width.** `import rand`'s draws have no float
+operand to read a width from (`uniform`, `normal`), so, like a literal, a draw
+takes the width its context fixes: a binding's annotation, a parameter or a
+return type -- each names the draw's own type. A cast is NOT a context: it
+converts, so `Float32(r.uniform_at(k, s, o, n))` is the Float64 draw rounded to
+nearest, exactly as `let d = r.uniform_at(k, s, o, n)` then `Float32(d)` (naming a
+sub-expression never changes a value). A family with a
+float parameter takes that parameter's width (a parameter named by a Float32
+binding); a context at another width is refused (BL3020). With nothing fixing
+it a draw is Float64 -- every existing draw is unchanged. The Float32 draw of
+an address is DEFINED from the Float64 draw of the same address (the same key,
+stream and sample index, the parameters widened exactly): a uniform keeps the
+top 24 of its 53 bits (truncation, so it stays in [0, 1)); every other family
+is the Float64 draw rounded once to nearest, except that rounding never moves
+a draw onto an end it does not take -- a positive draw does not round to 0 (it
+takes the smallest positive Float32), a beta draw below 1 does not round to 1
+(it takes 1 - 2^-24), a finite draw does not round to an infinity (it takes
+the largest finite Float32). A Float64 draw that already IS such an end (a
+beta draw whose gamma ratio underflowed to exactly 1.0) stays it.
+
+**`ppl` and `sgs` formers take their data's width.** Every `import ppl`
+former computes at ONE width: its data's (a moment, comoment, cumulant,
+`mstate` or `dist(A, r)` source array, `loglik`'s and `bayes`'s sample
+vector, a chain), a sampler's log-posterior latent (`mh` / `hmc` over
+`lp(x: Float32)` run a Float32 chain: proposals, accept draws, step and
+accept test at Float32), a tower's (`dist_expect`, `dist_mix`,
+`dist_condition`, the approximation bridge read the dist's width), or what the
+compiler can read of its scalar parameters (a parameter named by an annotated
+binding, a cast, a float-literal binding -- a Float32 variable --, a function's
+declared return); with nothing to read, Float64, as before. Its constants,
+accumulators, zero blocks, draws and log-density normalizers are that width's;
+two widths in one former are refused (BL3020); a parameter whose width the compiler
+cannot read (a call result) is converted at a Float64 former, as before, and must
+already be Float32 at a Float32 one (a Float64 value there is refused, never
+narrowed). A float-literal binding that does not fit Float32 (`1e100`, `1e-50`)
+is a Float64 one, as its default is. A Float32
+log-likelihood or chain sum is an ordinary Float32 fold under the default
+fold policy (no wider accumulator): over a long sample its rounding grows as
+any Float32 sum's does. `lgamma` and `digamma` at Float32 are the Float64
+series rounded once. `import sgs`'s formers (`grad`, `box_filter`, `stress`)
+take the field's width the same way, their generated routine typed at it.
 Type variables (single capitals) are universally quantified within a
 signature; the same letter denotes the same type. There is no promotion TYPE
 in signatures: where two type variables would mix, the caller converts one
@@ -1236,17 +1343,33 @@ Iteration emits values tagged with their source index type as a **unit**:
    same way, with one exception: `-1`, group_by's "excluded" key. An
    `EnumIdx` literal must be one of the type's keys (labels), BL4003.
 
-**Positions and casts.** Arithmetic on an index value yields a *position*:
-never a PROVEN index value (`i + 1` is not proved to lie in `I`). An
-annotated index operand refuses the arithmetic outright; an unannotated
-kernel parameter's arithmetic (`lambda(i) -> u(i + 3)`) is a position, which
-keeps its operand's index type for the nominal rule: into a slot of that
-same type it is checked at run time (BL8006), and into a slot of a
-DIFFERENT named index type it is refused (BL4003) exactly as the bare index
-is -- two named tags that disagree are a type error, whether or not
-arithmetic intervened. `lambda(k) -> a((k * 8) / 4)` over `range<Half>`,
-with `a` over `Src`, is refused; the conversion is spelled,
-`a(((k * 8) / 4 : Src))`.
+**Positions and casts.** An index value is an integer (an `Int64`) that
+carries its index type as a unit. Arithmetic on it -- `+ - * / % ^`,
+negation, `abs`, with an integer literal, an integer variable or another
+index value, elementwise over an array of index values (`range<I> + 1`, a
+key column) and in a fold (`reduce(range<I>, (+))`) -- is integer
+arithmetic, and yields a *position*: never a PROVEN index value (`i + 1` is
+not proved to lie in `I`). A position has its LEFT operand's type: `i + 1`,
+`(k * 8) / 4`, `-i`, `abs(i - 2)` and `i - j` are positions of `i`'s (or
+`k`'s) index type, `1 - i` and `n + i` (`n: Int64`) plain integers. The
+verdict and the value are the same whether the operand's type is written
+(`lambda(i: Nat<I>) -> i + 1`, `(1 : I) + 1`, `let p: Nat<I> = 2`, a
+`Nat<I>` function parameter) or inferred (`lambda(i) -> i + 1` over
+`range<I>`) (G289). An integer annotation drops the index type as an
+annotation drops a unit -- `let p: Int64 = i + 1`, `-> Int64 = i` -- and
+the value is then a plain integer (an integer enters `I` only through the
+cast below). Comparisons (`i < j`, `i == j`) are Bools. Beside a
+float, a Bool or another non-integer the index value is refused exactly as
+an integer is (BL3020 for a float; `Float64(i)` is the conversion). A
+position keeps its type for the nominal rule: into a slot of that same type
+it is checked at run time (BL8006), and into a slot of a DIFFERENT named
+index type it is refused (BL4003) exactly as the bare index is -- two named
+tags that disagree are a type error, whether or not arithmetic intervened.
+`lambda(k) -> a((k * 8) / 4)` over `range<Half>`, with `a` over `Src`, is
+refused; the conversion is spelled, `a(((k * 8) / 4 : Src))`. A plain
+integer position (`1 - i`) into a named slot is checked and draws the
+untagged-integer advice (a BL4003 warning). An `EnumIdx` value computes on
+its KEY (below).
 `(e : I)` is the one door from integers into `I`: a literal is range-checked
 at compile time, a computed integer is a CHECKED conversion (run-time guard
 `0 <= e < extent(I)`, BL8006; it needs `I`'s static extent). A plain integer
@@ -1268,7 +1391,7 @@ exactly that index type that is not bound to an unproven value (an iteration
 index -- a lambda parameter a `range<I>` / `0..n` operand feeds -- a named
 function's parameter, whose callers pass through the same checks, or a
 `let` of a proven value), an emitted cast or guard, and a halo window read.
-Any other lambda parameter of an index type (a kernel over a key column, a
+Proof belongs to a BINDER the closed list gives it to; every other binder is unproven by default (G475): a `match` arm binds a proven value only when it binds a proven variable whole (`match i with | k -> u(k)`), and a pattern binder over a computed scrutinee (`match i + 1 with | k -> ..`, a tuple, struct or variant leaf, a guard reading one) holds a position. Any other lambda parameter of an index type (a kernel over a key column, a
 `mask` predicate, a `sort` key, a `>>@` stage) receives data, as does each
 leaf of a destructured `let`.
 Everything else -- a position, a plain `Int64`, a `Nat<_>` wildcard, a
@@ -1388,7 +1511,10 @@ The rank must be an integer literal, and a head that is itself an array type
 BL1004). The concrete caret is DENSE only, like `Float64<day>^2`: there is no
 abstract-level symmetry spelling, so a compact argument (`SymIdx`,
 `AntisymIdx`, ...) is refused at the call (BL3001) rather than densified --
-write `T^2` to accept any symmetry class. Transitions: symmetry inference (§11) takes
+declare the parameter with the concrete type (`Array<Float64 like SymIdx<2, 3>>`)
+to accept one. `T^2` refuses it too: a generic body has one instance per element
+type, compiled for dense storage (an instance per symmetry class is not built).
+Transitions: symmetry inference (§11) takes
 abstract → index-typed; value instantiation takes index-typed → concrete.
 Lowering table for inferred σ:
 
@@ -1732,18 +1858,31 @@ prints it (a `claims:` section; `--json` `claims`; the `ide check` payload's
   error, BL4013, never a plan line;
 - CONSISTENT -- the counterexample evaluator ran, AT LEAST ONE sample
   completed in both orders, no counterexample was found, and deduction did
-  not prove it (evidence, not a proof: a `match` on literal patterns, which
-  the provers do not read);
+  not prove it (evidence, not a proof);
 - UNEVALUATED -- the evaluator stopped at a construct it does not run, a
   sample past its budget, or no sample completed at all (every evaluation
-  was non-finite or panicked); the reason names which;
+  was non-finite or panicked); the reason names which. Such a claim is
+  REFUSED, BL4023 (below);
 - LICENCE -- under `reynolds(...)` the clause is an iteration licence, not a
   claim about the bare kernel, and is never checked (§5.3).
 
-A CONSISTENT or UNEVALUATED claim is TRUSTED: its storage is what it declares,
-so a false one still returns wrong values; what a claim neither tool settles
-should do is an open decision (deep review 2, rows L12 / L13). No claim in
-the corpus, the examples or the docs is left in either state.
+A CLAIM OUTSIDE WHAT THE CHECKER READS IS REFUSED (the owner's decision 2 of
+deep review 2): an UNEVALUATED claim is the error BL4023, naming the kernel or
+function, the clause, and the construct the evaluator stopped at, with the
+three ways forward -- rewrite the construct into one the checker reads, drop
+the clause (dense storage is always right), or `reynolds(...)`, which
+symmetrizes the kernel and makes the clause a licence. It applies to kernel,
+function and pack claims alike, in `check`, `plan`, the editor and a
+session. A CONSISTENT claim is still TRUSTED -- its storage is what it
+declares, so a false one returns wrong values -- and what it should do is a
+separate open question for the owner (`TypeCheckIde.ClaimVerdicts.refuses` is
+the one line that decides both). Before refusing, the checker settles by
+PROOF what it can at the declared shape (proofs do not depend on the
+extent): a claim past the sampling budget is refused only when no prover
+reads it. A `comm` on a FOLD kernel (`reduce(a, lambda(x, y) where comm(x, y)
+-> ..)`) gets its verdict the same way (`a - b` is BL4013, `symmetry/260`);
+the licence to reassociate the fold needs associativity besides (§2.4, *Fold
+association*).
 
 THE VALUE, APART FROM ITS WRITES. A kernel that counts its own calls -- `{
 calls = calls + 1; x * y }` -- makes a claim about the value it returns, and
@@ -1755,15 +1894,79 @@ still changes how often the write runs: once per stored cell. The value is
 taken to read a written binding when a statement or the result mentions it,
 when a pure function it calls does, or when it calls any other function
 (which may read anything); a write below the top level of the body is not
-set aside. Such a kernel is not a function of its arguments and its claim is
-UNEVALUATED, "a write the value may read".
+set aside.
 
-A GUARDED MATCH AS AN `if`. The claim provers read a `match` whose every arm
-is irrefutable -- a binder or a wildcard, with at most one guard, the last
-arm unguarded -- as the `if` chain over those guards, the binder replaced by
-the scrutinee, so the case split below reaches a guard on the pair (`match x
-+ y with | s if x > y -> x - y | _ -> -(y - x)`, `symmetry/034`). The parity
-tables that fuel suggestions keep the match.
+READ AFTER WRITE. A value that DOES read what its body writes is judged by
+following the writes, as a type provider's store is judged by what is read
+from it: in program order, a read after a write sees the written value. Both
+orders of the claim start from ONE state -- a captured `let mut` holds one
+sampled value for both, a local `let mut` its initial value -- and the claim
+is about the value. The evaluator runs a block's statements in order: a
+`let`, a whole assignment to a local or a captured `let mut`, a cell write
+into a SCRATCH array (a rank-1 array literal the body binds and then writes
+cell by cell, every other use of its name being a one-subscript read, a
+`reduce` / `extents` operand or a loop operand, so no second name or view
+reaches it), an `if` or block run for its effect; `&&` / `||` evaluate their
+right operand only when the left does not decide. The provers read a body
+that is one block of plain `let`s and whole assignments with no call, lambda
+or loop in it as its final value with each read replaced by the value
+current at that point: `{ G = 0; G = G + a; G + b }` is `a + b`, PROVED; `{ let mut s = 0; s = s + x; s = s - y; s }` under `anticomm` is
+`x - y`, PROVED (`symmetry/240` to `245`). What the writes LEAVE BEHIND --
+`G` after the call, which may depend on the order of the arguments -- is not
+judged, exactly as for a write set aside: compact storage already changes
+how often the kernel runs (once per stored cell), so no claim can be about
+that state; the verdict names the writes ("the body's writes (`G`) are
+followed in order, both orders starting from one state, and the state they
+leave is not judged"). A write into an array the body does not make (a
+captured array, a parameter, a view), a kernel of a loop or fold in the body
+that writes, or a call whose argument writes is not evaluated.
+
+A VALUE THAT DEPENDS ON EARLIER CALLS IS NOT JUDGED (ledger G447). "Both
+orders start from one state" is true of one call, but a binding the body does
+not bind itself -- a captured `let mut`, a captured array's cell -- holds
+what EARLIER calls left there, and compact storage changes which calls happen
+and in what order: `{ G = G + 1; G * 100 + x + y }` stores K(1, 0) = 203
+where the dense K(1, 0) is 503. So such a binding the body writes must be
+written whole, at the top level of the body, on every path, before anything
+reads it -- a read before that write, a read under a conditional write, a
+cell write, or a call of a function or lambda while one is unwritten (a
+callee may read it) makes the claim UNEVALUATED and refused, BL4023, "the
+value may depend on earlier calls" (`symmetry/264`, `265`; `{ G = 0; ... }`
+first is judged, `symmetry/242`). The same holds for a fold kernel's claim
+and a pack claim; a fold kernel that writes is never a reorder licence.
+
+A BODY IS READ ONLY FOR A NAME NEVER REASSIGNED (ledger G448). A prover or
+the evaluator reads through a call only into a body that is the one every
+call reaches: a binding whose name the program assigns anywhere (`h =
+lambda(..) -> ..` after `let h = lambda(..) -> ..`) has no body for any of
+them (one test, `Unfold.assignedNamesOf`, by name), so a claim or an
+associativity proof that needs it is not judged (`symmetry/266`, `267`).
+
+TUPLES (ledger G449). The evaluator holds a tuple value -- a tuple parameter of
+Int / Float members is sampled member by member, `(e1, e2)` and `t[k]` are
+evaluated -- and the provers judge a tuple-valued body member by member: a
+claim holds when every member obeys the law under the swap, a fold kernel is
+associative when every member of f(f(a, b), c) equals that of f(a, f(b, c))
+(`reduce(P, lambda(p, q) where comm(p, q) -> (p[0] + q[0], p[1] + q[1]))`,
+`symmetry/268`; a false member is BL4013, `269`). The ring normal form
+also reads `sqrt(p) * sqrt(p)` and `exp(log(p))` as `p` where they are defined, so a
+hypot or a log-sum-exp fold is proved associative.
+
+A MATCH AS AN `if`. The claim provers read a `match` as the `if` chain of its
+arms: each arm's test is the conjunction of its pattern's tests -- a literal
+is `scrutinee == literal` (`true` / `false` the scrutinee or its negation), a
+tuple pattern over a tuple scrutinee tests each member -- then its guards,
+its binders replaced by what they bind; the last arm must test nothing, or be
+the Bool literal the other arm leaves. So the case split below reaches a
+guard on the pair (`match x + y with | s if x > y -> x - y | _ -> -(y - x)`,
+`symmetry/034`) and a literal arm: under each claimed swap the scrutinee
+selects an arm on both sides, the same arm when the scrutinee is unchanged
+by the swap (`match x + y with | 0 -> 0 | _ -> x * y`), and cases when the
+swap permutes it (`match (x, y) with | (0, _) -> y | (_, 0) -> x | _ -> x +
+y`); each case's arms must obey the law (`symmetry/246` to `252`, `255`, `259`). The
+evaluator runs a match on a scalar or on a tuple of scalars written in place,
+with literal, wildcard, binder, tuple and guarded patterns. The parity tables
+that fuel suggestions keep the match.
 
 The counterexample evaluator runs §2.4 arithmetic: an integer kernel is
 evaluated at ITS OWN WIDTH (an Int32 body wraps at 32 bits in every step,
@@ -1777,7 +1980,11 @@ values around 0 and a second set past 10 (`(12, 15)`, `(-13, -11)`) -- so a
 body defined only away from the origin (`sqrt(a - 10.0) + b`) is still
 evaluated. A sample that completes in one order and is non-finite or panics in
 the other is a counterexample; one that fails in BOTH orders is no evidence
-either way.
+either way. A body that compares its inputs with constants (`match x + y
+with | 1 -> x`) differs from its swap only near them, so every pair of
+distinct values among the body's literals (the first four), their
+neighbours and -1, 0, 1 is sampled too, and each on the diagonal: that
+`match` is refused at (0, 1).
 A `where anticomm(x, y)` is checked
 for the sign law AND, at sampled diagonal points, for f(a, a) = 0 — the
 claim strict-triangular storage relies on (§3.4) — even when deduction
@@ -1806,7 +2013,7 @@ stops inside one, a fold of its innermost axis -- is the storage's business
 and is not evaluated. A false claim on two such parameters is refused with
 two symmetric arrays as the counterexample (`symmetry/186`).
 Elementwise arithmetic, comparisons, casts and the math intrinsics lift over
-the cells; `reduce` with a builtin operator or an evaluable two-parameter
+the cells (a scalar `fma` is one rounding, as written); `reduce` with a builtin operator or an evaluable two-parameter
 lambda folds the innermost axis as a left fold in ascending order, seeded or
 not; `prodsum` folds the cellwise products; `extents` answers a rank-1
 sample's length; a positional read `a(i)` reads the sample (out of range: not
@@ -1857,6 +2064,23 @@ case a = b zero). All orderings agreeing is PROVED, "equal by cases on the
 order of the parameters": exact for integers; for floats up to the sign of a
 zero (`if a < b then b - a else a - b`, `symmetry/136`, `182`). A NaN is not
 a value a Blade program holds: missing data is an index type's business.
+Every OTHER condition is a FREE CONDITION, named by its structure with each
+variable read as the input it reads on that side (after the swap and the
+ordering), the operands of `+ * == !=` sorted and `>` / `>=` written as `<`
+/ `<=` -- only exchanges IEEE arithmetic makes exactly, so two conditions with
+one name take one truth value at every input, floats included. In each
+ordering every assignment of true / false to the free conditions the two
+sides ask for is tried (at most 6 of them, else no proof), one assignment
+serving both sides: a condition the swap leaves unchanged selects the same
+arm on both (`x + y == 0`), one it permutes is split into cases (`x == 0`
+against `y == 0`). A free condition `v == c` taken true PINS `v` to `c` in
+that case (an integer, or a non-zero float: a float zero has two signs); an
+integer comparison of two constants is decided -- after the pins, and after
+`extents(a)` of a rank-1 array whose type declares its extent is read as that
+extent, so a claim on an array past the sampling budget is proved at its
+declared shape when the body branches on it. In an ordering that makes two
+FLOAT parameters one value, a free condition or a division abstains: +0 and
+-0 are equal and differ under `1 / x`.
 
 A claim deduction proves is still put to the evaluator, in the same pass that
 reports errors, and a concrete counterexample OUTRANKS the proof: the claim is
@@ -1924,12 +2148,13 @@ non-recursive user function -- declared, or a module-level `let` of a
 lambda -- evaluates through the function's body with the arguments
 substituted, array arguments included; a block of plain `let`s (a `let` of a
 lambda included, applied where it is called) evaluates in order. Everything
-else stays unevaluable and the claim is UNEVALUATED (trusted): a captured
-function, Bool or whole array, a structured array read or parameter
-(compound, sparse, ragged, orbit, Hermitian), a part of a compact group, a
-higher-order parameter, a recursive or effectful callee, a composed loop
-object, a `match` pattern other than a literal, a wildcard or a binder
-(guards included), a write the value may read, a body too deep to walk. A row parameter whose
+else stays unevaluable and the claim, unless a prover settles it, is
+UNEVALUATED and refused (BL4023): a captured function, Bool or whole array, a
+structured array read or parameter (compound, sparse, ragged, orbit,
+Hermitian), a part of a compact group, a higher-order parameter, a recursive
+or effectful callee, a composed loop object, a `match` on a sum-type value or
+an array, a write into an array the body does not make, a kernel of a loop
+in the body that writes, a body too deep to walk. A row parameter whose
 every axis has one static extent of at most 8 is sampled at that extent only.
 
 **Symmetry deduction is exact-ring algebra.** The parity tables prove
@@ -2445,7 +2670,9 @@ Rules, all checked syntactically:
   ring -- slice `i` in slot `i mod (K+1)` -- when every prefix read in its
   inductive arm is `prefix(n - c)` for a constant `c` (K the largest; `n`
   and `n + c` read zero and need no slot) and every later use of the name is
-  a fixed-row read `NAME(p, ...)`. Each such row `p` gets its own snapshot,
+  a fixed-row read `NAME(p, ...)`, `p` a compile-time integer (a literal, or
+  an expression over `let static` values such as `(len - 1 : Pos)`, when no
+  name in it is bound again in the code that follows). Each such row `p` gets its own snapshot,
   copied when row `p` is written, and the name itself is no longer bound:
   its later reads are the snapshots'. With lags at most K a slot written at
   step `i` is next overwritten at step `i + K + 1`, after every read of it,
@@ -2455,7 +2682,7 @@ Rules, all checked syntactically:
   extent and at most max(8, N/4)); a `while` guard, a whole-prefix use, a
   fixed or computed ordinal inside the recursion, any later whole use of
   the array, and module scope keep the full buffer. Corpus
-  `recursive-arrays/033`-`045` pin both sides.
+  `recursive-arrays/033`-`045` and `078` pin both sides.
 - **Sequentiality is derived, not commanded.** The prefix dependence forces
   serial enumeration of the recursion axis; the compiler schedules the
   scheme as one serial sweep. Storage is policy, not semantics: consumers
@@ -3341,7 +3568,10 @@ the base case; together they characterize when the two entry points coincide.
 
 - `()` / `method_for()` — the empty loop, identity for `<*>`, base case for
   arity recursion (the `| 0 ->` arm of a recursive `Poly` kernel is the
-  kernel applied to `()`).
+  kernel applied to `()`). A literal arm (`| 0 -> 1.0`) is that literal at
+  its uses, so it takes the instance's width like any literal beside a
+  generic operand (Float32 rows: a Float32 1.0); an arm that computes a
+  Float64 beside a Float32 instance is refused (BL3020).
 - `zero` — the zero kernel: S-dims from arrays, no T-dims. (Resolving `zero`
   to the operation-appropriate identity — 1 under `*`, 0 under `+` — in arity
   recursion base cases is **(planned)**: today it is the zero value, so a
@@ -3865,15 +4095,16 @@ library concern.
   may still bind the name.
 - Tuples: `(a, b)` literals; destructuring exact / wildcard / `head :: tail`;
   `()` unit; `(e)` is grouping, not a 1-tuple.
-- Sum types: `type Option<T> = Some : T | None`; construction `Some(42)`;
-  matched by payload pattern.
+- Sum types: `type Reading = Value : Float64 | Missing`; construction
+  `Value(x)`; matched by payload pattern. The payload is a concrete type: a
+  type parameter (`type Option<T>`) parses and is not usable yet.
 - Structs: named fields, construction `Point { x = 1.0, y = 2.0 }`, field
   access, destructuring, functional update `{ x = 3.0, ..p }`; dependent
   records (field bounds referencing earlier fields), constrained records
   (struct-level `where`), mutually constrained records (`type A = S and B = S
   where ...`, joint assignment) — all checked at construction.
-- Interfaces: signatures only; `impl I for S { ... }`; interface composition
-  `interface P : M, T { ... }`.
+- Interfaces: signatures only; `impl I for S { ... }`. Interface composition
+  (`interface P : M, T { ... }`) is not built.
 - Modules: `module Name` groups declarations; `import M [as a]` / `from M
   import x, y` resolve other files (stdlib and search roots) into ONE
   program. A non-main module's members are namespaced in the emitted C++

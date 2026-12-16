@@ -653,9 +653,10 @@ let private cliVerbsUsageLaterCases : CliCase list =
       // Every declared symmetry claim gets ONE verdict, printed by `plan`
       // (deep review 2 row L13; TypeCheckIde.ClaimVerdicts): PROVED by
       // deduction (here the ring normal form, which the parity tables miss),
-      // CONSISTENT (evaluated at every sample, not proved), UNEVALUATED (the
-      // evaluator stops at a named construct), LICENCE (under reynolds).
-      // Corpus witnesses: symmetry/179 to 182 and 058.
+      // CONSISTENT (evaluated at every sample, not proved), LICENCE (under
+      // reynolds); UNEVALUATED (the evaluator stops at a named construct) is
+      // refused, BL4023 (the case after the next two).
+      // Corpus witnesses: symmetry/179 to 182, 058 and 240 to 259.
       { cliCase with
           Name = "cli: `plan` prints one verdict line per declared symmetry claim"
           Files =
@@ -663,9 +664,9 @@ let private cliVerbsUsageLaterCases : CliCase list =
               "let A: Array<Float64 like Idx<4>> = [1.0, -2.0, 3.5, 0.25]\n"
               + "let W: Array<Float64 like Idx<3>, Idx<2>> = [[1.0, 2.0], [0.5, -1.0], [3.0, 0.25]]\n"
               + "let p = method_for(W, W) <@> lambda(a: T^1, b: T^1) where comm(a, b) -> reduce(a * b + a + b, (+)) |> compute\n"
-              + "let c = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> (match a < b with | true -> a + b | false -> b + a) |> compute\n"
+              + "let c = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> reduce([a, b], lambda(u, v) -> if u > v then u else v) |> compute\n"
               + "let mut G: Float64 = 0.0\n"
-              + "let u = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> { G = G + 1.0; a + b + G } |> compute\n"
+              + "let u = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> { G = 0.0; G = G + a; G + b } |> compute\n"
               + "let d = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> if a < b then b - a else a - b |> compute\n"
               + "let r = method_for(A, A) <@> reynolds(lambda(x, y) where comm(x, y) -> x / y) |> compute\n"
               + "let mut N: Float64 = 0.0\n"
@@ -676,9 +677,10 @@ let private cliVerbsUsageLaterCases : CliCase list =
               OutHas "claims: 6 declared symmetry claim(s)"
               OutHas "comm(a, b) on <kernel> @ 3:30: PROVED -- equal as polynomials"
               OutHas "comm(a, b) on <kernel> @ 4:30: CONSISTENT -- no counterexample at 7 evaluated sample(s)"
-              // A kernel whose value reads what it writes is not a function of
-              // its arguments; one that only counts its calls is judged on its value.
-              OutHas "comm(a, b) on <kernel> @ 6:30: UNEVALUATED -- the evaluator stops at a write the value may read"
+              // A kernel whose value reads what it writes is judged with the
+              // writes followed (decision 2); one that only counts its calls is
+              // judged on its value.
+              OutHas "comm(a, b) on <kernel> @ 6:30: PROVED -- equal as polynomials (the ring normal form: exact for integers; floats up to rounding); the body's writes (`G`) are followed in order, both orders starting from one state, and the state they leave is not judged"
               OutHas "comm(a, b) on <kernel> @ 7:30: PROVED -- equal by cases on the order of the parameters"
               OutHas "comm(x, y) on <kernel> @ 8:30: LICENCE"
               OutHas "comm(a, b) on <kernel> @ 10:30: PROVED -- mirror-exact (the parity tables: both orders are the same floating-point computation); judged on the value, which does not read what the body writes (`N`)"
@@ -696,7 +698,46 @@ let private cliVerbsUsageLaterCases : CliCase list =
           Expect =
             [ ExitIs 0; OutHas "\"claims\":[{\"line\":3,\"col\":30"
               OutHas "\"owner\":\"<kernel>\",\"claim\":\"comm(a, b)\",\"verdict\":\"PROVED\""
-              OutHas "\"verdict\":\"UNEVALUATED\",\"reason\":\"the evaluator stops at a write the value may read\"" ] }
+              OutHas "\"owner\":\"<kernel>\",\"claim\":\"comm(a, b)\",\"verdict\":\"CONSISTENT\"" ] }
+      // An UNEVALUATED claim is refused, BL4023 (the owner's decision 2 of
+      // deep review 2), in `plan` as in `check`, and the editor check still
+      // carries its verdict beside the error.
+      { cliCase with
+          Name = "cli: a claim outside what the checker reads is refused (BL4023), naming the construct"
+          Files =
+            [ ("unevaluated.blade",
+              "let A: Array<Float64 like Idx<4>> = [1.0, -2.0, 3.5, 0.25]\n"
+              + "let mut B: Array<Float64 like Idx<4>> = [0.0, 0.0, 0.0, 0.0]\n"
+              + "let u = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> { B(0) = a; B(0) + b } |> compute\n") ]
+          Args = [ "plan"; "unevaluated.blade" ]
+          Expect = [ ExitIsNot 0; ErrHas "BL4023"; ErrHas "it reads `B` before the body has written the whole of it" ]
+          Detail = OnFail ErrText }
+      { cliCase with
+          Name = "cli: `ide check --json` carries a refused claim's UNEVALUATED verdict beside its BL4023"
+          Args = [ "ide"; "check"; "--json"; "unevaluated.blade" ]
+          Expect =
+            [ OutHas "BL4023"
+              OutHas "\"verdict\":\"UNEVALUATED\",\"reason\":\"the value may depend on earlier calls: it reads `B` before the body has written the whole of it" ] }
+      // A fold's reorder licence needs associativity besides the `comm`
+      // claim (ledger G444): a commutative, non-associative kernel keeps the
+      // serial chain and `plan` says why; an associative user kernel keeps
+      // its lanes. Corpus witnesses: symmetry/260 to 263.
+      { cliCase with
+          Name = "cli: `plan` declines the reassociated fold of a commutative kernel not proved associative, keeps it for one proved (G444)"
+          Files =
+            [ ("assoc.blade",
+              "let A = Float64(0..20) * 0.5 + 1.0\n"
+              + "let t = reduce(A, lambda(a, b) where comm(a, b) -> (a + b) / 2.0)\n"
+              + "let s = reduce(A, lambda(a, b) where comm(a, b) -> a + b + 0.0)\n"
+              + "let m = reduce(A, lambda(a, b) where comm(a, b) -> if a > b then a else b)\n") ]
+          Args = [ "plan"; "assoc.blade" ]
+          Expect =
+            [ ExitIs 0
+              OutHas "[fold-form v1] t @ 2:1: declined -- serial (associativity not proved: f(f(a, b), c) and f(a, f(b, c)) are not equal as polynomials or by cases"
+              OutHas "[fold-form v1] s @ 3:1: applied [fold form: K-lanes(8)"
+              OutHas "[fold-form v1] m @ 4:1: applied [fold form: K-lanes(8)"
+              OutHas "comm(a, b) on <fold kernel> @ 2:19: PROVED" ]
+          Detail = OnFail (OutHead 3000) }
       { cliCase with
           Name = "cli: a row claim that compact storage would serve wrongly is refused with the two rows (L12)"
           Files =
@@ -5585,11 +5626,10 @@ let (a, b) = pair(7.0)
                                       && decl.Contains "\"diagnostics\":[]"
                                       && bare.Contains "\"exitCode\":0"
                                       && bare.Contains "\"diagnostics\":[]"
-                                      // stats.mean returns Float64 (it averages
-                                      // Int rows in double), so `a - mean(a)` is a
-                                      // row broadcast and the echo shows the shaped
-                                      // signature with its Float64 result.
-                                      && bare.Contains "{\"name\":\"covariance\",\"type\":\"(Array<T like Idx<_>>, Array<T like Idx<_>>) -> Array<Float64 like Idx<_>>\",\"value\":\"\"}"
+                                      // stats.mean returns its row's element type
+                                      // (decision 4 of deep review 2), so the
+                                      // result is a row of the operands' own type.
+                                      && bare.Contains "{\"name\":\"covariance\",\"type\":\"(T^1, T^1) -> T^1\",\"value\":\"\"}"
                                       && not (bare.Contains "BL6001")
                                       // The session survives it: a later cell
                                       // still evaluates against the same state.

@@ -117,25 +117,54 @@ let private cotUnit (lossUnit: UnitExpr option) (valueUnit: UnitExpr option) : U
     | None, Some p -> Some (UnitDiv (UnitOne, p))
     | Some l, Some p -> Some (UnitDiv (l, p))
 
-/// Round 6: the AD engine differentiates FLOAT64 functions (its cotangents
-/// and tangents are Float64); a Float32 parameter or result -- the width
-/// float literals now default to -- is refused up front with that reason,
-/// not as a type error from inside the synthesized derivative. Float32 AD is
-/// a recorded follow-up (cotangents at the function's own width).
-let private float32Mention (ctx: Ctx) (fd: FunctionDecl) : bool =
-    let rec has (t: TypeExpr) =
-        match t with
-        | TyFloat32 -> true
-        | TyNamed ("Float32", _) -> true
-        | TyArray (elem, _) -> has elem
-        | _ -> false
+/// THE WIDTH OF A DERIVATIVE (the owner's decision D4, G480): a derivative is
+/// computed at the width of the function's own parameters and result, so a
+/// Float32 function has Float32 cotangents, tangents, accumulators, seeds and
+/// zero buffers. Every float the signature names (a scalar or an array's
+/// element, through aliases, units included) must have ONE width: a
+/// signature at two widths is refused with that reason (the body converts,
+/// `Float64(x)`, and the conversion's derivative is the conversion back --
+/// GradSweeps' cast arm -- but the derivative's own inputs and outputs are
+/// one width). No float in the signature: Float64, as always.
+let private floatWidthOf (ctx: Ctx) (fd: FunctionDecl) : Result<AdWidth, string> =
+    let rec widths (t: TypeExpr) : AdWidth list =
+        match resolveTy ctx t with
+        | TyFloat32 | TyNamed ("Float32", _) -> [ adW32 ]
+        | TyFloat64 | TyNamed (("Float64" | "Float"), _) -> [ adW64 ]
+        | TyArray (elem, _) -> widths elem
+        | TyTuple ts -> ts |> List.collect widths
+        | _ -> []
     let tys = (fd.Params |> List.choose (_.Type)) @ (fd.ReturnType |> Option.toList)
-    tys |> List.exists (fun t -> has t || has (resolveTy ctx t))
+    match tys |> List.collect widths |> List.distinctBy (_.Name) with
+    | [] -> Ok adW64
+    | [ w ] -> Ok w
+    | _ ->
+        Error "its parameters and result are not all one float width (Float32 beside Float64): a derivative is computed at the width of the function's own parameters, so convert at the call site or inside the body (`Float64(x)`) and declare the signature at one width"
 
-let private floatOfUnit (u: UnitExpr option) : TypeExpr =
+/// A LOCAL at the other width (`let y = Float64(x)` in a Float32 function):
+/// its cotangent or tangent would be declared at the function's width and
+/// meet a value of the other one. Refused with that reason (G481); a cast
+/// used inline, `Float32(Float64(x) * Float64(x))`, is differentiated (the
+/// cast's adjoint is the cast back).
+let private otherWidthLocal (w: AdWidth) (stmts: NStmt list) : string option =
+    let rec go (ss: NStmt list) =
+        ss |> List.tryPick (fun s ->
+            match s with
+            // A compiler-synthesized local (`__c1`, the cast cotangent a
+            // reverse sweep binds, re-differentiated by ad.jvp(ad.grad(f)))
+            // is the transform's own, at the width it was built for.
+            | NLet (n, _, value) when not (n.StartsWith "__") ->
+                (match castWidthOf value with
+                 | Some other when other <> w.Name -> Some $"the local '{n}' is {other} (its value converts, `{other}(...)`) in a {w.Name} function: a derivative is computed at the width of the function's own parameters, so keep the converted value inline (`{w.Name}({other}(x) * {other}(x))`) or declare the function at {other}"
+                 | _ -> None)
+            | NFor (_, _, _, body) -> go body
+            | NLet _ | NAssign _ -> None)
+    go stmts
+
+let private floatOfUnit (w: AdWidth) (u: UnitExpr option) : TypeExpr =
     match u with
-    | None -> TyNamed ("Float64", [])
-    | Some ue -> TyNamed ("Float64", [TyUnitExpr ue])
+    | None -> TyNamed (w.Name, [])
+    | Some ue -> TyNamed (w.Name, [TyUnitExpr ue])
 
 /// The declared type of a parameter's cotangent: <loss unit> / <parameter
 /// unit> on the parameter's own index domain (plan-fortran-killer-2.md
@@ -148,7 +177,7 @@ let private floatOfUnit (u: UnitExpr option) : TypeExpr =
 let rec private cotangentTy (ctx: Ctx) (lossUnit: UnitExpr option) (paramTy: TypeExpr) : TypeExpr =
     match resolveTy ctx paramTy with
     | TyArray (elem, idxs) -> TyArray (cotangentTy ctx lossUnit elem, idxs)
-    | t -> floatOfUnit (cotUnit lossUnit (unitArgOf ctx t))
+    | t -> floatOfUnit ctx.Width (cotUnit lossUnit (unitArgOf ctx t))
 
 /// Symbolic ELEMENT-unit inference over the normalized body, for the
 /// cotangents of intermediate locals. A cotangent accumulator declared bare
@@ -357,9 +386,10 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
         err fname $"the program spells '{fname}{suffix}' (a local binding, a parameter or a read): ad.{modeName}(f) is rewritten to that name, which the program's own binding would shadow at the call site -- rename it"
      else Ok ())
     |> Result.bind (fun () ->
-    if float32Mention ctx fd then
-        err fname $"ad.{modeName} differentiates Float64 functions; this one is Float32 (Float32 AD is not supported yet) -- declare its parameters and result Float64"
-    else
+    match floatWidthOf ctx fd with
+    | Error why -> err fname $"ad.{modeName}: {why}"
+    | Ok width ->
+    let ctx = { ctx with Width = width }
     // Return type must be a Float scalar (checked syntactically; the
     // typechecker re-verifies the generated function anyway). A unit-carrying
     // loss is fine: its unit is the numerator of every cotangent's unit.
@@ -376,6 +406,9 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
     |> Result.bind (fun () ->
     // classify parameters, normalize + inline, gate reserved names, validate
     prepareForSweeps ctx fd id ignore false |> Result.bind (fun prep ->
+    match otherWidthLocal ctx.Width prep.Stmts with
+    | Some why -> err fname $"ad.{modeName}: {why}"
+    | None ->
     let stmts = prep.Stmts
     let finalE = prep.FinalE
     (if vjp then
@@ -426,14 +459,14 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
     let ascribeCot (n: string) (zero: Expr) (dims: int list option) : Expr =
         let dimensionlessZero =
             match dims with
-            | None -> syn (ExprTyped (zero, TyFloat64))
+            | None -> syn (ExprTyped (zero, ctx.Width.Ty))
             | Some _ -> zero
         match Map.tryFind n localUnits with
         | Some vu ->
             (match cotUnit lossUnit vu with
              | None -> dimensionlessZero
              | Some cu ->
-                 let elemTy = floatOfUnit (Some cu)
+                 let elemTy = floatOfUnit ctx.Width (Some cu)
                  let ty =
                      match dims with
                      | Some ds -> TyArray (elemTy, ds |> List.map (fun d -> TyIdx (iLit (int64 d))))
@@ -448,7 +481,7 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
                     let dims = Map.tryFind n dimsEnv
                     match value with
                     | { Kind = ExprKind.ExprArrayLit _ } | ConstFill _ ->
-                        zerosLikeLiteral value |> Option.map (fun z -> NLet (dName n, true, ascribeCot n z dims))
+                        zerosLikeLiteral ctx.Width value |> Option.map (fun z -> NLet (dName n, true, ascribeCot n z dims))
                     | _ ->
                         // C6: combinator-built locals get a zero buffer
                         // sized from the dims env (else rejected below),
@@ -654,9 +687,10 @@ let private synthesizeJvp (ctx: Ctx) (trusted: bool) (fd: FunctionDecl) : Result
         err fname $"the program spells '{fname}{jvpSuffix}' (a local binding, a parameter or a read): ad.jvp(f) is rewritten to that name, which the program's own binding would shadow at the call site -- rename it"
      else Ok ())
     |> Result.bind (fun () ->
-    if float32Mention ctx fd then
-        err fname "ad.jvp differentiates Float64 functions; this one is Float32 (Float32 AD is not supported yet) -- declare its parameters and result Float64"
-    else
+    match floatWidthOf ctx fd with
+    | Error why -> err fname $"ad.jvp: {why}"
+    | Ok width ->
+    let ctx = { ctx with Width = width }
     match fd.ReturnType |> Option.map (resolveTy ctx) with
     | Some t when isFloatish t -> Ok ()   // units included: the tangent carries the same
     // All-Float tuples: the shape of a synthesized source's return
@@ -705,6 +739,9 @@ let private synthesizeJvp (ctx: Ctx) (trusted: bool) (fd: FunctionDecl) : Result
                 if used cand then pick (k + 1) else cand
              pick 0)
     prepareForSweeps ctx fd surrogateOf pickTangentPrefix trusted |> Result.bind (fun prep ->
+    match otherWidthLocal ctx.Width prep.Stmts with
+    | Some why -> err fname $"ad.jvp: {why}"
+    | None ->
     let stmts = prep.Stmts
     let finalComps =
         match prep.FinalE.Kind with
@@ -972,7 +1009,8 @@ let private expandModule (decls: Located<Decl> list) : Result<Located<Decl> list
                         ModuleMuts = moduleMuts
                         ModuleLets = moduleLets; Fresh = ref 0
                         NormMemo = System.Collections.Generic.Dictionary()
-                        PackMemo = System.Collections.Generic.Dictionary() }
+                        PackMemo = System.Collections.Generic.Dictionary()
+                        Width = adW64 }
             // Synthesize in DISCOVERY order against a GROWING decl map:
             // inner requests precede the outer requests that consume them,
             // so by the time `ad.jvp(ad.grad(f))` synthesizes the outer
@@ -1240,7 +1278,8 @@ let fuseProgram (program: Program) : Program =
               ModuleMuts = Set.empty
               ModuleLets = Map.empty; Fresh = freshCell
               NormMemo = System.Collections.Generic.Dictionary()
-              PackMemo = System.Collections.Generic.Dictionary() }
+              PackMemo = System.Collections.Generic.Dictionary()
+              Width = adW64 }
         let noteBinding (pat: Pattern) (v: Expr) =
             match pat.Kind with
             | PatternKind.PatVar nm ->

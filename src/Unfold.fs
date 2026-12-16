@@ -680,3 +680,43 @@ let expand (program: Program) : Result<Program, Blade.Diagnostics.Diagnostic lis
     expandStr program
     |> Result.mapError (fun msg ->
         [ Blade.Diagnostics.mkError "BL4002" (Blade.Diagnostics.Codes.phaseOfCode "BL4002") (Blade.Ast.synthSpan ()) msg ])
+
+/// EVERY NAME A PROGRAM ASSIGNS (`x = ..`, `A(i) = ..`, `p.f = ..`, in any
+/// module, declaration, block or lambda): the one test of "this binding is
+/// never reassigned" that every body table a prover reads (the type checker's
+/// FuncWitnessBodies / FuncPackBodies, Lowering's FoldBodies) applies before
+/// it holds a binding's body (ledger G448). By name, so a superset: a name
+/// assigned anywhere has no body for any prover or evaluator.
+let assignedNamesOf (decls: Located<Decl> list) : System.Collections.Generic.HashSet<string> =
+    let acc = System.Collections.Generic.HashSet<string>()
+    let rootName (e: Expr) =
+        let rec go (e: Expr) =
+            match e.Kind with
+            | ExprKind.ExprVar n -> Some n
+            | ExprKind.ExprApp (f, _) -> go f
+            | ExprKind.ExprField (x, _) | ExprKind.ExprTupleIndex (x, _) | ExprKind.ExprTyped (x, _) -> go x
+            | _ -> None
+        go e
+    let rec stmts (ss: Stmt list) =
+        for s in ss do
+            match unwrapStmt s with
+            | StmtAssign (l, _, _) -> rootName l |> Option.iter (acc.Add >> ignore)
+            | StmtForIn (_, _, body) -> stmts body
+            | _ -> ()
+    let scopesOf (d: Decl) : Expr list =
+        let fnScopes (f: FunctionDecl) = f.Body :: (f.Params |> List.choose (_.Default))
+        match d with
+        | DeclLet b | DeclStatic b -> [ b.Value ]
+        | DeclFunction f -> fnScopes f
+        | DeclImpl impl -> impl.Methods |> List.collect fnScopes
+        | DeclType (TyDeclStruct (_, _, _, cs, _)) | DeclType (TyDeclMutualGroup (_, cs)) -> cs
+        | DeclType _ | DeclInterface _ | DeclUnit _ | DeclImport _ -> []
+    for d in decls do
+        for e in scopesOf d.Value do
+            mapExprPre (fun x ->
+                (match x.Kind with
+                 | ExprKind.ExprAssign (l, _) -> rootName l |> Option.iter (acc.Add >> ignore)
+                 | ExprKind.ExprBlock (ss, _) -> stmts ss
+                 | _ -> ())
+                None) e |> ignore
+    acc

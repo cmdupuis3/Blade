@@ -4,7 +4,8 @@
 ///
 /// Field convention (component-first, space-last -- the spatial axes are the
 /// sample axes of the stress comoment):
-///   U : Array<Float64 like Idx<3>, Idx<n>, Idx<n>, Idx<n>>   (cubic, periodic)
+///   U : Array<Float64 like Idx<3>, Idx<n>, Idx<n>, Idx<n>>   (cubic, periodic), or its Float32 twin: every builder takes
+///   the width's Prec (D4) and spells its types, zeros and constants at that width
 ///
 /// House style follows Blade.Math.Decls (whose AST helpers this module
 /// reuses): flat rank-1 `mut` work arrays with static strides, for-in
@@ -27,9 +28,9 @@ let private packPairs = Blade.ML.CartesianBridge.packPairs |> List.toArray
 /// (i, j, k) -- 2nd-order central differences, periodic wrap, spacing dx:
 ///   (u(c, i+1, j, k) - u(c, i-1, j, k)) / (2 dx)   (axis d = 0; etc.)
 /// Mirrors the sgs/ oracle's fdGrad expression exactly.
-let gradDecl (name: string) (n: int) : FunctionDecl =
+let gradDecl (p: Prec) (name: string) (n: int) : FunctionDecl =
     let uAt (cE: Expr) (iE: Expr) (jE: Expr) (kE: Expr) = idxN "u" [ cE; iE; jE; kE ]
-    let twoDx = mul (fLit 2.0) (v "dx")
+    let twoDx = mul (fLitP p 2.0) (v "dx")
     // THE DECLARATIVE FORM (P3-24): G is a map over its own five ranges (c, d, i, j, k); the cell picks its axis by
     // d. Each cell is the expression the loop nest it replaces stored (the same wrap, difference and division), now
     // written straight into the rank-5 result -- no flat 9 n^3 work array, no reshape copy.
@@ -45,15 +46,15 @@ let gradDecl (name: string) (n: int) : FunctionDecl =
         ifE (cmp OpEq (v "d") (iLit 0), diffAlong 0,
              ifE (cmp OpEq (v "d") (iLit 1), diffAlong 1, diffAlong 2))
     mkFunc name
-        [ ("u", tyFloatTensor [ 3; n; n; n ]); ("dx", tyFloat) ]
-        (tyFloatTensor [ 3; 3; n; n; n ])
+        [ ("u", tyArrP p [ 3; n; n; n ]); ("dx", p.Ty) ]
+        (tyArrP p [ 3; 3; n; n; n ])
         (blockE ([], Some (mapRanges [ 3; 3; n; n; n ] [ "c"; "d"; "i"; "j"; "k" ] cell)))
 
 /// sgs.box_filter for fixed (n, w), m = n/w: per-component tile means.
 /// Accumulate then divide into a SEPARATE buffer (norms' grad-safe shape:
 /// no read-then-rewrite). In-tile accumulation order (di, dj, dk) ascending
 /// mirrors the oracle's sample order t = di*w^2 + dj*w + dk.
-let boxFilterDecl (name: string) (n: int) (w: int) : FunctionDecl =
+let boxFilterDecl (p: Prec) (name: string) (n: int) (w: int) : FunctionDecl =
     let m = n / w
     let m3 = m * m * m
     let mm = m * m
@@ -63,8 +64,8 @@ let boxFilterDecl (name: string) (n: int) (w: int) : FunctionDecl =
     let fine (tE: Expr) (dE: Expr) = add (mul tE (iLit w)) dE
     let body =
         blockE (
-            [ sLetMut "acc" (zerosLit (3 * m3))
-              sLetMut "out" (zerosLit (3 * m3))
+            [ sLetMut "acc" (zerosLitP p (3 * m3))
+              sLetMut "out" (zerosLitP p (3 * m3))
               sFor "c" 0 3
                 [ sFor "ti" 0 m
                     [ sFor "tj" 0 m
@@ -78,9 +79,9 @@ let boxFilterDecl (name: string) (n: int) (w: int) : FunctionDecl =
                                                              fine (v "tj") (v "dj");
                                                              fine (v "tk") (v "dk") ]) ] ] ] ] ] ] ]
               sFor "p" 0 (3 * m3)
-                [ sAssign (idx "out" (v "p")) (divE (idx "acc" (v "p")) (fLit (float (w * w * w)))) ] ],
+                [ sAssign (idx "out" (v "p")) (divE (idx "acc" (v "p")) (fLitP p (float (w * w * w)))) ] ],
             Some (nestedFromFlatN "out" [ 3; m; m; m ] 0))
-    mkFunc name [ ("u", tyFloatTensor [ 3; n; n; n ]) ] (tyFloatTensor [ 3; m; m; m ]) body
+    mkFunc name [ ("u", tyArrP p [ 3; n; n; n ]) ] (tyArrP p [ 3; m; m; m ]) body
 
 /// sgs.stress for fixed (n, w), m = n/w, T = w^3: the EXACT subgrid stress
 /// per coarse cell -- the second central comoment of velocity under the
@@ -95,7 +96,7 @@ let boxFilterDecl (name: string) (n: int) (w: int) : FunctionDecl =
 /// invariance hold only to the rounding of the raw moments; centered, a boost
 /// moves tau only through the rounding of the centered values themselves.
 /// The sgs/ oracle computes the same quantity exactly (oracles/sgs/Exact.fs).
-let stressDecl (name: string) (n: int) (w: int) : FunctionDecl =
+let stressDecl (prec: Prec) (name: string) (n: int) (w: int) : FunctionDecl =
     let m = n / w
     let m3 = m * m * m
     let mm = m * m
@@ -119,9 +120,9 @@ let stressDecl (name: string) (n: int) (w: int) : FunctionDecl =
     let assemble =
         packPairs |> Array.toList |> List.mapi (fun p (a, b) ->
             sAssign (idx "out" (add (iLit (p * m3)) cellBase))
-                    (sub (divE (idx "pp" (add (iLit (p * m3)) cellBase)) (fLit tF))
-                         (mul (divE (idx "s1" (add (iLit (a * m3)) cellBase)) (fLit tF))
-                              (divE (idx "s1" (add (iLit (b * m3)) cellBase)) (fLit tF)))))
+                    (sub (divE (idx "pp" (add (iLit (p * m3)) cellBase)) (fLitP prec tF))
+                         (mul (divE (idx "s1" (add (iLit (a * m3)) cellBase)) (fLitP prec tF))
+                              (divE (idx "s1" (add (iLit (b * m3)) cellBase)) (fLitP prec tF)))))
     let tileLoops (body: Stmt list) =
         sFor "ti" 0 m
             [ sFor "tj" 0 m
@@ -131,18 +132,18 @@ let stressDecl (name: string) (n: int) (w: int) : FunctionDecl =
                             [ sFor "dk" 0 w body ] ] ] ] ]
     let body =
         blockE (
-            [ sLetMut "sm" (zerosLit (3 * m3))
-              sLetMut "mu" (zerosLit (3 * m3))
-              sLetMut "s1" (zerosLit (3 * m3))
-              sLetMut "pp" (zerosLit (6 * m3))
-              sLetMut "out" (zerosLit (6 * m3))
+            [ sLetMut "sm" (zerosLitP prec (3 * m3))
+              sLetMut "mu" (zerosLitP prec (3 * m3))
+              sLetMut "s1" (zerosLitP prec (3 * m3))
+              sLetMut "pp" (zerosLitP prec (6 * m3))
+              sLetMut "out" (zerosLitP prec (6 * m3))
               tileLoops meanSweep
               // the tile means into a SEPARATE buffer (accumulate-then-divide,
               // no read-then-rewrite -- the box filter's grad-safe shape)
-              sFor "p" 0 (3 * m3) [ sAssign (idx "mu" (v "p")) (divE (idx "sm" (v "p")) (fLit tF)) ]
+              sFor "p" 0 (3 * m3) [ sAssign (idx "mu" (v "p")) (divE (idx "sm" (v "p")) (fLitP prec tF)) ]
               tileLoops centeredSweep
               sFor "ti" 0 m
                 [ sFor "tj" 0 m
                     [ sFor "tk" 0 m assemble ] ] ],
             Some (nestedFromFlatN "out" [ 6; m; m; m ] 0))
-    mkFunc name [ ("u", tyFloatTensor [ 3; n; n; n ]) ] (tyFloatTensor [ 6; m; m; m ]) body
+    mkFunc name [ ("u", tyArrP prec [ 3; n; n; n ]) ] (tyArrP prec [ 6; m; m; m ]) body

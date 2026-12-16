@@ -984,13 +984,13 @@ let runLinAlgEmissionTests () : BlockResult =
             passed <- passed + 1
             resultLine Pass unitAbName "byte-identical to the unit-free twin, both routed"
 
-    // ---- matmul: a non-f64 operand is REJECTED, not silently routed ----
+    // ---- matmul: a complex / int operand, or two widths, is REJECTED, not silently routed ----
     //
     // matmul is the one route whose gate sits at TYPECHECK rather than at
-    // classification: `TypeCheck.inferMatmul` (:4581-4583) requires Float64
-    // elements, so a f32/complex/int operand never reaches codegen at all and
-    // `LinAlgPatterns.classifyMatmul`'s own `isRealDouble` conjunct is a
-    // backstop that cannot fire from the surface. Both layers are load-bearing
+    // classification: `TypeCheck.inferMatmul` (`linalgElemRule`) requires one
+    // real width, Float32 or Float64 (the product computes at its operands'
+    // width: `blade_matmul_s` / `_d`), so a complex/int operand or a mixed pair
+    // never reaches codegen at all. Both layers are load-bearing
     // and neither is tested by the emission cases above, which only ever see
     // programs that typecheck — hence this block.
     //
@@ -1008,14 +1008,15 @@ let runLinAlgEmissionTests () : BlockResult =
     // rule at the seam that owns it.
     let matmulHeader =
         "import math as m\n"
-    let elemGateMsg = "matmul: both arguments must have Float64 elements"
+    let elemGateMsg = "matmul: both arguments must have Float32 or Float64 elements"
     let rejectionCases : (string * string * string) list =
-        [ ("matmul_rejects_f32_operands",
+        // Two Float32 operands are a Float32 product (an op works at its operands' width); two WIDTHS are refused.
+        [ ("matmul_rejects_mixed_width_operands",
            matmulHeader
            + "let A: Array<Float32 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]\n"
-           + "let B: Array<Float32 like Idx<3>, Idx<2>> = [[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]]\n"
+           + "let B: Array<Float64 like Idx<3>, Idx<2>> = [[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]]\n"
            + "let C = m.matmul(A, B)\n",
-           elemGateMsg)
+           "implicit numeric conversion: matmul")
           ("matmul_rejects_complex128_operands",
            matmulHeader
            + "let A: Array<Complex128 like Idx<2>, Idx<2>> = [[complex(1.0, 0.0), complex(2.0, 0.0)], [complex(3.0, 0.0), complex(4.0, 0.0)]]\n"

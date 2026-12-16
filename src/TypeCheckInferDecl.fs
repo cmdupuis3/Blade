@@ -321,7 +321,7 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
               | rs -> env.Shared.FuncOuterReads[varId] <- rs)
              // D12: a pure, non-recursive module-level lambda is a body
              // the comm witness may evaluate through.
-             recordWitnessBody env varId (info.Params |> List.map (_.VarId)) false
+             recordWitnessBody env name varId (info.Params |> List.map (_.VarId)) false
                                (effectsOfBody env (Some varId) info.Body) info.Body
          | _ -> ())
 
@@ -1750,9 +1750,12 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                             |> List.filter (fun k -> k >= 0 && k < typedParams.Length)
                             |> List.map (fun k -> typedParams[k].Name)
                         $"""{kw}({String.concat ", " names})"""
-                    let recordPack (kw: string) (groups: int list list) (v: string) (r: string) =
-                        for g in groups |> List.filter (List.contains packIndex) do
-                            ClaimVerdicts.record claimSpan funcDecl.Name (claimText kw g) v r
+                    // One verdict per group holding the pack; an UNEVALUATED one is
+                    // refused (BL4023, ClaimVerdicts.refuses).
+                    let recordPack (kw: string) (groups: int list list) (v: string) (r: string) : TypeError option =
+                        groups |> List.filter (List.contains packIndex)
+                        |> List.fold (fun (first: TypeError option) g ->
+                            Option.orElse (ClaimVerdicts.recordOrRefuse claimSpan funcDecl.Name (claimText kw g) v r) first) None
                     // `proof`: the all-arity proof of this claim, if deduction has one.
                     // The evaluator still runs at the unrolled arities, and its
                     // counterexample outranks the proof (as for a claimed pair).
@@ -1766,28 +1769,28 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                             match env.Shared.FuncPackBodies.TryGetValue gid with
                             | true, v -> Some v
                             | _ -> None
+                        // A value that reads state earlier calls left is not judged (G447).
+                        match Blade.Deduce.staleStateRead (typedParams |> List.map (_.VarId)) tBody with
+                        | Some n -> recordPack kw groups ClaimVerdicts.unevaluated (ClaimVerdicts.staleReason n)
+                        | None ->
                         match Blade.Deduce.checkPackLaw (witnessInlineFn env) packFn shapeOf (witnessShapeOf env elemTy None) env.Shared.Subst.Resolve funcDecl.Name packP.Name packP.VarId packIndex
                                   (typedParams |> List.map (_.VarId)) elemTy groups negate (isIntTy elemTy) tBody, proof with
                         | (Blade.Deduce.PackConsistent _ | Blade.Deduce.PackUnevaluated _ | Blade.Deduce.PackProved _), Some reason ->
                             recordPack kw groups ClaimVerdicts.proved reason
-                            None
                         | outcome, _ ->
                         match outcome with
                         | Blade.Deduce.PackConsistent n ->
-                            (if not (Blade.Deduce.bodyReads packP.VarId tBody) then recordPack kw groups ClaimVerdicts.proved "the body does not read the pack"
-                             elif n = 0 then recordPack kw groups ClaimVerdicts.unevaluated "no sample completed at arities 2, 3, 4"
-                             else recordPack kw groups ClaimVerdicts.consistent $"no counterexample at {n} evaluated sample(s), the pack unrolled at arities 2, 3, 4; other arities are not checked")
-                            None
+                            if not (Blade.Deduce.bodyReads packP.VarId tBody) then recordPack kw groups ClaimVerdicts.proved "the body does not read the pack"
+                            elif n = 0 then recordPack kw groups ClaimVerdicts.unevaluated "no sample completed at arities 2, 3, 4"
+                            else recordPack kw groups ClaimVerdicts.consistent $"no counterexample at {n} evaluated sample(s), the pack unrolled at arities 2, 3, 4; other arities are not checked"
                         | Blade.Deduce.PackUnevaluated b ->
                             recordPack kw groups ClaimVerdicts.unevaluated $"the evaluator stops at {b}"
-                            None
                         // A proof at the unrolled arities certifies THOSE arities
                         // only: the claim is about every arity, so it is not
                         // PROVED (only the all-arity fold template proves one).
                         | Blade.Deduce.PackProved arities ->
                             let ks = arities |> List.map string |> String.concat ", "
                             recordPack kw groups ClaimVerdicts.consistent $"{ClaimVerdicts.provedRing} at the unrolled arities {ks}; other arities are not checked"
-                            None
                         | Blade.Deduce.PackRefuted (k, p, q, expanded, w) ->
                             let nameAt (pos: int) =
                                 if pos >= packIndex && pos < packIndex + k then $"{packP.Name}[{pos - packIndex}]"
@@ -1891,12 +1894,12 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         // for later declarations and grafted onto the IR callable.
         let effects = effectsOfBody env (Some funcVarId) tBody
         env.Shared.FuncEffects[funcVarId] <- effects
-        recordWitnessBody env funcVarId (typedParams |> List.map (_.VarId))
+        recordWitnessBody env funcDecl.Name funcVarId (typedParams |> List.map (_.VarId))
                           (not (List.isEmpty polyParams)) effects tBody
         // A pure function with one pack parameter: its body, for the claim
         // witness of a pack function that calls it with its pack.
         (match polyParams with
-         | [ packP ] when Blade.Effects.isRepeatable effects ->
+         | [ packP ] when Blade.Effects.isRepeatable effects && not (env.Shared.AssignedNames.Contains funcDecl.Name) ->
              env.Shared.FuncPackBodies[funcVarId] <- (funcDecl.Name, packP.VarId, packP.Name, typedParams |> List.map (_.VarId), tBody)
          | _ -> env.Shared.FuncPackBodies.Remove funcVarId |> ignore)
         (match outerWritesOfBody env env tBody with
@@ -1970,6 +1973,33 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                  | _ -> ())
                 typedExprChildren e |> List.iter walk
             walk tBody
+        // D4 (G465): `abs` of a generic value is the value's REAL counterpart (Subst.RealPartVar). When the body fixed
+        // that counterpart (a declared `-> Float32` return) or merged it with another source's (`abs(x) + abs(y)`),
+        // each call must make the sources agree: a demand per relation, judged at the instance like any other.
+        let () =
+            let openPoly (v: int) =
+                match IR.stripUnits (env.Shared.Subst.Resolve (IRTInfer v)) with
+                | IRTInfer x when env.Shared.Subst.IsPolymorphicId x -> Some x
+                | _ -> None
+            let rec elemOf (t: IRType) =
+                match IR.stripUnits t with
+                | ArrayElem a -> elemOf (env.Shared.Subst.Resolve a.ElemType)
+                | t -> t
+            let pairs = env.Shared.Subst.RealPartPairs sigVarLo
+            for (r, s) in pairs do
+                match openPoly s with
+                | None -> ()
+                | Some sv ->
+                    match elemOf (env.Shared.Subst.Resolve (IRTInfer r)) with
+                    | IRTScalar et -> genericObligations.Add(GOPromotion (sv, "abs()", et, false))
+                    | IRTInfer rv ->
+                        for (r2, s2) in pairs do
+                            if s2 <> s then
+                                match elemOf (env.Shared.Subst.Resolve (IRTInfer r2)), openPoly s2 with
+                                | IRTInfer rv2, Some sv2 when rv2 = rv && sv2 <> sv && sv < sv2 ->
+                                    genericObligations.Add(GOElemAgree (sv, sv2, "abs()"))
+                                | _ -> ()
+                    | _ -> ()
         let retVars =
             freeInferVars env.Shared.Subst (env.Shared.Subst.Resolve resolvedRet)
             |> Set.filter (fun v -> (env.Shared.Subst.GetElemCast v).IsNone)
@@ -1988,6 +2018,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                 | GONumericOperand (v, _, _)
                 | GOBoolOperand (v, _)
                 | GOKeyObserve (v, _)
+                | GOFloatInstanceCast (v, _)
                 | GOPowBase (v, _) ->
                     (match env.Shared.Subst.Resolve (IRTInfer v) |> IR.stripUnits with
                      | IRTInfer _ -> true

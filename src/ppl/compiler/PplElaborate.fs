@@ -28,7 +28,7 @@
 /// statically resolving index extents; a COMPUTED array -- an un-annotated
 /// `method_for(range<...>) <@> kernel [|> compute]` RHS whose iteration space
 /// is the shape (one axis per dense range slot, halo slots shrunk to their
-/// interior; ElabShapes.computedAxes), read as Float64; the result of an
+/// interior; ElabShapes.computedAxes), at its kernel's width (D4); the result of an
 /// elaborated call (`let (U, S, V) = m.svd(A)`); or an alias / destructured
 /// component of one. An un-annotated literal (its default width) is not one.
 module Blade.Ppl.Elaborate
@@ -48,9 +48,26 @@ let private fLit (x: float) = syn (ExprLit (LitFloat x))
 /// through a cast to the width the PPL computes in -- Float64, Int64 for an RNG key. A literal
 /// argument then takes that width exactly (a literal under a width cast takes the cast's width)
 /// instead of the Float32 / Int32 default a bare synthesized `let` would settle on, and a
-/// Float32 / Int32 variable is CONVERTED rather than refused. PPL is Float64-only this round;
-/// width-generic elaboration is the follow-up.
-let private asF64 (e: Expr) = syn (ExprApp (syn (ExprVar "Float64"), [ e ]))
+/// Float32 / Int32 variable is CONVERTED rather than refused.
+///
+/// D4 (the owner, 2026-12-15: Float32 paths too): every former works at ONE width, W -- the width of its data (a
+/// source array's elements, a chain's, a dist's), of the log-posterior's latent for a sampler, or of the parameters
+/// the shared scalar oracle (Blade.ElabShapes.scalarWidth) can read; with nothing to read, Float64 as before. The
+/// casts above go to W (`asW`); two widths in one former are BL3020.
+type private W = Blade.ElabShapes.FloatWidth
+let private asW (w: W) (e: Expr) = syn (ExprApp (syn (ExprVar (Blade.ElabShapes.widthName w)), [ e ]))
+let private tyW (w: W) = TyNamed (Blade.ElabShapes.widthName w, [])
+/// D4: a USER scalar at the former's width. A literal-only expression is cast (it takes the width exactly, as before);
+/// anything else at Float32 is ASCRIBED, so a value the oracle could not read (a call result, a body local) at Float64
+/// is refused (BL3020) rather than narrowed. At Float64 it is cast, as every parameter was before D4.
+let private userW (w: W) (e: Expr) =
+    let rec literalOnly (e: Expr) =
+        match e.Kind with
+        | ExprKind.ExprLit (LitFloat _ | LitInt _) -> true
+        | ExprKind.ExprUnaryOp (OpNeg, a) -> literalOnly a
+        | ExprKind.ExprBinOp (_, (OpAdd | OpSub | OpMul | OpDiv), a, b) -> literalOnly a && literalOnly b
+        | _ -> false
+    if w = Blade.ElabShapes.W32 && not (literalOnly e) then syn (ExprTyped (e, tyW w)) else asW w e
 let private asI64 (e: Expr) = syn (ExprApp (syn (ExprVar "Int64"), [ e ]))
 let private addE a b = syn (ExprBinOp (Elementwise, OpAdd, a, b))
 let private divE a b = syn (ExprBinOp (Elementwise, OpDiv, a, b))
@@ -60,7 +77,7 @@ let private powE a b = syn (ExprBinOp (Elementwise, OpCaret, a, b))
 let private sLet n value = StmtLet { Pattern = synPat (PatVar n); Type = None; Value = value; Mutability = BindLet }
 let private sMutStmt nm vl = StmtLet { Pattern = synPat (PatVar nm); Type = None; Value = vl; Mutability = BindMut }
 // PPL accumulators have a fixed working width even when initialized by a bare zero.
-let private sMutFloat nm vl = StmtLet { Pattern = synPat (PatVar nm); Type = Some (TyNamed ("Float64", [])); Value = vl; Mutability = BindMut }
+let private sMutFloat (w: W) nm vl = StmtLet { Pattern = synPat (PatVar nm); Type = Some (tyW w); Value = vl; Mutability = BindMut }
 let private assignStmt (lhs: Expr) (rhs: Expr) = StmtExpr (syn (ExprAssign (lhs, rhs)))
 let private forIn (var: string) (lo: Expr) (hi: Expr) (body: Stmt list) =
     StmtForIn (var, syn (ExprDotDot (lo, hi)), body)
@@ -98,6 +115,8 @@ let private map1 (a: Expr) (body: Expr) =
 // rhat; see the section comment at elabMh) are formers too: the family list
 // here mirrors familyParams below (kept literal so this set stays the one
 // place the qualified-surface/misplaced-use machinery reads).
+/// D4: the tower consumers whose scalar arguments take the width of the dist they read (checked in the driver).
+let private towerScalarFormers = set [ "dist_expect"; "dist_reweight"; "dist_mix"; "dist_condition"; "dist_negativity"; "dist_pdf_approx"; "dist_quantile_approx" ]
 let private formerNames = set [ "moments"; "comoments"; "cumulants"; "independent"; "dist"; "dist_add"; "dist_scale"; "comoments_merge"; "mstate"; "mstate_merge"; "mstate_cumulants"; "mixed_cumulants"; "dist_affine"; "dist_jet"; "dist_jet_closed"; "dist_map"; "dist_map_closed"; "free_cumulants"; "dist_expect"; "dist_reweight"; "dist_mix"; "dist_atoms"; "dist_negativity"; "gaussian"; "exponential"; "gamma"; "poisson"; "uniform"; "lognormal"; "bernoulli"; "beta"; "logpdf"; "loglik"; "sample"; "dist_pdf_approx"; "dist_quantile_approx"; "dist_sample_approx"; "mh"; "hmc"; "chain_mean"; "chain_var"; "autocorr"; "ess"; "rhat"; "bayes"; "gaussian_lik"; "bernoulli_lik"; "poisson_lik"; "dist_condition" ]
 
 // Partition lattice: cumulants are Moebius-weighted sums over set partitions;
@@ -134,14 +153,21 @@ let private iLit (n: int) = syn (ExprLit (LitInt (int64 n)))
 let private rangeMapE (n: int) (var: string) (term: Expr) =
     applyE (methodForE [ syn (ExprRange [ TyIdx (iLit n) ]) ])
            (lambdaE [ { Name = var; Type = None; Default = None; NameSpan = noSpan } ] None term)
-let private sumFrom0E (src: Expr) = syn (ExprReduce (src, syn (ExprSection OpAdd), Some (asF64 (fLit 0.0)), None))
-let private sumOverE (n: int) (var: string) (term: Expr) = sumFrom0E (rangeMapE n var term)
+/// D4 (G469): a draw at a Float32 former is bound with its own TYPE (the annotation is the draw's width context, a
+/// cast would convert the Float64 draw); at Float64 unannotated, as before.
+let private drawDecl (span: Span) (w: W) (n: int) (nm: string) (vl: Expr) : Located<Decl> =
+    { Value = DeclLet { Pattern = synPat (PatVar nm)
+                        Type = (if w = Blade.ElabShapes.W32 then Some (TyArray (tyW w, [ TyIdx (iLit n) ])) else None)
+                        Value = vl; Mutability = BindLet }
+      Span = span }
+let private sumFrom0E (w: W) (src: Expr) = syn (ExprReduce (src, syn (ExprSection OpAdd), Some (asW w (fLit 0.0)), None))
+let private sumOverE (w: W) (n: int) (var: string) (term: Expr) = sumFrom0E w (rangeMapE n var term)
 /// Two seeded `(+)` folds in ONE traversal: `let a, b = object_for(<&!>) <@> (reduce(ma, (+), 0.0), reduce(mb, (+),
 /// 0.0))` -- a reduction join, each leg its own ascending chain from +0.0.
-let private joinSums2 (aN: string) (bN: string) (ma: Expr) (mb: Expr) : Stmt =
+let private joinSums2 (w: W) (aN: string) (bN: string) (ma: Expr) (mb: Expr) : Stmt =
     StmtLet { Pattern = synPat (PatTuple [ synPat (PatVar aN); synPat (PatVar bN) ]); Type = None
               Value = applyE (syn (ExprObjectFor (syn (ExprSection OpFusion))))
-                             (syn (ExprTuple [ sumFrom0E ma; sumFrom0E mb ]))
+                             (syn (ExprTuple [ sumFrom0E w ma; sumFrom0E w mb ]))
               Mutability = BindLet }
 
 /// Canonical (non-decreasing) label tuples of rank p over dim d, lex order.
@@ -365,7 +391,34 @@ type private Ctx = {
     /// binding name). Centered, not raw-and-corrected: the raw gram minus N c_i c_j is exactly the cancellation the
     /// central pool exists to avoid.
     CentralGrams: Map<string, string> ref
+    /// D4: the float width of a module-level name as the scalar oracle reads it (an annotated scalar or array, a
+    /// float-literal `let` -- Float32 by the literal default --, a function's declared return), for the formers whose
+    /// width comes from their scalar parameters.
+    Scalars: string -> W option
 }
+
+/// D4: a source array's width -- Float32 elements give Float32, everything else the Float64 the formers took before.
+let private elemW' (aliases: Map<string, TypeExpr>) (elem: TypeExpr) : W =
+    if Blade.ElabShapes.isFloat32Elem aliases elem then Blade.ElabShapes.W32 else Blade.ElabShapes.W64
+let private elemW (ctx: Ctx) (elem: TypeExpr) : W = elemW' ctx.Aliases elem
+
+/// D4: the one width of a former whose width comes from what the oracle reads of its operands (`known`: label and
+/// width, None where it reads nothing): the agreed width, Float64 when nothing is read (literal parameters, as
+/// before), BL3020 for two widths.
+let private agreeW (former: string) (known: (string * W option) list) : Result<W, string> =
+    let seen = known |> List.choose (fun (l, w) -> w |> Option.map (fun w -> (l, w)))
+    match seen with
+    | [] -> Ok Blade.ElabShapes.W64
+    | (l0, w0) :: more ->
+        match more |> List.tryFind (fun (_, w) -> w <> w0) with
+        | Some (l1, w1) ->
+            Error (Blade.ElabShapes.codedRefusal "BL3020"
+                     $"implicit numeric conversion: {former}: {l0} is {Blade.ElabShapes.widthName w0} and {l1} is {Blade.ElabShapes.widthName w1}, and Blade converts nothing implicitly. Convert one of them with the type in call position -- {Blade.ElabShapes.widthName w0}(x) or {Blade.ElabShapes.widthName w1}(x)")
+        | None -> Ok w0
+
+/// D4: the oracle's reading of each scalar parameter expression, labelled for agreeW.
+let private paramWidths (scal: string -> W option) (what: string) (ps: Expr list) : (string * W option) list =
+    ps |> List.mapi (fun i e -> ($"{what} parameter {i + 1}", Blade.ElabShapes.scalarWidth scal e))
 
 /// Does this array's order-2 block go through the gram contraction?
 let private gramRoute (ctx: Ctx) (aName: string) : bool = Set.contains aName ctx.GramArrays
@@ -561,8 +614,9 @@ let private elabComoments (ctx: Ctx) (span: Span) (outName: string) (binding: Bi
                 | [ix], [iy] ->
                     match resolveExtent ctx.Aliases ctx.Statics ix, resolveExtent ctx.Aliases ctx.Statics iy with
                     | Some dx, Some dy ->
-                        let zeros = arrLitE (List.replicate dx (arrLitE (List.replicate dy (syn (ExprTyped (fLit 0.0, TyFloat64))))))
-                        Ok [ { Value = DeclLet { binding with Value = zeros }; Span = span } ]
+                        agreeW "comoments" [ ($"'{xName}'", Some (elemW ctx elemX)); ($"'{yName}'", Some (elemW ctx elemY)) ] |> Result.map (fun w ->
+                        let zeros = arrLitE (List.replicate dx (arrLitE (List.replicate dy (syn (ExprTyped (fLit 0.0, tyW w))))))
+                        [ { Value = DeclLet { binding with Value = zeros }; Span = span } ])
                     | _ -> Error $"comoments: independent zero block needs static variable-axis extents for '{xName}' and '{yName}'"
                 | _ -> Error "comoments: independent zero blocks support one variable axis per array so far (multi-axis blocks deferred)"
             else
@@ -687,6 +741,8 @@ type private DistInfo = {
     Dim: int option
     /// Components stored FLAT (lex-canonical ArrayLits read by offset) instead of method_for-packed (logical multi-index reads).
     Flat: bool
+    /// D4: the width the tower is computed at (its data's, its parameters'), which every consumer's scalar casts take.
+    Width: W
 }
 
 let private distComponentName (dName: string) (k: int) = $"__dist_{dName}_k{k}"
@@ -732,7 +788,7 @@ let private elabDist (ctx: Ctx) (span: Span) (dName: string) (args: Expr list)
                 | [one] -> pvar one
                 | _ -> ptuple (comps |> List.map pvar)
             let fusedDecl = { Value = DeclLet { Pattern = outPat; Type = None; Value = fusedVal; Mutability = BindLet }; Span = span }
-            (stageDecls @ [fusedDecl], { Order = r; Components = comps; Sources = Set.singleton aName; Dim = None; Flat = false })))
+            (stageDecls @ [fusedDecl], { Order = r; Components = comps; Sources = Set.singleton aName; Dim = None; Flat = false; Width = elemW ctx elem })))
     | _ ->
         Error "dist expects dist(A, r): an annotated module-level array and a static order"
 
@@ -767,7 +823,8 @@ let private elabDistCombine (opName: string) (weight: int -> float) (ctx: Ctx) (
                              Components = [ for k in 1 .. d1.Order -> distComponentName dName k ]
                              Sources = Set.union d1.Sources d2.Sources
                              Dim = (if d1.Dim.IsSome then d1.Dim else d2.Dim)
-                             Flat = d1.Flat || d2.Flat }
+                             Flat = d1.Flat || d2.Flat
+                             Width = d1.Width }
                 Ok (decls, info)
         | Some d1, Some d2 ->
             Error $"dist {opName}: orders disagree ({d1.Order} vs {d2.Order}) -- carry the same stochastic order on both sides"
@@ -1091,7 +1148,7 @@ let private elabMixedCumulants (ctx: Ctx) (span: Span) (outName: string) (bindin
         staticOrd "p" pExpr |> Result.bind (fun p ->
         staticOrd "q" qExpr |> Result.bind (fun q ->
         arrayShape ctx "mixed_cumulants" xName |> Result.bind (fun (elemX, leadX, fibX, nX) ->
-        arrayShape ctx "mixed_cumulants" yName |> Result.bind (fun (_elemY, leadY, fibY, nY) ->
+        arrayShape ctx "mixed_cumulants" yName |> Result.bind (fun (elemY, leadY, fibY, nY) ->
             if nX <> nY then
                 Error $"mixed_cumulants: '{xName}' and '{yName}' sample axes disagree ({nX} vs {nY})"
             elif Set.contains (indepKey xName yName) ctx.Indep then
@@ -1102,8 +1159,9 @@ let private elabMixedCumulants (ctx: Ctx) (span: Span) (outName: string) (bindin
                     | Some dx, Some dy ->
                         let cellCount =
                             (canonicalTuples dx p |> List.length) * (canonicalTuples dy q |> List.length)
-                        let zeros = arrLitE (List.replicate cellCount (syn (ExprTyped (fLit 0.0, TyFloat64))))
-                        Ok [ { Value = DeclLet { binding with Value = zeros }; Span = span } ]
+                        agreeW "mixed_cumulants" [ ($"'{xName}'", Some (elemW ctx elemX)); ($"'{yName}'", Some (elemW ctx elemY)) ] |> Result.map (fun w ->
+                        let zeros = arrLitE (List.replicate cellCount (syn (ExprTyped (fLit 0.0, tyW w))))
+                        [ { Value = DeclLet { binding with Value = zeros }; Span = span } ])
                     | _ -> Error "mixed_cumulants: independent zero block needs static variable-axis extents"
                 | _ -> Error "mixed_cumulants: independent zero blocks support one variable axis per array so far"
             else
@@ -1365,6 +1423,7 @@ let private elabDistJetVec (closed: bool) (former: string) (ctx: Ctx) (span: Spa
                     let outInfo = { Order = q
                                     Components = [ for k in 1 .. q -> distComponentName dName k ]
                                     Sources = info.Sources
+                                    Width = info.Width
                                     Dim = Some m
                                     Flat = true }
                     (kappaDecls @ cmDecls @ myDecls @ compDecls, outInfo)))
@@ -1531,6 +1590,7 @@ let private elabDistJet (closed: bool) (former: string) (ctx: Ctx) (span: Span) 
                     let outInfo = { Order = q
                                     Components = [ for k in 1 .. q -> distComponentName dName k ]
                                     Sources = info.Sources
+                                    Width = info.Width
                                     Dim = Some 1
                                     Flat = true }
                     (kappaDecls @ cmDecls @ myDecls @ compDecls, outInfo))))
@@ -1618,7 +1678,7 @@ let private elabDistExpect (ctx: Ctx) (span: Span) (binding: Binding)
                 let mDecls, mRead = rawMomentDecls span ("ex_" + outName) info q
                 let value =
                     coeffs
-                    |> List.mapi (fun j c -> if j = 0 then asF64 c else mulE (asF64 c) (mRead j))
+                    |> List.mapi (fun j c -> if j = 0 then userW info.Width c else mulE (userW info.Width c) (mRead j))
                     |> List.reduce addE
                 Ok (mDecls @ [ { Value = DeclLet { binding with Value = value }; Span = span } ]))
     | _ ->
@@ -1642,7 +1702,7 @@ let private elabDistReweight (ctx: Ctx) (span: Span) (dName: string)
                 let zName = $"__ppl_tb_rw_{dName}_Z"
                 let zVal =
                     coeffs
-                    |> List.mapi (fun c cf -> if c = 0 then asF64 cf else mulE (asF64 cf) (mRead c))
+                    |> List.mapi (fun c cf -> if c = 0 then userW info.Width cf else mulE (userW info.Width cf) (mRead c))
                     |> List.reduce addE
                 let zDecl = { Value = DeclLet { Pattern = pvar zName; Type = None; Value = zVal; Mutability = BindLet }; Span = span }
                 let wName j = $"__ppl_tb_rw_{dName}_w{j}"
@@ -1650,7 +1710,7 @@ let private elabDistReweight (ctx: Ctx) (span: Span) (dName: string)
                     [ for j in 1 .. rOut ->
                         let num =
                             coeffs
-                            |> List.mapi (fun c cf -> mulE (asF64 cf) (mRead (j + c)))
+                            |> List.mapi (fun c cf -> mulE (userW info.Width cf) (mRead (j + c)))
                             |> List.reduce addE
                         { Value = DeclLet { Pattern = pvar (wName j); Type = None
                                             Value = divE num (v zName); Mutability = BindLet }
@@ -1660,6 +1720,7 @@ let private elabDistReweight (ctx: Ctx) (span: Span) (dName: string)
                 let outInfo = { Order = rOut
                                 Components = [ for k in 1 .. rOut -> distComponentName dName k ]
                                 Sources = info.Sources
+                                Width = info.Width
                                 Dim = Some 1
                                 Flat = true }
                 Ok (mDecls @ (zDecl :: wDecls) @ compDecls, outInfo))
@@ -1693,9 +1754,10 @@ let private elabDistMix (ctx: Ctx) (span: Span) (dName: string)
             let outInfo = { Order = rOut
                             Components = [ for k in 1 .. rOut -> distComponentName dName k ]
                             Sources = Set.union d1.Sources d2.Sources
+                            Width = d1.Width
                             Dim = Some 1
                             Flat = true }
-            Ok ([ bind w1Name (asF64 w1); bind w2Name (asF64 w2); bind wsName (addE (v w1Name) (v w2Name)) ]
+            Ok ([ bind w1Name (userW d1.Width w1); bind w2Name (userW d1.Width w2); bind wsName (addE (v w1Name) (v w2Name)) ]
                @ m1Decls @ m2Decls @ mixDecls @ compDecls, outInfo)))
         | _ ->
             Error "dist_mix expects dist_mix(w1, d1, w2, d2) with two previously declared dist bindings"
@@ -1757,9 +1819,10 @@ let private elabDistCondition (ctx: Ctx) (span: Span) (dName: string)
                 let outInfo = { Order = 2
                                 Components = comps
                                 Sources = info.Sources
+                                Width = info.Width
                                 Dim = Some (dim - 1)
                                 Flat = true }
-                Ok ([ bind xN (asF64 xE)
+                Ok ([ bind xN (userW info.Width xE)
                       bind sN (k2 i i)
                       bind devN (subE (v xN) (k1 i))
                       bind comps[0] (arrLitE meanCells)
@@ -1796,15 +1859,16 @@ let private elabDistAtoms (ctx: Ctx) (span: Span) (dName: string) (args: Expr li
             match evalExpr ctx.Statics maxSteps rExpr with
             | Ok (SVInt n) when n >= 1L && n <= 6L -> Ok (int n)
             | _ -> Error "dist_atoms: the order must be a compile-time integer in 1..6"
-        rRes |> Result.map (fun r ->
+        rRes |> Result.bind (fun r ->
+        agreeW "dist_atoms" (paramWidths ctx.Scalars "dist_atoms" rest) |> Result.map (fun w ->
             let k = rest.Length / 2
             let xName i = $"__ppl_tb_at_{dName}_x{i}"
             let wName i = $"__ppl_tb_at_{dName}_w{i}"
             let bind n vl = { Value = DeclLet { Pattern = pvar n; Type = None; Value = vl; Mutability = BindLet }; Span = span }
             let bindDecls =
                 [ for i in 0 .. k - 1 do
-                    yield bind (xName i) (asF64 rest[2 * i])
-                    yield bind (wName i) (asF64 rest[2 * i + 1]) ]
+                    yield bind (xName i) (userW w rest[2 * i])
+                    yield bind (wName i) (userW w rest[2 * i + 1]) ]
             let wsName = $"__ppl_tb_at_{dName}_ws"
             let wsDecl = bind wsName ([ for i in 0 .. k - 1 -> v (wName i) ] |> List.reduce addE)
             let mName j = $"__ppl_tb_at_{dName}_m{j}"
@@ -1820,8 +1884,9 @@ let private elabDistAtoms (ctx: Ctx) (span: Span) (dName: string) (args: Expr li
                          Components = [ for kk in 1 .. r -> distComponentName dName kk ]
                          Sources = Set.empty
                          Dim = Some 1
-                         Flat = true }
-            (bindDecls @ (wsDecl :: mDecls) @ compDecls, info))
+                         Flat = true
+                         Width = w }
+            (bindDecls @ (wsDecl :: mDecls) @ compDecls, info)))
     | _ ->
         Error "dist_atoms expects dist_atoms(r, x1, w1, ..., xk, wk): a static order and support/weight pairs (weights may be negative -- quasi-distributions are values here)"
 
@@ -1840,7 +1905,7 @@ let private elabDistNegativity (ctx: Ctx) (span: Span) (binding: Binding)
             else
                 let xName i = $"__ppl_tb_ng_{outName}_x{i}"
                 let bind n vl = { Value = DeclLet { Pattern = pvar n; Type = None; Value = vl; Mutability = BindLet }; Span = span }
-                let xDecls = [ for i in 0 .. sPts - 1 -> bind (xName i) (asF64 xs[i]) ]
+                let xDecls = [ for i in 0 .. sPts - 1 -> bind (xName i) (userW info.Width xs[i]) ]
                 let mDecls, mRead = rawMomentDecls span ("ng_" + outName) info (sPts - 1)
                 let cellName j = $"__ppl_tb_ng_{outName}_c{j}"
                 let cellDecls =
@@ -1927,7 +1992,7 @@ let private powN (e: Expr) (k: int) : Expr =
 /// cumulant tower. Closed cumulant ladders where they exist; lognormal,
 /// bernoulli, and beta go through raw moments + Moebius inversion
 /// (mobiusComponentDecls).
-let private elabFamilyDist (ctx: Ctx) (span: Span) (fam: string) (dName: string) (args: Expr list)
+let private elabFamilyDist (ctx: Ctx) (span: Span) (fam: string) (dName: string) (wFixed: W option) (args: Expr list)
     : Result<Located<Decl> list * DistInfo, string> =
     let pNames = familyParams[fam]
     let arity = pNames.Length
@@ -1935,15 +2000,20 @@ let private elabFamilyDist (ctx: Ctx) (span: Span) (fam: string) (dName: string)
         Error (sprintf "%s: the value-position constructor is %s(%s, r) -- %d parameter(s) then a static order in 1..6, got %d argument(s). (In logpdf/loglik argument position the family takes no order: %s.)"
                        fam fam (String.concat ", " pNames) arity args.Length (familySig fam))
     else
-        match evalExpr ctx.Statics maxSteps (List.last args) with
-        | Ok (SVInt x) when x >= 1L && x <= 6L ->
+        let wRes =
+            match wFixed with
+            | Some w -> Ok w
+            | None -> agreeW fam (paramWidths ctx.Scalars fam (args |> List.take arity))
+        match evalExpr ctx.Statics maxSteps (List.last args), wRes with
+        | _, Error e -> Error e
+        | Ok (SVInt x), Ok w when x >= 1L && x <= 6L ->
             let r = int x
             let bind n vl = { Value = DeclLet { Pattern = pvar n; Type = None; Value = vl; Mutability = BindLet }; Span = span }
             let pName i = $"__ppl_fam_{dName}_p{i}"
-            let pDecls = args |> List.take arity |> List.mapi (fun i e -> bind (pName i) (asF64 e))
+            let pDecls = args |> List.take arity |> List.mapi (fun i e -> bind (pName i) (userW w e))
             let p i = v (pName i)
             let direct (kappa: int -> Expr) =
-                [ for k in 1 .. r -> bind (distComponentName dName k) (asF64 (arrLitE [ kappa k ])) ]
+                [ for k in 1 .. r -> bind (distComponentName dName k) (asW w (arrLitE [ kappa k ])) ]
             let compDecls =
                 match fam with
                 | "gaussian" ->
@@ -2004,11 +2074,12 @@ let private elabFamilyDist (ctx: Ctx) (span: Span) (fam: string) (dName: string)
                          Components = [ for k in 1 .. r -> distComponentName dName k ]
                          Sources = Set.empty
                          Dim = Some 1
-                         Flat = true }
+                         Flat = true
+                         Width = w }
             Ok (pDecls @ compDecls, info)
-        | Ok (SVInt x) ->
+        | Ok (SVInt x), _ ->
             Error $"{fam}: the order must be in 1..6 (got {x}) -- Bell-number kernel growth beyond that needs the shared-subexpression pass"
-        | _ ->
+        | _, _ ->
             Error $"{fam}: the order must be a compile-time integer (a literal, `let static`, or static-function call)"
 
 // Log-densities. The lgamma-free closed forms (gaussian/exponential/uniform/
@@ -2049,26 +2120,26 @@ let private eqE a b = syn (ExprBinOp (Elementwise, OpEq, a, b))
 let private andE a b = syn (ExprBinOp (Elementwise, OpAnd, a, b))
 let private orE a b = syn (ExprBinOp (Elementwise, OpOr, a, b))
 let private notE a = syn (ExprUnaryOp (OpNot, a))
-// PPL computes in Float64 even when a guarded constant has no numeric partner.
-let private guardE c e = syn (ExprGuard (c, asF64 e))
+// A guarded constant has no numeric partner: it is cast to the former's width (D4; Float64 before).
+let private guardE (w: W) c e = syn (ExprGuard (c, asW w e))
 
 /// Exactly 0.0 on the support, -inf (log 0) off it. The -inf is a literal's
 /// log, so neither sweep carries anything out of it.
-let private supportTermE (ok: Expr) : Expr = guardE (notE ok) (logE (fLit 0.0))
+let private supportTermE (w: W) (ok: Expr) : Expr = guardE w (notE ok) (logE (fLit 0.0))
 
 /// x itself on the support (x + 0.0: the value, and d/dx = 1, unchanged),
 /// the in-support point `safe` off it -- so the closed form stays FINITE
 /// off the support (no log of a negative, no lgamma pole panic, no
 /// +inf - inf) and the support term alone carries the -inf.
-let private onSupportE (ok: Expr) (x: Expr) (safe: float) : Expr =
-    addE (guardE ok x) (guardE (notE ok) (fLit safe))
+let private onSupportE (w: W) (ok: Expr) (x: Expr) (safe: float) : Expr =
+    addE (guardE w ok x) (guardE w (notE ok) (fLit safe))
 
 /// xlogy(a, y) = a * log(y), with 0 * log 0 = 0 (the limit, and what makes
 /// bernoulli(1) at 1 and poisson(0) at 0 exact rather than NaN). When
 /// a <> 0 the value is exactly a * log(y); when a = 0 the log reads y + 1,
 /// which is finite for y >= 0, so neither the value nor d/dy is 0 * inf.
-let private xlogyE (a: Expr) (y: Expr) : Expr =
-    mulE a (logE (addE y (guardE (eqE a (fLit 0.0)) (fLit 1.0))))
+let private xlogyE (w: W) (a: Expr) (y: Expr) : Expr =
+    mulE a (logE (addE y (guardE w (eqE a (fLit 0.0)) (fLit 1.0))))
 
 /// The support of each family, as a predicate over x -- the oracle's
 /// convention (oracles/ppl/Density.fs, ORACLE_PINS.md): a point outside the
@@ -2122,10 +2193,10 @@ let private checkDensityFamily (ctx: Ctx) (former: string) (fam: string) (ps: Ex
 /// bindings as module lets under the user's decl; expression position
 /// (rewriteBodyFormers, plan section 4's density-form model bodies) wraps
 /// them as statement lets in a block, so the same closed forms serve both.
-let private logPdfParts (tok: string) (fam: string) (ps: Expr list) (xExpr: Expr) : (string * Expr) list * Expr =
+let private logPdfParts (w: W) (tok: string) (fam: string) (ps: Expr list) (xExpr: Expr) : (string * Expr) list * Expr =
     let pName i = $"__ppl_lp_{tok}_p{i}"
     let xName = $"__ppl_lp_{tok}_x"
-    let pBinds = ps |> List.mapi (fun i e -> (pName i, asF64 e))
+    let pBinds = ps |> List.mapi (fun i e -> (pName i, userW w e))
     let p i = v (pName i)
     // The closed forms read `x` = the evaluation point moved onto the
     // support (onSupportE); the support term adds the -inf off it. On the
@@ -2135,11 +2206,11 @@ let private logPdfParts (tok: string) (fam: string) (ps: Expr list) (xExpr: Expr
     let xsName = $"__ppl_lp_{tok}_xs"
     let supportBinds, x =
         match support with
-        | Some (ok, safe) when fam <> "uniform" -> [ (xsName, onSupportE ok (v xName) safe) ], v xsName
+        | Some (ok, safe) when fam <> "uniform" -> [ (xsName, onSupportE w ok (v xName) safe) ], v xsName
         | _ -> [], v xName
     let withSupport (value: Expr) =
         match support with
-        | Some (ok, _) -> addE value (supportTermE ok)
+        | Some (ok, _) -> addE value (supportTermE w ok)
         | None -> value
     let extra, value =
         match fam with
@@ -2170,7 +2241,7 @@ let private logPdfParts (tok: string) (fam: string) (ps: Expr list) (xExpr: Expr
                       (lgammaE (p 0)))
         | "poisson" ->
             // xlogy(k, lam) - lam - lgamma(k + 1), support k in {0, 1, 2, ...}
-            ([], subE (subE (xlogyE x (p 0)) (p 0))
+            ([], subE (subE (xlogyE w x (p 0)) (p 0))
                       (lgammaE (addE x (fLit 1.0))))
         | "beta" ->
             // (a-1) log(x) + (b-1) log(1-x) - (lgamma a + lgamma b - lgamma(a+b)), support 0 < x < 1
@@ -2180,10 +2251,10 @@ let private logPdfParts (tok: string) (fam: string) (ps: Expr list) (xExpr: Expr
                             (lgammaE (addE (p 0) (p 1)))))
         | "bernoulli" ->
             // xlogy(x, p) + xlogy(1-x, 1-p), support x in {0, 1}
-            ([], addE (xlogyE x (p 0))
-                      (xlogyE (subE (fLit 1.0) x) (subE (fLit 1.0) (p 0))))
+            ([], addE (xlogyE w x (p 0))
+                      (xlogyE w (subE (fLit 1.0) x) (subE (fLit 1.0) (p 0))))
         | _ -> ([], fLit 0.0)   // unreachable: checkDensityFamily gates
-    (pBinds @ [ (xName, asF64 xExpr) ] @ supportBinds @ extra, withSupport value)
+    (pBinds @ [ (xName, userW w xExpr) ] @ supportBinds @ extra, withSupport value)
 
 /// logpdf(family(params), x): the scalar log-density at x -- closed-form
 /// arithmetic over once-bound parameters, -inf off the family's support
@@ -2193,11 +2264,12 @@ let private elabLogPdf (active: string -> bool) (ctx: Ctx) (span: Span) (outName
     match args with
     | [famE; xExpr] ->
         familyArg "logpdf" active famE |> Result.bind (fun (fam, ps) ->
-        checkDensityFamily ctx "logpdf" fam ps |> Result.map (fun () ->
+        checkDensityFamily ctx "logpdf" fam ps |> Result.bind (fun () ->
+        agreeW "logpdf" (("the evaluation point", Blade.ElabShapes.scalarWidth ctx.Scalars xExpr) :: paramWidths ctx.Scalars fam ps) |> Result.map (fun w ->
             let bind n vl = { Value = DeclLet { Pattern = pvar n; Type = None; Value = vl; Mutability = BindLet }; Span = span }
-            let (binds, value) = logPdfParts outName fam ps xExpr
+            let (binds, value) = logPdfParts w outName fam ps xExpr
             (binds |> List.map (fun (n, e) -> bind n e))
-                @ [ { Value = DeclLet { binding with Value = value }; Span = span } ]))
+                @ [ { Value = DeclLet { binding with Value = value }; Span = span } ])))
     | _ ->
         Error "logpdf expects logpdf(family(params), x): a symbolic family argument and the evaluation point"
 
@@ -2210,21 +2282,22 @@ let private elabLogPdf (active: string -> bool) (ctx: Ctx) (span: Span) (outName
 /// the sum -inf; uniform's loop reads the data for that term alone).
 /// Leading variable axes are refused: a univariate family has no
 /// per-coordinate loglik.
-let private logLikParts (ctx: Ctx) (tok: string) (fam: string) (ps: Expr list) (aName: string)
+let private logLikParts (ctx: Ctx) (scal: string -> W option) (tok: string) (fam: string) (ps: Expr list) (aName: string)
     : Result<(string * Expr) list * Expr, string> =
         match Map.tryFind aName ctx.Arrays with
         | None ->
             Error $"loglik: '{aName}' must be a module-level let with an Array<Float64 like SampleIdx> annotation (or a computed method_for shape) -- the former reads the declared shape"
         | Some (_, idxs) when idxs.Length <> 1 ->
             Error $"loglik: '{aName}' carries {idxs.Length} declared axes -- a univariate family sums a rank-1 sample vector (Array<Float64 like SampleIdx>); slice or push forward (dist_map/dist_affine) first"
-        | Some (_, idxs) ->
+        | Some (elem, idxs) ->
             let fiber = idxs.Head
-            match resolveExtent ctx.Aliases ctx.Statics fiber with
-            | None -> Error $"loglik: '{aName}' sample axis extent must be statically known (Idx<n> directly or through aliases)"
-            | Some n ->
+            match resolveExtent ctx.Aliases ctx.Statics fiber, agreeW "loglik" (($"'{aName}'", Some (elemW ctx elem)) :: paramWidths scal fam ps) with
+            | _, Error e -> Error e
+            | None, _ -> Error $"loglik: '{aName}' sample axis extent must be statically known (Idx<n> directly or through aliases)"
+            | Some n, Ok w ->
                 let nF = float n
                 let pName i = $"__ppl_ll_{tok}_p{i}"
-                let pBinds = ps |> List.mapi (fun i e -> (pName i, asF64 e))
+                let pBinds = ps |> List.mapi (fun i e -> (pName i, userW w e))
                 let p i = v (pName i)
                 let accN i = $"__ppl_ll_{tok}_acc{i}"
                 let iN = $"__ppl_ll_{tok}_i"
@@ -2234,7 +2307,7 @@ let private logLikParts (ctx: Ctx) (tok: string) (fam: string) (ps: Expr list) (
                 // compiler-generated -- the user has no cast to write).
                 let srcN = $"__ppl_ll_{tok}_src"
                 let aRead = appE (v srcN) [v iN]
-                let sMut nm vl = StmtLet { Pattern = pvar nm; Type = None; Value = vl; Mutability = BindMut }
+                let sMut nm vl = StmtLet { Pattern = pvar nm; Type = (if w = Blade.ElabShapes.W32 then Some (tyW w) else None); Value = vl; Mutability = BindMut }
                 let accAdd i term = StmtExpr (syn (ExprAssign (v (accN i), addE (v (accN i)) term)))
                 let loop (accs: int) (body: Stmt list) (final: Expr) : Expr =
                     syn (ExprBlock (
@@ -2259,12 +2332,12 @@ let private logLikParts (ctx: Ctx) (tok: string) (fam: string) (ps: Expr list) (
                     | Some (ok, safe) ->
                         let pre =
                             [ sLet xN aRead ]
-                            @ (if fam = "uniform" then [] else [ sLet xsN (onSupportE ok (v xN) safe) ])
-                        loop (accs + 1) (pre @ body @ [ accAdd accs (supportTermE ok) ])
+                            @ (if fam = "uniform" then [] else [ sLet xsN (onSupportE w ok (v xN) safe) ])
+                        loop (accs + 1) (pre @ body @ [ accAdd accs (supportTermE w ok) ])
                              (addE final (v (accN accs)))
                 // xlogy over a SUM: s * log(y) with 0 * log 0 = 0 (see xlogyE).
                 let logTimes (y: Expr) (s: Expr) =
-                    mulE (logE (addE y (guardE (eqE s (fLit 0.0)) (fLit 1.0)))) s
+                    mulE (logE (addE y (guardE w (eqE s (fLit 0.0)) (fLit 1.0)))) s
                 let value =
                     match fam with
                     | "gaussian" ->
@@ -2327,7 +2400,7 @@ let private elabLogLik (active: string -> bool) (ctx: Ctx) (span: Span) (outName
     | [famE; { Kind = ExprKind.ExprVar aName }] ->
         familyArg "loglik" active famE |> Result.bind (fun (fam, ps) ->
         checkDensityFamily ctx "loglik" fam ps |> Result.bind (fun () ->
-        logLikParts ctx outName fam ps aName |> Result.map (fun (binds, value) ->
+        logLikParts ctx ctx.Scalars outName fam ps aName |> Result.map (fun (binds, value) ->
             let bind nm vl = { Value = DeclLet { Pattern = pvar nm; Type = None; Value = vl; Mutability = BindLet }; Span = span }
             (binds |> List.map (fun (nm, e) -> bind nm e))
                 @ [ { Value = DeclLet { binding with Value = value }; Span = span } ])))
@@ -2382,16 +2455,16 @@ let private likArg (active: string -> bool) (e: Expr) : Result<string * Expr lis
 
 /// The bayes data contract IS loglik's sample-axis contract: a named
 /// module-level rank-1 array with a statically known extent.
-let private bayesSampleVector (ctx: Ctx) (aName: string) : Result<int, string> =
+let private bayesSampleVector (ctx: Ctx) (aName: string) : Result<int * W, string> =
     match Map.tryFind aName ctx.Arrays with
     | None ->
         Error $"bayes: '{aName}' must be a module-level let with an Array<Float64 like SampleIdx> annotation (or a computed method_for shape) -- the former reads the declared shape"
     | Some (_, idxs) when idxs.Length <> 1 ->
         Error $"bayes: '{aName}' carries {idxs.Length} declared axes -- a conjugate update consumes a rank-1 sample vector (Array<Float64 like SampleIdx>); slice or push forward first"
-    | Some (_, idxs) ->
+    | Some (elem, idxs) ->
         match resolveExtent ctx.Aliases ctx.Statics idxs.Head with
         | None -> Error $"bayes: '{aName}' sample axis extent must be statically known (Idx<n> directly or through aliases)"
-        | Some n -> Ok n
+        | Some n -> Ok (n, elemW ctx elem)
 
 let private elabBayes (active: string -> bool) (ctx: Ctx) (span: Span) (dName: string) (args: Expr list)
     : Result<Located<Decl> list * DistInfo, string> =
@@ -2410,7 +2483,8 @@ let private elabBayes (active: string -> bool) (ctx: Ctx) (span: Span) (dName: s
          | Ok (SVInt x) -> Error $"bayes: the posterior order must be in 1..6 (got {x}) -- Bell-number kernel growth beyond that needs the shared-subexpression pass"
          | _ -> Error "bayes: the posterior order must be a compile-time integer (a literal, `let static`, or static-function call)")
         |> Result.bind (fun r ->
-        bayesSampleVector ctx aName |> Result.bind (fun n ->
+        bayesSampleVector ctx aName |> Result.bind (fun (n, wData) ->
+        agreeW "bayes" (($"'{aName}'", Some wData) :: paramWidths ctx.Scalars priorFam priorPs @ paramWidths ctx.Scalars likFam likPs) |> Result.bind (fun w ->
             let nF = float n
             let bind nm vl = { Value = DeclLet { Pattern = pvar nm; Type = None; Value = vl; Mutability = BindLet }; Span = span }
             let nm s = $"__ppl_by_{dName}_{s}"
@@ -2419,8 +2493,8 @@ let private elabBayes (active: string -> bool) (ctx: Ctx) (span: Span) (dName: s
             let prN i = nm $"pr{i}"
             let lkN i = nm $"lk{i}"
             let paramDecls =
-                (priorPs |> List.mapi (fun i e -> bind (prN i) (asF64 e)))
-                @ (likPs |> List.mapi (fun i e -> bind (lkN i) (asF64 e)))
+                (priorPs |> List.mapi (fun i e -> bind (prN i) (userW w e)))
+                @ (likPs |> List.mapi (fun i e -> bind (lkN i) (userW w e)))
             let pr i = v (prN i)
             let lk i = v (lkN i)
             // The one sufficient statistic every pair needs beyond the static
@@ -2428,7 +2502,7 @@ let private elabBayes (active: string -> bool) (ctx: Ctx) (span: Span) (dName: s
             // loglik's accumulation idiom, read through a `__` alias so the
             // synthesized-buffer gate applies.
             let srcN, sumN, iN, accN = nm "src", nm "sum", nm "i", nm "acc"
-            let sumVal = sumOverE n iN (appE (v srcN) [ addE (iLit 0) (v iN) ])
+            let sumVal = sumOverE w n iN (appE (v srcN) [ addE (iLit 0) (v iN) ])
             ignore accN
             let statDecls = [ bind srcN (v aName); bind sumN sumVal ]
             let S = v sumN
@@ -2449,14 +2523,14 @@ let private elabBayes (active: string -> bool) (ctx: Ctx) (span: Span) (dName: s
                 | _ ->
                     // gamma: shape_n = shape + sum k_i; rate_n = rate + n
                     ([], "gamma", [ addE (pr 0) S; addE (pr 1) (fLit nF) ])
-            elabFamilyDist ctx span postFam dName (postArgs @ [iLit r])
+            elabFamilyDist ctx span postFam dName (Some w) (postArgs @ [iLit r])
             |> Result.map (fun (famDecls, info) ->
                 // The posterior is a deterministic function of A: carry it as
                 // the source so combining two same-data posteriors demands
                 // the (unsatisfiable) independence license instead of
                 // silently adding dependent cumulants.
                 (paramDecls @ statDecls @ hyperDecls @ famDecls,
-                 { info with Sources = Set.singleton aName }))))))))
+                 { info with Sources = Set.singleton aName })))))))))
     | [_; _; _; _] ->
         Error "bayes: the third argument must be a named module-level array (the sample vector)"
     | _ ->
@@ -2478,7 +2552,7 @@ let private elabBayes (active: string -> bool) (ctx: Ctx) (span: Span) (dName: s
 /// differentiable anyway) fall back to wrapping the statements in a local
 /// block. Every OTHER former stays decl-RHS only (pass 3's misplaced check
 /// still walks these bodies and refuses what this pass did not rewrite).
-let private rewriteBodyFormers (active: string -> bool) (ctx: Ctx) (fnName: string) (body: Expr)
+let private rewriteBodyFormers (active: string -> bool) (ctx: Ctx) (scal: string -> W option) (fnName: string) (body: Expr)
     : Result<Expr, string> =
     let mutable err : string option = None
     let mutable site = 0
@@ -2526,9 +2600,10 @@ let private rewriteBodyFormers (active: string -> bool) (ctx: Ctx) (fnName: stri
             (match args with
              | [famE; xExpr] ->
                  (familyArg "logpdf" active famE |> Result.bind (fun (fam, ps) ->
-                  checkDensityFamily ctx "logpdf" fam ps |> Result.map (fun () ->
-                     let (binds, value) = logPdfParts tok fam (List.map wrapped ps) (wrapped xExpr)
-                     siteParts binds value)))
+                  checkDensityFamily ctx "logpdf" fam ps |> Result.bind (fun () ->
+                  agreeW "logpdf" (("the evaluation point", Blade.ElabShapes.scalarWidth scal xExpr) :: paramWidths scal fam ps) |> Result.map (fun w ->
+                     let (binds, value) = logPdfParts w tok fam (List.map wrapped ps) (wrapped xExpr)
+                     siteParts binds value))))
                  |> function Ok parts -> parts | Error m -> fail m e
              | _ -> fail "logpdf expects logpdf(family(params), x): a symbolic family argument and the evaluation point" e)
         | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar "loglik" }, args) when active "loglik" ->
@@ -2538,7 +2613,7 @@ let private rewriteBodyFormers (active: string -> bool) (ctx: Ctx) (fnName: stri
              | [famE; { Kind = ExprKind.ExprVar aName }] ->
                  (familyArg "loglik" active famE |> Result.bind (fun (fam, ps) ->
                   checkDensityFamily ctx "loglik" fam ps |> Result.bind (fun () ->
-                  logLikParts ctx tok fam (List.map wrapped ps) aName |> Result.map (fun (binds, value) ->
+                  logLikParts ctx scal tok fam (List.map wrapped ps) aName |> Result.map (fun (binds, value) ->
                      siteParts binds value))))
                  |> function Ok parts -> parts | Error m -> fail m e
              | [_; _] -> fail "loglik: the second argument must be a named module-level array (the sample vector)" e
@@ -2895,7 +2970,7 @@ let private ppndExprOf (p: Expr) : Expr =
 /// (family constructors, jet/Bayes results) towers both work.
 let private approxSetupDecls (former: string) (ctx: Ctx) (span: Span) (tag: string)
     (dists: Map<string, DistInfo>) (dn: string)
-    : Result<Located<Decl> list * int * Expr * Expr * (int -> Expr), string> =
+    : Result<Located<Decl> list * int * Expr * Expr * (int -> Expr) * W, string> =
     match Map.tryFind dn dists with
     | None -> Error $"{former} expects {former}(d, ...) with a previously declared dist binding d"
     | Some info ->
@@ -2905,7 +2980,7 @@ let private approxSetupDecls (former: string) (ctx: Ctx) (span: Span) (tag: stri
         elif info.Order > 6 then
             Error $"{former}: the Edgeworth/Cornish-Fisher series are generated up to order 6 and '{dn}' carries {info.Order} -- rebuild or project the tower at order <= 6"
         else
-            let bind nm vl = { Value = DeclLet { Pattern = pvar nm; Type = Some (TyNamed ("Float64", [])); Value = vl; Mutability = BindLet }; Span = span }
+            let bind nm vl = { Value = DeclLet { Pattern = pvar nm; Type = Some (tyW info.Width); Value = vl; Mutability = BindLet }; Span = span }
             let r = info.Order
             let muN = $"__ppl_ax_{tag}_mu"
             let sdN = $"__ppl_ax_{tag}_sd"
@@ -2915,13 +2990,13 @@ let private approxSetupDecls (former: string) (ctx: Ctx) (span: Span) (tag: stri
                   bind sdN (sqrtE (distKappaRead info [0; 0])) ]
                 @ [ for k in 3 .. r ->
                       bind (lamN k) (divE (distKappaRead info (List.replicate k 0)) (powN (v sdN) k)) ]
-            Ok (decls, r, v muN, v sdN, (fun k -> v (lamN k))))
+            Ok (decls, r, v muN, v sdN, (fun k -> v (lamN k)), info.Width))
 
 /// Emit the z-grouped Cornish-Fisher correction coefficients as decls and a
 /// Horner builder for U(z) over them. Caller guarantees r >= 3.
-let private cfCorrectionDecls (span: Span) (tag: string) (lam: int -> Expr) (r: int)
+let private cfCorrectionDecls (w: W) (span: Span) (tag: string) (lam: int -> Expr) (r: int)
     : Located<Decl> list * (Expr -> Expr) =
-    let bind nm vl = { Value = DeclLet { Pattern = pvar nm; Type = Some (TyNamed ("Float64", [])); Value = vl; Mutability = BindLet }; Span = span }
+    let bind nm vl = { Value = DeclLet { Pattern = pvar nm; Type = Some (tyW w); Value = vl; Mutability = BindLet }; Span = span }
     let grouped = axCornishFisherU r
     let maxDeg = grouped |> Map.toList |> List.map fst |> List.max
     let cName i = $"__ppl_cf_{tag}_c{i}"
@@ -2945,8 +3020,8 @@ let private elabDistPdfApprox (ctx: Ctx) (span: Span) (outName: string) (binding
     match args with
     | [{ Kind = ExprKind.ExprVar dn }; xExpr] ->
         approxSetupDecls "dist_pdf_approx" ctx span ("ea_" + outName) dists dn
-        |> Result.map (fun (setup, r, mu, sd, lam) ->
-            let bind nm vl = { Value = DeclLet { Pattern = pvar nm; Type = Some (TyNamed ("Float64", [])); Value = vl; Mutability = BindLet }; Span = span }
+        |> Result.map (fun (setup, r, mu, sd, lam, w) ->
+            let bind nm vl = { Value = DeclLet { Pattern = pvar nm; Type = Some (tyW w); Value = vl; Mutability = BindLet }; Span = span }
             let maxJ = 3 * (r - 2)
             let cs = axEdgeworthCoeffs r
             let xN = $"__ppl_ea_{outName}_x"
@@ -2970,7 +3045,7 @@ let private elabDistPdfApprox (ctx: Ctx) (span: Span) (outName: string) (binding
             let sqrt2pi = sqrt (2.0 * System.Math.PI)
             let value = divE (mulE (divE (expE (mulE (mulE (fLit -0.5) z) z)) (fLit sqrt2pi)) (v fN)) sd
             setup
-            @ [ bind xN (asF64 xExpr)
+            @ [ bind xN (userW w xExpr)
                 bind zN (divE (subE (v xN) mu) sd) ]
             @ heDecls
             @ [ bind fN factor
@@ -2986,13 +3061,13 @@ let private elabDistQuantileApprox (ctx: Ctx) (span: Span) (outName: string) (bi
     match args with
     | [{ Kind = ExprKind.ExprVar dn }; pExpr] ->
         approxSetupDecls "dist_quantile_approx" ctx span ("cf_" + outName) dists dn
-        |> Result.map (fun (setup, r, mu, sd, lam) ->
-            let bind nm vl = { Value = DeclLet { Pattern = pvar nm; Type = Some (TyNamed ("Float64", [])); Value = vl; Mutability = BindLet }; Span = span }
+        |> Result.map (fun (setup, r, mu, sd, lam, w) ->
+            let bind nm vl = { Value = DeclLet { Pattern = pvar nm; Type = Some (tyW w); Value = vl; Mutability = BindLet }; Span = span }
             let nm suffix = $"__ppl_cf_{outName}_{suffix}"
             let pN, qN, r0N, r1N, ceN, vtN, zN = nm "p", nm "q", nm "r0", nm "r1", nm "ce", nm "vt", nm "z"
             let z = v zN
             let ppndDecls =
-                [ bind pN (asF64 pExpr)
+                [ bind pN (userW w pExpr)
                   bind qN (subE (v pN) (fLit 0.5))
                   bind r0N (ifE (ltE (v qN) (fLit 0.0)) (v pN) (subE (fLit 1.0) (v pN)))
                   bind r1N (sqrtE (negE (logE (v r0N))))
@@ -3003,7 +3078,7 @@ let private elabDistQuantileApprox (ctx: Ctx) (span: Span) (outName: string) (bi
             let tailDecls, value =
                 if r = 2 then [], addE mu (mulE sd z)
                 else
-                    let (cDecls, horner) = cfCorrectionDecls span outName lam r
+                    let (cDecls, horner) = cfCorrectionDecls w span outName lam r
                     cDecls, addE mu (mulE sd (addE z (horner z)))
             setup @ ppndDecls @ tailDecls
             @ [ { Value = DeclLet { binding with Value = value }; Span = span } ])
@@ -3030,17 +3105,17 @@ let private elabDistSampleApprox (ctx: Ctx) (span: Span) (sName: string) (bindin
     | [{ Kind = ExprKind.ExprVar dn }; keyE; nExpr] ->
         staticSampleCount ctx "dist_sample_approx" nExpr |> Result.bind (fun m ->
         approxSetupDecls "dist_sample_approx" ctx span ("sa_" + sName) dists dn
-        |> Result.map (fun (setup, r, mu, sd, lam) ->
+        |> Result.map (fun (setup, r, mu, sd, lam, w) ->
             let bind nm vl = { Value = DeclLet { Pattern = pvar nm; Type = None; Value = vl; Mutability = BindLet }; Span = span }
             let uN = $"__ppl_sa_{sName}_u"
             let zN = $"__ppl_sa_{sName}_z"
             let cDecls, body =
                 if r = 2 then [], addE mu (mulE sd (v "__u"))
                 else
-                    let (cds, horner) = cfCorrectionDecls span ("sa_" + sName) lam r
+                    let (cds, horner) = cfCorrectionDecls w span ("sa_" + sName) lam r
                     cds, addE mu (mulE sd (addE (v "__u") (horner (v "__u"))))
             setup
-            @ [ bind uN (appE (v "__rand_uniform") [keyE; iLit m])
+            @ [ drawDecl span w m uN (appE (v "__rand_uniform") [keyE; iLit m])
                 bind zN (map1 (v uN) (ppndExprOf (v "__u"))) ]
             @ cDecls
             @ [ { Value = DeclLet { binding with Value = map1 (v zN) body }; Span = span } ]))
@@ -3067,9 +3142,14 @@ let private elabPplSample (active: string -> bool) (ctx: Ctx) (span: Span) (sNam
     | [famE; keyE; nExpr] ->
         familyArg "sample" active famE |> Result.bind (fun (fam, ps) ->
         checkSymbolicFamily ctx "sample" "sample position" fam ps |> Result.bind (fun () ->
-        staticSampleCount ctx "sample" nExpr |> Result.map (fun m ->
+        staticSampleCount ctx "sample" nExpr |> Result.bind (fun m ->
+        agreeW "sample" (paramWidths ctx.Scalars fam ps) |> Result.map (fun w ->
             let bind nm vl = { Value = DeclLet { Pattern = pvar nm; Type = None; Value = vl; Mutability = BindLet }; Span = span }
-            let direct fill = [ { Value = DeclLet { binding with Value = appE (v fill) (keyE :: ps @ [iLit m]) }; Span = span } ]
+            // D4: a Float32 family draws at Float32 -- the binding's annotation is the rand context (formalism 2.4; a cast
+            // would convert the Float64 draw, G469); Float64 as before. A binding the user annotated keeps its type.
+            let direct fill =
+                let ty = match binding.Type with Some t -> Some t | None -> (drawDecl span w m sName (fLit 0.0)).Value |> (function DeclLet b -> b.Type | _ -> None)
+                [ { Value = DeclLet { binding with Type = ty; Value = appE (v fill) (keyE :: ps @ [iLit m]) }; Span = span } ]
             match fam with
             | "exponential" -> direct "__rand_exponential"
             | "gamma"       -> direct "__rand_gamma"
@@ -3082,19 +3162,19 @@ let private elabPplSample (active: string -> bool) (ctx: Ctx) (span: Span) (sNam
                 let fN = $"__ppl_sm_{sName}_fill"
                 let affine = addE (v muN) (mulE (v sdN) (v "__u"))
                 let body = if fam = "gaussian" then affine else expE affine
-                [ bind muN (asF64 ps[0])
-                  bind sdN (sqrtE (asF64 ps[1]))
-                  bind fN (appE (v "__rand_normal") [keyE; iLit m])
+                [ bind muN (userW w ps[0])
+                  bind sdN (sqrtE (userW w ps[1]))
+                  drawDecl span w m fN (appE (v "__rand_normal") [keyE; iLit m])
                   { Value = DeclLet { binding with Value = map1 (v fN) body }; Span = span } ]
             | "uniform" ->
                 let aN = $"__ppl_sm_{sName}_a"
                 let wN = $"__ppl_sm_{sName}_w"
                 let fN = $"__ppl_sm_{sName}_fill"
-                [ bind aN (asF64 ps[0])
+                [ bind aN (userW w ps[0])
                   bind wN (subE ps[1] (v aN))
-                  bind fN (appE (v "__rand_uniform") [keyE; iLit m])
+                  drawDecl span w m fN (appE (v "__rand_uniform") [keyE; iLit m])
                   { Value = DeclLet { binding with Value = map1 (v fN) (addE (v aN) (mulE (v wN) (v "__u"))) }; Span = span } ]
-            | _ -> [])))   // unreachable: familyArg gates on familyNames
+            | _ -> []))))   // unreachable: familyArg gates on familyNames
     | _ ->
         Error "sample expects sample(family(params), key, n): a symbolic family argument, an Int64 stream key, and a static sample count"
 
@@ -3190,9 +3270,17 @@ let private elabPplSample (active: string -> bool) (ctx: Ctx) (span: Span) (sNam
 // ordinary dist elaboration.
 // =========================================================================
 
-let private tyFloat64 = TyNamed ("Float64", [])
 let private tyIntP = TyNamed ("Int32", [])
-let private tyFloatArr (n: int) = TyArray (tyFloat64, [TyIdx (iLit n)])
+let private tyFloatArr (w: W) (n: int) = TyArray (tyW w, [TyIdx (iLit n)])
+/// D4: a sampler's width is its log-posterior's latent: a Float32 parameter samples a Float32 chain (its proposals,
+/// accept draws and step at Float32); Float64 or unannotated, Float64 as before.
+let private samplerWidth (funcs: Map<string, FunctionDecl>) (lpE: Expr) : W =
+    match lpE.Kind with
+    | ExprKind.ExprVar f ->
+        match Map.tryFind f funcs with
+        | Some { Params = [ { Type = Some t } ] } when Blade.ElabShapes.isFloat32Elem Map.empty t -> Blade.ElabShapes.W32
+        | _ -> Blade.ElabShapes.W64
+    | _ -> Blade.ElabShapes.W64
 let private mkParamD (nm: string) (ty: TypeExpr) : ParamDecl =
     { Name = nm; Type = Some ty; Mutability = Immutable; Default = None; NameSpan = noSpan }
 let private mkFnDecl (span: Span) (name: string) (ps: ParamDecl list) (ret: TypeExpr) (body: Expr) : Located<Decl> =
@@ -3241,7 +3329,11 @@ let private elabMh (ctx: Ctx) (span: Span) (chainName: string) (binding: Binding
         samplerLogpost "mh" "mh(logpost, 0.0, 4096, 1.0, 7)" funcs lpE
         |> Result.bind (fun f ->
             samplerChainLen ctx "mh" "x0, scale, and the key" nE
-            |> Result.map (fun n ->
+            |> Result.bind (fun n ->
+            let sc = Blade.ElabShapes.scalarWidth ctx.Scalars
+            agreeW "mh" [ ("the log-posterior's latent", Some (samplerWidth funcs lpE)); ("x0", sc x0E); ("scale", sc scaleE) ]
+            |> Result.map (fun w ->
+                let bindW nm vl = { Value = DeclLet { Pattern = pvar nm; Type = (if w = Blade.ElabShapes.W32 then Some (tyW w) else None); Value = vl; Mutability = BindLet }; Span = span }
                 let bind nm vl = { Value = DeclLet { Pattern = pvar nm; Type = None; Value = vl; Mutability = BindLet }; Span = span }
                 let nm s = $"__ppl_mh_{chainName}_{s}"
                 let x0N, scN, keyN = nm "x0", nm "scale", nm "key"
@@ -3255,7 +3347,7 @@ let private elabMh (ctx: Ctx) (span: Span) (chainName: string) (binding: Binding
                 let recBinding =
                     { Mutability = BindLet
                       Pattern = pvar recN
-                      Type = Some (tyFloatArr n)
+                      Type = Some (tyFloatArr w n)
                       Value = syn (ExprRecArray {
                                     Name = recN
                                     SeedArm = Some ("__s", v x0N)
@@ -3263,14 +3355,14 @@ let private elabMh (ctx: Ctx) (span: Span) (chainName: string) (binding: Binding
                                     StepVar = tN
                                     SliceExpr = appE (v stepN) [appE (v "__p") [subE (v tN) (iLit 1)]; v tN]
                                     Guard = None }) }
-                [ bind x0N (asF64 x0E)
-                  bind scN scaleE
+                [ bind x0N (userW w x0E)
+                  bindW scN scaleE
                   bind keyN (asI64 keyE)
-                  bind epsN (appE (v "__rand_normal") [addE (v keyN) (iLit 1000003); iLit n])
-                  bind uN (appE (v "__rand_uniform") [addE (v keyN) (iLit 2000003); iLit n])
-                  mkFnDecl span stepN [mkParamD prevN tyFloat64; mkParamD tN tyIntP] tyFloat64 stepBody
+                  drawDecl span w n epsN (appE (v "__rand_normal") [addE (v keyN) (iLit 1000003); iLit n])
+                  drawDecl span w n uN (appE (v "__rand_uniform") [addE (v keyN) (iLit 2000003); iLit n])
+                  mkFnDecl span stepN [mkParamD prevN (tyW w); mkParamD tN tyIntP] (tyW w) stepBody
                   { Value = DeclLet { binding with Value = syn (ExprBlock ([ StmtLet recBinding ], Some (v recN))) }
-                    Span = span } ], n))
+                    Span = span } ], n)))
     | _ ->
         Error "mh expects mh(logpost, x0, n, scale, key): a top-level log-posterior function name, an initial state, a static chain length, the proposal standard deviation, and an Int64 stream key"
 
@@ -3298,6 +3390,9 @@ let private elabHmc (ctx: Ctx) (span: Span) (chainName: string) (binding: Bindin
         | None ->
             Error "hmc: the leapfrog gradient rides ad.grad, so the module needs `import ad as ad` -- add the import; the Grad pass expands the emitted ad.grad(logpost) sites after ppl elaboration"
         | Some ad ->
+            let sc = Blade.ElabShapes.scalarWidth ctx.Scalars
+            agreeW "hmc" [ ("the log-posterior's latent", Some (samplerWidth funcs lpE)); ("x0", sc x0E); ("eps", sc epsE) ]
+            |> Result.bind (fun w ->
             let bind nm vl = { Value = DeclLet { Pattern = pvar nm; Type = None; Value = vl; Mutability = BindLet }; Span = span }
             let nm s = $"__ppl_hmc_{chainName}_{s}"
             let x0N, epsN, eps2N, keyN = nm "x0", nm "eps", nm "eps2", nm "key"
@@ -3337,7 +3432,7 @@ let private elabHmc (ctx: Ctx) (span: Span) (chainName: string) (binding: Bindin
             let recBinding =
                 { Mutability = BindLet
                   Pattern = pvar recN
-                  Type = Some (tyFloatArr n)
+                  Type = Some (tyFloatArr w n)
                   Value = syn (ExprRecArray {
                                 Name = recN
                                 SeedArm = Some ("__s", v x0N)
@@ -3345,32 +3440,32 @@ let private elabHmc (ctx: Ctx) (span: Span) (chainName: string) (binding: Bindin
                                 StepVar = tN
                                 SliceExpr = appE (v stepN) [appE (v "__p") [subE (v tN) (iLit 1)]; v tN]
                                 Guard = None }) }
-            Ok ([ bind x0N (asF64 x0E)
-                  bind epsN (asF64 epsE)
+            Ok ([ bind x0N (userW w x0E)
+                  bind epsN (userW w epsE)
                   bind eps2N (divE (v epsN) (fLit 2.0))
                   bind keyN (asI64 keyE)
-                  bind pFillN (appE (v "__rand_normal") [addE (v keyN) (iLit 3000017); iLit n])
-                  bind uN (appE (v "__rand_uniform") [addE (v keyN) (iLit 4000037); iLit n])
-                  mkFnDecl span stepN [mkParamD prevN tyFloat64; mkParamD tN tyIntP] tyFloat64 stepBody
+                  drawDecl span w n pFillN (appE (v "__rand_normal") [addE (v keyN) (iLit 3000017); iLit n])
+                  drawDecl span w n uN (appE (v "__rand_uniform") [addE (v keyN) (iLit 4000037); iLit n])
+                  mkFnDecl span stepN [mkParamD prevN (tyW w); mkParamD tN tyIntP] (tyW w) stepBody
                   { Value = DeclLet { binding with Value = syn (ExprBlock ([ StmtLet recBinding ], Some (v recN))) }
-                    Span = span } ], n))))
+                    Span = span } ], n)))))
     | _ ->
         Error "hmc expects hmc(logpost, x0, n, eps, L, key): a top-level log-posterior function name, an initial state, a static chain length, the leapfrog step size, a static leapfrog step count, and an Int64 stream key"
 
 /// A chain argument: an mh/hmc chain elaborated earlier in this module (its
 /// length is in the registry) or a module-level rank-1 array with a static
 /// extent (declared annotation or computed method_for shape).
-let private chainSource (ctx: Ctx) (chains: Map<string, int>) (former: string) (e: Expr)
-    : Result<string * int, string> =
+let private chainSource (ctx: Ctx) (chains: Map<string, int * W>) (former: string) (e: Expr)
+    : Result<string * int * W, string> =
     match e.Kind with
     | ExprKind.ExprVar nmv ->
         (match Map.tryFind nmv chains with
-         | Some n -> Ok (nmv, n)
+         | Some (n, w) -> Ok (nmv, n, w)
          | None ->
              match Map.tryFind nmv ctx.Arrays with
-             | Some (_, [ix]) ->
+             | Some (elem, [ix]) ->
                  (match resolveExtent ctx.Aliases ctx.Statics ix with
-                  | Some n -> Ok (nmv, n)
+                  | Some n -> Ok (nmv, n, elemW ctx elem)
                   | None -> Error $"{former}: '{nmv}' must have a statically known extent (Idx<n> directly or through aliases)")
              | Some (_, idxs) ->
                  Error $"{former}: '{nmv}' carries {idxs.Length} declared axes -- chain diagnostics run on rank-1 chains"
@@ -3387,12 +3482,12 @@ let private staticNat (ctx: Ctx) (former: string) (what: string) (e: Expr) : Res
 /// chain_mean(c, burn) / chain_var(c, burn): post-burn moments as the
 /// elabLogLik module-block accumulation idiom, reads through a `__` alias.
 let private elabChainMoment (isVar: bool) (ctx: Ctx) (span: Span) (outName: string) (binding: Binding)
-    (chains: Map<string, int>) (args: Expr list)
+    (chains: Map<string, int * W>) (args: Expr list)
     : Result<Located<Decl> list, string> =
     let former = if isVar then "chain_var" else "chain_mean"
     match args with
     | [chainE; burnE] ->
-        chainSource ctx chains former chainE |> Result.bind (fun (src, len) ->
+        chainSource ctx chains former chainE |> Result.bind (fun (src, len, w) ->
         staticNat ctx former "the burn-in count" burnE |> Result.bind (fun burn ->
         if burn >= len then
             Error $"{former}: burn = {burn} discards the whole length-{len} chain -- burn must be < the chain length"
@@ -3407,11 +3502,11 @@ let private elabChainMoment (isVar: bool) (ctx: Ctx) (span: Span) (outName: stri
                 if isVar then
                     // population variance of the suffix: E[x^2] - mean^2, both sums in ONE traversal (a reduction join)
                     syn (ExprBlock (
-                            [ joinSums2 aN bN (rangeMapE nKept iN read) (rangeMapE nKept iN (mulE read read)) ],
+                            [ joinSums2 w aN bN (rangeMapE nKept iN read) (rangeMapE nKept iN (mulE read read)) ],
                             Some (subE (divE (v bN) (fLit m))
                                        (mulE (divE (v aN) (fLit m)) (divE (v aN) (fLit m))))))
                 else
-                    divE (sumOverE nKept iN read) (fLit m)
+                    divE (sumOverE w nKept iN read) (fLit m)
             Ok [ bind srcN (v src)
                  { Value = DeclLet { binding with Value = value }; Span = span } ]))
     | _ ->
@@ -3419,13 +3514,13 @@ let private elabChainMoment (isVar: bool) (ctx: Ctx) (span: Span) (outName: stri
 
 /// Shared prologue statements: mean and centered-sum-of-squares of a length-n
 /// source read through `srcE` -- `let mut mu; for; let m; let mut v; for`.
-let private meanVarStmts (tok: string) (srcRead: Expr -> Expr) (n: int) : Stmt list * string * string =
+let private meanVarStmts (w: W) (tok: string) (srcRead: Expr -> Expr) (n: int) : Stmt list * string * string =
     let muN, mN, vN, tN, dN = $"__mu_{tok}", $"__m_{tok}", $"__v_{tok}", $"__t_{tok}", $"__d_{tok}"
     let stmts =
-        [ sMutFloat muN (fLit 0.0)
+        [ sMutFloat w muN (fLit 0.0)
           forIn tN (iLit 0) (iLit n) [ assignStmt (v muN) (addE (v muN) (srcRead (v tN))) ]
           sLet mN (divE (v muN) (fLit (float n)))
-          sMutFloat vN (fLit 0.0)
+          sMutFloat w vN (fLit 0.0)
           forIn tN (iLit 0) (iLit n)
               [ sLet dN (subE (srcRead (v tN)) (v mN))
                 assignStmt (v vN) (addE (v vN) (mulE (v dN) (v dN))) ] ]
@@ -3436,11 +3531,11 @@ let private meanVarStmts (tok: string) (srcRead: Expr -> Expr) (n: int) : Stmt l
 /// STAYS A LOOP (P3-24): as a map over lags of runtime-length `(+)` folds its `blade check` front end measured
 /// ~140 ms slower (and ess's, sharing the mean / centered-sum prologue); a conversion may not cost compile time.
 let private elabAutocorr (ctx: Ctx) (span: Span) (outName: string) (binding: Binding)
-    (chains: Map<string, int>) (args: Expr list)
+    (chains: Map<string, int * W>) (args: Expr list)
     : Result<Located<Decl> list, string> =
     match args with
     | [chainE; maxlagE] ->
-        chainSource ctx chains "autocorr" chainE |> Result.bind (fun (src, len) ->
+        chainSource ctx chains "autocorr" chainE |> Result.bind (fun (src, len, w) ->
         staticNat ctx "autocorr" "maxlag" maxlagE |> Result.bind (fun maxlag ->
         if maxlag < 1 || maxlag >= len then
             Error $"autocorr: maxlag must be in 1..{len - 1} for a length-{len} chain (got {maxlag})"
@@ -3448,15 +3543,15 @@ let private elabAutocorr (ctx: Ctx) (span: Span) (outName: string) (binding: Bin
             let fnN = $"__ppl_ac_{outName}_fn"
             let srcP = "__src"
             let read (i: Expr) = appE (v srcP) [i]
-            let (pre, mN, vN) = meanVarStmts "0" read len
+            let (pre, mN, vN) = meanVarStmts w "0" read len
             let rN, kN, aN, tN = "__r", "__k", "__a", "__t2"
             let body =
                 syn (ExprBlock (
                         pre
-                        @ [ sMutStmt rN (computeE (syn (ExprReplicate (iLit (maxlag + 1), syn (ExprPure (asF64 (fLit 0.0)))))))
+                        @ [ sMutStmt rN (computeE (syn (ExprReplicate (iLit (maxlag + 1), syn (ExprPure (asW w (fLit 0.0)))))))
                             assignStmt (appE (v rN) [iLit 0]) (fLit 1.0)
                             forIn kN (iLit 1) (iLit (maxlag + 1))
-                                [ sMutFloat aN (fLit 0.0)
+                                [ sMutFloat w aN (fLit 0.0)
                                   forIn tN (iLit 0) (subE (iLit len) (v kN))
                                       [ assignStmt (v aN)
                                             (addE (v aN)
@@ -3464,7 +3559,7 @@ let private elabAutocorr (ctx: Ctx) (span: Span) (outName: string) (binding: Bin
                                                         (subE (read (addE (v tN) (v kN))) (v mN)))) ]
                                   assignStmt (appE (v rN) [v kN]) (divE (v aN) (v vN)) ] ],
                         Some (v rN)))
-            Ok [ mkFnDecl span fnN [mkParamD srcP (tyFloatArr len)] (tyFloatArr (maxlag + 1)) body
+            Ok [ mkFnDecl span fnN [mkParamD srcP (tyFloatArr w len)] (tyFloatArr w (maxlag + 1)) body
                  { Value = DeclLet { binding with Value = appE (v fnN) [v src] }; Span = span } ]))
     | _ ->
         Error "autocorr expects autocorr(chain, maxlag): a chain binding and a static maximum lag"
@@ -3472,21 +3567,21 @@ let private elabAutocorr (ctx: Ctx) (span: Span) (outName: string) (binding: Bin
 /// ess(c): Geyer initial-positive-sequence truncation -- see the section
 /// comment for the exact rule.
 let private elabEss (ctx: Ctx) (span: Span) (outName: string) (binding: Binding)
-    (chains: Map<string, int>) (args: Expr list)
+    (chains: Map<string, int * W>) (args: Expr list)
     : Result<Located<Decl> list, string> =
     match args with
     | [chainE] ->
-        chainSource ctx chains "ess" chainE |> Result.bind (fun (src, len) ->
+        chainSource ctx chains "ess" chainE |> Result.bind (fun (src, len, w) ->
         if len < 4 then Error $"ess: a length-{len} chain is too short -- ess needs at least 4 elements"
         else
             let pairs = min ((len - 2) / 2) 128
             let fnN = $"__ppl_ess_{outName}_fn"
             let srcP = "__src"
             let read (i: Expr) = appE (v srcP) [i]
-            let (pre, mN, vN) = meanVarStmts "0" read len
+            let (pre, mN, vN) = meanVarStmts w "0" read len
             let tauN, stopN, kN, aN, bN, tN, gN = "__tau", "__stop", "__k", "__a", "__b", "__t2", "__g"
             let lagSum (accN: string) (lag: Expr) =
-                [ sMutFloat accN (fLit 0.0)
+                [ sMutFloat w accN (fLit 0.0)
                   forIn tN (iLit 0) (subE (iLit len) lag)
                       [ assignStmt (v accN)
                             (addE (v accN)
@@ -3497,8 +3592,8 @@ let private elabEss (ctx: Ctx) (span: Span) (outName: string) (binding: Binding)
             let body =
                 syn (ExprBlock (
                         pre
-                        @ [ sMutFloat tauN (fLit -1.0)
-                            sMutFloat stopN (fLit 0.0)
+                        @ [ sMutFloat w tauN (fLit -1.0)
+                            sMutFloat w stopN (fLit 0.0)
                             forIn kN (iLit 0) (iLit pairs)
                                 (lagSum aN evenLag
                                  @ lagSum bN oddLag
@@ -3506,7 +3601,7 @@ let private elabEss (ctx: Ctx) (span: Span) (outName: string) (binding: Binding)
                                      assignStmt (v stopN) (ifE (leE (v gN) (fLit 0.0)) (fLit 1.0) (v stopN))
                                      assignStmt (v tauN) (addE (v tauN) (ifE (gtE (v stopN) (fLit 0.5)) (fLit 0.0) (mulE (fLit 2.0) (v gN)))) ]) ],
                         Some (divE (fLit (float len)) (v tauN))))
-            Ok [ mkFnDecl span fnN [mkParamD srcP (tyFloatArr len)] tyFloat64 body
+            Ok [ mkFnDecl span fnN [mkParamD srcP (tyFloatArr w len)] (tyW w) body
                  { Value = DeclLet { binding with Value = appE (v fnN) [v src] }; Span = span } ])
     | _ ->
         Error "ess expects ess(chain): one chain binding"
@@ -3514,12 +3609,13 @@ let private elabEss (ctx: Ctx) (span: Span) (outName: string) (binding: Binding)
 /// rhat(c1, c2): split-Rhat over two equal-length chains -- see the section
 /// comment for the exact formula.
 let private elabRhat (ctx: Ctx) (span: Span) (outName: string) (binding: Binding)
-    (chains: Map<string, int>) (args: Expr list)
+    (chains: Map<string, int * W>) (args: Expr list)
     : Result<Located<Decl> list, string> =
     match args with
     | [c1E; c2E] ->
-        chainSource ctx chains "rhat" c1E |> Result.bind (fun (s1, n1) ->
-        chainSource ctx chains "rhat" c2E |> Result.bind (fun (s2, n2) ->
+        chainSource ctx chains "rhat" c1E |> Result.bind (fun (s1, n1, w1) ->
+        chainSource ctx chains "rhat" c2E |> Result.bind (fun (s2, n2, w2) ->
+        agreeW "rhat" [ ($"'{s1}'", Some w1); ($"'{s2}'", Some w2) ] |> Result.bind (fun w ->
         if n1 <> n2 then Error $"rhat: the two chains must have the same static length (got {n1} and {n2})"
         elif n1 < 4 || n1 % 2 <> 0 then Error $"rhat: the chain length must be even and >= 4 (got {n1}) -- each chain splits into two halves"
         else
@@ -3541,9 +3637,9 @@ let private elabRhat (ctx: Ctx) (span: Span) (outName: string) (binding: Binding
                     let read = appE (v srcP) [ addE (iLit lo) (v tN) ]
                     let d = subE read (v (mN j))
                     ignore dN
-                    [ sLet (muN j) (sumOverE m tN read)
+                    [ sLet (muN j) (sumOverE w m tN read)
                       sLet (mN j) (divE (v (muN j)) (fLit mF))
-                      sLet (vvN j) (sumOverE m tN (mulE d d))
+                      sLet (vvN j) (sumOverE w m tN (mulE d d))
                       sLet (sN j) (divE (v (vvN j)) (fLit (mF - 1.0))) ])
                 |> List.concat
             let wN, mbN, bigBN, vpN = "__W", "__mb", "__B", "__vp"
@@ -3557,8 +3653,8 @@ let private elabRhat (ctx: Ctx) (span: Span) (outName: string) (binding: Binding
                                    (fLit 3.0))
                   sLet vpN (divE (addE (mulE (fLit (mF - 1.0)) (v wN)) (v bigBN)) (fLit mF)) ]
             let body = syn (ExprBlock (segStmts @ finish, Some (sqrtE (divE (v vpN) (v wN)))))
-            Ok [ mkFnDecl span fnN [mkParamD aP (tyFloatArr len); mkParamD bP (tyFloatArr len)] tyFloat64 body
-                 { Value = DeclLet { binding with Value = appE (v fnN) [v s1; v s2] }; Span = span } ]))
+            Ok [ mkFnDecl span fnN [mkParamD aP (tyFloatArr w len); mkParamD bP (tyFloatArr w len)] (tyW w) body
+                 { Value = DeclLet { binding with Value = appE (v fnN) [v s1; v s2] }; Span = span } ])))
     | _ ->
         Error "rhat expects rhat(c1, c2): two chain bindings of the same static length"
 
@@ -4361,10 +4457,48 @@ let private expandModuleCore (modules: ModuleDecl list) (decls: Located<Decl> li
         | None ->
         let aliases = collectAliases rest
         // The formers' source arrays: every module-level value the shared oracle (Blade.ElabShapes) shapes as an array
-        // -- an annotation, a computed range map (read as Float64, the formers' assumption), the result of an elaborated
+        // -- an annotation, a computed range map (at its kernel's width, Float64 when unread: D4), the result of an elaborated
         // call (`let (U, S, V) = m.svd(A)`, a math call answered by math's registered shapes although math elaborates
         // after this pass), an alias or destructured component of one. A literal's DEFAULT width is not a former source:
         // an un-annotated literal stays refused, as before. Struct-field aliases override.
+        // D4: the module's scalar widths for the scalar oracle -- an annotated `let` (scalar or array), an un-annotated
+        // float-literal `let` (a Float32 VARIABLE by the literal default, formalism 2.4), a `let` whose value the oracle
+        // reads, a function's declared return. A later binding of a name replaces an earlier one.
+        let scalarTable = System.Collections.Generic.Dictionary<string, W option>()
+        let tableLook (n: string) = match scalarTable.TryGetValue n with | true, w -> w | _ -> None
+        do
+            let ofType (t: TypeExpr) =
+                let elem = match t with TyArray (e, _) -> e | _ -> t
+                if Blade.ElabShapes.isFloat32Elem aliases elem then Some Blade.ElabShapes.W32
+                elif Blade.ElabShapes.isFloat64Elem aliases elem then Some Blade.ElabShapes.W64
+                else None
+            for d in rest do
+                match d.Value with
+                | DeclLet b | DeclStatic b ->
+                    match b.Pattern.Kind, b.Type with
+                    | PatternKind.PatVar n, Some t -> scalarTable[n] <- ofType t
+                    | PatternKind.PatVar n, None ->
+                        scalarTable[n] <-
+                            if Blade.ElabShapes.isFloatLiteralScalar b.Value then Some Blade.ElabShapes.W32
+                            elif Blade.ElabShapes.isWideFloatLiteralScalar b.Value then Some Blade.ElabShapes.W64
+                            else Blade.ElabShapes.scalarWidth tableLook b.Value
+                    | _ -> ()
+                | DeclFunction fd -> scalarTable[fd.Name] <- fd.ReturnType |> Option.bind ofType
+                | _ -> ()
+        // D4: a computed map's element width, read off its kernel's body (its parameters read nothing); Float64 when the
+        // body reads nothing, the formers' assumption before.
+        let computedWidth (value: Expr) : W =
+            let rec kernel (e: Expr) =
+                match e.Kind with
+                | ExprKind.ExprCompute inner -> kernel inner
+                | ExprKind.ExprBinOp (_, OpApply, _, { Kind = ExprKind.ExprLambda (ps, _, body) }) -> Some (ps, body)
+                | _ -> None
+            match kernel value with
+            | Some (ps, body) ->
+                let shadow = ps |> List.map _.Name |> Set.ofList
+                Blade.ElabShapes.scalarWidth (fun n -> if Set.contains n shadow then None else tableLook n) body
+                |> Option.defaultValue Blade.ElabShapes.W64
+            | None -> Blade.ElabShapes.W64
         let sharedArrays =
             let env = Blade.ElabShapes.moduleEnv modules rest statics (fun _ -> None)
             rest |> List.fold (fun acc d ->
@@ -4375,7 +4509,7 @@ let private expandModuleCore (modules: ModuleDecl list) (decls: Located<Decl> li
                         | Some (Ok (Blade.ElabShapes.VArray s)) ->
                             match s.Elem with
                             | Blade.ElabShapes.ElemDeclared t -> Map.add name (t, s.Idxs) a
-                            | Blade.ElabShapes.ElemComputed _ -> Map.add name (tyFloat64, s.Idxs) a
+                            | Blade.ElabShapes.ElemComputed _ -> Map.add name (tyW (computedWidth b.Value), s.Idxs) a
                             | _ -> a
                         | _ -> a) acc
                 | _ -> acc) Map.empty
@@ -4393,13 +4527,13 @@ let private expandModuleCore (modules: ModuleDecl list) (decls: Located<Decl> li
                 | DeclLet { Pattern = { Kind = PatternKind.PatVar cn }; Value = { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, cargs) } }
                     when (f = "mh" || f = "hmc") && active f ->
                     (match cargs with
-                     | [_; _; nE; _; _] when f = "mh" ->
+                     | [lpE; _; nE; _; _] when f = "mh" ->
                          (match evalExpr statics maxSteps nE with
-                          | Ok (SVInt x) when x >= 2L -> Some (cn, int x)
+                          | Ok (SVInt x) when x >= 2L -> Some (cn, (int x, samplerWidth funcDecls lpE))
                           | _ -> None)
-                     | [_; _; nE; _; _; _] when f = "hmc" ->
+                     | [lpE; _; nE; _; _; _] when f = "hmc" ->
                          (match evalExpr statics maxSteps nE with
-                          | Ok (SVInt x) when x >= 2L -> Some (cn, int x)
+                          | Ok (SVInt x) when x >= 2L -> Some (cn, (int x, samplerWidth funcDecls lpE))
                           | _ -> None)
                      | _ -> None)
                 | _ -> None)
@@ -4411,7 +4545,7 @@ let private expandModuleCore (modules: ModuleDecl list) (decls: Located<Decl> li
                     when active "dist" ->
                     chainLenScan
                     |> Map.tryFind cn
-                    |> Option.map (fun n -> ($"__ppl_dist_{dName}_chain", (tyFloat64, [TyIdx (iLit 1); TyIdx (iLit n)])))
+                    |> Option.map (fun (n, w) -> ($"__ppl_dist_{dName}_chain", (tyW w, [TyIdx (iLit 1); TyIdx (iLit n)])))
                 | _ -> None)
         let arrays =
             sharedArrays
@@ -4451,7 +4585,12 @@ let private expandModuleCore (modules: ModuleDecl list) (decls: Located<Decl> li
                 && (match Map.tryFind a arrays with Some (elem, _) -> isRealElem elem | None -> false))
             |> Seq.map fst
             |> Set.ofSeq
-        let ctx = { Arrays = arrays; Aliases = aliases; Statics = statics; Indep = indep
+        // D4: the scalar oracle's module lookup -- the declared table first, then a source array's element.
+        let scalars (n: string) : W option =
+            match scalarTable.TryGetValue n with
+            | true, w -> w
+            | _ -> Map.tryFind n arrays |> Option.map (fun (elem, _) -> elemW' aliases elem)
+        let ctx = { Arrays = arrays; Aliases = aliases; Statics = statics; Indep = indep; Scalars = scalars
                     Pools = ref Map.empty; CentralPools = ref Map.empty; PoolMax = poolMax; FlatDims = ref Map.empty
                     GramArrays = gramArrays; Grams = ref Map.empty; CentralGrams = ref Map.empty }
         // Pass 1.5: expression-position logpdf/loglik inside top-level
@@ -4466,7 +4605,12 @@ let private expandModuleCore (modules: ModuleDecl list) (decls: Located<Decl> li
                     match d.Value with
                     | DeclFunction fd ->
                         Blade.Ast.setSynthSpan (d.Span)
-                        rewriteBodyFormers active ctx fd.Name fd.Body
+                        // D4: a model body's scalars are its parameters (their annotations) before the module's.
+                        let scal (n: string) =
+                            match fd.Params |> List.tryFind (fun p -> p.Name = n) with
+                            | Some p -> p.Type |> Option.bind (fun t -> Blade.ElabShapes.scalarWidth (fun _ -> None) (syn (ExprTyped (fLit 0.0, t))))
+                            | None -> ctx.Scalars n
+                        rewriteBodyFormers active ctx scal fd.Name fd.Body
                         |> Result.map (fun b -> ds @ [ { d with Value = DeclFunction { fd with Body = b } } ])
                     | _ -> Ok (ds @ [d]))) (Ok [])
         match rewrittenRes with
@@ -4474,7 +4618,7 @@ let private expandModuleCore (modules: ModuleDecl list) (decls: Located<Decl> li
         | Ok rest ->
         // ppl.mh chains elaborated in this module: chain name -> static
         // length, consumed by the chain diagnostics formers below.
-        let mutable chainLens : Map<string, int> = Map.empty
+        let mutable chainLens : Map<string, int * W> = Map.empty
         // Pass 2: rewrite decl-RHS former calls, threading the dist registry (dist bindings are compile-time objects: consumed
         // here, their cumulant components materialize as ordinary array decls).
         let expanded =
@@ -4482,6 +4626,20 @@ let private expandModuleCore (modules: ModuleDecl list) (decls: Located<Decl> li
                 acc |> Result.bind (fun (ds, dists, mstates) ->
                     // Stamp the user decl's span so every syn-built (former-generated) node attributes to this decl's line.
                     Blade.Ast.setSynthSpan (d.Span)
+                    // D4: a tower consumer's scalar arguments (coefficients, weights, evaluation points) are at the
+                    // width of the dist(s) it reads -- one the oracle reads at another width is BL3020, never converted.
+                    let towerScalars =
+                        match d.Value with
+                        | DeclLet { Value = { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, args) } }
+                            when Set.contains f towerScalarFormers && active f ->
+                            let isDist (e: Expr) = match e.Kind with ExprKind.ExprVar n -> Map.containsKey n dists | _ -> false
+                            let ws = args |> List.choose (fun e -> match e.Kind with ExprKind.ExprVar n when isDist e -> Some ($"'{n}'", Some dists[n].Width) | _ -> None)
+                            let others = args |> List.filter (isDist >> not) |> List.map (fun e -> ($"a {f} argument", Blade.ElabShapes.scalarWidth ctx.Scalars e))
+                            if ws.IsEmpty then Ok () else agreeW f (ws @ others) |> Result.map ignore
+                        | _ -> Ok ()
+                    match towerScalars with
+                    | Error e -> Error e
+                    | Ok () ->
                     match d.Value with
                     // moments(d, k) on a DIST binding: reconstruction (kappa->mu, Wick under closure), dispatched by registry
                     // membership, ahead of the data-array form.
@@ -4514,7 +4672,7 @@ let private expandModuleCore (modules: ModuleDecl list) (decls: Located<Decl> li
                         // shape, and elaborate dist over the wrapper.
                         (match args with
                          | [{ Kind = ExprKind.ExprVar cn }; rExpr] when Map.containsKey cn chainLens ->
-                             let n = chainLens[cn]
+                             let (n, cw) = chainLens[cn]
                              let wrapN = $"__ppl_dist_{dName}_chain"
                              let wrapVal =
                                  computeE (applyE
@@ -4523,7 +4681,7 @@ let private expandModuleCore (modules: ModuleDecl list) (decls: Located<Decl> li
                                                 { Name = "__j"; Type = None; Default = None; NameSpan = noSpan } ] None
                                               (appE (v cn) [v "__j"])))
                              let wrapDecl = { Value = DeclLet { Pattern = pvar wrapN; Type = None; Value = wrapVal; Mutability = BindLet }; Span = d.Span }
-                             let ctx2 = { ctx with Arrays = Map.add wrapN (tyFloat64, [TyIdx (iLit 1); TyIdx (iLit n)]) ctx.Arrays }
+                             let ctx2 = { ctx with Arrays = Map.add wrapN (tyW cw, [TyIdx (iLit 1); TyIdx (iLit n)]) ctx.Arrays }
                              elabDist ctx2 d.Span dName [mkExpr d.Span (ExprVar wrapN); rExpr]
                              |> Result.map (fun (nds, info) -> (ds @ [wrapDecl] @ nds @ [distPackDecl d.Span dName info], Map.add dName info dists, mstates))
                          | _ ->
@@ -4576,7 +4734,7 @@ let private expandModuleCore (modules: ModuleDecl list) (decls: Located<Decl> li
                     // (value erased, components live; cumulant() projects at
                     // elaboration through the __ppl_cumulant arm below).
                     | DeclLet { Pattern = { Kind = PatternKind.PatVar dName }; Value = { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar fam }, args) } } when Set.contains fam familyNames && active fam ->
-                        elabFamilyDist ctx d.Span fam dName args |> Result.map (fun (nds, info) -> (ds @ nds, Map.add dName info dists, mstates))
+                        elabFamilyDist ctx d.Span fam dName None args |> Result.map (fun (nds, info) -> (ds @ nds, Map.add dName info dists, mstates))
                     // Log-densities (plan P1): scalar logpdf; loglik as the AD-able accumulation loop.
                     | DeclLet ({ Pattern = { Kind = PatternKind.PatVar outName }; Value = { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar "logpdf" }, args) } } as b) when active "logpdf" ->
                         elabLogPdf active ctx d.Span outName b args |> Result.map (fun nds -> (ds @ nds, dists, mstates))
@@ -4606,11 +4764,11 @@ let private expandModuleCore (modules: ModuleDecl list) (decls: Located<Decl> li
                     // section comment at elabMh for shapes and conventions).
                     | DeclLet ({ Pattern = { Kind = PatternKind.PatVar chainName }; Value = { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar "mh" }, args) } } as b) when active "mh" ->
                         elabMh ctx d.Span chainName b funcDecls args |> Result.map (fun (nds, n) ->
-                            chainLens <- Map.add chainName n chainLens
+                            chainLens <- Map.add chainName (n, samplerWidth funcDecls (List.head args)) chainLens
                             (ds @ nds, dists, mstates))
                     | DeclLet ({ Pattern = { Kind = PatternKind.PatVar chainName }; Value = { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar "hmc" }, args) } } as b) when active "hmc" ->
                         elabHmc ctx d.Span chainName b funcDecls adAlias args |> Result.map (fun (nds, n) ->
-                            chainLens <- Map.add chainName n chainLens
+                            chainLens <- Map.add chainName (n, samplerWidth funcDecls (List.head args)) chainLens
                             (ds @ nds, dists, mstates))
                     | DeclLet ({ Pattern = { Kind = PatternKind.PatVar outName }; Value = { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar "chain_mean" }, args) } } as b) when active "chain_mean" ->
                         elabChainMoment false ctx d.Span outName b chainLens args |> Result.map (fun nds -> (ds @ nds, dists, mstates))
@@ -4711,4 +4869,6 @@ let expand (program: Program) : Result<Program, Blade.Diagnostics.Diagnostic lis
     Blade.Ast.setSynthSpan (Blade.Ast.noSpan)
     expandStr program
     |> Result.mapError (fun msg ->
-        [ Blade.Diagnostics.mkError "BL5100" (Blade.Diagnostics.Codes.phaseOfCode "BL5100") (Blade.Ast.synthSpan ()) msg ])
+        // A coded refusal (D4: BL3020 for two widths in one former) keeps its code.
+        let (code, msg) = defaultArg (Blade.ElabShapes.decodeRefusal msg) ("BL5100", msg)
+        [ Blade.Diagnostics.mkError code (Blade.Diagnostics.Codes.phaseOfCode code) (Blade.Ast.synthSpan ()) msg ])

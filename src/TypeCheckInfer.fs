@@ -205,6 +205,16 @@ type internal IntrinsicForm = TypeEnv -> Expr -> string -> Expr list -> TypeResu
 /// the raise can no longer move the report, see TypeEnv.locateError) and
 /// back-fills the source span onto the typed node so TypedExpr.Span is live
 /// (full-span AST).
+/// The width an expected type gives a rand draw: its array element, when that is Float32 or Float64 (a unit seen
+/// through). None for any other position, which leaves the draw at its default.
+let internal randContextElem (env: TypeEnv) (expected: IRType) : ElemType option =
+    match env.Shared.Subst.Resolve expected with
+    | ArrayElem a ->
+        (match IR.stripUnits (env.Shared.Subst.Resolve a.ElemType) with
+         | IRTScalar ((ETFloat32 | ETFloat64) as et) -> Some et
+         | _ -> None)
+    | _ -> None
+
 let rec inferExpr (env: TypeEnv) (expr: Expr) : TypeResult<TypedExpr> =
     // TAILCALLS-OFF: grows with the depth of nested expressions; guarded by StackGuard.
     StackGuard.check "type checking" expr.Span
@@ -824,7 +834,7 @@ and intrinsicForms : (string list * IntrinsicForm) list =
       [ "__rand_sample_at" ], (fun env _ _ args ->
           match args with
           | { Kind = ExprKind.ExprLit (LitString kind) } :: keyE :: sE :: iE :: rest
-                  when (lookupVar "__rand_sample_at" env).IsNone && kind.EndsWith "_at" ->
+                  when (lookupVar "__rand_sample_at" env).IsNone && (fst (Blade.Rand.Elaborate.splitWidth kind)).EndsWith "_at" ->
               ValueSome (inferRandSampleAt inferEntries env kind rest keyE sE iE)
           | _ -> ValueNone)
 
@@ -1021,6 +1031,10 @@ and [<return: Struct>] (|IntrinsicFormCall|_|) (env: TypeEnv) (expr: Expr) (kind
                 result <- forms[i] env expr name args
                 i <- i + 1
             result
+        // A TYPE VARIABLE of the declaration in cast position (`T(n)`): the conversion to the instance's element.
+        elif (lookupVar name env).IsNone && env.InCallableBody && env.Shared.Subst.IsTypeVar name
+             && not (env.Shared.Subst.TypeVarsNamed name).IsEmpty then
+            ValueSome (inferTypeVarCast env expr.Span name args)
         else ValueNone
     | _ -> ValueNone
 
@@ -1354,7 +1368,17 @@ and inferGeneralApp (env: TypeEnv) (func: Expr) (args: Expr list) (expr: Expr) :
                             && (match List.tryItem i copies |> Option.map env.Shared.Subst.Resolve with
                                 | Some (FuncElem _) -> true | _ -> false)
                         if a.Kind.IsExprLambda || contextualPartial then Ok None
-                        else inferExpr env a |> Result.map Some)
+                        else
+                            // A rand draw passed to a parameter declared Float32 / Float64 takes that width (D4: the
+                            // context decides a draw's width, as a literal's).
+                            let argEnv =
+                                match a.Kind, List.tryItem i copies with
+                                | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar fn }, _), Some slot
+                                        when fn.StartsWith "__rand_" && not (fn.StartsWith "__rand_categorical")
+                                             && fn <> "__rand_sample_at" && fn <> "__rand_guard" && (lookupVar fn env).IsNone ->
+                                    { env with RandContextWidth = randContextElem env slot }
+                                | _ -> env
+                            inferExpr argEnv a |> Result.map Some)
                     |> sequenceResults
                 others |> Result.bind (fun others ->
                     // Only a CLOSED argument teaches its copy: unifying
@@ -2369,7 +2393,13 @@ and inferReductionJoin (env: TypeEnv) (legs: Expr list) (_site: Expr) : TypeResu
                 Error (ReductionFormErr $"reduction-join leg {i + 1} needs an explicit init (`reduce(x, op, init)`): only (+) and (*) carry implicit identities, and a joined fold cannot seed from its first element.")
             | _ ->
                 Error (ReductionFormErr $"reduction-join leg {i + 1} needs an explicit init (`reduce(x, op, init)`) for a lambda or named fold kernel -- a joined fold cannot seed from its first element."))
-    List.init legs.Length seedFor |> sequenceResults |> Result.map (fun seeds ->
+    List.init legs.Length seedFor |> sequenceResults
+    // Each leg's fold kernel claim gets its verdict (G444), as a plain fold's.
+    |> Result.bind (fun seeds ->
+        match tKernels |> List.tryPick (foldKernelClaimCheck env) with
+        | Some e -> Error e
+        | None -> Ok seeds)
+    |> Result.map (fun seeds ->
     match tLeaves with
     | [one] ->
         // 1 leg = the identity: the ordinary single-leaf fused terminal.
@@ -2469,9 +2499,17 @@ and inferReduceGeneral (env: TypeEnv) (array: Expr) (kernel: Expr) (init: Expr o
     // judged against it once the fold has fixed it.
     let tKernel = instantiateGenericValueUse env tKernelDecl
     let judgeKernelUse (r: TypeResult<TypedExpr>) : TypeResult<TypedExpr> =
+        let r =
+            match r with
+            | Ok _ when not (obj.ReferenceEquals (tKernelDecl, tKernel)) ->
+                (match genericValueObligationClash env tKernelDecl (env.Shared.Subst.Resolve tKernel.Type) with
+                 | Some e -> Error e
+                 | None -> r)
+            | _ -> r
+        // The fold kernel's own `comm` / `anticomm` claim (G444).
         match r with
-        | Ok _ when not (obj.ReferenceEquals (tKernelDecl, tKernel)) ->
-            (match genericValueObligationClash env tKernelDecl (env.Shared.Subst.Resolve tKernel.Type) with
+        | Ok _ ->
+            (match foldKernelClaimCheck env tKernel with
              | Some e -> Error e
              | None -> r)
         | _ -> r
@@ -3148,7 +3186,12 @@ and inferNumericCast (env: TypeEnv) (span: Span) (name: string) (target: ElemTyp
     let roundingGateErr () =
         Error (InvalidCast ($"{name}() would truncate a float: spell the rounding at the cast site -- "
                             + $"{name}(floor(x)) or {name}(ceil(x))."))
-    inferExpr env arg |> Result.bind (fun tArg ->
+    // A cast CONVERTS (the owner's ruling on D4's review, G469): it is no width context for a rand draw, so
+    // `Float32(r.uniform_at(...))` is the Float64 draw rounded to nearest, exactly as `let d = r.uniform_at(...);
+    // Float32(d)` -- naming a sub-expression never changes a value. Any context the cast itself sits in does not
+    // reach through it either.
+    let argEnv = if env.RandContextWidth.IsSome then { env with RandContextWidth = None } else env
+    inferExpr argEnv arg |> Result.bind (fun tArg ->
         // ROUND 6, THE CAST SEAM (rule 7): a literal-only operand -- or an
         // array-literal nest of them -- takes the CAST'S width: `Float64(0.1)`
         // is the double nearest 0.1, never the Float32 0.1 widened, and the
@@ -3356,9 +3399,73 @@ and inferNumericCast (env: TypeEnv) (span: Span) (name: string) (target: ElemTyp
             | _ ->
                 Error (InvalidCast $"{name}() expects a numeric operand; got {ppIRType resolved}.")))
 
+/// `T(x)` in a generic body: a TYPE VARIABLE in cast position converts a scalar to the instance's ELEMENT type (the
+/// owner's D4 ruling, 2026-12-15; formalism 2.4). `T` is the declaration's variable of that name: a scalar `T`, or
+/// the element of a caret `T^k` (`row: T^1`). The conversion is defined for floating-point instances only -- Float32,
+/// Float64, Complex64, Complex128 -- so the restriction is an obligation on the variable (GOFloatInstanceCast), judged
+/// at each call; an integer or float of another width converts as the written cast of that type would, into a complex
+/// as (value, 0). The result carries the operand's unit, as every cast does (a count converts to a plain number at a
+/// `Float64<meters>` instance). Lowered to a carrier monomorphization resolves (IR.typeVarCastCarrier).
+and inferTypeVarCast (env: TypeEnv) (span: Span) (name: string) (args: Expr list) : TypeResult<TypedExpr> =
+    match args with
+    | [ arg ] ->
+        // The instance element the cast converts to.
+        let elemVar () : Result<IRType, TypeError> =
+            let vars = env.Shared.Subst.TypeVarsNamed name
+            match vars |> List.tryFind (fun (_, k) -> k = 0), vars |> List.tryFind (fun (_, k) -> k >= 1) with
+            | Some (tv, _), _ -> Ok tv
+            | None, Some (tv, k) ->
+                // A caret variable is the whole array: give it its array shape (the demand an array intrinsic over the
+                // parameter makes, materializeArityVar), and convert to its element.
+                let probe = mkTypedSpan (TExprLit LitUnit) tv span
+                requireArrayArgMinRank env probe $"{name}(x)" k |> Result.bind (fun arr -> Ok arr.ElemType)
+            | None, None -> Error (UnboundVariable name)
+        // The operand first: extents(row) gives a caret parameter its array shape the way every array intrinsic does.
+        inferExpr env arg |> Result.bind (fun tArg ->
+        elemVar () |> Result.bind (fun elemTy ->
+            // A literal operand converts from its class's wide width (as a cross-class cast of a literal does).
+            let tArg =
+                match literalOnlyElem env.Shared.Subst tArg with
+                | Some le ->
+                    (match wideOfClass (litClassOf le) with
+                     | Some w -> retypeLiteralOnly env.Shared.Subst w tArg |> Option.defaultValue tArg
+                     | None -> tArg)
+                | None -> tArg
+            let resolved = env.Shared.Subst.Resolve tArg.Type
+            let units = IR.getUnits resolved
+            let source =
+                match IR.stripUnits resolved with
+                | IRTScalar et -> Some et
+                | IRTNat _ -> Some ETInt64
+                | IRTIdxTagged (inner, _) -> (match IR.stripUnits inner with IRTScalar et -> Some et | _ -> None)
+                | _ -> None
+            match source with
+            | Some (ETInt32 | ETInt64 | ETFloat32 | ETFloat64) ->
+                let target = IR.stripUnits (env.Shared.Subst.Resolve elemTy)
+                let result = match units with Some u -> IRTUnitAnnotated (target, u) | None -> target
+                match target with
+                | IRTInfer vid ->
+                    (match env.CurrentGenericObligations with
+                     | Some acc -> acc.Add(GOFloatInstanceCast (vid, name))
+                     | None -> ())
+                    Ok (mkTypedSpan (TExprUnaryOp (OpCast name, tArg)) result span)
+                // The element is already concrete here: the cast to it, refused off the floating-point types.
+                | IRTScalar ((ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) as et) ->
+                    inferNumericCast env span (castNameOf et) et arg
+                | t ->
+                    Error (InvalidCast ($"{name}(x) converts to the element type of {name}, which is defined for floating-point "
+                                        + $"types only (Float32, Float64, Complex64, Complex128); here it is {ppIRType t}."))
+            | Some (ETComplex64 | ETComplex128) ->
+                Error (InvalidCast ($"{name}(x) converts a real number; a complex value has no single conversion -- "
+                                    + "project a component first, real(z) or abs(z)."))
+            | _ ->
+                Error (InvalidCast ($"{name}(x) converts a scalar number to the instance's element type; got "
+                                    + $"{ppIRType resolved}. For an array, map the conversion over its cells."))))
+    | _ -> Error (InvalidCast $"{name}(x) takes exactly 1 argument (got {args.Length}): a type-variable cast converts one value.")
+
 /// ARITHMETIC ON A `let rec` STEP ORDINAL (SharedTables.RecStepVars) is a POSITION: typed
-/// as the plain integer it is for the operator itself (an index value
-/// refuses arithmetic, IndexTypeArithForbidden), and the arithmetic result
+/// as the plain integer it is for the operator itself (this predates the
+/// position rule of inferArithType, G289, and keeps its own tag choice), and the arithmetic result
 /// keeps the axis tag for the nominal rule -- `prefix(n - 1)`, `u((n + 1) %
 /// 5)` -- exactly as an unannotated `range<I>` kernel parameter's arithmetic
 /// does (formalism 3.10, "Positions and casts"). A comparison is a Bool.
@@ -5403,6 +5510,14 @@ and checkExprInner (env: TypeEnv) (expected: IRType) (expr: Expr) : TypeResult<T
         when (match narrowTarget t with Some ETFloat32 -> not (LiteralDefaults.floatLiteralFits ETFloat32 f fl.Span) | _ -> false) ->
         misfit ETFloat32 ("-" + LiteralDefaults.floatTextAt f fl.Span)
 
+    // A RAND DRAW in a position whose element is Float32 or Float64 (a binding's annotation, a return type): the
+    // context decides the draw's width, as it does a literal's (formalism 2.4, D4). Read by inferRandFamilyCall.
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar fn }, _), _
+            when env.RandContextWidth.IsNone && fn.StartsWith "__rand_" && not (fn.StartsWith "__rand_categorical")
+                 && fn <> "__rand_sample_at" && fn <> "__rand_guard" && (lookupVar fn env).IsNone
+                 && (randContextElem env resolved).IsSome ->
+        checkExprInner { env with RandContextWidth = randContextElem env resolved } expected expr
+
     // Numeric/scalar literals retype to the expected scalar (numbers stay numbers,
     // bools stay bools -- no implicit 0<->false). The literal carries its source-
     // level value but its IRType matches the annotation.
@@ -5738,6 +5853,29 @@ and checkExprDefault (env: TypeEnv) (expr: Expr) (expected: IRType) : TypeResult
                  Error (ExtentAscribeMismatch ("this value, against its declared type", d + 1, e, a))
              | None -> Ok tE)
         | Error e ->
+            // AN INDEX VALUE INTO AN INTEGER ANNOTATION (G289): an index value
+            // is an integer carrying its index type as a unit, and an
+            // annotation may drop it as it drops a unit (`let x: Float64 = d`
+            // over meters) -- `let p: Int64 = i + 1` / `-> Int64 = i` take the
+            // integer, as the unannotated kernel parameter always did. The
+            // result is a plain integer: a subscript of it is checked. Not an
+            // EnumIdx value (its integer is the KEY, `Int64(c)` spells it),
+            // and never the other way (an integer into `Nat<I>` is the cast's
+            // checked door).
+            // Only the index type drops: the units must still agree exactly
+            // (a meters position into `Int64<seconds>` stays refused).
+            let sameUnits =
+                IR.getUnits (env.Shared.Subst.Resolve expected) = IR.getUnits (env.Shared.Subst.Resolve tE.Type)
+            let intoInteger =
+                sameUnits &&
+                match IR.stripUnits (env.Shared.Subst.Resolve expected), IR.stripUnits (env.Shared.Subst.Resolve tE.Type) with
+                | IRTScalar ((ETInt32 | ETInt64) as want), (IRTIdxTagged (inner, (IRefNamed _ | IRefAnon _)) as got)
+                    when not (intEnumValueType env got) ->
+                    (match IR.stripUnits (env.Shared.Subst.Resolve inner) with
+                     | IRTScalar have -> have = want
+                     | _ -> false)
+                | _ -> false
+            if intoInteger then Ok { tE with Type = expected } else
             // Mechanism 2: a scalar in a concretely-shaped array position
             // broadcasts to a fill; otherwise the normal mismatch stands.
             match tryScalarFill env tE expected with
@@ -6804,6 +6942,12 @@ and recArrayWindowDecision (env: TypeEnv) (binding: Binding) (tail: Stmt list) (
             match recArrayMaxLag def with
             | Error why -> decline why
             | Ok k ->
+            // The rewritten tail is used only when the window is admitted.
+            let tail, final =
+                let shadowed =
+                    Set.unionMany ((tail |> List.map recStmtBinders) @ (final |> Option.map recBindersOf |> Option.toList))
+                let fo = recOrdinalFolder (evalStaticInt64Expr env) name shadowed
+                (tail |> List.map (Blade.Unfold.mapStmtPre fo), final |> Option.map (Blade.Unfold.mapExprPre fo))
             match recArrayTailReads name tail final with
             | Error why -> decline why
             | Ok snaps ->
@@ -6879,6 +7023,20 @@ and recArrayModuleDecision (env: TypeEnv) (importedElsewhere: string option) (bi
             // a function body an expression (its parameters must not rebind
             // x, and nothing else in it may name x); any other declaration
             // naming x is a use this scan cannot classify.
+            let later =
+                let shadowed =
+                    later |> List.map (fun d ->
+                        match d.Value with
+                        | DeclLet b -> recStmtBinders (StmtLet b)
+                        | DeclFunction f -> Set.union (f.Params |> List.map _.Name |> Set.ofList) (recBindersOf f.Body)
+                        | _ -> Set.empty)
+                    |> Set.unionMany
+                let fo = recOrdinalFolder (evalStaticInt64Expr env) name shadowed
+                later |> List.map (fun d ->
+                    match d.Value with
+                    | DeclLet b -> { d with Value = DeclLet { b with Value = Blade.Unfold.mapExprPre fo b.Value } }
+                    | DeclFunction f -> { d with Value = DeclFunction { f with Body = Blade.Unfold.mapExprPre fo f.Body } }
+                    | _ -> d)
             let tailOrErr =
                 later |> List.fold (fun acc d ->
                     match acc with
@@ -7411,7 +7569,7 @@ and matchWith env scrutinee cases (resultTy: IRType)
                 // Extend env with pattern bindings
                 let mutable caseEnv = env
                 for (name, varId, ty) in tPat.Bindings do
-                    caseEnv <- bindVarSimple name varId ty caseEnv
+                    caseEnv <- bindVarSimple name varId ty caseEnv |> hideStatic name
                 // A guard is a predicate: it must be Bool, not merely
                 // truthy (C truthiness was what the emitted C++ applied to
                 // whatever type arrived here, arrays included).

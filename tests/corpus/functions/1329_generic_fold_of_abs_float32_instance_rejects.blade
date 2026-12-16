@@ -1,0 +1,7 @@
+// TEST: the Float32 instance of a generic fold of abs(row) divided by a Float64 is refused (rejects)
+// The obligation the body records on abs's real counterpart is judged at the call through its source (D4): a
+// Float32 row makes it Float32, and Float32 / Float64 is an implicit conversion.
+function total(b: T^1) = reduce(abs(b), (+)) / Float64(2.0)
+let x: Array<Float32 like Idx<3>> = [1.0, 2.0, 3.0]
+let t = total(x)
+// ERROR: BL3019

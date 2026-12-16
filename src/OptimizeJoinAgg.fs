@@ -130,7 +130,7 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
             || (match c.Body with
                 | CallOfNamed (fid, _, _, _) -> (match Map.tryFind fid funcs with Some g -> g.IsRepro | None -> false)
                 | _ -> false)
-        not vetoed && (c.IsCommutative || not c.CommGroups.IsEmpty || (builtinOp c).IsSome)
+        not vetoed && (foldClauseLicensed c || (builtinOp c).IsSome)
     let enabled = joinAggEnabled ()
     let selection = printSelectionNames ()
     let llvmNote = "llvm lane: the rank-2 compound is refused there (C++ fallback), as for the hash join"

@@ -160,6 +160,16 @@ module BuildFailure =
 // untouched (IEEE-754 sqrt is correctly rounded either way), so this is
 // bit-exact and safe for the byte-identity differential gates.
 //
+// `-fno-trapping-math` is unconditional and is the other half of that
+// vectorization (G427): `-fno-math-errno` is enough for `sqrt` only. GCC's
+// vector floor / ceil / trunc / round, and turning an `if` around
+// floating-point arithmetic into a select, also need to know that no
+// operation's exception FLAG is observed, or the loop stays scalar. Nothing
+// in `src/cpp/` reads the flags or unmasks a trap; no VALUE changes (every
+// operation is still the IEEE one, in the written association), so the
+// byte-identity gates keep it. Measured 2026-12-14 (bench/mypi, medians of 5):
+// the two wavefront programs, whose loops divide and `floor`, 1.8x.
+//
 // `-fwrapv` is unconditional and is a SEMANTICS flag: Blade's Int32/Int64
 // arithmetic wraps (two's complement), in every lane. The interpreter wraps
 // because .NET integer arithmetic is unchecked (src/Interp/Numerics.fs
@@ -196,10 +206,10 @@ let private fpContractFlag () =
     $" -ffp-contract={Knobs.fpContractMode ()}"
 
 /// Host-compiler optimization flags shared by every g++ invocation.
-/// Currently `-O3 -march=native -ffp-contract=fast -fno-math-errno -fwrapv` by
-/// default (see the env vars above; the errno and wrapv flags are
-/// unconditional). Re-evaluated per call so harness env pins take effect.
-let optFlags () = "-O3" + marchFlag () + fpContractFlag () + " -fno-math-errno -fwrapv"
+/// Currently `-O3 -march=native -ffp-contract=fast -fno-math-errno
+/// -fno-trapping-math -fwrapv` by default (see the env vars above; the errno,
+/// trapping and wrapv flags are unconditional). Re-evaluated per call so harness env pins take effect.
+let optFlags () = "-O3" + marchFlag () + fpContractFlag () + " -fno-math-errno -fno-trapping-math -fwrapv"
 
 // ---------------------------------------------------------------------------
 // The BLADE_LLVM lane's gates (docs/plans/plan-llvm-backend.md section 5).

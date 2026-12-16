@@ -1,0 +1,13 @@
+// TEST: Read After Write Local Mut False Comm (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: with the two exchanged
+// The twin of symmetry/240 whose value is 2 * x + y: the evaluator follows
+// the writes and finds the two orders differ. Before decision 2 it stopped
+// at the write and the claim was trusted.
+let A: Array<Int32 like Idx<5>> = [0, 1, -1, 2, 3]
+let K = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> {
+    let mut s = x
+    s = s * 2
+    s + y
+} |> compute
+let k13 = K(1, 3)

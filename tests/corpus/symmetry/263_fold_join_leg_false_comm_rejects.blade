@@ -1,0 +1,9 @@
+// TEST: Fold Join Leg False Comm (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: with the two exchanged
+// A reduction join's leg is a fold, and its kernel's `comm` claim gets the
+// same verdict (ledger G444): the projection onto b is associative but not
+// commutative. Before, a join leg's claim was never checked.
+let A = Float64(0..20)
+let L = method_for(A)
+let t = object_for(<&!>) <@> (reduce(L <@> lambda(x) -> x, lambda(a, b) where comm(a, b) -> b, 0.0), reduce(L <@> lambda(x) -> x, (+)))

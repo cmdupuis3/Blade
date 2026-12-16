@@ -165,6 +165,11 @@ type TypedLowerEnv = {
     InRepro: bool
     /// The borrow's splice provenance (SpliceTable above), one per program.
     Splices: SpliceTable
+    /// Every typed function body of the program (and module-level `let` of a
+    /// lambda), by binder id: what the associativity proof of a fold kernel
+    /// (Deduce.proveFoldAssociative, `foldAssocOf`) inlines a call through.
+    /// Filled once by lowerTypedProgram; shared by every copy of the env.
+    FoldBodies: System.Collections.Generic.Dictionary<IRId, IRId list * TypedExpr>
 }
 
 let emptyTypedEnv () : TypedLowerEnv = {
@@ -196,6 +201,7 @@ let emptyTypedEnv () : TypedLowerEnv = {
     Splices =
         { Producers = System.Collections.Generic.Dictionary<Blade.Ast.Span, IRId>()
           Copies = System.Collections.Generic.Dictionary<IRId, ResizeArray<IRId list * IRId>>() }
+    FoldBodies = System.Collections.Generic.Dictionary<IRId, IRId list * TypedExpr>()
 }
 
 /// A binding (module, block or body `let`) whose value is a map: its producer
@@ -326,6 +332,21 @@ let subBindingValue (binding: TypedBinding) (isStruct: bool) (isFlat: bool) (i: 
             if rest.Length = 1 then rest.Head else IRTuple rest
         | _ -> IRTupleProj (baseVar, slot, isFlat)
 
+/// THE ASSOCIATIVITY OF A FOLD KERNEL (ledger G444), grafted on its IR
+/// callable: judged for a two-parameter callable that a `comm` clause (or a
+/// deduced commutativity) would license to reorder, unless its body is a
+/// builtin operator on the two parameters (CodeGenExprSupport's
+/// foldKernelBuiltinOp, associative by itself). Calls inline through the
+/// program's typed function bodies (`FoldBodies`).
+let foldAssocOf (env: TypedLowerEnv) (ps: TypedParam list) (body: TypedExpr) (commLicensed: bool) : FoldAssociativity =
+    match ps with
+    | [ p0; p1 ] when commLicensed ->
+        let inlineFn (fid: IRId) =
+            match env.FoldBodies.TryGetValue fid with
+            | true, v -> Some v
+            | _ -> None
+        Blade.Deduce.proveFoldAssociative inlineFn id p0 p1 body
+    | _ -> FoldAssocUnjudged
 /// Map a callable's parallelization-strategy list (from a function's
 /// where-clause or a lambda's `Parallel` list) into the five IRCallable
 /// parallelism fields: (Parallelism, IsOmpParallel, IsCudaKernel,
@@ -1189,12 +1210,14 @@ and private lowerTypedUnary env (texpr: TypedExpr) op (operand: TypedExpr) : IRE
     | OpArg -> IRUnaryOp (IRArg, e)
     | OpMath name -> IRUnaryOp (IRMath name, e)
     | OpCast name ->
-        // The name is a numericCastTargets key by construction (only
-        // TypeCheck's cast arm builds OpCast); resolve it to the target
+        // The name is a numericCastTargets key (TypeCheck's cast arm) or a
+        // type variable (inferTypeVarCast); a cast target is resolved to its
         // element type here, where Types.fs is in scope.
         match Blade.Types.castTargetOf name with
         | Some et -> IRUnaryOp (IRCast (et, SrcLoc.Of texpr.Span), e)
-        | None -> loweringIce texpr.Span $"OpCast head '{name}' is not a numeric cast target"
+        // A TYPE-VARIABLE cast (`T(n)` in a generic body, TypeCheck's inferTypeVarCast): its target is the
+        // instance's element, carried open until monomorphization resolves it (IR.typeVarCastCarrier).
+        | None -> typeVarCastCarrier e operand.Type texpr.Type (SrcLoc.Of texpr.Span)
 
 and private lowerTypedCall env (texpr: TypedExpr) (func: TypedExpr) (args: TypedExpr list) : IRExpr =
     let f = lowerTypedExpr env func
@@ -1536,7 +1559,8 @@ and lowerTypedLambdaAs env (boundTo: string option) (info: TypedLambdaInfo) : IR
                  SignParities = info.SignParities
                  SourceName = shownName
                  // a lambda in a `where repro` body inherits the demand (G74)
-                 IsRepro = env.InRepro }
+                 IsRepro = env.InRepro
+                 FoldAssoc = foldAssocOf env info.Params info.Body (info.IsCommutative || not (List.isEmpty info.CommGroups)) }
     // Emit IRVar(callable.Id, funcType): the callable lives in
     // LiftedCallables -> module.Functions, and the IRVar carries just the
     // function type for type-inference and consumer dispatch. Consumers use
@@ -2096,6 +2120,8 @@ let lowerTypedFuncDecl (env: TypedLowerEnv) (decl: TypedFunctionDecl) : IRFuncDe
                 // grafts AntisymGroups: this is the one construction site
                 // that still sees the clause.
                 IsRepro = declRepro
+                // A function used as a fold kernel: is it associative (G444)?
+                FoldAssoc = foldAssocOf env decl.Params decl.Body (not decl.CommGroups.IsEmpty)
                 // The effect summary, from the same typed declaration -- the
                 // shared legality fact fusion's splice reads (IRMono.pureBody).
                 Effects = decl.Effects
@@ -4233,7 +4259,7 @@ let rec private acKernelSig (rb: ArgConvBody) (k: IRExpr) : (string list * IRTyp
     | Some c -> Some (c.Params |> List.map _.Name, c.Params |> List.map _.Type, c.RetType, Some c.Body, acCalleeName (Some c) k)
     | None ->
         match k with
-        // a COMPOSED kernel ( <$> (L <@> g) is L <@> (g then f)):
+        // a COMPOSED kernel (f <$> (L <@> g) is L <@> (g then f)):
         // its parameters are the first stage's, its result the last's
         | IRCompose (first, second) ->
             (match acKernelSig rb first, acKernelSig rb second with
@@ -4486,7 +4512,7 @@ let private acJudgeKernelSlots (rb: ArgConvBody) (n: IRExpr) =
             | _ -> acTyOf e |> Option.bind acCellOf
         // (every leaf folds into its OWN scalar accumulator, a shared
         // kernel and seed included: CodeGenBinding's one accumulator per
-        // leaf, cc = kernel(acc, cell))
+        // leaf, acc = kernel(acc, cell))
         let pairs =
             let seeds =
                 match init with
@@ -9345,6 +9371,24 @@ let lowerTypedProgram (program: TypedProgram) (rawProgram: Program option) (buil
     let rawProgram = rawProgram |> Option.map Blade.ProviderDesugar.desugarOrIdentity
     Blade.StageZero.refuseZeroMovingStages program   // a stage over an uncomputed guard / choice that could move a zero (G335)
     let env = { emptyTypedEnv() with Builder = builder }
+    // A name the program assigns anywhere holds no body (the shared test,
+    // G448). Without the surface program nothing is known: no body at all.
+    let assigned : string -> bool =
+        match rawProgram with
+        | Some p ->
+            let names = p.Modules |> List.collect (fun m -> List.ofSeq (Blade.Unfold.assignedNamesOf m.Decls)) |> Set.ofList
+            fun n -> names.Contains n
+        | None -> fun _ -> true
+    for m in program.Modules do
+        for d in m.Decls do
+            match d with
+            | TDeclFunction fd when not (assigned fd.Name) ->
+                env.FoldBodies[fd.FuncId] <- (fd.Params |> List.map (_.VarId), fd.Body)
+            | TDeclLet b when not (assigned b.Name) ->
+                (match b.Value.Kind with
+                 | TExprLambda li -> env.FoldBodies[b.VarId] <- (li.Params |> List.map (_.VarId), li.Body)
+                 | _ -> ())
+            | _ -> ()
     let mutable currentExports = Map.empty<string, ModuleExport>
     let mutable irModules = []
     
@@ -9417,6 +9461,8 @@ let lowerTypedProgram (program: TypedProgram) (rawProgram: Program option) (buil
     // sound and how the result is split back; a single-module program is
     // unaffected, down to the ids the builder mints.
     let irModules = IRMono.monomorphizeHMFunctionsModules irModules env.Builder
+    // Each type-variable cast (`T(n)`) is now an ordinary cast to its instance's element.
+    let irModules = irModules |> List.map (IRMono.resolveTypeVarCastsModule >> IRMono.elideRealConjugatesModule)
 
     // SHAPE monomorphization: a function over a symbolic extent (`Idx<n>`)
     // gets a specialized copy per distinct call-site extent signature, with
@@ -9520,6 +9566,8 @@ let lowerTypedProgram (program: TypedProgram) (rawProgram: Program option) (buil
         // Generic zeros first: each specialization's `zero` becomes its own
         // literal (so a broadcast built below carries the right scalar type).
         let irModule = IRMono.resolveTypedZerosModule zeroStructFields irModule
+        // The literal body of an arity-polymorphic function's empty-pack arm is inlined at its calls (G455)...
+        let irModule = IRMono.inlineLiteralArityBasesModule irModule
         // Float literals beside a generic operand a clone made Float32 /
         // Complex64 adapt now, as the checker adapts them beside a concrete one.
         let irModule = IRMono.adaptFloatLiteralsModule irModule

@@ -516,6 +516,11 @@ module Codes =
             // stages that cannot change which cells are zero (a closed list);
             // a nest takes both. Spanned at the stage application.
             "BL4022", "stage would change a zero of an uncomputed guard or choice"
+            // BL4023: a `comm` / `anticomm` claim left UNEVALUATED -- deduction
+            // does not prove it and the counterexample evaluator stops at a
+            // construct it does not run (owner's decision 2 of deep review 2:
+            // refused, not trusted; TypeCheckIde.ClaimVerdicts.refuses).
+            "BL4023", "symmetry claim outside what the checker reads"
             // BL5xxx: elaborators
             "BL5000", "ml elaboration error"
             "BL5100", "ppl elaboration error"

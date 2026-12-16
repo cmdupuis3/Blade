@@ -1,0 +1,8 @@
+// TEST: a float-literal binding that does not fit Float32 makes a Float64 family
+// D4 (G468): `let mu = 1e100` is a Float64 variable (its literal does not fit Float32), so the tower is a Float64
+// one and keeps the value; read as Float32 it would have been an infinity.
+import ppl as p
+let mu = 1e100
+let d = p.gaussian(mu, 1.0, 2)
+let k = p.cumulant(d, 1)
+// EXPECT: k = [1e+100]

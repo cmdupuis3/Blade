@@ -374,6 +374,25 @@ let rec canonTypeKey (ty: IRType) : string =
     | IRTInfer id -> $"v{id}"
     | _ -> "T"
 
+/// The element a fold traverses, as far as the operand's own structure says (D4): its known type, or through an
+/// elementwise abs (the real counterpart), sign, conjugate or math intrinsic of an operand whose element is known.
+// WALKER: whitelist -- reads an operand's element through abs/neg/conj/math only; default None = "element unknown", safe
+// because the caller then learns nothing (the kernel keeps the type the checker gave it)
+let rec private foldOperandElem (a: IRExpr) : IRType option =
+    let realOf (t: IRType) =
+        match t with
+        | IRTScalar ETComplex64 -> IRTScalar ETFloat32
+        | IRTScalar ETComplex128 -> IRTScalar ETFloat64
+        | t -> t
+    match exprTypeIfKnown a with
+    | Some (ArrayElem t) -> Some t.ElemType
+    | Some (IRTScalar _ as t) -> Some t
+    | _ ->
+        match a with
+        | IRUnaryOp (IRMath "abs", x) -> foldOperandElem x |> Option.map realOf
+        | IRUnaryOp ((IRNeg | IRConj | IRMath _), x) -> foldOperandElem x
+        | IRVar (_, ArrayElem t) -> Some t.ElemType
+        | _ -> None
 /// FUNCTION VALUES of HM-polymorphic functions (docs/plans/plan-call-judgment.md
 /// section 9, F3/F7). Specialization is call-site driven, and a generic
 /// function named WITHOUT being applied -- passed to a higher-order parameter
@@ -468,7 +487,18 @@ let hmValueRefRewrite (hmFuncMap: Map<IRId, IRFuncDef>)
     // (TypeCheckInfer.inferReduceCore), so the reference's own type IS the use
     // type. Inside a still-generic body that type is open and the bindings
     // learned are not concrete; the fixpoint revisits the substituted spec body.
-    | IRReduce (arr, IRVar (kid, (FuncElem _ as kTy)), init) when hmFuncMap.ContainsKey kid ->
+    | IRReduce (arr, IRVar (kid, (FuncElem (kps, _) as kTy)), init) when hmFuncMap.ContainsKey kid ->
+        // A kernel type still open where the folded operand's element is concrete -- the real counterpart of a
+        // generic element (`reduce(abs(b), (+))` over `b: T^1`, Subst.RealPartVar), which no parameter of the
+        // enclosing spec names -- is the operand's element (D4).
+        let kTy =
+            match List.tryLast kps with
+            | Some kElem when not (collectInferIds kTy).IsEmpty ->
+                (match foldOperandElem arr with
+                 | Some el when (collectInferIds el).IsEmpty ->
+                     substTypeInIRType (unifyParamWithArg kElem el Map.empty) kTy
+                 | _ -> kTy)
+            | _ -> kTy
         (match onRef kid (learn (hmFuncMap[kid]) kTy) with
          | Some k' -> IRReduce (arr, k', init)
          | None -> e)
@@ -799,6 +829,37 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
     // The spec is KEYED and NAMED by the call site's bindings; it is
     // SUBSTITUTED with those plus what its inner generic calls teach.
     let bindings = learnFromInnerCalls func callables keyBindings
+    // A RESULT variable no parameter mentions and no call taught (the real counterpart of the element, `abs(x)` over
+    // `x: T`, called where its result was still open -- a kernel body): the body, typed at the parameters, names it.
+    let bindings =
+        let retOpen = substTypeInIRType bindings func.RetType
+        // An arity instance's result is decided by its own machinery (the arity-decided result, learnFromInnerCalls).
+        if (collectInferIds retOpen).IsEmpty || func.Name.Contains "_arity_" then bindings
+        else
+            let bodyTy = typeOf (substTypeInIRExpr bindings func.Body)
+            if (collectInferIds bodyTy).IsEmpty then unifyParamWithArg retOpen bodyTy bindings else bindings
+    // A FOLD KERNEL typed at a variable no parameter mentions (the real counterpart of a generic element:
+    // `reduce(abs(b), (+)) / x` over `b: T^1`, where the result does not name it either): the folded operand's
+    // element, concrete at this instance, names it (D4).
+    let bindings =
+        if func.Name.Contains "_arity_" then bindings
+        else
+            let mutable learned = bindings
+            let learn (e: IRExpr) =
+                match e with
+                | IRReduce (arr, IRVar (_, (FuncElem (kps, _) as kTy)), _)
+                | IRReduceCompute (arr, IRVar (_, (FuncElem (kps, _) as kTy)), _) ->
+                    let kTy = substTypeInIRType learned kTy
+                    match List.tryLast kps with
+                    | Some kElem when not (collectInferIds kTy).IsEmpty ->
+                        match foldOperandElem arr with
+                        | Some el when (collectInferIds el).IsEmpty ->
+                            learned <- unifyParamWithArg (substTypeInIRType learned kElem) el learned
+                        | _ -> ()
+                    | _ -> ()
+                | _ -> ()
+            iterIRExpr learn (substTypeInIRExpr bindings func.Body)
+            learned
     let newParams =
         func.Params |> List.map (fun p ->
             { p with Type = substTypeInIRType bindings p.Type
@@ -1201,6 +1262,30 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
                     modul.Functions @ (lambdaClones |> List.ofSeq)
                     |> List.map (fun f -> (f.Id, f))
                     |> Map.ofList
+                // A RESULT variable no parameter mentions (the real counterpart of the element, abs(x) over x: T,
+                // the checker's Subst.RealPartVar) is decided by the call: its concrete result type names it. Learned
+                // for the substitution only, never the key (the arguments decide it).
+                let bindingMap =
+                    let retOpen = substTypeInIRType bindingMap origFunc.RetType
+                    if (collectInferIds retOpen).IsEmpty || origFunc.Name.Contains "_arity_" then bindingMap
+                    else
+                        let mutable learned = bindingMap
+                        let learn (e: IRExpr) =
+                            match e with
+                            | CallOfNamed (fid, _, args, retTy) when fid = funcId && args.Length = origFunc.Params.Length
+                                                                    && (collectInferIds retTy).IsEmpty ->
+                                let b =
+                                    List.zip origFunc.Params args
+                                    |> List.fold (fun m (p, a) ->
+                                        match hmArgType a with
+                                        | Some t -> unifyParamWithArg p.Type t m
+                                        | None -> m) Map.empty
+                                if b.Count = bindingMap.Count && Map.forall (fun k v -> Map.tryFind k bindingMap |> Option.map canonTypeKey = Some (canonTypeKey v)) b then
+                                    learned <- unifyParamWithArg retOpen retTy learned
+                            | _ -> ()
+                        modul.Functions |> List.iter (fun f -> iterIRExpr learn f.Body)
+                        modul.Bindings |> List.iter (fun b -> iterIRExpr learn b.Value)
+                        learned
                 let (spec, clones) = specializeHMFunction origFunc bindingMap builder availableCallables
                 specMap <- Map.add key spec specMap
                 lambdaClones.AddRange(clones)
@@ -1719,6 +1804,71 @@ let resolveTypedZerosModule (structFields: string -> (string * IRType) list opti
         Functions = modul.Functions |> List.map (fun f -> { f with Body = rewrite f.Body })
         Bindings = modul.Bindings |> List.map (fun b -> { b with Value = rewrite b.Value }) }
 
+/// Post-monomorphization: `conj` of a REAL value is the value (a generic body writes `c * conj(c)` for |c|^2 so one
+/// spelling serves real and complex instances, stdlib/stats.blade): at a real instance the conjugate is dropped, so
+/// no conjugated copy is made and the product folds as `c * c` always did.
+let elideRealConjugatesModule (modul: IRModule) : IRModule =
+    let isReal (t: IRType) =
+        match IR.stripUnits t with
+        | IRTScalar (ETFloat32 | ETFloat64 | ETInt32 | ETInt64) -> true
+        | _ -> false
+    let resolve (e: IRExpr) : IRExpr =
+        match e with
+        | IRArrayConjugate x ->
+            (match exprTypeIfKnown x with
+             | Some (ArrayElem a) when isReal a.ElemType -> x
+             | _ -> e)
+        | IRUnaryOp (IRConj, x) ->
+            (match exprTypeIfKnown x with
+             | Some t when isReal t -> x
+             | _ -> e)
+        | _ -> e
+    let has =
+        let mutable hit = false
+        let scan (b: IRExpr) = if not hit then iterIRExpr (fun e -> match e with IRArrayConjugate _ | IRUnaryOp (IRConj, _) -> hit <- true | _ -> ()) b
+        modul.Functions |> List.iter (fun f -> scan f.Body)
+        modul.Bindings |> List.iter (fun b -> scan b.Value)
+        hit
+    if not has then modul
+    else
+        { modul with
+            Functions = modul.Functions |> List.map (fun f -> { f with Body = mapIRExpr resolve f.Body })
+            Bindings = modul.Bindings |> List.map (fun b -> { b with Value = mapIRExpr resolve b.Value }) }
+
+/// Post-monomorphization: each TYPE-VARIABLE CAST (`T(n)` in a generic body, IR.typeVarCastCarrier) becomes the
+/// ordinary cast to its instance's element (formalism 2.4: defined for Float32, Float64, Complex64 and Complex128
+/// instances; the call judgment refused any other, GOFloatInstanceCast). Its unit is the OPERAND's (a cast converts
+/// the value type only), so a count converted at a `Float64<meters>` instance is a plain Float64. Runs right after
+/// monomorphization, before any pass that reads an IRZero: no carrier survives it. A carrier whose result is still
+/// open, or not a floating element, is refused here (BL3019) -- the backstop of the call judgment.
+let resolveTypeVarCastsModule (modul: IRModule) : IRModule =
+    let resolve (e: IRExpr) : IRExpr =
+        match e with
+        | TypeVarCast (arg, resultTy, loc) ->
+            match IR.stripUnits resultTy with
+            | IRTScalar ((ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) as et) -> IRUnaryOp (IRCast (et, loc), arg)
+            // Still open: the generic declaration itself, which no instance runs (monomorphization replaced its uses;
+            // an open carrier that reached a back end would be IRValidate's unresolved variable, BL6001).
+            | other when not (collectInferIds other).IsEmpty -> e
+            | other ->
+                let span = if isNull loc then Blade.Ast.noSpan else loc.Span
+                let shown = match other with IRTScalar et -> castNameOf et | _ -> "not a scalar"
+                raise (Blade.Diagnostics.BladeDiagnosticException (
+                    Blade.Diagnostics.mkError "BL3019" Blade.Diagnostics.PhTypes span
+                        $"a type-variable cast converts to a floating-point instance only (Float32, Float64, Complex64, Complex128); this instance's element is {shown}. Convert the argument at the call (Float64(xs))"))
+        | _ -> e
+    let has =
+        let mutable hit = false
+        let scan (b: IRExpr) = if not hit then iterIRExpr (fun e -> match e with TypeVarCast _ -> hit <- true | _ -> ()) b
+        modul.Functions |> List.iter (fun f -> scan f.Body)
+        modul.Bindings |> List.iter (fun b -> scan b.Value)
+        hit
+    if not has then modul
+    else
+        { modul with
+            Functions = modul.Functions |> List.map (fun f -> { f with Body = mapIRExpr resolve f.Body })
+            Bindings = modul.Bindings |> List.map (fun b -> { b with Value = mapIRExpr resolve b.Value }) }
+
 /// Post-monomorphization: a FUSED `(*)` FOLD's implicit seed, the identity
 /// `1`, at its instance's type. The checker seeds a `(*)` fold over an
 /// element still OPEN in a generic body (`reduce(method_for(v) <@> k, (*))`
@@ -2031,6 +2181,61 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
                         refuseIn fname Blade.Ast.noSpan tag $"the operation {kind}"
             iterIRExpr judge f.Body
         modul.Functions |> List.filter (fun f -> f.Name.Contains "_HM") |> List.iter checkSpecialized
+
+/// Post-monomorphization: the EMPTY-PACK ARM of an arity-polymorphic function (`| 0 -> 1.0` in `cp(a: Poly<T^1>)`)
+/// is its own zero-parameter specialization (`cp_arity_0`), which no instance's types reach, so its literal stayed a
+/// Float64 at a Float32 instance and g++ refused the narrowing (BL9002; ledger G455). When that body is a
+/// literal-only expression, every call of it is replaced by the literal itself -- the value it returns -- which then
+/// takes its partner's width like any literal beside a generic operand (adaptFloatLiteralsModule, next).
+let inlineLiteralArityBasesModule (modul: IRModule) : IRModule =
+    // WALKER: whitelist -- admits literal-only trees (a number, its negation, a math intrinsic, + - * / of them); default false =
+    // "not a literal body", safe because such a call is simply left as the call it was
+    let rec literalTree (e: IRExpr) =
+        match e with
+        | IRLit (IRLitFloat _ | IRLitFloat32 _ | IRLitInt _) -> true
+        | IRUnaryOp ((IRNeg | IRMath _), x) -> literalTree x
+        | IRBinOp (IRElementwise, (IRAdd | IRSub | IRMul | IRDiv), l, r, _) -> literalTree l && literalTree r
+        | _ -> false
+    let emptyPack = modul.Functions |> List.filter (fun f -> f.Name.Contains "_arity_" && f.Params.IsEmpty)
+    let bases =
+        emptyPack
+        |> List.filter (fun f -> literalTree f.Body)
+        |> List.map (fun f -> f.Id, f.Body)
+        |> Map.ofList
+    // An empty-pack arm that COMPUTES its Float64 value (not a literal) beside a Float32 instance's operand has no
+    // width to take: refused, coded, instead of reaching g++ as a narrowing (BL9002).
+    let computed =
+        emptyPack
+        |> List.filter (fun f -> not (literalTree f.Body) && IR.stripUnits f.RetType = IRTScalar ETFloat64)
+        |> List.map (fun f -> f.Id, f)
+        |> Map.ofList
+    if not computed.IsEmpty then
+        let narrow (e: IRExpr) =
+            match exprTypeIfKnown e |> Option.map IR.stripUnits with
+            | Some (IRTScalar (ETFloat32 | ETComplex64)) -> true
+            | Some (ArrayElem a) -> (match IR.stripUnits a.ElemType with IRTScalar (ETFloat32 | ETComplex64) -> true | _ -> false)
+            | _ -> false
+        let check (e: IRExpr) =
+            match e with
+            | IRBinOp (_, _, (CallOfNamed (id, _, [], _)), other, loc)
+            | IRBinOp (_, _, other, (CallOfNamed (id, _, [], _)), loc) when computed.ContainsKey id && narrow other ->
+                let f = computed[id]
+                let span = if isNull loc then Blade.Ast.noSpan else loc.Span
+                raise (Blade.Diagnostics.BladeDiagnosticException (
+                    Blade.Diagnostics.mkError "BL3020" Blade.Diagnostics.PhTypes span
+                        $"implicit numeric conversion: the empty-pack arm of '{f.SourceName}' computes a Float64 value, and this instance's operands are Float32 -- write the arm as a literal (it then takes the instance's width) or convert the arguments to Float64"))
+            | _ -> ()
+        modul.Functions |> List.iter (fun f -> iterIRExpr check f.Body)
+        modul.Bindings |> List.iter (fun b -> iterIRExpr check b.Value)
+    if bases.IsEmpty then modul
+    else
+        let resolve (e: IRExpr) : IRExpr =
+            match e with
+            | CallOfNamed (id, _, [], _) when bases.ContainsKey id -> bases[id]
+            | _ -> e
+        { modul with
+            Functions = modul.Functions |> List.map (fun f -> { f with Body = mapIRExpr resolve f.Body })
+            Bindings = modul.Bindings |> List.map (fun b -> { b with Value = mapIRExpr resolve b.Value }) }
 
 /// Post-monomorphization: FLOAT LITERALS ARE WIDTH-POLYMORPHIC (formalism
 /// 2.4: `a32 * 1.0` stays Float32), and the checker adapts a literal to a
@@ -4745,6 +4950,8 @@ let specializeFunction (func: IRFuncDef) (arities: int list) (funcMap: Map<IRId,
           IsCommutative = newIsComm
           CommGroups = newCommGroups
           AntisymGroups = newAntisymGroups
+          // Judged on the declared body, not this arity's: not carried.
+          FoldAssoc = FoldAssocUnjudged
           Parallelism = func.Parallelism
           IsOmpParallel = func.IsOmpParallel
           IsCudaKernel = func.IsCudaKernel
