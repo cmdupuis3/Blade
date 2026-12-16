@@ -223,18 +223,44 @@ let rec private cliDetailText (detail: CliDetail) (passed: bool) (out: string, e
     | OutHead n -> out.Substring(0, min n out.Length)
     | OnFail inner -> if passed then "" else cliDetailText inner passed (out, err)
 
-/// Run `cases` in order in `dir`: write each case's files, run `blade` through
+/// Run `jobs` at once, as many as there are processors, and give their results in order.
+/// For work that is child `blade` processes: each builds in a private directory of its own
+/// (CliCommands.buildRoot), so two runs of one source do not meet. A job must not write a file
+/// another job reads, and must not set an environment variable of THIS process: every child
+/// started meanwhile would inherit it.
+let private cliParallel (jobs: (unit -> 'T) list) : 'T list =
+    let jobs = Array.ofList jobs
+    let results : 'T option array = Array.create jobs.Length None
+    let options = System.Threading.Tasks.ParallelOptions(MaxDegreeOfParallelism = max 1 Environment.ProcessorCount)
+    System.Threading.Tasks.Parallel.For(0, jobs.Length, options, fun i -> results[i] <- Some (jobs[i] ())) |> ignore
+    results |> Array.map Option.get |> List.ofArray
+
+/// Run `cases` in `dir`: write each case's files, run `blade` through
 /// `spawnWith` (environment, working directory, arguments), check, and record
-/// one result line per case under the case's name.
+/// one result line per case, in order, under the case's name. Cases run side by
+/// side in batches; a batch ends before a case that would change a file already
+/// in `dir`, which an earlier case may be reading.
 let internal runCliCases
         (spawnWith: (string * (string | null)) list -> string -> string list -> int * string * string)
         (record: string -> TH.Outcome -> string -> unit)
         (dir: string) (cases: CliCase list) : unit =
+    let changesFile (path: string, text: string) =
+        let full = Path.Combine(dir, path)
+        File.Exists full && File.ReadAllText full <> text
+    let batch = ResizeArray<CliCase>()
+    let runBatch () =
+        let runs = batch |> Seq.map (fun c () -> spawnWith c.Env dir c.Args) |> List.ofSeq |> cliParallel
+        for (cliCase, (code, out, err)) in Seq.zip batch runs do
+            let passed = cliCase.Expect |> List.forall (cliExpectHolds dir (code, out, err))
+            record cliCase.Name (if passed then TH.Pass else TH.Fail) (cliDetailText cliCase.Detail passed (out, err))
+        batch.Clear()
     for cliCase in cases do
-        for (path, text) in cliCase.Files do File.WriteAllText(Path.Combine(dir, path), text)
-        let (code, out, err) = spawnWith cliCase.Env dir cliCase.Args
-        let passed = cliCase.Expect |> List.forall (cliExpectHolds dir (code, out, err))
-        record cliCase.Name (if passed then TH.Pass else TH.Fail) (cliDetailText cliCase.Detail passed (out, err))
+        if cliCase.Files |> List.exists changesFile then runBatch ()
+        for (path, text) in cliCase.Files do
+            if not (File.Exists (Path.Combine(dir, path))) || changesFile (path, text) then
+                File.WriteAllText(Path.Combine(dir, path), text)
+        batch.Add cliCase
+    runBatch ()
 
 // --- The `blade test` key map's types (K18; the table and its resolver are
 // at the dispatcher, `testKeyTable` / `resolveTestInvocation`) ---
@@ -285,6 +311,22 @@ type internal CliSmokeContext =
       Beside: string -> string list
       SelfExe: string option
       ResolveTest: string list -> TestInvocation }
+
+/// `cliParallel` over jobs that record cases: each is handed a context that holds its records
+/// back, and they go to `ctx` in the order of the list, so the block prints what a serial run
+/// prints.
+let private cliParallelCases (ctx: CliSmokeContext) (jobs: (CliSmokeContext -> unit) list) : unit =
+    let held =
+        jobs
+        |> List.map (fun job () ->
+            let records = ResizeArray<string * TH.Outcome * string>()
+            let record name outcome detail = records.Add((name, outcome, detail))
+            job { ctx with Record = record
+                           RecordCase = fun name cond detail -> record name (if cond then TH.Pass else TH.Fail) detail }
+            records)
+        |> cliParallel
+    for records in held do
+        for (name, outcome, detail) in records do ctx.Record name outcome detail
 
 let private cliSmokeCompileRun (ctx: CliSmokeContext) : unit =
     let { Record = record } = ctx
@@ -1569,8 +1611,9 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
             // fallback).
             let settings : (string * (string | null)) list = [ ("0", null); ("b4", null); ("1", null); ("unshared", null); ("gather", null); ("gather", "sel_cap=0") ]
             let label (gate: string, tune: string | null) = if isNull tune then gate else $"{gate}+{tune}"
-            for llvm in ([ null; "1" ]: (string | null) list) do
-                for prog in [ "full"; "b4a"; "held"; "shared" ] do
+            cliParallelCases ctx
+              [ for llvm in ([ null; "1" ]: (string | null) list) do
+                  for prog in [ "full"; "b4a"; "held"; "shared" ] -> fun { RecordCase = recordCase } ->
                     let lane = if isNull llvm then "C++" else "LLVM"
                     let runWith (gate: string, tune: string | null) (repro: bool) =
                         let env : (string * (string | null)) list =
@@ -1600,7 +1643,7 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
                         | _ -> false
                     let shownD = dflt |> List.map (fun (s, _, k, _) -> $"{label s}: {k}") |> String.concat "; "
                     recordCase $"cli: compaction fusion ({lane}, {prog}) default build: gate off vs b4 vs on vs unshared vs gather (and sel_cap=0) within 1e-12"
-                        close shownD
+                        close shownD ]
             // A RUN-TIME source extent (C++ lane: the LLVM lane bakes range
             // extents): `gather`'s single pass runs under a run-time cap test,
             // and with sel_cap=0 that test fails, so the mask pass only counts and
@@ -1649,9 +1692,12 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
             let dynSameOf (dyn: ((string * (string | null)) * int * string option * string option * string option * string) list) =
                 let (_, _, dk, dr, dm, _) = List.head dyn
                 dyn |> List.forall (fun (_, c, k, r, m, _) -> c = 0 && k = dk && r = dr && m = dm && r.IsSome && m.IsSome)
-            let dyn = settings |> List.map (dynRunOf "dyn")
+            let dyn, dyn2 =
+                [ for prog in [ "dyn"; "dyn2" ] do
+                    for s in settings -> fun () -> dynRunOf prog s ]
+                |> cliParallel
+                |> List.splitAt settings.Length
             let dynSame = dynSameOf dyn
-            let dyn2 = settings |> List.map (dynRunOf "dyn2")
             let dyn2Same = dynSameOf dyn2
             // W1-4 review finding 7, the KNOB-OFF TWINS of corpus loops/537-539
             // and symmetry/137: a writer hidden in a side-table operand (a
@@ -1677,12 +1723,13 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
                 + "let x: Array<Float64 like I> = [1.0, 2.0]\nlet mut p = method_for(x, x) <@> lambda(a, b) where comm(a, b) -> a + b |> compute\n"
                 + "let noise = r.uniform(bump(p), 1)\n"
                 + "let s = reduce(method_for(range<I>) <@> lambda(i) -> reduce(method_for(range<I>) <@> lambda(j) -> p(i, j), (+)), lambda(a, b) where omp -> a + b, 0.0)\n")
-            for (prog, knob, regimes, want) in
+            cliParallelCases ctx
+              [ for (prog, knob, regimes, want) in
                     [ ("hb1", "BLADE_CELL_EPILOGUE", [ true; false ], "90.0")
                       ("hb1c", "BLADE_CELL_EPILOGUE", [ true; false ], "90.0")
                       ("hhot", "BLADE_HOT_ROW", [ true; false ], "84.0")
                       ("hcrow", "BLADE_COMPACT_ROW_CLASSES", [ false ], "24.0") ] do
-                for repro in regimes do
+                  for repro in regimes -> fun { RecordCase = recordCase } ->
                     let runK (v: string | null) =
                         let env : (string * (string | null)) list =
                             [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", null); (knob, v)
@@ -1694,7 +1741,7 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
                     let (c0, s0) = runK "0"
                     let build = if repro then "identity regime" else "default build"
                     recordCase $"cli: hidden side-table writer ({prog}, {build}): {knob} on == off == the as-written s = {want}"
-                        (c1 = 0 && c0 = 0 && s1 = Some want && s0 = Some want) ($"on: {s1}; off: {s0}")
+                        (c1 = 0 && c0 = 0 && s1 = Some want && s0 = Some want) ($"on: {s1}; off: {s0}") ]
             recordCase "cli: compaction fusion (C++, run-time extent) identity regime: gate off == b4 == on == gather == gather over the cap (the guarded fallback), every bit"
                 dynSame (dyn |> List.map (fun (s, c, k, r, m, e) -> $"{label s}: exit {c} {k} / {r} / {m} {e}") |> String.concat "; ")
             recordCase "cli: compaction fusion (C++, run-time extent, two companions sharing one selection) identity regime: gate off == b4 == on == unshared == gather == gather over the cap (the first companion's guarded joint pass), every bit"
@@ -1743,9 +1790,10 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
             let firstFailure (out: string) =
                 let m = Text.RegularExpressions.Regex.Match(out, @"error\[(BL\d{4})\][^\n]*(?:\n[^\n]*?\.blade:(\d+))?")
                 if m.Success then Some (m.Groups[1].Value + "@" + m.Groups[2].Value) else None
-            for llvm in ([ null; "1" ]: (string | null) list) do
-                let lane = if isNull llvm then "C++" else "LLVM"
-                for (prog, _, prints) in twins do
+            cliParallelCases ctx
+              [ for llvm in ([ null; "1" ]: (string | null) list) do
+                  for (prog, _, prints) in twins -> fun { RecordCase = recordCase } ->
+                    let lane = if isNull llvm then "C++" else "LLVM"
                     let runT (gate: string | null) =
                         let env : (string * (string | null)) list = [ ("BLADE_BLAS", "off"); ("BLADE_LLVM", llvm); ("BLADE_COMPACTION_FUSION", gate); ("BLADE_TILE_TUNE", null); ("BLADE_FP_REPRO", null); ("BLADE_FP_CONTRACT", null) ]
                         let (c, o, e) = spawnWith env dir [ "run"; $"{prog}.blade"; "--print"; prints ]
@@ -1761,7 +1809,7 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
                     let what = if fails then "the same first failure (BL8013 at its own line)" else "the same values"
                     recordCase $"cli: T4c twins ({lane}, {prog}): default == gate off == unshared == gather -- {what}"
                         (same && shaped)
-                        (rs |> List.map (fun (g, c, v, f) -> let gn = (match g with null -> "default" | g -> g) in $"{gn}: exit {c} {v} {f}") |> String.concat "; ")
+                        (rs |> List.map (fun (g, c, v, f) -> let gn = (match g with null -> "default" | g -> g) in $"{gn}: exit {c} {v} {f}") |> String.concat "; ") ]
             // The empty unseeded fold aborts BL8003 at the FOLD's own line (5),
             // after the fused compaction (line 4), gate on and off, both
             // lanes, both builds (under repro the chain was fed in the pass).
@@ -1771,8 +1819,9 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
                 + "let keep = mask(x, lambda(v) -> v > 5000.0)\n"
                 + "let y = compound(x, keep)\n"
                 + "let checksum = reduce(y * y, (+)) + Float64(extents(y))\n")
-            for llvm in ([ null; "1" ]: (string | null) list) do
-                for repro in [ false; true ] do
+            cliParallelCases ctx
+              [ for llvm in ([ null; "1" ]: (string | null) list) do
+                  for repro in [ false; true ] -> fun { RecordCase = recordCase } ->
                     let lane = if isNull llvm then "C++" else "LLVM"
                     let build = if repro then "repro" else "default"
                     let ok =
@@ -1783,7 +1832,7 @@ let private cliSmokeCompactionFusion (ctx: CliSmokeContext) : unit =
                             let (code, out, err) = spawnWith env dir [ "run"; "empty.blade" ]
                             let all = out + err
                             code <> 0 && all.Contains "error[BL8003]" && all.Contains "empty.blade:5")
-                    recordCase $"cli: compaction fusion ({lane}, {build}): the empty fold aborts BL8003 at its own line, gate off, b4, on and gather" ok ""
+                    recordCase $"cli: compaction fusion ({lane}, {build}): the empty fold aborts BL8003 at its own line, gate off, b4, on and gather" ok "" ]
             // COMPACT ROW CLASSES (Blade.Optimize.planCompactRowClasses): the
             // licensed checksum of a compact producer's orbit fold is summed
             // per packed row and combined in row order, so its bits do not
@@ -2464,29 +2513,35 @@ let private guardLibSource =
     + "function idiv(a: Int64, b: Int64) -> Int64 = a / b\n"
     + "function gsel(a: Int64, b: Int64) -> Int64 = {\n    let m: Int64 = match b with\n        | 5 -> 1\n    a + m\n}\n"
 
-/// One guard-location fixture through every lane and gate and the interpreter.
-let private groupAggGuardLocation (ctx: CliSmokeContext) (dir: string) (row: GuardLocCase) : unit =
+/// A run's failure lines (error, `-->`, frames). The `-->` path names the file
+/// as each lane was given it, so it is reduced to its file name.
+let private guardLocFailureLines (text: string) : string list =
+    text.Replace("\r\n", "\n").Split('\n')
+    |> Array.map (fun l -> if l.StartsWith "[stderr]: " then l.Substring 10 else l)
+    |> Array.filter (fun l -> l.StartsWith "error[" || l.StartsWith "  --> " || l.StartsWith "  at ")
+    |> Array.map (fun l -> if l.StartsWith "  --> " then "  --> " + Path.GetFileName(l.Substring 6) else l)
+    |> List.ofArray
+
+/// One guard-location fixture (already written) through every compiled lane and
+/// gate: (tag, failed on the right route, its failure lines) per run. Child
+/// processes only, so the fixtures' runs go side by side.
+let private groupAggGuardLaneLines (ctx: CliSmokeContext) (dir: string) (row: GuardLocCase) : (string * bool * string list) list =
+    [ for llvm in ([ null; "1" ]: (string | null) list) do
+        for gate in ([ null; "0" ]: (string | null) list) do
+            let (c, o, e, oe) = groupAggRun ctx dir row.Fixture (groupAggEnv llvm gate false row.Extra)
+            let tag = $"""{groupAggLaneOf llvm}, gate {(if isNull gate then "on" else "off")}"""
+            yield (tag, c <> 0 && groupAggRouteOk llvm oe, guardLocFailureLines (o + "\n" + e)) ]
+
+/// One guard-location fixture: its compiled lanes' lines and the interpreter's,
+/// which runs here, in process and one at a time (it sets the fixture's extra
+/// environment in THIS process).
+let private groupAggGuardLocation (ctx: CliSmokeContext) (dir: string) (row: GuardLocCase) (laneLines: (string * bool * string list) list) : unit =
     let { Fixture = prog; Source = src; ErrorLine = errLine; Line = line; Frames = frames; Extra = extra } = row
     let locFileOf (prog: string) = if prog.StartsWith "mm_" then "GuardLib" else prog
-    let failureLines (e: string) =
-        e.Replace("\r\n", "\n").Split('\n')
-        |> Array.map (fun l -> if l.StartsWith "[stderr]: " then l.Substring 10 else l)
-        |> Array.filter (fun l -> l.StartsWith "error[" || l.StartsWith "  --> " || l.StartsWith "  at ")
-        |> List.ofArray
-    // the `-->` path names the file as each lane was given it: compare its file name
-    let normLoc (l: string) =
-        if l.StartsWith "  --> " then "  --> " + Path.GetFileName(l.Substring 6) else l
-    File.WriteAllText(Path.Combine(dir, prog + ".blade"), src)
     let wantLines =
         [ errLine ]
         @ (match line with Some n -> [ $"  --> {locFileOf prog}.blade:{n}" ] | None -> [])
         @ (frames |> List.map (fun f -> "  at " + f))
-    let laneLines =
-        [ for llvm in ([ null; "1" ]: (string | null) list) do
-            for gate in ([ null; "0" ]: (string | null) list) do
-                let (c, o, e, oe) = groupAggRun ctx dir prog (groupAggEnv llvm gate false extra)
-                let tag = $"""{groupAggLaneOf llvm}, gate {(if isNull gate then "on" else "off")}"""
-                yield (tag, c <> 0 && groupAggRouteOk llvm oe, failureLines (o + "\n" + e) |> List.map normLoc) ]
     let interpLines =
         let path = Path.Combine(dir, prog + ".blade")
         let guards = extra |> List.map (fun (k, v) -> let prior = Environment.GetEnvironmentVariable k in Environment.SetEnvironmentVariable(k, v); (k, prior))
@@ -2514,7 +2569,7 @@ let private groupAggGuardLocation (ctx: CliSmokeContext) (dir: string) (row: Gua
                         // a plan table the interpreter ignored is a transport defect of this harness (L27)
                         Blade.Tests.Runner.requirePlanTransport r
                         r).Result
-                ("interpreter", res.ExitCode <> 0, failureLines res.Stderr |> List.map normLoc)
+                ("interpreter", res.ExitCode <> 0, guardLocFailureLines res.Stderr)
         finally
             for (k, prior) in guards do Environment.SetEnvironmentVariable(k, prior)
     let all = laneLines @ [ interpLines ]
@@ -2636,17 +2691,22 @@ let private cliSmokeGroupAggregate (ctx: CliSmokeContext) : unit =
             // `blade plan`, in the identity regime (BLADE_FP_REPRO=1
             // BLADE_FP_CONTRACT=off) unless named otherwise.
             for (file, text) in groupAggFixtures do File.WriteAllText(Path.Combine(dir, file), text)
-            for llvm in ([ null; "1" ]: (string | null) list) do
-                for row in groupAggGateCases do groupAggGateIdentity ctx dir llvm row
-            for row in groupAggGateCppCases do groupAggGateIdentity ctx dir null row
-            groupAggDeferredProducers ctx dir
-            groupAggMixedTypeFold ctx dir
-            groupAggInlineKeyProducer ctx dir
             File.WriteAllText(Path.Combine(dir, "GuardLib.blade"), guardLibSource)
-            for row in guardLocCases do groupAggGuardLocation ctx dir row
-            groupAggGuardPlans ctx dir
-            for llvm in ([ null; "1" ]: (string | null) list) do
-                for arm in cancelArms do groupAggCancellation ctx dir llvm arm
+            for row in guardLocCases do File.WriteAllText(Path.Combine(dir, row.Fixture + ".blade"), row.Source)
+            let lanes : (string | null) list = [ null; "1" ]
+            cliParallelCases ctx
+                [ for llvm in lanes do
+                    for row in groupAggGateCases -> fun ctx -> groupAggGateIdentity ctx dir llvm row
+                  for row in groupAggGateCppCases -> fun ctx -> groupAggGateIdentity ctx dir null row
+                  yield fun ctx -> groupAggDeferredProducers ctx dir
+                  yield fun ctx -> groupAggMixedTypeFold ctx dir
+                  yield fun ctx -> groupAggInlineKeyProducer ctx dir ]
+            let laneLines = guardLocCases |> List.map (fun row () -> groupAggGuardLaneLines ctx dir row) |> cliParallel
+            for (row, lines) in List.zip guardLocCases laneLines do groupAggGuardLocation ctx dir row lines
+            cliParallelCases ctx
+                [ yield fun ctx -> groupAggGuardPlans ctx dir
+                  for llvm in lanes do
+                    for arm in cancelArms -> fun ctx -> groupAggCancellation ctx dir llvm arm ]
         finally
             try Directory.Delete(dir, true) with _ -> ()
 

@@ -4681,6 +4681,39 @@ let runLlvmRuntimeShimTests () : BlockResult =
     | r1, r2 ->
         let err = function Error (e: Build.BuildFailure) -> Build.BuildFailure.text e | Ok _ -> "ok"
         record "memcheck_shim_is_a_distinct_object" false ($"{err r1} / {err r2}")
+    // The corpus runner builds the first programs of a directory at once, so
+    // several builds want the shim object before any has placed it. Each must
+    // get the one object, with the object held open the moment it exists, as a
+    // linker holds it: a build that replaced it, or shared another's private
+    // file, failed its program with "access denied" (nightly of 2026-12-16).
+    (let raceDir = Path.Combine(dir, "race")
+     Directory.CreateDirectory raceDir |> ignore
+     EmitLlvm.deployShim raceDir
+     let builders = 8
+     let results : Result<string, string> array = Array.create builders (Error "did not run")
+     use gate = new System.Threading.Barrier(builders)
+     withEnv [ ("BLADE_MEMCHECK", None) ] (fun () ->
+         let threads =
+             [ for i in 0 .. builders - 1 ->
+                 let t = System.Threading.Thread(fun () ->
+                     gate.SignalAndWait()
+                     results[i] <-
+                         match Build.buildLlvmShim clang raceDir with
+                         | Error e -> Error (Build.BuildFailure.text e)
+                         | Ok (obj, _) ->
+                             try
+                                 use held = new FileStream(obj, FileMode.Open, FileAccess.Read, FileShare.Read)
+                                 System.Threading.Thread.Sleep 300
+                                 if held.Length > 0L then Ok obj else Error "empty object"
+                             with ex -> Error ex.Message)
+                 t.Start()
+                 t ]
+         for t in threads do t.Join())
+     let objects = results |> Array.choose (function Ok o -> Some o | Error _ -> None) |> Array.distinct
+     let errors = results |> Array.choose (function Ok _ -> None | Error e -> Some e)
+     let leftovers = Directory.GetFiles(raceDir, "*.tmp")
+     record "concurrent_builds_share_one_shim_object" (errors.Length = 0 && objects.Length = 1 && leftovers.Length = 0)
+            $"""{objects.Length} object(s), {leftovers.Length} leftover(s); {String.concat " | " errors}""")
     // M1: the allocator itself, both modes, through the real shim source.
     let driver = Path.Combine(dir, "shim_pool_driver.c")
     File.WriteAllText(driver, shimPoolDriver)

@@ -1791,18 +1791,27 @@ let internal buildLlvmShim (clang: string) (outputDir: string) : Result<string *
         else
             // Compile beside the final name and move into place, so a compile
             // killed half way never leaves a truncated object under a name
-            // the next build would trust.
-            let tmp = obj + $".{Environment.ProcessId}.tmp"
+            // the next build would trust. The private name is unique per
+            // BUILD, not per process: the parallel corpus runner builds the
+            // first few programs of a directory at once, in one process.
+            let tmp = obj + "." + Guid.NewGuid().ToString("N") + ".tmp"
             let args = $"{flags} -o \"{tmp}\" \"{src}\""
             match runProc clang args 120000 with
             | Error e ->
                 (try File.Delete tmp with _ -> ())
                 Error e
             | Ok () ->
+                // Never over an object already there: the name is the content's
+                // identity, so the build that got there first placed the same
+                // object, and a linker may have it open (replacing it then is
+                // "access denied" on Windows, which failed the program).
                 try
-                    File.Move(tmp, obj, true)
+                    File.Move(tmp, obj, false)
                     Ok (obj, identity)
-                with ex -> Error (BuildFailure.fileStepFailed obj ex.Message $"llvm shim object could not be placed at {obj}: {ex.Message}")
+                with ex ->
+                    (try File.Delete tmp with _ -> ())
+                    if File.Exists obj then Ok (obj, identity)
+                    else Error (BuildFailure.fileStepFailed obj ex.Message $"llvm shim object could not be placed at {obj}: {ex.Message}")
 
 /// What `-march=native` ACTUALLY SELECTED for one clang on this machine,
 /// hashed -- the LLVM lane's twin of `nativeTargetIdentity`, and missing from

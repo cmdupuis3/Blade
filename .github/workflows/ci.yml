@@ -213,14 +213,17 @@ jobs:
         run: dotnet build Blade.fsproj -c Release
 
       - name: Native toolchain
+        id: toolchain
         uses: ./.github/actions/setup-blade-toolchain
 
-      - uses: actions/cache@v5
+      - name: Restore the executable cache
+        uses: actions/cache/restore@v5
         with:
           path: ${{ github.workspace }}\.blade-exe-cache
-          key: blade-exe-smoke-${{ github.sha }}
+          key: blade-exe-smoke-${{ steps.toolchain.outputs.cpu-identity }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            blade-exe-smoke-
+            blade-exe-smoke-${{ steps.toolchain.outputs.cpu-identity }}-${{ github.sha }}-
+            blade-exe-smoke-${{ steps.toolchain.outputs.cpu-identity }}-
 
       # The same assertion as every heavy lane: a missing dependency makes
       # the harness SKIP rather than fail, and a skip is a green that proved
@@ -232,10 +235,16 @@ jobs:
           -Blade .\bin\Release\net10.0\Blade.exe
           -Require gpp,llvm,blas,lapack,netcdf,mpi
 
+      - name: Note when the lane starts
+        id: lane-start
+        shell: pwsh
+        run: '"utc=$([DateTime]::UtcNow.ToString("o"))" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8'
+
       # Measured locally (16 logical cores, executable cache partly warm): 85 s wall,
       # 131 g++ compiles (525 s summed) and 145 cache hits for 373 programs; a
       # cold cache is about 5 minutes here. Three times that, rounded up.
       - name: Corpus smoke sample
+        id: lane
         timeout-minutes: 20
         shell: pwsh
         run: >
@@ -243,6 +252,19 @@ jobs:
           -Blade .\bin\Release\net10.0\Blade.exe
           -Name 'blade test smoke'
           -BladeArgs 'test','smoke'
+
+      # Whatever the verdict: the `test` job below says why.
+      - name: Prune the executable cache
+        if: always() && (steps.lane.outcome == 'success' || steps.lane.outcome == 'failure')
+        shell: pwsh
+        run: .\.github\scripts\Optimize-ExeCache.ps1 -Directory $env:BLADE_EXE_CACHE -UsedSince '${{ steps.lane-start.outputs.utc }}'
+
+      - name: Save the executable cache
+        if: always() && steps.lane.outcome != 'skipped'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ github.workspace }}\.blade-exe-cache
+          key: blade-exe-smoke-${{ steps.toolchain.outputs.cpu-identity }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - uses: actions/upload-artifact@v6
         if: always()
@@ -519,14 +541,17 @@ jobs:
         run: dotnet build Blade.fsproj -c Release
 
       - name: Native toolchain
+        id: toolchain
         uses: ./.github/actions/setup-blade-toolchain
 
-      - uses: actions/cache@v5
+      - name: Restore the executable cache
+        uses: actions/cache/restore@v5
         with:
           path: ${{ github.workspace }}\.blade-exe-cache
-          key: blade-exe-${{ matrix.lane }}-${{ github.sha }}
+          key: blade-exe-${{ matrix.lane }}-${{ steps.toolchain.outputs.cpu-identity }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            blade-exe-${{ matrix.lane }}-
+            blade-exe-${{ matrix.lane }}-${{ steps.toolchain.outputs.cpu-identity }}-${{ github.sha }}-
+            blade-exe-${{ matrix.lane }}-${{ steps.toolchain.outputs.cpu-identity }}-
 
       # Assert the environment BEFORE running anything, because a missing
       # dependency makes this harness SKIP rather than fail, and skips do not
@@ -553,7 +578,13 @@ jobs:
         continue-on-error: true
         run: .\.github\scripts\Diagnose-Netcdf.ps1
 
+      - name: Note when the lane starts
+        id: lane-start
+        shell: pwsh
+        run: '"utc=$([DateTime]::UtcNow.ToString("o"))" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8'
+
       - name: ${{ matrix.title }}
+        id: lane
         shell: pwsh
         env:
           VERBS: ${{ matrix.verbs }}
@@ -567,6 +598,26 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $failed += $verb.Trim() }
           }
           if ($failed.Count -gt 0) { throw "red: $($failed -join '; ')" }
+
+      # SAVED WHATEVER THE VERDICT, and that is the point of splitting restore
+      # from save: the one-step actions/cache saves only when the job succeeds,
+      # so a lane that went red stopped refreshing its cache and recompiled the
+      # whole corpus every night until it was green again (the cpp lane ran on
+      # an October cache into December). A key never repeats, because an entry
+      # is immutable; restore-keys picks the newest one for this CPU. The prune
+      # keeps what this run used, so the entry does not grow commit by commit;
+      # a lane that was cut short skips it, having used only part.
+      - name: Prune the executable cache
+        if: always() && (steps.lane.outcome == 'success' || steps.lane.outcome == 'failure')
+        shell: pwsh
+        run: .\.github\scripts\Optimize-ExeCache.ps1 -Directory $env:BLADE_EXE_CACHE -UsedSince '${{ steps.lane-start.outputs.utc }}'
+
+      - name: Save the executable cache
+        if: always() && steps.lane.outcome != 'skipped'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ github.workspace }}\.blade-exe-cache
+          key: blade-exe-${{ matrix.lane }}-${{ steps.toolchain.outputs.cpu-identity }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - uses: actions/upload-artifact@v6
         if: always()
