@@ -1,0 +1,22 @@
+// TEST: Sum Type Match Claim
+// A `match` on a sum type in a claimed body (2026-12-16): the constructor is
+// a condition both orders share, the payload a value, and a match that names
+// every constructor needs no test on its last arm.
+type Shape =
+    | Circle : Float64
+    | Square : Float64
+    | Dot
+function area(s: Shape) -> Float64 = match s with
+    | Circle(r) -> 3.0 * r * r
+    | Square(w) -> w * w
+    | Dot -> 0.0
+function overlap(a: Shape, b: Shape) where comm(a, b) -> Float64 = match a with
+    | Circle(r) -> area(b) * 3.0 * r * r
+    | Square(w) -> area(b) * w * w
+    | Dot -> 0.0
+let u = overlap(Circle(1.0), Square(2.0))
+let v = overlap(Square(2.0), Circle(1.0))
+let z = overlap(Dot, Circle(1.0))
+// EXPECT: u = 12.0
+// EXPECT: v = 12.0
+// EXPECT: z = 0.0

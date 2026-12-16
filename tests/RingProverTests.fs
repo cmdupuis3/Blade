@@ -153,7 +153,7 @@ let runRingProverTests () : BlockResult =
         // The evaluator on the bodies exact evaluation shows asymmetric.
         if not symHolds then
             let others = if nv = 3 then [ ids[2] ] else []
-            match Deduce.checkSwapLaw noInline (fun _ v -> v) (fun _ -> Deduce.SampleScalar) id ids[0] ids[1] others false false true (typed body) with
+            match Deduce.checkSwapLaw noInline (fun _ v -> v) (fun _ -> Deduce.SampleScalar) id ids[0] ids[1] others false true (fun _ -> false) (typed body) with
             | Deduce.LawRefuted w ->
                 refutations <- refutations + 1
                 match w.Failure with
@@ -176,8 +176,10 @@ let runRingProverTests () : BlockResult =
     record (List.isEmpty falseRefutations && refutations > 0)
         $"counterexample evaluator: every refutation it prints is a real one ({refutations} re-checked)"
         (String.concat "; " (List.truncate 5 falseRefutations))
-    // The cap: an expansion past it abstains instead of running away.
-    let big = Pow (Add (Add (V 0, V 1), Add (C 2L, Mul (V 0, V 1))), 8)
+    // The cap: an expansion past it abstains instead of running away. (The
+    // base is symmetric only once it is expanded, `x - (-y)`: were the two orders
+    // one computation as written, the exact structural key would prove them.)
+    let big = Pow (Add (Sub (V 0, Neg (V 1)), Add (C 2L, Mul (V 0, V 1))), 8)
     let capped = Mul (big, Mul (big, big))
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let capLaw = Deduce.ringPairLaws noInline [ (ids[0], ids[1]) ] (typed capped) |> List.head
@@ -339,6 +341,101 @@ let runRingProverTests () : BlockResult =
         "compact reads: every body symmetric by construction is proved"
         (String.concat "; " (List.truncate 5 readIncomplete))
 
+    // (ii b) COMPARISONS BY VALUE AND QUOTIENTS, over floats: random bodies with
+    // conditions on differences, magnitudes and constants, and with divisions;
+    // every law the case split or the rational form proves is checked at a grid
+    // of points (equal, opposite, both zeros) wherever both sides are finite.
+    let f64 = IRTScalar ETFloat64
+    let fx (k: TypedExprKind) : TypedExpr = { Kind = k; Type = f64; Span = noSpan }
+    let fv (k: int) = fx (TExprVar ($"x{k}", ids[k], None))
+    let flit (c: float) = fx (TExprLit (LitFloat c))
+    let fbin (op: BinOp) (a: TypedExpr) (b: TypedExpr) = fx (TExprBinOp (Elementwise, op, a, b))
+    let fun1 (name: string) (a: TypedExpr) = fx (TExprUnaryOp (OpMath name, a))
+    let rec feval (x: float) (y: float) (e: TypedExpr) : float =
+        let go = feval x y
+        match e.Kind with
+        | TExprVar (_, id, _) -> if id = ids[0] then x else y
+        | TExprLit (LitFloat c) -> c
+        | TExprUnaryOp (OpMath "abs", a) -> abs (go a)
+        | TExprUnaryOp (OpNeg, a) -> -(go a)
+        | TExprBinOp (_, op, a, b) ->
+            let p = go a
+            let q = go b
+            let truth (b: bool) = if b then 1.0 else 0.0
+            (match op with
+             | OpAdd -> p + q
+             | OpSub -> p - q
+             | OpMul -> p * q
+             | OpDiv -> p / q
+             | OpLt -> truth (p < q)
+             | OpLe -> truth (p <= q)
+             | OpGt -> truth (p > q)
+             | OpGe -> truth (p >= q)
+             | OpEq -> truth (p = q)
+             | _ -> truth (p <> q))
+        | TExprIf (c, a, b) -> if go c <> 0.0 then go a else go b
+        | _ -> nan
+    let rec fswap (e: TypedExpr) : TypedExpr =
+        match e.Kind with
+        | TExprVar (_, id, _) -> if id = ids[0] then fv 1 else fv 0
+        | TExprUnaryOp (op, a) -> { e with Kind = TExprUnaryOp (op, fswap a) }
+        | TExprBinOp (m, op, a, b) -> { e with Kind = TExprBinOp (m, op, fswap a, fswap b) }
+        | TExprIf (c, a, b) -> { e with Kind = TExprIf (fswap c, fswap a, fswap b) }
+        | _ -> e
+    let rec fgen (depth: int) (div: bool) : TypedExpr =
+        if depth = 0 || rng.Next 4 = 0 then (if rng.Next 4 = 0 then flit (float (rng.Next 7 - 3) * 0.5) else fv (rng.Next 2))
+        else
+            match rng.Next (if div then 8 else 6) with
+            | 0 | 1 -> fbin OpAdd (fgen (depth - 1) div) (fgen (depth - 1) div)
+            | 2 -> fbin OpSub (fgen (depth - 1) div) (fgen (depth - 1) div)
+            | 3 | 4 -> fbin OpMul (fgen (depth - 1) div) (fgen (depth - 1) div)
+            | 5 -> fun1 "abs" (fgen (depth - 1) div)
+            | _ -> fbin OpDiv (fgen (depth - 1) div) (fgen (depth - 1) div)
+    let fcond () : TypedExpr =
+        let op = cmpOp (rng.Next 6)
+        let pair a b = { Kind = TExprBinOp (Elementwise, op, a, b); Type = IRTScalar ETBool; Span = noSpan }
+        let c = flit (float (rng.Next 5 - 2) * 0.5)
+        match rng.Next 7 with
+        | 0 -> pair (fv 0) (fv 1)
+        | 1 -> pair (fbin OpSub (fv 0) (fv 1)) c
+        | 2 -> pair (fbin OpSub (fv 1) (fv 0)) c
+        | 3 -> pair (fun1 "abs" (fv 0)) (fun1 "abs" (fv 1))
+        | 4 -> pair (fv (rng.Next 2)) c
+        | 5 -> pair (fbin OpMul (flit 2.0) (fv 0)) (fbin OpMul (flit 2.0) (fv 1))
+        | _ -> pair (fun1 "abs" (fbin OpSub (fv 0) (fv 1))) c
+    let grid = [ -2.0; -1.5; -1.0; -0.5; -0.0; 0.0; 0.5; 1.0; 1.5; 2.0; 3.25 ]
+    let mutable valueProofs = 0
+    let mutable valueUnsound = []
+    for trial in 0 .. 799 do
+        let div = trial % 2 = 0
+        let p = fgen 2 div
+        let body =
+            match trial % 5 with
+            // The two orders written as the two arms: often a law.
+            | 0 -> fx (TExprIf (fcond (), p, fswap p))
+            | 1 -> (let c = fcond () in fx (TExprIf (c, p, fx (TExprIf (fswap c, fswap p, fbin OpAdd p (fswap p))))))
+            | 2 -> (let c = fcond () in fx (TExprIf (c, p, fx (TExprIf (fswap c, fx (TExprUnaryOp (OpNeg, fswap p)), flit 0.0)))))
+            | 3 -> fbin (if rng.Next 2 = 0 then OpAdd else OpSub) (fbin OpDiv p (fgen 1 false)) (fbin OpDiv (fswap p) (fgen 1 false))
+            | _ -> fx (TExprIf (fcond (), p, fgen 2 div))
+        let check (negate: bool) =
+            let proved =
+                Deduce.caseSplitLaw noInline (fun _ v -> v) id [ ids[0]; ids[1] ] ids[0] ids[1] negate body
+                || Deduce.rationalPairLaw (fun _ -> []) noInline (fun _ v -> v) id ids[0] ids[1] negate body
+            if proved then
+                valueProofs <- valueProofs + 1
+                for x in grid do
+                    for y in grid do
+                        let u = feval x y body
+                        let v = feval y x body
+                        let w = if negate then -u else u
+                        if System.Double.IsFinite u && System.Double.IsFinite v && abs (w - v) > 1e-9 * (max 1.0 (max (abs u) (abs v))) && valueUnsound.Length < 5 then
+                            valueUnsound <- valueUnsound @ [ $"#{trial} (negate {negate}) at x = {x}, y = {y}: {u} against {v}" ]
+        check false
+        check true
+    record (List.isEmpty valueUnsound && valueProofs > 60)
+        $"comparisons by value and quotients: every proof holds at {grid.Length * grid.Length} points where both sides are finite ({valueProofs} proofs over 800 float bodies)"
+        (String.concat "; " valueUnsound)
+
     // (iii) THE TRANSPOSED LAW through the whole checker: a function whose
     // result is an outer product of its two parameters under a random kernel.
     // A kernel symmetric by construction must be PROVED as the transposed law
@@ -430,8 +527,15 @@ let runRingProverTests () : BlockResult =
         ex (TExprBinOp (Elementwise, OpMul,
                         ex (TExprUnaryOp (OpCast "Int64", { Kind = TExprVar ("x0", ids[0], None); Type = i32t; Span = noSpan })),
                         ex (TExprUnaryOp (OpCast "Int64", { Kind = TExprVar ("x1", ids[1], None); Type = i32t; Span = noSpan }))))
-    record ((Deduce.ringPairLaws noInline [ (ids[0], ids[1]) ] mixed |> List.head).IsNone)
-        "ring normal form: a body mixing Int32 and Int64 abstains" ""
+    record (Deduce.ringPairLaws noInline [ (ids[0], ids[1]) ] mixed |> List.head = Some Deduce.PInv)
+        "ring normal form: a product of two widened Int32 values is commutative (each cast an atom)" ""
+    // ... and no ring law crosses the cast: Int64(x - y) is not -Int64(y - x)
+    // where the Int32 difference wraps to its minimum.
+    let widened =
+        ex (TExprUnaryOp (OpCast "Int64", { Kind = TExprBinOp (Elementwise, OpSub, { Kind = TExprVar ("x0", ids[0], None); Type = i32t; Span = noSpan },
+                                                                 { Kind = TExprVar ("x1", ids[1], None); Type = i32t; Span = noSpan }); Type = i32t; Span = noSpan }))
+    record ((Deduce.ringPairLaws noInline [ (ids[0], ids[1]) ] widened |> List.head).IsNone)
+        "ring normal form: a widened Int32 difference is not proved anticommutative" ""
     // THE OUTSIDE REVIEW'S SIX (lane s batch 4), through the whole checker.
     let checkSrc (src: string) =
         let sw = System.Diagnostics.Stopwatch.StartNew()
@@ -467,13 +571,13 @@ let runRingProverTests () : BlockResult =
     // 8. A declared extent of any size is never sampled at lengths 1, 2, 3:
     //    past the budget the claim is settled by proof at the declared shape
     //    (`extents(a)` is the declared 2000000, the branch decided), and one
-    //    no prover reads is refused BL4023, never sampled at [2] / [1].
+    //    no prover reads warns (BL4023), never sampled at [2] / [1].
     let (j8, ms8) = checkSrc "type I = Idx<2000000>\nfunction f(a: Array<Float64 like I>, b: Array<Float64 like I>) where comm(a, b) =\n    if extents(a) == 2000000 then reduce(a, (+)) + reduce(b, (+)) else reduce(a, (+))\n"
     record (not (refusedIn j8) && provedIn j8 && ms8 < 10000L)
         "review 8: a claim on a declared extent past the budget is proved at that shape (never sampled at a shape the type excludes)" $"{ms8} ms"
     let (j8b, _) = checkSrc "type I = Idx<2000000>\nfunction f(a: Array<Float64 like I>, b: Array<Float64 like I>) where comm(a, b) =\n    2.0 * reduce(a, (+)) + reduce(b, (+))\n"
     record (not (refusedIn j8b) && j8b.Contains "BL4023" && j8b.Contains "past the sampling budget")
-        "review 8b: a claim past the budget that no prover reads is refused BL4023, naming the budget" ""
+        "review 8b: a claim past the budget that no prover reads warns (BL4023), naming the budget" ""
     // 9. THE ALL-ARITY PACK PROOFS: the fold template over an empty-pack base
     //    (`| 0 -> c`), and the wrapper over a fold deduced symmetric (declared
     //    or not). A wrapper over a fold that is NOT symmetric is never PROVED.
@@ -488,6 +592,84 @@ let runRingProverTests () : BlockResult =
     record (provedIn j9b && j9b.Contains "through the wrapper") "review 9b: a wrapper over a fold deduced symmetric is PROVED at every arity" ""
     let (j9c, _) = checkSrc (meanSrc + foldSrc "/" + wrapSrc + dataSrc)
     record (not (provedIn j9c)) "review 9c: a wrapper over a fold that is not symmetric is never PROVED" (if refusedIn j9c then "refused" else "not proved")
+    // 10. EVERY PROVER AGAINST THE EVALUATOR, on random kernels over rows:
+    //     folds over ranges, windows and outer products, sorts, folds with a
+    //     kernel, cells under conditions, passed-in functions. The evaluator runs
+    //     on a proved claim too, and its counterexample says so in these words.
+    let term () =
+        let cell = [| "a(i)"; "b(i)"; "a(j)"; "b(j)"; "Float64(i)"; "Float64(j)"; "Float64(i * j)"; "Float64(i - j)" |]
+        let one () = String.concat " * " (List.init (1 + rng.Next 3) (fun _ -> cell[rng.Next cell.Length]))
+        String.concat (if rng.Next 3 = 0 then " - " else " + ") (List.init (1 + rng.Next 2) (fun _ -> one ()))
+    let exchange (s: string) = s.Replace("a(", "#(").Replace("b(", "a(").Replace("#(", "b(")
+    let big' = "lambda(p, q) -> if p > q then p else q"
+    let row () =
+        match rng.Next 9 with
+        | 0 | 1 | 2 ->
+            let t = term ()
+            let t = if rng.Next 2 = 0 then $"({t}) + ({exchange t})" else t
+            $"reduce(method_for(range<C>, range<C>) <@> lambda(i, j) -> {t}, (+), axes = 2)"
+        | 3 ->
+            let w = [| "a(w(0)) * b(w(1))"; "a(w(1)) * b(w(0))"; "a(w(0)) * b(w(0))"; "a(w(1)) + b(w(1))" |]
+            $"reduce(method_for(halo<C, [0, 1]>) <@> lambda(w) -> {w[rng.Next 4]} + {w[rng.Next 4]}, (+))"
+        | 4 ->
+            let k = [| "x * y"; "x * y * y"; "abs(x - y)"; "x - y"; "if x > y then x - y else y - x"; "if x > y then x else y" |]
+            let over = if rng.Next 2 = 0 then "a, b" else "zip(a, b)"
+            let axes = if over = "a, b" then ", axes = 2" else ""
+            $"reduce(method_for({over}) <@> lambda(x, y) -> {k[rng.Next k.Length]}, (+){axes})"
+        | 5 -> (if rng.Next 2 = 0 then "prodsum(sort(a, lambda(v) -> v), sort(b, lambda(v) -> v))" else "prodsum(sort(a, lambda(v) -> v), b)")
+        | 6 -> $"(reduce(a, {big'}) + {(if rng.Next 2 = 0 then 1.0 else 2.0):F1} * reduce(b, {big'}))"
+        | 7 -> (if rng.Next 2 = 0 then "both(lambda(t) -> t * t, reduce(a, (+)), reduce(b, (+)))" else "first(lambda(t) -> t * t, reduce(a, (+)), reduce(b, (+)))")
+        | _ -> "reduce(a * b, (+)) / (reduce(a * a, (+)) * reduce(b * b, (+)) + 1.0)"
+    let head =
+        "type C = Idx<3>\nfunction both(g: Float64 -> Float64, x: Float64, y: Float64) -> Float64 = g(x) + g(y)\n"
+        + "function first(g: Float64 -> Float64, x: Float64, y: Float64) -> Float64 = g(x) + y\n"
+    let mutable fuzzProved = 0
+    let mutable fuzzRefused = 0
+    let mutable fuzzDisagree = []
+    for trial in 0 .. 139 do
+        let body = if rng.Next 3 = 0 then $"{row ()} * {row ()}" else row ()
+        let clause = if trial % 4 = 0 then "anticomm" else "comm"
+        let (j, _) = checkSrc (head + $"function f(a: Array<Float64 like C>, b: Array<Float64 like C>) where {clause}(a, b) -> Float64 =\n    {body}\n")
+        if provedIn j then fuzzProved <- fuzzProved + 1
+        if refusedIn j then fuzzRefused <- fuzzRefused + 1
+        if j.Contains "deduction had claimed a proof" then fuzzDisagree <- fuzzDisagree @ [ $"{clause}: {body}" ]
+    record (List.isEmpty fuzzDisagree && fuzzProved > 20 && fuzzRefused > 20)
+        $"random row kernels: no proof is contradicted by the evaluator ({fuzzProved} proved, {fuzzRefused} refused of 140)"
+        (String.concat " ;; " (List.truncate 4 fuzzDisagree))
+    // 11. THE OUTSIDE REVIEW OF THE VALUE SPLIT AND THE INDEXED FOLDS
+    //     (2026-12-16, two passes): the false claims it found PROVED, where the
+    //     evaluator cannot help (a range past its budget, a -0.0, a wrapping
+    //     minimum, an overflow, a nested loop, a Float32 literal), and the
+    //     lead's tie of two rounded sums. None may be PROVED.
+    let notProved (name: string) (src: string) =
+        let (j, _) = checkSrc src
+        record (not (provedIn j) && (refusedIn j || j.Contains "\"verdict\":")) $"review 11: {name} is not PROVED" (if refusedIn j then "refused" else "not proved")
+    notProved "a zip of two ranges that start apart"
+        ("let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]\nlet M = method_for(A, A) <@> lambda(x, y) where comm(x, y) ->\n"
+         + "    x * reduce(method_for(zip(2..200002, 0..200000)) <@> lambda(a, b) -> Float64(a), (+)) + y * reduce(method_for(zip(2..200002, 0..200000)) <@> lambda(a, b) -> Float64(b), (+)) |> compute\n")
+    let deep = "h(" |> List.replicate 70 |> String.concat ""
+    let close = ")" |> List.replicate 70 |> String.concat ""
+    notProved "a selection of a function that tells +0 from -0, behind the inlining budget"
+        ("function h(x: Float64) -> Float64 = x\nfunction z(x: Float64) -> Float64 = " + deep + "x" + close + "\nfunction g(x: Float64) -> Float64 = atan2(x, -1.0)\n"
+         + "let A: Array<Float64 like Idx<3>> = [0.0, -0.0, 1.0]\nlet M = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> 0.0 * z(a) + (if a < b then g(a) else g(b)) |> compute\n")
+    notProved "an integer magnitude below zero (the wrapped minimum)"
+        "let A: Array<Int64 like Idx<3>> = [4, 1, 2]\nlet M = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> if abs(x) < 0 then x - y else x + y |> compute\n"
+    notProved "an extent that follows the pair's values"
+        "let A: Array<Int64 like Idx<3>> = [1, 2, 3]\nlet M = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> extents(0..(x * 100)) + 0 * y |> compute\n"
+    notProved "a comparison of two products that may overflow"
+        "let A: Array<Float64 like Idx<3>> = [1.0e308, 1.5e308, 2.0]\nlet M = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> if 2.0 * a > 2.0 * b then a else b |> compute\n"
+    notProved "a tie of two sums that absorbed their small terms"
+        "let A: Array<Float64 like Idx<2>> = [1.0e-20, 2.0e-20]\nlet M = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> if a + 1.0 > b + 1.0 then log(abs(a)) else log(abs(b)) |> compute\n"
+    notProved "a row-raising map read as its own transpose"
+        ("type C = Idx<3>\nlet X: Array<Float64 like C> = [10.0, 20.0, 30.0]\nlet A: Array<Float64 like Idx<2>> = [1.0, 2.0]\nlet K = method_for(A, A) <@> lambda(p, q) where comm(p, q) -> {\n"
+         + "    let e1 = method_for(X) <@> lambda(c) -> (method_for(range<C>) <@> lambda(i) -> c + Float64(i))\n    let e2 = method_for(range<C>) <@> lambda(i) -> X + Float64(i)\n    p * e1(0, 1) + q * e2(0, 1)\n} |> compute\n")
+    let narrow (arms: string) =
+        "let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]\nlet M = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> if 16777217.0 == 16777216.0 then " + arms + " |> compute\n"
+    notProved "a comparison of two Float32 literals that round together" (narrow "x - y else x + y")
+    let (j11, _) = checkSrc (narrow "x + y else x - y")
+    record (not (refusedIn j11)) "review 11: a claim true because two Float32 literals round together is not refused" ""
+    notProved "two Strings joined"
+        "let A: Array<String like Idx<2>> = [\"a\", \"b\"]\nlet M = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> a + b |> compute\n"
     // THE CLAIM RESIDUE (deep review 2, decision 2; the twelve claims the
     // decisions round left CONSISTENT or UNEVALUATED), one rule at a time,
     // each with the false twin that must still be refused or left unproved.
@@ -504,9 +686,9 @@ let runRingProverTests () : BlockResult =
     let (ja3, _) = checkSrc (writing "a + b + W")
     // A3. A value that reads W as earlier calls left it (W = W + 1 reads it
     //     before writing it) depends on the call history, which compact
-    //     storage changes: refused BL4023 (G447), never judged.
-    record (not (provedIn ja3) && ja3.Contains "BL4023" && ja3.Contains "may depend on earlier calls")
-        "residue A3: a value that reads state earlier calls left is refused BL4023" ""
+    //     storage changes (G447): refused with two calls in a row.
+    record (not (provedIn ja3) && refusedIn ja3 && ja3.Contains "reads what earlier calls left")
+        "residue A3: a value that reads state earlier calls left is refused (BL4013, two calls in a row)" ""
     // A4. Written before it is read, on every path: the writes are followed.
     let fresh (value: string) = arr3 + "let m = method_for(I, I) <@> lambda(a, b) where comm(a, b) -> {\n    W = 0\n    W = W + a\n    " + value + "\n} |> compute\n"
     let (ja4, _) = checkSrc (fresh "W + b")
@@ -562,7 +744,7 @@ let runRingProverTests () : BlockResult =
           e32 (TExprUnaryOp (OpNeg, e32 (TExprBinOp (Elementwise, OpMul, e32 (TExprBinOp (Elementwise, OpSub, v32 1, v32 0)), lit32 1073741824L))))
           e32 (TExprBinOp (Elementwise, OpSub, e32 (TExprBinOp (Elementwise, OpMul, v32 0, lit32 65536L)), e32 (TExprBinOp (Elementwise, OpMul, v32 1, lit32 65536L)))) ]
         |> List.map (fun body ->
-            match Deduce.checkSwapLaw noInline (fun _ v -> v) (fun _ -> Deduce.SampleScalar) id ids[0] ids[1] [] true false true body with
+            match Deduce.checkSwapLaw noInline (fun _ v -> v) (fun _ -> Deduce.SampleScalar) id ids[0] ids[1] [] true true (fun _ -> false) body with
             | Deduce.LawRefuted _ -> false
             | _ -> true)
     record (boundary |> List.forall id) "evaluator: Int32 antisymmetric bodies at the wrap boundary are not refused"

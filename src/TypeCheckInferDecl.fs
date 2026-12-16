@@ -1750,12 +1750,12 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                             |> List.filter (fun k -> k >= 0 && k < typedParams.Length)
                             |> List.map (fun k -> typedParams[k].Name)
                         $"""{kw}({String.concat ", " names})"""
-                    // One verdict per group holding the pack; an UNEVALUATED one is
-                    // refused (BL4023, ClaimVerdicts.refuses).
+                    // One verdict per group holding the pack; an UNEVALUATED one
+                    // warns (BL4023, ClaimVerdicts.warns).
                     let recordPack (kw: string) (groups: int list list) (v: string) (r: string) : TypeError option =
-                        groups |> List.filter (List.contains packIndex)
-                        |> List.fold (fun (first: TypeError option) g ->
-                            Option.orElse (ClaimVerdicts.recordOrRefuse claimSpan funcDecl.Name (claimText kw g) v r) first) None
+                        for g in groups |> List.filter (List.contains packIndex) do
+                            ClaimVerdicts.recordVerdict env claimSpan funcDecl.Name (claimText kw g) v r
+                        None
                     // `proof`: the all-arity proof of this claim, if deduction has one.
                     // The evaluator still runs at the unrolled arities, and its
                     // counterexample outranks the proof (as for a claimed pair).

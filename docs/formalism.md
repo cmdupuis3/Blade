@@ -1840,7 +1840,8 @@ prints it (a `claims:` section; `--json` `claims`; the `ide check` payload's
   body(x, y), operand for operand) or EQUAL AS POLYNOMIALS (the ring normal
   form below: exact for wrapping integers; for floats the two orders may
   differ in the last place, because it reassociates), EQUAL BY CASES ON THE
-  ORDER OF THE PARAMETERS (below), or the TRANSPOSED law proved from the
+  ORDER OF THE PARAMETERS (below), EQUAL AS RATIONAL FUNCTIONS (over one
+  common denominator, below), or the TRANSPOSED law proved from the
   kernel; every claimed pair is proved, adjacent or not. A body that does
   not MENTION the pair at all (a syntactic fact, never inferred from how many
   samples ran) is PROVED too. Under `anticomm` a proof covers the sign law
@@ -1862,23 +1863,24 @@ prints it (a `claims:` section; `--json` `claims`; the `ide check` payload's
 - UNEVALUATED -- the evaluator stopped at a construct it does not run, a
   sample past its budget, or no sample completed at all (every evaluation
   was non-finite or panicked); the reason names which. Such a claim is
-  REFUSED, BL4023 (below);
+  accepted with the WARNING BL4023 (below);
 - LICENCE -- under `reynolds(...)` the clause is an iteration licence, not a
   claim about the bare kernel, and is never checked (§5.3).
 
-A CLAIM OUTSIDE WHAT THE CHECKER READS IS REFUSED (the owner's decision 2 of
-deep review 2): an UNEVALUATED claim is the error BL4023, naming the kernel or
-function, the clause, and the construct the evaluator stopped at, with the
-three ways forward -- rewrite the construct into one the checker reads, drop
+ONLY A CLAIM THAT PROVABLY CONTRADICTS THE CODE IS REFUSED (the owner's ruling
+of 2026-12-16, which softens decision 2 of deep review 2). An UNEVALUATED claim
+is accepted with the warning BL4023, which names the kernel or function, the
+clause, and the construct the evaluator stopped at, with the ways to do
+without trust -- rewrite the construct into one the checker reads, drop
 the clause (dense storage is always right), or `reynolds(...)`, which
 symmetrizes the kernel and makes the clause a licence. It applies to kernel,
-function and pack claims alike, in `check`, `plan`, the editor and a
-session. A CONSISTENT claim is still TRUSTED -- its storage is what it
-declares, so a false one returns wrong values -- and what it should do is a
-separate open question for the owner (`TypeCheckIde.ClaimVerdicts.refuses` is
-the one line that decides both). Before refusing, the checker settles by
+function and pack claims alike, in `check`, `run`, the editor and a
+session. A CONSISTENT claim is accepted without one; its line in `blade plan`
+says so. Both are TRUSTED: the storage is what the claim declares, so a false
+one returns wrong values (`TypeCheckIde.ClaimVerdicts.warns` is the one line
+that decides). The checker settles by
 PROOF what it can at the declared shape (proofs do not depend on the
-extent): a claim past the sampling budget is refused only when no prover
+extent), so a claim past the sampling budget warns only when no prover
 reads it. A `comm` on a FOLD kernel (`reduce(a, lambda(x, y) where comm(x, y)
 -> ..)`) gets its verdict the same way (`a - b` is BL4013, `symmetry/260`);
 the licence to reassociate the fold needs associativity besides (§2.4, *Fold
@@ -1930,8 +1932,12 @@ where the dense K(1, 0) is 503. So such a binding the body writes must be
 written whole, at the top level of the body, on every path, before anything
 reads it -- a read before that write, a read under a conditional write, a
 cell write, or a call of a function or lambda while one is unwritten (a
-callee may read it) makes the claim UNEVALUATED and refused, BL4023, "the
-value may depend on earlier calls" (`symmetry/264`, `265`; `{ G = 0; ... }`
+callee may read it) means the value MAY depend on earlier calls, and it is not
+judged from one state. It is put to the evaluator as dense storage runs it over
+a two-cell array -- f(a, a), f(a, b), f(b, a), each from the state the one
+before left -- and a difference between the last two refuses the claim, BL4013
+(`symmetry/264`, `265`); otherwise it is UNEVALUATED, "the value may depend on
+earlier calls" (`symmetry/253`; `{ G = 0; ... }`
 first is judged, `symmetry/242`). The same holds for a fold kernel's claim
 and a pack claim; a fold kernel that writes is never a reorder licence.
 
@@ -1964,8 +1970,12 @@ selects an arm on both sides, the same arm when the scrutinee is unchanged
 by the swap (`match x + y with | 0 -> 0 | _ -> x * y`), and cases when the
 swap permutes it (`match (x, y) with | (0, _) -> y | (_, 0) -> x | _ -> x +
 y`); each case's arms must obey the law (`symmetry/246` to `252`, `255`, `259`). The
-evaluator runs a match on a scalar or on a tuple of scalars written in place,
-with literal, wildcard, binder, tuple and guarded patterns. The parity tables
+evaluator runs a match on a scalar, on a tuple of scalars written in place or
+on a SUM TYPE, with literal, wildcard, binder, tuple, constructor and guarded
+patterns. A constructor pattern tests the value's tag (a condition both orders
+share; two tags exclude each other) and binds its payload, and the last arm
+of a match that names every constructor tests nothing (`symmetry/282`); a
+sum-type parameter is sampled at every pair of constructors (`283`). The parity tables
 that fuel suggestions keep the match.
 
 The counterexample evaluator runs §2.4 arithmetic: an integer kernel is
@@ -2017,7 +2027,11 @@ the cells (a scalar `fma` is one rounding, as written); `reduce` with a builtin 
 lambda folds the innermost axis as a left fold in ascending order, seeded or
 not; `prodsum` folds the cellwise products; `extents` answers a rank-1
 sample's length; a positional read `a(i)` reads the sample (out of range: not
-evaluated). A loop-object apply in the body -- written, or synthesized by
+evaluated); `sort` sorts the cells by the key's values, ascending and stable; a
+range, `range<I>` or `range<I, J>`, is its integers, and a halo window's centre
+and offsets are read as the loop reads them (`symmetry/270` to `272`); `reduce(..,
+axes = k)` folds every cell in row-major order. A function that calls one of
+its own parameters is read with the argument in its place (`280`, `281`). A loop-object apply in the body -- written, or synthesized by
 implicit lifting (`a - mean(a)` over a row is a map, `x * y` over two rows a
 co-iteration) -- runs on the samples with an evaluable kernel (a lambda, an
 operator section or a pure user function): each operand iterated down to the
@@ -2062,7 +2076,10 @@ swapped body, equal parameters are one value, and the two resolved bodies must
 agree in the ring normal form (be opposite for `anticomm`, which makes the
 case a = b zero). All orderings agreeing is PROVED, "equal by cases on the
 order of the parameters": exact for integers; for floats up to the sign of a
-zero (`if a < b then b - a else a - b`, `symmetry/136`, `182`). A NaN is not
+zero (`if a < b then b - a else a - b`, `symmetry/136`, `182`). A comparison of
+two differences or multiples that says the same exactly is that comparison: over
+floats `a - b > 0.0` is `a > b` (gradual underflow), `-a > -b` is `b > a` (a common
+factor is not dropped: two products may overflow alike). A NaN is not
 a value a Blade program holds: missing data is an index type's business.
 Every OTHER condition is a FREE CONDITION, named by its structure with each
 variable read as the input it reads on that side (after the swap and the
@@ -2073,7 +2090,13 @@ ordering every assignment of true / false to the free conditions the two
 sides ask for is tried (at most 6 of them, else no proof), one assignment
 serving both sides: a condition the swap leaves unchanged selects the same
 arm on both (`x + y == 0`), one it permutes is split into cases (`x == 0`
-against `y == 0`). A free condition `v == c` taken true PINS `v` to `c` in
+against `y == 0`). A COMPARISON is split by VALUE: `l op r` places one number T
+-- `l` itself against a literal `r`, else `l - r`, taken up to sign -- below, at
+or above a constant, so `abs(a) > abs(b)` and its swap, or `a - b > 1.0` and
+`b - a > 1.0`, are one T; places no one number takes are no case, and a tie
+between two exact values (integers, inputs, one function's value at each) is an
+equation that the two sides are compared under (`symmetry/275`,
+`276`); a tie of two rounded sums is not. A condition `v == c` taken true PINS `v` to `c` in
 that case (an integer, or a non-zero float: a float zero has two signs); an
 integer comparison of two constants is decided -- after the pins, and after
 `extents(a)` of a rank-1 array whose type declares its extent is read as that
@@ -2149,11 +2172,11 @@ lambda -- evaluates through the function's body with the arguments
 substituted, array arguments included; a block of plain `let`s (a `let` of a
 lambda included, applied where it is called) evaluates in order. Everything
 else stays unevaluable and the claim, unless a prover settles it, is
-UNEVALUATED and refused (BL4023): a captured function, Bool or whole array, a
+UNEVALUATED (the warning BL4023): a captured function, Bool or whole array, a
 structured array read or parameter (compound, sparse, ragged, orbit,
-Hermitian), a part of a compact group, a higher-order parameter, a recursive
-or effectful callee, a composed loop object, a `match` on a sum-type value or
-an array, a write into an array the body does not make, a kernel of a loop
+Hermitian), a part of a compact group, a recursive
+or effectful callee, a composed loop object, a range over an EnumIdx or with a
+run-time extent, a `match` on an array, a `let rec` in the body, a write into an array the body does not make, a kernel of a loop
 in the body that writes, a body too deep to walk. A row parameter whose
 every axis has one static extent of at most 8 is sampled at that extent only.
 
@@ -2176,9 +2199,22 @@ the operands, a math intrinsic or a cast (`abs` is even, so
 the alias root the evaluator samples by; a SymIdx slot's subscripts sorted, an
 AntisymIdx slot's sorted with the permutation's sign and zero on a repeat), a float
 division (`p * inv(q)`), `extents` (the two swapped rows have one shape). A
-comparison, an `if`, a `match` or a discontinuous float operation (`floor`,
-`ceil`, a float-to-integer cast, float `%`) is outside it: `if a < b then b - a
-else a - b` is left to the evaluator. An integer body is proved exactly
+fold over an index range is a symbol of its ranges and its cell's normal form
+over the index variables (the least form over the exchanges of axes with one
+range, when every axis is folded); a typed zero is 0, and a fold seeded with its
+own identity is unseeded. A
+comparison, an `if`, a `match`, a sort, a fold with a user kernel or a discontinuous float operation (`floor`,
+`ceil`, a float-to-integer cast, float `%`) is outside it: such an expression is a
+symbol named by its EXACT structure (the operands of `+ * == !=` in either order,
+which IEEE arithmetic makes exactly), equal only to the same computation on the
+same inputs, so `sort(a, k)` and `sort(b, k)` trade places under the swap and
+`if a < b then b - a
+else a - b` is left to the case split. EQUAL AS RATIONAL FUNCTIONS: a pair the
+normal form leaves unproved is compared once more over one common denominator,
+with `sqrt(p)^2 = p` and `|p|^2 = p^2` -- `a / (a + b) - 0.5` is `(a - b) / (2 (a +
+b))`, anticommutative wherever it is finite (`symmetry/277`). That form proves a
+claim only, never a fold's associativity: a reordered fold could meet a zero
+denominator the written order does not. An integer body is proved exactly
 (Z / 2^64 is a ring); a float body is proved over the reals, and a declared
 `comm`/`anticomm` stands on exactly that. A ring proof changes nothing that is
 emitted: storage follows the declaration, and an undeclared kernel it proves

@@ -84,6 +84,11 @@ let kernelClaimCheck (env: TypeEnv) (owner: string) (ps: TypedParam list) (body:
         | IRTScalar (ETComplex64 | ETComplex128) -> true
         | ArrayElem arr -> complexElemT arr.ElemType
         | _ -> false
+    let rec textElemT (t: IRType) =
+        match IR.stripUnits (env.Shared.Subst.Resolve t) with
+        | IRTScalar ETString -> true
+        | ArrayElem arr -> textElemT arr.ElemType
+        | _ -> false
     let rec intElemT (t: IRType) =
         match IR.stripUnits (env.Shared.Subst.Resolve t) with
         | IRTIdxTagged (inner, _) -> intElemT inner
@@ -125,8 +130,35 @@ let kernelClaimCheck (env: TypeEnv) (owner: string) (ps: TypedParam list) (body:
     let pairOutcome (negate: bool) (provedLaw: Blade.Deduce.Parity)
                     (mk: string * string * string -> TypeError) (p: int, q: int)
                     : Result<string * string, TypeError> =
+      let (a, b) = (ps[p], ps[q])
+      let others = ps |> List.indexed |> List.filter (fun (k, _) -> k <> p && k <> q) |> List.map snd
+      // Complexity is judged per pair (an operand slot of the pair, or any
+      // operand when rows and params are not 1:1); integer semantics likewise.
+      let isComplex =
+          if ps.Length = arrayTypes.Length then slotElemIs complexElemT [ p; q ]
+          else slotElemIs complexElemT []
+      let isInt = [ p; q ] |> List.exists (fun k -> k < arrayTypes.Length && intElemT (arrayTypes[k].ElemType))
+      // String operands: `+` joins in order. The parity tables read the types the
+      // body had when it was first checked, still open, so only the provers that
+      // resolve them answer, and the evaluator has no Strings.
+      let isText = slotElemIs textElemT [ p; q ]
+      let refusal (w: Blade.Deduce.LawWitness) (note: string) =
+          let named =
+              w.Fixed |> List.choose (fun (id, c) ->
+                  others |> List.tryFind (fun o -> o.VarId = id) |> Option.map (fun o -> (o.Name, c)))
+          let text = swapWitnessText a.Name b.Name named negate w + note
+          match w.Failure with
+          | Blade.Deduce.DiagonalNonzero _ -> AnticommDiagonalNonzero (a.Name, b.Name, text)
+          | Blade.Deduce.SwapLawFails _ -> mk (a.Name, b.Name, text)
       match stale with
-      | Some n -> Ok (ClaimVerdicts.unevaluated, ClaimVerdicts.staleReason n)
+      // A value that may read what earlier calls left: refused when two calls
+      // in a row show the difference, else not judged.
+      | Some n ->
+          (match (if isComplex then Blade.Deduce.LawUnevaluated "a complex element type"
+                  else Blade.Deduce.checkSwapLawInSequence (witnessInlineFn env) (witnessArrayKey env) shapeOf env.Shared.Subst.Resolve
+                          a.VarId b.VarId (others |> List.map (_.VarId)) negate isInt (isEnumIndexTag env) body) with
+           | Blade.Deduce.LawRefuted w -> Error (refusal w "")
+           | _ -> Ok (ClaimVerdicts.unevaluated, ClaimVerdicts.staleReason n))
       | None ->
         let resolver (cid: IRId) =
             match env.Shared.FuncSignParities.TryGetValue cid with
@@ -136,7 +168,7 @@ let kernelClaimCheck (env: TypeEnv) (owner: string) (ps: TypedParam list) (body:
             match shapeOf id with
             | Blade.Deduce.SampleArray (r, _, _, _) -> Some r
             | Blade.Deduce.SampleScalar -> Some 0
-            | Blade.Deduce.SampleTuple _ | Blade.Deduce.SampleUnsupported _ -> None
+            | Blade.Deduce.SampleTuple _ | Blade.Deduce.SampleSum _ | Blade.Deduce.SampleUnsupported _ -> None
         let scalarParams =
             ps |> List.filter (fun x ->
                 match IR.stripUnits (env.Shared.Subst.Resolve x.Type) with
@@ -151,20 +183,16 @@ let kernelClaimCheck (env: TypeEnv) (owner: string) (ps: TypedParam list) (body:
         // Every deductive prover on the claimed pair, adjacent or not
         // (Deduce.provePair); an adjacent pair stage 3 proved keeps that proof.
         let proof =
-            if q = p + 1 && p < stage3Pairs.Length && stage3Pairs[p] = provedLaw then
+            if isText then
+                if Blade.Deduce.ringPairLawsWith (constructorsOf env) (witnessInlineFn env) (witnessArrayKey env) env.Shared.Subst.Resolve [ (ps[p].VarId, ps[q].VarId) ] body = [ Some provedLaw ]
+                then Some Blade.Deduce.ProofRing
+                else None
+            elif q = p + 1 && p < stage3Pairs.Length && stage3Pairs[p] = provedLaw then
                 if Blade.Deduce.tablesPairLaw resolver (ps[p].VarId) (ps[q].VarId) body = provedLaw then Some Blade.Deduce.ProofMirror
                 else Some Blade.Deduce.ProofRing
             else
-                Blade.Deduce.provePair (witnessInlineFn env) (witnessArrayKey env) env.Shared.Subst.Resolve resolver rankOf scalarParams
+                Blade.Deduce.provePair (constructorsOf env) (witnessInlineFn env) (witnessArrayKey env) env.Shared.Subst.Resolve resolver rankOf scalarParams
                     (ps[p].VarId) (ps[q].VarId) negate body
-        // Complexity is judged per pair (an operand slot of the pair, or any
-        // operand when rows and params are not 1:1); integer semantics likewise.
-        let isComplex =
-            if ps.Length = arrayTypes.Length then slotElemIs complexElemT [ p; q ]
-            else slotElemIs complexElemT []
-        let (a, b) = (ps[p], ps[q])
-        let others = ps |> List.indexed |> List.filter (fun (k, _) -> k <> p && k <> q) |> List.map snd
-        let isInt = [ p; q ] |> List.exists (fun k -> k < arrayTypes.Length && intElemT (arrayTypes[k].ElemType))
         // The evaluator runs on EVERY claimed pair, proved or not, in the pass
         // that records and reports (`recordable`, rows as rows): its
         // counterexample outranks a proof (ClaimVerdicts.decide). The scalar-
@@ -176,19 +204,13 @@ let kernelClaimCheck (env: TypeEnv) (owner: string) (ps: TypedParam list) (body:
         // no declaration behind it.
         let outcome =
             if isComplex || (not recordable && proof.IsSome && not negate) then None
+            elif isText then Some (Blade.Deduce.LawUnevaluated "a String value")
             else
                 Some (Blade.Deduce.checkSwapLaw (witnessInlineFn env) (witnessArrayKey env) shapeOf env.Shared.Subst.Resolve
-                          a.VarId b.VarId (others |> List.map (_.VarId)) negate false isInt body)
+                          a.VarId b.VarId (others |> List.map (_.VarId)) negate isInt (isEnumIndexTag env) body)
         match ClaimVerdicts.decide proof negate (Blade.Deduce.isDivisionFreePolynomial body) outcome with
         | Ok vr -> Ok vr
-        | Error (w, note) ->
-            let named =
-                w.Fixed |> List.choose (fun (id, c) ->
-                    others |> List.tryFind (fun o -> o.VarId = id) |> Option.map (fun o -> (o.Name, c)))
-            let text = swapWitnessText a.Name b.Name named negate w + note
-            match w.Failure with
-            | Blade.Deduce.DiagonalNonzero _ -> Error (AnticommDiagonalNonzero (a.Name, b.Name, text))
-            | Blade.Deduce.SwapLawFails _ -> Error (mk (a.Name, b.Name, text))
+        | Error (w, note) -> Error (refusal w note)
     let check (kw: string) (groups: int list list) (negate: bool) (provedLaw: Blade.Deduce.Parity)
               (mk: string * string * string -> TypeError) : TypeError option =
         if List.isEmpty groups || ps.Length < 2 then None
@@ -210,23 +232,21 @@ let kernelClaimCheck (env: TypeEnv) (owner: string) (ps: TypedParam list) (body:
             match walk (claimedPairs groups |> List.filter valid) [] with
             | Error e -> Some e
             | Ok results ->
-                // One verdict per declared group; an UNEVALUATED one is refused
-                // (BL4023, ClaimVerdicts.refuses) in the pass that records.
-                if not recordable then None
-                else
-                    groups |> List.fold (fun (first: TypeError option) g ->
+                // One verdict per declared group; an UNEVALUATED one warns
+                // (BL4023, ClaimVerdicts.warns) in the pass that records.
+                if recordable then
+                    for g in groups do
                       let members = g |> List.distinct |> List.sort |> List.filter (fun k -> k >= 0 && k < ps.Length)
                       // A group naming fewer than two parameters claims nothing.
-                      if members.Length < 2 then first
-                      else
+                      if members.Length >= 2 then
                         let mine =
                             results |> List.choose (fun ((p, q), (v, r)) ->
                                 if List.contains p members && List.contains q members then
                                     Some ($"{ps[p].Name}, {ps[q].Name}", v, r)
                                 else None)
                         let (v, r) = ClaimVerdicts.combine mine
-                        let refusal = ClaimVerdicts.recordOrRefuse kernelSpan owner (groupText kw g) v (if ClaimVerdicts.refuses v then r else r + writeNote)
-                        Option.orElse refusal first) None
+                        ClaimVerdicts.recordVerdict env kernelSpan owner (groupText kw g) v (if ClaimVerdicts.warns v then r else r + writeNote)
+                None
     check "comm" commGroups false Blade.Deduce.PInv CommContradictsWitness
     |> Option.orElseWith (fun () ->
         check "anticomm" antisymGroups true Blade.Deduce.PNeg AnticommContradictsWitness)
@@ -234,7 +254,7 @@ let kernelClaimCheck (env: TypeEnv) (owner: string) (ps: TypedParam list) (body:
 /// THE CLAIM CHECK OF A FOLD KERNEL (ledger G444; the owner's decision 2): a
 /// `where comm` / `where anticomm` on the lambda a `reduce` folds with gets a
 /// verdict by the same machinery as a loop-object kernel's -- REFUTED is
-/// BL4013, UNEVALUATED BL4023, and it is recorded under `claims:`. Each
+/// BL4013, UNEVALUATED warns (BL4023), and it is recorded under `claims:`. Each
 /// parameter is sampled by its own type (a fold folds cells, or rows of a
 /// rank the type says). Run once the fold is typed, so the parameters are
 /// unified with the operand's cells. A named function as the kernel (its eta

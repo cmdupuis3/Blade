@@ -518,8 +518,8 @@ module Codes =
             "BL4022", "stage would change a zero of an uncomputed guard or choice"
             // BL4023: a `comm` / `anticomm` claim left UNEVALUATED -- deduction
             // does not prove it and the counterexample evaluator stops at a
-            // construct it does not run (owner's decision 2 of deep review 2:
-            // refused, not trusted; TypeCheckIde.ClaimVerdicts.refuses).
+            // construct it does not run. A WARNING: the claim is taken on trust
+            // (the owner's ruling of 2026-12-16; TypeCheckIde.ClaimVerdicts.warns).
             "BL4023", "symmetry claim outside what the checker reads"
             // BL5xxx: elaborators
             "BL5000", "ml elaboration error"

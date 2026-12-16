@@ -530,14 +530,15 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   printed by `blade plan` (`claims:`): PROVED (mirror-exact by the parity tables, or equal as polynomials by the ring normal form),
   REFUTED (BL4013, a counterexample -- rows are sampled as rows), CONSISTENT (no counterexample,
   not proved), UNEVALUATED (the evaluator stops at a named construct), LICENCE (`reynolds`).
-  An UNEVALUATED claim is REFUSED, BL4023 (rewrite the construct, drop the clause, or
-  `reynolds`); a CONSISTENT one is still TRUSTED, and a false one returns wrong values
-  (`ClaimVerdicts.refuses` is the one line deciding which verdicts are refused). The evaluator
+  Only a claim that PROVABLY contradicts the code is refused (REFUTED); an UNEVALUATED one is
+  accepted with the WARNING BL4023 and a CONSISTENT one silently, both TRUSTED: a false one returns
+  wrong values (`ClaimVerdicts.warns` is the one line deciding which verdicts warn). The evaluator
   follows writes in order (a read after a write sees it, both orders from one state; a value that
-  reads a captured mutable before writing it on every path depends on earlier calls: BL4023, G447),
-  reads no body of a reassigned name (G448), holds tuples, and runs
-  `match` on scalars and tuples; the provers read a match as its `if` chain. A CONSISTENT claim in
-  the corpus, the examples or the docs (symmetry/244's scratch array is the one kept on purpose) is a
+  reads what earlier calls left is refused when two calls in a row differ, else it warns, G447),
+  reads no body of a reassigned name (G448), holds tuples and sum types, and runs
+  `match`, sorts, folds over ranges and halo windows, and passed-in functions; the provers read the
+  same, split conditions by VALUE, and compare quotients over one denominator. A CONSISTENT claim in
+  the corpus, the examples or the docs is a
   checker gap to close (formalism §4 lists the rules, `blade test ring-prover` holds them), not a claim to
   leave trusted.
 - **Named runtime functions can self-recurse; mutual recursion is rejected (BL2001)** — a

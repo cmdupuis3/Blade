@@ -498,10 +498,6 @@ type TypeError =
     // wrap), and a body can obey the law off the diagonal and lie on it.
     // Same code (BL4013).
     | AnticommDiagonalNonzero of param1: string * param2: string * witness: string
-    // A `comm` / `anticomm` claim neither deduction nor the counterexample
-    // evaluator could settle (verdict UNEVALUATED, TypeCheckIde.ClaimVerdicts.refuses):
-    // the owner's decision 2 refuses it instead of trusting it. BL4023.
-    | ClaimUnevaluated of owner: string * claim: string * reason: string
     | AntisymmContradictsBody of param1: string * param2: string
     // The Hermitian third of the pair-swap contradiction family: the body
     // provably CONJUGATES under the swap (f(y,x) = conj(f(x,y)), deduced

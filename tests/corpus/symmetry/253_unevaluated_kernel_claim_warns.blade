@@ -1,0 +1,18 @@
+// TEST: Unevaluated Kernel Claim Warns
+// WARN: BL4023
+// A claim the checker cannot read is accepted, with a warning (the owner's
+// ruling of 2026-12-16: only a claim that provably contradicts the code is
+// refused). The kernel writes a cell of a captured array and reads it back:
+// one cell's write is not a write of the whole array, so the read counts as
+// a read of what earlier calls left (G447), and no prover or evaluator
+// judges the value. Here the claim is true: the cell holds a when it is read.
+let A: Array<Float64 like Idx<4>> = [1.0, -2.0, 3.5, 0.25]
+let mut B: Array<Float64 like Idx<4>> = [0.0, 0.0, 0.0, 0.0]
+let K = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> {
+    B(0) = a
+    B(0) + b
+} |> compute
+let k01 = K(0, 1)
+let k10 = K(1, 0)
+// EXPECT: k01 = -1.0
+// EXPECT: k10 = -1.0

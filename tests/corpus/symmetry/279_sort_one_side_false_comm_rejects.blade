@@ -1,0 +1,8 @@
+// TEST: Sort One Side False Comm (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: provably NOT commutative
+// Only the first row is sorted: the false twin of symmetry/278.
+type R = Idx<3>
+type C = Idx<4>
+let Y: Array<Float64 like R, C> = [[2.0, -1.0, 3.0, 5.0], [1.0, 4.0, -2.0, 3.0], [-3.0, 6.0, 1.0, 2.0]]
+let K = method_for(Y, Y) <@> lambda(a, b) where comm(a, b) -> prodsum(sort(a, lambda(v) -> v), b) |> compute

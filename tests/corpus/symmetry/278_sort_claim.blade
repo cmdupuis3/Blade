@@ -1,0 +1,12 @@
+// TEST: Sort Claim
+// A sort is a function of the array it sorts: the checker names it by its
+// exact structure, and prodsum commutes (2026-12-16).
+type R = Idx<3>
+type C = Idx<4>
+let Y: Array<Float64 like R, C> = [[2.0, -1.0, 3.0, 5.0], [1.0, 4.0, -2.0, 3.0], [-3.0, 6.0, 1.0, 2.0]]
+let K = method_for(Y, Y) <@> lambda(a, b) where comm(a, b) ->
+    prodsum(sort(a, lambda(v) -> v), sort(b, lambda(v) -> v)) |> compute
+let k01 = K(0, 1)
+let k10 = K(1, 0)
+// EXPECT: k01 = 33.0
+// EXPECT: k10 = 33.0

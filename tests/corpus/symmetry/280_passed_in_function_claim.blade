@@ -1,0 +1,14 @@
+// TEST: Passed In Function Claim
+// A function that calls one of its own parameters is read through with the
+// argument in its place, a lambda or a named function (2026-12-16).
+let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+function both(g: Float64 -> Float64, x: Float64, y: Float64) -> Float64 = g(x) + g(y)
+function cube(t: Float64) -> Float64 = t * t * t
+let K = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> both(lambda(t) -> t * t, a, b) |> compute
+let N = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> both(cube, a, b) |> compute
+let k12 = K(1, 2)
+let k21 = K(2, 1)
+let n12 = N(1, 2)
+// EXPECT: k12 = 20.0
+// EXPECT: k21 = 20.0
+// EXPECT: n12 = 72.0

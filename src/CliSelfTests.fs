@@ -697,7 +697,7 @@ let private cliVerbsUsageLaterCases : CliCase list =
       // deduction (here the ring normal form, which the parity tables miss),
       // CONSISTENT (evaluated at every sample, not proved), LICENCE (under
       // reynolds); UNEVALUATED (the evaluator stops at a named construct) is
-      // refused, BL4023 (the case after the next two).
+      // accepted with the warning BL4023 (the case after the next two).
       // Corpus witnesses: symmetry/179 to 182, 058 and 240 to 259.
       { cliCase with
           Name = "cli: `plan` prints one verdict line per declared symmetry claim"
@@ -706,7 +706,7 @@ let private cliVerbsUsageLaterCases : CliCase list =
               "let A: Array<Float64 like Idx<4>> = [1.0, -2.0, 3.5, 0.25]\n"
               + "let W: Array<Float64 like Idx<3>, Idx<2>> = [[1.0, 2.0], [0.5, -1.0], [3.0, 0.25]]\n"
               + "let p = method_for(W, W) <@> lambda(a: T^1, b: T^1) where comm(a, b) -> reduce(a * b + a + b, (+)) |> compute\n"
-              + "let c = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> reduce([a, b], lambda(u, v) -> if u > v then u else v) |> compute\n"
+              + "let c = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> if a > b then 1.0 / a else 1.0 / b |> compute\n"
               + "let mut G: Float64 = 0.0\n"
               + "let u = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> { G = 0.0; G = G + a; G + b } |> compute\n"
               + "let d = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> if a < b then b - a else a - b |> compute\n"
@@ -718,7 +718,9 @@ let private cliVerbsUsageLaterCases : CliCase list =
             [ ExitIs 0
               OutHas "claims: 6 declared symmetry claim(s)"
               OutHas "comm(a, b) on <kernel> @ 3:30: PROVED -- equal as polynomials"
-              OutHas "comm(a, b) on <kernel> @ 4:30: CONSISTENT -- no counterexample at 7 evaluated sample(s)"
+              // 1 / max(a, b): at +0 and -0 the two orders are two infinities,
+              // so no prover claims it.
+              OutHas "comm(a, b) on <kernel> @ 4:30: CONSISTENT -- no counterexample at 14 evaluated sample(s)"
               // A kernel whose value reads what it writes is judged with the
               // writes followed (decision 2); one that only counts its calls is
               // judged on its value.
@@ -741,25 +743,48 @@ let private cliVerbsUsageLaterCases : CliCase list =
             [ ExitIs 0; OutHas "\"claims\":[{\"line\":3,\"col\":30"
               OutHas "\"owner\":\"<kernel>\",\"claim\":\"comm(a, b)\",\"verdict\":\"PROVED\""
               OutHas "\"owner\":\"<kernel>\",\"claim\":\"comm(a, b)\",\"verdict\":\"CONSISTENT\"" ] }
-      // An UNEVALUATED claim is refused, BL4023 (the owner's decision 2 of
+      // An UNEVALUATED claim warns, BL4023 (the owner's ruling of 2026-12-16 on
       // deep review 2), in `plan` as in `check`, and the editor check still
-      // carries its verdict beside the error.
+      // carries its verdict beside the warning.
       { cliCase with
-          Name = "cli: a claim outside what the checker reads is refused (BL4023), naming the construct"
+          Name = "cli: a claim outside what the checker reads is accepted with a warning (BL4023), naming the construct"
           Files =
             [ ("unevaluated.blade",
               "let A: Array<Float64 like Idx<4>> = [1.0, -2.0, 3.5, 0.25]\n"
               + "let mut B: Array<Float64 like Idx<4>> = [0.0, 0.0, 0.0, 0.0]\n"
               + "let u = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> { B(0) = a; B(0) + b } |> compute\n") ]
-          Args = [ "plan"; "unevaluated.blade" ]
-          Expect = [ ExitIsNot 0; ErrHas "BL4023"; ErrHas "it reads `B` before the body has written the whole of it" ]
+          Args = [ "check"; "unevaluated.blade" ]
+          Expect = [ ExitIs 0; ErrHas "warning[BL4023]"; ErrHas "taken on trust"; ErrHas "it reads `B` before the body has written the whole of it" ]
           Detail = OnFail ErrText }
       { cliCase with
-          Name = "cli: `ide check --json` carries a refused claim's UNEVALUATED verdict beside its BL4023"
+          Name = "cli: `ide check --json` carries an unread claim's UNEVALUATED verdict beside its BL4023 warning"
           Args = [ "ide"; "check"; "--json"; "unevaluated.blade" ]
           Expect =
-            [ OutHas "BL4023"
+            [ ExitIs 0; OutHas "BL4023"; OutHas "\"severity\":\"warning\""
               OutHas "\"verdict\":\"UNEVALUATED\",\"reason\":\"the value may depend on earlier calls: it reads `B` before the body has written the whole of it" ] }
+      // What the provers read since 2026-12-16 (ledger G496 to G499): one claim
+      // per shape, each PROVED, none warned about.
+      { cliCase with
+          Name = "cli: claims over ranges, generic rows, values compared, quotients, sorts and passed-in functions are PROVED (G496-G499)"
+          Files =
+            [ ("shapes.blade",
+              "from stats import mean\ntype C = Idx<4>\n"
+              + "let A: Array<Float64 like Idx<3>> = [1.0, 2.5, -3.0]\n"
+              + "let Y: Array<Float64 like Idx<2>, C> = [[2.0, -1.0, 3.0, 5.0], [1.0, 4.0, -2.0, 3.0]]\n"
+              + "function both(g: Float64 -> Float64, x: Float64, y: Float64) -> Float64 = g(x) + g(y)\n"
+              + "function form(a: Array<Float64 like C>, b: Array<Float64 like C>) where comm(a, b) -> Float64 = reduce(method_for(range<C>, range<C>) <@> lambda(i, j) -> a(i) * b(j) * Float64(i * j), (+), axes = 2)\n"
+              + "let k7 = method_for(Y, Y) <@> lambda(a, b) where comm(a, b) -> mean((a - mean(a)) * (b - mean(b))) |> compute\n"
+              + "let k8 = method_for(Y, Y) <@> lambda(a, b) where comm(a, b) -> reduce(a * b, (+)) / (sqrt(reduce(a * a, (+))) * sqrt(reduce(b * b, (+)))) |> compute\n"
+              + "let k9 = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> if abs(a) > abs(b) then a * a else b * b |> compute\n"
+              + "let k10 = method_for(A, A) <@> lambda(a, b) where anticomm(a, b) -> a / (a + b) - 0.5 |> compute\n"
+              + "let k11 = method_for(Y, Y) <@> lambda(a, b) where comm(a, b) -> prodsum(sort(a, lambda(v) -> v), sort(b, lambda(v) -> v)) |> compute\n"
+              + "let k12 = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> both(lambda(t) -> t * t, a, b) |> compute\n") ]
+          Args = [ "plan"; "shapes.blade" ]
+          Expect =
+            [ ExitIs 0
+              OutHas "comm(a, b) on form @ 6:10: PROVED"; OutHas "@ 7:31: PROVED"; OutHas "@ 8:31: PROVED"; OutHas "@ 9:31: PROVED -- equal by cases"
+              OutHas "@ 10:32: PROVED -- equal as rational functions"; OutHas "@ 11:32: PROVED"; OutHas "@ 12:32: PROVED" ]
+          Detail = OnFail (OutHead 4000) }
       // A fold's reorder licence needs associativity besides the `comm`
       // claim (ledger G444): a commutative, non-associative kernel keeps the
       // serial chain and `plan` says why; an associative user kernel keeps

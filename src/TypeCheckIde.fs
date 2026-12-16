@@ -170,12 +170,14 @@ module ClaimVerdicts =
     let consistent = "CONSISTENT"
     let unevaluated = "UNEVALUATED"
     let licence = "LICENCE"
-    /// WHICH VERDICTS ARE REFUSED (the owner's decision 2 of deep review 2:
-    /// a claim outside what the checker reads is refused, BL4023, not
-    /// trusted). The one place the choice lives: CONSISTENT stays accepted
-    /// for now -- adding `|| v = consistent` would refuse it too.
-    let refuses (v: string) = v = unevaluated
-    /// The reason of a claim whose value reads state earlier calls left (G447).
+    /// WHAT A VERDICT DOES (the owner's ruling of 2026-12-16, which softens
+    /// decision 2 of deep review 2): only a claim that provably contradicts the
+    /// code is refused -- REFUTED, BL4013. Everything else is accepted: a
+    /// CONSISTENT claim silently (its line in `blade plan` says so), an
+    /// UNEVALUATED one with the warning BL4023. This is the one place the
+    /// choice lives.
+    let warns (v: string) = v = unevaluated
+    /// The reason of a claim whose value may read state earlier calls left (G447).
     let staleReason (name: string) =
         $"the value may depend on earlier calls: it reads `{name}` before the body has written the whole of it on every path, so it can return what earlier calls left there, and compact storage changes which calls happen and in what order"
     /// The plan rule the records carry.
@@ -202,25 +204,34 @@ module ClaimVerdicts =
               Subject = $"{claim} on {owner}"
               Outcome = Blade.Effects.Applied
               Evidence = [ $"verdict: {verdict}"; $"reason: {reason}" ] }
-    /// Record one claim's verdict and answer its refusal (BL4023) when
-    /// `refuses` says so. A compiler-made copy (`t__share1`) is its source's
-    /// claim: neither recorded nor refused twice.
-    let recordOrRefuse (span: Span) (owner: string) (claim: string) (verdict: string) (reason: string) : TypeError option =
+    /// The warning on a claim that could not be checked.
+    let warningText (owner: string) (claim: string) (reason: string) : string =
+        let on, risk, dropped =
+            if owner = "<fold kernel>" then
+                "this fold kernel", "if it is false, a reordered fold returns a wrong value", "without it the fold runs in order, the ascending left fold"
+            else
+                (if owner = "<kernel>" then "this kernel" else $"`{owner}`"), "if it is false, half the output is read back wrong", "dense storage is always right"
+        $"`where {claim}` on {on} could not be checked, so it is taken on trust: neither deduction proves it nor the counterexample evaluator can run the body ({reason}). Make sure it holds: {risk}. To have it checked, rewrite the construct the checker stops at; to do without it, drop the clause ({dropped}) or wrap the kernel in reynolds(...), which symmetrizes it."
+    /// Record one claim's verdict, with its warning (BL4023) when `warns` says
+    /// so. A compiler-made copy (`t__share1`) is its source's claim: neither
+    /// recorded nor warned about twice.
+    let recordVerdict (env: TypeEnv) (span: Span) (owner: string) (claim: string) (verdict: string) (reason: string) : unit =
         record span owner claim verdict reason
-        if refuses verdict && not (isDeclCopy owner) then Some (ClaimUnevaluated (owner, claim, reason))
-        else None
+        if warns verdict && not (isDeclCopy owner) then emitWarning env "BL4023" span (warningText owner claim reason)
     /// The two kinds of proof. The parity tables prove a MIRROR-EXACT law:
     /// both orders of the body are the same floating-point computation. The
     /// ring normal form proves equality as polynomials: exact for (wrapping)
     /// integers, and for floats up to rounding, because it reassociates.
     let provedMirror = "mirror-exact (the parity tables: both orders are the same floating-point computation)"
     let provedRing = "equal as polynomials (the ring normal form: exact for integers; floats up to rounding)"
+    let provedRational = "equal as rational functions (over one common denominator, wherever both are finite; floats up to rounding)"
     let provedCases = "equal by cases on the order of the parameters and the truth of the other conditions (exact for integers; for floats up to the sign of a zero)"
     /// The reason text of a proof of one pair.
     let rec proofText (k: Blade.Deduce.ProofKind) : string =
         match k with
         | Blade.Deduce.ProofMirror -> provedMirror
         | Blade.Deduce.ProofRing -> provedRing
+        | Blade.Deduce.ProofRational -> provedRational
         | Blade.Deduce.ProofCases -> provedCases
         | Blade.Deduce.ProofTransposed inner ->
             let kind =

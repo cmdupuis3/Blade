@@ -1,0 +1,20 @@
+// TEST: Generic Row Similarity Comm
+// Claims on rows of an open element type (2026-12-16): a fold's seed is a
+// typed zero there, and `mean` from stats divides by a type-variable cast;
+// the checker reads both. Cosine similarity, a covariance and a correlation
+// with the library's mean, each PROVED.
+from stats import mean
+type R = Idx<3>
+type C = Idx<2>
+let Y: Array<Float64 like R, C> = [[3.0, 4.0], [4.0, 3.0], [-3.0, 4.0]]
+let cosine = method_for(Y, Y) <@> lambda(a, b) where comm(a, b) ->
+    reduce(a * b, (+)) / (sqrt(reduce(a * a, (+))) * sqrt(reduce(b * b, (+)))) |> compute
+let cov = method_for(Y, Y) <@> lambda(a, b) where comm(a, b) -> mean((a - mean(a)) * (b - mean(b))) |> compute
+let c01 = cosine(0, 1)
+let c10 = cosine(1, 0)
+let v02 = cov(0, 2)
+let v20 = cov(2, 0)
+// EXPECT: c01 = 0.96
+// EXPECT: c10 = 0.96
+// EXPECT: v02 = 1.75
+// EXPECT: v20 = 1.75

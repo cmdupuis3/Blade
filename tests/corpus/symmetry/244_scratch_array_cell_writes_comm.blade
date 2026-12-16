@@ -1,8 +1,8 @@
 // TEST: Scratch Array Cell Writes Comm
 // A kernel that writes the cells of an array it makes, then reads them: the
 // evaluator follows the cell writes (the array has no other name, so no
-// view can alias it). t(0) * t(1) is x * y: no counterexample, and the
-// claim is CONSISTENT -- accepted (the provers do not read cell writes).
+// view can alias it), and so do the provers: t(0) * t(1) + (t(0) + t(1)) is
+// x * y + (x + y), PROVED.
 let A: Array<Int32 like Idx<5>> = [0, 1, -1, 2, 3]
 let K = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> {
     let t = [0, 0]
