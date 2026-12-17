@@ -1,0 +1,13 @@
+// TEST: Irregular licensed loops retain their values across length cutoffs
+let x = Float64([1.0, 2.0, 3.0])
+let triangle = method_for(x, x) <@> lambda(a, b) where comm(a, b), omp(a: 1) -> a + b |> compute
+let diag = triangle(2, 2)
+let off = triangle(0, 2)
+let l = method_for(x)
+let a, b = (l <@> lambda(v) where omp(v: 1) -> v + 1.0) <&!> (l <@> lambda(v) where omp(v: 1) -> v * 2.0) |> compute
+let sa = reduce(a, (+))
+let sb = reduce(b, (+))
+// EXPECT: diag = 6.0
+// EXPECT: off = 4.0
+// EXPECT: sa = 9.0
+// EXPECT: sb = 12.0

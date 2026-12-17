@@ -1995,7 +1995,8 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
     // the old value, as the assignment's semantics require; the copy-in-place
     // path then applies to the `target = temp` shape as it does to a written
     // `let`.
-    | IRAssign ((LVVar _) as target, v) ->
+    // (a whole ROW's store too: its cells are copied, so its value needs a name)
+    | IRAssign (target, v) when (match target with LVVar _ -> true | _ -> (rowStoreOf target).IsSome) ->
         let v' = liftExpr lc v
         let (peeled, inner) = peelLetChain v'
         let arrayTyped = (match typeOf inner with ArrayElem _ -> true | _ -> false)
@@ -2005,6 +2006,10 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
                 || (match inner with
                     | IRApplyCombinator _ | IRComposeApply _ | IRCompute _ -> true
                     | IRBinOp _ | IRUnaryOp _ -> true
+                    // a call's result is named too: the owned move (gaps G92, G508)
+                    // judges a NAMED fresh value, and the call has read the old
+                    // array before the target is touched
+                    | IRApp _ -> true
                     | _ -> false))
         if allocating then
             let id = builder.FreshId()

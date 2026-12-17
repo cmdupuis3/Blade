@@ -88,6 +88,23 @@ namespace nested_array_utilities {
     // Array<T, 1> view over the group's slice (`.extents[0]`).
     template<typename T>
     constexpr size_t group_row_len(const RaggedRow<T>& r) { return r.len; }
+
+    // The store of a whole row, `g(i) = v` (gap G512): v's cells are copied into
+    // the row g already has, so no pointer of v's is left in g. `row` is g's row,
+    // `extents` its trailing extents. False: the two shapes differ.
+    template<typename P, typename T, size_t N>
+    bool store_row(P row, const size_t* extents, const Array<T, N>& v) {
+        size_t cells = 1;
+        for (size_t d = 0; d < N; d++) {
+            if (v.extents[d] != extents[d]) return false;
+            cells *= extents[d];
+        }
+        if (cells == 0) return true;
+        const T* from = pool_base(v.data);
+        T* to = pool_base(row);
+        if (from != to) std::copy_n(from, cells, to);
+        return true;
+    }
     template<typename T>
     constexpr size_t group_row_len(const Array<T, 1>& a) { return a.extents[0]; }
 

@@ -238,6 +238,11 @@ type RecReplayPlan =
       /// (row p, snapshot binding id, its C++ name) -- `__snap_<p>_<x> = x(p)`.
       Snapshots: (int64 * int * string) list }
 
+/// A direct member of a returned tuple or struct literal.
+type FreshReturnMember =
+    | TupleReturnMember of int
+    | StructReturnMember of string
+
 /// Whether a callee's return value is a pool the CALLER owns. `FreshPool` means
 /// every return hands back storage this call allocated; `NotFresh` means it may
 /// alias a parameter, a capture, or a view, so freeing it at the call site would
@@ -253,6 +258,10 @@ type RecReplayPlan =
 type FreshReturn =
     | NotFresh
     | FreshPool
+    // A literal carrier's ONE fresh array member. This is deliberately not
+    // FreshPool: neither the carrier nor an arbitrary projection owns a pool.
+    // Caller admission must prove the carrier and its borrowed reads die here.
+    | FreshMember of FreshReturnMember * IRType
 
 /// One tracked allocation, with everything needed to free it recorded at
 /// REGISTRATION time. TemplateArgs in particular is stored verbatim rather than
@@ -455,7 +464,7 @@ type internal EmissionFacts =
       /// T = R` (no trailing `;`), given T's and R's emitted names. Installed per
       /// program by CodeGen (it reads the allocation frames, which live in
       /// CodeGenLoopNest, compiled after this file): `CodeGenLoopNest.renderOwnedMove`.
-      mutable OwnedMoveRenderer: string -> string -> bool -> string
+      mutable OwnedMoveRenderer: IRId -> string -> string -> bool -> string
       /// The bodies that take the Int64 -> Float64 split (CodeGenExprSupport,
       /// i64SplitReachOf), installed once per module before any body is rendered.
       mutable I64SplitReach: Set<IRId>
@@ -842,6 +851,11 @@ type internal EmissionScope =
       /// The frees of each admitted rebinding literal R, recorded when R's own let
       /// materializes (see KernelMoves).
       mutable KernelMoveFrees: Map<IRId, string list>
+      /// The dense pools the lets of an expression block own (gap G508), by emitted
+      /// name: the template arguments of their `deallocate<>`. Such a pool has no
+      /// allocation frame, so the owned move (`CodeGenLoopNest.renderOwnedMove`) reads
+      /// its registration here. Set by renderLetExpr around the block it renders.
+      mutable InlinePools: Map<string, string>
       /// See the note at `streamedMaskCell` in CodeGenState.fs.
       StreamedMask: Set<string> ref
       /// See the note at `deferredMaskCell` in CodeGenState.fs.
@@ -879,7 +893,7 @@ let internal newCppEmission () : CppEmission =
             FunctionParamIds = ref Set.empty
             ExtentsOnlyGroupBys = ref Set.empty
             OwnedMoveAssigns = ref Map.empty
-            OwnedMoveRenderer = (fun t r _ -> $"{t} = {r}")
+            OwnedMoveRenderer = (fun _ t r _ -> $"{t} = {r}")
             I64SplitReach = Set.empty
             RecReplayPlans = ref [] }
       Unit =
@@ -940,6 +954,7 @@ let internal newCppEmission () : CppEmission =
             CudaDeviceDialect = ref false
             I64SplitScope = false
             KernelMoves = Map.empty
+            InlinePools = Map.empty
             KernelMoveFrees = Map.empty
             StreamedMask = ref Set.empty
             DeferredMask = ref Set.empty } }
@@ -1709,6 +1724,24 @@ let internal runTimeLengthTest (wholeBinding: bool) (trips: string) (rowCells: M
                      let perRow = rows |> Map.toList |> List.map (fun (p, c) -> $" + {number c} * (double)({rowCells[p]})") |> String.concat ""
                      $"(double)({trips}) * ({number cells}{perRow}) >= {cutoff}.0"))
     | _ -> None
+
+/// Work of a non-rectangular traversal. `rowTotals` gives the SUM of each
+/// parameter's row lengths, so empty and uneven rows need no average or division.
+/// Metadata only: evaluating this expression must never evaluate a kernel.
+let internal iterationWork (trips: string) (rowTotals: Map<IRId, string>) (bodies: IRExpr list) : string option =
+    match (emission ()).Scope.LoopLength with
+    | Some l ->
+        Blade.LoopLength.perIteration (rowTotals |> Map.toSeq |> Seq.map fst |> Set.ofSeq) resolveCallable l.Deferred bodies
+        |> Option.map (fun (cells, rows) ->
+            let number (x: float) = x.ToString("0.0###", System.Globalization.CultureInfo.InvariantCulture)
+            let terms = rows |> Map.toList |> List.map (fun (p, c) -> $"{number c} * (double)({rowTotals[p]})")
+            $"{number cells} * (double)({trips})" :: terms |> String.concat " + ")
+    | None -> None
+
+let internal workLengthTest (work: string) : string option =
+    let cutoff = Blade.Knobs.ompMinLengthValue ()
+    if cutoff > 0L && ompThreadEmissionEnabled () then Some $"({work}) >= {cutoff}.0"
+    else None
 
 /// The reason string every site hands to the emitted-C++ marker when this knob
 /// is what suppressed a thread construct. ONE spelling, so a census over

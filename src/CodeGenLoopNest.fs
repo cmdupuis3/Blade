@@ -3050,19 +3050,59 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
 
     lines
 
+/// Count rectangular axes and canonical simplex groups, without walking
+/// their cells. Groups must be contiguous and share the same base extent.
+/// Double products are intentional: this is a scheduling estimate, not a
+/// storage offset, and must not wrap size_t before comparison with the cutoff.
+let nestTrips (bindings: LoopIndexBinding list) : string option =
+    let compound = compoundArrayNamesOf bindings
+    let bound = genLoopBoundExpr compound
+    let rec groups remaining acc =
+        match remaining with
+        | [] -> Some (List.rev acc |> String.concat " * ")
+        | first :: tail when first.BoundDependencies.IsEmpty && first.StrictOffset = 0
+                             && first.FusedRank.IsNone && (domainPlanOfLevel first).IsNone ->
+            let followers = tail |> List.takeWhile (fun b -> not b.BoundDependencies.IsEmpty)
+            let group = first :: followers
+            let strict = followers |> List.exists (fun b -> b.StrictOffset <> 0)
+            let canonical =
+                group |> List.mapi (fun k b ->
+                    b.Level = first.Level + k && b.FusedRank.IsNone
+                    && (domainPlanOfLevel b).IsNone && bound b = bound first
+                    && b.StrictOffset = (if strict then k else 0)
+                    && Set.ofList b.BoundDependencies = Set.ofList [ first.Level .. first.Level + k - 1 ])
+                |> List.forall id
+            if not canonical then None
+            else
+                let n = bound first
+                let r = group.Length
+                let count =
+                    if r = 1 then $"(size_t)({n})"
+                    else
+                        let factors =
+                            [ 0 .. r - 1 ] |> List.map (fun k ->
+                                let delta = if strict then -k else k
+                                $"(((double)({n}) + ({delta}.0)) / {k + 1}.0)")
+                            |> String.concat " * "
+                        let minN = if strict then r else 1
+                        $"((double)({n}) < {minN}.0 ? 0.0 : ({factors}))"
+                groups (tail |> List.skip followers.Length) (count :: acc)
+        | _ -> None
+    if bindings.IsEmpty then None else groups bindings []
+
 /// "Is this nest long enough for a thread team?" as a C++ test, for a nest whose
 /// length only the run knows (G430): the trips of its levels from `level` on (the
 /// licensed one) times the work of one iteration, the rows its kernel receives
-/// included. None when a level's bound depends on another level, an iteration is
-/// not priced, or the length is known at compile time.
+/// included. Canonical triangular groups use binomial counts (G503). None for
+/// other dependent bounds, unpriced iterations, or a length already known here.
 let nestLongEnough (codeGen: LoopNestCodeGen) (level: int) (bodies: IRExpr list) : string option =
-    let plain (b: LoopIndexBinding) =
-        b.BoundDependencies.IsEmpty && b.StrictOffset = 0 && b.FusedRank.IsNone && (domainPlanOfLevel b).IsNone
     let levels = codeGen.Bindings |> List.skip level
-    if levels.IsEmpty || not (levels |> List.forall plain) || codeGen.HasReynolds then None
-    else
+    // An inner simplex depends on outer coordinates not yet in scope here.
+    // nestTrips rejects that shape instead of counting a rectangular box.
+    match (if codeGen.HasReynolds then None else nestTrips levels) with
+    | None -> None
+    | Some trips ->
         let compound = compoundArrayNamesOf codeGen.Bindings
-        let trips = levels |> List.map (fun b -> $"(size_t)({genLoopBoundExpr compound b})") |> String.concat " * "
         // A parameter that receives a plain dense row: its cells are the operand's trailing extents.
         let ranks =
             codeGen.Bindings |> List.collect _.Elements |> List.filter (_.Virtual.IsRealArray)
@@ -5214,11 +5254,9 @@ let returnedInteriorView (scopeLets: (IRId * IRExpr) list) (retExpr: IRExpr) : I
         | _ -> None
     | _ -> None
 
-/// Classify every array-returning module function as FreshPool or NotFresh.
-/// Only array-typed returns are in the domain; anything else is absent and reads
-/// as NotFresh. The iteration is a fixpoint because a function may return the
-/// result of calling another one; it is monotone (facts only move NotFresh ->
-/// FreshPool) so it terminates.
+/// Classify array returns, and literal carriers with one proved fresh member.
+/// Missing facts mean NotFresh. The monotone fixpoint also follows array calls;
+/// a member fact is distinct from FreshPool and never licenses a whole-value free.
 let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
     let isLifted (e: IRExpr) =
         // The two return forms genFuncBody LIFTS into a named local before
@@ -5229,8 +5267,7 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
         | _ -> false
     let unrolled =
         modul.Functions
-        |> List.filter (fun f -> match f.RetType with ArrayElem _ -> true | _ -> false)
-        |> List.map (fun f -> (f.Id, deepUnrollBody f.Body))
+        |> List.map (fun f -> (f, deepUnrollBody f.Body))
     let classify (facts: Map<IRId, FreshReturn>) (lets: (IRId * IRExpr) list) (retExpr: IRExpr) : FreshReturn =
         if isLifted retExpr then FreshPool
         else
@@ -5307,17 +5344,110 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
             // Params, captures, IRIndex/IRSlice/IRCurry views, IRIf/IRMatch,
             // IRTuple, materializer forms, unresolved callees: all NotFresh.
             | _ -> NotFresh
+    let classifyMember facts (c: IRCallable) lets retExpr =
+        let members =
+            match retExpr with
+            | IRTuple es -> es |> List.mapi (fun i e -> TupleReturnMember i, e)
+            | IRStructLit (_, fs) -> fs |> List.map (fun (f, e) -> StructReturnMember f, e)
+            | _ -> []
+        let storage = members |> List.filter (fun (_, e) -> not (Blade.Optimize.holdsNoStorage (inferExprType e)))
+        // One storage-bearing leaf only: parameters, nested carriers and two
+        // members (including two wrappers of the SAME storage) are not proved.
+        match storage with
+        | [ (memberPath, (IRVar (rid, _) as value)) ] ->
+            let ty = inferExprType value
+            let dense =
+                match ty with
+                | ArrayElem at ->
+                    isFreeableDenseArrayType at && not at.IsVirtual
+                    && classifyOutputStorage ty = AllocDense
+                    && not (hasRealSymmetry (buildSymmVec ty))
+                    && Blade.Optimize.holdsNoStorage at.ElemType
+                | _ -> false
+            let reused =
+                Blade.OptimizePlans.PoolReuseTable.donors ()
+                |> Map.exists (fun reuser donor -> reuser = rid || donor = rid)
+            if dense && ownedMoveStaticShape value && not reused
+               && classify facts lets value = FreshPool
+               && not (exprMayWrite retExpr) && not (exprMayRetain c.Body) then
+                FreshMember (memberPath, ty)
+            else NotFresh
+        | _ -> NotFresh
     let rec fix (facts: Map<IRId, FreshReturn>) =
         let facts' =
-            unrolled |> List.fold (fun acc (fid, (lets, retExpr)) ->
-                match Map.tryFind fid acc with
-                | Some FreshPool -> acc
-                | _ ->
-                    match classify acc lets retExpr with
-                    | FreshPool -> Map.add fid FreshPool acc
-                    | NotFresh -> acc) facts
+            unrolled |> List.fold (fun acc (c, (lets, retExpr)) ->
+                if Map.containsKey c.Id acc then acc
+                else
+                    let fact =
+                        match c.RetType with
+                        | ArrayElem _ -> classify acc lets retExpr
+                        | _ -> classifyMember acc c lets retExpr
+                    match fact with
+                    | NotFresh -> acc
+                    | FreshPool | FreshMember _ -> Map.add c.Id fact acc) facts
         if facts' = facts then facts else fix facts'
     fix Map.empty
+
+/// Caller ownership of a literal carrier's single pool. Register the member
+/// THROUGH the carrier, once; projected lets borrow it and register nothing.
+/// This first rule only admits scalar returns, full scalar reads and scalar
+/// fields. Any whole carrier use, escaping member, capture or rebind declines.
+let ownedReturnMembers (scopeLets: (IRId * IRExpr) list) (retExpr: IRExpr)
+        : Map<IRId, FreshReturnMember * IRType> =
+    if not (inferExprType retExpr).IsIRTScalar then Map.empty
+    else
+    let roots = (scopeLets |> List.map snd) @ [ retExpr ]
+    let scopeIds = scopeLets |> List.map fst |> Set.ofList
+    let retains = retentionChecker ()
+    if roots |> List.exists (retains scopeIds Set.empty) then Map.empty
+    else
+    let admit (cid: IRId) (path: FreshReturnMember) =
+        let selection (e: IRExpr) =
+            match path, e with
+            | TupleReturnMember i, IRTupleProj (IRVar (id, _), j, _) -> id = cid && i = j
+            | StructReturnMember f, IRFieldAccess (IRVar (id, _), g) -> id = cid && f = g
+            | _ -> false
+        let borrowed = scopeLets |> List.choose (fun (id, v) -> if selection v then Some id else None) |> Set.ofList
+        let protectedIds = Set.add cid borrowed
+        let rec captures (seen: Set<IRId>) (id: IRId) =
+            StackGuard.check "returned member captures" Blade.Ast.noSpan
+            if protectedIds.Contains id then true
+            elif seen.Contains id then false
+            else
+                match resolveCallable (IRVar (id, IRTUnit)) with
+                | Some c -> c.Captures |> List.exists (fun cap -> captures (seen.Add id) cap.Id)
+                | None -> false
+        let borrowedArray (e: IRExpr) =
+            selection e || (match e with IRVar (id, _) -> borrowed.Contains id | _ -> false)
+        // Only full scalar reads and scalar carrier fields are admitted; the
+        // generic descent rejects every other protected-name occurrence.
+        // Callable captures and embedded type extents are separate channels below.
+        let rec safe (e: IRExpr) =
+            StackGuard.check "returned member uses" Blade.Ast.noSpan
+            match e with
+            | IRIndex (a, idxs, _) when borrowedArray a && (inferExprType e).IsIRTScalar ->
+                idxs |> List.forall safe
+            | IRFieldAccess (IRVar (id, _), _) | IRTupleProj (IRVar (id, _), _, _)
+                    when id = cid && Blade.Optimize.holdsNoStorage (inferExprType e) -> true
+            | IRAssign (target, _) when not (Set.isEmpty (Set.intersect protectedIds (collectVarRefsIR target))) -> false
+            | IRVar (id, _) -> not (captures Set.empty id)
+            | ExprShape (kids, _) -> kids |> List.forall safe
+        let safeRoot (e: IRExpr) =
+            safe e && (Blade.Optimize.embeddedExtentExprs e |> List.forall safe)
+        (scopeLets |> List.forall (fun (id, v) ->
+            if borrowed.Contains id then
+                Blade.Optimize.embeddedExtentExprs v |> List.forall safe
+            else safeRoot v))
+        && safeRoot retExpr
+    scopeLets
+    |> List.choose (fun (id, v) ->
+        match v with
+        | IRApp (f, _, _) ->
+            match freshReturnOf f with
+            | FreshMember (path, ty) when admit id path -> Some (id, (path, ty))
+            | _ -> None
+        | _ -> None)
+    |> Map.ofList
 
 /// Does this let's value OWN a freshly allocated pool that nothing else in the
 /// scope can reach? Only such a value STOPS escape propagation: when the binding
@@ -5631,8 +5761,8 @@ let computeCopyInPlaceMuts (modul: IRModule) : Map<IRId, int> =
 //     computed map (`IRCompute` of a combinator), an array literal, or a call
 //     whose callee's fresh-return fact is FreshPool (site 3's trust); dense,
 //     plain, no symmetry, not virtual. Never a parameter, never an alias.
-//   * T occurs nowhere outside its home (no capture by any lifted callable,
-//     whose closure value may copy T's wrapper), and inside it only (1) as a
+//   * T occurs only in its home, or in the narrow synchronous reference-capture
+//     regime certified by capturedOwner below, and in each body only (1) as a
 //     whole-array assign target whose value is an admitted R, (2) the base of a
 //     FULL scalar read or an element store, an `extents` read, a fold / prodsum
 //     operand, (3) anywhere inside the value of a let that is itself a
@@ -5654,13 +5784,16 @@ let computeCopyInPlaceMuts (modul: IRModule) : Map<IRId, int> =
 // `owned-move v1`; BLADE_OWNED_MOVE=0 restores the pointer move everywhere.
 
 /// The G92 analysis: admitted owned moves, `R -> T` (see above).
-let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
+let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> * Set<IRId> =
     // Every whole-array assign anywhere, by home (0 = main's top level, k > 0
     // the k-th function body), with the loops enclosing it. A specialized
     // clone shares its origin's let ids, so every fact is keyed by HOME.
     let homes : (int * string * IRExpr list) list =
-        (0, "main", modul.Bindings |> List.map (_.Value))
-        :: (modul.Functions |> List.mapi (fun k f -> (k + 1, f.SourceName, [ f.Body ])))
+        (0, "main", modul.Bindings |> List.collect (fun b ->
+            Blade.Optimize.bindingPayload modul b @ Blade.Optimize.irTypeExtentExprs b.Type))
+        :: (modul.Functions |> List.mapi (fun k f ->
+            let types = f.RetType :: (f.Params |> List.map _.Type) @ (f.Captures |> List.map _.Type)
+            (k + 1, f.SourceName, f.Body :: (types |> List.collect Blade.Optimize.irTypeExtentExprs))))
     let assigns = System.Collections.Generic.List<int * IRId * IRExpr * IRId list>()
     let lets = System.Collections.Generic.Dictionary<int * IRId, IRExpr * IRId list>()
     let refHomes = System.Collections.Generic.Dictionary<IRId, Set<int>>()
@@ -5692,7 +5825,12 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
         for e in es do
             walk home [] e
             for x in Blade.Optimize.embeddedExtentExprs e do walk home [] x
-    if assigns.Count = 0 then Map.empty
+    // A forwarded capture is a reference even if this body's syntax does not
+    // read it directly. Callable bodies and type payloads are separate channels.
+    for (k, f) in modul.Functions |> List.indexed do
+        for c in f.Captures do
+            refHomes[c.Id] <- Set.add (k + 1) (match refHomes.TryGetValue c.Id with true, hs -> hs | _ -> Set.empty)
+    if assigns.Count = 0 then Map.empty, Set.empty
     else
     let bindingById = modul.Bindings |> List.map (fun b -> (b.Id, b)) |> Map.ofList
     let homeName (h: int) = homes |> List.pick (fun (k, n, _) -> if k = h then Some n else None)
@@ -5748,6 +5886,75 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
         match letBodies.TryGetValue((home, rid)) with
         | true, body -> chain body
         | _ -> false
+    // G508: only direct, synchronously consumed scalar map kernels. No
+    // closure value, callback or ordinary parameter may stand for this owner.
+    // Restrict the new ABI proof to a single static rank-one local owner;
+    // unlike a local move, a lifted capture has no allocation registration.
+    let capturedOwner (tid: IRId) (uses: (int * (IRExpr * IRId list) option) list) =
+        let owners = uses |> List.choose (fun (h, d) -> d |> Option.map (fun v -> h, v))
+        let captures =
+            modul.Functions |> List.mapi (fun k f -> k + 1, f)
+            |> List.filter (fun (_, f) -> f.Captures |> List.exists (fun c -> c.Id = tid))
+        let ids = captures |> List.map (fun (_, f) -> f.Id) |> Set.ofList
+        let hasValueUse =
+            let rec go (e: IRExpr) =
+                let mapOperand (a: IRExpr) =
+                    match a with
+                    | IRApplyCombinator info
+                    | IRCompute (IRApplyCombinator info) ->
+                        match info.Kernel, info.Loop with
+                        | IRVar (kid, _), IRMethodFor _ when ids.Contains kid ->
+                            go info.Loop || List.exists go info.Arrays
+                        | _ -> go a
+                    | _ -> go a
+                match e with
+                | IRVar (id, _) -> ids.Contains id
+                | IRReduce (a, k, seed) when (inferExprType e).IsIRTScalar ->
+                    mapOperand a || go k || Option.exists go seed
+                | IRReduceCompute (a, k, seed) when (inferExprType e).IsIRTScalar ->
+                    mapOperand a || go k || go seed
+                | _ ->
+                    let (ExprShape (kids, _)) = e
+                    List.exists go kids
+            homes |> List.exists (fun (h, _, _) -> homeExprs h |> List.exists go)
+        let allocation (v: IRExpr) =
+            match v with
+            | IRArrayLit _ -> true
+            | IRVar (src, _) when modul.MutableArrayLets.Contains tid ->
+                match Map.tryFind src bindingById with
+                | Some b -> (Blade.OptimizeStorage.storedArrayProof modul b |> Result.isOk)
+                // A local staging source can have its copy elided. Its own
+                // registration must not survive a free through the capture.
+                | None -> false
+            | _ -> false
+        Blade.OptimizeGates.admission {
+            do! Blade.OptimizeGates.require (modul.ProviderWrites.IsEmpty) "a captured target is not admitted beside provider writes"
+            do! Blade.OptimizeGates.require (owners.Length = 1) "a captured target needs exactly one defining body"
+            let (owner, (value, _)) = owners.Head
+            do! Blade.OptimizeGates.require (owner > 0) "a captured target at module scope is not admitted"
+            do! Blade.OptimizeGates.require (allocation value) "a captured target needs a literal or a proved stored copy"
+            let plainPool =
+                match inferExprType value with
+                | ArrayElem at ->
+                    arrayRank at = 1 && Blade.Optimize.holdsNoStorage at.ElemType
+                    && ownedMoveStaticShape (IRVar (tid, inferExprType value))
+                | _ -> false
+            do! Blade.OptimizeGates.require plainPool "a captured target needs a static rank-one pool with storage-free cells"
+            do! Blade.OptimizeGates.require (modul.Functions |> List.forall (fun f ->
+                            not (f.IsOmpParallel || f.IsCudaKernel || f.IsMpiParallel)))
+                        "a captured target is not admitted in a module with a parallel licence"
+            do! Blade.OptimizeGates.require (uses |> List.forall (fun (h, d) ->
+                            d.IsSome || captures |> List.exists (fun (ch, _) -> ch = h)))
+                        "a target reference is not its owner or an explicit reference capture"
+            do! Blade.OptimizeGates.require (not captures.IsEmpty && captures |> List.forall (fun (_, f) ->
+                            f.RetType.IsIRTScalar && f.Params |> List.forall (fun p -> Blade.Optimize.holdsNoStorage p.Type)))
+                        "a capturing kernel needs scalar results and storage-free parameters"
+            do! Blade.OptimizeGates.require (modul.Functions |> List.forall (fun f ->
+                            f.Captures |> List.forall (fun c -> not (ids.Contains c.Id))))
+                        "a capturing kernel is forwarded through another closure"
+            do! Blade.OptimizeGates.require (not hasValueUse) "a capturing kernel is used outside a directly consumed scalar map"
+            return value
+        }
     let callWriteFree (f: IRExpr) =
         match resolveCallable f with
         | Some c -> not (callableMayWrite c)
@@ -5765,6 +5972,8 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
         let rec insideFresh (e: IRExpr) =
             (match e with
              | IRAssign (_, v) when mentions v -> flag "it is the value of an assignment inside a computed map"
+             | IRApp (_, args, _) when args |> List.exists mentions && args |> List.exists exprMayWrite ->
+                 flag "another argument may write while its wrapper is borrowed inside a computed map"
              | IRApp (f, args, _) when args |> List.exists mentions && not (callWriteFree f) ->
                  flag "it is an argument of a call that may write, inside a computed map"
              | _ -> ())
@@ -5798,16 +6007,37 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
             | IRAssign (LVVar t', IRVar (r, _)) when t' = tid && admittedR.Contains r -> ()
             | IRAssign (LVVar t', _) when t' = tid -> flag "a whole-array assignment whose value is not an admitted fresh array"
             // (2) in-place positions
-            | IRAssign (LVIndex (b, idxs), v) -> blessed b; List.iter go idxs; go v
+            | IRAssign (LVIndex (b, idxs), v) ->
+                if isT b && List.exists exprMayWrite (v :: idxs) then flag "a cell store may rebind its borrowed wrapper"
+                blessed b; List.iter go idxs; go v
             | IRIndex (b, idxs, _) ->
+                if isT b && List.exists exprMayWrite idxs then flag "a subscript may rebind its borrowed wrapper"
                 (if (inferExprType e).IsIRTScalar then blessed b else go b)
                 List.iter go idxs
             | IRExtent (b, _) -> blessed b
-            | IRReduce (a, k, i) -> blessed a; go k; Option.iter go i
-            | IRReduceCompute (c, k, i) -> blessed c; go k; go i
-            | IRProdSum args -> List.iter blessed args
+            | IRReduce (a, k, i) ->
+                if isT a && exprMayWrite e then flag "a fold may rebind its borrowed wrapper"
+                blessed a; go k; Option.iter go i
+            | IRReduceCompute (c, k, i) ->
+                if isT c && exprMayWrite e then flag "a fold may rebind its borrowed wrapper"
+                blessed c; go k; go i
+            | IRProdSum args ->
+                if List.exists isT args && List.exists exprMayWrite args then flag "a product operand may rebind its borrowed wrapper"
+                List.iter blessed args
             // (3)
             | IRLet (_, v, body) when isMaterializedFreshArray v -> insideFreshTop v; go body
+            // (3b) a call that may hand T back, its result read once, by the copy that
+            // follows it: no name of T's pool is left after the copy
+            | IRLet (s, (IRApp (f, args, _) as call), IRLet (c, IRVar (s', _), body))
+                when s = s' && List.exists isT args && modul.MutableArrayLets.Contains c
+                     && (match refCount.TryGetValue((h, s)) with | true, n -> n = 1 | _ -> false) ->
+                if args |> List.exists exprMayWrite then flag "another argument may write while its wrapper is borrowed"
+                elif not (callWriteFree f) then flag "it is an argument of a call that may write"
+                elif contentsHoldStorage call || retainsStmt Set.empty Set.empty call then flag "it is an argument of a call that may retain it"
+                else
+                    go f
+                    List.iter blessed args
+                    go body
             // (4) a write-free call whose result cannot alias its arguments
             | IRApp (f, args, ty) when args |> List.exists isT ->
                 // gap G221 (Codex diff review d71e628b round 4): a FreshPool
@@ -5817,8 +6047,10 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
                     match ty with
                     | IRTScalar _ -> true
                     | _ -> freshReturnOf f = FreshPool && denseOwnedType (inferExprType e) && not (contentsHoldStorage e)
-                if not (callWriteFree f) then flag "it is an argument of a call that may write"
+                if args |> List.exists exprMayWrite then flag "another argument may write while its wrapper is borrowed"
+                elif not (callWriteFree f) then flag "it is an argument of a call that may write"
                 elif not resultOk then flag "it is an argument of a call whose result may alias it"
+                elif retainsStmt Set.empty Set.empty e then flag "it is an argument of a call that may retain it"
                 else
                     go f
                     List.iter blessed args
@@ -5852,16 +6084,22 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
             recordCodegenDecision "owned-move" subject (Blade.Effects.Declined why)
                 [ "the reassignment keeps the pointer move: the previous pool is not freed and both pools stay pinned (gap G92)" ]
             None
-        // Every home that names the target must define it (a clone repeats
-        // its origin's lets); the target is checked in each such home.
+        // Include the defining body even when only its kernel names the target.
+        // Every reference home must define it or satisfy the capture certificate.
         let defHomes =
-            match refHomes.TryGetValue tid with
-            | true, hs -> hs |> Set.toList |> List.map (fun h -> (h, defIn h tid))
-            | _ -> []
+            let refs = match refHomes.TryGetValue tid with true, hs -> hs | _ -> Set.empty
+            homes |> List.choose (fun (h, _, _) ->
+                let definition = defIn h tid
+                if definition.IsSome || refs.Contains h then Some (h, definition) else None)
+        let needsCaptureProof = defHomes |> List.exists (fun (_, d) -> d.IsNone)
+        let captureProof = if needsCaptureProof then capturedOwner tid defHomes |> Result.map Some else Ok None
         if not (ownedMoveEnabled ()) then decline "disabled by BLADE_OWNED_MOVE"
-        elif defHomes.IsEmpty || defHomes |> List.exists (fun (_, d) -> d.IsNone) then
-            decline "the target is not a let of the body that names it (a parameter, or a capture: a closure value may copy its wrapper)"
+        elif defHomes.IsEmpty then decline "the target has no defining body"
+        elif Result.isError captureProof then
+            match captureProof with Error why -> decline why | Ok _ -> None
         else
+        let capturedValue = match captureProof with Ok v -> v | Error _ -> None
+        let defHomes = defHomes |> List.map (fun (h, d) -> h, Option.orElse (capturedValue |> Option.map (fun v -> v, [])) d)
         let homeSet = defHomes |> List.map fst |> Set.ofList
         let perHome =
             defHomes |> List.map (fun (home, d) ->
@@ -5903,6 +6141,10 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
                             elif (match refCount.TryGetValue((home, rid)) with | true, n -> n <> 1 | _ -> true)
                                  || (match refHomes.TryGetValue rid with | true, hs -> not (Set.isSubset hs homeSet) | _ -> true) then
                                 Error $"the value `{rn}` is named again besides the assignment"
+                            elif needsCaptureProof && (match refHomes.TryGetValue rid with
+                                                       | true, hs -> hs <> Set.singleton home
+                                                       | _ -> true) then
+                                Error $"the value `{rn}` is captured outside its defining body"
                             elif rloops <> sloops then Error $"the value `{rn}` is bound outside the loop that reassigns"
                             elif not (movedDirectly home rid tid) then Error $"the move of `{rn}` is not an unconditional statement of its own let chain"
                             elif constructorSite rid || reuseIds.Contains rid then Error $"the value `{rn}` is a constructor or scratch-reuse site"
@@ -5928,11 +6170,19 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
             let wheres = oks |> List.map (fst >> homeName) |> List.distinct |> String.concat ", "
             recordCodegenDecision "owned-move" subject Blade.Effects.Applied
                 [ $"C++ lane: {rs.Length} whole-array reassignment(s) in {wheres}: each frees the previous pool, then the target takes the fresh value's pool (the LLVM lane frees a rebound function-body pool itself and refuses an in-loop rebinding)"
-                  "sole owner: the target is read only in place (cells, extents, folds, computed maps, write-free calls) and never captured; each value is single-use and fresh every time the assignment runs"
-                  "the C++ emitter re-verifies that both pools are dense allocate<> storage at the site, else it keeps the pointer move (target pinned)" ]
+                  "sole owner: the target is read only in place (cells, extents, folds, computed maps, write-free calls) with every capture confined to a synchronous scalar map; each value is single-use and fresh every time the assignment runs"
+                  "the C++ emitter verifies the donor and the target registration or static reference-capture certificate; otherwise the target stays pinned" ]
             Some (rs |> List.map (fun r -> (r, tid))))
     |> Seq.collect id
     |> Map.ofSeq
+    |> fun moves ->
+        let captures =
+            moves |> Map.toList |> List.map snd |> Set.ofList
+            |> Set.filter (fun tid ->
+                match refHomes.TryGetValue tid with
+                | true, hs -> hs |> Set.exists (fun h -> (defIn h tid).IsNone)
+                | _ -> false)
+        moves, captures
 
 /// Which scope a frame is being computed for. A function scope may have a return
 /// expression whose reachable ids must be pinned; a loop body never returns.
@@ -5979,6 +6229,8 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
             // at its own scope's exit, whatever it then holds).
             | IRAssign (target, value) when (ownedMoveAssign target value).IsSome ->
                 [ snd (ownedMoveAssign target value).Value ]
+            // a whole row's cells are copied: neither side is shared
+            | IRAssign (target, _) when (match rowStoreOf target with Some (_, at, _) -> Blade.Optimize.holdsNoStorage at.ElemType | None -> false) -> []
             | IRAssign (target, value) ->
                 let targetIds = match target with LVVar tid -> [tid] | _ -> []
                 let valueIds =
@@ -6230,6 +6482,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
                  | _ -> None)
             | _ -> None)
         |> Set.ofList
+    let ownedTargets = (ownedMoveAssignsCell ()).Value |> Map.toList |> List.map snd |> Set.ofList
     let captureSeeds =
         subs |> List.collect (fun e ->
             match e with
@@ -6238,6 +6491,9 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
             match resolveCallable e with
             | Some c -> c.Captures |> List.map (_.Id)
             | None -> [])
+        // An admitted captured target has a whole-module synchronous-use
+        // certificate; its last pool dies at the owner's exit, not per kernel.
+        |> List.filter (fun id -> not (ownedTargets.Contains id))
     // Seed 3 -- provider write sources. Program-global and cheap; a written array
     // is flattened and handed to a provider writer emitted elsewhere.
     let providerSeeds =
@@ -6344,10 +6600,23 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
         match inferExprType value with
         | IRTScalar _ | IRTUnit -> true
         | _ -> false
+    // An owned-move donor that the function-body emitter DEEP-COPIES is a
+    // barrier too. Pin the donor (the target owns its pool after the move),
+    // not the initializer it merely read. In particular, a NotFresh call's
+    // single-use staging wrapper can die at this copy without pinning its
+    // argument. Keep propagation when canAliasStagingLet elides the copy.
+    let copiedMoveSource (id: IRId) (value: IRExpr) =
+        match kind, value with
+        | FuncScope _, IRVar (srcId, _)
+                when Map.containsKey id (ownedMoveAssignsCell ()).Value
+                     && Set.contains id ctx.MutableArrayLets ->
+            not (canAliasStagingLet scopeLets (Some id) srcId retRoots)
+        | _ -> false
     let rec propagate (acc: Set<IRId>) =
         let acc' =
             scopeLets |> List.fold (fun s (id, value) ->
-                if Set.contains id s && not (isFreshPoolForm value && not (contentsCarry value)) && not (scalarValued value)
+                let ownsPool = isFreshPoolForm value || copiedMoveSource id value
+                if Set.contains id s && not (ownsPool && not (contentsCarry value)) && not (scalarValued value)
                 then Set.union s (collectVarRefsIR value)
                 else s) acc
         // Scratch reuse: an escaping reuser's storage IS its donor's, so the
@@ -6786,7 +7055,7 @@ let freeAllocNow (ind: string) (n: string) (fallback: string) : string list =
 /// Otherwise the plain
 /// pointer move, with T SUPPRESSED in its frame -- the pre-G92 emission (T's
 /// previous pool leaks, nothing is freed early). No trailing `;`.
-let renderOwnedMove (tName: string) (rName: string) (staticShape: bool) : string =
+let renderOwnedMove (captured: bool) (tName: string) (rName: string) (staticShape: bool) : string =
     let frames = (allocScopeStackCell ()).Value
     let find (n: string) : (AllocScope option * TrackedAlloc) option =
         match frames |> List.tryPick (fun f ->
@@ -6802,8 +7071,14 @@ let renderOwnedMove (tName: string) (rName: string) (staticShape: bool) : string
          | Some (Some frame, _) -> frame.SuppressNames <- Set.add tName frame.SuppressNames
          | _ -> ())
         $"{tName} = {rName}"
-    match find tName, find rName with
-    | Some (tFrame, ta), Some (_, ra) ->
+    // a pool with no frame: a let of an expression block (Scope.InlinePools); its
+    // extents table is static, or the pool is not listed there
+    let poolOf (n: string) =
+        match find n with
+        | Some (_, a) -> densePool a
+        | None -> Map.tryFind n (emission ()).Scope.InlinePools |> Option.map (fun args -> (args, None))
+    match find tName, poolOf rName with
+    | Some (tFrame, ta), Some rPool ->
         // (gap G221: a target a retaining statement or a storage-holding
         // fresh value names is declined by the planner,
         // computeOwnedMoveAssigns. frame.Escapes is deliberately NOT read
@@ -6811,7 +7086,7 @@ let renderOwnedMove (tName: string) (rName: string) (staticShape: bool) : string
         // superseded pools must still be freed -- memfree/051; Codex diff
         // review d71e628b round 3)
         let spared = match tFrame with Some f -> Set.contains tName f.SuppressNames | None -> false
-        match densePool ta, densePool ra with
+        match densePool ta, Some rPool with
         // EXTENTS TABLES (fable review): T's own table is never touched here
         // (a pool registered after T may BORROW it, `u.extents = t.extents`;
         // T's scope-exit free deletes it, as before). After the move T reads
@@ -6822,6 +7097,11 @@ let renderOwnedMove (tName: string) (rName: string) (staticShape: bool) : string
         | Some (targs, _), Some (rargs, rEx) when targs = rargs && not spared && (staticShape || rEx.IsSome) ->
             $"deallocate<{targs}>({tName}.data, {tName}.extents); {tName} = {rName}"
         | _ -> plain ()
+    | None, Some (args, _) when staticShape && (captured || (poolOf tName |> Option.map fst) = Some args) ->
+        // The target is an expression block's own let, or the whole-module
+        // certificate proves the missing capture registration: the caller owns
+        // a literal/copy pool and forwards its wrapper by reference.
+        $"deallocate<{args}>({tName}.data, {tName}.extents); {tName} = {rName}"
     | _ -> plain ()
 /// IRReleasePools is a statement, shared by the module, function and loop
 /// renderers. Reuse is excluded for lifetime regions by the planner. Missing

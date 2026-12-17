@@ -1698,10 +1698,10 @@ let private pushPoolScope (c: Ctx) : unit = pushPoolScopeKind c false
 /// binding's later reads run after that scope's exit frees). Those scopes --
 /// the YOUNGER ones -- must not free it: their tracking slot for the pool is
 /// nulled. The scope the binding was BORN in (the innermost one that does not
-/// know it) stays the OWNER: a slot of its own is not touched, and a pool a
-/// younger scope allocated is HANDED to it through a fresh slot of the owner's
-/// (stored here, reset at the owner's entry, freed at the owner's exit), so
-/// the binding's storage dies with the binding, exactly once. With no owner --
+/// know it) stays the OWNER: a slot of its own is not touched. A pool a
+/// younger scope allocated would need a hand-off to that owner. Until such
+/// transfers prove exclusive ownership across repeated trips, the lane
+/// declines them (gap G78). With no owner --
 /// a module binding inside main's loop scopes, a function parameter -- the
 /// pool escapes every scope, as before (gap G78: the null used to land in
 /// EVERY scope that tracked the pool, the owning function scope included, so
@@ -1737,9 +1737,13 @@ let private keepPool (c: Ctx) (id: IRId) (poolReg: string) : unit =
                     ln c ($"store ptr null, ptr {slot}")
                     match owner with
                     | Some o when not (o.Pools |> Seq.exists (fun (q, _) -> q = poolReg)) ->
-                        let ownSlot = allocaOf c "ptr"
-                        ln c ($"store ptr {poolReg}, ptr {ownSlot}   ; G78: handed to the scope that owns the binding")
-                        o.Pools.Add(poolReg, ownSlot)
+                        // This store can execute on every trip while the owner's
+                        // slot is reset only once. Replacing its previous pool
+                        // leaks it; freeing it needs an exclusivity proof that
+                        // also covers aliases, views, tuples and borrowed pools.
+                        // Decline at the transfer, before a restore can hide the
+                        // rebinding from the loop's final-state guard.
+                        refuse "an array rebound inside a loop body: its pool would be handed to the enclosing scope on every trip (gap G78)"
                     | _ -> ()
 
 /// Start a POSITIONAL statement inside the current statement (Ctx.Spine):
@@ -3669,6 +3673,10 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
                  if mayWrite value || idxExprs |> List.exists mayWrite || mayWrite arrExpr then Some (emitExpr c value)
                  else None
              let a = materializeExpr c arrExpr
+             // G507: storageOffset takes kept ordinals, not source keys.
+             // Until the write uses the read's keyed lookup, use C++ fallback.
+             if (compactPosOf a).IsSome then
+                 refuse "an element write into a compound array (keyed stores use the C++ backend)"
              let idxs = idxExprs |> List.map (fun ix -> coerce c ScI64 (emitExpr c ix))
              if List.length idxs <> a.Rank then
                  refuse "an element write through a partial index"

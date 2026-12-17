@@ -1,0 +1,20 @@
+// TEST: Caller frees the fresh array member of a returned struct literal
+type I = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+struct S { v: A, k: Float64 }
+let mut a: A = [0.0, 1.0, 2.0]
+a(2) = 5.0
+function mk(x: A, k: Int64) -> S = {
+    let y = x * 2.0 |> compute
+    S { v = y, k = Float64(k) }
+}
+function f(x: A, k: Int64) -> Float64 = {
+    let s = mk(x, k)
+    s.v(1) + s.k
+}
+let one = f(a, 7)
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> f(a, k), (+))
+// EXPECT: a = [0.0, 1.0, 5.0]
+// EXPECT: one = 9.0
+// EXPECT: total = 860.0

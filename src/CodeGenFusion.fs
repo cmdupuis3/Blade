@@ -195,7 +195,7 @@ let checkJoinCompatible (leafCgs: LoopNestCodeGen list) : Result<LoopNestCodeGen
 /// combine in ascending chunk order onto its seeded accumulator. `Some (Error
 /// why)` is a declined request: a leaf map's own request reports `why`. None:
 /// no request (today's form, today's markers).
-let genFusedLoopNestStreamedJoined (simdFold: (string * string list) option) (joinThread: Result<JoinedFoldChunkPlan, string> option) (streamed: Map<string, ProviderReadSpec>) (leafCgs: LoopNestCodeGen list) (outerNames: Map<int, string>) (indent: int) (hostParallel: bool) (mpiSlabVar: string option) : string list =
+let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list) option) (joinThread: Result<JoinedFoldChunkPlan, string> option) (streamed: Map<string, ProviderReadSpec>) (leafCgs: LoopNestCodeGen list) (outerNames: Map<int, string>) (indent: int) (hostParallel: bool) (mpiSlabVar: string option) : string list =
     let ind n = String.replicate n "    "
     let primary = leafCgs |> List.maxBy (_.Bindings.Length)
     let staggered = leafCgs |> List.exists (fun cg -> cg.Bindings.Length <> primary.Bindings.Length)
@@ -513,6 +513,30 @@ let genFusedLoopNestStreamedJoined (simdFold: (string * string list) option) (jo
     | None -> ()
 
     lines
+
+/// G503: a joined traversal pays for every leaf, each at its own depth.
+/// Do not multiply a shallow leaf by the deepest leaf's trip count.
+let genFusedLoopNestStreamedJoined (simdFold: (string * string list) option) (joinThread: Result<JoinedFoldChunkPlan, string> option) (streamed: Map<string, ProviderReadSpec>) (leafCgs: LoopNestCodeGen list) (outerNames: Map<int, string>) (indent: int) (hostParallel: bool) (mpiSlabVar: string option) : string list =
+    let test =
+        if not streamed.IsEmpty || mpiSlabVar.IsSome || ompTestModeEnabled () || workspaceCensusEnabled ()
+           || not (hostParallel || (match joinThread with Some (Ok _) -> true | _ -> false))
+           || (leafCgs |> List.exists (fun cg -> cg.HasReynolds || cg.RowEpilogue.IsSome
+                                               || cg.FlatEpilogue.IsSome || cg.CompactRowEpilogue.IsSome)) then None
+        else
+            let work = leafCgs |> List.map (fun cg ->
+                nestTrips cg.Bindings |> Option.bind (fun trips -> iterationWork trips Map.empty [ cg.KernelExpr ]))
+            if work.IsEmpty || work |> List.exists Option.isNone then None
+            else work |> List.choose id |> List.map (fun w -> $"({w})") |> String.concat " + " |> workLengthTest
+    match test with
+    | None -> genFusedLoopNestStreamedJoinedCore simdFold joinThread streamed leafCgs outerNames indent hostParallel mpiSlabVar
+    | Some condition ->
+        let ind = String.replicate indent "    "
+        [ $"{ind}if ({condition}) {{ /* joined work: BLADE_OMP_MIN_LENGTH */" ]
+        @ genFusedLoopNestStreamedJoinedCore simdFold joinThread streamed leafCgs outerNames (indent + 1) hostParallel mpiSlabVar
+        @ [ $"{ind}}} else {{" ]
+        @ inSerialArm (fun () ->
+            genFusedLoopNestStreamedJoinedCore simdFold None streamed leafCgs outerNames (indent + 1) false mpiSlabVar)
+        @ [ $"{ind}}}" ]
 
 /// The fused-nest emitter with no threaded-join decision (every caller but the
 /// two reduction-join entry paths).

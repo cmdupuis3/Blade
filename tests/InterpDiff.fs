@@ -66,14 +66,6 @@ let interpExcluded : (string * string) list =
 let interpExpectedUnsupported : (string * string) list =
     [ "Fill Random Symmetric", "fill_random(mod)"        // C rand() % mod is nondeterministic
       "Fill Random Antisymmetric", "fill_random(mod)"
-      // A keyed element write into a compound through a `mut` parameter: the
-      // compiled lanes' write-barrier regression for compaction fusion
-      // (index-types/520); the interpreter has no compound element store.
-      "Compaction fusion declines across writes: a mutated compound keeps the as-written values", "IRAssign to non-array index target"
-      // The same missing store, met by a contains() target that writes its
-      // compound set (sql-unique-contains/024, the compound twin of 023,
-      // which runs in all three lanes over a dense set).
-      "Contains Target Mutates A Compound Set", "IRAssign to non-array index target"
       // G141 (lane G item G2): the interpreter binds a WHOLE-operand kernel
       // parameter (`prep(whole: T^1, v)` under `method_for(a, a)`) to a cell, so
       // a reduce over it is unsupported there; the C++ lane passes it whole (the

@@ -2088,7 +2088,10 @@ let lowerTypedFuncDecl (env: TypedLowerEnv) (decl: TypedFunctionDecl) : IRFuncDe
     // `where repro` covers the WHOLE body: the lambdas and sections lifted
     // from it inherit the demand (gap G74; TypedLowerEnv.InRepro).
     let declRepro = (match decl.WhereClause with Some wc -> wc.Repro | None -> false) || env.InRepro
-    let mutable paramEnv = withLambdaScope decl.SourceName { env with PolyParamNames = polyParamNames; InRepro = declRepro }
+    // The body sees its own callable too. Without this binding, a self-call
+    // returning IRTNamed takes lowerTypedExpr's variant-constructor arm (G509).
+    let selfEnv = bindTypedVar decl.Name decl.FuncId env
+    let mutable paramEnv = withLambdaScope decl.SourceName { selfEnv with PolyParamNames = polyParamNames; InRepro = declRepro }
     let irParams = decl.Params |> List.map (fun p ->
         paramEnv <- bindTypedVar p.Name p.VarId paramEnv
         { Name = p.Name; Type = p.Type; Index = p.Index; VarId = p.VarId } : IRParam)
@@ -5736,6 +5739,10 @@ let private swIsProvedCopy (w: StorageWalk) (id: IRId) (v: IRExpr) =
                 at.IndexTypes |> List.forall (fun ix ->
                     ix.IxKind = IxKPlain
                     && (ix.Symmetry = SymNone || (w.CaptureMode.Value && ix.Dependencies.IsEmpty)))
+                // a filtered array's cells are copied too, its key table shared (G507)
+                || (match at.IndexTypes with
+                    | head :: tail -> head.IxKind = IxKCompound && tail |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
+                    | [] -> false)
             | _ -> false)
     | _ -> false
 // The binders an array expression's storage may belong to (None: the
@@ -8679,6 +8686,8 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
                  | Some (t, _) :: _ when arms |> List.forall (function Some (t2, _) -> sameName t t2 | None -> false) ->
                      assignCopy t (IRMatch (s, List.zip cases arms |> List.map (fun (c, a) -> { c with Body = snd a.Value })))
                  | _ -> n)
+            // a whole row's store copies the cells itself (rowStoreOf)
+            | IRAssign (target, _) when (match rowStoreOf target with Some (_, at, _) -> Blade.Optimize.holdsNoStorage at.ElemType | None -> false) -> n
             // a field or a cell takes the value for as long as its array lives
             | IRAssign (target, v) when (match target with IRVar _ -> false | _ -> true) && (handsOut v || memberHandsOut v) ->
                 if memberHandsOut v then IRAssign (target, detachMembers owner ever v)

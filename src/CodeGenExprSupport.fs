@@ -670,6 +670,13 @@ let ownedMoveStaticShape (target: IRExpr) : bool =
             && (match ix.Extent with IRLit (IRLitInt n) -> n > 0L | _ -> false))
     | _ -> false
 
+/// Is the let `id = value` the target of an admitted owned move, its shape static?
+/// The plan proves its body the sole owner (read in place only), so the pool it
+/// holds last dies at the block's end.
+let ownedMoveTarget (id: IRId) (value: IRExpr) : bool =
+    ownedMoveStaticShape value
+    && (emission ()).Facts.OwnedMoveAssigns.Value |> Map.exists (fun _ tid -> tid = id)
+
 // cppArrayTypeStr is defined ABOVE, inside the irTypeToCpp/elemTypeToCpp
 // recursion group, so that arrowSlotTypeForFuncSig (which renders
 // std::function<> slots and lives in that group) reaches the SAME wrapper

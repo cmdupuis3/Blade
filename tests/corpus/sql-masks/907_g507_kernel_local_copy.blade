@@ -1,0 +1,13 @@
+// TEST: G507 each kernel-local filtered name owns its cells
+type I = Idx<3>
+let x: Array<Float64 like I> = [2.0, 4.0, 6.0]
+let keep = mask(x, lambda(v) -> v > 2.0)
+let m = compound(x, keep)
+let values: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let result = method_for(values) <@> lambda(v) -> {
+    let mut c = m
+    c((1 : I)) = v
+    reduce(c, (+))
+} |> compute
+// EXPECT: result = [7.0, 8.0]
+// EXPECT: m = [4.0, 6.0]

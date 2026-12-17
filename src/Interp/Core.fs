@@ -842,6 +842,8 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         // (matching the C++ side's dense-only guard).
         let v =
             match value, v with
+            | IRVar _, VCompound cv when Set.contains id st.MutableArrayLets ->
+                VCompound { cv with Data = copyStore cv.Data }
             | IRVar _, VArray ba when Set.contains id st.MutableArrayLets
                                       && isDenseCopyableArray ba ->
                 VArray (copyBladeArray ba)
@@ -855,6 +857,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                                                && (match stripUnits vty with ArrayElem _ -> true | _ -> false) ->
                 (match forceValue st env v with
                  | VArray ba when isDenseCopyableArray ba -> VArray (copyBladeArray ba)
+                 | VCompound cv -> VCompound { cv with Data = copyStore cv.Data }
                  | fv -> fv)
             | _ -> v
         envBind env id v |> ignore
@@ -1704,6 +1707,8 @@ and evalAssign (st: InterpState) (env: Env) (target: IRExpr) (v: Value) : unit =
             | None -> raise (InterpPanic ("BL8003", $"no field '{field}' on struct", None, 0))
         | _ -> raise (InterpUnsupported "assignment to non-struct field target")
     | LVIndex (arrExpr, indices) ->
+        // An array-valued RHS is a value at the store, including a deferred map.
+        let v = forceValue st env v
         // Array element assignment: force the target array to concrete form, then
         // write through the coordinate path (ArrayOps.writeIndexed mutates in
         // place -- the C++ `arr[i][j]... = v` store for a dense target, the
@@ -1712,6 +1717,24 @@ and evalAssign (st: InterpState) (env: Env) (target: IRExpr) (v: Value) : unit =
          | VArray ba ->
              let coords = indices |> List.map (fun e -> toI64 (evalExpr st env e))
              ArrayOps.writeIndexed ba coords v
+         | VCompound cv ->
+             // Full-key writes keep the backing store; compoundToDense copies it.
+             if cv.IndexTypes.Length <> 1 || cv.TrailingStride <> 1L then
+                 raise (InterpUnsupported "compound assignment with trailing axes is not supported")
+             let coords =
+                 match indices with
+                 | [IRTuple cs] -> cs
+                 | [key] when cv.LeadRank = 1 -> [key]
+                 | _ -> []
+             match classifyCompoundIndexTuple cv.LeadRank coords with
+             | CompoundFull when coords.Length = cv.LeadRank ->
+                 let key = coords |> List.map (fun e -> toI64 (evalExpr st env e)) |> Array.ofList
+                 let r = ArrayOps.compoundLinearize cv key
+                 let compact =
+                     { ElemType = cv.ElemType; IndexTypes = []
+                       Extents = [| cv.Cardinality |]; Data = cv.Data }
+                 ArrayOps.writeCell compact [int64 r] v
+             | _ -> raise (InterpUnsupported "compound assignment requires a full key")
          | VSparse sv ->
              // Sparse::operator() writes an EXISTING key's compact cell. Keep
              // the same backing store (formal/ordinary aliases share it), not
@@ -1925,6 +1948,8 @@ let rec evalBinding (st: InterpState) (env: Env) (b: IRBinding) : Value =
         // non-static let is assignable, IRBinding.IsMutable). Ragged stores
         // keep the historical alias, matching the C++ dense-only guard.
         match b.Value, value with
+        | IRVar _, VCompound cv when b.IsMutable || Set.contains b.Id st.MutableArrayLets ->
+            VCompound { cv with Data = copyStore cv.Data }
         | IRVar _, VArray ba when (b.IsMutable || Set.contains b.Id st.MutableArrayLets)
                                   && isDenseCopyableArray ba ->
             VArray (copyBladeArray ba)

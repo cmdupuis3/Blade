@@ -2588,7 +2588,44 @@ let coIterationGuardLines (ctx: CodeGenContext) (ind: string) (info: ApplyInfo)
 // forms, the extents ABI, the row copy, the threading rules) lives here
 // once, so a single-operand ragged literal and a k-operand grouped
 // co-iteration cannot drift apart on any of it.
-let private genRowValuedPeel (info: ApplyInfo) (name: string) (ind: string) (peelOmpRequested: bool) (peelRowLicensed: bool) (peelStreamBlocker: unit -> string option)
+/// Price a peeled traversal from already-built metadata. For a row kernel,
+/// sum its linear row work over offsets[n]; for a scalar kernel, that total
+/// is the trip count. Grouped co-iteration counts each operand's row work.
+let private peelLengthPragma (ctx: CodeGenContext) (info: ApplyInfo)
+        (requested: bool) (licensed: bool) (blocker: string option) (ind: string) : string list =
+    let test =
+        if not licensed || blocker.IsSome || not (ompThreadEmissionEnabled ()) then None
+        else
+        match resolveCallable info.Kernel with
+        | Some callable when callable.Params.Length = info.Arrays.Length && not info.Arrays.IsEmpty ->
+            let metadata =
+                List.map2 (fun a (at: IRArrayType) ->
+                    let name = exprToCppCtx ctx a
+                    match at.IndexTypes with
+                    | ix :: _ when ix.IxKind = IxKGroupOuter ->
+                        Map.tryFind name ctx.GroupedArrays
+                        |> Option.map (fun g -> ($"{g}__ngroups", $"{g}__offsets[{g}__ngroups]"))
+                    | _ when at.IndexTypes |> List.exists (fun ix -> isRaggedFamilyKind ix.IxKind || ix.IxKind = IxKDepInner) ->
+                        Some ($"{name}.extents[0]", $"{name}.offsets[{name}.extents[0]]")
+                    | _ -> None) info.Arrays info.ArrayTypes
+            if metadata |> List.exists Option.isNone then None
+            else
+                let sizes = metadata |> List.choose id
+                let rows =
+                    List.zip callable.Params sizes |> List.choose (fun (p, (_, cells)) ->
+                        match stripUnits p.Type with ArrayElem _ -> Some (p.VarId, cells) | _ -> None)
+                    |> Map.ofList
+                let trips = if rows.IsEmpty then snd sizes.Head else fst sizes.Head
+                iterationWork trips rows [ callable.Body ] |> Option.bind workLengthTest
+        | _ -> None
+    match test with
+    | Some condition ->
+        let pragma = $"BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF({condition})"
+        recordOmpConstruct "" pragma "peeled rows: runtime cell count (BLADE_OMP_MIN_LENGTH)"
+        [ ind + pragma ]
+    | None -> peelRowPragma requested licensed blocker ind
+
+let private genRowValuedPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: string) (ind: string) (peelOmpRequested: bool) (peelRowLicensed: bool) (peelStreamBlocker: unit -> string option)
         (headerLine: string) (headerRuntimeSuffix: string)
         (ngroupsExpr: string) (rowDeclLines: string list)
         (bodyExpr: IRExpr) (bodyStr: string)
@@ -2642,7 +2679,7 @@ let private genRowValuedPeel (info: ApplyInfo) (name: string) (ind: string) (pee
         // into `pool_base(name.data) + __g * __rowc`, a slice disjoint from
         // every other iteration's, and `__rowv` / `__rows` / `__rowd` are
         // declared inside the body. Same licence as the scalar arms.
-        @ peelRowPragma peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind
+        @ peelLengthPragma ctx info peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind
         @ [ $$"""{{ind}}for (size_t __g = 0; __g < {{ngroupsExpr}}; __g++) {""" ]
         @ rowDeclLines
         @ [ $$"""{{ind}}    {"""
@@ -2677,7 +2714,7 @@ let private genRowValuedPeel (info: ApplyInfo) (name: string) (ind: string) (pee
         //
         // So it declines, and says so: a licensed kernel that lands here
         // would otherwise be the same silent drop this whole path removes.
-        @ peelRowPragma peelOmpRequested peelRowLicensed
+        @ peelLengthPragma ctx info peelOmpRequested peelRowLicensed
               (Some (defaultArg (peelStreamBlocker ())
                         "the row pool is sized and allocated from the first iteration (length-agnostic callee), so the row loop must run serially"))
               ind
@@ -2821,7 +2858,7 @@ let private genGroupRowMapPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: st
     // v1 runs the groups serially: a thread request is RECORDED
     // as emitted serial (the census line), never dropped silently.
     let serialNote =
-        peelRowPragma peelOmpRequested peelRowLicensed
+        peelLengthPragma ctx info peelOmpRequested peelRowLicensed
             (Some "a per-group map over a group_by result (G90, group-rowmap v1) runs its groups serially") ind
     Some (header @ serialNote @ loop)
 
@@ -2874,7 +2911,7 @@ let private genRaggedElementwisePeel (ctx: CodeGenContext) (info: ApplyInfo) (na
         //
         // Row-disjoint: each `__g` writes its own `__rows` slot
         // and the pool slice [offsets[__g], offsets[__g+1]).
-        @ peelRowPragma peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind
+        @ peelLengthPragma ctx info peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind
         @ [ $$"""{{ind}}for (size_t __g = 0; __g < {{arrName}}.extents[0]; __g++) {"""
             $"{ind}    {name}__rows[__g] = {name}__pool + {arrName}.offsets[__g];"
             $$"""{{ind}}    for (size_t __k = 0; __k < {{arrName}}.lens[__g]; __k++) {"""
@@ -3047,7 +3084,7 @@ let private genRaggedRowPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: stri
                let wElem = elemTypeToCpp spec.VarType.ElemType
                [ $"{ind}// stream-group-fold v1: each run of '{spec.VarName}' read into ONE window of {plan.MaxRun} cell(s), then folded by this peel (serial: one read session)"
                  $"{ind}{wElem}* {winName} = new {wElem}[{max 1L plan.MaxRun}UL];" ]
-           | None -> peelRowPragma peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind)
+           | None -> peelLengthPragma ctx info peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind)
         @ [ $$"""{{ind}}for (size_t __g = 0; __g < {{ngroupsExpr}}; __g++) {""" ]
         @ subDeclLines
         @ [ $"{ind}    {name}[__g] = {bodyStr};" ]
@@ -3321,7 +3358,7 @@ let private tryApplyGroupedZipPeel (ctx: CodeGenContext) (info: ApplyInfo) (name
                     // Row-disjoint exactly as the single-operand peel is -- the
                     // `rowDecls` are emitted inside the body, and each
                     // iteration writes only `name[__g]`.
-                    @ peelRowPragma peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind
+                    @ peelLengthPragma ctx info peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind
                     @ [ $$"""{{ind}}for (size_t __g = 0; __g < {{ngroupsExpr}}; __g++) {""" ]
                     @ (rowDecls |> List.collect (fun (_, _, lines) -> lines))
                     @ [ $"{ind}    {name}[__g] = {bodyStr};"
@@ -4728,6 +4765,13 @@ let rec genApplyCombinator (ctx: CodeGenContext) (name: string) (info: ApplyInfo
         genApplyCombinatorPriced ctx name info builder)
 
 and private genApplyCombinatorPriced (ctx: CodeGenContext) (name: string) (info: ApplyInfo) (builder: IRBuilder) : string list =
+    // G511 residue: Compound stores a leading keyed axis plus trailing dense
+    // cells. Choosing a later operand's idx would silently transpose storage
+    // relative to the output's declared axis order; refuse that layout.
+    match info.OutputType with
+    | ArrayElem at when at.IndexTypes |> List.mapi (fun i ix -> i > 0 && ix.IxKind = IxKCompound) |> List.exists id ->
+        Blade.Failure.unsupported "a compound output axis must be first in the C++ backend; place the filtered operand first and adjust the kernel argument order"
+    | _ -> ()
     let ind = indentStr ctx
     recordApplyStructure name info
 
@@ -4803,7 +4847,7 @@ and private genApplyCombinatorPriced (ctx: CodeGenContext) (name: string) (info:
             Some "the peeled source is a streamed provider read (shared per-source handles and per-argument buffers are not thread-safe)"
         else None
 
-    let emitRowValuedPeel = genRowValuedPeel info name ind peelOmpRequested peelRowLicensed peelStreamBlocker
+    let emitRowValuedPeel = genRowValuedPeel ctx info name ind peelOmpRequested peelRowLicensed peelStreamBlocker
 
     let tryRaggedPeel () : string list option =
         tryApplyRaggedPeel ctx info name ind peelOmpRequested peelRowLicensed peelStreamBlocker emitRowValuedPeel

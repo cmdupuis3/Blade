@@ -226,6 +226,16 @@
   #define BLADE_OMP_PRAGMA_(x) _Pragma(#x)
 #endif
 
+// G503: metadata-priced ragged/grouped traversal, no active worker team below
+// the cutoff. Keep the macro empty in builds without OpenMP.
+#ifndef BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF
+  #if defined(_OPENMP) && (_OPENMP >= 200805)
+    #define BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF(condition) BLADE_OMP_PRAGMA_(omp parallel for schedule(dynamic) if(condition))
+  #else
+    #define BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF(condition)
+  #endif
+#endif
+
 #ifndef BLADE_OMP_PARALLEL_FOR_COLLAPSE
   #if defined(_OPENMP) && (_OPENMP >= 200805)
     #define BLADE_OMP_PARALLEL_FOR_COLLAPSE(n) BLADE_OMP_PRAGMA_(omp parallel for collapse(n))

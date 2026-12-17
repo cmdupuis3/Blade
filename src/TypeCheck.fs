@@ -610,10 +610,9 @@ let private instantiateLetLambdaKernels (imports: ImportDecl list) (decls: Locat
 /// (a view, alias, tuple, map or call result derived from one may share its
 /// storage), to a fixpoint. Ok iff no other module of the program imports
 /// this one and no declaration that names a member is writing. Higher-order
-/// calls need no rule of their own: code reaches a call site only through
-/// names, so a call that could write a member's storage is in a declaration
-/// that names both the member (or a member derived from it) and the writing
-/// code (or a writing definition naming it). Builtins are assumed to write
+/// through parameters are conservatively writing, like unresolved calls in
+/// the IR proof. Other writing definitions propagate through named references.
+/// Builtins are assumed to write
 /// nothing (no builtin takes a `mut` argument).
 let private storedAliasWriteProof (decls: Located<Decl> list) (imports: ImportDecl list) (importedElsewhere: string option)
                                   : string -> bool -> string list -> Result<string, string> =
@@ -656,6 +655,23 @@ let private storedAliasWriteProof (decls: Located<Decl> list) (imports: ImportDe
             let free = scopes |> List.map (fun (bound, e) -> collectFreeVars bound e) |> Set.unionMany
             let mutable assigns = false
             let mutable qualified = false
+            // The IR alias proof treats an unresolved call as possibly writing.
+            // A call through a parameter is unresolved here too (G510). Track
+            // lambda parameters as well as the declaration's parameters; this
+            // also declines array-parameter applications until their types
+            // distinguish a read from a higher-order call.
+            let parameterNames =
+                scopes |> List.map fst |> Set.unionMany
+                |> fun names ->
+                    let mutable all = names
+                    for (_, e) in scopes do
+                        mapPre (fun x ->
+                            match x.Kind with
+                            | ExprKind.ExprLambda (ps, _, _) ->
+                                all <- Set.union all (ps |> List.map _.Name |> Set.ofList)
+                                None
+                            | _ -> None) e |> ignore
+                    all
             let rec stmts (ss: Stmt list) =
                 for s in ss do
                     match unwrapStmt s with
@@ -670,6 +686,8 @@ let private storedAliasWriteProof (decls: Located<Decl> list) (imports: ImportDe
                 mapPre (fun x ->
                     (match x.Kind with
                      | ExprKind.ExprAssign _ | ExprKind.ExprRecArray _ -> assigns <- true
+                     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, _) when parameterNames.Contains n ->
+                         assigns <- true
                      | ExprKind.ExprBlock (ss, _) -> stmts ss
                      | ExprKind.ExprQualified _ -> qualified <- true
                      | ExprKind.ExprLambda (ps, _, _) -> for p in ps do Option.iter scan p.Default

@@ -1,0 +1,17 @@
+// TEST: A Row Store Evaluates Its Target Once
+// The array a row store writes into is evaluated once, after the value, and may be
+// a struct's field or a chosen array (ledger G512, the review of the copying store).
+type I = Idx<2>
+type M = Array<Int64 like I, I>
+struct Box { a: M }
+let mut hits: Array<Int64 like Idx<1>> = [0]
+function choose() -> Bool = { hits(0) = hits(0) + 1; hits(0) > 0 }
+let mut a: M = [[1, 2], [3, 4]]
+let mut b: M = [[5, 6], [7, 8]]
+(if choose() then a else b)(0) = [9, 10]
+let n = hits(0)
+let mut s = Box { a = [[1, 2], [3, 4]] }
+s.a(0) = [7, 8]
+let field = s.a(0, 0) * 10 + s.a(0, 1)
+// EXPECT: n = 1
+// EXPECT: field = 78

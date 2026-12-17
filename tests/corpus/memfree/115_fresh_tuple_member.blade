@@ -1,0 +1,19 @@
+// TEST: Caller frees the fresh array member of a returned tuple literal
+type I = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+let mut a: A = [0.0, 1.0, 2.0]
+a(2) = 5.0
+function two(x: A, k: Int64) = {
+    let y = x * 2.0 |> compute
+    (y, Float64(k))
+}
+function f(x: A, k: Int64) -> Float64 = {
+    let (w, z) = two(x, k)
+    w(1) + z
+}
+let one = f(a, 7)
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> f(a, k), (+))
+// EXPECT: a = [0.0, 1.0, 5.0]
+// EXPECT: one = 9.0
+// EXPECT: total = 860.0

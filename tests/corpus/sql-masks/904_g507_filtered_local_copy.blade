@@ -1,0 +1,12 @@
+// TEST: G507 a block-local filtered name owns its cells
+type I = Idx<3>
+let x: Array<Float64 like I> = [2.0, 4.0, 6.0]
+let keep = mask(x, lambda(v) -> v > 2.0)
+let m = compound(x, keep)
+let local_sum = {
+    let mut k = m
+    k((2 : I)) = 30.0
+    reduce(k, (+))
+}
+// EXPECT: local_sum = 34.0
+// EXPECT: m = [4.0, 6.0]

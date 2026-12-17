@@ -41,7 +41,7 @@ let emitterReservedPrefix (s: string) = s.StartsWith "__blade_" || s.StartsWith 
 let fixedNames : string list = [
     "__BLADE_FRAME_END__"; "__BLADE_FRAME__"; "__a"; "__acc"; "__args"; "__b"; "__b1"; "__bm"; "__bo"
     "__byOuter"; "__c"; "__c_hi"; "__c_lo"; "__call"; "__cbe"; "__cbk"; "__cep"; "__cep_b"; "__cep_e"
-    "__cep_ls"; "__choice_l"; "__ci"; "__crk"; "__crl0"; "__crl1"; "__crl2"; "__crl3"; "__crl4"; "__crl5"
+    "__cep_ls"; "__choice_l"; "__ci"; "__compound_dst"; "__compound_rhs"; "__crk"; "__crl0"; "__crl1"; "__crl2"; "__crl3"; "__crl4"; "__crl5"
     "__crl6"; "__crl7"; "__crn"; "__crp"; "__crx"; "__cs"; "__cv"; "__cx"; "__d"; "__dT"; "__dacc"; "__dci"
     "__dcj"; "__dcz0"; "__dcz1"; "__declspec"; "__device__"; "__dlo"; "__dn"; "__dpart"; "__ek"; "__expr"
     "__f0"; "__f1"; "__fb_t"; "__ffirst"; "__first"; "__fk"; "__fnbody_group_n"; "__fp_cells"; "__fr_i"
@@ -58,7 +58,7 @@ let fixedNames : string list = [
     "__ps_next"; "__ps_plan"; "__ps_primary"; "__ps_remaining"; "__ps_state"; "__ps_status"; "__ps_step"
     "__ps_term"; "__pt"; "__pv"; "__q"; "__r"; "__rT"; "__rTact"; "__racc"; "__rbody"; "__rcnt"; "__rcres"
     "__rec"; "__retdef"; "__rhad"; "__rhas"; "__rhi"; "__ri"; "__rj"; "__rk"; "__rlane"; "__rlo"; "__rlo0"
-    "__rn"; "__rnt"; "__rowc"; "__rowd"; "__rows"; "__rowv"; "__rp_emit"; "__rp_first"; "__rp_i0"; "__rp_k"
+    "__rn"; "__rnt"; "__row_base"; "__row_value"; "__rowc"; "__rowd"; "__rows"; "__rowv"; "__rp_emit"; "__rp_first"; "__rp_i0"; "__rp_k"
     "__rp_row"; "__rpart"; "__rrow"; "__rsi"; "__rt"; "__run_hi"; "__run_lo"; "__run_next"; "__run_remaining"
     "__run_step"; "__rv"; "__rx"; "__s"; "__sbig"; "__seg"
     "__sf"; "__si"; "__sib_c"; "__sj"; "__sk"; "__skk"; "__sm"; "__so"; "__sp"; "__sparse_r"; "__ss"; "__st"

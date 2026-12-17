@@ -644,7 +644,30 @@ let planRecPrintReplays (modul: IRModule) : unit =
                 hit
             let parallelFn =
                 reach |> List.tryFind (fun f ->
-                    f.IsOmpParallel || not f.Parallelism.IsEmpty || f.IsCudaKernel || f.IsMpiParallel)
+                    f.IsCudaKernel || f.IsMpiParallel
+                    || (not f.Parallelism.IsEmpty && not f.IsOmpParallel))
+            // An OpenMP MAP owns disjoint cells within one step. Its implicit
+            // join completes before the serial sweep reuses a ring slot. A
+            // reduction is different: replay may get another team size and
+            // hence another association. Keep those, and opaque calls, out.
+            let hasOmp = reach |> List.exists _.IsOmpParallel
+            let replayTeamHazard =
+                hasOmp && (sweep :: (reach |> List.map _.Body)
+                    |> List.exists (existsIRExpr (function
+                        | IRReduce _ | IRReduceCompute _ | IRProdSum _
+                        | IRGram _ | IRGramApply _ | IRMatmul _ -> true
+                        | IRApp (IRVar (id, _), _, _) -> not (funcs.ContainsKey id)
+                        | IRApp _ -> true
+                        | _ -> false)))
+            // A step long enough for a thread team keeps the stored trajectory: one persistent team runs all its
+            // steps, which a ring's per-step team does not match (measured on rows of 4,000,037 cells: twice as slow).
+            let longStep =
+                hasOmp && ompThreadEmissionEnabled ()
+                && (let cells = extents.Tail |> List.fold (*) 1L
+                    let bodies = reach |> List.filter _.IsOmpParallel |> List.map _.Body
+                    match Blade.LoopLength.perIteration Set.empty resolveCallable (fun _ -> None) bodies with
+                    | Some (perCell, _) -> perCell * float cells >= float (Blade.Knobs.ompMinLengthValue ())
+                    | None -> true)
             let laterWriter =
                 modul.Bindings |> List.skip (rPos + 1)
                 |> List.tryFind (fun b -> mayWrite (Blade.Optimize.bindingPayloadExpr modul b))
@@ -661,7 +684,9 @@ let planRecPrintReplays (modul: IRModule) : unit =
             elif moduleReads |> Set.exists assigned.Contains then
                 decline "the sweep reads a module binding the program assigns (the print-time replay could see a later value)"
             elif display then decline "the sweep reaches display.emit (an effect a replay would repeat)"
-            elif parallelFn.IsSome then decline $"the sweep runs `{parallelFn.Value.Name}`, which requests a thread team / device / ranks (a replay's team may differ)"
+            elif parallelFn.IsSome then decline $"the sweep runs `{parallelFn.Value.Name}`, which requests a device / ranks or an unclassified parallel strategy"
+            elif replayTeamHazard then decline "an OpenMP sweep reaches a fold or unresolved call (replay may change the team and the association)"
+            elif longStep then decline "one step is long enough for a thread team (BLADE_OMP_MIN_LENGTH): the stored trajectory keeps one team for every step"
             elif mayWrite sweep then decline "the sweep may write storage outside its own ring (the shared write analysis)"
             elif laterWriter.IsSome then decline $"a later binding (`{laterWriter.Value.Name}`) may write storage (the print-time replay must read the inputs the first run read)"
             else
@@ -679,7 +704,7 @@ let planRecPrintReplays (modul: IRModule) : unit =
                 recordCodegenDecision "rec-print-replay" subject Blade.Effects.Applied
                     [ $"`{xb.Name}` ({n} rows of {rowCells} cells) is never stored: its ring sweep runs at its slot{snapText} and again at its print, printing each row"
                       "one compiled sweep body run twice (blade_rt::replay_sweep, never inlined or cloned): the printed rows are the bits the first run computed; a failing step fails in the first run, before any print"
-                      "inputs: stored, never-assigned, non-deferred, non-provider module values; the sweep and every later binding write nothing (scheduleMayWriteIn); no thread team, device, ranks or display effect is reachable"
+                      "inputs: stored, never-assigned, non-deferred, non-provider module values; the sweep and every later binding write nothing (scheduleMayWriteIn); no device, ranks or display effect is reachable; an OpenMP sweep contains maps only, with no fold or unresolved call, and its step is under the length that pays for a team"
                       "the print-time sweep runs after the `completed in` timing line" ]
 
 /// G283: an operand's extent on axis `d` as a TRUSTED literal -- a literal
@@ -11044,9 +11069,8 @@ and genVarAliasBindingCore (ctx: CodeGenContext) (binding: IRBinding) (builder: 
             // assignable, so both spellings admit `a(i) = ...`) deep-copies
             // the storage: the wrapper-by-value alias below shares Z's data
             // pointer, so mutations through `a` would silently corrupt `Z`.
-            // Compound/ragged/dep-idx initializers keep the historical alias
-            // (no dense .extents/pool contract; no assignment path exercises
-            // them today).
+            // Compound aliases copy their compact cells and share the immutable
+            // key table. Ragged/dep-idx initializers keep the historical alias.
             match Map.tryFind srcName ctx.GroupedArrays with
             | Some gkName ->
                 // A GROUPED array (group_by's row table over one CSR pool). Its
@@ -11092,8 +11116,7 @@ and genVarAliasBindingCore (ctx: CodeGenContext) (binding: IRBinding) (builder: 
                 if readOnlyAlias then None
                 elif binding.IsMutable || Set.contains binding.Id ctx.MutableArrayLets then
                     match binding.Type with
-                    | ArrayElem at when not (isCompoundArrayType at)
-                                       && not (isRaggedArrayType at)
+                    | ArrayElem at when not (isRaggedArrayType at)
                                        && not (isDepIdxArrayType at) ->
                         materializeArrayCopyForm emptySubst ctx.VarNames name (elemTypeToCpp at.ElemType) binding.Value
                     | _ -> None

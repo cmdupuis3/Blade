@@ -139,6 +139,49 @@ let runOwnedMoveTests () : BlockResult =
                 elif want |> List.exists (fun w -> not (tBig.Contains w)) then fail name ($"ASan build values: {tBig}")
                 else pass name ($"outstanding blocks {b} at {big} = {s} at {small}; the pointer move (BLADE_OWNED_MOVE=0) leaves {ob} vs {os}; ASan clean")
             | _ -> fail name ($"no census line: {tBig}")
+    // Fresh carrier members have no owned-move knob: compare trip counts,
+    // and require a member free in C++ so a value-only test cannot hide a leak.
+    let memberFree = Text.RegularExpressions.Regex(
+                        @"deallocate<[^;\n]+>\((?:std::get<\d+>\(\w+\)|\w+\.\w+)\.data")
+    for file in [ "115_fresh_tuple_member.blade"; "116_fresh_struct_member.blade" ] do
+        let name = "fresh return member (D2): " + file
+        match corpusSrc ("memfree/" + file) with
+        | None -> fail name "corpus file not found"
+        | Some src ->
+            match emit src with
+            | Error e -> fail name e
+            | Ok (cpp, _) when not (memberFree.IsMatch cpp) -> fail name "no caller member free"
+            | Ok _ ->
+                let small = src.Replace("type Trips = Idx<40>", "type Trips = Idx<4>")
+                match run src true "", run small true "" with
+                | Error e, _ | _, Error e when unavailable e -> skip name (snd e)
+                | Error e, _ | _, Error e -> fail name (snd e)
+                | Ok big, Ok little ->
+                    if [ big; little ] |> List.exists (fun t -> t.Contains "ERROR: AddressSanitizer") then fail name big
+                    elif not (big.Contains "total = 860.0" && little.Contains "total = 14.0") then fail name (big + little)
+                    else
+                        match blocks big, blocks little with
+                        | Some b, Some s when b = s -> pass name "member free present; 40 and 4 calls leave the same blocks; ASan clean"
+                        | Some b, Some s -> fail name ($"outstanding blocks {b} at 40 calls vs {s} at 4")
+                        | _ -> fail name "no pool census line"
+    (match corpusSrc "memfree/117_return_member_declines.blade" with
+     | None -> fail "fresh return member declines (D2)" "corpus file not found"
+     | Some src ->
+         let name = "fresh return member declines (D2)"
+         match emit src with
+         | Error e -> fail name e
+         | Ok (cpp, _) when memberFree.IsMatch cpp -> fail name "an unproved or escaping carrier got a member free"
+         | Ok _ ->
+             match run src true "" with
+             | Error e when unavailable e -> skip name (snd e)
+             | Error e -> fail name (snd e)
+             | Ok output ->
+                 let want = [ "borrowed_value = 1.0"; "shared_value = 4.0"; "stored_read = 5.0"
+                              "returned_value = 6.0"; "captured_value = 8.0"; "local_captured_value = 7.0"
+                              "copied_value = 8.0"; "rebound_value = 10.0"; "retaining_value = 11.0"; "retained_read = 2.0" ]
+                 if output.Contains "ERROR: AddressSanitizer" || want |> List.exists (fun w -> not (output.Contains w)) then
+                     fail name output
+                 else pass name "no member frees; surviving reads preserved; ASan clean")
     // ---- memfree/050: a function-body let mut, reassigned twice ---------------
     (match corpusSrc "memfree/050_owned_move_function_reassign.blade" with
      | None -> fail "memfree/050 (G92)" "corpus file not found"
@@ -153,6 +196,49 @@ let runOwnedMoveTests () : BlockResult =
             elif moves.Count < 2 then fail name ($"{moves.Count} owned moves in the emission (want >= 2)")
             else pass name ($"{moves.Count} owned moves (free, then move); {outcomeText applied.Head}"))
         census "memfree/050 (G92): outstanding blocks do not grow with the steps (ASan)" src "type Steps = Idx<40>" "type Steps = Idx<4>" [ "one = 42.0"; "total = 1680.0" ])
+    // ---- G508: both lifted capture moves and ordinary call-result moves ----
+    (match corpusSrc "memfree/112_owned_move_serial_capture.blade" with
+     | None -> fail "memfree/112 (G508)" "corpus file not found"
+     | Some src ->
+        (let name = "memfree/112 (G508): serial captures and call results free before replacement"
+         match emit src with
+         | Error e -> fail name e
+         | Ok (cpp, ds) ->
+             let applied = records ds |> List.filter (fun d -> d.Outcome = Effects.Applied)
+             let moves = Text.RegularExpressions.Regex.Matches(cpp,
+                             @"deallocate<typename promote<double, 1>::type, nullptr>\((\w+)\.data, \1\.extents\); \1 = \w+;")
+             if applied.Length < 5 then fail name (String.concat " | " (records ds |> List.map outcomeText))
+             elif moves.Count < 6 then fail name ($"{moves.Count} emitted moves; want at least six")
+             else pass name ($"{applied.Length} admitted targets; {moves.Count} emitted moves"))
+        census "memfree/112 (G508): no per-trip pool survives (ASan)" src "type Trips = Idx<40>" "type Trips = Idx<4>"
+            [ "conditional = 1980.0"; "swapped = 1980.0"; "body_call = 7.0"; "loop_call = 1760.0"; "repeated = 79200.0" ])
+    (match corpusSrc "memfree/113_owned_move_surviving_wrappers.blade" with
+     | None -> fail "memfree/113 (G508)" "corpus file not found"
+     | Some src ->
+         let name = "memfree/113 (G508): surviving wrappers decline; old values remain readable"
+         match emit src with
+         | Error e -> fail name e
+         | Ok (_, ds) ->
+             let decisions = records ds
+             if decisions.Length < 3 || decisions |> List.exists (fun d -> d.Outcome = Effects.Applied) then
+                 fail name (String.concat " | " (decisions |> List.map outcomeText))
+             else
+             match run src false "", run src true "" with
+             | Error e, _ -> fail name (snd e)
+             | _, Error e when unavailable e -> skip name (snd e)
+             | _, Error e -> fail name (snd e)
+             | Ok plain, Ok asan ->
+                 let want = [ "closure_value = 8.0"; "tuple_value = 8.0"; "row_value = 8.0" ]
+                 if asan.Contains "ERROR: AddressSanitizer" then fail name asan
+                 elif [ plain; asan ] |> List.exists (fun t -> want |> List.exists (fun w -> not (t.Contains w))) then
+                     fail name ($"values: {plain} | {asan}")
+                 else pass name "all moves declined; values preserved; ASan clean")
+    (match corpusSrc "memfree/114_owned_move_copy_exit.blade" with
+     | None -> fail "memfree/114 (D1)" "corpus file not found"
+     | Some src ->
+         census "memfree/114 (D1): the final x and y pools die at function exit" src
+             "type Trips = Idx<40>" "type Trips = Idx<4>"
+             [ "one = 7.0"; "total = 780.0" ])
     // ---- memfree/051: the leading-axis fold's state, top level and function ---
     (match corpusSrc "memfree/051_owned_move_leading_axis_fold.blade" with
      | None -> fail "memfree/051 (G92)" "corpus file not found"
@@ -176,7 +262,7 @@ let runOwnedMoveTests () : BlockResult =
      | Error e -> fail name e
      | Ok (_, ds) ->
         let rs = records ds |> List.map outcomeText
-        let declinedCapture = rs |> List.exists (fun r -> r.StartsWith "declined -- the target is not a let of the body that names it")
+        let declinedCapture = rs |> List.exists (fun r -> r.StartsWith "declined -- a captured target needs a literal or a proved stored copy")
         let declinedAlias = rs |> List.exists (fun r -> r.StartsWith "declined -- it is read where its pool could be aliased")
         if (rs |> List.filter (fun r -> r = "applied")).Length <> 1 then fail name (sprintf "want one applied move (the copied name): %A" rs)
         elif not (declinedCapture && declinedAlias) then fail name (sprintf "decline reasons: %A" rs)

@@ -1627,7 +1627,8 @@ let private cepDecisionsOf (src: string) : Result<Blade.Effects.Decision list, s
 /// (file, the rec-window outcome, the rec-print-replay outcome; `None` = no
 /// replay decision, the typechecker made no replay binding).
 let private recReplayCorpusTable : (string * Result<string, string> list * Result<string, string> list) list =
-    [ "067_replay_module_rank1_print_only.blade", [ Ok "module scope: a ring of 2 rows" ], [ Ok "is never stored" ]
+    [ "960_replay_parallel_step.blade", [ Ok "a ring of 2 rows" ], [ Ok "is never stored" ]
+      "067_replay_module_rank1_print_only.blade", [ Ok "module scope: a ring of 2 rows" ], [ Ok "is never stored" ]
       "068_replay_module_rank2_snapshots.blade", [ Ok "snapshots of rows 2, 7" ], [ Ok "filling the snapshots of rows 2, 7" ]
       "069_replay_module_rank3_lag2_zero_history.blade", [ Ok "a ring of 3 rows (max lag K = 2)" ], [ Ok "is never stored" ]
       "070_replay_module_float32_scalar_snapshot.blade", [ Ok "snapshots of rows 6" ], [ Ok "filling the snapshots of rows 6" ]
@@ -1651,7 +1652,9 @@ let private recReplayCorpusCases () : bool list =
         if not (System.IO.File.Exists path) then
             resultLine Fail name $"missing {path} (run from the repo root)"; yield false
         else
-        match cepDecisionsOf (System.IO.File.ReadAllText path) with
+        // a licensed step replays only while it is too short for a thread team; the suite pins the cutoff to 0
+        let decisions () = cepDecisionsOf (System.IO.File.ReadAllText path)
+        match (if file.StartsWith "960_" then withGate "BLADE_OMP_MIN_LENGTH" "1000" decisions else decisions ()) with
         | Error e -> resultLine Fail name e; yield false
         | Ok ds ->
             let window = ds |> List.filter (fun d -> d.Rule = "rec-window")

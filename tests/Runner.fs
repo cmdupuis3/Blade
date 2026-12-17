@@ -274,7 +274,7 @@ type private FsPipelineOutcome =
     /// the compile step's backend sniffs would otherwise read back off disk the
     /// file this pipeline just wrote.
     | FpCppGenerated of IRProgram * string * string list * BackendReq * bool * Blade.Diagnostics.Diagnostic list * string
-    | FpGenError of IRProgram * string  // ir was valid but codegen threw
+    | FpGenError of IRProgram * string * Blade.Diagnostics.Diagnostic list  // ir was valid but codegen threw; the coded refusal it raised, if one
     /// The LLVM lane emitted: ir, the written .ll path. None of the C++ arm's
     /// companions come with it and that is not an omission -- there is no
     /// `#error` guard (the lane refuses whole-program instead of emitting a
@@ -383,8 +383,11 @@ let private runFsharpPipelineLocked (source: string) (testName: string) (outputD
                             // whichever test generated next on this flow.
                             let refusalDiags = CodeGen.takeUnhandledIRNodeDiagnostics ()
                             FpCppGenerated (ir, srcFile, codegenWarnings, backendReq, emittedErrorGuard, refusalDiags, cppCode)
-                        with ex ->
-                            FpGenError (ir, $"Generation failed: {ex.Message}")
+                        with
+                        | Blade.Diagnostics.BladeDiagnosticException d when Blade.Diagnostics.Codes.kindOf d = Blade.Diagnostics.UserFailure ->
+                            FpGenError (ir, $"Generation failed: {d.Message}", [ d ])
+                        | ex ->
+                            FpGenError (ir, $"Generation failed: {ex.Message}", [])
         outcome, capturedWarnings @ emitterWarnings
     )
 
@@ -488,6 +491,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
         match pipelineOutcome with
         | FpIRError (_, ds) -> ds
         | FpCppGenerated (_, _, _, _, _, ds, _) -> ds
+        | FpGenError (_, _, ds) -> ds
         | _ -> []
 
     // Hoisted for the same reason: only the generated-source branch can carry
@@ -528,7 +532,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
           DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
           WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
           CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
-    | FpGenError (ir, msg) ->
+    | FpGenError (ir, msg, _) ->
         { TestName = testName; IRResult = Ok ir; CppGenerated = false;
           CppFile = None; CompileResult = Error msg;
           RunResult = Error "Generation failed"; ValueCheckResult = Error ["Generation failed"];
@@ -1004,6 +1008,15 @@ let classifyWithDetailAs (forceRejectProbe: bool) (result: FullTestResult) : Bla
                     // deliberate `#error` guard this probe pins.
                     if compileSkipped then
                         Blade.Tests.TestHarness.Skip, "codegen-stage probe: no C++ generated (toolchain unavailable)"
+                    elif not result.ProducedDiags.IsEmpty && hasRejectReasonPins result then
+                        // the back end refused the whole program with a CODED user
+                        // diagnostic (Failure.unsupported, BL7001): deliberate, and
+                        // pinned by its code and text. An unpinned one stays a failure.
+                        match rejectReasonMisses result with
+                        | [] -> Blade.Tests.TestHarness.Pass, $"correctly refused by the C++ back end{pinNote}"
+                        | misses ->
+                            Blade.Tests.TestHarness.Fail,
+                            "refused by the C++ back end, but NOT for the pinned reason: " + String.concat " ; " misses
                     else
                         Blade.Tests.TestHarness.Fail, "expected an emitted #error guard, but codegen produced no source"
                 elif not result.EmittedErrorGuard then

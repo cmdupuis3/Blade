@@ -1,0 +1,12 @@
+// TEST: Kernel-local sorted arrays and masks die after their scalar consumer
+type I = Idx<3>
+let x: Array<Int64 like I> = [3, 1, 2]
+let r = method_for(0..3) <@> lambda(k) -> {
+    let s = sort(x, lambda(v) -> v)
+    let m = mask(x, lambda(v) -> v > 1)
+    s(1) + Int64(m(0)) + Int64(k)
+} |> compute
+let total = reduce(r, (+))
+// EXPECT: x = [3, 1, 2]
+// EXPECT: r = [3, 4, 5]
+// EXPECT: total = 12

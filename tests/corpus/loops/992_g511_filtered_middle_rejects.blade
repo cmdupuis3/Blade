@@ -1,0 +1,10 @@
+// TEST: G511 filtered operand between dense operands (rejects)
+// ERROR: BL7001
+// ERROR-CONTAINS: a compound output axis must be first
+// REJECT-AT: codegen
+let x: Array<Float64 like Idx<4>> = [1.0, 2.0, 3.0, 4.0]
+let keep = mask(x, lambda(v) -> v > 2.0)
+let m = compound(x, keep)
+let y: Array<Float64 like Idx<2>> = [10.0, 20.0]
+let z: Array<Float64 like Idx<2>> = [100.0, 200.0]
+let result = method_for(y, m, z) <@> lambda(a, b, c) -> a - b + c |> compute

@@ -369,6 +369,7 @@ and private forceAt (st: InterpState) (cellRead: bool) (v: Value) : Value =
                           | Some srcCell ->
                               (match force st denv srcCell.V with
                                | VArray ba when Core.isDenseCopyableArray ba -> VArray (copyBladeArray ba)
+                               | VCompound cv -> VCompound { cv with Data = copyStore cv.Data }
                                | other -> other)
                           | None -> forceExpr st denv expr)
                      | _ -> forceExpr st denv expr)
@@ -411,6 +412,7 @@ and private forceAt (st: InterpState) (cellRead: bool) (v: Value) : Value =
                       | Some srcCell ->
                           (match force st denv srcCell.V with
                            | VArray ba when Core.isDenseCopyableArray ba -> VArray (copyBladeArray ba)
+                           | VCompound cv -> VCompound { cv with Data = copyStore cv.Data }
                            | other -> other)
                       | None -> forceExpr st denv expr)
                  // the module-level force of a map a private use already holds

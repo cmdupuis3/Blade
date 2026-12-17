@@ -704,7 +704,8 @@ gives the new name cells of its own, except where the table says it shares.
 | `let w = f(a)`, `w = f(a)`, `f` a function or a lambda | its own storage, also when `f` returns its parameter, a view of it, or a module array |
 | `let w = if c then a else b`, a `match`, a block | a copy of the array selected |
 | an array in a tuple or struct that a function returns | its own storage, two members of one result included |
-| `s.v = f(a)`, `G(0) = f(a)`, a closure keeping `f(a)` | its own storage, for as long as the field or the closure lives |
+| `G(0) = b`, a whole row stored | `b`'s cells, copied into the row `G` already has: a view of that row sees them |
+| `s.v = f(a)`, a closure keeping `f(a)` | its own storage, for as long as the field or the closure lives |
 | `let w = bump(a)`, `bump` returning its `mut` parameter | **shares** `a`: the caller lent it for writing |
 | `let w = G(0)`, `let w = s.v`, `let w = t[0]`, and the same assigned (`w = G(0)`, `s.v = a`) | **shares**: a partial index, a field and a projection are views, and a field holds the array stored in it |
 | `let t = (a, 1.0)`, `S { v = a }` written in place | **shares**: the tuple or struct holds the array named |

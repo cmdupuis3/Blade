@@ -212,6 +212,7 @@ let rec private genFuncBodyScoped
         (sameCell: SameCellCandidate option)
         (lets: (IRId * IRExpr) list) (retExpr: IRExpr) : string list =
     let mutable currentNames = names
+    let memberOwners = ownedReturnMembers lets retExpr
     // Grouped-array registrations made by THIS body's lets (group_by ->
     // group_keys name map). genGroupByBinding records them in its returned
     // ctx; at module level the binding fold threads that ctx forward, and the
@@ -335,6 +336,7 @@ let rec private genFuncBodyScoped
             // through `exprToCpp` would spell the READ lambda, which is no
             // lvalue, and a raw subscript lands in the wrong packed cell.
             match (match target with
+                   | LVIndex _ when (match inferExprType target with ArrayElem _ -> true | _ -> false) -> renderRowStore emptySubst currentNames target v
                    | LVIndex (arr, idxs) -> renderIndexStore emptySubst currentNames arr idxs (exprToCpp currentNames v)
                    | _ -> None) with
             | Some store -> [$"{indent}{store};"]
@@ -356,10 +358,10 @@ let rec private genFuncBodyScoped
             | None ->
             // Owned move (gap G92): free T's previous pool, then take R's.
             match ownedMoveAssign target v with
-            | Some (_, rid) ->
+            | Some (tid, rid) ->
                 let rhsStr = Map.tryFind rid currentNames |> Option.defaultValue (localVarName rid)
                 let staticShape = ownedMoveStaticShape target
-                [$"{indent}{(renderOwnedMove targetStr rhsStr staticShape)};"]
+                [$"{indent}{((emission ()).Facts.OwnedMoveRenderer tid targetStr rhsStr staticShape)};"]
             | None ->
                 [$"{indent}{targetStr} = {(exprToCpp currentNames v)};"]
         | IRConstraintCheck (cond, blCode, message, span) ->
@@ -898,6 +900,24 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
             currentTupleChildren <- ctxAfter.TupleChildren
             currentNames <- Map.add id varName currentNames
             code
+        // A proved fresh member of a non-escaping carrier: the carrier owns
+        // one pool, all projected wrappers borrow it until this frame exits.
+        | IRApp _ when Map.containsKey id memberOwners ->
+            let valStr = exprToCpp currentNames value
+            currentNames <- Map.add id varName currentNames
+            let (path, ty) = memberOwners[id]
+            let carrier = IRVar (id, inferExprType value)
+            let memberExpr =
+                match path with
+                | TupleReturnMember i -> IRTupleProj (carrier, i, false)
+                | StructReturnMember f -> IRFieldAccess (carrier, f)
+            let memberName = exprToCpp currentNames memberExpr
+            (match ty with
+             | ArrayElem at ->
+                 registerPoolAlloc AllocDense (elemTypeToCpp at.ElemType) (arrayRank at)
+                     "nullptr" (varName + "_extents") memberName None
+             | _ -> ())
+            [$"{indent}auto {varName} = {valStr};"]
         // Deterministic deallocation, site 3b: the FUNCTION-BODY twin of
         // site 3 (`let r = f(a)` where the CALLEE allocated the pool).
         // Same guard set, for the same reasons: FreshPool callees only (a
@@ -3589,14 +3609,14 @@ let private installModuleFacts (modul: IRModule) : unit =
     // through the callables table, so it must run AFTER it. The stack reset
     // is a belt (beginProgramAssembly resets too): a previous module that raised
     // mid-emission must not leave a frame active for this one's bindings.
-    facts.FreshReturnFacts.Value <- computeFreshReturnFacts modul
     facts.ProgramLetValues.Value <- computeProgramLetValues modul
     facts.ProgramCallbackArgs.Value <- computeProgramCallbackArgs modul
-    // after the two tables above: its sibling-write test (exprMayWrite) reads them
-    facts.CopyInPlaceMuts.Value <- computeCopyInPlaceMuts modul
     facts.ProgramMutableArrayLets.Value <- modul.MutableArrayLets
-    facts.GroupedCaptureFacts.Value <- computeGroupedCaptureFacts modul
     facts.ReboundVarIds.Value <- computeReboundVarIds modul
+    // Fresh member proofs use the shared write/retention checker and its tables.
+    facts.FreshReturnFacts.Value <- computeFreshReturnFacts modul
+    facts.CopyInPlaceMuts.Value <- computeCopyInPlaceMuts modul
+    facts.GroupedCaptureFacts.Value <- computeGroupedCaptureFacts modul
     facts.FunctionParamIds.Value <- computeFunctionParamIds modul
     // Also after the callables table: kernel bodies are resolved through it.
     facts.ExtentsOnlyGroupBys.Value <- computeExtentsOnlyGroupBys modul
@@ -3604,8 +3624,9 @@ let private installModuleFacts (modul: IRModule) : unit =
     // G92 owned moves: after the write facts (callableMayWrite) and the
     // fresh-return facts it reads.
 
-    facts.OwnedMoveAssigns.Value <- computeOwnedMoveAssigns modul
-    facts.OwnedMoveRenderer <- renderOwnedMove
+    let (moves, captures) = computeOwnedMoveAssigns modul
+    facts.OwnedMoveAssigns.Value <- moves
+    facts.OwnedMoveRenderer <- fun tid -> renderOwnedMove (captures.Contains tid)
     // PRINT REPLAY admission (after the write facts and callables table).
     planRecPrintReplays modul
 

@@ -970,7 +970,17 @@ let private ompMinLengthCases : (string * string * string * string list * string
     let vec n = $"type I = Idx<{n}>\nlet x: Array<Float64 like I> = Float64(range<I>)\n"
     let map body = $"let y = method_for(x) <@> lambda(v) where omp(v: 1) -> {body} |> compute\n"
     let team = "BLADE_OMP_PARALLEL"
-    [ ("min_length_long_loop_is_threaded", "1000", vec 1003 + map "v * 0.5", [ team ], [ "[omp] requested" ])
+    [ ("min_length_ragged_metadata_guard", "5000",
+       "let lens: Array<Int64 like Idx<3>> = [2, 1, 3]\nlet r: Array<Float64 like Idx<3>, RaggedIdx<lens>> = [[1.0, 2.0], [3.0], [4.0, 5.0, 6.0]]\n"
+       + "let y = method_for(r) <@> lambda(v) where omp(v: 1) -> v * 2.0 |> compute\n",
+       [ "BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF("; ".offsets["; ">= 5000.0" ], [])
+      ("min_length_runtime_triangle", "5000",
+       vec 7 + "let u = unique(x)\nlet z = method_for(u, u) <@> lambda(a, b) where comm(a, b), omp(a: 1) -> a + b |> compute\n",
+       [ "? 0.0 :"; " / 2.0)"; team ], [])
+      ("min_length_runtime_join", "5000",
+       vec 7 + "let u = unique(x)\nlet l = method_for(u)\nlet p, w = (l <@> lambda(v) where omp(v: 1) -> v + 1.0) <&!> (l <@> lambda(v) where omp(v: 1) -> v * 2.0) |> compute\n",
+       [ "joined work: BLADE_OMP_MIN_LENGTH"; ">= 5000.0"; team ], [])
+      ("min_length_long_loop_is_threaded", "1000", vec 1003 + map "v * 0.5", [ team ], [ "[omp] requested" ])
       ("min_length_short_loop_is_serial", "2000", vec 1003 + map "v * 0.5", [ "the loop is 1,128 plain cells long, under the 2,000" ], [ team ])
       // the same 1,003 cells: an exp weighs 32 cells, a division 1
       ("min_length_weighs_exp", "2000", vec 1003 + map "exp(v)", [ team ], [ "[omp] requested" ])

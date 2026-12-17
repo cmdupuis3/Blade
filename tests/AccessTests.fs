@@ -579,6 +579,44 @@ let private g78Case (name: string) (src: Result<string, string>) (fns: string li
             resultLine Pass name $"every pool freed by its owning scope, no escape-by-null ({counts} pools)"
             true
 
+// A replace/consume/restore body can finish with the original ArrVal and
+// pass the loop's final-state guard. Refuse at the hand-off itself. These
+// candidates must reach this exact refusal; an unrelated decline is a fail.
+let private g78HandoffRefused (steps: int) : bool =
+    let name = $"g78_llvm_handoff_refused_{steps}"
+    let src = """
+type C = Idx<3>
+type Step = Idx<STEPS>
+function fresh(a: Array<Float64 like C>) -> Array<Float64 like C> = {
+    method_for(range<C>) <@> lambda(i) -> a(i) + 1.0 |> compute
+}
+function probe(a: Array<Float64 like C>) -> Float64 = {
+    let mut w = a
+    let rec xs: Array<Float64 like Step> =
+        match xs with
+        | zero -> zero
+        | zero :: s -> zero :: 0.0
+        | prefix :: n -> prefix :: {
+            w = fresh(w)
+            let cell = reduce(w, (+))
+            w = a
+            cell
+        }
+    reduce(xs, (+)) + reduce(w, (+))
+}
+let a: Array<Float64 like C> = [10.0, 20.0, 30.0]
+let got = probe(a)
+"""
+    match (try lower (src.Replace("STEPS", string steps)) with ex -> Error ex.Message) with
+    | Error e -> resultLine Fail name $"lower: {e}"; false
+    | Ok ir ->
+        match EmitLlvm.tryEmitProgramNamed name ir with
+        | Error why when why.Contains "its pool would be handed to the enclosing scope on every trip (gap G78)" ->
+            resultLine Pass name "hand-off refused before an owner slot can lose a previous trip's pool"
+            true
+        | Error why -> resultLine Fail name $"refused for another reason: {why}"; false
+        | Ok _ -> resultLine Fail name "emitted: the candidate did not reach the hand-off refusal"; false
+
 let private g78Pins () : bool list =
     // read relative to the CURRENT DIRECTORY (like corpusSource): run the
     // block from the repo root, or from a directory that links `bench`
@@ -587,7 +625,9 @@ let private g78Pins () : bool list =
     [ g78Case "g78_llvm_frees_halo_grad_linear" (corpusSource "030_halo_stencil_grad_linear.blade") [ "bl_f__grad" ]
       g78Case "g78_llvm_frees_grad_and_let_rec_reader" (corpusSource "044_grad_combinator_local_read_by_loop_scope.blade") [ "bl_f__grad"; "bl_g_" ]
       // the saved full-size shape (n = 1,000,003): the tape d and its cotangent
-      g78Case "g78_llvm_frees_haloadjoint_full_size" bench [ "bl_loss__grad" ] ]
+      g78Case "g78_llvm_frees_haloadjoint_full_size" bench [ "bl_loss__grad" ]
+      g78HandoffRefused 2
+      g78HandoffRefused 5 ]
 
 // ---------------------------------------------------------------------------
 // PM40: the CHECKPOINTED recurrence reverse sweep (round 4 wave 4 J1; rule

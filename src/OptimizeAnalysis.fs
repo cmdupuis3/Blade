@@ -930,6 +930,8 @@ let private retentionAnalyzer (facts: WriteFacts) =
                      | IRVar (id, _) when locals.Contains id -> ()
                      | IRParam (nm, _, _) when outerNames.Contains nm -> ()
                      | IndexOfNamed (id, _, _, _) when privateRoot id -> ()
+                     // a whole row's cells are COPIED: the target keeps no reference to the value
+                     | _ when (match rowStoreOf target with Some (_, at, _) -> holdsNoStorage at.ElemType | None -> false) -> ()
                      | _ -> if carries value then found <- true)
                     visitChildren target
                     visit value

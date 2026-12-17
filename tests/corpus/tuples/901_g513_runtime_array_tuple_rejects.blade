@@ -1,0 +1,12 @@
+// TEST: G513 a tuple of arrays selected at run time (rejects)
+// ERROR: BL7001
+// ERROR-CONTAINS: run-time tuple projection is not supported
+// REJECT-AT: codegen
+function selected(k: Int64) -> Float64 = {
+    let a: Array<Float64 like Idx<2>> = [1.0, 2.0]
+    let b: Array<Float64 like Idx<2>> = [5.0, 6.0]
+    let t = (a, b)
+    let v = t[k]
+    v(0)
+}
+let result = selected(1)

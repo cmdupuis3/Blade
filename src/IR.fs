@@ -4199,6 +4199,19 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
     | IROpaqueExtent | IRRange _ ->
         unreachableTyping "IntValued" expr
 
+/// THE STORE OF A WHOLE ROW, `g(i) = v` with fewer subscripts than axes: the array, its type and the number of subscripts,
+/// for a plain dense array. Every lane copies v's cells into g's row (gap G512); nothing is shared afterwards.
+let rowStoreOf (target: IRExpr) : (IRExpr * IRArrayType * int) option =
+    match target with
+    | IRIndex (arr, idxs, _) ->
+        (match typeOf arr with
+         | ArrayElem at when idxs.Length < at.IndexTypes.Length && not at.IsVirtual
+                             && at.IndexTypes |> List.forall (fun ix ->
+                                 ix.IxKind = IxKPlain && ix.Rank = 1 && ix.Symmetry = SymNone && ix.Dependencies.IsEmpty) ->
+             Some (arr, at, idxs.Length)
+         | _ -> None)
+    | _ -> None
+
 /// Get the type of an IRExpr where the node itself determines it: the whole of
 /// the `CarriedType` tier, plus the few VIEW and WRAPPER forms whose type is a
 /// structural function of a child that is itself known this way. Used at HM

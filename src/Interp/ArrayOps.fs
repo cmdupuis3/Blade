@@ -665,6 +665,28 @@ let writeIndexed (arr: BladeArray) (coords: int64 list) (v: Value) : unit =
     let totalRank = arr.IndexTypes |> List.sumBy (fun ix -> max 1 ix.Rank)
     if (hasSymmetry arr.IndexTypes || hasWreath arr.IndexTypes) && coords.Length = totalRank then
         writeCompact arr coords v
+    elif not (hasSymmetry arr.IndexTypes || hasWreath arr.IndexTypes)
+         && coords.Length < arr.Extents.Length then
+        // A partial subscript denotes an existing row view. Copy its cells,
+        // preserving that store so previously bound views still see the write.
+        let target =
+            coords |> List.fold (fun current i ->
+                match current with
+                | VArray a when i >= 0L && i < a.Extents[0] -> peelDim a i
+                | _ -> raise (InterpPanic ("BL8006", "array index out of bounds", None, 0))) (VArray arr)
+        match target, v with
+        | VArray dst, VArray src when dst.Extents = src.Extents ->
+            // A source can overlap the destination (including the same row).
+            let snapshot = copyBladeArray src
+            let rec copyCells dim revCoords =
+                if dim = dst.Extents.Length then
+                    let at = List.rev revCoords
+                    writeCell dst at (readCell snapshot at)
+                else
+                    for i in 0L .. dst.Extents[dim] - 1L do
+                        copyCells (dim + 1) (i :: revCoords)
+            copyCells 0 []
+        | _ -> raise (InterpPanic ("BL8006", "array assignment extent mismatch", None, 0))
     else
         writeCell arr coords v
 

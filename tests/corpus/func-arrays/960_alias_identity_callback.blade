@@ -1,0 +1,18 @@
+// TEST: Stored alias identity declines an unresolved callback without BL9001
+let arr = [4, 5, 6]
+function whole() = arr
+function app(h) = {
+    let w = whole()
+    let z = h(1)
+    w(0) + z
+}
+let it = arr
+let result = app(lambda(x: Int32) -> x + 2)
+let echoed = it(0)
+let table = method_for(0..3) <@> lambda(i) -> i + 10 |> compute
+let alias = table
+let it1 = table
+let computed_echo = it1(2)
+// EXPECT: result = 7
+// EXPECT: echoed = 4
+// EXPECT: computed_echo = 12

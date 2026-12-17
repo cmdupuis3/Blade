@@ -1,0 +1,12 @@
+// TEST: G507 full multicoordinate compound stores preserve copy semantics
+type R = Idx<2>
+type C = Idx<3>
+let x: Array<Float64 like R, C> = [[1.0, -2.0, 3.0], [-4.0, 5.0, -6.0]]
+let keep = mask(x, lambda(v) -> v > 0.0)
+let m = compound(x, keep)
+let mut k = m
+k((1 : R), (1 : C)) = 50.0
+let original = reduce(m, (+))
+let copied = reduce(k, (+))
+// EXPECT: original = 9.0
+// EXPECT: copied = 54.0

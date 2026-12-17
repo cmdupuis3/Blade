@@ -1,0 +1,7 @@
+// TEST: An inline scalar range fold releases its materialized iota
+let r = method_for(0..3) <@> lambda(k) -> {
+    reduce(0..(Int64(k) + 3), lambda(a: Int64, b: Int64) -> a - b, Int64(0))
+} |> compute
+let total = reduce(r, (+))
+// EXPECT: r = [-3, -6, -10]
+// EXPECT: total = -19
