@@ -1,0 +1,11 @@
+// TEST: A Returned Packed Array Is A Copy
+// The same rule over packed storage (formalism 2.7, ledger G364).
+type I = Idx<3>
+let mut s: Array<Float64 like SymIdx<2, I>> = [[1.0, 2.0, 3.0], [4.0, 5.0], [6.0]]
+function whole() = s
+let mut w = whole()
+w(1, 0) = 100.0
+let r = s(0, 1)
+let q = w(0, 1)
+// EXPECT: r = 2.0
+// EXPECT: q = 100.0

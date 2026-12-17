@@ -1,0 +1,16 @@
+// TEST: a callee that returns its argument hands back a copy
+// `ident(d(0))` is `touch`'s own storage (formalism 2.7, ledger G364; refused BL4005
+// while it aliased): the write never reaches the caller's array.
+type R = Array<Float64 like Idx<3>>
+type D = Array<Float64 like Idx<2>, Idx<3>>
+function ident(a: R) -> R = a
+function touch(d: D) -> Float64 = {
+    let v = ident(d(0))
+    v(1) = 7.0
+    v(1)
+}
+let g: D = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let z = touch(g)
+let g01 = g(0, 1)
+// EXPECT: z = 7.0
+// EXPECT: g01 = 2.0

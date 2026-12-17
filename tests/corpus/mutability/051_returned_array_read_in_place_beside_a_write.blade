@@ -1,0 +1,27 @@
+// TEST: A Returned Array Read In Place Beside A Write
+// A call's result read where it stands keeps its cells while a sibling operand,
+// a predicate or a sort key writes the original (formalism 2.7, ledger G364).
+type I = Idx<3>
+type A = Array<Float64 like I>
+let mut a1: A = [1.0, 2.0, 3.0]
+let mut a2: A = [1.0, 2.0, 3.0]
+let mut a3: A = [1.0, 2.0, 3.0]
+let mut a4: A = [1.0, 2.0, 3.0]
+let mut G: Array<Float64 like Idx<2>, I> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+function g1() = a1
+function g2() = a2
+function g3() = a3
+function g4() = a4
+function gg() = G
+function poke() -> A = { a4(0) = 100.0; [7.0, 8.0, 9.0] }
+function pk() = { G(0, 0) = 100.0; G }
+let cell = g1()({ a1(1) = 100.0; (1 : I) })
+let kept = mask(g2(), lambda(v) -> { a2(2) = 0.0; v > 2.5 })
+let sorted = sort(g3(), lambda(v) -> { a3(2) = 100.0; 0.0 - v })
+let rows = stack(g4(), poke())
+let products = gram(gg(), pk())
+// EXPECT: cell = 2.0
+// EXPECT: kept = [false, false, true]
+// EXPECT: sorted = [3.0, 2.0, 1.0]
+// EXPECT: rows = [[1.0, 2.0, 3.0], [7.0, 8.0, 9.0]]
+// EXPECT: products = [[113.0, 32.0], [428.0, 77.0]]

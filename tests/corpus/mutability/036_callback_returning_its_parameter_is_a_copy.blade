@@ -1,0 +1,12 @@
+// TEST: a callback that returns its parameter hands back a copy
+// The result of `h` is the caller's own storage whatever `h` returns (formalism 2.7,
+// ledger G364; refused BL4005 while it aliased).
+let G: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+function f(h: (Array<Float64 like Idx<3>>) -> Array<Float64 like Idx<3>>) -> Float64 = {
+    let t = h(G)
+    t(0) = 9.0
+    t(0)
+}
+let r = f(lambda(a) -> a)
+// EXPECT: r = 9.0
+// EXPECT: G = [1.0, 2.0, 3.0]

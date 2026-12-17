@@ -1,0 +1,39 @@
+// TEST: A Returned Tuple Or Struct Owns Its Arrays
+// However the callee builds the value it returns: a name, its parameter, a module
+// binding, a selection.
+// (Formalism 2.7, ledger G364; from the review of 2026-12-16.)
+type I = Idx<3>
+type J = Idx<2>
+type A = Array<Float64 like I>
+type M = Array<Float64 like J, I>
+struct S { v: A, k: Float64 }
+struct F { f: (Int64) -> A, n: Int64 }
+let mut arr_a03: A = [1.0, 2.0, 3.0]
+let mut brr_a03: A = [4.0, 5.0, 6.0]
+function two_a03() = { let t_a03 = (arr_a03, 1.0); t_a03 }
+let t_a03 = two_a03()
+arr_a03(0) = 100.0
+let r_a03 = t_a03[0](0)
+let mut arr_a05: A = [1.0, 2.0, 3.0]
+let mut brr_a05: A = [4.0, 5.0, 6.0]
+function idS_a05(x: S) -> S = x
+let s0_a05 = S { v = arr_a05, k = 1.0 }
+let t_a05 = idS_a05(s0_a05)
+arr_a05(0) = 100.0
+let r_a05 = t_a05.v(0)
+let mut arr_a07: A = [1.0, 2.0, 3.0]
+let mut brr_a07: A = [4.0, 5.0, 6.0]
+function sel_a07(c: Int64) = ({ let z = c + 1; arr_a07 }, 1.0)
+let t_a07 = sel_a07(1)
+arr_a07(0) = 100.0
+let r_a07 = t_a07[0](0)
+let mut arr_b14: A = [1.0, 2.0, 3.0]
+let mut brr_b14: A = [4.0, 5.0, 6.0]
+function sel_b14(c: Int64) = { let t_b14 = (arr_b14, 1.0); let u = (brr_b14, 2.0); if c > 0 then t_b14 else u }
+let t_b14 = sel_b14(1)
+arr_b14(0) = 100.0
+let r_b14 = t_b14[0](0)
+// EXPECT: r_a03 = 1.0
+// EXPECT: r_a05 = 1.0
+// EXPECT: r_a07 = 1.0
+// EXPECT: r_b14 = 1.0

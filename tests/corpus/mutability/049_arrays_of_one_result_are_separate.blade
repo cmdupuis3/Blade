@@ -1,0 +1,21 @@
+// TEST: The Arrays Of One Result Are Separate
+// Two members of one returned tuple or struct are two arrays, even where the
+// function wrote one array twice (formalism 2.7, ledger G364); a `mut`
+// parameter handed back twice stays the caller's one array (ad/176).
+type I = Idx<3>
+type A = Array<Float64 like I>
+struct Q { a: A, b: A }
+function pass(x: A) -> A = x
+function twice() = { let mut x: A = [1.0, 2.0, 3.0]; let w = x; (w, x) }
+function through() = { let mut x: A = [1.0, 2.0, 3.0]; let w = pass(x); (w, x) }
+function dup(x: A) -> Q = Q { a = x, b = x }
+let t = twice()
+let mut p = t[0]
+p(0) = 9.0
+let u = through()
+let mut q = u[0]
+q(0) = 8.0
+let mut s = dup([1.0, 2.0, 3.0])
+s.a(0) = 7.0
+let r = (p(0), t[1](0), q(0), u[1](0), s.a(0), s.b(0))
+// EXPECT: r = (9.0, 1.0, 8.0, 1.0, 7.0, 1.0)

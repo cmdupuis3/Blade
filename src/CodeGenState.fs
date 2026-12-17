@@ -802,9 +802,22 @@ type internal EmissionHandoffs =
       /// and removes the entry when it has placed them.
       ReduceRangeHolderDecls: System.Collections.Generic.Dictionary<IRId, (int * IRExpr list * (CodeGenContext -> string list)) list> }
 
+/// What the emitters know about the length of the binding they are writing
+/// (ledger G430; `Blade.LoopLength`). `Deferred` names the map an uncomputed
+/// name of its scope stands for.
+type internal BindingLength =
+    { Length: System.Lazy<Blade.LoopLength.Length>
+      Deferred: IRId -> IRExpr option }
+
 /// Dynamically scoped switches: set around a sub-emission and restored after it.
 type internal EmissionScope =
-    { /// The CUDA device dialect gate (CodeGenExprSupport.withCudaDeviceDialect).
+    { /// The length of the binding being emitted, priced on first use (G430,
+      /// `withLoopLength`); None outside a binding.
+      mutable LoopLength: BindingLength option
+      /// Why the code being rendered right now is the SERIAL ARM of a loop whose
+      /// length only the run knows (`inSerialArm`).
+      mutable SerialArm: string option
+      /// The CUDA device dialect gate (CodeGenExprSupport.withCudaDeviceDialect).
       CudaDeviceDialect: bool ref
       /// Is the code being rendered right now in Int64 -> Float64 split scope?
       /// (CodeGenExprSupport.withI64SplitScope sets and restores it.)
@@ -922,7 +935,9 @@ let internal newCppEmission () : CppEmission =
             ReduceRangeHolders = System.Collections.Generic.Dictionary<IRExpr, string>(HashIdentity.Reference)
             ReduceRangeHolderDecls = System.Collections.Generic.Dictionary<IRId, (int * IRExpr list * (CodeGenContext -> string list)) list>() }
       Scope =
-          { CudaDeviceDialect = ref false
+          { LoopLength = None
+            SerialArm = None
+            CudaDeviceDialect = ref false
             I64SplitScope = false
             KernelMoves = Map.empty
             KernelMoveFrees = Map.empty
@@ -1606,13 +1621,103 @@ let internal laneCountForStreams (s: int) : int =
 /// count at all and leave emission on. Trimmed and case-insensitive, like
 /// Toolchain.parseSwitch. The predicate itself lives in Blade.Toolchain (so the
 /// optimizer reads the same one); this is its re-export.
-let ompThreadEmissionEnabled () : bool = Blade.Toolchain.ompThreadEmissionEnabled ()
+///
+/// THE LENGTH CUTOFF (G430) answers here too: a binding whose loops are shorter
+/// than `Knobs.ompMinLength` plain cells, and the serial arm of a loop whose
+/// length is tested at run time, are emitted exactly as BLADE_OMP_THREADS=1
+/// emits them -- one serial form, for every reason a team is not opened. A site
+/// that asks about the BUILD (may any team run in this program?) reads
+/// `Blade.Toolchain.ompThreadEmissionEnabled`.
+let private ompShortReason () : string option =
+    let scope = (emission ()).Scope
+    match scope.SerialArm with
+    | Some _ as why -> why
+    | None ->
+        let cutoff = Blade.Knobs.ompMinLengthValue ()
+        if cutoff <= 0L then None
+        else
+        match scope.LoopLength with
+        | None -> None
+        | Some l ->
+            match l.Length.Force() with
+            | Blade.LoopLength.Cells cells when cells < float cutoff -> Some (Blade.LoopLength.shortReason cells cutoff)
+            | _ -> None
+
+let ompThreadEmissionEnabled () : bool =
+    Blade.Toolchain.ompThreadEmissionEnabled () && (ompShortReason ()).IsNone
+
+/// Run `f` as the emission of one binding whose value is `value`.
+let internal withLoopLength (deferred: IRId -> IRExpr option) (value: IRExpr) (f: unit -> 'a) : 'a =
+    let scope = (emission ()).Scope
+    let saved = scope.LoopLength
+    scope.LoopLength <-
+        Some { Length = System.Lazy<Blade.LoopLength.Length>(fun () -> Blade.LoopLength.estimate resolveCallable deferred value)
+               Deferred = deferred }
+    try f () finally scope.LoopLength <- saved
+
+/// Render `f` as the serial arm of a run-time length test.
+let internal inSerialArm (f: unit -> 'a) : 'a =
+    let scope = (emission ()).Scope
+    let saved = scope.SerialArm
+    scope.SerialArm <- Some "chosen at run time, when the loop is under the cutoff (BLADE_OMP_MIN_LENGTH / --omp-min-length)"
+    try f () finally scope.SerialArm <- saved
+
+/// Why one thread region of `trips` iterations of `bodies` is too short for a
+/// team, for a region that is not its binding's whole work (a licence on an
+/// inner level opens one per outer pass; a recursion's time loop opens one).
+let internal regionShort (trips: float) (bodies: IRExpr list) : string option =
+    let cutoff = Blade.Knobs.ompMinLengthValue ()
+    match (emission ()).Scope.LoopLength with
+    | Some l when cutoff > 0L ->
+        (match Blade.LoopLength.perIteration Set.empty resolveCallable l.Deferred bodies with
+         | Some (cells, _) when cells * trips < float cutoff -> Some (Blade.LoopLength.shortReason (cells * trips) cutoff)
+         | _ -> None)
+    | _ -> None
+
+/// The trip count from which a loop whose length only the run knows is worth a
+/// team: `bodies` is the work of one iteration (the kernel, then a fold's
+/// combine). None when the test has no place: the cutoff is off, the loop is
+/// already serial, its length is known here, or an iteration is not priced.
+let internal runTimeCutoff (bodies: IRExpr list) : int64 option =
+    let cutoff = Blade.Knobs.ompMinLengthValue ()
+    match (emission ()).Scope.LoopLength with
+    | Some l when cutoff > 0L && ompThreadEmissionEnabled () ->
+        (match l.Length.Force() with
+         | Blade.LoopLength.Cells _ -> None
+         | _ ->
+             Blade.LoopLength.perIteration Set.empty resolveCallable l.Deferred bodies
+             |> Option.map (fun (cells, _) -> int64 (ceil (float cutoff / cells))))
+    | _ -> None
+
+/// The same question as a C++ test over the trip count `trips` (an expression),
+/// for a kernel that may also work through the rows it receives: `rowCells`
+/// gives each of those parameters its cell count. The license's region may be an
+/// inner level, whose binding's length says nothing about one region, so a
+/// length known here does not answer it when `wholeBinding` is false.
+let internal runTimeLengthTest (wholeBinding: bool) (trips: string) (rowCells: Map<IRId, string>) (bodies: IRExpr list) : string option =
+    let cutoff = Blade.Knobs.ompMinLengthValue ()
+    match (emission ()).Scope.LoopLength with
+    | Some l when cutoff > 0L && ompThreadEmissionEnabled () ->
+        (match l.Length.Force() with
+         | Blade.LoopLength.Cells _ when wholeBinding -> None
+         | _ ->
+             Blade.LoopLength.perIteration (rowCells |> Map.toSeq |> Seq.map fst |> Set.ofSeq) resolveCallable l.Deferred bodies
+             |> Option.map (fun (cells, rows) ->
+                 if rows.IsEmpty then $"{trips} >= {int64 (ceil (float cutoff / cells))}UL"
+                 else
+                     let number (x: float) = x.ToString("0.0###", System.Globalization.CultureInfo.InvariantCulture)
+                     let perRow = rows |> Map.toList |> List.map (fun (p, c) -> $" + {number c} * (double)({rowCells[p]})") |> String.concat ""
+                     $"(double)({trips}) * ({number cells}{perRow}) >= {cutoff}.0"))
+    | _ -> None
 
 /// The reason string every site hands to the emitted-C++ marker when this knob
 /// is what suppressed a thread construct. ONE spelling, so a census over
 /// generated code (`grep "[omp]"`) finds every declined site with one pattern
 /// and can tell a knob decline from a licence decline.
 let ompThreadsSuppressedReason () : string =
+    match (if Blade.Toolchain.ompThreadEmissionEnabled () then ompShortReason () else None) with
+    | Some why -> why
+    | None ->
     sprintf "BLADE_OMP_THREADS=%s -- this build emits no thread-level OpenMP (the omp licence in source is unchanged; omp simd is unaffected)"
         (Blade.Knobs.raw Blade.Knobs.ompThreads)
 
@@ -2275,7 +2380,8 @@ let memoGuarded (ind: string) (slot: MemoSlot) (body: string list) : string list
         [ $"{ind}if (BLADE_UNLIKELY(!{f})) [&]() BLADE_COLD_LAMBDA {{" ] @ body @ [ $"{ind}    {f} = true;"; $"{ind}}}();" ]
     else
         [ $"{ind}if (BLADE_UNLIKELY(!{f}.load(std::memory_order_acquire))) [&]() BLADE_COLD_LAMBDA {{" ]
-        @ (if ompThreadEmissionEnabled () then [ $"{ind}    #pragma omp critical(blade_memo_{slot.Plan.MapId})" ] else [])
+        // The BUILD's question, not this binding's (G430): a serial reader may run inside another binding's team.
+        @ (if Blade.Toolchain.ompThreadEmissionEnabled () then [ $"{ind}    #pragma omp critical(blade_memo_{slot.Plan.MapId})" ] else [])
         @ [ $"{ind}    {{"
             $"{ind}        if (!{f}.load(std::memory_order_relaxed)) {{" ]
         @ body
@@ -2421,8 +2527,17 @@ let isUnitExpr (expr: IRExpr) : bool =
 /// block this way; rendered as a value it became `auto x = void`, BL9002).
 // WALKER: spine -- follows a let chain to its tail; default isUnitExpr expr = the tail's own unit verdict, so no node is skipped
 let rec isUnitValue (expr: IRExpr) : bool =
+    // An `if` whose arms are statements and one of them a let chain is a
+    // statement too: rendered as a value, that arm is a `void` operand.
+    // WALKER: spine -- the arms of nested ifs to their tails; default isUnitExpr = the tail's own verdict
+    let rec statementArm (e: IRExpr) =
+        match e with
+        | IRIf (_, a, b) -> statementArm a && statementArm b
+        | IRLet (_, _, body) -> statementArm body
+        | _ -> isUnitExpr e
     match expr with
     | IRLet (_, _, body) -> isUnitValue body
+    | IRIf (_, a, b) when a.IsIRLet || b.IsIRLet || a.IsIRIf || b.IsIRIf -> statementArm expr
     | _ -> isUnitExpr expr
 
 let emptyContext () = {

@@ -4490,7 +4490,10 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
             | Some (IRRange (its, _)) -> its |> List.exists (fun ix -> ix.IxKind = IxKCompound)
             | _ -> false
         let idxExpr = if inputIsCompoundRange then $"{inName}_cidx" else $"{inName}.idx"
-        let strideExpr = if inputIsCompoundRange then "1" else $"{inName}.trailing_stride"
+        let strideExpr =
+            match compoundOutputStride codeGen.Bindings inName with
+            | Some stride -> stride
+            | None -> if inputIsCompoundRange then "1" else $"{inName}.trailing_stride"
         let compDecl =
             sprintf "%snested_array_utilities::Compound<%s, %d> %s = { new %s[%s->cardinality * %s], %s, %s };"
                 ind outputElemType leadRank name outputElemType idxExpr strideExpr idxExpr strideExpr
@@ -4517,7 +4520,10 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
             | Some (IRRange (its, _)) -> its |> List.exists (fun ix -> ix.IxKind = IxKSparse)
             | _ -> false
         let idxExpr = if inputIsSparseRange then $"{inName}_cidx" else $"{inName}.idx"
-        let strideExpr = if inputIsSparseRange then "1" else $"{inName}.trailing_stride"
+        let strideExpr =
+            match compoundOutputStride codeGen.Bindings inName with
+            | Some stride -> stride
+            | None -> if inputIsSparseRange then "1" else $"{inName}.trailing_stride"
         let compDecl =
             sprintf "%snested_array_utilities::Sparse<%s, %d> %s = { new %s[%s->cardinality * %s], %s, %s };"
                 ind outputElemType leadRank name outputElemType idxExpr strideExpr idxExpr strideExpr
@@ -4715,7 +4721,13 @@ let private genApplyNest (ctx: CodeGenContext) (name: string) (ind: string) (bui
         | None ->
         genApplyArrayOutput ctx name ind builder info mpiRequested preCode tempCtx codeGen outputRank outputElemType mpiShape segmentRun rank1WindowPlan streamedMap streamPrologue operandAxisCarrying
 
-let genApplyCombinator (ctx: CodeGenContext) (name: string) (info: ApplyInfo) (builder: IRBuilder) : string list =
+let rec genApplyCombinator (ctx: CodeGenContext) (name: string) (info: ApplyInfo) (builder: IRBuilder) : string list =
+    // The length cutoff (G430) is judged per application: a function body's statement reaches this
+    // emitter without a binding of its own.
+    withLoopLength (fun id -> Map.tryFind id ctx.DeferredComputations) (IRApplyCombinator info) (fun () ->
+        genApplyCombinatorPriced ctx name info builder)
+
+and private genApplyCombinatorPriced (ctx: CodeGenContext) (name: string) (info: ApplyInfo) (builder: IRBuilder) : string list =
     let ind = indentStr ctx
     recordApplyStructure name info
 

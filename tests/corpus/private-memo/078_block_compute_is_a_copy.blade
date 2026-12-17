@@ -1,7 +1,6 @@
-// TEST: private-memo 078 a block value under compute is unproved storage: the storage gate declines
-// Review F1 (decision-6 round, lane f): `{ .. } |> compute` hands out the block's value, which may be an
-// existing array (a block under compute does not copy: G364), so the storage gate declines; the write
-// reaches only a local of `pick`, and the memo on and off give the same values.
+// TEST: private-memo 078 a block value under compute is a copy, so the memo applies
+// `{ .. } |> compute` is its own storage (formalism 2.7, ledger G364; review F1 found it handing out the
+// block's array, and the storage gate declined until 2026-12-16). The memo on and off give the same values.
 type I = Idx<3>
 let x: Array<Int64 like I> = [1, 2, 3]
 let g = method_for(x) <@> lambda(v) -> 840 / v

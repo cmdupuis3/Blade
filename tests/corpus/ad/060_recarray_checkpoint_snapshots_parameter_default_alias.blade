@@ -11,9 +11,12 @@ import ad as ad
 // (Codex review of J1, wave 5 round 3). The replay reads a copy of `forcing`
 // taken before the forward loop. s = [1, 3, 11, 123, 15131]; ds4/dx = 64944.
 // ============================================================================
+// (a function hands back a copy since 2026-12-16 unless the array was lent as `mut`, formalism 2.7,
+// G364: the alias here is made by a `mut` parameter)
 type A = Array<Float64 like Idx<1>>
 let forcing: A = [2.0]
 function identity(a: A = forcing) -> A = a
+function lend(a: mut A) -> A = a
 let mut backing = identity()
 function f(x: Float64, w: A) -> Float64 = {
     let rec s: Array<Float64 like Idx<5>> =
@@ -23,7 +26,7 @@ function f(x: Float64, w: A) -> Float64 = {
         | prefix :: n -> prefix :: prefix(n - 1) * prefix(n - 1) + forcing(0)
     s(4) + w(0)
 }
-let (value, dx) = ad.grad(f)(Float64(1.0), identity(backing), backing)
+let (value, dx) = ad.grad(f)(Float64(1.0), lend(backing), backing)
 // ERROR: BL4005
 // ERROR-CONTAINS: is passed to a mut parameter, but its storage also reaches the callee
 // REJECT-AT: lower

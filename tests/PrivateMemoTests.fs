@@ -155,10 +155,10 @@ let private corpusTable : (string * string * Want) list =
           WantDeclined ("(`build` may return array storage it does not allocate", [])
       // review F1: a `<operand> |> compute` the borrow judgment took as detached without proof is the gate's
       // second half (the defect programs whose write reaches the aliased storage are the inline cases below)
-      "077_storage_gate_declines_if_selected_compute.blade", "g",
-          WantDeclined ("(`(if ..) |> compute` at 11:1 may be existing array storage", [])
-      "078_storage_gate_declines_block_compute.blade", "g",
-          WantDeclined ("(`{ .. } |> compute` at 9:1 may be existing array storage", [])
+      "077_if_selected_compute_is_a_copy.blade", "g",
+          WantApplied [ "1 x positional read in `rd`" ]
+      "078_block_compute_is_a_copy.blade", "g",
+          WantApplied [ "1 x positional read in `rd`" ]
       "079_storage_gate_proved_fresh_compute_applied.blade", "g",
           WantApplied [ "and every computed operand is proved to allocate its result" ] ]
 
@@ -171,11 +171,10 @@ let private cudaSource =
      function dev(xs: Float64^1) -> Float64^1 = method_for(xs) <@> lambda(x) where cuda -> h(x) |> compute\n\
      let ys = dev(r1)\n"
 
-/// The storage gate's two defect programs (lead ruling L26; ledger G364): `whole` returns `arr` itself and
-/// `pass` its parameter, and a write through the result lands in the storage the deferred map `g` reads. The
-/// plan declines the memo; src/CliSelfTests.fs runs both programs with the memo on and off in the C++ and the
-/// LLVM lane (the same values: a = 10, b = 1000). They are not corpus files because the borrow oracle's other
-/// reading shows the G364 aliasing there, which is not the memo's.
+/// The storage gate (lead ruling L26): `whole` returns `arr` and `pass` its parameter, and the program writes an
+/// array, so the plan declines the memo. Since 2026-12-16 the caller's array is a copy (ledger G364), so the write
+/// reaches nothing `g` reads and the gate costs speed only; src/CliSelfTests.fs runs both programs with the memo
+/// on and off in the C++ and the LLVM lane (the same values: a = 10, b = 10).
 let private gateWholeSource =
     "type I = Idx<4>\n\
      let arr: Array<Int64 like I> = [1, 2, 3, 4]\n\
@@ -199,12 +198,9 @@ let private gatePassSource =
      arr(0) = 100\n\
      let b = rd(0)\n"
 
-/// Review F1's four defect programs: `(if ..) |> compute` and a block under compute hand out `x` ITSELF at
-/// run time (G364: compute of anything but a bare name does not copy), so `w(0) = 7` writes the storage the
-/// deferred map `g` reads while `rd` still uses it; the judgment took the compute as detached without proof.
-/// The plan now declines the memo, naming the site; src/CliSelfTests.fs runs the four with the memo on and off
-/// in the C++ and the LLVM lane (the same values). Not corpus files: under the borrow oracle's other reading
-/// they show the G364 aliasing, which is not the memo's.
+/// Review F1's four programs: `(if ..) |> compute` and a block under compute are copies of `x` (ledger G364; they
+/// handed out `x` itself until 2026-12-16), so `w(0) = 7` reaches nothing the deferred map `g` reads and the memo
+/// applies; src/CliSelfTests.fs runs the four with the memo on and off in the C++ and the LLVM lane.
 let private f1IfMayFailSource =
     "type I = Idx<3>\n\
      let mut x: Array<Int64 like I> = [1, 2, 3]\n\
@@ -361,14 +357,14 @@ let runPrivateMemoTests () : BlockResult =
             (WantDeclined ("callable storage independence is unproved and the program may mutate storage (`whole` may return array storage it does not allocate", []))
         one "private_memo_plan: a map over a passed-through alias, then a write (G364): the storage gate declines" gatePassSource "g"
             (WantDeclined ("callable storage independence is unproved and the program may mutate storage (`pass` may return array storage it does not allocate", []))
-        one "private_memo_plan: an if-selected compute aliasing a may-fail map's input, then a write (review F1): the storage gate declines" f1IfMayFailSource "g"
-            (WantDeclined ("(`(if ..) |> compute` at 8:1 may be existing array storage", []))
-        one "private_memo_plan: a block compute aliasing a may-fail map's input, then a write (review F1): the storage gate declines" f1BlockMayFailSource "g"
-            (WantDeclined ("(`{ .. } |> compute` at 6:1 may be existing array storage", []))
-        one "private_memo_plan: an if-selected compute aliasing a total map's input, then a write (review F1): the storage gate declines" f1IfTotalSource "g2"
-            (WantDeclined ("(`(if ..) |> compute` at 11:1 may be existing array storage", []))
-        one "private_memo_plan: a block compute aliasing a total map's input, then a write (review F1): the storage gate declines" f1BlockTotalSource "g2"
-            (WantDeclined ("(`{ .. } |> compute` at 11:1 may be existing array storage", []))
+        one "private_memo_plan: an if-selected compute of a may-fail map's input, then a write (review F1): a copy, so the memo applies" f1IfMayFailSource "g"
+            (WantApplied [ "1 x positional read in `rd`" ])
+        one "private_memo_plan: a block compute of a may-fail map's input, then a write (review F1): a copy, so the memo applies" f1BlockMayFailSource "g"
+            (WantApplied [ "1 x positional read in `rd`" ])
+        one "private_memo_plan: an if-selected compute of a total map's input, then a write (review F1): a copy, so the memo applies" f1IfTotalSource "g2"
+            (WantApplied [ "1 x positional read in `rd`" ])
+        one "private_memo_plan: a block compute of a total map's input, then a write (review F1): a copy, so the memo applies" f1BlockTotalSource "g2"
+            (WantApplied [ "1 x positional read in `rd`" ])
         one "private_memo_plan: a use returning the map whole escapes (a copy of the slot)" escapeSource "g2"
             (WantApplied [ "1 x escaping use, a copy of the slot (returned whole) in `e`"; "1 use(s) hand out a copy of the slot" ])
         // L30 (the eager fill) over a PROVIDER-BACKED operand: a streamed read (`|> .stream`, or a Chunked axis

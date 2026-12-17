@@ -1554,9 +1554,8 @@ let genKernelExprWithReynolds
 /// Compact output subscript for a compound-output loop nest. The present-cell
 /// axis (the IRCompoundMask binding) contributes r*trailing_stride; a trailing
 /// binding contributes the dense within-cell offset. Mirrors the read-side
-/// addressing in genElementBindingNew (data + r*stride, then [t]). Supports <= 1
-/// trailing dim (the realistic load_compound shape); multi-trailing needs a
-/// strided sum and is deferred. All-dims (no trailing) -> .data[r].
+/// addressing in genElementBindingNew (data + r*stride, then [t]); several
+/// trailing dims are row-major. All-dims (no trailing) -> .data[r].
 let compoundOutputSubscript (bindings: LoopIndexBinding list) (outName: string) : string =
     let isComp (b: LoopIndexBinding) = match b.Extent with IRCompoundMask _ | IRSparseKeys _ -> true | _ -> false
     match bindings |> List.tryFind isComp with
@@ -1565,7 +1564,20 @@ let compoundOutputSubscript (bindings: LoopIndexBinding list) (outName: string) 
         match bindings |> List.filter (isComp >> not) with
         | [] -> $".data[{cb.IndexName}]"
         | [tb] -> $".data[{cb.IndexName} * {outName}.trailing_stride + {tb.IndexName}]"
-        | tbs -> $""".data[{cb.IndexName} * {outName}.trailing_stride + {(tbs |> List.map (fun b -> b.IndexName) |> String.concat " + ")}]"""
+        | tb :: tbs ->
+            let bound = genLoopBoundExpr (compoundArrayNamesOf bindings)
+            let offset = tbs |> List.fold (fun acc b -> $"({acc}) * {bound b} + {b.IndexName}") tb.IndexName
+            $".data[{cb.IndexName} * {outName}.trailing_stride + {offset}]"
+
+/// The cells per present compound cell of such an output, when another
+/// operand's axes are among them (the outer product of a filtered array with a
+/// dense one); None = the compound operand's own trailing stride.
+let compoundOutputStride (bindings: LoopIndexBinding list) (compoundName: string) : string option =
+    let isComp (b: LoopIndexBinding) = match b.Extent with IRCompoundMask _ | IRSparseKeys _ -> true | _ -> false
+    let trailing = bindings |> List.filter (isComp >> not)
+    if bindings |> List.exists isComp && trailing |> List.exists (fun b -> b.ExtentArrayRef <> compoundName) then
+        Some (trailing |> List.map (genLoopBoundExpr (compoundArrayNamesOf bindings)) |> String.concat " * ")
+    else None
 
 /// A segment caller owns these windows; no global Array alias exists. The
 /// certificate is tied to the final kernel and exact scalar peel sites.
@@ -2161,6 +2173,18 @@ let private planNestRowEpilogues (codeGen: LoopNestCodeGen) (streamed: Map<strin
     | None -> ()
     (lines, compactFlat, hotRow, cellStep, cellBlock, compactRow)
 
+/// Why the nest's licensed level, when it is not the outermost, stays serial: its one region is too short (G430).
+let private innerLevelShort (codeGen: LoopNestCodeGen) : string option =
+    match pragmaLevelOf codeGen.Bindings with
+    | Some level when level > 0 && codeGen.FoldWrapper.IsNone ->
+        let extents = codeGen.Bindings |> List.skip level |> List.map (fun b -> match b.Extent with IRLit (IRLitInt n) -> Some n | _ -> None)
+        if extents |> List.forall Option.isSome 
+        then
+            regionShort (extents |> List.choose id |> List.fold (fun acc n -> acc * float n) 1.0) [ codeGen.KernelExpr ]
+            |> Option.map (fun why -> "a team would open on every pass of the loops outside this level: " + why)
+        else None
+    | _ -> None
+
 /// The census marker of a requested-but-suppressed pragma at a nest's outer level (genLoopNestStreamedCore).
 let private nestSuppressedMarker (codeGen: LoopNestCodeGen) (pragmaLevel: int option) (nestKernelWrites: bool) (foldChunk: FoldChunkPlan option)
         (rowSlotsLive: bool) (ind: int -> string) (depth: int) (isOuter: bool) : string list =
@@ -2180,6 +2204,7 @@ let private nestSuppressedMarker (codeGen: LoopNestCodeGen) (pragmaLevel: int op
                 "the kernel may write storage outside itself (G41: a writing producer keeps an ordered loop)"
             elif codeGen.Bindings |> List.exists (fun b -> (domainPlanOfLevel b).IsSome) then
                 "a closed-form domain nest carries one sequential cell counter and has no thread-level form yet"
+            elif (innerLevelShort codeGen).IsSome then (innerLevelShort codeGen).Value
             else "the omp(...) depth licenses no level of this nest"
         // "Emitted" means the nest gets a pragma SOMEWHERE, not
         // necessarily at this level -- an inner-licensed nest is
@@ -2623,7 +2648,7 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
     let nestKernelWrites =
         codeGen.OmpRequested && codeGen.FoldWrapper.IsNone && exprMayWrite codeGen.KernelExpr
     let pragmaLevel =
-        if codeGen.FoldWrapper.IsSome || not (ompThreadEmissionEnabled ()) || nestKernelWrites then None
+        if codeGen.FoldWrapper.IsSome || not (ompThreadEmissionEnabled ()) || nestKernelWrites || (innerLevelShort codeGen).IsSome then None
         else pragmaLevelOf codeGen.Bindings
     // "This nest runs inside a parallel team", which gates the thread-coverage
     // instrumentation. A Path B fold nest qualifies without carrying a `for`
@@ -3025,6 +3050,54 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
 
     lines
 
+/// "Is this nest long enough for a thread team?" as a C++ test, for a nest whose
+/// length only the run knows (G430): the trips of its levels from `level` on (the
+/// licensed one) times the work of one iteration, the rows its kernel receives
+/// included. None when a level's bound depends on another level, an iteration is
+/// not priced, or the length is known at compile time.
+let nestLongEnough (codeGen: LoopNestCodeGen) (level: int) (bodies: IRExpr list) : string option =
+    let plain (b: LoopIndexBinding) =
+        b.BoundDependencies.IsEmpty && b.StrictOffset = 0 && b.FusedRank.IsNone && (domainPlanOfLevel b).IsNone
+    let levels = codeGen.Bindings |> List.skip level
+    if levels.IsEmpty || not (levels |> List.forall plain) || codeGen.HasReynolds then None
+    else
+        let compound = compoundArrayNamesOf codeGen.Bindings
+        let trips = levels |> List.map (fun b -> $"(size_t)({genLoopBoundExpr compound b})") |> String.concat " * "
+        // A parameter that receives a plain dense row: its cells are the operand's trailing extents.
+        let ranks =
+            codeGen.Bindings |> List.collect _.Elements |> List.filter (_.Virtual.IsRealArray)
+            |> List.map (fun e -> (e.ArrayPosition, (e.ArrayName, e.ArrayRank))) |> Map.ofList
+        let rowCells =
+            if codeGen.KernelParams.Length <> codeGen.InputArrayNames.Length then Map.empty
+            else
+                codeGen.KernelParams |> List.indexed |> List.choose (fun (i, p) ->
+                    match stripUnits p.Type, Map.tryFind i ranks with
+                    | ArrayElem row, Some (name, rank)
+                        when not (compound.Contains name) && row.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Rank = 1 && ix.Symmetry = SymNone)
+                             && rank > row.IndexTypes.Length ->
+                        let dims = [ rank - row.IndexTypes.Length .. rank - 1 ]
+                        Some (p.VarId, dims |> List.map (fun d -> $"{name}.extents[{d}]") |> String.concat " * ")
+                    | _ -> None)
+                |> Map.ofList
+        runTimeLengthTest (level = 0) trips rowCells bodies
+
+/// The test that sends a map nest to its threads or to its serial form. A fold
+/// nest is tested where its accumulator is declared (CodeGenBinding.foldByLength).
+let private nestLengthTest (streamed: Map<string, ProviderReadSpec>) (codeGen: LoopNestCodeGen) : string option =
+    if codeGen.FoldWrapper.IsSome || codeGen.MpiSlab || codeGen.ShareDecl.IsSome || not streamed.IsEmpty
+       || codeGen.RowEpilogue.IsSome || codeGen.FlatEpilogue.IsSome || codeGen.CompactRowEpilogue.IsSome
+       || ompTestModeEnabled () || workspaceCensusEnabled () || exprMayWrite codeGen.KernelExpr
+       // a short region of literal extents is serial already (innerLevelShort)
+       || (innerLevelShort codeGen).IsSome then None
+    else
+    match pragmaLevelOf codeGen.Bindings with
+    | None -> None
+    | Some level ->
+        // (a region whose every extent is literal was judged at compile time)
+        let literal (b: LoopIndexBinding) = match b.Extent with IRLit (IRLitInt _) -> true | _ -> false
+        if level > 0 && codeGen.Bindings |> List.skip level |> List.forall literal then None
+        else nestLongEnough codeGen level [ codeGen.KernelExpr ]
+
 /// The ordinary (no streamed sources) nest emitter -- every existing call
 /// site goes through here; only genApplyCombinator's provider-aware paths
 /// use genLoopNestStreamed directly.
@@ -3034,8 +3107,16 @@ let genLoopNestStreamed (streamed: Map<string, ProviderReadSpec>) (codeGen: Loop
         cell.Value <- cell.Value + 1
         cell.Value
     let (preReads, names) = scalarPreReads nestNumber codeGen outerNames
-    (preReads |> List.map (fun d -> String.replicate indent "    " + d))
-    @ genLoopNestStreamedCore None None streamed codeGen names indent
+    let ind = String.replicate indent "    "
+    (preReads |> List.map (fun d -> ind + d))
+    @ (match nestLengthTest streamed codeGen with
+       | None -> genLoopNestStreamedCore None None streamed codeGen names indent
+       | Some test ->
+           [ $"{ind}if ({test}) {{ /* long enough for a thread team (BLADE_OMP_MIN_LENGTH) */" ]
+           @ genLoopNestStreamedCore None None streamed codeGen names (indent + 1)
+           @ [ $"{ind}}} else {{" ]
+           @ inSerialArm (fun () -> genLoopNestStreamedCore None None streamed codeGen names (indent + 1))
+           @ [ $"{ind}}}" ])
 
 /// Only the segment caller that certified the final body/peels supplies this.
 let internal genLoopNestWindowed (plan: Rank1WindowReads) (streamed: Map<string, ProviderReadSpec>)
@@ -5709,6 +5790,8 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
         let rec go (e: IRExpr) =
             let blessed (c: IRExpr) = if not (isT c) then go c
             match e with
+            // an assignable `let c = T` deep-copies T's cells: a read, no second holder
+            | IRLet (id, IRVar (src, ty), body) when src = tid && Set.contains id modul.MutableArrayLets && denseOwnedType ty -> go body
             | IRVar (id, _) when id = tid ->
                 flag "it is read where its pool could be aliased (an alias, a row view, a deferred map, a tuple or a branch value)"
             // (1) the admitted reassignments themselves
@@ -5809,7 +5892,10 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
                         match defIn home rid with
                         | Some (rv, rloops) ->
                             let rn = nameOf rid
-                            if not (ownsDensePool rv) then Error $"the value `{rn}` does not own a fresh dense pool"
+                            // (an assignable copy `let c = s` owns its pool as a target's does: the form a whole
+                            // assignment of existing storage is lowered to, Lowering.detachReturnedStorage)
+                            let copied = match rv with IRVar _ -> Set.contains rid modul.MutableArrayLets | _ -> false
+                            if not (ownsDensePool rv || copied) then Error $"the value `{rn}` does not own a fresh dense pool"
                             elif not (denseOwnedType (inferExprType rv)) then Error $"the value `{rn}` is not a plain dense array"
                             elif (match inferExprType rv, tTy with
                                   | ArrayElem ra, ArrayElem ta -> ra.ElemType <> ta.ElemType || arrayRank ra <> arrayRank ta
@@ -7292,6 +7378,8 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
             // consumer downstream needs. Branch DISAGREEMENT keeps the raw
             // path, so no arm gets a wrapper it cannot produce.
             | IRIf (_, t, e) -> producesWrapperOf t && producesWrapperOf e
+            // A match value renders as nested ternaries over its case bodies: the same rule (G420).
+            | IRMatch (_, cases) -> not cases.IsEmpty && cases |> List.forall (fun c -> producesWrapperOf c.Body)
             | IRIndex (a, (IRTuple coords) :: _, _) ->
                 // A PARTIAL sparse read (formalism 3.5) produces a wrapper:
                 // Sparse<T, RR> for a residual-rank >= 2 read

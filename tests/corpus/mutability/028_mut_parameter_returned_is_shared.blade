@@ -1,0 +1,13 @@
+// TEST: A Mut Parameter Handed Back Is Shared
+// A `mut` parameter is the caller's array, lent for writing: handed back, it is
+// still that array. `|> compute` asks for a copy and gets one (formalism 2.7).
+type I = Idx<3>
+let mut arr: Array<Float64 like I> = [1.0, 2.0, 3.0]
+function bump(x: mut Array<Float64 like I>) -> Array<Float64 like I> = { x(1) = 50.0; x }
+let mut w = bump(arr)
+w(0) = 100.0
+let mut own = bump(arr) |> compute
+own(2) = 900.0
+// EXPECT: arr = [100.0, 50.0, 3.0]
+// EXPECT: w = [100.0, 50.0, 3.0]
+// EXPECT: own = [100.0, 50.0, 900.0]

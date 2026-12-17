@@ -1,0 +1,46 @@
+// TEST: A Function Values Result Is A Copy
+// A callback, a function held by a tuple or a struct, and a closure a function made
+// hand back copies too, for a write to the result or to its source.
+// (Formalism 2.7, ledger G364; from the review of 2026-12-16.)
+type I = Idx<3>
+type J = Idx<2>
+type A = Array<Float64 like I>
+type M = Array<Float64 like J, I>
+struct S { v: A, k: Float64 }
+struct F { f: (Int64) -> A, n: Int64 }
+let mut arr_a01: A = [1.0, 2.0, 3.0]
+let mut brr_a01: A = [4.0, 5.0, 6.0]
+function whole_a01() = arr_a01
+function app_a01(h: () -> A) -> Float64 = { let mut w = h(); w(0) = 100.0; w(0) }
+let q_a01 = app_a01(whole_a01)
+let r_a01 = arr_a01(0)
+let mut arr_a15: A = [1.0, 2.0, 3.0]
+let mut brr_a15: A = [4.0, 5.0, 6.0]
+let fs_a15 = (lambda(q: Int64) -> arr_a15, 2)
+let mut w_a15 = fs_a15[0](1)
+w_a15(0) = 100.0
+let r_a15 = arr_a15(0)
+let mut arr_g02: A = [1.0, 2.0, 3.0]
+let mut brr_g02: A = [4.0, 5.0, 6.0]
+function all_g02(q: Int64) -> A = arr_g02
+let ff_g02 = F { f = all_g02, n = 1 }
+let mut w_g02 = ff_g02.f(1)
+w_g02(0) = 100.0
+let r_g02 = arr_g02(0)
+let mut arr_c12: A = [1.0, 2.0, 3.0]
+let mut brr_c12: A = [4.0, 5.0, 6.0]
+function maker_c12() = lambda(q: Int64) -> arr_c12
+let h_c12 = maker_c12()
+let mut w_c12 = h_c12(1)
+w_c12(0) = 100.0
+let r_c12 = arr_c12(0)
+let mut arr_g01: A = [1.0, 2.0, 3.0]
+let mut brr_g01: A = [4.0, 5.0, 6.0]
+function whole_g01() = arr_g01
+function app_g01(h: () -> A) -> Float64 = { let w = h(); arr_g01(0) = 9.0; w(0) }
+let r_g01 = app_g01(whole_g01)
+// EXPECT: r_a01 = 1.0
+// EXPECT: r_a15 = 1.0
+// EXPECT: r_g02 = 1.0
+// EXPECT: r_c12 = 1.0
+// EXPECT: r_g01 = 1.0

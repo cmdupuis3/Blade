@@ -1,0 +1,28 @@
+// TEST: An Array Kept By A Closure Is A Copy
+// A closure reads what it captured after the scope that bound it is gone, so a
+// returned array it keeps is copied when ANY later code writes the original
+// (formalism 2.7, ledger G364).
+type I = Idx<3>
+type A = Array<Float64 like I>
+struct F { f: (Int64) -> Float64, k: Int64 }
+let mut arr: A = [1.0, 2.0, 3.0]
+function whole() = arr
+function bound(k: Int64) = { let w = whole(); lambda(q: Int64) -> w(0) + Float64(q) }
+function detached(k: Int64) = { let w = whole() |> compute; lambda(q: Int64) -> w(0) + Float64(q) }
+function over(x: A) = lambda(q: Int64) -> x(0) + Float64(q)
+function in_tuple() = { let w = whole(); (lambda(q: Int64) -> w(0), 2.0) }
+function in_struct() -> F = { let w = whole(); F { f = lambda(q: Int64) -> w(0), k = 1 } }
+function from_block() -> Float64 = {
+    let g = { let w = whole(); lambda(q: Int64) -> w(0) }
+    arr(0) = 100.0
+    g(1)
+}
+let a = bound(1)
+let b = detached(1)
+let c = over(whole())
+let d = in_tuple()
+let e = in_struct()
+let f = from_block()
+let r = (a(0), b(0), c(0), d[0](1), e.f(1), f)
+// EXPECT: r = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+// EXPECT: arr = [100.0, 2.0, 3.0]

@@ -13,8 +13,10 @@ import ad as ad
 // review of the wave-6 snapshot, round 1). With a snapshot the step value
 // must be trap-free; lgamma is not. The program fails as written.
 // ============================================================================
+// (a function hands back a copy since 2026-12-16 unless the array was lent as `mut`, formalism 2.7,
+// G364: the alias here is made by a `mut` parameter)
 type A = Array<Float64 like Idx<1>>
-function identity(a: A) -> A = a
+function identity(a: mut A) -> A = a
 let mut backing: A = [2.0]
 let forcing = identity(backing)
 function f(x: Float64, w: A) -> Float64 = {

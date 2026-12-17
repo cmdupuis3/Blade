@@ -12,8 +12,10 @@ import ad as ad
 // 8, in both compiled lanes). No run-time check, one rule for AD buffers and
 // ordinary mut parameters.
 // ============================================================================
+// (a function hands back a copy since 2026-12-16 unless the array was lent as `mut`, formalism 2.7,
+// G364: the alias here is made by a `mut` parameter)
 type A = Array<Float64 like Idx<2>>
-function identity(a: A) -> A = a
+function identity(a: mut A) -> A = a
 function f(w: A) -> Float64 = w(0) * w(1)
 let mut a: A = [2.0, 3.0]
 let r = ad.grad(f)(identity(a), a)

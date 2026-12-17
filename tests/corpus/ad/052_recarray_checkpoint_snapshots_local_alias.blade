@@ -12,8 +12,10 @@ import ad as ad
 // wave 6, gap G162; Codex review of J1, round 2, finding 2).
 // s = [1, 3, 11, 123, 15131]; ds4/dx = 64944.
 // ============================================================================
+// (a function hands back a copy since 2026-12-16 unless the array was lent as `mut`, formalism 2.7,
+// G364: the alias here is made by a `mut` parameter)
 type A = Array<Float64 like Idx<1>>
-function identity(a: A) -> A = a
+function identity(a: mut A) -> A = a
 let mut backing: A = [2.0]
 let forcing = identity(backing)
 function f(x: Float64, w: A) -> Float64 = {

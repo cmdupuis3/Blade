@@ -1,11 +1,13 @@
 // TEST: Owned Move Declines A Captured Or Aliased Target (G92)
 // The owned move (gap G92) frees the target's previous pool only when no
 // other name can hold it. A target a KERNEL captures (`lambda(i) -> a(i)`:
-// a closure value may copy its wrapper) and a target bound to a second name
-// (`let b = a`) keep the pointer move -- the previous pool is not freed, and
-// nothing is freed early: the values are the program's. `blade test
-// memfree-g92` pins the two declines' reasons.
+// a closure value may copy its wrapper) and a target with a row VIEW
+// (`let r = a(0)`) keep the pointer move -- the previous pool is not freed,
+// and nothing is freed early: the values are the program's. A second name
+// (`let b = a`) is a copy with storage of its own, so there the move frees.
+// `blade test owned-move` pins the two declines' reasons and the one move.
 type I = Idx<7>
+type R = Idx<2>
 
 function captured(x: Array<Float64 like I>) -> Float64 = {
     let mut a = x * 2.0 |> compute
@@ -21,8 +23,18 @@ function aliased(x: Array<Float64 like I>) -> Float64 = {
     reduce(b, (+)) + reduce(a, (+))
 }
 
+function viewed(x: Array<Float64 like R, I>) -> Float64 = {
+    let mut a = x * 2.0 |> compute
+    let r = a(0)
+    a = x + a |> compute
+    reduce(r, (+)) + reduce(a(1), (+))
+}
+
 let x: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
 let c = captured(x)
 let d = aliased(x)
+let z: Array<Float64 like R, I> = [[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], [2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]]
+let e = viewed(z)
 // EXPECT: c = 140.0
 // EXPECT: d = 140.0
+// EXPECT: e = 161.0

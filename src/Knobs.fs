@@ -187,6 +187,12 @@ let ompThreads =
           v "<other>" "emission stays on (`on`, `true`, `4`, ...)" ]
         Cleared EnvOnly true
         "Suppresses OpenMP thread-pragma emission at 1/0/off/false; the run-time thread count is plain OMP_NUM_THREADS."
+let ompMinLength =
+    knob "BLADE_OMP_MIN_LENGTH" Policy [ Compiler ] "500000"
+        [ v "<n>" "a loop an `omp` licence covers is threaded only from n plain cells on (`--omp-min-length n` sets it for one command)"
+          v "0" "every licensed loop is threaded, however short" ]
+        (Pinned "0") EnvOnly true
+        "The shortest loop worth a thread team, in plain cells (a division counts as 1 more, an exp or sin as 32 more)."
 let fpRepro =
     knob "BLADE_FP_REPRO" Policy [ Compiler ] "off: licensed folds take their fastest form"
         [ v "1 / on" "the reproducible build: every fold keeps the ascending serial association the interpreter evaluates" ]
@@ -668,7 +674,7 @@ let grDir =
 /// Every knob, in the order of the notes table, the undocumented ones
 /// last.
 let all : Knob list =
-    [ openblasDir; blas; blasPrefer; cublas; memcheck; ompThreads; fpRepro; fpReassoc
+    [ openblasDir; blas; blasPrefer; cublas; memcheck; ompThreads; ompMinLength; fpRepro; fpReassoc
       adHaloGather; adGatherFuse; adCheckpoint; adReplayPrune; blockFloat
       fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; cellEpilogue; compactionFusion
       compactRowClasses; siblingFolds; recStepOmp; memberHoist; hashJoin; joinReport
@@ -762,6 +768,16 @@ module Parse =
         | s ->
             match Int32.TryParse s with
             | true, n -> Some n
+            | _ -> None
+
+    /// A trimmed Int64 of at least `least`; `None` when unset, malformed or
+    /// smaller.
+    let int64OrMore (least: int64) (raw: string | null) : int64 option =
+        match raw with
+        | null -> None
+        | s ->
+            match Int64.TryParse(s.Trim()) with
+            | true, n when n >= least -> Some n
             | _ -> None
 
     /// A cache-directory knob's setting.
@@ -878,6 +894,15 @@ let fpContractOff () : bool =
 /// `0` / `off` / `false`, a relative path and any other word are off.
 let tileCacheOn () : bool =
     directory tileCache false <> Parse.NoDirectory
+
+/// BLADE_OMP_MIN_LENGTH's default (ledger G430: the measured break-even of a
+/// simple loop is 370,000 to 600,000 cells on 4 to 16 threads).
+let ompMinLengthDefault = 500000L
+
+/// BLADE_OMP_MIN_LENGTH: the shortest loop, in plain cells, that opens a
+/// thread team. Unset, negative or malformed = the default.
+let ompMinLengthValue () : int64 =
+    Parse.int64OrMore 0L (raw ompMinLength) |> Option.defaultValue ompMinLengthDefault
 
 /// BLADE_PRINT_BITS as the compiled programs read it (`Parse.printBits`).
 let printBitsOn () : bool =

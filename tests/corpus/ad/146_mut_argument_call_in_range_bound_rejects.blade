@@ -5,8 +5,10 @@
 // outside the scans of the mut-argument rule; `alias` shares g, so the call
 // is refused like the same call anywhere else (BL4005).
 // ============================================================================
+// (since 2026-12-16 a function hands back a copy unless the array was lent as `mut`, so the
+// alias here is made by a `mut` parameter; the copied twins are mutability/036 to 038, G364)
 type A = Array<Float64 like Idx<2>>
-function identity(a: A) -> A = a
+function identity(a: mut A) -> A = a
 function touch(y: mut A, z: A) -> Int64 = {
     y(0) = z(0)
     2

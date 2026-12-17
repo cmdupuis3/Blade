@@ -368,7 +368,9 @@ each product rounded before its add in every build mode; 2026-10-19,
 `BLADE_FOLD_LANES`); and, where `omp` asks and the build opens teams,
 per-thread partials that each take the same fast form inside their chunk;
 `reassoc nsz` on the accumulator in the LLVM lane. `where omp` therefore implies simd: a build that
-opens no team (`BLADE_OMP_THREADS=1`) still vectorizes the licensed fold. The
+opens no team (`BLADE_OMP_THREADS=1`) still vectorizes the licensed fold, and
+so does a fold shorter than the length a team pays for (`BLADE_OMP_MIN_LENGTH`,
+`--omp-min-length`: a licence says threads are allowed, never that they run). The
 result is the serial fold up to reassociation -- deterministic for a fixed
 binary (the lane form for a fixed K; the simd form for the vectorizer's
 width), not bit-reproducible across compilers or flags. A fold with no licence
@@ -693,6 +695,45 @@ Over `ArrayExpr` (results are `ArrayExpr`):
 
 All parameters pass by reference; `mut` on a parameter permits callee mutation.
 
+**Whose storage a value is.** An array is a value: binding or assigning one
+gives the new name cells of its own, except where the table says it shares.
+
+| Written | The new name |
+|---|---|
+| `let w = a`, `w = a`, `let w = a \|> compute` | a copy of `a` |
+| `let w = f(a)`, `w = f(a)`, `f` a function or a lambda | its own storage, also when `f` returns its parameter, a view of it, or a module array |
+| `let w = if c then a else b`, a `match`, a block | a copy of the array selected |
+| an array in a tuple or struct that a function returns | its own storage, two members of one result included |
+| `s.v = f(a)`, `G(0) = f(a)`, a closure keeping `f(a)` | its own storage, for as long as the field or the closure lives |
+| `let w = bump(a)`, `bump` returning its `mut` parameter | **shares** `a`: the caller lent it for writing |
+| `let w = G(0)`, `let w = s.v`, `let w = t[0]`, and the same assigned (`w = G(0)`, `s.v = a`) | **shares**: a partial index, a field and a projection are views, and a field holds the array stored in it |
+| `let t = (a, 1.0)`, `S { v = a }` written in place | **shares**: the tuple or struct holds the array named |
+
+`|> compute` on a value that shares (`bump(a) |> compute`, `G(0) |> compute`,
+`t.v |> compute`) is a copy. A call's result read in place is the caller's own as
+well: in `h() + h()`, or in `h(f(a))` where `h` writes `a`, the operand keeps the
+cells it had when it was evaluated. (An UNCOMPUTED map of that result borrows
+it like any array: `reduce(method_for(f(a)) <@> k, g)` with a `g` that writes `a`
+is refused, §10.2.) A copy nobody can tell from sharing -- no
+write that can run while the value is still read reaches it or its source -- is
+not made, so a getter called in a loop costs nothing for a write made before the
+loop. A REPL or notebook session, where a later cell may write, makes the copy of
+a top-level value. NOT COVERED: an array held by a sum value's payload, or by the
+structs of an array, is shared with the array the callee put there.
+
+```blade
+type I = Idx<3>
+let mut arr: Array<Float64 like I> = [1.0, 2.0, 3.0]
+function whole() = arr
+function bump(x: mut Array<Float64 like I>) -> Array<Float64 like I> = { x(1) = 50.0; x }
+let mut own = whole()
+own(0) = 100.0
+let mut lent = bump(arr)
+lent(2) = 300.0
+// EXPECT: arr = [1.0, 50.0, 300.0]
+// EXPECT: own = [100.0, 2.0, 3.0]
+```
+
 **Who may write a binding.** "In scope" is the CALLABLE that defines the
 binding -- a function body, a lambda or kernel body, or the module's top
 level -- ordinary nested blocks included (a `{ ... }` block enters no scope).
@@ -713,9 +754,9 @@ type checker refuses the direct store, whose target's root is the captured
 binding or the parameter (`x = ..`, `A(i) = ..`, `p.f = ..`, `g[0](i) = ..`).
 A store that REACHES a captured plain `let` or a non-`mut` parameter --
 through a local view (`let t = G(0)`; a partial index is a view, not a copy),
-a tuple or struct member holding one, a rebinding, an `if` or `match` value, a
-callee that returns its argument, a `mut` parameter the local is lent to, or a
-lambda that captures it -- is refused at lowering by the storage-provenance
+a tuple or struct member holding one, a rebinding to one, a callee that hands
+back its `mut` parameter, a `mut` parameter the local is lent to, or a lambda
+that captures it -- is refused at lowering by the storage-provenance
 walk that also guards deferred maps (§10.2), with the same code. The walk
 fails closed (a target whose storage cannot be traced is refused) and reads
 the NAME BEING WRITTEN by the definitions that may reach the store: a whole `v
@@ -740,8 +781,8 @@ a parameter of their own); otherwise -- the callable itself used as a value,
 a partial application, an argument that is any other function value (a
 closure held by a binding, an aggregate element, a call result, a name that
 is rebound) -- every callable the program uses as a value. The call may write
-the arrays it is handed when one of them writes a parameter, and its result
-may share what one of them returns.
+the arrays it is handed when one of them writes a parameter; its result is the
+caller's own storage, as any call's is.
 NOT COVERED (deep review R12, staged; the walk accepts these, for a captured
 plain `let` and a non-`mut` parameter alike): a view INSTALLED into a field, a
 tuple member or an array cell after the carrier was built (`b.r = G(0); let v
@@ -3319,22 +3360,18 @@ selected by an `if` or a `match` value) or a struct holding a view of a deferred
 carries that view, a projection reaches it along its path, and a `match`
 pattern variable reaches the part of its scrutinee the pattern binds, so `let pair =
 (m(0), m(1)); let row = pair[0]; row(1) = 9.0` is a write through `m` (gap
-G60(a), `tuples/069`-`071`, `073`, `077`, `loops/570`-`573`; a tuple wrapper is no copy; `x |> compute` of a
-STORED name or view and `pure(x)` are the identity and are followed too, `loops/572`, `tuples/077`; a
+G60(a), `tuples/069`-`071`, `073`, `077`, `loops/570`-`573`; a tuple wrapper is no copy; `pure(x)` is the
+identity and is followed too, `loops/572`, `tuples/077`; `x |> compute` is a copy; a
 `|> compute` of any computing form -- a map, a guard, a transpose -- and a transpose, stack, join or
 group_by result are FRESH cells, and writing them is accepted, `tuples/068`, `073`, and a failure is the computation's statement's, `loops/569`; a `sequence`
 result is fresh in the C++ lane, while the interpreter's concrete-array sequence SHARES its
 members' stores -- a recorded divergence, OPEN under G60; a bare `guard` / `<|>` / `<|:>` / bind
 is a deferred VALUE whose provenance the walk follows conservatively, not a storage identity). Every IR form is classified as followed or as fresh storage; a
 form added later is not silently fresh (the classification is exhaustive). An
-`if`, `match` or block VALUE under `|> compute`, and a call result not proved to
-be storage the callee allocates, is NOT a copy at run time: it can hand out
-existing storage (`let mut w = (if c > 0 then xs else ys) |> compute`, then
-`w(0) = 100`, writes `xs` in every lane; gap G364), although the walk counts it
-as fresh and accepts the write -- the private memo (above) declines in a
-program that holds such a site and any array write. To detach the selected array,
-bind the selection and copy the name: `let s = if c > 0 then xs else ys`, then
-`let mut w = s |> compute`. The ALIAS rule: a TOP-LEVEL `let g2 = g` over a
+`if`, `match` or block value and a call result, bound or assigned, are copies
+wherever a write could tell (§2.7; one rewrite ahead of this judgment,
+`Lowering.detachReturnedStorage`), so a write through one is accepted and reaches
+nothing a deferred map reads. The ALIAS rule: a TOP-LEVEL `let g2 = g` over a
 deferred map binds `g2` to the SAME deferred value -- substitution holds. The
 alias evaluates nothing (so nothing can fail there), and a use through `g2` is
 that use of `g` (`reduce(g2, (+))` fuses exactly as `reduce(g, (+))` does, and

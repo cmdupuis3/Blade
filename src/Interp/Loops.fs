@@ -1290,6 +1290,7 @@ and private materializeApply (st: InterpState) (env: Env) (info0: ApplyInfo) (wr
     | Some tie -> materializeWreathApply st env info0 wrappers tie
     | None ->
     if tryCompoundValueMap info0 then materializeCompoundValueMap st env info0 wrappers
+    elif tryCompoundOuterMap info0 then materializeCompoundOuterMap st env info0 wrappers
     else
     gateInputs info0
     let info = applyFunctorWrappers st info0 wrappers
@@ -2192,6 +2193,77 @@ and private tryCompoundValueMap (info: ApplyInfo) : bool =
                  info.Arrays info.ArrayTypes
          | _ -> false)
     | _ -> false
+
+/// A compound first operand beside plain dense operands, all consumed as
+/// cells. Co-iteration, compact symmetry and array-valued kernels retain their
+/// existing paths. The output retains the first operand's index (G511 witness).
+and private tryCompoundOuterMap (info: ApplyInfo) : bool =
+    let plain (ix: IRIndexType) =
+        ix.IxKind = IxKPlain && ix.Rank = 1 && ix.Symmetry = SymNone
+    let compound (ix: IRIndexType) =
+        ix.IxKind = IxKCompound || ix.IxKind = IxKCompoundDynamic
+    match info.ArrayTypes, stripUnits info.OutputType with
+    | first :: rest, ArrayElem output when not rest.IsEmpty ->
+        not info.IsCoIteration && info.KernelOutputRank = 0
+        && not (snd (peelReynolds info.Kernel)).HasReynolds
+        && info.Arrays.Length = info.ArrayTypes.Length
+        && (info.Arrays |> List.forall (function IRVar _ -> true | _ -> false))
+        && (match first.IndexTypes, output.IndexTypes with
+            | h :: tail, o :: ot -> compound h && compound o
+                                   && List.forall plain tail && List.forall plain ot
+            | _ -> false)
+        && (rest |> List.forall (fun a -> not a.IndexTypes.IsEmpty && List.forall plain a.IndexTypes))
+        && (match resolveKernel info.Kernel with
+            | Some rk -> rk.Callable.Params.Length = info.Arrays.Length
+                         && (rk.Callable.Params |> List.forall (fun p ->
+                             match stripUnits p.Type with ArrayElem _ -> false | _ -> true))
+            | None -> false)
+    | _ -> false
+
+and private materializeCompoundOuterMap (st: InterpState) (env: Env) (info0: ApplyInfo) (wrappers: IRExpr list) : Value =
+    let info = applyFunctorWrappers st info0 wrappers
+    let operands = info.Arrays |> List.map (fun a -> force st env (Core.evalExpr st env a))
+    let cv =
+        match operands.Head with
+        | VCompound c -> c
+        | _ -> raise (InterpUnsupported "compound outer map: first operand is not compound")
+    let dense = operands.Tail |> List.map (function
+        | VArray a -> a
+        | _ -> raise (InterpUnsupported "compound outer map: trailing operand is not dense"))
+    let callable =
+        match resolveKernel info.Kernel with
+        | Some rk -> rk.Callable
+        | None -> raise (InterpUnsupported "compound outer map: kernel does not resolve")
+    let outAt =
+        match stripUnits info.OutputType with
+        | ArrayElem a -> a
+        | _ -> raise (InterpUnsupported "compound outer map: output is not an array")
+    let caps = bindCallCaptures st env callable
+    let stride = dense |> List.fold (fun n a -> a.Extents |> Array.fold (*) n) cv.TrailingStride
+    let count = cv.Cardinality * stride
+    st.Cells <- st.Cells + count
+    let results = Array.zeroCreate<Value> (int count)
+    let mutable next = 0
+    // Compact-leading ordinal, its trailing coordinates, then the Cartesian
+    // coordinates of each dense operand: the C++ nest's storage order.
+    let rec operandsAt (arrays: BladeArray list) revArgs =
+        match arrays with
+        | [] ->
+            results[next] <- force st env (Core.evalCall st callable caps (List.rev revArgs))
+            next <- next + 1
+        | a :: rest ->
+            let rec cellsAt dim revCoords =
+                if dim = a.Extents.Length then
+                    operandsAt rest (A.readCell a (List.rev revCoords) :: revArgs)
+                else
+                    for i in 0L .. a.Extents[dim] - 1L do cellsAt (dim + 1) (i :: revCoords)
+            cellsAt 0 []
+    for i in 0 .. A.compoundCompactCount cv - 1 do
+        operandsAt dense [ A.compoundCompactCell cv i ]
+    VCompound { cv with ElemType = outAt.ElemType
+                        IndexTypes = outAt.IndexTypes
+                        TrailingStride = stride
+                        Data = A.storeOfValues outAt.ElemType results }
 
 /// Materialize the compound-value map (see tryCompoundValueMap): the kernel
 /// binds each present cell's VALUE, in compact (rank) order, and the result is

@@ -8,9 +8,11 @@
 // composition whose stage reads nothing the operand holds stays accepted
 // (index-types/555).
 // ============================================================================
+// (since 2026-12-16 a function hands back a copy unless the array was lent as `mut`, so the
+// alias here is made by a `mut` parameter; the copied twins are mutability/036 to 038, G364)
 type A = Array<Float64 like Idx<2>>
 type M = Array<Float64 like Idx<2>, Idx<2>>
-function identity_m(a: M) -> M = a
+function identity_m(a: mut M) -> M = a
 let mut m: M = [[1.0, 2.0], [3.0, 4.0]]
 let view = identity_m(m)
 function poke(y: mut A) -> Float64 = {

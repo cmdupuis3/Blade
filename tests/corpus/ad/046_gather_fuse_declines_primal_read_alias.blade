@@ -13,6 +13,8 @@ import ad as ad
 // written: tap +1 over every cell, then tap 0, each reading what the earlier
 // pass left.
 // ============================================================================
+// (a function hands back a copy since 2026-12-16 unless the array was lent as `mut`, formalism 2.7,
+// G364: the alias here is made by a `mut` parameter)
 type H = Idx<4>
 
 function f(x: Array<Float64 like H>) -> Float64 = {
@@ -20,7 +22,7 @@ function f(x: Array<Float64 like H>) -> Float64 = {
     reduce(d, (+))
 }
 
-function identity(x: Array<Float64 like H>) -> Array<Float64 like H> = x
+function identity(x: mut Array<Float64 like H>) -> Array<Float64 like H> = x
 
 let mut a: Array<Float64 like H> = [1.0, 2.0, 3.0, 4.0]
 let z = ad.grad(f)(identity(a), a)

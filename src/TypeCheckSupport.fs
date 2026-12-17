@@ -5291,6 +5291,22 @@ let internal compactCoordWalk (a: IRArrayType) (n: int) : Result<IRIndexType lis
         Error (CompactStorageErr (sprintf "a read that completes a compact (SymIdx / AntisymIdx / HermitianIdx) group but leaves the %d index slot(s) after it unread has no view: the group's cell is folded per read (canonicalized, and sign- or conjugate-transformed for an antisymmetric or Hermitian group), so the rest of the array behind it is not a slice of storage. Supply all %d coordinates (the group takes %d), or decompact(A, d) first." remaining.Length (arrayCoordCount a) group.Rank))
     | Ok (remaining, _) -> Ok remaining
 
+/// An ANTISYMMETRIC group's cell is negated when the pair is read the other way
+/// round, so a full read of `n` coordinates needs cells with a negative: text
+/// and structs have none (ledger G502).
+let internal signlessAntisymRead (resolve: IRType -> IRType) (a: IRArrayType) (n: int) : TypeError option =
+    let rec withoutNegative (t: IRType) =
+        match IR.stripUnits (resolve t) with
+        | IRTScalar ETString -> Some "text"
+        | IRTNamed name -> Some $"the struct `{name}`"
+        | IRTTuple ts -> ts |> List.tryPick withoutNegative
+        | _ -> None
+    if n = arrayCoordCount a && a.IndexTypes |> List.exists (fun ix -> ix.Rank >= 2 && ix.Symmetry = SymAntisymmetric) then
+        withoutNegative a.ElemType
+        |> Option.map (fun what ->
+            CompactStorageErr $"a cell read or `decompact` of an antisymmetric (AntisymIdx / `where anticomm`) table whose cells hold {what}: reading the pair the other way round negates the cell, and {what} has no negative. Use symmetric storage (SymIdx, `where comm`) or a dense table.")
+    else None
+
 let internal arrowObligationClash (env: TypeEnv) (tFunc: TypedExpr) (paramTys: IRType list)
                                   (tArgs: TypedExpr list) (quantified: int -> bool)
                                   (copyMap: Map<int, int>) : (int * TypeError) option =
@@ -8191,6 +8207,8 @@ let rec internal dispatchAppOrIndex (env: TypeEnv) (tFunc: TypedExpr) (tArgs: Ty
     // meets attempts 1-6, a function head attempt 7 alone, any other head attempts 8-10, and every
     // chain ends in the catch-all.
     match headTy with
+    | ArrayElem arrTy when (signlessAntisymRead env.Shared.Subst.Resolve arrTy tArgs.Length).IsSome ->
+        Error (signlessAntisymRead env.Shared.Subst.Resolve arrTy tArgs.Length).Value
     | ArrayElem arrTy ->
         (match tryWreathSubscript env tFunc tArgs arrTy with
          | ValueSome r -> r

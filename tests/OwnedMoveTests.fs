@@ -168,7 +168,7 @@ let runOwnedMoveTests () : BlockResult =
             else pass name ($"{moves.Count} owned moves; {applied.Length} applied records"))
         census "memfree/051 (G92): outstanding blocks do not grow with the rows (ASan)" src "type Rows = Idx<40>" "type Rows = Idx<4>" [ "s = [40.0, 60.0, 80.0]"; "f = [40.0, 60.0, 80.0]" ])
     // ---- memfree/052: the declines ------------------------------------------
-    (let name = "memfree/052 (G92): a captured and an aliased target keep the pointer move; values unchanged"
+    (let name = "memfree/052 (G92): a captured target and one with a row view keep the pointer move, a copied one frees; values unchanged"
      match corpusSrc "memfree/052_owned_move_declines_capture_and_alias.blade" with
      | None -> fail name "corpus file not found"
      | Some src ->
@@ -178,12 +178,12 @@ let runOwnedMoveTests () : BlockResult =
         let rs = records ds |> List.map outcomeText
         let declinedCapture = rs |> List.exists (fun r -> r.StartsWith "declined -- the target is not a let of the body that names it")
         let declinedAlias = rs |> List.exists (fun r -> r.StartsWith "declined -- it is read where its pool could be aliased")
-        if rs |> List.exists (fun r -> r = "applied") then fail name (sprintf "an owned move applied: %A" rs)
+        if (rs |> List.filter (fun r -> r = "applied")).Length <> 1 then fail name (sprintf "want one applied move (the copied name): %A" rs)
         elif not (declinedCapture && declinedAlias) then fail name (sprintf "decline reasons: %A" rs)
         else
         match run src false "" with
         | Error e -> fail name (snd e)
-        | Ok t when t.Contains "c = 140.0" && t.Contains "d = 140.0" -> pass name (String.concat " | " rs)
+        | Ok t when t.Contains "c = 140.0" && t.Contains "d = 140.0" && t.Contains "e = 161.0" -> pass name (String.concat " | " rs)
         | Ok t -> fail name ($"values: {t}"))
     // ---- memfree/053: a module binding is never the moved value -------------
     (let name = "memfree/053 (G92): a module binding as the moved value declines; every binding prints its cells"

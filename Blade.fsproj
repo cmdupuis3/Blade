@@ -262,6 +262,10 @@
          Rocq `cost` record. Pure; reads IRTotality's scalar classes. Before
          Optimize, whose realization records and recompute selection use it. -->
     <Compile Include="src/CostModel.fs" />
+    <!-- The length of a loop the `omp` licence covers, in plain cells (G430):
+         the C++ generator keeps the serial form under the cutoff. Reads
+         CostModel's cell counts. -->
+    <Compile Include="src/LoopLength.fs" />
     <!-- The optimizer, split by plan family (cleanup K19): each Optimize<Family>.fs
          depends only on the files above it; Optimize.fs, LAST, is the pipeline
          driver plus the surface other files name as `Optimize.<name>` (the

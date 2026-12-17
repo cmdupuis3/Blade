@@ -129,6 +129,10 @@ let printUsage () =
     printfn "                 to DISPLAY (shortest round-trip floats, units, bare expressions unlabelled,"
     printfn "                 sum types); TEST is the spelling // EXPECT: pins are written in (equivalently"
     printfn "                 BLADE_PRINT_FORM; blade test always uses the test form)."
+    printfn "  --omp-min-length <n>"
+    printfn "                 The shortest loop a `where omp` licence opens a thread team for, in cells"
+    printfn "                 of simple arithmetic (default %d; a division counts as 1 cell more, an exp" Blade.Knobs.ompMinLengthDefault
+    printfn "                 or sin as 32 more). 0 threads every licensed loop (BLADE_OMP_MIN_LENGTH)."
     printfn "  --strict-pins  Fail the build on unpinned confirm-and-pin deductions"
     printfn "                 (BL4010, normally warnings). For CI: forces the pin"
     printfn "                 decision into source. check / compile / emit / run."

@@ -105,7 +105,24 @@ let private dispatchInner (args: string[]) : int =
         | Some i when i + 1 < args.Length && not (args[i + 1].StartsWith "--") && args[0] <> "test" ->
             Array.append args[.. i - 1] args[i + 2 ..]
         | _ -> args
-    match printFlagErr |> Option.orElse printFormFlagErr with
+    // `--omp-min-length <n>` (G430): the shortest loop, in plain cells, that an
+    // `omp` licence opens a thread team for. A MODE like `--print`: pinned as
+    // BLADE_OMP_MIN_LENGTH for the process and stripped as a pair from argv.
+    let ompMinFlagIdx = args |> Array.tryFindIndex (fun a -> a = "--omp-min-length")
+    let ompMinFlagErr =
+        match ompMinFlagIdx with
+        | None -> None
+        | Some i ->
+            match (if i + 1 < args.Length then Blade.Knobs.Parse.int64OrMore 0L args[i + 1] else None) with
+            | Some n ->
+                System.Environment.SetEnvironmentVariable(Blade.Knobs.ompMinLength.Name, string n)
+                None
+            | None -> Some $"--omp-min-length requires a whole number of cells, 0 or more (default {Blade.Knobs.ompMinLengthDefault}; 0 threads every licensed loop)"
+    let args =
+        match ompMinFlagIdx with
+        | Some i when ompMinFlagErr.IsNone && args[0] <> "test" -> Array.append args[.. i - 1] args[i + 2 ..]
+        | _ -> args
+    match printFlagErr |> Option.orElse printFormFlagErr |> Option.orElse ompMinFlagErr with
     | Some msg -> eprintfn "Error: %s" msg; 1
     | None ->
     match args with

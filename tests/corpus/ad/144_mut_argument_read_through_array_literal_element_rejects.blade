@@ -6,8 +6,10 @@
 // mut argument `backing` mid-call. The storage walk treated the literal as
 // fresh and accepted the call; refused (BL4005, every lane).
 // ============================================================================
+// (since 2026-12-16 a function hands back a copy unless the array was lent as `mut`, so the
+// alias here is made by a `mut` parameter; the copied twins are mutability/036 to 038, G364)
 type A = Array<Float64 like Idx<2>>
-function identity(a: A) -> A = a
+function identity(a: mut A) -> A = a
 let mut backing: A = [2.0, 3.0]
 let tuples = [(identity(backing), 0)]
 function bump(y: mut A) -> Float64 = {

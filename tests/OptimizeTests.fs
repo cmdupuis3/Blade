@@ -10021,7 +10021,7 @@ module private Pm07Decompact =
                 | None -> resultLine Fail name "the pre-existing rank-two materializer refused"; yield false
                 | Some (lines, allocs) ->
                     let cpp = String.concat "\n" lines
-                    let fullStore = "pm07_out[__dcz0][__dcz1] = 0;"
+                    let fullStore = $"pm07_out[__dcz0][__dcz1] = {elem}();"
                     let ownership =
                         match allocs with
                         | [Blade.CodeGenState.MatPool (n, e, 2, "nullptr", None, owned)] ->
@@ -10032,7 +10032,7 @@ module private Pm07Decompact =
                     // row by row: negated lower half, +0 diagonal, upper half).
                     // Fallback: the full zero grid, then the paired strict scatter.
                     let lowerStore = "pm07_out[__dcpm07_out_a][__dcpm07_out_b] = -(pm07_src[__dcpm07_out_b][__dcpm07_out_a - __dcpm07_out_b - 1]);"
-                    let diagStore = "pm07_out[__dcpm07_out_a][__dcpm07_out_a] = 0;"
+                    let diagStore = $"pm07_out[__dcpm07_out_a][__dcpm07_out_a] = {elem}();"
                     let upperStore = "pm07_out[__dcpm07_out_a][__dcpm07_out_b] = pm07_src[__dcpm07_out_a][__dcpm07_out_b - __dcpm07_out_a - 1];"
                     let routeChecks =
                         if diagonal then
@@ -10075,8 +10075,9 @@ module private Pm07Decompact =
                 match withGate "BLADE_PRINT" "anti,result" (fun () -> cppOfSource name src) with
                 | Error e -> resultLine Fail name e; yield false
                 | Ok cpp ->
-                    let diag = cpp.Contains "result[__dcresult_a][__dcresult_a] = 0;"
-                    let grid = cpp.Contains "result[__dcz0][__dcz1] = 0;"
+                    let elem = if diagonal then "double" else "int64_t"
+                    let diag = cpp.Contains $"result[__dcresult_a][__dcresult_a] = {elem}();"
+                    let grid = cpp.Contains $"result[__dcz0][__dcz1] = {elem}();"
                     let ok = diag = diagonal && grid = not diagonal && cpp.Contains "\"anti = [\"" && cpp.Contains "\"result = [\""
                     resultLine (if ok then Pass else Fail) name (if ok then "correct initialization route with anti and full result print paths" else "wrong initialization or missing required full output")
                     yield ok ]

@@ -757,7 +757,8 @@ let rec genBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilde
         match stripUnits binding.Type, stagedArrayType ctx binding.Value with
         | ArrayElem _, _ | _, None -> binding
         | _, Some t -> { binding with Type = t }
-    let (code, ctx') = genBindingDispatch ctx binding builder
+    let (code, ctx') =
+        withLoopLength (fun id -> Map.tryFind id ctx.DeferredComputations) binding.Value (fun () -> genBindingDispatch ctx binding builder)
     // Gap G42: a binding whose own C++ name gained TupleChildren holds a FLAT
     // tuple (every emitter that registers children for its own name builds
     // `std::make_tuple(<leaves>)` or aliases one). Record its id so an inline
@@ -7158,7 +7159,15 @@ and genReduceBindingInner (ctx: CodeGenContext) (binding: IRBinding) (builder: I
     match streamedFold with
     | Some code -> (code, addVarName binding.Id name ctx)
     | None ->
-    let code = genReduceArrayFoldCode ctx kernelExpr initExpr ind name elemErrCode elemStr boundExpr elemAt guardLines parallelFold pathAOp rnName ompThreadsOn pathBSuppressedNote foldFailRefusal
+    let fold (threads: bool) = genReduceArrayFoldCode ctx kernelExpr initExpr ind name elemErrCode elemStr boundExpr elemAt guardLines parallelFold pathAOp rnName threads pathBSuppressedNote foldFailRefusal
+    let code =
+        match resolveCallable kernelExpr with
+        | Some c when ompThreadsOn && (pathAOp.IsSome || parallelFold.IsSome) && not (ompTestModeEnabled ()) ->
+            (match runTimeCutoff [ c.Body ] with
+             | Some trips ->
+                 foldByLength ind name elemStr $"(size_t)({boundExpr}) >= {trips}UL" (fold true) (fun () -> inSerialArm (fun () -> fold false))
+             | None -> fold true)
+        | _ -> fold ompThreadsOn
     let ctx' = addVarName binding.Id name ctx
     (code, ctx')
 
@@ -9152,6 +9161,29 @@ and private consumeCompactRowParts (binding: IRBinding) (orbitPlan: (Blade.Orbit
              None)
     | _ -> None
 
+/// A licensed fold whose length only the run knows (G430): the threaded form from the cutoff on, the serial
+/// licensed form below it, around ONE accumulator. Both renderings declare and seed it in one line; it is declared
+/// above the test instead. A rendering with another shape keeps the threaded form alone.
+and private foldByLength (ind: string) (name: string) (elemStr: string) (test: string) (threaded: string list) (serial: unit -> string list) : string list =
+    let decl = $"{ind}{elemStr} {name} = "
+    let seeded (lines: string list) =
+        match lines |> List.filter (fun l -> l.StartsWith(decl, System.StringComparison.Ordinal)) with
+        | [ _ ] -> Some (lines |> List.map (fun l -> if l.StartsWith(decl, System.StringComparison.Ordinal) then $"{ind}{name} = " + l.Substring decl.Length else l))
+        | _ -> None
+    match seeded threaded with
+    | None -> threaded
+    | Some long ->
+        match seeded (serial ()) with
+        | None -> threaded
+        | Some short ->
+            let shift = List.map (fun (l: string) -> if l = "" then l else "    " + l)
+            [ $"{ind}{elemStr} {name};"
+              $"{ind}if ({test}) {{ /* long enough for a thread team (BLADE_OMP_MIN_LENGTH) */" ]
+            @ shift long
+            @ [ $"{ind}}} else {{" ]
+            @ shift short
+            @ [ $"{ind}}}" ]
+
 /// The last attempt of genReduceComputeBindingCore: the fold nest over the deferred computation's leaves
 /// (one leaf: genReduceComputeSingleLeaf; a fused tree: genReduceComputeFusedTree).
 and private genReduceComputeNest (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (ind: string) (name: string) (resolveDeferred: IRExpr -> IRExpr) (compExpr: IRExpr) (kernelExpr: IRExpr) (seedExpr: IRExpr) (orbitWhy: string option) (scatterPlan: (Blade.OrbitFold.StrictPlan * string) option) : string list * CodeGenContext =
@@ -9478,7 +9510,13 @@ and private genReduceComputeSingleLeaf (ctx: CodeGenContext) (binding: IRBinding
         | head :: _ -> (domainPlanOfLevel head).IsSome
         | [] -> false
     let foldNestLines () =
-        genReduceFoldNestLines ctx ind name elemStr seedStr callable cg wrapperLines mapBodyWrites foldFailRefusal orbitWhy scatterPlan rowViewLines rowViewOuterCensus isDomainFold laneLines
+        let lines () =
+            genReduceFoldNestLines ctx ind name elemStr seedStr callable cg wrapperLines mapBodyWrites foldFailRefusal orbitWhy scatterPlan rowViewLines rowViewOuterCensus isDomainFold laneLines
+        if cg.FoldChunk.IsNone || rowSlots.IsSome || ompTestModeEnabled () then lines ()
+        else
+            match nestLongEnough cg 0 [ cg.KernelExpr; callable.Body ] with
+            | Some test -> foldByLength ind name elemStr test (lines ()) (fun () -> inSerialArm lines)
+            | None -> lines ()
     match scatterTaken with
     | Some (sp, gName) ->
         genReduceScatterTaken ctx ind name ctx' callable mapLicensesOuter rowSlotWhy rowSlotsYielded orbitWhy sp gName
@@ -11598,6 +11636,14 @@ and genRecStepTimeLoop (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
     match shape with
     | Error why -> declined ("the loop's shape changed after planning: " + why) (Some (ompSuppressedPhrase ("rec-step-parallel: " + why)))
     | Ok ((wId, cellLoop), fold) ->
+    // The length cutoff (G430): ONE team for the whole recursion, so its length is steps times cells.
+    let tooShort =
+        match System.Int64.TryParse(loStr.Replace("LL", "")), System.Int64.TryParse(hiStr.Replace("LL", "")), cellLoop with
+        | (true, lo), (true, hi), IRForRange (_, _, _, cellBody) ->
+            let cellLets = fst (unrollLetChain cellBody) |> List.map snd
+            regionShort (float (hi - lo) * float entry.Cells) (cellLets |> List.take (cellLets.Length - 1))
+        | _ -> None
+    if tooShort.IsSome then declined tooShort.Value (Some (ompSuppressedPhrase tooShort.Value)) else
     let bufName = Map.tryFind entry.BufferId ctx.VarNames |> Option.defaultValue (localVarName entry.BufferId)
     let elem =
         match fold with

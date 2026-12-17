@@ -7965,11 +7965,23 @@ let private borrowPrintingClasses (ctx: IfRuleCtx) (allBindings: IRBinding list)
             | Some cls -> cls |> List.fold (fun a m -> Set.add m a) classes
             | None -> Set.add id classes
     classes
-let private refuseDeferredWritesAndUnorderedIfs (splices: SpliceTable) (modules: IRModule list) : unit =
-    // (BLADE_PHASE_TIMING: the pass's parts, printed at its end)
-    let swParts = System.Diagnostics.Stopwatch.StartNew()
-    let parts = ResizeArray<string * int64>()
-    let part (name: string) = parts.Add((name, swParts.ElapsedMilliseconds)); swParts.Restart()
+/// The tables the write rules read, built once per program state: the write judgment with its storage walk, not yet
+/// run (wjRunFixpoint), and what the rules around it share.
+type private WriteRulesSetup =
+    { Judgment: WriteJudgment
+      Funcs: Map<IRId, IRCallable>
+      Lets: System.Collections.Generic.Dictionary<IRId, IRExpr>
+      Deferred: Set<IRId>
+      View: IRLift.DeferredView
+      Resolve: IRExpr -> IRCallable option
+      AllBindings: IRBinding list
+      AllFuncs: IRCallable list
+      BindingById: Map<IRId, IRBinding>
+      Origins: Map<IRId, IRId>
+      FuncSpan: IRCallable -> Blade.Ast.Span
+      SidePayloads: (IRBinding * IRExpr) list
+      Sites: (Blade.Ast.Span * IRCallable option * IRExpr) list }
+let private writeRulesSetup (part: string -> unit) (modules: IRModule list) : WriteRulesSetup =
     let (funcs, lets, mutableLets, _chaseAlias, resolve, _facts) = programWriteContext modules
     let allBindings = modules |> List.collect _.Bindings
     // a root with the expressions its types carry, computed once per root (R12's
@@ -8073,6 +8085,675 @@ let private refuseDeferredWritesAndUnorderedIfs (splices: SpliceTable) (modules:
         [ for b in allBindings -> (IR.declSpanOf b.Name, None, b.Value)
           for f in allFuncs -> (funcSpan f, Some f, f.Body) ]
     part "setup: sites and spans"
+    { Judgment = wj; Funcs = funcs; Lets = lets; Deferred = deferred; View = dv; Resolve = resolve
+      AllBindings = allBindings; AllFuncs = allFuncs; BindingById = bindingById; Origins = origins
+      FuncSpan = funcSpan; SidePayloads = sidePayloads; Sites = sites }
+
+// ---------------------------------------------------------------------------
+// A FUNCTION HANDS BACK A COPY (ledger G364 and G398; the owner's ruling of
+// 2026-12-16, formalism 2.7).
+//
+// An array a callable returns may be storage somebody else names: a module
+// array (`function whole() = arr`), a parameter (`function pass(x) = x`), a view
+// of either. Bound to a name it shared that storage in every lane, so a write
+// through the result reached the original and a later write to the original
+// reached the result, where the same binding of the array's own name is a copy.
+// THE RULE: what a callable returns is the caller's own storage, unless it was
+// handed in for writing (a `mut` parameter). A value that SELECTS stored arrays
+// (an `if`, a `match`, a block) is likewise its own once bound or assigned, and
+// so is a whole assignment `w = arr`.
+//
+// THE REWRITE, one IR pass before the lanes split and before every judgment, so
+// the write rules and all three lanes read one program. A value `E` that may be
+// existing storage becomes a name followed by the copy every lane makes of a
+// name bound by an assignable `let`:
+//
+//     let w = E        =>   let s = E; let w = s
+//     w = E            =>   let s = E; let c = s; w = c
+//     let t = f(..)    =>   let s = f(..); let t = (copy of s[0], s[1])
+//                           (a tuple or struct, member by member)
+//     h(E), E + g()    =>   h({ let s = E; let c = s; c }), ...
+//
+// ONLY WHERE IT CAN BE OBSERVED. Two names of one storage differ from two copies
+// only if a CELL of it is written while the value can still be read. So a site is
+// rewritten only when a write that can run AFTER it may reach the new name or
+// some storage `E` may be (`sharesWith`):
+//
+//   a `let` of a body or block      the rest of its scope; anywhere, when the value
+//                                   ESCAPES it (a closure that is kept captures it,
+//                                   a field, a cell or an outer name takes it, or a
+//                                   callee keeps it: `escaping`)
+//   a module binding                every later module-level statement
+//   a whole assignment              anywhere in the body that owns the target; of
+//                                   a captured or module target, anywhere
+//   an operand read in place        its sibling operands, and the callable or
+//                                   kernel that reads it; anywhere, when that
+//                                   callable keeps it
+//   a field or a cell assigned      anywhere
+//
+// Two arrays of ONE returned tuple or struct that may be one storage are told
+// apart by a write to either, so such a result is rebuilt when it is written.
+//
+// A write is found by EFFECT: the stores of the code itself, and what every
+// callable it names may store (a fixpoint over calls; a `mut` position maps to
+// the argument; a function value is every callable that may reach it). A
+// parameter stands for what its callers pass. A write whose target cannot be
+// traced reaches anything that is not a local of the body. So a getter called in
+// a loop copies nothing because of a write made before the loop.
+//
+// A REPL or notebook session is OPEN-ENDED at module level: the write may come in
+// a cell not written yet, and the value is kept, so a module binding copies.
+//
+// NOT A COPY, by design: a partial index `G(0)`, a field and a projection bound
+// directly are VIEWS (formalism 2.7), and `let w = bump(arr)` shares `arr` when
+// `bump`'s parameter is `mut`; `|> compute` on any of them asks for a copy and
+// gets one. NOT REACHED: an array held by a sum value's payload or by the
+// structs of an array (no form rebuilds them).
+// ---------------------------------------------------------------------------
+
+/// Cells a piece of code may write: the binders whose storage they belong to, and whether some target could not be
+/// traced.
+type private CellWrites =
+    { Cells: Set<IRId>
+      Untraced: bool }
+let private noWrites = { Cells = Set.empty; Untraced = false }
+let private joinWrites (a: CellWrites) (b: CellWrites) =
+    { Cells = Set.union a.Cells b.Cells; Untraced = a.Untraced || b.Untraced }
+
+/// What one piece of code does to cells, apart from its callees.
+type private DirectWrites =
+    { Own: CellWrites
+      /// (callee or kernel, the arguments or operands it receives here)
+      Calls: (IRCallable * IRExpr list) list
+      /// callables named where they are not called (a callback, a fold kernel): they may run, on operands not seen here
+      Named: IRCallable list
+      /// those of `Named` that may run AFTER this code (a returned or stored closure, a callback): every one but the
+      /// kernel of a fold, a filter or a sort, which runs where it stands
+      Kept: IRCallable list }
+
+let private directCellWrites (wj: WriteJudgment) (owner: IRCallable option) (root: IRExpr) : DirectWrites =
+    let w = wj.Walk
+    let mutable own = noWrites
+    let calls = ResizeArray<IRCallable * IRExpr list>()
+    let named = ResizeArray<IRCallable>()
+    let kept = ResizeArray<IRCallable>()
+    let storesTo (e: IRExpr) =
+        own <-
+            (match swStorageOfStrict w 48 owner e with
+             | Some ids -> { own with Cells = Set.union own.Cells ids }
+             | None -> { own with Untraced = true })
+    let ownParams = writeRulesParamNamesOf owner
+    let heads = System.Collections.Generic.HashSet<IRExpr>(HashIdentity.Reference)
+    let runHere = System.Collections.Generic.HashSet<IRExpr>(HashIdentity.Reference)
+    // a loop object or a pipeline bound to a name: its stages run where the name is used
+    let pipelines = System.Collections.Generic.HashSet<IRId>()
+    let kernel (k: IRExpr) (operands: IRExpr list) =
+        match w.Resolve (fst (peelReynolds k)) with
+        | Some c ->
+            heads.Add k |> ignore
+            calls.Add((c, operands))
+        | None -> ()
+    // WALKER: channel -- every node through visitTopDown; default () = "no store, call or callable here", and the walk goes on below it
+    let rec visit (root: IRExpr) =
+      for r in wj.WithExtents root do
+        visitTopDown (fun n ->
+            (match n with
+             | IRReduce (_, k, _) | IRReduceCompute (_, k, _) | IRMask (_, k) | IRSort (_, k) ->
+                 (match k with
+                  | IRTuple ks -> for k in ks do runHere.Add k |> ignore
+                  | _ -> runHere.Add k |> ignore)
+             | _ -> ())
+            (match n with
+             | IRAssign (IRVar _, _) -> ()
+             | IRAssign (target, _) -> storesTo target
+             | IRApp (IRObjectFor oi, args, _) -> kernel oi.Kernel args
+             | IRApplyCombinator info -> kernel info.Kernel info.Arrays
+             | IRApp (f, args, _) ->
+                 (match w.Resolve f with
+                  | Some c ->
+                      heads.Add f |> ignore
+                      calls.Add((c, args))
+                  | None ->
+                      // an intrinsic or constructor head (an IRParam that is no parameter of the owner) and an applied
+                      // array write nothing; a function VALUE is any callable that can reach it
+                      let functionValue =
+                          match f with
+                          | IRParam (nm, _, _) -> ownParams.Contains nm
+                          | _ -> not (writeRulesTypeIsArray f)
+                      if functionValue then for c in swFnValueCandidates w owner f None do calls.Add((c, args)))
+             | IRVar (id, _) when wj.Funcs.ContainsKey id ->
+                 if not (heads.Contains n) then
+                     named.Add wj.Funcs[id]
+                     if not (runHere.Contains n) then kept.Add wj.Funcs[id]
+             | IRVar (id, _) ->
+                 (match w.Lets.TryGetValue id with
+                  | true, v ->
+                      (match v with
+                       | IRMethodFor _ | IRObjectFor _ | IRComposeObj _ | IRComposeMeth _ | IRCompose _ when pipelines.Add id -> visit v
+                       | _ -> ())
+                  | _ -> ())
+             | _ -> ())
+            true) r
+    visit root
+    let distinct (cs: ResizeArray<IRCallable>) = cs |> Seq.distinctBy _.Id |> List.ofSeq
+    { Own = own; Calls = List.ofSeq calls; Named = distinct named; Kept = distinct kept }
+
+/// The effect of a call: the cells OUTSIDE the callable it may write, and the parameters it writes.
+type private CallableWrites = { Outside: CellWrites; Params: Set<int> }
+
+/// The cells a piece of code may write when it runs, its calls included.
+let private cellWritesOf (wj: WriteJudgment) (table: System.Collections.Generic.Dictionary<IRId, CallableWrites>) (owner: IRCallable option) (d: DirectWrites) : CellWrites =
+    let ofCallee (c: IRCallable) = match table.TryGetValue c.Id with | true, e -> e | _ -> { Outside = noWrites; Params = Set.empty }
+    let viaCalls =
+        d.Calls |> List.fold (fun acc (c, args) ->
+            let e = ofCallee c
+            let acc = joinWrites acc e.Outside
+            if e.Params.IsEmpty then acc
+            else
+                // an operand list that does not line up with the parameters: every operand
+                let written = if args.Length = c.Params.Length then args |> List.indexed |> List.filter (fst >> e.Params.Contains) |> List.map snd else args
+                written |> List.filter wj.Walk.HoldsStorage |> List.fold (fun acc a ->
+                    match swStorageOfStrict wj.Walk 48 owner a with
+                    | Some ids -> { acc with Cells = Set.union acc.Cells ids }
+                    | None -> { acc with Untraced = true }) acc) d.Own
+    d.Named |> List.fold (fun acc c ->
+        let e = ofCallee c
+        let acc = joinWrites acc e.Outside
+        if e.Params.IsEmpty then acc else { acc with Untraced = true }) viaCalls
+
+/// The effect of a call of every callable: the least fixpoint over calls.
+let private callableWriteTable (wj: WriteJudgment) (allFuncs: IRCallable list) : System.Collections.Generic.Dictionary<IRId, CallableWrites> =
+    let table = System.Collections.Generic.Dictionary<IRId, CallableWrites>()
+    let direct = allFuncs |> List.map (fun c -> (c, directCellWrites wj (Some c) c.Body))
+    let ownedBy (c: IRCallable) (id: IRId) =
+        wjOwnedBy wj c (match wj.Walk.MemberCarrier.TryGetValue id with | true, carrier -> carrier | _ -> id)
+    let mutable changed = true
+    while changed do
+        changed <- false
+        for (c, d) in direct do
+            let all = cellWritesOf wj table (Some c) d
+            let paramAt = c.Params |> List.mapi (fun i p -> (p.VarId, i)) |> Map.ofList
+            let now =
+                { Outside = { all with Cells = all.Cells |> Set.filter (ownedBy c >> not) }
+                  Params = all.Cells |> Set.toList |> List.choose (fun id -> Map.tryFind id paramAt) |> Set.ofList }
+            match table.TryGetValue c.Id with
+            | true, before when before = now -> ()
+            | _ ->
+                table[c.Id] <- now
+                changed <- true
+    table
+
+let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (modules: IRModule list) : IRModule list =
+    // `t.v` is typed through the program's struct declarations, which no earlier
+    // step has registered (IRLift does it per module, later)
+    let structs = modules |> List.collect (fun m -> m.Types |> List.filter (function IRTDStruct _ -> true | _ -> false))
+    if not structs.IsEmpty then IR.setStructFieldsCache structs
+    let structFields =
+        structs |> List.choose (function IRTDStruct (n, fs) -> Some (n, fs) | _ -> None) |> Map.ofList
+    let isArr (e: IRExpr) = writeRulesTypeIsArray e
+    let rec bare (e: IRExpr) = match e with IRCompute x -> bare x | e -> e
+    let asksForCopy (e: IRExpr) = match e with IRCompute _ -> true | _ -> false
+    // A tuple or struct (nested) with an array somewhere in it.
+    let rec carrierType (t: IRType) =
+        match stripUnits t with
+        | IRTTuple ts -> ts |> List.exists (fun t -> writeRulesIsArrayTy t || carrierType t)
+        | IRTNamed n -> (match Map.tryFind n structFields with Some fs -> fs |> List.exists (fun (_, t) -> writeRulesIsArrayTy t || carrierType t) | None -> false)
+        | _ -> false
+    let isCarrier (e: IRExpr) = try carrierType (typeOf e) with ex when not (Blade.Failure.mustSurface ex) -> false
+    // A view (a partial index, a field, a projection) of a call's result.
+    // WALKER: spine -- the base of a view; default false = "not a view of a call", safe because a view of a name is a view by design
+    let rec viewOfCall (e: IRExpr) =
+        match e with
+        | IRIndex (a, _, _) | IRFieldAccess (a, _) | IRTupleProj (a, _, _) -> (match bare a with IRApp _ -> true | a -> viewOfCall a)
+        | _ -> false
+    // The values that may hand out existing storage, by form. A name and a view of
+    // one are not here: the lanes copy the one and share the other by design.
+    let mayHandOut (e: IRExpr) =
+        match bare e with
+        | IRApp _ as v -> isArr v
+        | IRIf _ | IRMatch _ as v -> isArr v
+        | IRIndex _ | IRFieldAccess _ | IRTupleProj _ as v -> (asksForCopy e || viewOfCall v) && isArr v
+        | IRLet _ as l ->
+            isArr l
+            && (match bare (snd (IRLift.peelLetChain l)) with
+                | IRVar _ | IRApp _ | IRIf _ | IRMatch _ | IRIndex _ | IRFieldAccess _ | IRTupleProj _ -> true
+                | _ -> false)
+        | _ -> false
+    let carrierCall (e: IRExpr) = match bare e with IRApp _ as v -> isCarrier v | _ -> false
+    let handsOut (e: IRExpr) = mayHandOut e || carrierCall e
+    let mayHandOutAssigned (target: IRExpr) (e: IRExpr) =
+        match target, bare e with
+        | IRVar (tid, _), IRVar (id, _) -> tid <> id && isArr (bare e)
+        | IRVar _, _ -> handsOut e
+        | _ -> false
+    // `x |> compute` of a stored array's name is the copy `let w = x` makes.
+    let computedName (v: IRExpr) =
+        match v with
+        | IRCompute x -> (match bare x with IRVar (id, _) as n when isArr n -> Some (id, n) | _ -> None)
+        | _ -> None
+    // A tuple or struct built here (through an `if`, a `match`, a block) with a
+    // call's result somewhere in it: that member is detached in its place.
+    // WALKER: spine -- the members of a carrier literal, through selects and blocks; default false = "no such member", safe because a name or a view in a literal shares by design and a carrier CALL is handsOut's
+    let rec memberHandsOut (e: IRExpr) =
+        match bare e with
+        | IRTuple es -> es |> List.exists (fun x -> handsOut x || memberHandsOut x)
+        | IRStructLit (_, fs) -> fs |> List.exists (fun (_, x) -> handsOut x || memberHandsOut x)
+        | IRIf (_, a, b) when isCarrier e -> [ a; b ] |> List.exists (fun x -> carrierCall x || memberHandsOut x)
+        | IRMatch (_, cases) when isCarrier e -> cases |> List.exists (fun c -> carrierCall c.Body || memberHandsOut c.Body)
+        | IRLet _ as l when isCarrier e -> let tail = snd (IRLift.peelLetChain l) in carrierCall tail || memberHandsOut tail
+        | _ -> false
+    let isSite (n: IRExpr) =
+        match n with
+        | IRLet (_, v, _) -> handsOut v || (computedName v).IsSome || memberHandsOut v
+        | IRAssign (IRVar _ as t, v) -> mayHandOutAssigned t v || memberHandsOut v
+        | IRAssign (_, v) -> handsOut v || memberHandsOut v
+        // the forms that pass a value on, and leaves
+        | IRIf _ | IRMatch _ | IRCompute _ | IRPure _ | IRForRange _ | IRLit _ | IRVar _ | IRParam _ | IRRange _ | IRExtent _ | IRRank _ -> false
+        // an operand read in place
+        | _ -> childrenOf n |> List.exists handsOut
+    let anySite (root: IRExpr) = existsIRExpr isSite root
+    let bindingSite (v: IRExpr) = handsOut v || (computedName v).IsSome || memberHandsOut v
+    let writesCells =
+        let cellWrite (n: IRExpr) = match n with IRAssign (IRVar _, _) -> false | IRAssign _ -> true | _ -> false
+        modules |> List.exists (fun m ->
+            m.Bindings |> List.exists (fun b -> existsIRExpr cellWrite b.Value)
+            || m.Functions |> List.exists (fun f -> existsIRExpr cellWrite f.Body))
+    let anywhere =
+        modules |> List.exists (fun m ->
+            m.Bindings |> List.exists (fun b -> bindingSite b.Value || anySite b.Value)
+            || m.Functions |> List.exists (fun f -> anySite f.Body))
+    if not (anywhere && (openEnded || writesCells)) then modules
+    else
+    let setup = writeRulesSetup ignore modules
+    let wj = setup.Judgment
+    let table = lazy (callableWriteTable wj setup.AllFuncs)
+    let writesOf (owner: IRCallable option) (e: IRExpr) = cellWritesOf wj (table.Force ()) owner (directCellWrites wj owner e)
+    // A parameter stands for what every visible call passes, transitively; of a
+    // callable used as a value, for anything.
+    let expandedOf = System.Collections.Generic.Dictionary<IRId, CellWrites>()
+    let expandOne (start: IRId) : CellWrites =
+        let seen = System.Collections.Generic.HashSet<IRId>()
+        let stack = System.Collections.Generic.Stack<IRId>([ start ])
+        let mutable untraced = false
+        while stack.Count > 0 do
+            let id = stack.Pop()
+            if seen.Add id then
+                match wj.Walk.ParamOwners.TryGetValue id with
+                | true, (c, i) ->
+                    if wj.Walk.ValueUsedIds.Contains c.Id then untraced <- true
+                    else
+                        match wj.Walk.DirectCalls.TryGetValue c.Id with
+                        | true, sites ->
+                            for (site, args) in sites do
+                                if i >= args.Length then untraced <- true
+                                elif wj.Walk.HoldsStorage (args[i]) then
+                                    match swStorageOfStrict wj.Walk 48 site (args[i]) with
+                                    | Some ids -> for x in ids do stack.Push x
+                                    | None -> untraced <- true
+                        | _ -> ()
+                | _ -> ()
+        { Cells = Set.ofSeq seen; Untraced = untraced }
+    let expand (w: CellWrites) : CellWrites =
+        w.Cells |> Set.fold (fun acc id ->
+            let one =
+                match expandedOf.TryGetValue id with
+                | true, e -> e
+                | _ ->
+                    let e = expandOne id
+                    expandedOf[id] <- e
+                    e
+            joinWrites acc one) { noWrites with Untraced = w.Untraced }
+    let carrierOr (id: IRId) = match wj.Walk.MemberCarrier.TryGetValue id with | true, c -> c | _ -> id
+    // A `let` of the callable itself (of a module-level block, without an owner):
+    // storage that cannot be traced is never one of those.
+    let localTo (owner: IRCallable option) (id: IRId) =
+        let id = carrierOr id
+        not (wj.Walk.ParamOwners.ContainsKey id)
+        && (match owner with
+            | Some c -> wjOwnedBy wj c id
+            | None -> not (wj.Walk.BindingById.ContainsKey id))
+    // May one of these writes reach the value?
+    let sharesWith (owner: IRCallable option) (held: CellWrites) (name: IRId option) (written: CellWrites) =
+        if written.Cells.IsEmpty && not written.Untraced then false
+        else
+            let outer (ids: Set<IRId>) = ids |> Set.exists (localTo owner >> not)
+            let h, w = expand held, expand written
+            let reached = match name with Some n -> h.Cells.Add n | None -> h.Cells
+            not (Set.isEmpty (Set.intersect reached w.Cells))
+            || (h.Untraced && (w.Untraced || outer w.Cells))
+            || (w.Untraced && outer h.Cells)
+    let boundInside (e: IRExpr) =
+        let own = System.Collections.Generic.HashSet<IRId>()
+        iterIRExpr (fun n -> match n with IRLet (id, _, _) -> own.Add id |> ignore | _ -> ()) e
+        own
+    // The storage a value may be, less what it binds itself; None: its own.
+    let heldBy (owner: IRCallable option) (e: IRExpr) : CellWrites option =
+        match swStorageOfStrict wj.Walk 48 owner (bare e) with
+        | None -> Some { noWrites with Untraced = true }
+        | Some ids ->
+            let own = boundInside e
+            let held = ids |> Set.filter (fun id -> not (own.Contains (carrierOr id)))
+            if held.IsEmpty then None else Some { noWrites with Cells = held }
+    // Is every storage the callable may return here one its caller lent it for
+    // writing? `part` picks one member of a returned tuple or struct literal.
+    let lent (part: (IRExpr -> IRExpr option) option) (e: IRExpr) =
+        let lentOnly (c: IRCallable) (e: IRExpr) =
+            match swStorageOf wj.Walk 48 (Some c) e with
+            | Some ids ->
+                let mut = wjMutPositions wj c
+                let mine = c.Params |> List.indexed |> List.filter (fst >> mut.Contains) |> List.map (fun (_, p) -> p.VarId) |> Set.ofList
+                let outside = ids |> Set.filter (fun id -> wj.Walk.ParamOwners.ContainsKey id || not (wjOwnedBy wj c id))
+                not outside.IsEmpty && Set.isSubset outside mine
+            | None -> false
+        match bare e with
+        | IRApp (f, _, _) ->
+            (match wj.Walk.Resolve f, part with
+             | Some c, None -> lentOnly c c.Body
+             | Some c, Some pick -> (match pick (snd (IRLift.peelLetChain c.Body)) with Some member' -> lentOnly c member' | None -> false)
+             | None, _ -> false)
+        | _ -> false
+    let copies = System.Collections.Generic.HashSet<IRId>()
+    // the names bound to a carrier a rebuilt copy reads (undoneArm)
+    let carrierNames = System.Collections.Generic.HashSet<IRId>()
+    // `let s = e; let c = s; finish c`
+    let copyOf (e: IRExpr) (finish: IRExpr -> IRExpr) =
+        let v = bare e
+        let ty = typeOf v
+        let copy = builder.FreshId()
+        copies.Add copy |> ignore
+        match v with
+        | IRVar _ -> IRLet (copy, v, finish (IRVar (copy, ty)))
+        | _ ->
+            let shared = builder.FreshId()
+            IRLet (shared, v, IRLet (copy, IRVar (shared, ty), finish (IRVar (copy, ty))))
+    // The carrier `v` (already a name) rebuilt over copies of its arrays. `pick`
+    // finds the member of the returned literal this one is, when the call shows it.
+    let rec rebuild (call: IRExpr) (pick: IRExpr -> IRExpr option) (ty: IRType) (v: IRExpr) : IRExpr =
+        match stripUnits ty with
+        | t when writeRulesIsArrayTy t -> if not (asksForCopy call) && lent (Some pick) call then v else copyOf v id
+        | IRTTuple ts ->
+            let at k (e: IRExpr) = pick e |> Option.bind (fun e -> match bare e with IRTuple es when k < es.Length -> Some (es[k]) | _ -> None)
+            IRTuple (ts |> List.mapi (fun k t -> rebuild call (at k) t (IRTupleProj (v, k, false))))
+        | IRTNamed n when carrierType ty ->
+            let at f (e: IRExpr) = pick e |> Option.bind (fun e -> match bare e with IRStructLit (_, fs) -> fs |> List.tryFind (fst >> (=) f) |> Option.map snd | _ -> None)
+            IRStructLit (n, structFields[n] |> List.map (fun (f, t) -> (f, rebuild call (at f) t (IRFieldAccess (v, f)))))
+        | _ -> v
+    let carrierCopy (e: IRExpr) (finish: IRExpr -> IRExpr) =
+        let shared, ty = builder.FreshId(), typeOf (bare e)
+        carrierNames.Add shared |> ignore
+        IRLet (shared, bare e, finish (rebuild e Some ty (IRVar (shared, ty))))
+    // May two arrays of the tuple or struct this call returns be one storage? Judged on the members of the literal the
+    // callee returns; of any other form, yes. (A `mut` parameter handed back twice is the caller's one array.)
+    let membersMayAlias (e: IRExpr) =
+        // WALKER: spine -- the members of a returned tuple or struct literal; default [] = a member with no array (a scalar)
+        let rec arrays (c: IRCallable) (e: IRExpr) : Set<IRId> option list =
+            match bare e with
+            | IRTuple es -> es |> List.collect (arrays c)
+            | IRStructLit (_, fs) -> fs |> List.collect (snd >> arrays c)
+            | v when isArr v || isCarrier v -> [ swStorageOfStrict wj.Walk 48 (Some c) v ]
+            | _ -> []
+        let rec leaves (t: IRType) =
+            match stripUnits t with
+            | t when writeRulesIsArrayTy t -> 1
+            | IRTTuple ts -> ts |> List.sumBy leaves
+            | IRTNamed n when carrierType t -> structFields[n] |> List.sumBy (snd >> leaves)
+            | _ -> 0
+        match bare e with
+        | IRApp (f, _, _) as v when leaves (typeOf v) >= 2 ->
+            (match wj.Walk.Resolve f with
+             | None -> true
+             | Some c ->
+                 match bare (snd (IRLift.peelLetChain c.Body)) with
+                 | IRTuple _ | IRStructLit _ as tail ->
+                     let ms = arrays c tail
+                     ms |> List.exists Option.isNone
+                     || (let ids = ms |> List.map Option.get in (ids |> List.sumBy Set.count) > (Set.unionMany ids).Count)
+                 | _ -> true)
+        | _ -> false
+    // Must this value be detached, given what may be written while it is read?
+    let detaches (owner: IRCallable option) (name: IRId option) (written: Lazy<CellWrites>) (e: IRExpr) =
+        (asksForCopy e || carrierCall e || not (lent None e))
+        && ((match heldBy owner e with
+             | None -> false
+             | Some held -> sharesWith owner held name (written.Force ()))
+            || (carrierCall e && membersMayAlias e
+                && (match name with
+                    | Some n -> let w = expand (written.Force ()) in w.Untraced || w.Cells.Contains n
+                    | None -> false)))
+    let everywhere =
+        lazy (
+            let code = setup.Sites |> List.map (fun (_, o, e) -> (o, e))
+            let payloads = setup.SidePayloads |> List.map (fun (_, e) -> (None, e))
+            code @ payloads |> List.fold (fun acc (o, e) -> joinWrites acc (writesOf o e)) noWrites)
+    // What may be written while a value kept past its statement is read: in a
+    // session, anything.
+    let anything = lazy { noWrites with Untraced = true }
+    let ever = if openEnded then lazy (joinWrites (everywhere.Force ()) (anything.Force ())) else everywhere
+    // THE ESCAPING BINDERS: a `let` or parameter whose storage may be read after
+    // its scope ends. Captured by a callable that is kept, stored through an
+    // assignment to anything but a local's whole name, or handed to a parameter
+    // that escapes. (A RETURNED value is the caller's to judge: its storage is in
+    // the return summary.)
+    let escaping =
+        lazy (
+            let out = System.Collections.Generic.HashSet<IRId>()
+            let storageOf owner (e: IRExpr) =
+                match swStorageOfStrict wj.Walk 48 owner e with
+                | Some ids -> Set.map carrierOr ids
+                | None -> collectVarRefsIR e
+            let facts =
+                setup.Sites |> List.map (fun (_, owner, root) ->
+                    let d = directCellWrites wj owner root
+                    let stored = ResizeArray<IRId>()
+                    visitTopDown (fun n ->
+                        (match n with
+                         | IRAssign (IRVar (id, _), _) when localTo owner id -> ()
+                         | IRAssign (_, v) when wj.Walk.HoldsStorage v -> stored.AddRange (storageOf owner v)
+                         | _ -> ())
+                        true) root
+                    (owner, d, stored))
+            let captured = System.Collections.Generic.HashSet<IRId>()
+            let rec capture (c: IRCallable) =
+                if captured.Add c.Id then
+                    for cap in c.Captures do
+                        out.Add cap.Id |> ignore
+                        match wj.Funcs.TryFind cap.Id with
+                        | Some g -> capture g
+                        | None -> ()
+            for (_, d, stored) in facts do
+                for id in stored do out.Add id |> ignore
+                for c in d.Kept do capture c
+            let mutable changed = true
+            while changed do
+                changed <- false
+                for (owner, d, _) in facts do
+                    for (c, args) in d.Calls do
+                        if args.Length = c.Params.Length then
+                            for (p, a) in List.zip c.Params args do
+                                if out.Contains p.VarId && wj.Walk.HoldsStorage a then
+                                    for id in storageOf owner a do
+                                        if out.Add id then changed <- true
+            out)
+    // The members of a carrier literal that hand out storage (memberHandsOut's
+    // walk), given what may be written while the carrier is read.
+    // WALKER: spine -- memberHandsOut's own walk; default = "as written", safe because only a value memberHandsOut admits reaches it
+    let rec detachMembers (owner: IRCallable option) (written: Lazy<CellWrites>) (e: IRExpr) : IRExpr =
+        let one (x: IRExpr) =
+            if handsOut x then
+                if not (detaches owner None written x) then x
+                elif carrierCall x then carrierCopy x id
+                else copyOf x id
+            elif memberHandsOut x then detachMembers owner written x
+            else x
+        match bare e with
+        | IRTuple es -> IRTuple (es |> List.map one)
+        | IRStructLit (n, fs) -> IRStructLit (n, fs |> List.map (fun (f, x) -> (f, one x)))
+        | IRIf (c, a, b) -> IRIf (c, one a, one b)
+        | IRMatch (s, cases) -> IRMatch (s, cases |> List.map (fun c -> { c with Body = one c.Body }))
+        | IRLet (id, v, b) -> IRLet (id, v, (match b with IRLet _ -> detachMembers owner written b | _ -> one b))
+        | _ -> e
+    // An operand that hands out storage, when a sibling operand or the node's own
+    // callee or kernel may write it.
+    let detachOperands (keptBy: IRExpr -> IRExpr -> bool) (owner: IRCallable option) (n: IRExpr) =
+        match n with
+        | ExprShape (kids, rebuildNode) ->
+            let detachOperand (i: int) (kid: IRExpr) =
+                if not (handsOut kid) then kid
+                else
+                    let others =
+                        lazy (
+                            let node = directCellWrites wj owner n
+                            let within = kids |> List.map (directCellWrites wj owner)
+                            let siblings =
+                                within |> List.indexed |> List.filter (fst >> (<>) i)
+                                |> List.fold (fun acc (_, d) -> joinWrites acc (cellWritesOf wj (table.Force ()) owner d)) noWrites
+                            // what the node itself runs: its calls that belong to no operand
+                            let own =
+                                node.Calls |> List.filter (fun (_, args) ->
+                                    not (within |> List.exists (fun d -> d.Calls |> List.exists (fun (_, a) -> obj.ReferenceEquals (a, args)))))
+                            joinWrites siblings (cellWritesOf wj (table.Force ()) owner { Own = noWrites; Calls = own; Named = node.Named; Kept = [] }))
+                    let others = if keptBy n kid then ever else others
+                    if not (detaches owner None others kid) then kid
+                    elif carrierCall kid then carrierCopy kid id
+                    else copyOf kid id
+            let kids' = kids |> List.mapi detachOperand
+            if List.forall2 (fun (a: IRExpr) b -> obj.ReferenceEquals (a, b)) kids kids' then n else rebuildNode kids'
+    // The parameter an operand of a call is handed to escapes the call.
+    let keptByCallee (n: IRExpr) (kid: IRExpr) =
+        match n with
+        | IRApp (f, args, _) ->
+            let callees = match wj.Walk.Resolve f with Some c -> [ c ] | None -> if writeRulesTypeIsArray f then [] else swFnValueCandidates wj.Walk None f None
+            callees |> List.exists (fun c ->
+                args.Length <> c.Params.Length
+                || List.zip c.Params args |> List.exists (fun (p, a) -> obj.ReferenceEquals (a, kid) && escaping.Force().Contains p.VarId))
+        | _ -> false
+    let rewrite (owner: IRCallable option) (root: IRExpr) =
+        if not (anySite root) then root
+        else
+        let wholeBody = lazy (writesOf owner root)
+        let sameName (a: IRExpr) (b: IRExpr) = match a, b with IRVar (x, _), IRVar (y, _) -> x = y | _ -> false
+        let assignCopy (target: IRExpr) (v: IRExpr) =
+            if isCarrier v then carrierCopy v (fun copy -> IRAssign (target, copy)) else copyOf v (fun copy -> IRAssign (target, copy))
+        // An arm this pass made a copy in, and the assignment it was before (its value under the arm's own lets).
+        // WALKER: spine -- an arm's let chain to its assignment; default None = "not one assignment", safe because the arms then stay as they are
+        let rec undoneArm (e: IRExpr) : (IRExpr * IRExpr) option =
+            match e with
+            | IRAssign (IRVar _ as t, v) -> Some (t, v)
+            | IRLet (c, (IRVar _ as source), IRAssign (IRVar _ as t, IRVar (c2, _))) when c = c2 && copies.Contains c -> Some (t, source)
+            | IRLet (s, v, IRLet (c, IRVar (s2, _), IRAssign (IRVar _ as t, IRVar (c2, _)))) when s = s2 && c = c2 && copies.Contains c -> Some (t, v)
+            | IRLet (s, v, IRAssign (IRVar _ as t, _)) when carrierNames.Contains s -> Some (t, v)
+            | IRLet (id, v, body) -> undoneArm body |> Option.map (fun (t, x) -> (t, IRLet (id, v, x)))
+            | _ -> None
+        // WALKER: spine -- the same chain; default false = "no copy was made here"
+        let rec detachedArm (e: IRExpr) =
+            match e with
+            | IRLet (c, _, body) -> copies.Contains c || carrierNames.Contains c || detachedArm body
+            | _ -> false
+        mapIRExpr (fun n ->
+            match n with
+            | IRLet (id, v, body) ->
+                (match computedName v with
+                 | Some (src, name) when not (setup.Deferred.Contains src) ->
+                     copies.Add id |> ignore
+                     IRLet (id, name, body)
+                 | _ ->
+                 let rest = if escaping.Force().Contains id then ever else lazy (writesOf owner body)
+                 if memberHandsOut v then
+                     let v' = detachMembers owner rest v
+                     IRLet (id, v', body)
+                 elif not (handsOut v && detaches owner (Some id) rest v) then n
+                 elif carrierCall v then carrierCopy v (fun copy -> IRLet (id, copy, body))
+                 else
+                     let shared = builder.FreshId()
+                     copies.Add id |> ignore
+                     IRLet (shared, bare v, IRLet (id, IRVar (shared, typeOf (bare v)), body)))
+            // TWO ARMS THAT ASSIGN ONE NAME are one assignment of the selected value: a copy made inside an arm would turn
+            // the arm into a block no lane renders as a statement.
+            | IRIf (c, a, b) when detachedArm a || detachedArm b ->
+                (match undoneArm a, undoneArm b with
+                 | Some (t1, x), Some (t2, y) when sameName t1 t2 -> assignCopy t1 (IRIf (c, x, y))
+                 | _ -> n)
+            | IRMatch (s, cases) when cases |> List.exists (fun c -> detachedArm c.Body) ->
+                let arms = cases |> List.map (fun c -> undoneArm c.Body)
+                (match arms with
+                 | Some (t, _) :: _ when arms |> List.forall (function Some (t2, _) -> sameName t t2 | None -> false) ->
+                     assignCopy t (IRMatch (s, List.zip cases arms |> List.map (fun (c, a) -> { c with Body = snd a.Value })))
+                 | _ -> n)
+            // a field or a cell takes the value for as long as its array lives
+            | IRAssign (target, v) when (match target with IRVar _ -> false | _ -> true) && (handsOut v || memberHandsOut v) ->
+                if memberHandsOut v then IRAssign (target, detachMembers owner ever v)
+                elif not (detaches owner None ever v) then n
+                elif carrierCall v then carrierCopy v (fun copy -> IRAssign (target, copy))
+                else copyOf v (fun copy -> IRAssign (target, copy))
+            | IRAssign (IRVar (id, _) as target, v) when memberHandsOut v ->
+                let written = if localTo owner id && not (escaping.Force().Contains id) then wholeBody else ever
+                IRAssign (target, detachMembers owner written v)
+            | IRAssign (IRVar (id, _) as target, v) when mayHandOutAssigned target v ->
+                let written = if localTo owner id && not (escaping.Force().Contains id) then wholeBody else ever
+                let sharing =
+                    match bare v with
+                    | IRVar (src, _) when setup.Deferred.Contains src -> false
+                    | _ -> detaches owner (Some id) written v
+                if not sharing then n
+                elif carrierCall v then carrierCopy v (fun copy -> IRAssign (target, copy))
+                else copyOf v (fun copy -> IRAssign (target, copy))
+            | IRAssign _ -> n
+            | _ when isSite n -> detachOperands keptByCallee owner n
+            | _ -> n) root
+    // Every later module-level statement, for each module binding in run order.
+    let later =
+        lazy (
+            let bindings = modules |> List.collect _.Bindings |> Array.ofList
+            let payloads = setup.SidePayloads |> List.groupBy (fun (b, _) -> b.Id) |> Map.ofList
+            let after = System.Collections.Generic.Dictionary<IRId, CellWrites>()
+            let mutable acc = noWrites
+            for i in bindings.Length - 1 .. -1 .. 0 do
+                after[bindings[i].Id] <- acc
+                acc <- joinWrites acc (writesOf None bindings[i].Value)
+                for (_, e) in Map.tryFind bindings[i].Id payloads |> Option.defaultValue [] do acc <- joinWrites acc (writesOf None e)
+            after)
+    modules |> List.map (fun m ->
+        copies.Clear()
+        // (the emission order follows ids, through this table: a minted binding stands at its origin's place)
+        let origins = System.Collections.Generic.Dictionary<IRId, IRId>()
+        let bindings =
+            m.Bindings |> List.collect (fun b ->
+                match computedName b.Value with
+                | Some (src, name) when not (setup.Deferred.Contains src) -> [ { b with Value = name; IsMutable = true } ]
+                | _ ->
+                let value = rewrite None b.Value
+                let written = if openEnded then anything elif escaping.Force().Contains b.Id then everywhere else lazy ((later.Force ())[b.Id])
+                let value = if memberHandsOut b.Value then detachMembers None written value else value
+                let sharing =
+                    handsOut b.Value && not (setup.Deferred.Contains b.Id)
+                    && detaches None (Some b.Id) written b.Value
+                if not sharing then [ (if obj.ReferenceEquals (value, b.Value) then b else { b with Value = value }) ]
+                else
+                    // (a destructuring's hidden tuple is named by its pattern)
+                    let word = b.Name |> String.map (fun c -> if System.Char.IsLetterOrDigit c then c else '_')
+                    let shared = { b with Id = builder.FreshId(); Name = $"__shared_{word}"; Value = bare value; IsMutable = false }
+                    origins[shared.Id] <- b.Id
+                    if carrierCall b.Value then [ shared; { b with Value = rebuild b.Value Some b.Type (IRVar (shared.Id, b.Type)) } ]
+                    else [ shared; { b with Value = IRVar (shared.Id, b.Type); IsMutable = true } ])
+        let functions =
+            m.Functions |> List.map (fun f ->
+                let body = rewrite (Some f) f.Body
+                if obj.ReferenceEquals (body, f.Body) then f else { f with Body = body })
+        { m with
+            Bindings = bindings; Functions = functions
+            DerivedFuncOrigins = origins |> Seq.fold (fun acc kv -> Map.add kv.Key kv.Value acc) m.DerivedFuncOrigins
+            MutableArrayLets = Seq.fold (fun s id -> Set.add id s) m.MutableArrayLets copies })
+
+let private refuseDeferredWritesAndUnorderedIfs (splices: SpliceTable) (modules: IRModule list) : unit =
+    // (BLADE_PHASE_TIMING: the pass's parts, printed at its end)
+    let swParts = System.Diagnostics.Stopwatch.StartNew()
+    let parts = ResizeArray<string * int64>()
+    let part (name: string) = parts.Add((name, swParts.ElapsedMilliseconds)); swParts.Restart()
+    let setup = writeRulesSetup part modules
+    let { Judgment = wj; Funcs = funcs; Lets = lets; Deferred = deferred; View = dv; Resolve = resolve
+          AllBindings = allBindings; AllFuncs = allFuncs; BindingById = bindingById; Origins = origins
+          FuncSpan = funcSpan; SidePayloads = sidePayloads; Sites = sites } = setup
+    let st = wj.Walk
     wjRunFixpoint wj sites
     wjRefuseDeferredWrites wj
     // the side tables' payloads are call sites too (a random fill's
@@ -9351,7 +10032,7 @@ let splitDeferredBodyReadsModule (builder: IRBuilder) (allModules: IRModule list
             DerivedFuncOrigins =
                 minted |> Seq.fold (fun acc (h, _, caller) -> Map.add h.Id caller acc) modul.DerivedFuncOrigins }
 
-let lowerTypedProgram (program: TypedProgram) (rawProgram: Program option) (builder: IRBuilder) : IRProgram =
+let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (rawProgram: Program option) (builder: IRBuilder) : IRProgram =
     // (BLADE_PHASE_TIMING: the lowering up to and through the write rules --
     // what an editor tier reporting them would pay; deep review R12, gap 5)
     let swLower = System.Diagnostics.Stopwatch.StartNew()
@@ -9504,6 +10185,9 @@ let lowerTypedProgram (program: TypedProgram) (rawProgram: Program option) (buil
     let irModules =
         let allFuncs = irModules |> List.collect _.Functions
         irModules |> List.map (forceEffectfulModuleLets allFuncs)
+    // what a callable returns is the caller's own storage (G364), before every
+    // judgment below reads which names share one
+    let irModules = detachReturnedStorage openEnded env.Builder irModules
     refuseWritingJoinLegs irModules
     refuseForeignKernelCaptures irModules
     let swRules = System.Diagnostics.Stopwatch.StartNew()
@@ -9897,6 +10581,14 @@ let private frontGuarded (f: unit -> 'r) (onTooDeep: Blade.Diagnostics.Diagnosti
     StackGuard.compileUnit f onTooDeep
 
 // Convenience functions for testing
+
+/// Lower a whole program: every write of it is in sight.
+let lowerTypedProgram (program: TypedProgram) (rawProgram: Program option) (builder: IRBuilder) : IRProgram =
+    lowerTypedProgramWith false program rawProgram builder
+
+/// Lower a REPL or notebook session's program so far: a later cell may write what an earlier one bound.
+let lowerSessionProgram (program: TypedProgram) (rawProgram: Program option) (builder: IRBuilder) : IRProgram =
+    lowerTypedProgramWith true program rawProgram builder
 
 /// Main pipeline: Parse -> TypeCheck -> Lower
 let lower (source: string) : Result<IRProgram, string> =

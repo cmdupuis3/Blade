@@ -1,0 +1,13 @@
+// TEST: a match value binding a row of a deferred map is a copy
+// `row` is its own storage (formalism 2.7, ledger G364; refused BL4005 while a match
+// value aliased the view its pattern binds): `m` keeps its cells.
+type Y = Idx<2>
+type X = Idx<3>
+let m = method_for(range<Y>, range<X>) <@> lambda(i, j) -> Float64(i) * 10.0 + Float64(j)
+let pair = (m(0), m(1))
+let row = match pair with
+    | (a, b) -> a
+row(1) = 9.0
+let s = reduce(m, (+), axes = 2)
+// EXPECT: row = [0.0, 9.0, 2.0]
+// EXPECT: s = 36.0

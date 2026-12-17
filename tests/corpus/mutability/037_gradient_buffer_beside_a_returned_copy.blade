@@ -1,0 +1,17 @@
+// TEST: A Gradient Buffer Beside A Returned Copy
+import ad as ad
+// `forcing` is a copy of `g` (formalism 2.7, ledger G364), so `g` may be the
+// gradient buffer while the differentiated function reads `forcing`: the twin of
+// ad/094, whose alias is made by a `mut` parameter and stays refused.
+type A = Array<Float64 like Idx<2>>
+function identity(a: A) -> A = a
+let mut g: A = [2.0, 0.0]
+let forcing = identity(g)
+function k(x: Float64) -> Float64 = x * forcing(0)
+function f(x: Float64, w: A) -> Float64 = k(x) * k(x) + 3.0 * w(0)
+let w0: A = [1.0, 1.0]
+let (value, dx) = ad.grad(f)(Float64(1.0), w0, g)
+// EXPECT: value = 7.0
+// EXPECT: dx = 8.0
+// EXPECT: g = [5.0, 0.0]
+// EXPECT: forcing = [2.0, 0.0]

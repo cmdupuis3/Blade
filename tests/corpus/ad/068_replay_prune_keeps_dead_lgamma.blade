@@ -12,8 +12,10 @@ import ad as ad
 // grammar: the pruned build printed a value). The program fails as written,
 // with and without the prune.
 // ============================================================================
+// (a function hands back a copy since 2026-12-16 unless the array was lent as `mut`, formalism 2.7,
+// G364: the alias here is made by a `mut` parameter)
 type A = Array<Float64 like Idx<1>>
-function identity(a: A) -> A = a
+function identity(a: mut A) -> A = a
 let mut backing: A = [2.0]
 let forcing = identity(backing)
 function k(x: Float64) -> Float64 = {

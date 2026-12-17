@@ -1,0 +1,25 @@
+// TEST: Writes Inside A Filter Or A Pipeline Count
+// A returned array is copied when later code writes the original, wherever the
+// write sits: a filter's predicate, a function that builds the mask, a stage of
+// a loop object bound to a name (formalism 2.7, ledger G364).
+type I = Idx<3>
+type A = Array<Float64 like I>
+let mut a1: A = [1.0, 2.0, 3.0]
+let mut a2: A = [1.0, 2.0, 3.0]
+let mut a3: A = [1.0, 2.0, 3.0]
+let brr: A = [4.0, 5.0, 6.0]
+function g1() = a1
+function g2() = a2
+function g3() = a3
+let w1 = g1()
+let c1 = compound(brr, mask(brr, lambda(v) -> { a1(0) = 100.0; v > 4.5 }))
+function builds() = mask(brr, lambda(v) -> { a2(0) = 100.0; v > 4.5 })
+let w2 = g2()
+let c2 = compound(brr, builds())
+let stages = object_for(lambda(v: Float64) -> v) >>@ object_for(lambda(v: Float64) -> { a3(0) = 100.0; v })
+function piped() -> Float64 = { let w = g3(); let z = stages <@> brr |> compute; w(0) + z(0) }
+let r = (w1(0), w2(0), piped())
+// EXPECT: r = (1.0, 1.0, 5.0)
+// EXPECT: c1 = [5.0, 6.0]
+// EXPECT: c2 = [5.0, 6.0]
+// EXPECT: a1 = [100.0, 2.0, 3.0]

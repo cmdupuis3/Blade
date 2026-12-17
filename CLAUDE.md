@@ -170,7 +170,7 @@ environment (cl.exe + nvcc) with ucrt64 layered on top.
   block fails if an environment knob is not registered.
 - `blade test` clears every emission-affecting knob for its duration and pins a few
   (`suiteClearedKnobs` / `suitePinnedKnobs` in `src/CliSelfTests.fs`: `BLADE_BLAS=off`,
-  `BLADE_BLAS_PREFER=native`, `BLADE_POOL_RETAIN=default`, the test print form), prints one line
+  `BLADE_BLAS_PREFER=native`, `BLADE_OMP_MIN_LENGTH=0`, `BLADE_POOL_RETAIN=default`, the test print form), prints one line
   naming any it found set, and restores them after; blocks that exercise a knob set it themselves.
 - Pin hygiene is enforced: a value test with no `// EXPECT:` or `// WARN:` pin FAILS unless it
   carries `// NOPINS: <reason>`; an `// ERROR:` whose code or span does not parse fails; an
@@ -237,6 +237,7 @@ The ones you meet daily:
 |---|---|
 | `OPENBLAS_DIR` / `BLADE_BLAS` | BLAS/LAPACK install root; its presence enables the BLAS route unless `BLADE_BLAS=0`. `blade test` pins the route off |
 | `BLADE_OMP_THREADS` | `1`/`0`/`off` suppresses OpenMP pragma emission; the runtime thread count is plain `OMP_NUM_THREADS` |
+| `BLADE_OMP_MIN_LENGTH` / `--omp-min-length n` | the shortest loop a `where omp` licence opens a thread team for, in cells of simple arithmetic (default 500000; a division counts as 1 cell more, an `exp` or `sin` as 32 more; `0` threads every licensed loop). `blade test` pins it at 0 |
 | `BLADE_FP_REPRO` | `1`: every fold keeps the ascending serial association the interpreter evaluates. Unset: licensed folds take their fastest form |
 | `BLADE_FP_CONTRACT` | g++ `-ffp-contract=` (default `fast`); `off` with `BLADE_FP_REPRO=1` is the byte-reproducible build the differentials pin |
 | `BLADE_MARCH` | g++ `-march=` (default `native`) |
@@ -327,9 +328,12 @@ type EarthArray = Array<Float64 like LatIdx, LonIdx>
   Snapshot first (`let c = g |> compute`) or re-apply the loop object after the write
   (`let f = object_for(k)`, `f <@> x` at each use).
   Over a STORED array `a |> compute` is the array's copy too: `let b = a |> compute` is the
-  binding `let b = a`, so a write through either name never reaches the other. But an
-  `if` / `match` / block value or a call result under `|> compute` is NOT a copy (it can be
-  the selected array itself, gap G364): bind the selection, then `let w = s |> compute`. An
+  binding `let b = a`, so a write through either name never reaches the other. What a function
+  or lambda RETURNS is the caller's own storage too, and so is an `if` / `match` / block value
+  once it is bound or assigned, and a whole assignment `w = a` (formalism §2.7): a write never
+  crosses, and the copy is made only where a write that runs while the value is read could tell. Two things share by design: a
+  `mut` parameter handed back (`let w = bump(arr)` is `arr`), and a partial index `G(0)` bound
+  directly (a view); `|> compute` on either is a copy. An
   `if` VALUE selecting between computed arrays inside a function / lambda / loop body is
   BL6002. In top-level code a CONDITIONAL position — an `if` arm, a `match` case, the right
   operand of `&&` / `||`, a scalar guard's body or choice's right operand, a let-rec step after

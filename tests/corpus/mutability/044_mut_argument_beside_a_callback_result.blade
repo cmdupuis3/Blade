@@ -1,0 +1,16 @@
+// TEST: A Mut Argument Beside A Callbacks Result
+// `alias` is a copy of `g` however `via` came by it (formalism 2.7, ledger G364;
+// refused BL4005 while a callback's result could not be traced).
+type A = Array<Float64 like Idx<2>>
+let mut g: A = [2.0, 3.0]
+function bump(y: mut A, z: A) -> Float64 = {
+    y(0) = 9.0
+    z(0)
+}
+function get(t: Float64) -> A = g
+function via(cb: Float64 -> A) -> A = cb(1.0)
+let alias = via(get)
+let r = bump(g, alias)
+// EXPECT: r = 2.0
+// EXPECT: g = [9.0, 3.0]
+// EXPECT: alias = [2.0, 3.0]

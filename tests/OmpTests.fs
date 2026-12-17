@@ -388,7 +388,7 @@ let private ompReduceCases : (string * string * string list * string list) list 
        g41Pre2 + g41FoldW "{ let t = G((0 : K)); t((0 : K)) = t((0 : K)) + 1.0; a + b }",
        [g41WriteCensus], g41NoTeam)
       ("map_licence_fold_kernel_writes_returned_alias_stays_serial",
-       g41Pre1 + "function getG() -> Array<Float64 like K> = G\n" + g41FoldW "{ let t = getG(); t((0 : K)) = t((0 : K)) + 1.0; a + b }",
+       g41Pre1 + "function getG(g: mut Array<Float64 like K>) -> Array<Float64 like K> = g\n" + g41FoldW "{ let t = getG(G); t((0 : K)) = t((0 : K)) + 1.0; a + b }",
        [g41WriteCensus], g41NoTeam)
       // ...and storage the kernel makes itself is LOCAL: these are not judged as
       // writes (no write census). Since decision 6 (lead ruling L3) a team also
@@ -964,6 +964,42 @@ let private ompThreadsKnobCases : (string * string * string list * string list) 
          // ivdep is a VECTORIZATION assertion, not a thread construct: it stays
          "BLADE_IVDEP" ],
        [ "BLADE_OMP_PARALLEL_FOR"; "#pragma omp parallel"; "omp_get_" ]) ]
+
+/// The length cutoff (BLADE_OMP_MIN_LENGTH, ledger G430): (name, cutoff, source, must contain, must not contain).
+let private ompMinLengthCases : (string * string * string * string list * string list) list =
+    let vec n = $"type I = Idx<{n}>\nlet x: Array<Float64 like I> = Float64(range<I>)\n"
+    let map body = $"let y = method_for(x) <@> lambda(v) where omp(v: 1) -> {body} |> compute\n"
+    let team = "BLADE_OMP_PARALLEL"
+    [ ("min_length_long_loop_is_threaded", "1000", vec 1003 + map "v * 0.5", [ team ], [ "[omp] requested" ])
+      ("min_length_short_loop_is_serial", "2000", vec 1003 + map "v * 0.5", [ "the loop is 1,128 plain cells long, under the 2,000" ], [ team ])
+      // the same 1,003 cells: an exp weighs 32 cells, a division 1
+      ("min_length_weighs_exp", "2000", vec 1003 + map "exp(v)", [ team ], [ "[omp] requested" ])
+      ("min_length_weighs_division", "2000", vec 1003 + map "1.0 / v", [ team ], [ "[omp] requested" ])
+      // a short outer loop over long inner folds is long
+      ("min_length_counts_inner_folds", "100000",
+       "type I = Idx<7>\ntype J = Idx<30011>\nlet a = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i + j) |> compute\n"
+       + "let s = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> reduce(a(i), (+)) |> compute\n",
+       [ team ], [ "[omp] requested" ])
+      // a licence on the inner level opens a team per outer pass: each pass is judged
+      ("min_length_judges_each_inner_region", "5000",
+       "type I = Idx<97>\ntype J = Idx<101>\nlet a: Array<Float64 like I> = Float64(range<I>)\nlet b: Array<Float64 like J> = Float64(range<J>)\n"
+       + "let g = method_for(a, b) <@> lambda(u, v) where omp(v: 1) -> u * v |> compute\n",
+       [ "a team would open on every pass of the loops outside this level" ], [ team ])
+      // a length only the run knows is tested there; both forms are emitted
+      ("min_length_run_time_map", "5000", "function half(a: T^1) -> T^1 = method_for(a) <@> lambda(v) where omp(v: 1) -> v * 0.5 |> compute\n" + vec 7 + "let y = half(x)\n",
+       [ "if ((size_t)(a.extents[0]) >= 4445UL) {"; team; "[omp] requested but emitted serial: chosen at run time" ], [])
+      ("min_length_run_time_fold", "5000",
+       vec 4001 + "let m = compound(x, mask(x, lambda(v) -> v > 3.0))\nlet s = reduce(m, lambda(u, v) where omp, comm(u, v) -> u + v, 0.0)\n",
+       [ ">= 4445UL) {"; "BLADE_OMP_PARALLEL_FOR_SIMD_REDUCTION(+:s)"; "BLADE_OMP_SIMD_REDUCTION(+:s)" ], [])
+      // one team for a whole recursion: its length is steps times cells
+      ("min_length_recursion_counts_every_step", "100000",
+       "type I = Idx<211>\ntype S = Idx<997>\nfunction step(u: Array<Float64 like I>) -> Array<Float64 like I> = method_for(u) <@> lambda(v) where omp(v: 1) -> v * 0.999 + 1.0 |> compute\n"
+       + "let rec w: Array<Float64 like S, I> =\n    match w with\n    | zero -> zero\n    | zero :: s -> zero :: (method_for(range<I>) <@> lambda(i) -> Float64(i))\n    | prefix :: n -> prefix :: step(prefix(n - 1))\nlet t = reduce(w, (+), axes = 2)\n",
+       [ "rec-step-parallel v1: one persistent team" ], [])
+      ("min_length_short_recursion_is_serial", "500000",
+       "type I = Idx<211>\ntype S = Idx<997>\nfunction step(u: Array<Float64 like I>) -> Array<Float64 like I> = method_for(u) <@> lambda(v) where omp(v: 1) -> v * 0.999 + 1.0 |> compute\n"
+       + "let rec w: Array<Float64 like S, I> =\n    match w with\n    | zero -> zero\n    | zero :: s -> zero :: (method_for(range<I>) <@> lambda(i) -> Float64(i))\n    | prefix :: n -> prefix :: step(prefix(n - 1))\nlet t = reduce(w, (+), axes = 2)\n",
+       [ "plain cells long, under the 500,000" ], [ "rec-step-parallel v1: one persistent team" ]) ]
 
 /// The strongest statement the knob makes: with it on, a LICENSED program emits
 /// the SAME C++ as the identical program with the clause deleted. "Serial
@@ -1795,6 +1831,42 @@ let runOmpPragmaTests () : Blade.Tests.TestHarness.BlockResult =
             else
                 passed <- passed + 1
                 resultLine Pass ctlName "threaded with the knob off"
+    // ---- BLADE_OMP_MIN_LENGTH (G430): a loop under the cutoff is emitted as a
+    // build without threads emits it, at every site of the table above (each
+    // program's loops are a few cells long), and says why it is serial. ----
+    // Rows grouped at run time have no length to judge before the loop starts:
+    // they keep the threads the licence asks for.
+    for (name, src, _, _) in ompThreadsKnobCases |> List.filter (fun (n, _, _, _) -> n <> "knob_ragged_peel_row_loop_suppressed") do
+        let caseName = name.Replace("knob_", "short_loop_")
+        let under (k: string) (v: string) =
+            use _knob = pinEnv k v
+            cppOf caseName src
+        match under "BLADE_OMP_MIN_LENGTH" "500000", under "BLADE_OMP_THREADS" "1" with
+        | Error e, _ | _, Error e -> fail caseName e
+        | Ok shortCpp, Ok serialCpp ->
+            let dropMarkers (s: string) =
+                s.Split('\n') |> Array.filter (fun l -> not (l.Contains "[omp]")) |> String.concat "\n"
+            if dropMarkers shortCpp <> dropMarkers serialCpp then
+                fail caseName "a loop under the cutoff is not emitted as the threads-off build emits it"
+            elif not (shortCpp.Contains "under the 500,000 that pay for a thread team") then
+                fail caseName "the serial loop does not say that it is under the cutoff"
+            else
+                passed <- passed + 1
+                resultLine Pass caseName "the threads-off emission, with its reason"
+    // ---- the cutoff by length, weight and place ----
+    for (name, cutoff, src, mustContain, mustNotContain) in ompMinLengthCases do
+        let emitted =
+            use _knob = pinEnv "BLADE_OMP_MIN_LENGTH" cutoff
+            cppOf name src
+        match emitted with
+        | Error e -> fail name e
+        | Ok cpp ->
+            let missing = mustContain |> List.filter (fun (s: string) -> not (cpp.Contains s))
+            let present = mustNotContain |> List.filter (fun (s: string) -> cpp.Contains s)
+            if missing.IsEmpty && present.IsEmpty then
+                passed <- passed + 1
+                resultLine Pass name "threads as the cutoff says"
+            else fail name $"""lacks: {String.concat " | " missing}; still contains: {String.concat " | " present}"""
     // ---- knob-on emission == the SAME PROGRAM WITHOUT THE CLAUSE ----
     for (name, licensedSrc, unlicensedSrc) in ompThreadsEquivalenceCases do
         // The same testName for both, so the generated banner/timing lines

@@ -110,7 +110,7 @@ let internal suiteClearedKnobs =
 /// BLADE_PRINT_FORM is pinned `test` (P3-26): every corpus pin, doc fence and
 /// harness reads the test print form, and a program a block spawns through
 /// `blade run` (which defaults to the DISPLAY form) inherits the pin.
-let internal suitePinnedKnobs = [ "BLADE_BLAS", "off"; "BLADE_BLAS_PREFER", "native"; "BLADE_POOL_RETAIN", "default"; "BLADE_PRINT_FORM", "test" ]
+let internal suitePinnedKnobs = [ "BLADE_BLAS", "off"; "BLADE_OMP_MIN_LENGTH", "0"; "BLADE_BLAS_PREFER", "native"; "BLADE_POOL_RETAIN", "default"; "BLADE_PRINT_FORM", "test" ]
 
 /// A program the LLVM lane REFUSES (it has no complex values), so `blade plan`
 /// under BLADE_LLVM=1 falls back to the C++ lane -- the cli case that pins the
@@ -1085,20 +1085,13 @@ let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: (string | 
               OutHas "so the kernel would be evaluated per read; the map's cells are computed once instead"
               OutHas "declined -- ordered orbit scatter not taken: the compact array is a deferred computation (no pool to walk)"
               OutLacks "applied [fold form: ordered orbit scatter" ] }
-      // THE PRIVATE MEMO'S STORAGE GATE over the two programs the older aliasing
-      // defect makes lane-dependent (ledger G364: an array a callable returns can
-      // BE existing storage, and `|> compute` of a call result does not copy it).
-      // `whole` returns `arr` itself, and `pass` its parameter, so a write through
-      // the result lands in the storage a deferred map reads; the planner declines
-      // every memo of such a program (lead ruling L26; the plan's record is pinned
-      // in tests/PrivateMemoTests.fs), and these cases pin that the memo changes
-      // no value: memo on = memo off, in the C++ lane and in the LLVM lane. They
-      // live here rather than in tests/corpus/private-memo because the borrow
-      // oracle's other reading (the map stored at its binding) shows the G364
-      // aliasing there (b = 10 against 1000), a defect of its own and not of the
-      // memo; the corpus keeps gate witnesses whose write reaches no alias.
+      // A RETURNED ARRAY IS THE CALLER'S OWN (ledger G364): `whole` returns `arr`
+      // and `pass` its parameter, and a write to one of the two names never reaches
+      // the other, so the deferred map `g` reads the same cells before and after.
+      // The memo changes no value: on = off, in the C++ lane and in the LLVM lane.
+      // (Until 2026-12-16 the two shared storage and b was 1000 in every lane.)
       { cliCase with
-          Name = "cli: `run` (C++ lane, memo on) a write through a returned module array (G364): the storage gate holds the memo off"
+          Name = "cli: `run` (C++ lane, memo on) a write through a returned module array (G364)"
           Files =
             [ ("gate_whole.blade",
               "type I = Idx<4>\n"
@@ -1123,52 +1116,78 @@ let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: (string | 
               + "let b = rd(0)\n") ]
           Args = [ "run"; "gate_whole.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", null) ]
-          Expect = [ ExitIs 0; OutHas "a = 10"; OutHas "b = 1000"; OutHas "c = 100" ] }
+          Expect = [ ExitIs 0; OutHas "a = 10"; OutHas "b = 10"; OutLacks "b = 1000"; OutHas "c = 1"; OutLacks "c = 100" ] }
+      // The length cutoff (G430): both arms of a run-time length test, and an integer-valued program
+      // whose answer does not depend on the arm.
+      { cliCase with
+          Name = "cli: `run --omp-min-length 100`: loops of a run-time length on their threaded arm"
+          Files =
+            [ ("minlen.blade",
+              "function half(a: T^1) -> T^1 = method_for(a) <@> lambda(v) where omp(v: 1) -> v * 0.5 |> compute\n"
+              + "type I = Idx<1201>\nlet x: Array<Float64 like I> = Float64(range<I>)\n"
+              + "let m = compound(x, mask(x, lambda(v) -> v > 200.0))\n"
+              + "let h = method_for(m) <@> lambda(v) where omp(v: 1) -> v * 0.5 |> compute\nlet k = half(x)\nlet ks = reduce(k, (+))\n"
+              + "let s = reduce(h, lambda(u, v) where omp, comm(u, v) -> u + v, 10.0)\n"
+              + "let top = reduce(h, lambda(u, v) where omp, comm(u, v) -> if u > v then u else v, 0.0)\n"
+              + "let d = reduce(method_for(x) <@> lambda(v) -> v + v, lambda(u, v) where omp, comm(u, v) -> u + v, 1.0)\n") ]
+          Args = [ "run"; "minlen.blade"; "--print-form"; "test"; "--omp-min-length"; "100" ]
+          Env = [ ("BLADE_LLVM", null); ("OMP_NUM_THREADS", "4") ]
+          Expect = [ ExitIs 0; OutHas "s = 350260.0"; OutHas "top = 600.0"; OutHas "ks = 360300.0"; OutHas "d = 1441201.0" ] }
+      { cliCase with
+          Name = "cli: `run --omp-min-length 1000000`: the same loops on their serial arm, the same values"
+          Args = [ "run"; "--omp-min-length"; "1000000"; "minlen.blade"; "--print-form"; "test" ]
+          Env = [ ("BLADE_LLVM", null); ("OMP_NUM_THREADS", "4") ]
+          Expect = [ ExitIs 0; OutHas "s = 350260.0"; OutHas "top = 600.0"; OutHas "ks = 360300.0"; OutHas "d = 1441201.0" ] }
+      { cliCase with
+          Name = "cli: `plan` names the cutoff as the reason a licensed loop is serial"
+          Args = [ "plan"; "minlen.blade"; "--omp-min-length"; "1000000" ]
+          Env = [ ("BLADE_LLVM", null) ]
+          Expect = [ ExitIs 0; OutHas "under the 1,000,000 that pay for a thread team (BLADE_OMP_MIN_LENGTH / --omp-min-length)" ] }
+      { cliCase with
+          Name = "cli: `--omp-min-length` takes a whole number of cells"
+          Args = [ "run"; "minlen.blade"; "--omp-min-length"; "-5" ]
+          Expect = [ ExitIs 1; ErrHas "--omp-min-length requires a whole number of cells, 0 or more (default 500000" ] }
       { cliCase with
           Name = "cli: `run` (C++ lane, memo off) a write through a returned module array (G364): the same values"
           Args = [ "run"; "gate_whole.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", "0") ]
-          Expect = [ ExitIs 0; OutHas "a = 10"; OutHas "b = 1000"; OutHas "c = 100" ] }
+          Expect = [ ExitIs 0; OutHas "a = 10"; OutHas "b = 10"; OutLacks "b = 1000"; OutHas "c = 1"; OutLacks "c = 100" ] }
       { cliCase with
-          Name = "cli: `run` (LLVM lane, memo on) a write through a returned module array (G364): the storage gate holds the memo off"
+          Name = "cli: `run` (LLVM lane, memo on) a write through a returned module array (G364)"
           Args = [ "run"; "gate_whole.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", null) ]
-          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 10"; OutHas "b = 1000"; OutHas "c = 100" ] }
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 10"; OutHas "b = 10"; OutLacks "b = 1000"; OutHas "c = 1"; OutLacks "c = 100" ] }
       { cliCase with
           Name = "cli: `run` (LLVM lane, memo off) a write through a returned module array (G364): the same values"
           Args = [ "run"; "gate_whole.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", "0") ]
-          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 10"; OutHas "b = 1000"; OutHas "c = 100" ] }
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 10"; OutHas "b = 10"; OutLacks "b = 1000"; OutHas "c = 1"; OutLacks "c = 100" ] }
       { cliCase with
-          Name = "cli: `run` (C++ lane, memo on) a map over a passed-through alias, then a write (G364): the storage gate holds the memo off"
+          Name = "cli: `run` (C++ lane, memo on) a map over a passed-through alias, then a write (G364)"
           Args = [ "run"; "gate_pass.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", null) ]
-          Expect = [ ExitIs 0; OutHas "a = 10"; OutHas "b = 1000" ] }
+          Expect = [ ExitIs 0; OutHas "a = 10"; OutHas "b = 10"; OutLacks "b = 1000" ] }
       { cliCase with
           Name = "cli: `run` (C++ lane, memo off) a map over a passed-through alias, then a write (G364): the same values"
           Args = [ "run"; "gate_pass.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", "0") ]
-          Expect = [ ExitIs 0; OutHas "a = 10"; OutHas "b = 1000" ] }
+          Expect = [ ExitIs 0; OutHas "a = 10"; OutHas "b = 10"; OutLacks "b = 1000" ] }
       { cliCase with
-          Name = "cli: `run` (LLVM lane, memo on) a map over a passed-through alias, then a write (G364): the storage gate holds the memo off"
+          Name = "cli: `run` (LLVM lane, memo on) a map over a passed-through alias, then a write (G364)"
           Args = [ "run"; "gate_pass.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", null) ]
-          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 10"; OutHas "b = 1000" ] }
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 10"; OutHas "b = 10"; OutLacks "b = 1000" ] }
       { cliCase with
           Name = "cli: `run` (LLVM lane, memo off) a map over a passed-through alias, then a write (G364): the same values"
           Args = [ "run"; "gate_pass.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", "0") ]
-          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 10"; OutHas "b = 1000" ] }
-      // REVIEW F1, the gate's second half: `(if ..) |> compute` and a block under
-      // compute hand out `x` ITSELF at run time (G364: compute of anything but a
-      // bare name does not copy), so `w(0) = 7` writes what the deferred map `g`
-      // reads while `rd` still uses it. The borrow judgment took the compute as
-      // detached without proof; it now publishes the site and the storage gate
-      // declines the memo (the plan's record is pinned in tests/PrivateMemoTests.fs).
-      // These pin memo on = memo off in both compiled lanes (the interpreter
-      // agrees: b = 121 and 81.0); not corpus files, for the reason above.
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 10"; OutHas "b = 10"; OutLacks "b = 1000" ] }
+      // REVIEW F1 (ledger G364): `(if ..) |> compute` and a block under compute are
+      // copies of `x`, so `w(0) = 7` reaches nothing the deferred map `g` reads, with
+      // the memo on and off, in both compiled lanes. (They handed out `x` itself
+      // until 2026-12-16: b was 121 and 81.0.)
       { cliCase with
-          Name = "cli: `run` (C++ lane, memo on) an if-selected compute aliasing a may-fail map's input (review F1): the storage gate holds the memo off"
+          Name = "cli: `run` (C++ lane, memo on) an if-selected compute aliasing a may-fail map's input (review F1): the write stays in the copy"
           Files =
             [ ("f1_if_mayfail.blade",
               "type I = Idx<3>\n"
@@ -1224,82 +1243,82 @@ let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: (string | 
               + "let x0 = x(0) + x2(0, 0)\n") ]
           Args = [ "run"; "f1_if_mayfail.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", null) ]
-          Expect = [ ExitIs 0; OutHas "a = 841"; OutHas "b = 121"; OutHas "x0 = 7" ] }
+          Expect = [ ExitIs 0; OutHas "a = 841"; OutHas "b = 841"; OutHas "x0 = 1" ] }
       { cliCase with
           Name = "cli: `run` (C++ lane, memo off) an if-selected compute aliasing a may-fail map's input (review F1): the same values"
           Args = [ "run"; "f1_if_mayfail.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", "0") ]
-          Expect = [ ExitIs 0; OutHas "a = 841"; OutHas "b = 121"; OutHas "x0 = 7" ] }
+          Expect = [ ExitIs 0; OutHas "a = 841"; OutHas "b = 841"; OutHas "x0 = 1" ] }
       { cliCase with
-          Name = "cli: `run` (LLVM lane, memo on) an if-selected compute aliasing a may-fail map's input (review F1): the storage gate holds the memo off"
+          Name = "cli: `run` (LLVM lane, memo on) an if-selected compute aliasing a may-fail map's input (review F1): the write stays in the copy"
           Args = [ "run"; "f1_if_mayfail.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", null) ]
-          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 841"; OutHas "b = 121"; OutHas "x0 = 7" ] }
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 841"; OutHas "b = 841"; OutHas "x0 = 1" ] }
       { cliCase with
           Name = "cli: `run` (LLVM lane, memo off) an if-selected compute aliasing a may-fail map's input (review F1): the same values"
           Args = [ "run"; "f1_if_mayfail.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", "0") ]
-          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 841"; OutHas "b = 121"; OutHas "x0 = 7" ] }
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 841"; OutHas "b = 841"; OutHas "x0 = 1" ] }
       { cliCase with
-          Name = "cli: `run` (C++ lane, memo on) a block compute aliasing a may-fail map's input (review F1): the storage gate holds the memo off"
+          Name = "cli: `run` (C++ lane, memo on) a block compute aliasing a may-fail map's input (review F1): the write stays in the copy"
           Args = [ "run"; "f1_block_mayfail.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", null) ]
-          Expect = [ ExitIs 0; OutHas "a = 841"; OutHas "b = 121"; OutHas "x0 = 7" ] }
+          Expect = [ ExitIs 0; OutHas "a = 841"; OutHas "b = 841"; OutHas "x0 = 1" ] }
       { cliCase with
           Name = "cli: `run` (C++ lane, memo off) a block compute aliasing a may-fail map's input (review F1): the same values"
           Args = [ "run"; "f1_block_mayfail.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", "0") ]
-          Expect = [ ExitIs 0; OutHas "a = 841"; OutHas "b = 121"; OutHas "x0 = 7" ] }
+          Expect = [ ExitIs 0; OutHas "a = 841"; OutHas "b = 841"; OutHas "x0 = 1" ] }
       { cliCase with
-          Name = "cli: `run` (LLVM lane, memo on) a block compute aliasing a may-fail map's input (review F1): the storage gate holds the memo off"
+          Name = "cli: `run` (LLVM lane, memo on) a block compute aliasing a may-fail map's input (review F1): the write stays in the copy"
           Args = [ "run"; "f1_block_mayfail.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", null) ]
-          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 841"; OutHas "b = 121"; OutHas "x0 = 7" ] }
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 841"; OutHas "b = 841"; OutHas "x0 = 1" ] }
       { cliCase with
           Name = "cli: `run` (LLVM lane, memo off) a block compute aliasing a may-fail map's input (review F1): the same values"
           Args = [ "run"; "f1_block_mayfail.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", "0") ]
-          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 841"; OutHas "b = 121"; OutHas "x0 = 7" ] }
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 841"; OutHas "b = 841"; OutHas "x0 = 1" ] }
       { cliCase with
-          Name = "cli: `run` (C++ lane, memo on) an if-selected compute aliasing a total map's input (review F1): the storage gate holds the memo off"
+          Name = "cli: `run` (C++ lane, memo on) an if-selected compute aliasing a total map's input (review F1): the write stays in the copy"
           Args = [ "run"; "f1_if_total.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", null) ]
-          Expect = [ ExitIs 0; OutHas "a = 21.0"; OutHas "b = 81.0"; OutHas "x0 = 8.0" ] }
+          Expect = [ ExitIs 0; OutHas "a = 21.0"; OutHas "b = 21.0"; OutHas "x0 = 2.0" ] }
       { cliCase with
           Name = "cli: `run` (C++ lane, memo off) an if-selected compute aliasing a total map's input (review F1): the same values"
           Args = [ "run"; "f1_if_total.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", "0") ]
-          Expect = [ ExitIs 0; OutHas "a = 21.0"; OutHas "b = 81.0"; OutHas "x0 = 8.0" ] }
+          Expect = [ ExitIs 0; OutHas "a = 21.0"; OutHas "b = 21.0"; OutHas "x0 = 2.0" ] }
       { cliCase with
-          Name = "cli: `run` (LLVM lane, memo on) an if-selected compute aliasing a total map's input (review F1): the storage gate holds the memo off"
+          Name = "cli: `run` (LLVM lane, memo on) an if-selected compute aliasing a total map's input (review F1): the write stays in the copy"
           Args = [ "run"; "f1_if_total.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", null) ]
-          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 21.0"; OutHas "b = 81.0"; OutHas "x0 = 8.0" ] }
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 21.0"; OutHas "b = 21.0"; OutHas "x0 = 2.0" ] }
       { cliCase with
           Name = "cli: `run` (LLVM lane, memo off) an if-selected compute aliasing a total map's input (review F1): the same values"
           Args = [ "run"; "f1_if_total.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", "0") ]
-          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 21.0"; OutHas "b = 81.0"; OutHas "x0 = 8.0" ] }
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 21.0"; OutHas "b = 21.0"; OutHas "x0 = 2.0" ] }
       { cliCase with
-          Name = "cli: `run` (C++ lane, memo on) a block compute aliasing a total map's input (review F1): the storage gate holds the memo off"
+          Name = "cli: `run` (C++ lane, memo on) a block compute aliasing a total map's input (review F1): the write stays in the copy"
           Args = [ "run"; "f1_block_total.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", null) ]
-          Expect = [ ExitIs 0; OutHas "a = 21.0"; OutHas "b = 81.0"; OutHas "x0 = 8.0" ] }
+          Expect = [ ExitIs 0; OutHas "a = 21.0"; OutHas "b = 21.0"; OutHas "x0 = 2.0" ] }
       { cliCase with
           Name = "cli: `run` (C++ lane, memo off) a block compute aliasing a total map's input (review F1): the same values"
           Args = [ "run"; "f1_block_total.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", null); ("BLADE_PRIVATE_MEMO", "0") ]
-          Expect = [ ExitIs 0; OutHas "a = 21.0"; OutHas "b = 81.0"; OutHas "x0 = 8.0" ] }
+          Expect = [ ExitIs 0; OutHas "a = 21.0"; OutHas "b = 21.0"; OutHas "x0 = 2.0" ] }
       { cliCase with
-          Name = "cli: `run` (LLVM lane, memo on) a block compute aliasing a total map's input (review F1): the storage gate holds the memo off"
+          Name = "cli: `run` (LLVM lane, memo on) a block compute aliasing a total map's input (review F1): the write stays in the copy"
           Args = [ "run"; "f1_block_total.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", null) ]
-          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 21.0"; OutHas "b = 81.0"; OutHas "x0 = 8.0" ] }
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 21.0"; OutHas "b = 21.0"; OutHas "x0 = 2.0" ] }
       { cliCase with
           Name = "cli: `run` (LLVM lane, memo off) a block compute aliasing a total map's input (review F1): the same values"
           Args = [ "run"; "f1_block_total.blade"; "--print-form"; "test" ]
           Env = [ ("BLADE_LLVM", "1"); ("BLADE_PRIVATE_MEMO", "0") ]
-          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 21.0"; OutHas "b = 81.0"; OutHas "x0 = 8.0" ] }
+          Expect = [ ExitIs 0; OutLacks "llvm lane refused"; OutHas "a = 21.0"; OutHas "b = 21.0"; OutHas "x0 = 2.0" ] }
       { cliCase with
           Name = "cli: `plan` (C++ lane) scatters a Float32 strict walk"
           Files =

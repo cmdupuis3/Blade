@@ -355,6 +355,9 @@ and inferDecompact ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) array
                     let newIndexTypes = List.init axes (fun _ -> denseAxis ())
                     let resultType = mkArrayArrow newIndexTypes arrTy.ElemType None
                     Ok (mkTyped (TExprDecompact (tArr, d)) resultType)
+            // the dense table holds the negated mirror of every cell
+            | _ when (signlessAntisymRead env.Shared.Subst.Resolve arrTy (arrayCoordCount arrTy)).IsSome ->
+                Error (signlessAntisymRead env.Shared.Subst.Resolve arrTy (arrayCoordCount arrTy)).Value
             | _ when arrTy.IndexTypes |> List.exists (fun ix -> ix.Symmetry = SymWreath) ->
                 let ix = arrTy.IndexTypes |> List.find (fun ix -> ix.Symmetry = SymWreath)
                 Error (OrbitStorageUnsupported (ppOrbitLevels (orbitLevelsOf ix),

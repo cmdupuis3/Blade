@@ -944,6 +944,9 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
         // forwarding it was a g++ rejection ("cannot bind non-const lvalue
         // reference of type 'int64_t&' to a value of type 'long'"), e.g.
         // `reduce(x, lambda(a, b) -> a + b + Float64(n))` with `n = extents(x)`.
+        | IRIf _ when isUnitValue value ->
+            currentNames <- Map.add id varName currentNames
+            [ indent + renderUnitStmts emptySubst currentNames value ]
         | _ when (match inferExprType value with AnyPrimElem ETInt64 -> true | _ -> false) ->
             let valStr = exprToCpp currentNames value
             currentNames <- Map.add id varName currentNames

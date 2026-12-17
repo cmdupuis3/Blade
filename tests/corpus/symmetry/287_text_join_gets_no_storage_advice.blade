@@ -1,0 +1,8 @@
+// TEST: Text Join Gets No Storage Advice
+// `x + y` joins Strings in order: no BL4010 proposes `comm` for it, with or
+// without parameter types (ledger G502; an unpinned warning fails this test).
+type I = Idx<2>
+let a: Array<String like I> = ["p", "q"]
+let h = method_for(a, a) <@> lambda(x, y) -> x + y |> compute
+let low = h(1, 0) == "qp"
+// EXPECT: low = true

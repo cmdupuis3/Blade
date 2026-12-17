@@ -1080,7 +1080,16 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
     // computation) -- the suggestion would be both false ("DENSE today") and
     // unactionable (an unfixable build break under --strict-pins).
     let isFoldLeaf = FoldOperandApplies.contains tLoop.Span || FoldOperandApplies.contains tKernel.Span
-    if List.isEmpty iterGroups && not (List.isEmpty stage3Pairs) && not isCoIterApply && not isFoldLeaf then
+    // TEXT OPERANDS GET NO ADVICE (G502): stage 3 read `x + y` while the parameters' types were still open, as a
+    // sum; over Strings it joins, in order, and a pinned `comm` would read half the table back wrong.
+    let textOperand =
+        let rec isText (t: IRType) =
+            match IR.stripUnits (env.Shared.Subst.Resolve t) with
+            | IRTScalar ETString -> true
+            | ArrayElem arr -> isText arr.ElemType
+            | _ -> false
+        arrayTypes |> List.exists (fun at -> isText at.ElemType)
+    if List.isEmpty iterGroups && not (List.isEmpty stage3Pairs) && not isCoIterApply && not isFoldLeaf && not textOperand then
         List.indexed stage3Pairs
         |> List.iter (fun (i, par) ->
             if (par = Blade.Deduce.PInv || par = Blade.Deduce.PNeg)

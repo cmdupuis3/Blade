@@ -1,0 +1,22 @@
+// TEST: a differentiated function whose kernel callee writes a returned copy
+// `ident(d(0))` is `touch`'s own storage (formalism 2.7, ledger G364; refused BL4005
+// while it aliased), so `d` keeps its 1 and the gradient is that of x + 2 x.
+import ad as ad
+type R = Array<Int32 like Idx<2>>
+type D = Array<Int32 like Idx<1>, Idx<2>>
+function ident(a: R) -> R = a
+function touch(x: Float64, d: D) -> Float64 = {
+    let v = ident(d(0))
+    v(1) += 1
+    x
+}
+function f(x: Float64) -> Float64 = {
+    let mut d: D = [[1, 1]]
+    let t = x * Float64(d(0, 1))
+    let ys = method_for(range<Idx<2>>)
+        <@> lambda(i) -> touch(x, d) |> compute
+    t + reduce(ys, (+))
+}
+let (value, dx) = ad.grad(f)(Float64(2.0))
+// EXPECT: value = 6.0
+// EXPECT: dx = 3.0

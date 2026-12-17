@@ -322,6 +322,20 @@ let private renderWriteOrdered (binds: Set<int>) (rendered: string list) (assemb
         let parts = rendered |> List.mapi (fun i r -> if binds.Contains i then $"__ord{i}" else r)
         $"([&]() {{ {decls} return {assemble parts}; }}())"
 
+/// The sign transform of an antisymmetric group's cell read or write. Reading the pair the other way round negates
+/// the cell, so the table's cells need a negative: text and structs have none (gap G502).
+let private negateOnSwap (elem: IRType) : string =
+    let rec without (t: IRType) =
+        match IR.stripUnits t with
+        | IRTScalar ETString -> Some "text"
+        | IRTNamed n -> Some $"the struct `{n}`"
+        | IRTTuple ts -> ts |> List.tryPick without
+        | _ -> None
+    match without elem with
+    | Some what ->
+        Blade.Failure.unsupported $"an antisymmetric table (AntisymIdx, or `where anticomm`) whose cells hold {what}: reading the pair the other way round negates the cell, and {what} has no negative -- use symmetric storage (SymIdx, `where comm`) or a dense table"
+    | None -> "nested_array_utilities::ReadTransform::NegateOnSwap"
+
 /// Convert IRExpr to C++ expression string
 let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) : string =
     // TAILCALLS-OFF: grows with the depth of the IR expression; guarded by StackGuard (no span in IR).
@@ -1260,7 +1274,7 @@ and renderIndexStore (subst: SubstMap) (names: Map<IRId, string>) arr indices (v
                     let tf =
                         match beh.ReadTransform () with
                         | TfIdentity -> "nested_array_utilities::ReadTransform::Identity"
-                        | TfNegateOnSwap -> "nested_array_utilities::ReadTransform::NegateOnSwap"
+                        | TfNegateOnSwap -> negateOnSwap arrTy.ElemType
                         | TfConjugateOnSwap -> "nested_array_utilities::ReadTransform::ConjugateOnSwap"
                     let g = groupNum
                     groupNum <- groupNum + 1
@@ -1458,7 +1472,7 @@ and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : s
                         let tf =
                             match beh.ReadTransform () with
                             | TfIdentity -> "nested_array_utilities::ReadTransform::Identity"
-                            | TfNegateOnSwap -> "nested_array_utilities::ReadTransform::NegateOnSwap"
+                            | TfNegateOnSwap -> negateOnSwap arrTy.ElemType
                             | TfConjugateOnSwap -> "nested_array_utilities::ReadTransform::ConjugateOnSwap"
                         let g = groupNum
                         groupNum <- groupNum + 1
@@ -2275,8 +2289,8 @@ and bindInlineGathers (subst: SubstMap) (names: Map<IRId, string>) (retains: boo
 /// would, and a read-only `let row = X` in a kernel costs no allocation per
 /// cell. The copy is FREED at the scope's end only when it provably dies
 /// there: the scope's value holds no storage and every use of the name is a
-/// full element read / write or an extent (no view, no call argument, no
-/// rebinding). Otherwise it is left to the IIFE leak convention
+/// full element read / write, an extent, or an argument of a call that keeps no
+/// storage and returns none (`exprMayRetain`) -- no view, no rebinding. Otherwise it is left to the IIFE leak convention
 /// (materializeInlineForm's expression-position consumers): never a
 /// dangling read.
 // WALKER: spine -- copies an assignable kernel-local let mut c = G of a dense array; the effect visitor flags every IRAssign, call (IRApp view covers IRAppAt) and callable reference; defaults keep the plain binding exactly where the interpreter aliases
@@ -2321,6 +2335,10 @@ and kernelLetCopy (subst: SubstMap) (names: Map<IRId, string>) (id: IRId) (value
                             match e with
                             | IndexOfNamed (j, _, ix, _) when j = id -> noStorage e && ix |> List.forall elementOnly
                             | IRExtent (IRVar (j, _), _) when j = id -> true
+                            // lent to a call that keeps no storage and hands none back
+                            | IRApp (h, args, _) when noStorage e && args |> List.exists (function IRVar (j, _) -> j = id | _ -> false)
+                                                      && not (exprMayRetain e) ->
+                                elementOnly h && args |> List.forall (function IRVar (j, _) when j = id -> true | a -> elementOnly a)
                             | IRVar (j, _) when j = id -> false
                             | ExprShape (children, _) -> children |> List.forall elementOnly
                         let frees =
@@ -2462,6 +2480,9 @@ and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : s
 and renderUnitStmts (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) : string =
     match expr with
     | IRLit IRLitUnit -> ""
+    | IRIf (cond, a, b) ->
+        let arm e = renderUnitStmts subst names e
+        $"if ({exprToCppCore subst names cond}) {{ {arm a} }} else {{ {arm b} }}"
     | IRBeginPoolScope _ | IRReleasePools _ ->
         exprError "inline lifetime event not honoured by expression/kernel renderer"
     | IRAssign _ ->
@@ -3611,6 +3632,8 @@ and materializeJoinForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
 
 
 and materializeDecompactForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (arrExpr: IRExpr) (dimArg: int) : (string list * MaterializedAlloc list) option =
+    // (a tuple cell negates member by member)
+    let negated = if elemTypeStr.StartsWith "std::tuple" then "nested_array_utilities::negate_cell" else "-"
     // Decompaction = binary group FISSION. decompact(A, d) isolates the
     // logical dimension d of a compact group as a free Idx, cutting on BOTH
     // sides: SymIdx<r,n> -> SymIdx<dPos,n> -> Idx<n> -> SymIdx<r-dPos-1,n>.
@@ -3848,12 +3871,12 @@ and materializeDecompactForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
             let scatter =
                 [ $"for (size_t __dcz0 = 0; __dcz0 < {nExpr}; __dcz0++)"
                   $"    for (size_t __dcz1 = 0; __dcz1 < {nExpr}; __dcz1++)"
-                  $"        {varName}[__dcz0][__dcz1] = 0;"
+                  $"        {varName}[__dcz0][__dcz1] = {elemTypeStr}();"
                   $$"""for (size_t {{a}} = 0; {{a}} < {{nExpr}}; {{a}}++) {"""
                   $$"""    for (size_t {{b}} = 0; {{b}} + 1 < {{nExpr}} - {{a}}; {{b}}++) {"""
                   $"        size_t __dci = {a}; size_t __dcj = {a} + {b} + 1;"
                   $"        {varName}[__dci][__dcj] = {arrName}[{a}][{b}];"
-                  $"        {varName}[__dcj][__dci] = -({arrName}[{a}][{b}]);"
+                  $"        {varName}[__dcj][__dci] = {negated}({arrName}[{a}][{b}]);"
                   "    }"
                   "}" ]
             // Row-wise GATHER, the same values bit for bit (the diagonal +0, the
@@ -3867,8 +3890,8 @@ and materializeDecompactForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
             let gather =
                 [ $$"""for (size_t {{a}} = 0; {{a}} < {{nExpr}}; {{a}}++) {"""
                   $$"""    for (size_t {{b}} = 0; {{b}} < {{a}}; {{b}}++)"""
-                  $"        {varName}[{a}][{b}] = -({arrName}[{b}][{a} - {b} - 1]);"
-                  $"    {varName}[{a}][{a}] = 0;"
+                  $"        {varName}[{a}][{b}] = {negated}({arrName}[{b}][{a} - {b} - 1]);"
+                  $"    {varName}[{a}][{a}] = {elemTypeStr}();"
                   $$"""    for (size_t {{b}} = {{a}} + 1; {{b}} < {{nExpr}}; {{b}}++)"""
                   $"        {varName}[{a}][{b}] = {arrName}[{a}][{b} - {a} - 1];"
                   "}" ]

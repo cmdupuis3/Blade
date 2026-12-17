@@ -314,6 +314,7 @@ Witnesses: math/018, 116, 129-134; `blade test lapack` (the `_s` routes); functi
 | Blade's packed-triangle tiles: same-array `comm` row contraction and `gram(A, A)` (syrk 6x8, `BLADE_SYRK_TILE`), the antisym pair (`BLADE_ANTISYM_TILE`), the rank-3 simplex (`BLADE_SIMPLEX_TILE`) | Core | One C arithmetic core (`src/cpp/blade_tiles.h`) under two drivers (`blade_packed_gemm.hpp` threaded, `blade_llvm_tiles.c` serial); each cell one ascending chain, bitwise the serial per-cell form under `BLADE_FP_CONTRACT=off` and the one-fma-per-step chain under `=fast` (`blade test syrk-tile`, `row-tile`, `llvm tiles`). Speed-only `BLADE_TILE_TUNE` keys, no bit moves: `syrk_g` (syrk row groups, default 4); `anti_kc` (antisym sample blocks); `anti_g` (antisym row groups: default per regime since round 3 -- 1, the previous order, for a serial tile (threads suppressed, no `omp` licence, a driver static work cap `(p * p * n) >> 20` below 2, or the LLVM lane), the cache budget for a tile ELIGIBLE for the driver's thread team (licence + thread emission + cap >= 2; the runtime team can still be one thread), both measured; `1..8` / `0` force; `0` = compile-time cache budget, G = 4 at n <= 512 for the 6x8, 2 up to 819, else 1; bytes pinned equal for G in {1, 2, 3, 4, 8}; corpus `symmetry/173`, its grouped twin in `blade test cli`); `tri_edge` (syrk / simplex edge tiles run only the accumulators with a real lane, default 1). `blade plan` names each in the fold form |
 | Comm-licensed parallel reductions: bare `omp` on a fold kernel | Core | See below; `tests/OmpTests.fs` (`blade test omp-reduce`, `omp-pragma`, `omp-coverage`), corpus `loops/110–111`, `diagnostics/049` |
 | Serial-emission build knob `BLADE_OMP_THREADS` | Core | See 16.0; `CodeGen.ompThreadEmissionEnabled` |
+| Length cutoff for licensed loops: `BLADE_OMP_MIN_LENGTH`, `--omp-min-length n` | Core (2026-12-16) | See 16.0; `src/LoopLength.fs`, `blade test omp-pragma` |
 | Licensed folds fast by default; `BLADE_FP_REPRO=1` opts into serial association | Core (2026-10-17) | Every fold with a reorder licence (builtin `+`/`*` body, declared `comm`, `where omp`, `prodsum`, builtin reduction-join legs) emits its fastest form by DEFAULT: `omp simd reduction` / K-lane accumulators in the C++ lane -- including folds over DEFERRED computations (a composed `>>@` chain, a zip map, a checksum over a computed map) and `<&!>` joins / fused folds (one `BLADE_OMP_SIMD_REDUCTION(+:a, b, ...)` over every accumulator) -- and `reassoc nsz` in the LLVM lane, which now also contracts by default like g++. `where omp` implies simd: under `BLADE_OMP_THREADS=1` an omp fold vectorizes instead of falling to the serial chain. `BLADE_FP_REPRO=1` (or `BLADE_FP_REASSOC=0`) keeps the ascending serial association in every fold, threaded ones included (census line names the knob); contraction stays `BLADE_FP_CONTRACT`'s. `blade plan` reports `fold form: ...` per fold (rule `fold-form`). Still serial in every build: multi-level fold nests (no simd/lane form; Path B threads the outer level when teams are on), joins with a comm-declared or mixed-operator leg, the expression-position reduce's thread half. A licensed fold whose KERNEL may fail (an integer `/` `%`, a float -> int cast, a checked read, a call the totality analysis cannot prove) keeps the serial chain in every build: a licence reorders values, never failures (`blade plan`: `fold form: serial (the fold kernel may fail ...)`; corpus `failure-contract/300`-`327`). The seed is evaluated once, before the sweep, in every form. [plans/plan-fp-default-fastest.md](plans/plan-fp-default-fastest.md) |
 | Private memo (`BLADE_PRIVATE_MEMO`, default on) | Core (v1) | one evaluation of a deferred module map serves all its private uses (calls and kernel cells): a map whose whole fill cannot fail is filled EAGERLY, once at its binding, and read with no flag test (so it is evaluated once even if no use executes, `private-memo/140`); a map that may fail is filled at the first executed use; held to the end of main, never printed because of the memo; admitted where the borrow judgment keeps the map's inputs unchanged and the storage gate holds (no memo at all while the program writes array storage and some callable may return array storage it does not allocate, or some `<operand> \|> compute` -- an `if`, `match` or block value, a call not proved fresh -- is not proved to allocate its result: `private-memo/077`-`079`); fill modes eager, lazy, and locked for a may-fail map under `omp` (a `cuda` use declines); a value that leaves the slot whole is a copy (`private-memo/142`, `144`). The C++ lane builds dense and compact slots, the LLVM lane a slot for every kind it allocates, the interpreter its own slot reused only at the write count it was filled at. Unobservable by construction: `blade test opt-diff` compares off vs on (`blade plan` rules `private-memo v1`, `private-memo-emit v1`; corpus `private-memo`; docs/reference/knob-notes.md) |
 | One cell of a total map (`BLADE_ONE_CELL_READ`, default on) | Core (C++ lane) | a private read of ONE cell of a deferred map that cannot fail evaluates the map's kernel at that cell instead of building the map (dense maps and rank-2 compact groups, a compact cell canonicalized as a stored read is), only where the read runs a bounded number of times and every private read of the map is such a read -- otherwise the map's eager slot is read (`private-memo/143`); `blade plan` rule `one-cell-read v1`; the LLVM lane reads one cell of a producer on its own; witnesses `private-memo/080`-`084`, `110`-`113`, `143` |
@@ -349,6 +350,32 @@ out to hold one thread. Measured on a licensed row map:
 | pragma emitted, `OMP_NUM_THREADS=1` | 488 µs |
 | **no pragma emitted** | **263 µs** (1.86× faster) |
 | pragma emitted, multi-threaded | 187 µs (parity with hand-written C++) |
+
+**A short loop opens no team** (2026-12-16). Opening a team cost 30 to 75 µs on
+the machine it was measured on, so a short licensed loop ran several times
+slower than the same loop without the clause. `BLADE_OMP_MIN_LENGTH`, or
+`--omp-min-length n` on one command, is the shortest loop worth a team, in cells
+of simple arithmetic; the default is 500,000. A division counts as one cell
+more and any other math function (`exp`, `sin`, `^`) as 32 more, because the
+measured break-even was about 400,000 cells of `x * a + b`, 200,000 of
+`1 / (1 + x * x)` and 13,000 of `exp(x)`. `0` threads every licensed loop. A
+loop under the cutoff is emitted exactly as `BLADE_OMP_THREADS=1` emits it, and
+the census line and `blade plan` say how long it is. What is counted:
+
+- the cells of every loop inside the licensed one, so seven rows of a
+  million-cell fold are long;
+- one pass at a time when the licence is on an inner level, which opens a team
+  on every pass of the loops outside it;
+- steps times cells for a `let rec` whose whole time loop runs on one team.
+
+When only the run knows the length (an array read from a file, a filtered
+array, a generic function), the program tests it there and holds both forms.
+A kernel that folds the rows it receives counts their cells, and a licence on
+an inner level is tested by the length of one pass. These loops keep the threads
+they ask for, whatever their length: rows grouped or ragged at run time, a
+triangular nest or a `<&!>` join over a run-time extent, and a kernel the estimate
+cannot price (a recursive call, a sort, a `let rec`, a range of run-time length
+inside the kernel).
 
 **`omp simd` is never suppressed.** A `simd` construct creates no team and is
 not outlined, so it costs nothing at one thread. Sites that emitted

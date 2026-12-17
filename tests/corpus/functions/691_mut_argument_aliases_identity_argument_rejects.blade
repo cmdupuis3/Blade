@@ -11,8 +11,10 @@
 // 8, in both compiled lanes). No run-time check, one rule for AD buffers and
 // ordinary mut parameters.
 // ============================================================================
+// (a function hands back a copy since 2026-12-16 unless the array was lent as `mut`, formalism 2.7,
+// G364: the alias here is made by a `mut` parameter)
 type A = Array<Float64 like Idx<2>>
-function identity(a: A) -> A = a
+function identity(a: mut A) -> A = a
 function bump(x: A, y: mut A) -> Float64 = {
     y(0) = y(0) + x(1)
     y(1) = y(1) + x(0)

@@ -100,7 +100,7 @@ let private lowerSessionDiagUnguarded (fileName: string option) (source: string)
             // fails at compile time (e.g. `netcdf.load("missing.nc")`). Catch
             // it here so the REPL surfaces a diagnostic instead of an
             // unhandled exception killing the session.
-            match (try Ok (Blade.Lowering.lowerTypedProgram tp (Some prog) builder)
+            match (try Ok (Blade.Lowering.lowerSessionProgram tp (Some prog) builder)
                    with ex -> Error (Blade.Lowering.funnelDiagnostic "BL6002" ex)) with
             | Error d ->
                 reject [ d ]

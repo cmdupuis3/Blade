@@ -427,7 +427,10 @@ let allocCompact (elemTy: IRType) (idxTys: IRIndexType list) (extents: int64[])
 /// antisymmetric access, and of a wreath zero-set tuple; mirrors `return T()`
 /// in the lazy compact reader). Defined here rather than beside the other
 /// compact-read helpers below because the wreath read needs it first.
-let zeroOfElemTy (elemTy: IRType) : Value =
+let rec zeroOfElemTy (elemTy: IRType) : Value =
+    match stripUnits elemTy with
+    | IRTTuple ts -> VTuple (ts |> List.map zeroOfElemTy |> Array.ofList)
+    | _ ->
     match elemThrough elemTy with
     // WIDTH-EXACT ZEROS. A fold seeded with a double zero stays double: the
     // binop promotion rule takes the wider operand, so `gram` over Float32
@@ -553,9 +556,12 @@ let private hasSymmetry (idxTys: IRIndexType list) : bool =
 /// nested_array_utilities::canon_transform + ReadTransform, cpp:573):
 ///   Symmetric  -> Identity;   Antisymmetric -> NegateOnSwap;
 ///   Hermitian  -> ConjugateOnSwap (identity on reals -- conj_scalar).
-let private applyReadTransform (sym: SymmetryClass) (parity: int) (v: Value) : Value =
+let rec private applyReadTransform (sym: SymmetryClass) (parity: int) (v: Value) : Value =
     if parity = 0 then v
     else
+        match v with
+        | VTuple vs -> VTuple (vs |> Array.map (applyReadTransform sym parity))
+        | _ ->
         match sym with
         | SymAntisymmetric -> N.evalUnaryOp IRNeg v
         | SymHermitian -> N.evalUnaryOp IRConj v
