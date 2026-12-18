@@ -150,15 +150,20 @@ let private literalCells (value: IRExpr) : (int * int64) option =
 /// G245 (a): the admission of a kernel-block let `id = value` in `body` (see
 /// Scope.KernelMoves): Some (the admitted rebinding literals) when every use of
 /// `id` is in place or an admitted rebinding, the value is a dense plain array
-/// literal or a plain dense sort/mask, and the block's value holds no storage.
-/// Only literals admit rebinding; a sort/mask keeps its original allocation.
+/// literal, a plain dense sort/mask or a fresh-returning call's plain dense
+/// result (G519: `if c then { let m = half(u); m(5) } else ..`), and the
+/// block's value holds no storage. Only literals admit rebinding; the others
+/// keep their original allocation. A direct whole-array argument is also
+/// admitted when the callee returns a fresh array of storage-free elements
+/// and the shared retention analysis proves the call keeps no storage.
 let private kernelOwnedLet (id: IRId) (value: IRExpr) (body: IRExpr) : IRId list option =
     let literalShape = literalCells value
     let ownsResult =
         literalShape.IsSome
         || (match value, stripUnits (inferExprType value) with
-            | (IRSort _ | IRMask _), ArrayElem at ->
-                Blade.Optimize.holdsNoStorage at.ElemType
+            | (IRSort _ | IRMask _ | IRApp _), ArrayElem at ->
+                (match value with IRApp (f, _, _) -> freshReturnOf f = FreshPool | _ -> true)
+                && Blade.Optimize.holdsNoStorage at.ElemType
                 && at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1)
             | _ -> false)
     if not ownsResult then None else
@@ -213,6 +218,19 @@ let private kernelOwnedLet (id: IRId) (value: IRExpr) (body: IRExpr) : IRId list
         | IRExtent (b, _) when isId b -> ()
         | IRReduce (a, k, i) when isId a -> walk k; Option.iter walk i
         | IRProdSum args when args |> List.exists isId -> args |> List.filter (isId >> not) |> List.iter walk
+        | IRApp (f, args, _) when args |> List.exists isId
+                                  && freshReturnOf f = FreshPool
+                                  && (match stripUnits (inferExprType e) with
+                                      | ArrayElem at -> Blade.Optimize.holdsNoStorage at.ElemType
+                                      | _ -> false)
+                                  && not (exprMayRetain e) ->
+            // FreshPool (computeFreshReturnFacts) excludes a returned parameter
+            // or view; storage-free cells exclude aliases inside a fresh result.
+            // Retention is separate: even a fresh-returning callee can save an
+            // argument elsewhere. Keep walking the head and all non-bare args
+            // so captures, views and other escaping uses still reject ownership.
+            walk f
+            args |> List.filter (isId >> not) |> List.iter walk
         | ExprShape (kids, _) -> List.iter walk kids
     walk body
     // the uses hidden in a TYPE the block carries (a range bound `0..{ out = x; 3 }`)
@@ -861,6 +879,14 @@ and private renderAppExpr (subst: SubstMap) (names: Map<IRId, string>) (func: IR
             (sanitizeCppName callable.Name,
              captureForwardArgs names callable.Captures)
         | _ -> (exprToCppCore subst names func, [])
+    // ROW DESTINATION (OptimizeRowDest): the one call of a planned step passes
+    // the trajectory row its final map writes; a rendering outside the time
+    // loop's emitter passes none, and the callee allocates.
+    let captureArgs =
+        match rowDestPlanOf func with
+        | Some p when p.Taken.Value -> captureArgs @ [ exprToCppCore subst names p.Row ]
+        | Some p -> captureArgs @ [ $"Array<{rowDestElem p}, {p.Cells.Length}>{{ nullptr, nullptr }}" ]
+        | None -> captureArgs
     let argStrs =
         args |> List.collect (fun a ->
             let argStr = exprToCppCore subst names a
@@ -2322,7 +2348,8 @@ and bindInlineArrayCall (subst: SubstMap) (names: Map<IRId, string>) (retains: b
                  && isFreeableDenseArrayType at
                  && classifyOutputStorage ty = AllocDense
                  && not (hasRealSymmetry (buildSymmVec ty)) ->
-            $" deallocate<typename promote<{elemTypeToCpp at.ElemType}, {arrayRank at}>::type, nullptr>({cname}.data, {cname}.extents);"
+            let tableFree = if freshReturnOwnsJoinExtents f then $" delete[] {cname}.extents;" else ""
+            $" deallocate<typename promote<{elemTypeToCpp at.ElemType}, {arrayRank at}>::type, nullptr>({cname}.data, {cname}.extents);" + tableFree
         | _ -> ""
     $$"""([&]() { auto {{cname}} = {{text}}; auto __rcres = {{inner}};{{free}} return __rcres; }())"""
 
@@ -2573,6 +2600,13 @@ and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : s
                     $$"""([&]() { auto {{(localVarName id)}} = {{valStr}}; {{(renderUnitStmts subst names' b)}} }())"""
                 | _ ->
                     let bodyStr = exprToCppCore subst names' body
+                    match value, stripUnits (inferExprType value) with
+                    | IRApp (f, _, _), ArrayElem at when kernelOwnedLet id value body = Some [] ->
+                        // the block owns the call's array: freed at its end
+                        let v = localVarName id
+                        let tableFree = if freshReturnOwnsJoinExtents f then $" delete[] {v}.extents;" else ""
+                        $$"""([&]() { auto {{v}} = {{valStr}}; auto __r{{id}} = {{bodyStr}}; deallocate<typename promote<{{(elemTypeToCpp at.ElemType)}}, {{(arrayRank at)}}>::type, nullptr>({{v}}.data, {{v}}.extents);{{tableFree}} return __r{{id}}; }())"""
+                    | _ ->
                     $$"""([&]() { auto {{(localVarName id)}} = {{valStr}}; return {{bodyStr}}; }())""")
 
 
@@ -3691,20 +3725,14 @@ and materializeJoinForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
     | [] -> None
     | first :: _ ->
         let srcNames = arrs |> List.map (exprToCppCore subst names)
-        let firstName = List.head srcNames
         (match inferExprType first with
          | ArrayElem at ->
             let rank = at.IndexTypes.Length
             let extentsName = $"{varName}_extents"
-            let joinedExtent = srcNames |> List.map (fun s -> $"{s}.extents[{dim}]") |> String.concat " + "
-            // Shared companion-extents rule. The CONCATENATED axis is a sum of
-            // runtime reads, so a join always lands on the heap arm -- which is
-            // the arm that survives being returned.
+            // G515: the return-table proof consumes this same shape decision.
+            // Heap tables leave with the result; an admitted caller frees them.
             let (extentDecl, ownedExtents) =
-                emitExtentsTable "" extentsName rank
-                    [ for d in 0 .. rank - 1 ->
-                        if d = dim then (joinedExtent, false)
-                        else extentDimOfArray at firstName d ]
+                emitExtentsTable "" extentsName rank (joinExtentDims at (List.zip arrs srcNames) dim)
             let allocDecl =
                 arrayAlloc { Ind = ""; Elem = elemTypeStr; Rank = rank; Name = varName
                              Symm = "nullptr"; Strict = None; Extents = extentsName }

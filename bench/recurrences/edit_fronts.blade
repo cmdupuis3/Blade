@@ -1,0 +1,63 @@
+// Edit distance, the same cells as edit_cells.blade on anti-diagonals chosen by
+// hand. Cell (i, j) reads (i, j-1), (i-1, j) and (i-1, j-1), so the cells with
+// the same t = i + j do not read one another: front t is one elementwise row
+// over i, built from fronts t-1 and t-2.
+//
+// Two things the reordering costs when it is done by hand. A row has one fixed
+// length, so every front holds all n positions, also where j = t - i falls
+// outside the table; those cells are computed and never read. And along a front
+// the letters of `b` run backwards from a moving start, b(t - i), which is not
+// a read the types can prove: the letters travel with the front instead, as a
+// second row that shifts one place a step. Values are small integers held
+// exactly in Float64.
+
+let static n = 2000
+let static m = 2100
+let static steps = n + m - 1
+
+type I = Idx<n>
+type J = Idx<m>
+type Step = Idx<steps>
+type Part = Idx<2>                          // a front's distances, its letters of b
+
+let a: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64((Int64(i) * 7 + Int64(i) / 3) % 4) |> compute
+let b: Array<Float64 like J> = method_for(range<J>) <@> lambda(j) -> Float64((Int64(j) * 5 + Int64(j) / 7) % 4) |> compute
+let row_no: Array<Float64 like I> = Float64(0..n)
+let row_edge: Array<Float64 like I> = row_no + 1.0     // column -1 of the table: i + 1
+
+function least(x: Float64, y: Float64) -> Float64 = if x < y then x else y
+
+/// Front t from the two before it. Position i of front t is cell (i, t - i);
+/// `entering` is the letter of `b` that reaches position 0 at this step. The
+/// neighbours one position up are read as shifted rows, so that the kernel
+/// itself only chooses between values.
+function advance(prev1: Array<Float64 like Part, I>, prev2: Array<Float64 like Part, I>, t: Float64, entering: Float64) -> Array<Float64 like Part, I> = {
+    let d1 = prev1(0)
+    let b1 = prev1(1)
+    let d2 = prev2(0)
+    let letters = method_for(range<I>) <@> lambda(i) -> if i > 0 then b1(i - 1) else entering |> compute
+    let top = t + 1.0
+    let dist = method_for(zip(range<I>, a, row_no, row_edge, letters, d1)) <@> lambda(i, ai, r, edge, bj, beside) -> {
+        let j = t - r
+        let left = if j > 0.0 then beside else edge
+        let up = if i > 0 then d1(i - 1) else top
+        let across = if i > 0 then d2(i - 1) else t
+        let diag = if j > 0.0 then across else r
+        let cost: Float64 = if ai == bj then 0.0 else 1.0
+        least(least(left, up) + 1.0, diag + cost)
+    } |> compute
+    [dist, letters]
+}
+
+function distance() -> Float64 = {
+    let rec wave: Array<Float64 like Step, Part, I> =
+        match wave with
+        | zero -> zero
+        | prefix :: t -> prefix :: {
+            let entering: Float64 = if t < m then b((Int64(t) : J)) else 9.0
+            advance(prefix(t - 1), prefix(t - 2), Float64(t), entering)
+        }
+    wave((steps - 1 : Step), 0, (n - 1 : I))
+}
+
+let d = distance()

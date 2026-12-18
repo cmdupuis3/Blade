@@ -182,6 +182,51 @@ let runOwnedMoveTests () : BlockResult =
                  if output.Contains "ERROR: AddressSanitizer" || want |> List.exists (fun w -> not (output.Contains w)) then
                      fail name output
                  else pass name "no member frees; surviving reads preserved; ASan clean")
+    // ---- G515: the captures of a let-bound computed map's kernel, and a
+    // returned join's extents table. The pool-reuse plan can hand a leaked pool
+    // to a later array, so the count is taken with it on and off.
+    // G518 / G519: the rows and arrays a kernel gets from the functions it calls.
+    // G522: a recursion a function returns.
+    for (file, gaps, at40, at4) in
+        [ "118_computed_map_kernel_captures_freed.blade", "memfree/118 (G515)", "total = 2540.0", "total = 182.0"
+          "120_kernel_rows_and_arrays_made_by_calls_freed.blade", "memfree/120 (G518, G519)", "total = 9670.0", "total = 247.0"
+          "122_returned_recursions_freed_by_the_caller.blade", "memfree/122 (G522)", "total = 19040.17578125", "total = 463.947265625"
+          "123_join_tables_and_arm_arrays_freed.blade", "memfree/123 (G515, G518, G519)", "total = 2500.0", "total = 156.0"
+          "125_returned_nested_recursion_handed_out.blade", "memfree/125 (G523)", "total = 1346125.28549576", "total = 10629.2695808411" ] do
+        (match corpusSrc ("memfree/" + file) with
+         | None -> fail gaps "corpus file not found"
+         | Some src ->
+            let small = src.Replace("type Trips = Idx<40>", "type Trips = Idx<4>")
+            for reuse in [ ""; "0" ] do
+                let name = gaps + ": outstanding blocks do not grow with the calls" + (if reuse = "0" then ", BLADE_POOL_REUSE=0" else "")
+                use _reuse = pinEnv "BLADE_POOL_REUSE" reuse
+                match run src true "", run small true "" with
+                | Error e, _ | _, Error e when unavailable e -> skip name (snd e)
+                | Error e, _ | _, Error e -> fail name (snd e)
+                | Ok big, Ok little ->
+                    if [ big; little ] |> List.exists (fun t -> t.Contains "ERROR: AddressSanitizer") then fail name big
+                    elif not (big.Contains at40 && little.Contains at4) then fail name (big + little)
+                    else
+                    match blocks big, blocks little with
+                    | Some b, Some s when b = s -> pass name ($"outstanding blocks {b} at 40 and at 4 calls; ASan clean")
+                    | Some b, Some s -> fail name ($"outstanding blocks {b} at 40 calls vs {s} at 4: a per-call block survives")
+                    | _ -> fail name "no pool census line")
+    for (file, what, values) in
+        [ "119_computed_map_capture_controls.blade", "memfree/119 (G515): captures something else still names stay alive", [ "f2 = 6.5"; "again = 19.0" ]
+          "121_kernel_rows_that_are_views_stay.blade", "memfree/121 (G518): rows that may be views are not freed", [ "again = 143.0" ]
+          "124_borrowed_sides_and_static_tables_stay.blade", "memfree/124 (G515, G518, G519): borrowed arrays, views and static tables are not freed", [ "handed = 30.0"; "kept = 64.0"; "viewed = 12.0"; "statics = 35.0"; "rows = 45.0"; "twice = 6.0" ]
+          "126_returned_recursion_copy_controls.blade", "memfree/126 (G523): a copy a view or a keeper still needs stays a copy", [ "result = 105.0"; "after = 103.0"; "saved_sum = 9.0" ] ] do
+        (match corpusSrc ("memfree/" + file) with
+         | None -> fail what "corpus file not found"
+         | Some src ->
+            for reuse in [ ""; "0" ] do
+                let name = what + (if reuse = "0" then ", BLADE_POOL_REUSE=0" else "")
+                use _reuse = pinEnv "BLADE_POOL_REUSE" reuse
+                match run src true "" with
+                | Error e when unavailable e -> skip name (snd e)
+                | Error e -> fail name (snd e)
+                | Ok t when t.Contains "ERROR: AddressSanitizer" || values |> List.exists (fun v -> not (t.Contains v)) -> fail name t
+                | Ok _ -> pass name "values hold; ASan clean")
     // ---- memfree/050: a function-body let mut, reassigned twice ---------------
     (match corpusSrc "memfree/050_owned_move_function_reassign.blade" with
      | None -> fail "memfree/050 (G92)" "corpus file not found"

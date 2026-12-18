@@ -10490,6 +10490,11 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         // reads), before the sibling maps (which read its claim). Verdicts only;
         // the C++ emitter records the applied decision. Gate: BLADE_ASSEMBLY_DEST.
         Optimize.planAssemblyDest programFuncs foreignRefs (irModules.Length < 2) irModule
+        // The row destination (OptimizeRowDest.planRowDest, gap G520): a
+        // recursion step that is no cell expression writes its final map
+        // straight into the trajectory's row. Verdicts only; the C++ time
+        // loop's emitter takes the plan. Gate: BLADE_ROW_DEST.
+        OptimizeRowDest.planRowDest programFuncs foreignRefs irModule
         // Sibling maps (Blade.Optimize.planSiblingMaps, round 4 wave 2, PM04):
         // two to eight stored maps of one spine over one input index space share
         // ONE traversal, fused at the last sibling; side table, both emitters;

@@ -7261,6 +7261,7 @@ and private genReduceOverInlineCall (ctx: CodeGenContext) (binding: IRBinding) (
                  && classifyOutputStorage ty = AllocDense
                  && not (hasRealSymmetry (buildSymmVec ty)) ->
             [ $"{ind}deallocate<typename promote<{elemTypeToCpp at.ElemType}, {arrayRank at}>::type, nullptr>({cname}.data, {cname}.extents);" ]
+            @ (if freshReturnOwnsJoinExtents f then [ $"{ind}delete[] {cname}.extents;" ] else [])
         | _ -> []
     ([ callLine ] @ lines @ free, ctx')
 
@@ -11527,11 +11528,21 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                         let line = $"{ind}    {elem} {tempName} = {acc};   // cell epilogue: the row's prodsum chain ran inside the cell loop"
                         (accCode @ [ line ], addVarName id tempName accCtx)
                     | _ ->
+                    match Blade.OptimizeRowDest.RowDestTable.tryCopy id with
+                    | Some p when p.Taken.Value -> (accCode, accCtx)   // row-dest: the step wrote the row
+                    | _ ->
+                    let rowDest = Blade.OptimizeRowDest.RowDestTable.trySlice id
+                    rowDest |> Option.iter (fun p -> p.Taken.Value <- true)
                     let tempBinding = {
                         Id = id; Name = tempName; Type = inferExprType value
                         Value = value; IsConst = true; IsMutable = false
                     }
                     let (code, ctx') = genBinding { accCtx with Indent = ctx.Indent + 1 } tempBinding builder
+                    // ROW DESTINATION: the result is the trajectory's own row,
+                    // nothing to free
+                    rowDest |> Option.iter (fun p ->
+                        suppressAllocName tempName
+                        Blade.OptimizeRowDest.recordRowDestTaken p)
                     // B2r, the cell-loop half: right behind the planned store.
                     let chainLine =
                         match cellChain, value with

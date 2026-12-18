@@ -2656,7 +2656,7 @@ let private genRowValuedPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: stri
         [ 1 .. outRank - 1 ] |> List.map (sprintf "%s_extents[%d]" name) |> String.concat " * "
     let freeLine =
         match bodyExpr with
-        | IRApp (f, _, _) when freshReturnOf f = FreshPool ->
+        | body when rowValueIsFresh body ->
             [ $"{ind}        deallocate<typename promote<{outElemStr}, {(outRank - 1)}>::type, nullptr>(__rowv.data, __rowv.extents);" ]
         | _ -> []
     let rowCopyLines =
@@ -2841,7 +2841,7 @@ let private genGroupRowMapPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: st
             let callStr = exprToCpp nameMap callExpr
             let freeLine =
                 match callExpr with
-                | IRApp (f, _, _) when freshReturnOf f = FreshPool ->
+                | body when rowValueIsFresh body ->
                     [ $"{ind}        deallocate<typename promote<{outElemStr}, 1>::type, nullptr>(__rowv.data, __rowv.extents);" ]
                 | _ -> []
             [ $$"""{{ind}}for (size_t __g = 0; __g < {{gkName}}__ngroups; __g++) {""" ]

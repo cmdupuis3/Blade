@@ -48,6 +48,21 @@ open Blade.OptimizeHotRow
 //      `reduce(traj, op)` lowers to it): out[n] <- K(BUF[n]), out stored;
 //   C4 the rank-2 accumulator nest of `reduce(traj, op, axes = 2)`:
 //      for j: acc <- op(acc, BUF[n][j]).
+// FINAL ROWS (G517): a read `T(p, ..)` at a constant row p among the last R
+// rows, N - R <= p < N, is no consumer: row p was the last one written to slot
+// p mod R, so after the sweep it is read there. Nothing moves; the row is the
+// same storage for as long as T is in scope, views and writes included.
+// EARLY FIXED ROWS: one fresh single-row snapshot per distinct earlier row p,
+// copied after row p is complete and before its ring slot is reused. A
+// singleton leading axis keeps T(p, ...) a subscript (snapshot(0, ...)),
+// preserving row-view bindings and sharing between repeated reads of p.
+// Row 0 under a seed arm is copied before the sweep; otherwise n == p
+// selects the copy after step n. Ring plus snapshots must satisfy the same
+// sparse-residency limit as the ring alone, and be smaller than the history.
+// CONSTANT POSITIONS (G517): a subscript that names only literals and the
+// module's integer constants (`row(n - 1)`, `T((steps - 1 : Step))`, n and
+// steps `let static`) is the literal it evaluates to, once the range check it
+// carries is proved to hold.
 // FOLD ORDER: each chain applies F (op) to the same terms in the same
 // ascending order from the same seed or first element -- exactly the
 // strict-route association, so bitwise under BLADE_FP_REPRO=1
@@ -60,8 +75,8 @@ open Blade.OptimizeHotRow
 // the recursion through the last consumer writes nothing (the shared write
 // analysis), so evaluating the folds early is unobservable. The kernels are
 // CALLED, never inlined (a `where repro` boundary stays).
-// DECLINES (each recorded): T used otherwise (an escape, a fixed-row read --
-// P1's snapshots ride the surface only --, a transpose ..), a consumer in a
+// DECLINES (each recorded): T used otherwise (an escape, a computed-row read, a write to
+// T, a transpose ..), a consumer in a
 // branch / loop body, a fold kernel with an omp request, a may-panic kernel or
 // seed, a seed read after the recursion, an unseeded C1 with no seed arm,
 // rank > 2, a `while` guard / freeze epilogue, a zero-filled buffer, a buffer
@@ -185,8 +200,8 @@ let recFoldForeignNaming (callables: IRCallable list) (modul: IRModule) (foreign
 //   * other modules: the foreign-reference census (recFoldForeignNaming);
 //   * the surface: the pass runs on the lowered IR only, so every surface
 //     spelling reaches it as rows of this table; rec-window's surface ring
-//     (P1) rewrites fixed-row reads before lowering and leaves snapshot reads,
-//     which this census declines as fixed-row reads (052);
+//     (P1) rewrites fixed-row reads before lowering and leaves snapshot reads;
+//     mixed folds and fixed-row reads reach this census (052);
 //   * names: a provider read's mask names a MODULE binding by its surface
 //     name (RootNameRef); T and BUF are block-local lets;
 //   * EVALUATIONS a moved party triggers (B1 review rounds 1 and 2): a fold /
@@ -211,7 +226,8 @@ type RecFoldChannel =
     /// IRVar's id: the reference itself. In the region a classified lag /
     /// current-row / seed-row read or the row writer, else declined
     /// (recursive-arrays/059-061, 063); after it a C1-C4 consumer operand
-    /// (046-051, 056), else declined (052 fixed row, 053 escape, 055 branch).
+    /// (046-051, 056), or a constant row (ring / snapshot); else declined
+    /// (053 escape, 055 branch).
     | ChRef
     /// An expression child ExprShape hands out: recFoldMentions, the census
     /// `find`, the ring audit `walk` and the shared write analysis all see
@@ -448,6 +464,8 @@ type private WrContext =
       totalExpr: IRExpr -> bool
       plainScalarCallable: int -> IRCallable -> bool
       rowKernelTotal: int64 -> IRCallable -> bool
+      constPosition: int64 -> IRExpr -> int64 option
+      rowKernelOf: int64 -> IRExpr -> IRCallable option
       foreignNaming: IRId -> bool -> string option
       auditRegion: IRId -> IRType -> (IRId * IRExpr) list -> IRId -> int64 -> int64 -> (IRId * IRExpr) list -> Result<int64, string> }
 
@@ -602,7 +620,7 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
           mentionsInTypes = mentionsInTypes; auditRegion = auditRegion; rebuild = rebuild; callables = callables;
           totalExpr = totalExpr; writes = writes; plainScalarCallable = plainScalarCallable;
           totalCallable = totalCallable; resolveE = resolveE; rowKernelTotal = rowKernelTotal;
-          boundInBlock = boundInBlock; reachableFrom = reachableFrom; typeCarriedSimple = typeCarriedSimple;
+          constPosition = constPosition; rowKernelOf = rowKernelOf; boundInBlock = boundInBlock; reachableFrom = reachableFrom; typeCarriedSimple = typeCarriedSimple;
           builder = builder } = ctx
     match block with
     | IRLet (bufId, IRUninit bufT, chain) ->
@@ -639,6 +657,9 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
                 decline "the expressions the region's types carry exceed the type-carried walk's budget (200000 nodes): fail closed" else
             // ---- the consumers in `body`
             let consumers = System.Collections.Generic.List<string * IRExpr>()
+            // Constant-row reads after the recursion: last R in the ring,
+            // earlier rows in snapshots. Keep every node, deduplicate storage.
+            let finalRows = System.Collections.Generic.List<IRExpr * int64>()
             let mutable cbad : string option = None
             let cfail (why: string) = if cbad.IsNone then cbad <- Some why
             let isT (e: IRExpr) = match e with IRVar (t, _) -> t = tId | _ -> false
@@ -683,7 +704,11 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
                     find cond seed
                     if mentions tId comb && count tId comb <> 1 then cfail "the accumulator nest reads the trajectory twice"
                     find cond cont
-                | IRIndex (t, _, _) when isT t -> cfail "a fixed-row read of the trajectory after the recursion (rec-window's snapshots ride the surface only; a ring beside snapshots is v1.1)"
+                | IRAssign (target, _) when mentions tId target -> cfail "the trajectory is written after the recursion"
+                | IRIndex (t, i0 :: rest, _) when isT t && (constPosition hi i0).IsSome ->
+                    finalRows.Add (e, (constPosition hi i0).Value)
+                    rest |> List.iter (find cond)
+                | IRIndex (t, _, _) when isT t -> cfail "a read of the trajectory at a computed row after the recursion"
                 | IRVar (t, _) when t = tId -> cfail "the trajectory is used whole after the recursion (an escape: a value, an argument, an alias, a transpose or another operand)"
                 | IRIf (c, a, b) -> find cond c; find true a; find true b
                 | IRMatch _ -> (match e with ExprShape (ch, _) -> ch |> List.iter (find true))
@@ -707,8 +732,32 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
             if not (r < hi && r <= max 8L (hi / 4L)) then
                 decline $"dense coverage: a {r}-row ring (max lag K = {k}) against an extent of {hi}"
             else
+            let snapshotRows =
+                finalRows |> Seq.map snd |> Seq.filter (fun p -> p < hi - r)
+                |> Seq.distinct |> Seq.sort |> List.ofSeq
+            let resident = r + int64 snapshotRows.Length
             // ---- the threaded step (C++ persistent team)
             let stepEntry = RecStepTable.tryStep nId |> Option.filter (fun en -> en.BufferId = bufId)
+            match admission {
+                      // A snapshot costs an allocation, a row copy and a test
+                      // in the sweep, so it must buy storage: at least half
+                      // the trajectory dropped (4 rows kept as 3, or 7 as 6,
+                      // is worse code than the whole trajectory).
+                      do! require (resident < hi && resident <= max 8L (hi / 4L)
+                                   && (snapshotRows.IsEmpty || resident * 2L <= hi))
+                              $"dense coverage: {resident} resident rows ({r} ring slots, {snapshotRows.Length} snapshots) against an extent of {hi}"
+                      // auditRegion proved lo = 0 or 1, and a complete seed
+                      // writer when lo = 1. Every snapshot is reached once.
+                      do! require (snapshotRows |> List.forall (fun p -> p >= lo || (lo = 1L && p = 0L)))
+                              "a snapshot row is not written by the audited seed or sweep"
+                      // A copy inside the sweep is a statement after the row,
+                      // which the persistent team's shape check refuses: the
+                      // step would lose its threads. The whole trajectory with
+                      // threads is the form this program had before.
+                      do! require (stepEntry.IsNone || snapshotRows |> List.forall (fun p -> p < lo))
+                              "an early fixed row beside a threaded step: its snapshot would be copied inside the sweep, where the persistent team admits no extra statement" } with
+            | Error why -> decline why
+            | Ok () ->
             let rowVec = match elem with IRTScalar (ETFloat64 | ETFloat32) -> true | _ -> false
             let strict = Blade.Toolchain.fpReproEnabled () || enclosingRepro
             let teamForm =
@@ -786,7 +835,7 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
             let rowCells = defaultArg trailingCells 1L
             let mapKernelOk (info: ApplyInfo) =
                 not info.HasReynolds && not info.IsCoIteration && info.KernelOutputRank = 0
-                && (match resolveE info.Kernel with
+                && (match rowKernelOf rowCells info.Kernel with
                     | Some kc ->
                         kc.Params.Length = 1 && kc.Captures.IsEmpty && not kc.IsStatic && not kc.IsOmpParallel
                         && not kc.IsCudaKernel && not kc.IsMpiParallel && not kc.IsArityPoly && scalarTy kc.RetType
@@ -963,12 +1012,12 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
                         let accId = builder.FreshId ()
                         let accT = f.RetType
                         let accV = IRVar (accId, accT)
-                        let kc = (resolveE info.Kernel).Value
+                        let kc = (rowKernelOf rowCells info.Kernel).Value
                         let upd (row: IRExpr) (_: bool) =
                             applyRowKernel info.Kernel kc row (fun pV -> IRAssign (accV, IRApp (fk, [ accV; pV ], accT)))
                         ([ (accId, init) ], upd, (node, accV))
                     | "C3", IRCompute (IRApplyCombinator info) ->
-                        let kc = (resolveE info.Kernel).Value
+                        let kc = (rowKernelOf rowCells info.Kernel).Value
                         let outId = builder.FreshId ()
                         let outT = info.OutputType
                         let outV = IRVar (outId, outT)
@@ -989,11 +1038,44 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
                             IRForRange (j, IRLit (IRLitInt 0L), IRLit (IRLitInt rowCells),
                                         unitLet (IRAssign (IRVar (accId, accT), comb')) (IRLit IRLitUnit))
                         ([ (accId, seed) ], upd, (node, cont)))
+            // Fresh single-row arrays, like C3's kept output, filled by
+            // ordinary IR cell stores (all three lanes). Keep the leading
+            // singleton axis so replacing a row read never turns a view
+            // binding into an IRVar binding with value-copy semantics.
+            let snapshots =
+                snapshotRows |> List.map (fun p ->
+                    let ix = { lead with Extent = IRLit (IRLitInt 1L); Tag = None; Id = builder.FreshId () }
+                    let ty = mkArrayLike { at with IndexTypes = ix :: at.IndexTypes.Tail; Identity = None }
+                    p, builder.FreshId (), ty)
+            let snapshotVars = snapshots |> List.map (fun (p, id, ty) -> p, IRVar (id, ty)) |> Map.ofList
+            let snapshotCopy (p: int64, id: IRId, ty: IRType) =
+                let dst = IRVar (id, ty)
+                let atZero = IRLit (IRLitInt 0L)
+                let atRow = IRLit (IRLitInt p)
+                if rank = 1 then
+                    IRAssign (IRIndex (dst, [ atZero ], None), rowRead atRow)
+                else
+                    let j = builder.FreshId ()
+                    let jV = IRVar (j, IRTScalar ETInt64)
+                    IRForRange (j, atZero, IRLit (IRLitInt rowCells),
+                        unitLet (IRAssign (IRIndex (dst, [ atZero; jV ], None),
+                                           IRIndex (bufV, [ atRow; jV ], None))) (IRLit IRLitUnit))
+            let snapshotsAt (row: IRExpr) (isSeed: bool) (tail: IRExpr) =
+                List.foldBack (fun ((p, _, _) as snap) acc ->
+                    if isSeed then
+                        if p = 0L then unitLet (snapshotCopy snap) acc else acc
+                    elif p < lo then acc
+                    else
+                        let atRow = IRBinOp (IRElementwise, IREq, IRUnaryOp (IRCast (ETInt64, SrcLoc.Nowhere), row), IRLit (IRLitInt p), SrcLoc.Nowhere)
+                        let copy = unitLet (snapshotCopy snap) (IRLit IRLitUnit)
+                        unitLet (IRIf (atRow, copy, IRLit IRLitUnit)) acc) snapshots tail
             // Spliced into the spine (a let chain, never a block value).
+            // The audit proves a complete row and no writes through aliases;
+            // folds are pure, so copies here see exactly the completed row.
             let updatesAt (row: IRExpr) (isSeed: bool) (tail: IRExpr) =
                 List.foldBack (fun (_, upd, _) acc ->
                     let lets, final = chainOf (upd row isSeed)
-                    rebuild lets (unitLet final acc)) plans tail
+                    rebuild lets (unitLet final acc)) plans (snapshotsAt row isSeed tail)
             // the step: its statements, then every consumer's update of row n
             let step' = rebuild stepStmts (updatesAt nVar false (IRLit IRLitUnit))
             let pre' =
@@ -1008,9 +1090,23 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
                     | IRVar (b, _) when b = bufId -> IRVar (bufId, ringT)
                     | _ -> x) chain'
             let block' = IRLet (bufId, IRUninit ringT, ringed)
-            let body' = replaceNodes (plans |> List.map (fun (_, _, rp) -> rp)) body
-            if mentions tId body' || mentionsInTypes tId body' then decline "internal: a use of the trajectory survived the consumer rewrite" else
-            let states = plans |> List.collect (fun (s, _, _) -> s)
+            let fixedRead (node: IRExpr, p: int64) =
+                match node with
+                | IRIndex (IRVar (t, _), _ :: rest, ident) ->
+                    match Map.tryFind p snapshotVars with
+                    | Some snap -> node, IRIndex (snap, IRLit (IRLitInt 0L) :: rest, ident)
+                    | None -> node, IRIndex (IRVar (t, ringT), IRLit (IRLitInt (p % r)) :: rest, ident)
+                | _ -> node, node
+            let body' = replaceNodes ((plans |> List.map (fun (_, _, rp) -> rp)) @ (finalRows |> Seq.map fixedRead |> List.ofSeq)) body
+            let survives =
+                let masked =
+                    mapIRExpr (fun x ->
+                        match x with
+                        | IRIndex (IRVar (t, tt), (IRLit (IRLitInt p) :: rest), _) when t = tId && tt = ringT && p >= 0L && p < r -> IRTuple rest
+                        | _ -> x) body'
+                mentions tId masked
+            if survives || mentionsInTypes tId body' then decline "internal: a use of the trajectory survived the consumer rewrite" else
+            let states = (plans |> List.collect (fun (s, _, _) -> s)) @ (snapshots |> List.map (fun (_, id, ty) -> id, IRUninit ty))
             let result = rebuild states (IRLet (tId, block', body'))
             let consumerTxt = verdicts |> List.map (fun (_, v) -> match v with Ok t -> t | Error w -> w)
             let teamTxt =
@@ -1024,8 +1120,12 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
                 else [ "fold order: every chain applies its kernel to the same terms in the same ascending order from the same seed / first element (bitwise under BLADE_FP_REPRO=1 BLADE_FP_CONTRACT=off); in a LICENSED build a full fold runs its serial chain instead of the lane tree and a row fold its own licensed form instead of the bitwise row jam (licensed association changes)"
                        "failure order: the moved kernels and seeds are total and write nothing, and nothing from the recursion through the last fold writes (the shared write analysis), so evaluating them inside the sweep is unobservable; the fold kernels are called (a rank-2 row kernel is inlined on a row view, a `where repro` one stays a call)" ]
             let ev =
-                [ $"ring of {r} rows (max lag K = {k}) in place of the {hi}-row trajectory, {rowCells} cells a row; resident rows {hi} -> {r} ({hi * rowCells} -> {r * rowCells} cells)" ]
+                [ $"ring of {r} rows (max lag K = {k}) in place of the {hi}-row trajectory, {rowCells} cells a row; resident rows {hi} -> {resident} ({hi * rowCells} -> {resident * rowCells} cells)" ]
                 @ (if consumerTxt.IsEmpty then [] else [ "consumers: " + String.concat "; " consumerTxt ])
+                @ (if snapshotRows.IsEmpty then [] else [ "snapshots of rows " + (snapshotRows |> List.map string |> String.concat ", ") + ": copied once after the complete row write, before its ring slot is overwritten" ])
+                @ (if finalRows |> Seq.exists (fun (_, p) -> p >= hi - r) then
+                       [ "final rows read from the ring: " + (finalRows |> Seq.map snd |> Seq.filter (fun p -> p >= hi - r) |> Seq.map string |> Seq.distinct |> String.concat ", ") ]
+                   else [])
                 @ teamTxt @ licTxt
                 @ [ "the ring: row i in slot i mod R, written once and overwritten R steps later; every selected read is a lag c <= K, the current row after its complete write, or a seed row before the sweep (each guarded zero-history read used only under its guard)" ]
             Some (Ok result, ev)
@@ -1179,6 +1279,78 @@ let windowRecFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: I
                 | Ok _ -> true
                 | Error _ -> false)
         | _ -> false
+    // CONSTANT POSITIONS (G517). The module's immutable scalars with a literal
+    // integer value (`let static n`), never assigned by any body of the program.
+    let intConsts =
+        let assigned = System.Collections.Generic.HashSet<IRId>()
+        let scan (e: IRExpr) = iterIRExpr (fun x -> match x with IRAssign (IRVar (id, _), _) -> assigned.Add id |> ignore | _ -> ()) e
+        for c in callables.Values do scan c.Body
+        for b in modul.Bindings do scan b.Value
+        modul.Bindings
+        |> List.choose (fun b ->
+            match b.Value with
+            | (IRLit (IRLitInt v) | IRUnaryOp (IRCast ((ETInt64 | ETInt32), _), IRLit (IRLitInt v))) when b.IsConst && not b.IsMutable && not (assigned.Contains b.Id) -> Some (b.Id, v)
+            | _ -> None)
+        |> Map.ofList
+    /// The value of an integer expression over literals and `intConsts`, None
+    /// for anything else or when a step leaves Int32 (the narrower width's wrap).
+    // WALKER: whitelist -- evaluates literals, integer constants, + - *, integer casts and lets of those; default None = "not a constant", safe because the caller then keeps the subscript and its check
+    let rec constInt (env: Map<IRId, int64>) (e: IRExpr) : int64 option =
+        let fits (v: int64) = if v >= -2147483648L && v <= 2147483647L then Some v else None
+        match e with
+        | IRLit (IRLitInt v) -> fits v
+        | IRVar (id, _) -> Map.tryFind id env |> Option.orElse (Map.tryFind id intConsts) |> Option.bind fits
+        | IRUnaryOp (IRCast ((ETInt64 | ETInt32), _), x) when (match typeOf x with IRTScalar (ETInt64 | ETInt32) -> true | _ -> false) -> constInt env x
+        | IRBinOp (IRElementwise, op, a, b, _) ->
+            (match op, constInt env a, constInt env b with
+             | IRAdd, Some x, Some y -> fits (x + y)
+             | IRSub, Some x, Some y -> fits (x - y)
+             | IRMul, Some x, Some y -> fits (x * y)
+             | _ -> None)
+        | _ -> None
+    // WALKER: whitelist -- evaluates && and the two comparisons of a range check over constInt; default false = "not proved", safe because the subscript then keeps its check
+    let rec constTrue (env: Map<IRId, int64>) (c: IRExpr) : bool =
+        match c with
+        | IRBinOp (_, IRAnd, a, b, _) -> constTrue env a && constTrue env b
+        | IRBinOp (_, ((IRLe | IRLt) as op), a, b, _) ->
+            (match constInt env a, constInt env b with
+             | Some x, Some y -> if op = IRLe then x <= y else x < y
+             | _ -> false)
+        | _ -> false
+    /// The constant a subscript names, inside 0 .. cells - 1, every check it
+    /// carries proved.
+    let constPosition (cells: int64) (e: IRExpr) : int64 option =
+        // WALKER: spine -- a checked subscript's lets and checks down to its value; default constInt = None for another form, safe because the subscript then stays as written
+        let rec go (env: Map<IRId, int64>) (x: IRExpr) =
+            match x with
+            | IRLet (_, IRConstraintCheck (c, _, _, _), rest) -> if constTrue env c then go env rest else None
+            | IRLet (id, v, rest) ->
+                (match constInt env v with
+                 | Some k -> go (Map.add id k env) rest
+                 | None -> None)
+            | _ -> constInt env x
+        go Map.empty e |> Option.filter (fun v -> v >= 0L && v < cells)
+    /// The row kernel with its constant cell positions as literals. The module
+    /// constants it then no longer names leave its captures. A kernel that
+    /// still captures them, or must stay a call to its own callable (`where
+    /// repro`, a body naming a capturing one: applyRowKernel), is unchanged.
+    let rowKernelOf (rowCells: int64) (kernel: IRExpr) : IRCallable option =
+        match resolveE kernel with
+        | Some k when k.Params.Length = 1 && (match k.Params.Head.Type with ArrayElem _ -> true | _ -> false) && not k.IsRepro && not (k.Captures.IsEmpty) && k.Captures |> List.forall (fun c -> intConsts.ContainsKey c.Id) ->
+            let p = k.Params.Head.VarId
+            let body =
+                mapIRExpr (fun x ->
+                    match x with
+                    | IRIndex ((IRVar (v, _) as row), [ i ], ident) when v = p && not (i.IsIRLit) ->
+                        (match constPosition rowCells i with
+                         | Some c -> IRIndex (row, [ IRLit (IRLitInt c) ], ident)
+                         | None -> x)
+                    | _ -> x) k.Body
+            let mutable namesCapturing = false
+            iterIRExpr (fun x -> match x with IRVar (id, _) -> (match callables.TryGetValue id with | true, c when not c.Captures.IsEmpty -> namesCapturing <- true | _ -> ()) | _ -> ()) body
+            if namesCapturing || k.Captures |> List.exists (fun c -> recFoldMentions c.Id body || recFoldMentionsInTypes c.Id body) then Some k
+            else Some { k with Body = body; Captures = [] }
+        | r -> r
     let record (subject: string) outcome evidence =
         Blade.Effects.Decisions.record
             { Blade.Effects.Rule = "rec-fold-ring"; Version = 1
@@ -1264,7 +1436,8 @@ let windowRecFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: I
           mentionsInTypes = mentionsInTypes; typeCarriedSimple = typeCarriedSimple; reachableFrom = reachableFrom;
           boundInBlock = boundInBlock; staticExt = staticExt; plainIx = plainIx; scalarTy = scalarTy;
           totalCallable = totalCallable; totalExpr = totalExpr; plainScalarCallable = plainScalarCallable;
-          rowKernelTotal = rowKernelTotal; foreignNaming = foreignNaming; auditRegion = auditRegion }
+          rowKernelTotal = rowKernelTotal; constPosition = constPosition; rowKernelOf = rowKernelOf
+          foreignNaming = foreignNaming; auditRegion = auditRegion }
     // `enclosingRepro` is mutable (set per rewritten callable): read at each call, as the closure did.
     let tryRegion (tId: IRId) (block: IRExpr) (body: IRExpr) = wrTryRegion ctx enclosingRepro tId block body
     let rec rw (e: IRExpr) : IRExpr =

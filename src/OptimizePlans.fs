@@ -587,6 +587,24 @@ type AssemblyDestPlan =
       /// temporary (it re-checks renderability there); the assembly fuses only then.
       Taken: bool ref }
 
+// ---- OptimizeRowDest.fs ---------------------------------------------------------
+
+/// A recursion step whose final map writes the trajectory's row itself.
+type RowDestPlan =
+    { /// The step function: it takes the row as one more argument.
+      Callee: IRId
+      /// `let s = step(..)` and the copy loop's let right behind it.
+      SliceLet: IRId
+      CopyLet: IRId
+      /// The row written, a view of the trajectory (`BUF(n)` or its ring slot).
+      Row: IRExpr
+      Subject: string
+      CalleeName: string
+      Cells: int64 list
+      /// Set by the C++ time loop's emitter before it renders the call: only
+      /// then does the call pass the row, and the copy and the free are dropped.
+      Taken: bool ref }
+
 // ---- moved from OptimizeSiblingMaps.fs -----------------------------------------
 
 type SiblingMapKind =
@@ -956,6 +974,8 @@ type OptimizerPlans =
       Streaming: StreamingFamily
       /// OptimizeAssemblyDest.fs, AssemblyDestTable.
       AssemblyDest: AssemblyDestTableState
+      /// OptimizeRowDest.fs, RowDestTable: by the step function.
+      RowDest: Map<IRId, RowDestPlan>
       /// OptimizeSiblingMaps.fs, SiblingMapTable.
       SiblingMaps: SiblingMapTableState
       Sort: SortFamily
@@ -1003,6 +1023,7 @@ let newOptimizerPlans (probes: PlanProbes) : OptimizerPlans =
             KeyedProjection = Map.empty
             SinkStream = { Producers = Map.empty; Writes = Map.empty; Inputs = Set.empty } }
       AssemblyDest = { Producers = Map.empty; Inputs = Set.empty }
+      RowDest = Map.empty
       SiblingMaps = { ByMember = Map.empty; Protected = Set.empty; Next = 0 }
       Sort =
           { SortForm = Map.empty

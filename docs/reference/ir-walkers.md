@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-543 hand-written IR walkers in src/: 167 in state 2, 355 in state 3, 21 open findings, 0 unclassified.
+554 hand-written IR walkers in src/: 168 in state 2, 365 in state 3, 21 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -131,17 +131,17 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenCuda.fs | `walk` | 5 | 3 | spine -- follows the kernel body's let chain through bindLet; default renderScalar tail = "the body's scalar value", safe because renderScalar is the device evaluator (it refuses unlisted nodes through err) |
 | src/CodeGenCuda.fs | `coIterationGuardLines/valuesInScope` | 4 | 2 | generic descent |
 | src/CodeGenCuda.fs | `materializeApplyOperands/valuesInScope` | 4 | 2 | generic descent |
-| src/CodeGenExpr.fs | `kernelOwnedLet/walk` | 22 | 2 | generic descent |
+| src/CodeGenExpr.fs | `kernelOwnedLet/walk` | 35 | 2 | generic descent |
 | src/CodeGenExpr.fs | `orderFreeComponent` | 14 | 2 | generic descent |
 | src/CodeGenExpr.fs | `exprToCppCore` | 297 | 2 | generic descent |
-| src/CodeGenExpr.fs | `renderAppExpr` | 77 | 2 | exhaustive (no default arm) |
+| src/CodeGenExpr.fs | `renderAppExpr` | 85 | 2 | exhaustive (no default arm) |
 | src/CodeGenExpr.fs | `renderProdSumExpr/isParam` | 4 | 2 | generic descent |
 | src/CodeGenExpr.fs | `renderIndexExpr` | 380 | 3 | evaluator -- chain of named read attempts (compound, wreath, lazy compact, dense partial sub-view); each default None = "not this read form", safe because the chain ends in rawSubscript, the ordinary positional read |
 | src/CodeGenExpr.fs | `renderReduceExpr` | 262 | 3 | evaluator -- renders an expression-position fold; the defaults pick the general IIFE path, "not a bare range", "dense operand", "guard needed", and a kernel that is neither callable nor a function value is refused (exprError) |
-| src/CodeGenExpr.fs | `bindInlineArrayCall` | 23 | 3 | whitelist -- binds an inline array call once; the free is admitted only for a FreshPool dense AllocDense unsymmetric call result; default "" = "no free", safe because the binding then leaks instead of dangling (G221) |
+| src/CodeGenExpr.fs | `bindInlineArrayCall` | 24 | 3 | whitelist -- binds an inline array call once; the free is admitted only for a FreshPool dense AllocDense unsymmetric call result; default "" = "no free", safe because the binding then leaks instead of dangling (G221) |
 | src/CodeGenExpr.fs | `kernelLetCopy` | 69 | 3 | spine -- copies an assignable kernel-local let mut c = G of a supported stored array; the effect visitor flags every IRAssign, call (IRApp view covers IRAppAt) and callable reference; defaults keep the plain binding exactly where the interpreter aliases |
 | src/CodeGenExpr.fs | `kernelLetCopy/elementOnly` | 13 | 2 | generic descent |
-| src/CodeGenExpr.fs | `renderLetExpr` | 111 | 2 | exhaustive (no default arm) |
+| src/CodeGenExpr.fs | `renderLetExpr` | 118 | 2 | exhaustive (no default arm) |
 | src/CodeGenExpr.fs | `renderUnitStmts` | 78 | 2 | exhaustive (no default arm) |
 | src/CodeGenExpr.fs | `renderExtentExpr` | 80 | 3 | evaluator -- renders extents(a, dim): gather bind, group length, static literal, run-time extents table, range extent; the defaults fall to the general table read, and a non-array operand is refused (exprError) |
 | src/CodeGenExpr.fs | `renderExtentExpr/namesOnlyInScope` | 4 | 2 | generic descent |
@@ -151,8 +151,10 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenExprSupport.fs | `i64SplitReachOf/calls` | 5 | 2 | generic descent |
 | src/CodeGenExprSupport.fs | `computeExtentsOnlyGroupBys/scan` | 8 | 2 | generic descent |
 | src/CodeGenExprSupport.fs | `computeReboundVarIds/storeRoot` | 10 | 3 | spine -- follows an assignment target's chain (field, tuple projection, non-array subscript) to the binding it rebinds; default None = "rebinds no captured binding": the store lands in array cells a copied wrapper shares, or the root is an IRParam (no closure captures it by id), or the target is one renderAssignExpr refuses (LVOther), so a by-value capture never misses a write |
+| src/CodeGenExprSupport.fs | `rowValueIsFresh` | 6 | 3 | spine -- lets and if arms down to the body's value; default false = "not proved fresh", safe because the row is then copied and not freed (a leak, never a free of shared storage) |
 | src/CodeGenExprSupport.fs | `branchingReturnMaterializes` | 6 | 3 | spine -- follows the return spine (if / match arms, let tails); default isNonExpressionNode leaf = "this leaf's own verdict", safe because genFuncBodyScoped only uses true to refuse early with an accurate message, false keeps the general return path |
 | src/CodeGenExprSupport.fs | `evalDepIdxExtent` | 17 | 3 | evaluator -- statically evaluates a DepIdx inner-extent formula (int literal, the outer var, + - * / %, negation); default None = "not static", safe because the _lens table builder then refuses the literal |
+| src/CodeGenExprSupport.fs | `freshReturnOwnsJoinExtents/tail` | 13 | 3 | whitelist -- only a tail join or a direct forwarding call proves heap extents; lets follow their body, every other return and recursion declines (leak, never a static/borrowed delete) |
 | src/CodeGenExprSupport.fs | `flatTupleProjection/peel` | 4 | 3 | spine -- peels an IRTupleProj chain to its root; default (root, steps) = "the root", safe because flatTupleProjection answers Some only for an IRVar root in flatTupleIdsCell and otherwise the ordinary tuple-projection render runs |
 | src/CodeGenExprSupport.fs | `domainMapKernelPure/ok` | 14 | 2 | generic descent |
 | src/CodeGenFusion.fs | `unrollLetChain` | 6 | 3 | spine -- unrolls an IRLet chain into statements; default ([], expr) = "end of the chain, the return expression", which every caller renders through the general path |
@@ -173,6 +175,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenLoopNest.fs | `arrayLitScalarLeaves` | 17 | 3 | whitelist -- the scalar leaves of a rectangular array literal; default = type test: array / tuple / unit leaf -> None ("not a scalar cell"), safe because the row-write emitter then keeps the generic copy path; a scalar leaf is one cell |
 | src/CodeGenLoopNest.fs | `certifyRank1WindowReads/body` | 28 | 3 | whitelist -- certifies a streamed segment's kernel body (literals, scalar vars / params, elementwise ops, if, let, certified halo reads, capture-free scalar callees); default false = "uncertified", safe because the caller then refuses the segment form |
 | src/CodeGenLoopNest.fs | `tryCertifyRank2BandPeels/body` | 27 | 3 | whitelist -- certifies a Float64 zip kernel body (float literals, params, locals, + - * /, negation, let, flagged Float64 callees); default false = "uncertified", safe because require then refuses the form |
+| src/CodeGenLoopNest.fs | `mixedRowOwnership/pair` | 21 | 3 | spine -- preserves lets and if arms and pairs their return leaves with a proof; default false ownership keeps unknown forms borrowed, so nestRowWriteLines never frees an unproved leaf |
 | src/CodeGenLoopNest.fs | `nestRowWriteLines/renderLetPrefix` | 12 | 3 | spine -- renders the let prefix of a literal-row kernel body as scoped locals; default (nm, acc) = "end of the prefix", safe because literalTailOf proved the tail is the array literal whose leaves are stored next |
 | src/CodeGenLoopNest.fs | `tryGenRowFoldJamNest/collect` | 5 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `extractLiteralValues` | 12 | 3 | whitelist -- the scalar literal leaves of an array literal, row-major; default [] = "not a literal leaf", safe because every caller compares the count with the expected cell count and takes the per-element exprToCpp path or refuses (ragged, DepIdx) |
@@ -385,7 +388,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/Interp/Print.fs | `printBindingsOnly/unwrapMaterialization` | 4 | 3 | spine -- peels `\|> compute`; default e = "the materialization node", safe because the ragged-peel test at printArrayBinding then just answers false and keeps the dense print route |
 | src/Interp/Print.fs | `printBindingsOnly/printableValue` | 6 | 3 | spine -- peels `\|> compute` to decide printability (CodeGen.printableValue twin, identical text); default true = "prints", safe because printBindings then type-dispatches and raises PrintUnsupported on what it cannot print |
 | src/LinAlgPatterns.fs | `componentPeel/lit` | 5 | 3 | whitelist -- admits an int literal through casts as a component index; default None = "not a literal component", safe because componentPeel then answers None and the row-contraction pattern declines |
-| src/LoopLength.fs | `work` | 48 | 2 | generic descent |
+| src/LoopLength.fs | `work` | 51 | 2 | generic descent |
 | src/LoopLength.fs | `foldBody` | 8 | 3 | spine -- a join's tuple of kernels, then the kernel's callable; default = "one kernel", safe because one that does not resolve is Unpriced (the loop keeps its threads) |
 | src/Lowering.fs | `joinDeferrableIdsMany/leavesOf` | 4 | 3 | spine -- leaves of an IRFusion tree; default [other] = "a leaf", safe because joinDeferrableIdsMany counts a join ref only for an apply/var leaf, so an unlisted leaf leaves its id forced by S2 |
 | src/Lowering.fs | `forceBareCombinatorLetsExcept` | 19 | 2 | generic descent |
@@ -533,12 +536,15 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/OptimizePrivateMemo.fs | `planModuleFull/binderTotal` | 56 | 3 | whitelist -- a deferred binder whose whole fill is proved unable to fail (an alias of a total one, or a map whose kernel Blade.IRTotality.auditApply admits over operands proved stored (storedArrayProof) / total deferred / plain ranges with literal or stored-scalar bounds, every array the kernel captures total or proved stored too -- the Lowering binderTotal reading); default false = "may fail", safe because the fill then stays lazy or locked at the first executed use (never eager) |
 | src/OptimizePrivateSpool.fs | `scalarBody` | 6 | 3 | whitelist -- admits Float64 literals, listed Float64 vars and + - * / and negation of them; default false = "not admitted", safe because tryPlan's kernel pattern then fails and the private spool plan is not formed |
 | src/OptimizeRecFold.fs | `wrAuditRegion/walk` | 39 | 2 | generic descent |
-| src/OptimizeRecFold.fs | `wrTryRegion/find` | 26 | 2 | generic descent |
+| src/OptimizeRecFold.fs | `wrTryRegion/find` | 30 | 2 | generic descent |
 | src/OptimizeRecFold.fs | `wrTryRegion/go` | 7 | 2 | generic descent |
 | src/OptimizeRecFold.fs | `wrTryRegion/closed` | 10 | 3 | whitelist -- admits a seed of literals, scalar names bound before the recursion and never assigned, arithmetic and if; default false = "not closed", safe because seedOk then fails and wrTryRegion's admit declines the fold |
 | src/OptimizeRecFold.fs | `windowRecFoldsModule/chainOf` | 4 | 3 | spine -- splits a let chain into (statements, final value); default ([], e) = "end of the chain", safe because each caller (wrTryRegion, wrAuditRegion, the interval upTo) matches the final value's shape or includes it, else declines |
 | src/OptimizeRecFold.fs | `windowRecFoldsModule/simple` | 6 | 3 | whitelist -- admits type-carried extents of literals, names and scalar arithmetic; default false = "computes", safe because typeCarriedSimple then fails and wrTryRegion's typesQuiet declines the ring |
 | src/OptimizeRecFold.fs | `windowRecFoldsModule/visit` | 16 | 2 | generic descent |
+| src/OptimizeRecFold.fs | `windowRecFoldsModule/constInt` | 13 | 3 | whitelist -- evaluates literals, integer constants, + - *, integer casts and lets of those; default None = "not a constant", safe because the caller then keeps the subscript and its check |
+| src/OptimizeRecFold.fs | `windowRecFoldsModule/constTrue` | 8 | 3 | whitelist -- evaluates && and the two comparisons of a range check over constInt; default false = "not proved", safe because the subscript then keeps its check |
+| src/OptimizeRecFold.fs | `windowRecFoldsModule/go` | 8 | 3 | spine -- a checked subscript's lets and checks down to its value; default constInt = None for another form, safe because the subscript then stays as written |
 | src/OptimizeRecFold.fs | `windowRecFoldsModule/rw` | 19 | 2 | exhaustive (no default arm) |
 | src/OptimizeRecFold.fs | `windowRecFoldsModule/descend` | 5 | 3 | spine -- after a ring rewrite, follows the new prefix lets to the trajectory's own let to keep rewriting its tail; default x = "not found", safe because windowRecFoldsModule then leaves that tail as written (no further ring) |
 | src/OptimizeRecFold.fs | `windowRecFoldsModule/rwInner` | 5 | 2 | generic descent |
@@ -548,6 +554,10 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/OptimizeRecompute.fs | `selectRecomputeModule/descend` | 6 | 3 | spine -- follows let spines and if / match arms to plan recomputes; default e = "no spine here", returned unchanged, safe because selectRecomputeModule only rewrites spines it planned (no plan = as written) |
 | src/OptimizeRecompute.fs | `selectRecomputeModule/processSpine` | 155 | 3 | spine -- plans each computed let of a spine against its later readers; default arms decline a reader that is not a fold or pointwise map (classify) and skip a non-candidate let, safe because selectRecomputeModule then keeps the pool |
 | src/OptimizeRecompute.fs | `selectRecomputeModule/flatten` | 4 | 3 | spine -- splits the spine into lets and tail; default (lets, t) = "end of the spine", safe because processSpine adds the tail to the readers and to the interval the write check audits |
+| src/OptimizeRowDest.fs | `rowCopyNest/go` | 11 | 3 | whitelist -- the desugar's full row-copy nest, outermost loop in; default None = "not a row copy", safe because the copy is then emitted as written |
+| src/OptimizeRowDest.fs | `planRowDest/apart` | 15 | 3 | whitelist -- rows the zero-history guard selects, names down to their values, values that name no alias; default false = "may be row n", safe because the plan declines and the copy stays |
+| src/OptimizeRowDest.fs | `planRowDest/walk` | 26 | 2 | generic descent |
+| src/OptimizeRowDest.fs | `planRowDest/atCall` | 5 | 3 | spine -- the step value's lets down to its call; default = "no call at the end", safe because the copy then stays |
 | src/OptimizeSiblingFolds.fs | `sfWalk/go` | 31 | 3 | whitelist -- finds folds and calls in unconditional, once-evaluated positions; default e = "not a candidate position", returned unchanged, safe because discovery and rewrite share sfWalk's ordinals, so an unlisted fold is neither joined nor moved |
 | src/OptimizeSiblingFolds.fs | `sfProcessRegion/structural` | 6 | finding | K10b-F3 |
 | src/OptimizeSiblingFolds.fs | `shareSiblingFoldsModule/sfTotal` | 48 | finding | K10b-F4 |
@@ -562,6 +572,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/OptimizeSliceWrites.fs | `fuseSliceWritesModule/outsideOk` | 21 | 2 | exhaustive (no default arm) |
 | src/OptimizeSliceWrites.fs | `fuseSliceWritesModule/walk` | 11 | 2 | generic descent |
 | src/OptimizeSliceWrites.fs | `fuseSliceWritesModule/rwInner` | 8 | 2 | generic descent |
+| src/OptimizeSliceWrites.fs | `storeLiteralRowsModule/literalTail` | 5 | 3 | spine -- a step value's lets down to its literal; default None = "no literal at the end", safe because the copy loop then stays |
 | src/OptimizeSliceWrites.fs | `fuseRowFoldsModule/walk` | 10 | 2 | generic descent |
 | src/OptimizeSliceWrites.fs | `fuseRowFoldsModule/chainOf` | 4 | 3 | spine -- splits a let chain into (statements, final value); default ([], e) = "end of the chain", safe because tryAt matches the final value and the last statement's shape (a buffer var, a for-range) or declines |
 | src/OptimizeSliceWrites.fs | `fuseRowFoldsModule/unitTail` | 5 | 3 | whitelist -- admits a let chain ending in the unit literal; default false = "may stop early or yield a value", safe because tryAt's admission then declines the row-fold fusion |

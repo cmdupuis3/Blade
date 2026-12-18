@@ -1,0 +1,151 @@
+// Pi by the Rabinowitz-Wagon spigot, nine digits a pass, in tiles, on threads.
+//
+// After github.com/robert-e-roy/myPi (c-mt/pi.c), and like it in all three
+// ways: groups of nine digits, passes that run in parallel, and passes that
+// skip the positions too far right to matter. pi_wave9.blade explains the
+// arithmetic; this program differs in how the cells are visited.
+//
+// The cells (pass p, position i) form a rectangle, and a cell needs only the
+// one above it (the remainder pass p-1 left at i) and the one to its right
+// (the carry from i+1 in the same pass). Cut the rectangle into tiles of
+// `lanes` passes by `width` positions and the same holds for tiles, so all
+// the tiles of one anti-diagonal can run at once: `diagonal` is a threaded map
+// over the rows of tiles, and `heads` a recurrence over the diagonals.
+//
+// A tile takes the carries entering on its right edge and the remainders
+// entering at its top, and hands on the same two things at its left and bottom
+// edges. Both travel in one array: `lanes` carries, then `width` remainders.
+// Inside, the tile is pi_wave9's wavefront again, `lanes` passes abreast: the
+// last pass's cell of every step is the bottom edge, and the final row holds
+// the carries that leave.
+
+let static n = 100000                       // decimal digits wanted (and at least 20 to spare)
+let static lanes = 256                      // passes in a tile
+let static width = 4096                     // positions in a tile
+let static hands = 16                       // tile rows are dealt out like cards to this many hands,
+let static per = 3                          //   `per` rows each: a hand is one thread's share
+let static tile_rows = hands * per
+let static tile_cols = ((n + 20) * 10 / 3 + width) / width
+let static passes = tile_rows * lanes       // at least 1 + (n + 27) / 9
+let static len = tile_cols * width          // mixed-radix positions
+let static ports = lanes + width
+let static ticks = lanes + width - 1        // steps of a tile's wavefront
+let static diags = tile_rows + tile_cols
+
+type Lane = Idx<lanes>
+type Col = Idx<width>
+type Port = Idx<ports>
+type Tick = Idx<ticks>
+type TileRow = Idx<tile_rows>
+type Diag = Idx<diags>
+type Pass = Idx<passes>
+
+let base: Float64 = 1000000000.0
+let lane_no: Array<Float64 like Lane> = Float64(0..lanes)
+
+/// One step of a tile's wavefront. Lane p stands on column q = t - p of the
+/// tile, position first - q. It is 0 before it enters (q < 0) and keeps its
+/// last x once it has left (q >= width). `top` is the remainder above lane 0,
+/// `enter` the carry for the one lane that enters at this step.
+function advance(prev: Array<Float64 like Lane>, t: Float64, top: Float64, enter: Float64, first: Float64) -> Array<Float64 like Lane> = {
+    let wide = Float64(width)
+    // the carry out of each lane's previous cell, one position to the right
+    let carry = method_for(zip(prev, lane_no)) <@> lambda(x, p) -> {
+        let i = first - (t - 1.0 - p)
+        let place = if i > 1.0 then i else 1.0
+        floor(x / (2.0 * place - 1.0))
+    } |> compute
+    // x = base * (the remainder the lane above left here) + (the carry from the right) * i
+    method_for(zip(range<Lane>, prev, carry, lane_no)) <@> lambda(p, held, c, pn) -> {
+        let q = t - pn
+        let i = first - q
+        let place = if i > 1.0 then i else 1.0
+        let radix = if i > 1.0 then base else 0.0
+        let x_above = if p > 0 then prev(p - 1) else top
+        let c_above = if p > 0 then carry(p - 1) else 0.0
+        let c_right = if q == 0.0 then enter else c
+        let x = radix * (x_above - c_above * (2.0 * place - 1.0)) + c_right * place
+        let running = if q < wide then x else held
+        if q < 0.0 then 0.0 else running
+    } |> compute
+}
+
+/// Tile (a, b): `right` holds the edges of the tile to its right, `above` those
+/// of the tile above. Above the first tile row is the untouched array, 2
+/// everywhere; nothing is carried into the first tile column.
+function tile(right: Array<Float64 like Port>, above: Array<Float64 like Port>, a: Int64, b: Int64) -> Array<Float64 like Port> = {
+    let first = Float64(Int64(len) - b * Int64(width))
+    let rec wave: Array<Float64 like Tick, Lane> =
+        match wave with
+        | zero -> zero
+        | prefix :: t -> prefix :: {
+            let tick = Int64(t)
+            let given = if tick < Int64(width) then above((Int64(lanes) + tick : Port)) else 0.0
+            let top = if a > 0 then given else 2.0
+            let enter = if b > 0 && tick < Int64(lanes) then right((tick : Port)) else 0.0
+            advance(prefix(t - 1), Float64(t), top, enter, first)
+        }
+    let last_lane = method_for(wave) <@> lambda(row: Array<Float64 like Lane>) -> row((lanes - 1 : Lane)) |> compute
+    let final_row = wave((ticks - 1 : Tick))
+    let left_den = 2.0 * (first - Float64(width) + 1.0) - 1.0
+    let carries = method_for(final_row) <@> lambda(x) -> floor(x / left_den) |> compute
+    let remainders = method_for(range<Col>) <@> lambda(q) -> {
+        let x = last_lane((Int64(q) + Int64(lanes) - 1 : Tick))
+        let den = 2.0 * (first - Float64(q)) - 1.0
+        x - floor(x / den) * den
+    } |> compute
+    join(carries, remainders, 0)
+}
+
+function rest(edges: Array<Float64 like Port>, keep: Float64) -> Array<Float64 like Port> = edges * keep
+
+/// One anti-diagonal of tiles from the one before. Slot j is tile row
+/// a = (j % per) * hands + j / per, so each hand gets rows from all over the
+/// triangle of work. A row that is finished keeps its edges; a tile wholly to
+/// the right of what its passes still need (30 positions fewer a pass) hands on
+/// zeros, as a pass that starts there would.
+function diagonal(prev: Array<Float64 like TileRow, Port>, d: Int64) -> Array<Float64 like TileRow, Port> =
+    method_for(range<TileRow>) <@> lambda(slot) where omp(slot: 1) -> {
+        let j = Int64(slot)
+        let a = (j % Int64(per)) * Int64(hands) + j / Int64(per)
+        let b = d - a
+        // the slot of tile row a - 1
+        let up = if a % Int64(hands) > 0 then j - Int64(per) else if a > 0 then j + Int64(per) * Int64(hands - 1) - 1 else 0
+        let done: Float64 = if b >= Int64(tile_cols) then 1.0 else 0.0
+        let needed = (b + 1) * Int64(width) > 30 * a * Int64(lanes)
+        if b >= 0 && b < Int64(tile_cols) && needed then tile(prev(slot), prev((up : TileRow)), a, b)
+        else rest(prev(slot), done)
+    } |> compute
+
+function heads() -> Array<Float64 like TileRow, Port> = {
+    let rec grid: Array<Float64 like Diag, TileRow, Port> =
+        match grid with
+        | zero -> zero
+        | prefix :: d -> prefix :: diagonal(prefix(d - 1), Int64(d))
+    grid((diags - 1 : Diag))
+}
+
+// What reached position 1 in each pass: the carries of the last tile column.
+let finished = heads()
+let head = method_for(range<Pass>) <@> lambda(p) -> {
+    let a = Int64(p) / Int64(lanes)
+    let j = (a % Int64(hands)) * Int64(per) + a / Int64(hands)
+    Int64(floor(finished((j : TileRow), (Int64(p) % Int64(lanes) : Port))))
+} |> compute
+
+// Position 1 is an ordinary base-`base` digit: it keeps head mod base, and
+// hands on the rest plus what it kept from the pass before (2 at the start).
+let raw = method_for(range<Pass>) <@> lambda(p) ->
+    (if p > 0 then head(p - 1) % 1000000000 else 2) + head(p) / 1000000000 |> compute
+
+// A raw group can be `base` itself, a carry into the group before it. Carries
+// run right to left, so settle them from the last group.
+let last: Int64 = Int64(passes) - 1
+let rec settled: Array<Int64 like Pass> =
+    match settled with
+    | zero -> zero
+    | prefix :: j -> prefix :: raw((last - j : Pass)) + prefix(j - 1) / 1000000000
+
+/// The digits of pi: "3", then nine digits a group (the groups past n are not
+/// reliable and are dropped by the reader).
+let groups = method_for(range<Pass>) <@> lambda(p) -> settled((last - p : Pass)) % 1000000000 |> compute

@@ -1,0 +1,42 @@
+// Edit distance between two strings over a four-letter alphabet, in the order
+// the recurrence is written: one row per letter of `a`, and inside a row one
+// cell after another, because a cell reads the cell to its left.
+//
+//     d(i, j) = min(d(i, j-1) + 1, d(i-1, j) + 1, d(i-1, j-1) + (a(i) != b(j)))
+//
+// Cell (i, j) here is the distance between the first i+1 letters of `a` and the
+// first j+1 of `b`; the row and column of the empty prefixes are the guards.
+
+let static n = 2000
+let static m = 2100
+
+type I = Idx<n>
+type J = Idx<m>
+
+let a: Array<Int32 like I> = method_for(range<I>) <@> lambda(i) -> Int32((Int64(i) * 7 + Int64(i) / 3) % 4) |> compute
+let b: Array<Int32 like J> = method_for(range<J>) <@> lambda(j) -> Int32((Int64(j) * 5 + Int64(j) / 7) % 4) |> compute
+
+function least(x: Int32, y: Int32) -> Int32 = if x < y then x else y
+
+function distance() -> Int32 = {
+    let rec table: Array<Int32 like I, J> =
+        match table with
+        | zero -> zero
+        | prefix :: i -> prefix :: {
+            let ai = a(i)
+            let rec row: Array<Int32 like J> =
+                match row with
+                | zero -> zero
+                | done :: j -> done :: {
+                    let left = if j > 0 then done(j - 1) else Int32(i) + 1
+                    let up = if i > 0 then prefix(i - 1, j) else Int32(j) + 1
+                    let diag = if i > 0 then (if j > 0 then prefix(i - 1, j - 1) else Int32(i)) else Int32(j)
+                    let cost = if ai == b(j) then 0 else 1
+                    least(least(left, up) + 1, diag + cost)
+                }
+            row
+        }
+    table((n - 1 : I), (m - 1 : J))
+}
+
+let d = distance()

@@ -1270,6 +1270,34 @@ let freshReturnOf (calleeExpr: IRExpr) : FreshReturn =
     | Some c -> (freshReturnFactsCell ()).Value |> Map.tryFind c.Id |> Option.defaultValue NotFresh
     | None -> NotFresh
 
+/// ROW DESTINATION (Blade.OptimizeRowDest): the row argument's cell type, and
+/// the trailing parameter a planned step function declares for it.
+let rowDestElem (p: Blade.OptimizePlans.RowDestPlan) : string =
+    match inferExprType p.Row with
+    | ArrayElem at -> elemTypeToCpp at.ElemType
+    | _ -> "double"
+/// The plan of the step function in callee position.
+let rowDestPlanOf (callee: IRExpr) : Blade.OptimizePlans.RowDestPlan option =
+    match callee with
+    | IRVar (fid, _) -> Blade.OptimizeRowDest.RowDestTable.tryCallee fid
+    | _ -> None
+let rowDestParams (f: IRId) : (string * string) list =
+    match Blade.OptimizeRowDest.RowDestTable.tryCallee f with
+    | Some p -> [ ($"Array<{rowDestElem p}, {p.Cells.Length}>", "__row_dest") ]
+    | None -> []
+
+/// Is the row a map's kernel body yields ALWAYS storage its own callee made
+/// (G518)? A call of a fresh-returning function, behind any lets and on every
+/// side of an `if`: the row copy then frees it. A branch that hands a view
+/// through (`if c then f(r) else r`) answers no, and the row stays leaked.
+// WALKER: spine -- lets and if arms down to the body's value; default false = "not proved fresh", safe because the row is then copied and not freed (a leak, never a free of shared storage)
+let rec rowValueIsFresh (body: IRExpr) : bool =
+    match body with
+    | IRApp (f, _, _) -> freshReturnOf f = FreshPool
+    | IRLet (_, _, rest) -> rowValueIsFresh rest
+    | IRIf (_, a, b) -> rowValueIsFresh a && rowValueIsFresh b
+    | _ -> false
+
 // ---------------------------------------------------------------------------
 // Kernel body: expression-shaped, or call the lifted callable?
 // (docs/plan-kernel-body-materialization.md sections 3 and 5, stage S2)
@@ -1356,13 +1384,24 @@ let rec internal branchingReturnMaterializes (e: IRExpr) : bool =
 /// a whole-array use of the map in the body) is routed through the call too: the
 /// lifted body evaluates the map privately at its executing statement, where an
 /// inlined body would name a map nothing declared (decision 6, L18).
+///
+/// So is a body that NAMES AN ARRAY A CALL MADE (G519: `lambda(s) -> { let m =
+/// half(u); m(5) }`). It renders inline, but the inline block has no scope exit
+/// to free `m` at, so it leaked once a cell; the lifted body frees it.
+let private bindsFreshCallArray (body: IRExpr) : bool =
+    body |> existsIRExpr (fun e ->
+        match e with
+        | IRLet (_, IRApp (f, _, ty), _) ->
+            (match ty with ArrayElem at -> isFreeableDenseArrayType at | _ -> false) && freshReturnOf f = FreshPool
+        | _ -> false)
+
 let routeKernelBodyThroughCall (info: ApplyInfo) (cg: LoopNestCodeGen) : LoopNestCodeGen =
     let namesDeferredModuleValue =
         match resolveKernel info.Kernel with
         | Some rk -> rk.Callable.Captures |> List.exists (fun c -> isDeferredCaptureMarker c.Id)
         | None -> false
     if cg.HasReynolds || cg.IsAntisymmetric then cg
-    elif kernelBodyIsExpressionShaped cg.KernelExpr && not namesDeferredModuleValue then cg
+    elif kernelBodyIsExpressionShaped cg.KernelExpr && not namesDeferredModuleValue && not (bindsFreshCallArray cg.KernelExpr) then cg
     else
         match resolveKernel info.Kernel with
         | Some rk when not (List.isEmpty rk.Callable.Params)
@@ -1581,6 +1620,56 @@ let emitExtentsTable (ind: string) (extentsName: string) (rank: int)
         (($"{ind}size_t* {extentsName} = new size_t[{rank}];")
          :: (dims |> List.mapi (fun d (e, _) -> $"{ind}{extentsName}[{d}] = {e};")),
          Some extentsName)
+
+/// The join's shape table, shared by its producer and returned-table proof.
+/// Names affect only the rendered reads; literal flags come from the same
+/// extentDimOfArray decision emitExtentsTable consumes.
+let joinExtentDims (at: IRArrayType) (sources: (IRExpr * string) list) (dim: int) : (string * bool) list =
+    let joinedDims =
+        sources |> List.map (fun (x, s) ->
+            match inferExprType x with
+            | ArrayElem st -> extentDimOfArray st s dim
+            | _ -> ($"{s}.extents[{dim}]", false))
+    let joined = (joinedDims |> List.map fst |> String.concat " + ", joinedDims |> List.forall snd)
+    let firstName = sources |> List.head |> snd
+    [ for d in 0 .. at.IndexTypes.Length - 1 ->
+        if d = dim then joined else extentDimOfArray at firstName d ]
+
+/// G515: a returned join owns its heap shape table as well as its data.
+/// This proves ONLY table provenance; each consumer still needs its existing
+/// FreshPool, layout and escape/retention admission before freeing anything.
+/// Inspect the emitting callee's body, never its caller-specialized result type.
+let freshReturnOwnsJoinExtents (callee: IRExpr) : bool =
+    let rec fromCall (seen: Set<IRId>) (f: IRExpr) =
+        StackGuard.check "returned join extents" Blade.Ast.noSpan
+        match resolveCallable f with
+        | Some c when not (seen.Contains c.Id) && freshReturnOf f = FreshPool ->
+            tail (seen.Add c.Id) c.Body
+        | _ -> false
+    // WALKER: whitelist -- only a tail join or a direct forwarding call proves heap extents; lets follow their body, every other return and recursion declines (leak, never a static/borrowed delete)
+    and tail (seen: Set<IRId>) (e: IRExpr) =
+        StackGuard.check "returned join extents" Blade.Ast.noSpan
+        match e with
+        | IRLet (_, _, body) -> tail seen body
+        | IRJoin ((first :: _ as arrs), dim) ->
+            match inferExprType first with
+            | ArrayElem at when not at.IndexTypes.IsEmpty && dim >= 0 && dim < at.IndexTypes.Length ->
+                // Only the flags are used: no operand is rendered or evaluated.
+                joinExtentDims at (arrs |> List.map (fun a -> (a, ""))) dim
+                |> List.exists (snd >> not)
+            | _ -> false
+        | IRApp (f, _, _) -> fromCall seen f
+        | _ -> false
+    fromCall Set.empty callee
+
+/// Snapshot the ORIGINAL table at a call binding. A later owned move can
+/// repoint the wrapper; scope exit must never delete that replacement's table.
+/// Registration keeps the table under the pool's existing owner/escape guard.
+let bindReturnedJoinExtents (ind: string) (callee: IRExpr) (name: string) : string list * string option =
+    if not (freshReturnOwnsJoinExtents callee) then ([], None)
+    else
+        let ex = avoidUserSpelled (name + "__owned_extents")
+        ([ $"{ind}const size_t* {ex} = {name}.extents;" ], Some ex)
 
 /// A `group_by` result's extents table (G1): `[ngroups, 0, offsets[0 ..
 /// ngroups]]` -- slot 1 is ragged, and the grouping's offsets ride along, so

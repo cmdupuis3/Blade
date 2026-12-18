@@ -1,0 +1,56 @@
+// TEST: The caller frees a recursion a function returns, whole or by column
+// The trajectory a function hands back, and the column a ring leaves beside its
+// recursion, are storage the function made: one array a call was leaked.
+type T = Idx<11>
+type I = Idx<5>
+type Part = Idx<2>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+let a: A = [1.0, 2.0, 3.0, 4.0, 5.0]
+let mut kept: A = [0.0, 0.0, 0.0, 0.0, 0.0]
+function back(u: A) -> A = method_for(range<I>) <@> lambda(i) -> u((4 - i : I)) * 0.5 |> compute
+function whole(u: A) -> Array<Float64 like T, I> = {
+    let rec w: Array<Float64 like T, I> =
+        match w with
+        | zero -> zero
+        | zero :: t -> zero :: u
+        | prefix :: t -> prefix :: back(prefix(t - 1))
+    w
+}
+function line(c: Float64) -> Array<Float64 like T> = {
+    let rec x: Array<Float64 like T> =
+        match x with
+        | zero -> zero
+        | prefix :: t -> prefix :: prefix(t - 1) * 0.5 + c
+    x
+}
+// a two-cell state stored as a literal, and the column of its second cell
+function carries(d: Int64) -> Array<Int64 like T> = {
+    let rec s: Array<Int64 like T, Part> =
+        match s with
+        | zero -> zero
+        | prefix :: t -> prefix :: {
+            let x = 10 * prefix(t - 1, 0) + 7 + Int64(t)
+            let q = x / d
+            [x - q * d, q]
+        }
+    method_for(s) <@> lambda(row: Array<Int64 like Part>) -> row(1) |> compute
+}
+// the row is kept in module storage, by its cells: the trajectory is still freed
+function keeps(u: A) -> Array<Float64 like T, I> = {
+    let w = whole(u)
+    kept = w((10 : T))
+    w
+}
+let w = whole(a)
+let c = carries(3)
+// EXPECT: c = [2, 6, 3, 3, 7, 4, 4, 8, 5, 5, 9]
+let visits = method_for(range<Trips>) <@> lambda(k) -> {
+    let s = Float64(k)
+    reduce(whole(a), (+), axes = 2) + reduce(line(s), (+)) + Float64(reduce(carries(3), (+)))
+} |> compute
+let total = reduce(visits, (+))
+let last = keeps(a)
+let sum_kept = reduce(kept, (+)) + last(0, 1)
+// EXPECT: total = 19040.17578125
+// EXPECT: sum_kept = 2.0146484375

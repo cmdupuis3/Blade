@@ -985,6 +985,16 @@ let private ompMinLengthCases : (string * string * string * string list * string
       // the same 1,003 cells: an exp weighs 32 cells, a division 1
       ("min_length_weighs_exp", "2000", vec 1003 + map "exp(v)", [ team ], [ "[omp] requested" ])
       ("min_length_weighs_division", "2000", vec 1003 + map "1.0 / v", [ team ], [ "[omp] requested" ])
+      // a subscript checked at run time (BL8006) is priced, not a reason to thread (G516)
+      ("min_length_prices_a_checked_subscript", "5000",
+       vec 1003 + "let y = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> (if i > 0 then x(i - 1) else 0.0) |> compute\n",
+       [ "plain cells long, under the 5,000" ], [ team ])
+      ("min_length_prices_a_checked_cast", "5000",
+       vec 1003 + "let y = method_for(0..1003) <@> lambda(i) where omp(i: 1) -> x((1002 - i : I)) |> compute\n",
+       [ "plain cells long, under the 5,000" ], [ team ])
+      ("min_length_long_checked_loop_is_threaded", "1000",
+       vec 1003 + "let y = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> (if i > 0 then x(i - 1) else 0.0) |> compute\n",
+       [ team ], [ "[omp] requested" ])
       // a short outer loop over long inner folds is long
       ("min_length_counts_inner_folds", "100000",
        "type I = Idx<7>\ntype J = Idx<30011>\nlet a = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i + j) |> compute\n"

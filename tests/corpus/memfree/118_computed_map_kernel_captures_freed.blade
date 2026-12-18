@@ -1,0 +1,47 @@
+// TEST: A computed map's kernel captures are freed with their scope
+// G515: `c` is read only by the kernel of the let-bound computed map `m`. It
+// was pinned as a capture and leaked once a call; the pool-reuse plan hid that
+// wherever a later array of the same size took c's pool, which a join cannot.
+type I = Idx<4>
+type J = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+let one: Array<Float64 like Idx<1>> = [2.0]
+function joined(u: A) -> A = {
+    let c = u * 0.5 |> compute
+    let m = method_for(range<J>) <@> lambda(p) -> c((Int64(p) : I)) |> compute
+    join(one, m, 0)
+}
+function halo_joined(u: A) -> A = {
+    let c = u * 0.5 |> compute
+    let m = method_for(halo<I, [-1, 0]>) <@> lambda(w) -> c(w(0)) - c(w(-1)) |> compute
+    join(one, m, 0)
+}
+// the kernel hands back a ROW of the captured array: its cells are copied
+function rows(u: A) -> Array<Float64 like Idx<2>, I> = {
+    let g = method_for(range<J>, u) <@> lambda(i, x) -> Float64(i) * x |> compute
+    let m = method_for(range<Idx<2>>) <@> lambda(k) -> g((Int64(k) + 1 : J)) |> compute
+    m
+}
+// the map leaves in a tuple, beside a fold of it
+function pair(u: A) = {
+    let c = u * 0.5 |> compute
+    let m = method_for(range<J>) <@> lambda(p) -> c((Int64(p) + 1 : I)) |> compute
+    (m, reduce(m, (+)))
+}
+let j = joined(a)
+let h = halo_joined(a)
+let r = rows(a)
+let (pm, ps) = pair(a)
+function visit(k: Int64) -> Float64 = {
+    let (qm, qs) = pair(a)
+    reduce(joined(a), (+)) + reduce(halo_joined(a), (+)) + reduce(rows(a), (+), axes = 2) + qs + qm(0) + Float64(k)
+}
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> visit(Int64(k)), (+))
+// EXPECT: j = [2.0, 0.5, 1.0, 1.5]
+// EXPECT: h = [2.0, 0.5, 0.5, 0.5]
+// EXPECT: r = [[1.0, 2.0, 3.0, 4.0], [2.0, 4.0, 6.0, 8.0]]
+// EXPECT: pm = [1.0, 1.5, 2.0]
+// EXPECT: ps = 4.5
+// EXPECT: total = 2540.0

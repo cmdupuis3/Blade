@@ -593,6 +593,56 @@ let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: 
         modul.Bindings |> List.map (fun b -> { b with Value = rewriteBody b.Name moduleIds b.Value })
     { modul with Functions = newFunctions; Bindings = newBindings }
 
+// --- A literal row, stored cell by cell (gap G521) -------------------------
+//
+// A step that yields an array literal (`prefix :: { let q = ..; [x - q * d, q] }`,
+// a small state vector) lowered to a pool for the literal and the desugar's
+// copy loop, an allocation and a free a step. The literal's elements are scalars
+// computed before anything is stored, so they are bound to scalars in their own
+// order and stored one by one: the same reads, the same arithmetic, the same
+// cells. Runs after the ring passes, which read the copy loop's shape.
+// Gate: BLADE_FUSION. Plan rule `literal-row v1`.
+let storeLiteralRowsModule (modul: IRModule) (builder: IRBuilder) : IRModule =
+    if not (Blade.Toolchain.envFlag Blade.Knobs.fusion true) then modul else
+    let mentions (vid: IRId) (e: IRExpr) = existsIRExpr (fun n -> match n with IRVar (id, _) when id = vid -> true | _ -> false) e
+    let mutable fired = 0
+    // WALKER: spine -- a step value's lets down to its literal; default None = "no literal at the end", safe because the copy loop then stays
+    let rec literalTail (acc: (IRId * IRExpr) list) (e: IRExpr) =
+        match e with
+        | IRLet (id, v, b) -> literalTail ((id, v) :: acc) b
+        | IRArrayLit (elems, at) when at.IndexTypes.Length = 1 && not elems.IsEmpty && elems.Length <= 16 -> Some (List.rev acc, elems, at)
+        | _ -> None
+    let rw (e: IRExpr) =
+        match e with
+        | IRLet (sId, v, IRLet (_, IRForRange (kId, IRLit (IRLitInt 0L), IRLit (IRLitInt ext),
+                                               IRLet (_, IRAssign (IRIndex (dst, idxs, ident), IRIndex (IRVar (s, _), [ IRVar (k1, _) ], _)), IRLit IRLitUnit)), rest))
+                when s = sId && k1 = kId && not (mentions sId rest) && not (mentions sId dst) && not (mentions kId dst) ->
+            (match literalTail [] v, List.rev idxs with
+             | Some (lets, elems, at), IRVar (k2, _) :: lead
+                    when k2 = kId && int64 elems.Length = ext
+                         && (match at.ElemType with IRTScalar _ -> true | _ -> false)
+                         && not (lead |> List.exists (fun i -> mentions sId i || mentions kId i)) ->
+                fired <- fired + 1
+                let cells = elems |> List.map (fun x -> builder.FreshId (), x)
+                let stores =
+                    cells |> List.mapi (fun i (id, _) ->
+                        builder.FreshId (), IRAssign (IRIndex (dst, List.rev (IRLit (IRLitInt (int64 i)) :: lead), ident), IRVar (id, at.ElemType)))
+                List.foldBack (fun (id, x) acc -> IRLet (id, x, acc)) (lets @ cells @ stores) rest
+             | _ -> e)
+        | _ -> e
+    let body (subject: string) (e: IRExpr) =
+        let before = fired
+        let e' = mapIRExpr rw e
+        if fired > before then
+            Blade.Effects.Decisions.record
+                { Blade.Effects.Rule = "literal-row"; Version = 1; Span = Blade.Ast.noSpan; Subject = subject
+                  Outcome = Blade.Effects.Applied
+                  Evidence = [ $"{fired - before} literal row(s) stored cell by cell: no pool and no copy a step" ] }
+        e'
+    { modul with
+        Functions = modul.Functions |> List.map (fun f -> { f with Body = body f.SourceName f.Body })
+        Bindings = modul.Bindings |> List.map (fun b -> { b with Value = body b.Name b.Value }) }
+
 // --- Row-fold fusion: consume each recursive-array row while it is hot ----
 //
 // A recursion whose only consumer is a row-wise fold,

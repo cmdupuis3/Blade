@@ -1,0 +1,44 @@
+// TEST: Captures that outlive a computed map keep their storage
+// G515 controls: `c` is also named by something that outlives the statement.
+type I = Idx<4>
+type A = Array<Float64 like I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+// a returned closure reads c after the frame is gone
+function closure(u: A) -> (Int64 -> Float64) = {
+    let c = u * 0.5 |> compute
+    let m = method_for(range<I>) <@> lambda(p) -> c((3 - p : I)) |> compute
+    let k = reduce(m, (+))
+    lambda(i: Int64) -> c((i : I)) + k
+}
+// a deferred map runs its kernel at the use, not at its own statement
+function deferred(u: A) -> A = {
+    let c = u * 0.5 |> compute
+    let d = method_for(range<I>) <@> lambda(p) -> c((3 - p : I))
+    let e = d |> compute
+    e + c
+}
+// c itself is returned beside the map that read it
+function both(u: A) = {
+    let c = u * 0.5 |> compute
+    let m = method_for(range<I>) <@> lambda(p) -> c((3 - p : I)) |> compute
+    (c, m)
+}
+// the map is written after c was read
+function rewritten(u: A) -> A = {
+    let c = u * 0.5 |> compute
+    let mut m = method_for(range<I>) <@> lambda(p) -> c((3 - p : I)) |> compute
+    m(0) = c(0)
+    m
+}
+let f = closure(a)
+let f2 = f(2)
+let d = deferred(a)
+let (bc, bm) = both(a)
+let w = rewritten(a)
+let again = closure(a)(0) + reduce(deferred(a), (+)) + reduce(rewritten(a), (+))
+// EXPECT: f2 = 6.5
+// EXPECT: d = [2.5, 2.5, 2.5, 2.5]
+// EXPECT: bc = [0.5, 1.0, 1.5, 2.0]
+// EXPECT: bm = [2.0, 1.5, 1.0, 0.5]
+// EXPECT: w = [0.5, 1.5, 1.0, 0.5]
+// EXPECT: again = 19.0

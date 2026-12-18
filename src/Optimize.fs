@@ -120,6 +120,9 @@ let private optimizeModuleCore (builder: IRBuilder) (programFuncs: IRCallable li
     // PM35: right behind row-fold fusion (it consumes that pass's in-sweep
     // folds and the threaded-step table), before hoisting and sibling folds.
     |> (fun m -> windowRecFoldsModule m builder programFuncs foreignCensus singleModule)
+    // a literal row is stored cell by cell (G521): after the ring passes, which
+    // read the desugar's copy loop
+    |> (fun m -> storeLiteralRowsModule m builder)
     |> hoistKernelInvariantsModule builder programFuncs
     // LAST (it sees every fold the passes above left in place); before
     // IRLift and CSE, so the pass dedupes repeated legs itself.

@@ -172,6 +172,9 @@ let rec private work (rows: Set<IRId>) (resolve: IRExpr -> IRCallable option) (d
     | IRTupleProj (x, _, _) | IRFieldAccess (x, _) | IRPure x -> go x
     | IRIndex (a, ixs, _) -> all (a :: ixs) (ok 1.0)
     | IRHaloUnhash (w, _) -> all [ w ] (ok 1.0)
+    // The run-time check of a subscript or a cast (BL8006) and of a declared
+    // constraint: the cost is its condition; the failing arm is never priced.
+    | IRConstraintCheck (cond, _, _, _) -> go cond
     | IRApp (f, args, _) -> all args (body f)
     | IRCompute (IRVar (id, t)) when (deferred id).IsNone -> times (cellsOfType t) (ok cellUnits)
     | IRCompute x -> go x

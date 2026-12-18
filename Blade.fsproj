@@ -299,6 +299,7 @@
     <Compile Include="src/OptimizeInPlace.fs" />
     <Compile Include="src/OptimizeStreaming.fs" />
     <Compile Include="src/OptimizeAssemblyDest.fs" />
+    <Compile Include="src/OptimizeRowDest.fs" />
     <Compile Include="src/OptimizeRecompute.fs" />
     <Compile Include="src/OptimizeSiblingMaps.fs" />
     <Compile Include="src/OptimizeLateRewrites.fs" />

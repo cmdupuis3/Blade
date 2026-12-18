@@ -1,0 +1,56 @@
+// An American put on a binomial tree (Cox, Ross and Rubinstein), one row per
+// level, counted back from maturity. A node reads the two nodes after it:
+//
+//     v(t, r) = max(strike - price(t, r), disc * (pu * v(t-1, r-1) + pd * v(t-1, r)))
+//
+// Both reads are one level back, so a level is already a row of independent
+// cells: the written order is the front order. What the row cannot say is that
+// level t has t nodes fewer than level 0. A row has one fixed length, so every
+// level computes all `nodes` positions; the cells with r < t are never read.
+
+let static steps = 3000
+let static nodes = steps + 1
+
+type Level = Idx<nodes>
+type Node = Idx<nodes>                      // r = 0 is the highest price
+
+let spot: Float64 = 100.0
+let strike: Float64 = 100.0
+let rate: Float64 = 0.05
+let sigma: Float64 = 0.2
+let dt: Float64 = 1.0 / Float64(steps)
+let lu: Float64 = sigma * sqrt(dt)          // log of the up factor
+let up: Float64 = exp(lu)
+let pu: Float64 = (exp(rate * dt) - 1.0 / up) / (up - 1.0 / up)
+let pd: Float64 = 1.0 - pu
+let disc: Float64 = exp(0.0 - rate * dt)
+
+/// The price at maturity of node r, and the option's value there.
+let base: Array<Float64 like Node> = spot * exp(lu * (Float64(steps) - 2.0 * Float64(0..nodes)))
+let payoff: Array<Float64 like Node> = method_for(base) <@> lambda(s) -> {
+    let ex = strike - s
+    if ex > 0.0 then ex else 0.0
+} |> compute
+
+/// Level t from level t-1. A price t levels before maturity is the maturity
+/// price of the same node times up^t.
+function back(prev: Array<Float64 like Node>, t: Float64) -> Array<Float64 like Node> = {
+    let grow = exp(lu * t)
+    method_for(zip(range<Node>, prev, base)) <@> lambda(r, here, s) -> {
+        let above = if r > 0 then prev(r - 1) else 0.0
+        let cont = disc * (pu * above + pd * here)
+        let ex = strike - s * grow
+        if ex > cont then ex else cont
+    } |> compute
+}
+
+function price() -> Float64 = {
+    let rec tree: Array<Float64 like Level, Node> =
+        match tree with
+        | zero -> zero
+        | zero :: s -> zero :: payoff
+        | prefix :: t -> prefix :: back(prefix(t - 1), Float64(t))
+    tree((steps : Level), (steps : Node))
+}
+
+let v = price()

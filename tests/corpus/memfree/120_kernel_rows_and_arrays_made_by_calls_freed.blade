@@ -1,0 +1,31 @@
+// TEST: A kernel frees the rows and arrays the functions it calls make
+// G518: the row a kernel yields is copied into the result; it was freed only
+// when the body was itself the call, not behind a let or an if. G519: an array
+// a kernel names (`let m = half(u)`) had no scope exit to be freed at.
+type I = Idx<4>
+type K = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+type G = Array<Float64 like K, I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+function half(u: A) -> A = u * 0.5
+function plus(u: A, c: Float64) -> A = u + c
+function grid(u: A, s: Int64) -> G = method_for(range<K>) <@> lambda(k) -> {
+    let t = s + Int64(k)
+    if t % 2 == 0 then half(u) else plus(u, Float64(t))
+} |> compute
+let g = grid(a, 1)
+// EXPECT: g = [[2.0, 3.0, 4.0, 5.0], [0.5, 1.0, 1.5, 2.0], [4.0, 5.0, 6.0, 7.0]]
+let visits = method_for(range<Trips>) <@> lambda(s) -> {
+    let m = grid(a, Int64(s))
+    let h = half(a)
+    let q = plus(h, 1.0)
+    m(1, 2) + reduce(m, (+), axes = 2) + q(3) + reduce(h, (+))
+} |> compute
+let folded = reduce(method_for(range<Trips>) <@> lambda(s) -> { let h = plus(a, Float64(s)); h(1) }, (+))
+// named inside one arm only
+let arms = reduce(method_for(range<Trips>) <@> lambda(s) -> if s % 2 == 0 then { let m = plus(a, Float64(s)); m(0) + reduce(m, (+)) } else 1.0, (+))
+let total = reduce(visits, (+)) + folded + arms
+// EXPECT: folded = 860.0
+// EXPECT: arms = 2140.0
+// EXPECT: total = 9670.0

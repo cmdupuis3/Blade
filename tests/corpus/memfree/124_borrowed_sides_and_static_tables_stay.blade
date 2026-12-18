@@ -1,0 +1,40 @@
+// TEST: Borrowed arrays, views and static shape tables are never freed
+// Controls of G515, G518 and G519. An array handed to a function that gives
+// its parameter back is still named by the result; a view owns nothing; a
+// join of literal extents has a static table; a row that is the parameter or
+// a module array is not the kernel's to free.
+type I = Idx<4>
+type K = Idx<3>
+type A = Array<Float64 like I>
+type G = Array<Float64 like K, I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+let sq: Array<Float64 like I, I> = [[1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0]]
+function half(u: A) -> A = u * 0.5
+function plus(u: A, c: Float64) -> A = u + c
+function same(u: A) -> A = u
+// the callee hands its parameter back
+let handed = reduce(method_for(range<I>) <@> lambda(s) -> if s % 2 == 0 then { let m = plus(a, Float64(s)); reduce(same(m), (+)) } else 1.0, (+))
+// EXPECT: handed = 30.0
+// the array leaves its block under another name
+let kept = reduce(method_for(range<I>) <@> lambda(s) -> { let k = { let m = plus(a, Float64(s)); let k = same(m); k }; reduce(k, (+)) }, (+))
+// EXPECT: kept = 64.0
+// a view is handed on
+let viewed = reduce(method_for(range<I>) <@> lambda(s) -> if s % 2 == 0 then { let m = sq(s); reduce(half(m), (+)) } else 1.0, (+))
+// EXPECT: viewed = 12.0
+// a join of literal extents
+function fixed(k: Int64) = join([Float64(k), 2.0], [Float64(3)], 0)
+let statics = reduce(method_for(0..5) <@> lambda(i) -> reduce(fixed(Int64(i)), (+)), (+))
+// EXPECT: statics = 35.0
+// rows that are the parameter or a module array, beside a new one
+function grid(u: A, s: Int64) -> G = method_for(range<K>) <@> lambda(k) -> {
+    let t = s + Int64(k)
+    if t % 3 == 0 then { let q = t + 1; if q > t then half(u) else u } else if t % 3 == 1 then u else a
+} |> compute
+let rows = reduce(grid(a, 0), (+), axes = 2) + reduce(a, (+)) + reduce(a, (+))
+// EXPECT: rows = 45.0
+// a tuple of one returned join, read twice
+function span(n: Int64) = { let r = Float64(0..n) * 0.5 |> compute; join(r, r, 0) }
+function keep(n: Int64) = { let j = span(n); (j, j) }
+let pair = keep(3)
+let twice = reduce(pair[0], (+)) + reduce(pair[1], (+))
+// EXPECT: twice = 6.0

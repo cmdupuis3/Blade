@@ -938,13 +938,14 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
                  && not (hasRealSymmetry (buildSymmVec (inferExprType value)))
              | _ -> false) ->
             let valStr = exprToCpp currentNames value
+            let (extentBind, ownedExtents) = bindReturnedJoinExtents indent fn varName
             (match inferExprType value with
              | ArrayElem at ->
                  registerPoolAlloc AllocDense (elemTypeToCpp at.ElemType) (arrayRank at)
-                     "nullptr" (varName + "_extents") varName None
+                     "nullptr" (varName + "_extents") varName ownedExtents
              | _ -> ())
             currentNames <- Map.add id varName currentNames
-            [$"{indent}auto {varName} = {valStr};"]
+            [$"{indent}auto {varName} = {valStr};"] @ extentBind
         // Deterministic deallocation, partial SPARSE reads: the FUNCTION-BODY
         // twin of genScalarBinding's gather registration. `let g = S((k, _))`
         // renders as a make_*sparse_gather* call that deep-copies into storage
@@ -1409,6 +1410,12 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
                     let (rewritten, matched) = rewritePoolAlias combCode retVarName dn
                     if matched then suppressAllocName dn
                     rewritten
+                | None -> combCode
+            // ROW DESTINATION (OptimizeRowDest): the returned array is the
+            // caller's row when one was passed.
+            let combCode =
+                match ctx.MemoCallable |> Option.bind Blade.OptimizeRowDest.RowDestTable.tryCallee with
+                | Some p -> writeIntoRowDest combCode retVarName (rowDestElem p) p.Cells.Length
                 | None -> combCode
             // The returned pool leaves with the value; free everything else.
             suppressAllocName retVarName
@@ -2228,7 +2235,7 @@ and private genFuncDefCore (ctx: CodeGenContext) (builder: IRBuilder) (funcDef: 
     let pnames = paramCppNames ctx funcDef
     let regularParams = funcDef.Params |> List.map (fun p -> paramStr (pnames[p.VarId]) p.Type)
     // Captures are appended after the regular params (captureParamDecls).
-    let captureParams = captureParamDecls funcDef.Captures |> List.map (fun (t, n) -> $"{t} {n}")
+    let captureParams = (captureParamDecls funcDef.Captures @ rowDestParams funcDef.Id) |> List.map (fun (t, n) -> $"{t} {n}")
     let paramList = (regularParams @ captureParams) |> String.concat ", "
 
     // Use declared return type, or infer from body as fallback
@@ -2337,14 +2344,15 @@ and private genFuncDefCore (ctx: CodeGenContext) (builder: IRBuilder) (funcDef: 
     // so a codegen exception cannot leave the scope stuck on.
     // Scratch reuse: the plan's donor for THIS body's return position, read
     // by genFuncBody's return arm; cleared after so no other body sees it.
-    Blade.OptimizePlans.PoolReuseTable.setCurrentReturnDonor (Blade.OptimizePlans.PoolReuseTable.tryReturnDonor funcDef.Id)
+    Blade.OptimizePlans.PoolReuseTable.setCurrentReturnDonor (if (rowDestParams funcDef.Id).IsEmpty then Blade.OptimizePlans.PoolReuseTable.tryReturnDonor funcDef.Id else None)
     // PM03 same-cell return (A06): the shared certificate over THIS original
     // callable, read only by this ordinary function return (every other body
     // renderer passes None). An array return with a generic return donor is
     // the generic path's; any other array return records why it declines.
     let sameCell =
         match funcDef.RetType with
-        | ArrayElem _ when (Blade.OptimizePlans.PoolReuseTable.tryReturnDonor funcDef.Id).IsNone && unforwardableCaptureRefusal.IsNone ->
+        | ArrayElem _ when (Blade.OptimizePlans.PoolReuseTable.tryReturnDonor funcDef.Id).IsNone && unforwardableCaptureRefusal.IsNone
+                           && (rowDestParams funcDef.Id).IsEmpty ->
             let callables = (IR.currentAnalysisCtx ()).Callables
             match Blade.SameCellReturn.certify callables (Blade.SameCellReturn.reachesSelf callables) funcDef with
             | Error why ->
@@ -2432,7 +2440,7 @@ and private genFuncDefAsLambdaCore (ctx: CodeGenContext) (builder: IRBuilder) (f
     // ("no match for call to '(std::function<double(double)>) (double&,
     // Array<double, 1>&)'"). The parameters shadow the `[&]`-captured names,
     // which is harmless -- the caller forwards the very same objects.
-    let captureDecls = captureParamDecls funcDef.Captures
+    let captureDecls = captureParamDecls funcDef.Captures @ rowDestParams funcDef.Id
     let paramList =
         if captureDecls.IsEmpty then paramList
         else
@@ -2483,7 +2491,7 @@ and private genFuncDefAsLambdaCore (ctx: CodeGenContext) (builder: IRBuilder) (f
     // never silently -- rather than refuse the whole program.
     // Scratch reuse: the plan's donor for THIS body's return position, read
     // by genFuncBody's return arm; cleared after so no other body sees it.
-    Blade.OptimizePlans.PoolReuseTable.setCurrentReturnDonor (Blade.OptimizePlans.PoolReuseTable.tryReturnDonor funcDef.Id)
+    Blade.OptimizePlans.PoolReuseTable.setCurrentReturnDonor (if (rowDestParams funcDef.Id).IsEmpty then Blade.OptimizePlans.PoolReuseTable.tryReturnDonor funcDef.Id else None)
     let bodyStmts =
         try
             if funcDef.IsRepro then
@@ -2527,7 +2535,7 @@ let private genForwardDecls (fileScopeFuncs: IRFuncDef list) : string list =
                     match p.Type with
                     | ArrayElem arr -> $"{(cppArrayTypeStr arr)} {p.Name}"
                     | _ -> $"{(irTypeToCpp p.Type)} {p.Name}")
-            let captureList = captureParamDecls funcDef.Captures |> List.map (fun (t, n) -> $"{t} {n}")
+            let captureList = (captureParamDecls funcDef.Captures @ rowDestParams funcDef.Id) |> List.map (fun (t, n) -> $"{t} {n}")
             let allParams = (paramList @ captureList) |> String.concat ", "
             let retType =
                 match funcDef.RetType with

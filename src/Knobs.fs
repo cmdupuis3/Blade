@@ -359,6 +359,9 @@ let sinkStream =
 let assemblyDest =
     gateOn "BLADE_ASSEMBLY_DEST" []
         "Assembly destination fill: a transpose / stack / join of a private cellwise map writes its destination once."
+let rowDest =
+    gateOn "BLADE_ROW_DEST" []
+        "Row destination: a recursion step's final map writes the trajectory row itself instead of a pool that is copied and freed."
 let modeProductDest =
     gateOptIn "BLADE_MODE_PRODUCT_DEST"
         [ mirror "1" "in place (`1` / `on`)"; v "0 / off" "the flat work array and its reshape" ]
@@ -682,7 +685,7 @@ let all : Knob list =
       decompactFold; sortForm; joinAgg; luCompanion; foldMapElide; siblingMaps
       joinProducer; streamGroupFold; streamMaskReplay; sortTerminal; streamFoldFuse
       keyedProjection; transposeElide; callElide; recompute; recWindow; groupView
-      groupRowmap; sinkAlias; sinkStream; assemblyDest; modeProductDest; haloCache
+      groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; modeProductDest; haloCache
       foldState; recReplay; recFold; privateMemo; oneCellRead; syrkTile; antisymTile; simplexTile; tileTune
       orbitFold; domainDiagonal; foldLanes; foldRowSlots; orbitScatter; orbitPull
       orbitActions; joinThreads; march; fpContract; stdlib; printSelection; printForm; printBits

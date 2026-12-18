@@ -1,0 +1,96 @@
+// TEST: A recursion step writes its row in place when it reads only earlier rows
+// G520, plan rule row-dest. A step that gathers is no cell expression, so its
+// result was a pool of its own, copied into the row and freed, every step. Its
+// final map now writes the row -- unless an argument may be that row, or the
+// step function is named anywhere else.
+let static steps = 23
+let static cells = 7
+type S = Idx<steps>
+type I = Idx<cells>
+type K = Idx<3>
+type A = Array<Float64 like I>
+type G = Array<Float64 like K, I>
+let start: A = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+// reads its neighbour: in place over row n it would read cells it just wrote
+function shift(u: A, t: Float64) -> A = method_for(range<I>) <@> lambda(i) -> (if i > 0 then u((i - 1 : I)) else u((cells - 1 : I))) + t |> compute
+function back(u: A) -> A = method_for(range<I>) <@> lambda(i) -> u((6 - i : I)) * 0.5 |> compute
+function two(u: A, v: A) -> A = method_for(range<I>) <@> lambda(i) -> u((6 - i : I)) * 0.5 + v(i) * 0.25 + 1.0 |> compute
+function pad(u: A) -> A = {
+    let s = reduce(u, (+))
+    let w = method_for(range<I>) <@> lambda(i) -> u(i) / s |> compute
+    method_for(range<I>) <@> lambda(i) -> w((6 - i : I)) + Float64(i) |> compute
+}
+function planes(g: G, t: Int64) -> G = method_for(range<K>, range<I>) <@> lambda(k, i) -> g((2 - Int64(k) : K), (6 - Int64(i) : I)) + Float64(t) |> compute
+function twice(u: A) -> A = method_for(range<I>) <@> lambda(i) -> u((6 - i : I)) + 1.0 |> compute
+
+// one lag, a ring
+function ring() -> A = {
+    let rec w: Array<Float64 like S, I> =
+        match w with
+        | zero -> zero
+        | zero :: t -> zero :: start
+        | prefix :: t -> prefix :: shift(prefix(t - 1), Float64(t))
+    w((steps - 1 : S))
+}
+// zero history: the first steps read the zero row
+function history() -> A = {
+    let rec w: Array<Float64 like S, I> =
+        match w with
+        | zero -> zero
+        | prefix :: t -> prefix :: two(prefix(t - 1), prefix(t - 2))
+    w((steps - 1 : S))
+}
+// the whole trajectory kept, a block step
+let rec kept: Array<Float64 like S, I> =
+    match kept with
+    | zero -> zero
+    | zero :: t -> zero :: start
+    | prefix :: t -> prefix :: {
+        let before = prefix(t - 1)
+        pad(before)
+    }
+function grids() -> G = {
+    let rec g: Array<Float64 like S, K, I> =
+        match g with
+        | zero -> zero
+        | prefix :: t -> prefix :: planes(prefix(t - 1), Int64(t))
+    g((steps - 1 : S))
+}
+// the argument is a computed copy, not a row
+function chained() -> A = {
+    let rec w: Array<Float64 like S, I> =
+        match w with
+        | zero -> zero
+        | zero :: t -> zero :: start
+        | prefix :: t -> prefix :: back(prefix(t - 1) + 1.0)
+    w((steps - 1 : S)) + w((0 : S))
+}
+// declined: `twice` is called from two recursions
+function first() -> A = {
+    let rec w: Array<Float64 like S, I> =
+        match w with
+        | zero -> zero
+        | prefix :: t -> prefix :: twice(prefix(t - 1))
+    w((steps - 1 : S))
+}
+function second() -> A = {
+    let rec w: Array<Float64 like S, I> =
+        match w with
+        | zero -> zero
+        | zero :: t -> zero :: start
+        | prefix :: t -> prefix :: twice(prefix(t - 1))
+    w((steps - 1 : S))
+}
+let r = ring()
+let h = reduce(history(), (+))
+let k = kept((steps - 1 : S))
+let g = reduce(grids(), (+), axes = 2)
+let c = chained()
+let f = first()
+let s = second()
+// EXPECT: r = [260.0, 254.0, 255.0, 256.0, 257.0, 258.0, 259.0]
+// EXPECT: h = 27.7974035739899
+// EXPECT: k = [0.273291925465839, 1.22981366459627, 2.18633540372671, 3.14285714285714, 4.09937888198758, 5.05590062111801, 6.01242236024845]
+// EXPECT: g = 5313.0
+// EXPECT: f = [23.0, 23.0, 23.0, 23.0, 23.0, 23.0, 23.0]
+// EXPECT: s = [23.0, 24.0, 25.0, 26.0, 27.0, 28.0, 29.0]

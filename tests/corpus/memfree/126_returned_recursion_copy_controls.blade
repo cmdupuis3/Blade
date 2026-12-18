@@ -1,0 +1,41 @@
+// TEST: A copy that a view or a keeper still needs stays a copy
+// G523 controls. The store of a number does not carry an array away, but the
+// other reasons for a copy stand: a view of the source read after a write to
+// the copy, and a call that keeps its array argument and returns a number.
+type I = Idx<2>
+type J = Idx<3>
+type K = Idx<3>
+let mut saved: Array<Float64 like K> = [0.0, 0.0, 0.0]
+function borrowed(old: Array<Float64 like I, J>) -> Array<Float64 like J> = old((0 : I))
+// a view of x is read after y is written: y is its own storage
+function changed(seed: Float64) -> Float64 = {
+    let x = method_for(range<I, J>) <@> lambda(i, j) -> Float64(i) + Float64(j) + seed |> compute
+    let view = x((0 : I))
+    let mut y = x
+    y((0 : I), (0 : J)) = 99.0
+    reduce(view, (+)) + y((0 : I), (0 : J))
+}
+// keep stores its argument and returns a number
+function keep(a: Array<Float64 like K>) -> Int64 = {
+    saved = a
+    3
+}
+function kept(seed: Float64) -> Float64 = {
+    let y = method_for(range<K>) <@> lambda(i) -> Float64(i) + seed |> compute
+    let n: Int64 = 0
+    n = keep(y)
+    let mut z = y
+    z((0 : K)) = 100.0
+    z((0 : K)) + Float64(n)
+}
+let old: Array<Float64 like I, J> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let result = changed(1.0)
+let row = borrowed(old)
+let old_sum = reduce(old, (+), axes = 2)
+let after = kept(2.0)
+let saved_sum = reduce(saved, (+))
+// EXPECT: result = 105.0
+// EXPECT: row = [1.0, 2.0, 3.0]
+// EXPECT: old_sum = 21.0
+// EXPECT: after = 103.0
+// EXPECT: saved_sum = 9.0

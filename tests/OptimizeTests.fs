@@ -987,7 +987,7 @@ let private recFoldCorpusTable : (string * Result<string, string> list) list =
       "049_fold_ring_row_map_and_nested.blade", [ Ok "a row map of the trajectory"; Ok "ring of 2 rows" ]
       "050_fold_ring_grid_full_fold.blade", [ Ok "the rank-2 full fold"; Ok "the rank-2 full fold" ]
       "051_fold_ring_threaded_row_checksum.blade", [ Ok "inside the team" ]
-      "052_fold_ring_declines_mixed_fixed_row.blade", [ Error "a fixed-row read" ]
+      "052_fold_ring_declines_mixed_fixed_row.blade", [ Ok "snapshots of rows 20" ]
       "053_fold_ring_declines_escape.blade", [ Error "used whole after the recursion" ]
       "054_fold_ring_declines_may_panic_kernel.blade", [ Error "not a pure total" ]
       "055_fold_ring_declines_branch_and_omp.blade", [ Error "in a branch or loop body"; Error "requests omp" ]
@@ -997,6 +997,10 @@ let private recFoldCorpusTable : (string * Result<string, string> list) list =
       "059_fold_ring_declines_lag_past_extent.blade", [ Error "at or beyond the recursion's extent" ]
       // G431: a map that reads a fixed cell of each row rides the sweep
       "079_fold_ring_fixed_cell_of_each_row.blade", [ Ok "a row map of the trajectory"; Ok "a row map of the trajectory"; Error "not a pure total" ]
+      // G517: the ring's last rows and a static cell position, beside folds
+      "961_ring_final_rows_beside_folds.blade", [ Ok "final rows read from the ring: 40"; Ok "final rows read from the ring: 40, 39, 38"; Ok "final rows read from the ring: 40"; Ok "snapshots of rows 7" ]
+      // G517: early rows in snapshots; too many of them; a threaded step; too few rows dropped
+      "963_ring_early_rows_beside_folds.blade", [ Ok "snapshots of rows 0, 2"; Ok "snapshots of rows 0, 2"; Error "dense coverage: 11 resident rows"; Error "beside a threaded step"; Error "dense coverage: 3 resident rows" ]
       "060_fold_ring_declines_escaping_row_view.blade", [ Error "may write storage other than its own row stores" ]
       "061_fold_ring_declines_future_offset_past_extent.blade", [ Error "not `n - c`, `n + c` or `n`" ]
       "062_fold_ring_declines_read_in_range_extent.blade", [ Error "inside a type's extent" ]
@@ -13396,6 +13400,41 @@ let private hashJoinCodegenCases () =
                resultLine Fail name ($"refusal: {why}; recorded: {rec'}")
                false) ]
 
+/// G520 (row-dest v1): the decisions of recursive-arrays/962, one per step, and
+/// the emission with the gate off.
+let private rowDestCases () : bool list =
+    let file = "962_step_writes_its_row.blade"
+    let src = System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", "recursive-arrays", file))
+    let want =
+        [ "ring", None; "history", None; "grids", None; "chained", None
+          "first", Some "named elsewhere too"; "second", Some "named elsewhere too"; "kept", Some "named elsewhere too" ]
+    let judge (name: string) (off: bool) =
+        match withGate "BLADE_ROW_DEST" (if off then "0" else "") (fun () -> codegenDecisionsOf src) with
+        | Error e -> resultLine Fail name e; false
+        | Ok ds ->
+            let mine = ds |> List.filter (fun d -> d.Rule = "row-dest")
+            let ok =
+                want |> List.forall (fun (subject, declined) ->
+                    mine |> List.exists (fun d ->
+                        d.Subject = subject
+                        && (match d.Outcome, declined with
+                            | Blade.Effects.Applied, None -> not off
+                            | Blade.Effects.Declined why, None -> off && why = "disabled by BLADE_ROW_DEST"
+                            | Blade.Effects.Declined why, Some w -> why.Contains w
+                            | _ -> false)))
+            if ok then resultLine Pass name $"{mine.Length} row-dest decision(s)"; true
+            else resultLine Fail name (mine |> List.map Blade.Effects.Decisions.render |> String.concat " | "); false
+    let emission =
+        let name = "row_dest_emission: the step takes the row, and no copy loop is left in `ring`"
+        match cppOfSource name src, withGate "BLADE_ROW_DEST" "0" (fun () -> cppOfSource name src) with
+        | Ok on, Ok off ->
+            if on.Contains "__row_dest.data ? __row_dest.data : allocate<" && not (off.Contains "__row_dest") then resultLine Pass name "row argument with the gate on, none with it off"; true
+            else resultLine Fail name "the emission is not as expected"; false
+        | Error e, _ | _, Error e -> resultLine Fail name e; false
+    [ judge "row_dest: decisions of recursive-arrays/962" false
+      judge "row_dest_off: BLADE_ROW_DEST=0 declines every admitted step" true
+      emission ]
+
 /// The mode-product destination form (mode-product-dest v1, BLADE_MODE_PRODUCT_DEST, PM31).
 let private modeProductDestCases () : bool list =
     let src = try System.IO.File.ReadAllText "tests/corpus/math/101_mode_product_dest_chain.blade" with _ -> ""
@@ -13817,6 +13856,7 @@ let runOptimizeTests () =
           // 4 wave 6 (gap G94): the applied assertions run in the default
           // build; the `0` / `off` decline is pinned inside.
           yield! recFoldCorpusCases ()
+          yield! rowDestCases ()
           yield! recFoldEmission ()
           // PM35's constructor table: closed by reflection, each row's walker.
           yield! recFoldConstructorTableCases ()

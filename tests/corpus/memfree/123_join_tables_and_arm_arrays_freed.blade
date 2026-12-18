@@ -1,0 +1,40 @@
+// TEST: A returned join's shape table and the arrays an if arm makes are freed
+// G515: a join whose extent is known only at run time keeps its shape table on
+// the heap; the table left with the returned array and no caller freed it.
+// G519: an array one arm of an `if` makes and hands to another call.
+// G518: a row from an `if` with one side a new array and one a borrowed one;
+// the new array was not freed because the other side must not be.
+type I = Idx<4>
+type K = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+type G = Array<Float64 like K, I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+function half(u: A) -> A = u * 0.5
+function plus(u: A, c: Float64) -> A = u + c
+function same(u: A) -> A = u
+function span(n: Int64) = {
+    let r = Float64(0..n) * 0.5 |> compute
+    join(r, r, 0)
+}
+function bound(n: Int64) = {
+    let s = span(n)
+    reduce(s, (+)) + Float64(extents(s))
+}
+function forward(n: Int64) = span(n)
+function grid(u: A, s: Int64) -> G = method_for(range<K>) <@> lambda(k) -> {
+    let t = s + Int64(k)
+    if t % 2 == 0 then half(u) else same(u)
+} |> compute
+let first = reduce(span(3), (+))
+// EXPECT: first = 3.0
+let g = grid(a, 0)
+// EXPECT: g = [[0.5, 1.0, 1.5, 2.0], [1.0, 2.0, 3.0, 4.0], [0.5, 1.0, 1.5, 2.0]]
+let joins = reduce(method_for(range<Trips>) <@> lambda(s) -> {
+    let n = Int64(s) % 5 + 1
+    reduce(span(n), (+)) + bound(n) + reduce(forward(n), (+))
+}, (+))
+let arms = reduce(method_for(range<Trips>) <@> lambda(s) -> if s % 2 == 0 then { let m = plus(a, Float64(s)); reduce(half(m), (+)) } else 1.0, (+))
+let grids = reduce(method_for(range<Trips>) <@> lambda(s) -> reduce(grid(a, Int64(s)), (+), axes = 2), (+))
+let total = joins + arms + grids
+// EXPECT: total = 2500.0
