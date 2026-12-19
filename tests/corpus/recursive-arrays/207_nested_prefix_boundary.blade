@@ -1,0 +1,17 @@
+// TEST: An outer prefix has no current row, even inside the row recurrence
+type P = Idx<3>
+type Q = Idx<5>
+let rec t: Array<Int64 like P, Q> =
+    match t with
+    | zero -> zero
+    | prev :: i -> prev :: {
+        let rec row: Array<Int64 like Q> =
+            match row with
+            | zero -> zero
+            | done :: j -> done :: {
+                if j == 0 then 1 else done(j - 1) + prev(i, j - 1)
+            }
+        row
+    }
+let v = t(2, 4)
+// EXPECT: v = 1

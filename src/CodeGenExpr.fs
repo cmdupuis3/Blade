@@ -51,7 +51,7 @@ let partialSparseGatherTeardown (value: IRExpr) : string option =
                 |> Option.map (_.Rank)
             let indices =
                 match headRank, indices with
-                | Some 1, first :: rest when (not first.IsIRTuple) -> IRTuple [first] :: rest
+                | Some 1, first :: rest when (match inferExprType first with IRTTuple _ -> false | _ -> true) -> IRTuple [first] :: rest
                 | _ -> indices
             match indices with
             | (IRTuple coords) :: trailingIdxs ->
@@ -151,7 +151,7 @@ let private literalCells (value: IRExpr) : (int * int64) option =
 /// Scope.KernelMoves): Some (the admitted rebinding literals) when every use of
 /// `id` is in place or an admitted rebinding, the value is a dense plain array
 /// literal, a plain dense sort/mask or a fresh-returning call's plain dense
-/// result (G519: `if c then { let m = half(u); m(5) } else ..`), and the
+/// result (including owning sparse calls), and the
 /// block's value holds no storage. Only literals admit rebinding; the others
 /// keep their original allocation. A direct whole-array argument is also
 /// admitted when the callee returns a fresh array of storage-free elements
@@ -164,7 +164,8 @@ let private kernelOwnedLet (id: IRId) (value: IRExpr) (body: IRExpr) : IRId list
             | (IRSort _ | IRMask _ | IRApp _), ArrayElem at ->
                 (match value with IRApp (f, _, _) -> freshReturnOf f = FreshPool | _ -> true)
                 && Blade.Optimize.holdsNoStorage at.ElemType
-                && at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1)
+                && (((match value with IRApp _ -> true | _ -> false) && isFreeableSparseArrayType at)
+                    || (at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1)))
             | _ -> false)
     if not ownsResult then None else
     let bodyNoStorage =
@@ -489,6 +490,12 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
     // `.read` renders as the cell its sweep retained.
     | IndexOfNamed (aid, _, [ IRLit (IRLitInt k) ], _) when (Blade.Optimize.KeyedProjectionTable.tryCell aid k).IsSome ->
         (Blade.Optimize.KeyedProjectionTable.tryCell aid k).Value
+    | IRIndex ((InlineArrayCall _ as arr), indices, _)
+            when (match inferExprType arr with ArrayElem at -> isFreeableSparseArrayType at | _ -> false)
+                 && Blade.Optimize.holdsNoStorage (inferExprType expr) ->
+        // Scalar keyed reads bind the returned wrapper once and release both
+        // allocations only after the read. Views/carriers keep the old path.
+        bindInlineArrayCall subst names (exprMayRetain expr) arr (fun op -> renderIndexExpr subst names op indices)
     | IRIndex (arr, indices, _) ->
         // Carousel substitution (reference equality, see SubstMap): a dense
         // halo window read hoisted to a rotating local renders as that local.
@@ -1323,6 +1330,52 @@ and private renderAssignExpr(subst: SubstMap) (names: Map<IRId, string>) (target
 /// around genApplyCombinator's statement output (`[&]() { <statements>; return
 /// <name>; }()`), deferred since no current test exercises it.
 
+/// Full tabulated access: snapshot the base, then the key, then trailing
+/// indices. A tuple VALUE is not necessarily an IRTuple (checked casts make
+/// blocks; lets, calls and variables carry the same tuple type). Never project
+/// the original expression repeatedly: its checks and writes execute once.
+and private renderFullTabulatedAccess (subst: SubstMap) (names: Map<IRId, string>)
+        (arrStr: string) (rank: int) (key: IRExpr) (trailing: IRExpr list)
+        (trailingDims: int) (valueStr: string option) : string =
+    let tupleKey =
+        match inferExprType key with
+        | IRTTuple ts when ts.Length = rank && ts |> List.forall (fun t -> t <> IRTUnit) -> true
+        | IRTTuple _ -> Blade.Failure.unsupported "a tabulated access requires a full key"
+        | _ when rank = 1 -> false
+        | _ -> Blade.Failure.unsupported "a tabulated access requires a full tuple key"
+    if trailingDims > 1 || trailing.Length > trailingDims then
+        Blade.Failure.unsupported "a tabulated access with multiple trailing axes is not supported"
+    let dst = avoidUserSpelled "__tab_base"
+    let kt = avoidUserSpelled "__tab_key"
+    let rhs = avoidUserSpelled "__tab_rhs"
+    let tt = avoidUserSpelled "__tab_trail"
+    let keyStr =
+        match key with
+        | IRTuple coords ->
+            // C++17 tuple deduction with LIST initialization sequences even
+            // failing coordinates left to right (make_tuple arguments do not).
+            let parts = coords |> List.map (exprToCppCore subst names) |> String.concat ", "
+            $"std::tuple{{ {parts} }}"
+        | _ -> exprToCppCore subst names key
+    let components =
+        [ for i in 0 .. rank - 1 ->
+            if tupleKey then $"(size_t)std::get<{i}>({kt})" else $"(size_t)({kt})" ]
+        |> String.concat ", "
+    let coords = $"std::array<size_t, {rank}>{{ {components} }}"
+    let trailBind, extra =
+        match trailing with
+        | [] -> "", ""
+        | [t] -> $"auto {tt} = {exprToCppCore subst names t}; ", $", {tt}"
+        | _ -> Blade.Failure.unsupported "multiple trailing subscripts on a tabulated access"
+    let access =
+        if trailingDims > trailing.Length then $"{dst}.row({coords})"
+        else $"{dst}({coords}{extra})"
+    let before, finish =
+        match valueStr with
+        | Some v -> $"auto {rhs} = {v}; ", $"{access} = {rhs};"
+        | None -> "", $"return {access};"
+    $"([&]() {{ {before}auto {dst} = {arrStr}; auto {kt} = {keyStr}; {trailBind}{finish} }}())"
+
 /// The WRITE twin of `renderIndexExpr`'s lazy compact read: an element store
 /// `A(t) = v` whose indices fully cover an index list holding at least one
 /// compact group (Symmetric / Antisymmetric / Hermitian, arity >= 2). Emitted
@@ -1340,26 +1393,38 @@ and private renderAssignExpr(subst: SubstMap) (names: Map<IRId, string>) (target
 /// covers), so both IRAssign arms fall through to the raw target.
 and renderIndexStore (subst: SubstMap) (names: Map<IRId, string>) arr indices (valueStr: string) : string option =
     match inferExprType arr with
-    | ArrayElem arrTy when isCompoundArrayType arrTy ->
+    | ArrayElem { IndexTypes = { Extent = IRSparseKeys (SkDomain p) } :: tail }
+        when (match indices with
+              | IRTuple xs :: rest -> xs.Length = p.Levels.Length && rest.Length = tail.Length && rest.Length <= 1
+              | _ -> false) ->
+        // A full literal key returns a reference. In particular, the trailing
+        // component is an operator() argument, never a dense [] subscript.
+        let key, rest = match indices with IRTuple xs :: rest -> xs, rest | _ -> [], []
+        let coords = key |> List.map (fun x -> $"(size_t)({exprToCppCore subst names x})") |> String.concat ", "
+        let extra = rest |> List.map (fun x -> $", {exprToCppCore subst names x}") |> String.concat ""
+        let lhs = exprToCppCore subst names arr
+        Some ($$"""{{lhs}}(std::array<size_t, {{key.Length}}>{ {{coords}} }{{extra}}) = {{valueStr}}""")
+    | ArrayElem ({ IndexTypes = [ head ] } as arrTy)
+        when isCompoundArrayType arrTy && head.IxKind = IxKCompound
+             && (match indices with
+                 | [IRTuple cs] -> cs.Length = head.Rank && (match classifyCompoundIndexTuple head.Rank cs with CompoundFull -> true | _ -> false)
+                 | [_] -> head.Rank = 1
+                 | _ -> false) ->
         // G507: a full compound key names stored cells, never a dense ordinal.
         // Bind RHS, base and coordinates in source order, each exactly once.
-        match arrTy.IndexTypes with
-        | [head] when head.IxKind = IxKCompound ->
-            let coords =
-                match indices with
-                | [IRTuple cs] -> cs
-                | [key] when head.Rank = 1 -> [key]
-                | _ -> []
-            match classifyCompoundIndexTuple head.Rank coords with
-            | CompoundFull when coords.Length = head.Rank ->
-                let rhs = avoidUserSpelled "__compound_rhs"
-                let dst = avoidUserSpelled "__compound_dst"
-                let arrStr = exprToCppCore subst names arr
-                let keys = coords |> List.map (fun e -> $"(size_t)({exprToCppCore subst names e})") |> String.concat ", "
-                Some ($$"""([&]() { auto {{rhs}} = {{valueStr}}; auto {{dst}} = {{arrStr}}; {{dst}}(std::array<size_t, {{head.Rank}}>{ {{keys}} }) = {{rhs}}; }())""")
-            | _ ->
-                Blade.Failure.unsupported "a compound element write requires a full key"
-        | _ -> Blade.Failure.unsupported "a compound element write with trailing axes is not supported by the C++ backend"
+        let coords = match indices with [IRTuple cs] -> cs | ks -> ks
+        let rhs = avoidUserSpelled "__compound_rhs"
+        let dst = avoidUserSpelled "__compound_dst"
+        let arrStr = exprToCppCore subst names arr
+        let keys = coords |> List.map (fun e -> $"(size_t)({exprToCppCore subst names e})") |> String.concat ", "
+        Some ($$"""([&]() { auto {{rhs}} = {{valueStr}}; auto {{dst}} = {{arrStr}}; {{dst}}(std::array<size_t, {{head.Rank}}>{ {{keys}} }) = {{rhs}}; }())""")
+    | ArrayElem arrTy when isSparseArrayType arrTy || isCompoundArrayType arrTy ->
+        match arrTy.IndexTypes, indices with
+        | head :: tail, key :: trailing
+            when trailing.Length = tail.Length && tail.Length <= 1 ->
+            Some (renderFullTabulatedAccess subst names (exprToCppCore subst names arr)
+                      head.Rank key trailing tail.Length (Some valueStr))
+        | _ -> Blade.Failure.unsupported "a tabulated store requires a full key and all trailing subscripts"
     | ArrayElem arrTy ->
         let slots = arrTy.IndexTypes
         let totalRank = slots |> List.sumBy (fun s -> max 1 s.Rank)
@@ -1435,7 +1500,6 @@ and renderIndexStore (subst: SubstMap) (names: Map<IRId, string>) arr indices (v
         else None
     | _ -> None
 
-// WALKER: evaluator -- chain of named read attempts (compound, wreath, lazy compact, dense partial sub-view); each default None = "not this read form", safe because the chain ends in rawSubscript, the ordinary positional read
 and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : string =
     // WRITE ORDER (writeOrderedBinds): the array expression is evaluated
     // before the subscripts. Several read forms below evaluate subscripts in
@@ -1668,7 +1732,7 @@ and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : s
                 |> Option.map (_.Rank)
             let indices =
                 match k1, indices with
-                | Some 1, first :: rest when (not first.IsIRTuple) ->
+                | Some 1, first :: rest when (match inferExprType first with IRTTuple _ -> false | _ -> true) ->
                     IRTuple [first] :: rest
                 | _ -> indices
             match indices with
@@ -1756,7 +1820,15 @@ and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : s
                             |> List.map (fun i -> $"[{(exprToCppCore subst names i)}]")
                             |> String.concat ""
                         Some ($"{arrStr}.row({coordArr}){restSubs}")
-            | _ -> None  // compound array but first index isn't a tuple (shouldn't reach: TypeCheck enforces the tuple form)
+            | key :: trailingIdxs ->
+                // The key is a tuple VALUE (a checked cast makes a block; a let, a call or a
+                // variable carries one): bound once, then projected.
+                match k1, inferExprType key with
+                | Some k, IRTTuple ts when ts.Length = k ->
+                    Some (renderFullTabulatedAccess subst names arrStr k key trailingIdxs
+                              (arrTy.IndexTypes.Length - 1) None)
+                | _ -> Blade.Failure.unsupported "a tabulated access requires a full tuple key"
+            | [] -> None
         | _ -> None
     // Plain dense PARTIAL positional read in EXPRESSION position: `A(i)` with
     // fewer subscripts than the rank denotes a row/slab sub-view, but the raw
@@ -2321,13 +2393,14 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
 /// consumer over the binding (an IRParam renders as its bare name and types
 /// as the call's result), then free the result when the CALLER owns it: the
 /// guard is the function-body let's (CodeGen.genFuncBody site 3b): a FreshPool
-/// callee, a freeable dense type, AllocDense storage, no real symmetry --
+/// callee and either owning sparse storage, or a freeable dense type with
+/// AllocDense storage and no real symmetry --
 /// exactly the pools `deallocate<promote<T, r>, nullptr>` frees. A NotFresh
 /// callee may hand back its own parameter, so its result is bound but never
 /// freed. The consumer's result is a scalar, never a view into the binding,
 /// so the free cannot dangle. The IIFE sits where the fold sat, so the call
 /// is evaluated exactly once, at the fold's own point in evaluation order.
-// WALKER: whitelist -- binds an inline array call once; the free is admitted only for a FreshPool dense AllocDense unsymmetric call result; default "" = "no free", safe because the binding then leaks instead of dangling (G221)
+// WALKER: whitelist -- binds an inline array call once; only FreshPool dense unsymmetric or owning sparse results are freed; default "" = "no free", safe because the binding then leaks instead of dangling (G221)
 and bindInlineArrayCall (subst: SubstMap) (names: Map<IRId, string>) (retains: bool) (call: IRExpr) (render: IRExpr -> string) : string =
     let fnv (t: string) =
         let mutable h = 2166136261u
@@ -2342,6 +2415,9 @@ and bindInlineArrayCall (subst: SubstMap) (names: Map<IRId, string>) (retains: b
     // its row) leaves it to the retainer -- no free (a leak, never a dangle)
     let free =
         match call, stripUnits ty with
+        | IRApp (f, _, _), ArrayElem at
+                when not retains && freshReturnOf f = FreshPool && isFreeableSparseArrayType at ->
+            $" nested_array_utilities::deallocate_sparse({cname});"
         | IRApp (f, _, _), ArrayElem at
             when not retains
                  && freshReturnOf f = FreshPool
@@ -2601,6 +2677,9 @@ and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : s
                 | _ ->
                     let bodyStr = exprToCppCore subst names' body
                     match value, stripUnits (inferExprType value) with
+                    | IRApp _, ArrayElem at when isFreeableSparseArrayType at && kernelOwnedLet id value body = Some [] ->
+                        let v = localVarName id
+                        $$"""([&]() { auto {{v}} = {{valStr}}; auto __r{{id}} = {{bodyStr}}; nested_array_utilities::deallocate_sparse({{v}}); return __r{{id}}; }())"""
                     | IRApp (f, _, _), ArrayElem at when kernelOwnedLet id value body = Some [] ->
                         // the block owns the call's array: freed at its end
                         let v = localVarName id
@@ -2908,6 +2987,13 @@ and materializeInlineForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
     // formalism 7.5): a dense, statically shaped pool, allocated and NOT
     // filled -- allocate<> already returns uninitialized storage, and every
     // cell is written by the recursion before any read.
+    | IRUninit (ArrayElem ({ IndexTypes = { Extent = IRSparseKeys (SkDomain plan as src) } :: trailing } as at)) ->
+        let stride = trailing |> List.fold (fun n ix -> n * Option.get (Blade.IRPrint.tryEvalIntIR ix.Extent)) 1L
+        let elem = elemTypeToCpp at.ElemType
+        let k = plan.Levels.Length
+        let idx = $"{varName}_idx"
+        let decl = $$"""nested_array_utilities::Sparse<{{elem}}, {{k}}> {{varName}} { new {{elem}}[{{idx}}->cardinality * {{stride}}LL], {{idx}}, {{stride}}LL };"""
+        Some (genSparseIndexFromKeys src None k idx @ [decl], [MatDomain varName])
     | IRUninit (ArrayElem at) when at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1) ->
         let exts = at.IndexTypes |> List.map (fun ix -> Blade.IRPrint.tryEvalIntIR ix.Extent)
         if exts |> List.exists Option.isNone then None
@@ -4274,6 +4360,14 @@ and materializeArrayCopyForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
               $$"""{{cppArrayTypeStr arrTy}} {{varName}} = { new {{elemTypeStr}}[{{source}}.size()], {{source}}.idx, {{source}}.trailing_stride };"""
               $"std::copy_n({source}.data, {source}.size(), {varName}.data);" ]
         Some (stmts, [MatRawData (varName, None)])
+     | ArrayElem arrTy when isSparseArrayType arrTy ->
+        // The sparse twin: its own cells, and a share of the key table.
+        let source = avoidUserSpelled ($"{varName}__copy_source")
+        let stmts =
+            [ $"auto {source} = {arrName};"
+              $$"""{{cppArrayTypeStr arrTy}} {{varName}} = { new {{elemTypeStr}}[{{source}}.size()], nested_array_utilities::share_sparse_index({{source}}.idx), {{source}}.trailing_stride };"""
+              $"std::copy_n({source}.data, {source}.size(), {varName}.data);" ]
+        Some (stmts, [MatDomain varName])
      | ArrayElem arrTy ->
         let rank = arrTy.IndexTypes |> List.sumBy (fun ix -> max 1 ix.Rank)
         let extentsName = $"{varName}_extents"

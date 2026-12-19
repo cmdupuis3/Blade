@@ -7,6 +7,9 @@
 #include <functional>
 #include <utility>
 #include <stdexcept>
+#include <atomic>
+#include <cstdint>
+#include <limits>
 
 /* A read of a tuple outside a hashed index type's key set. Runtime headers
  * may not call the runtime panic (shadow-frame elision, tests/
@@ -559,31 +562,149 @@ struct compound_index_t<1> : abstract_idx_t<1> {
  * because the tables are built directly in the constructor from the given
  * list; there is nothing to enumerate.
  */
+/* Closed-form domains select contiguous_runs: signed lex order, with a
+ * contiguous last-coordinate run at each outer prefix. Construction checks
+ * that contract and bounds the outer box by the number of keys; otherwise it
+ * uses the ordinary hash form. Only the run form drops the full tuple list.
+ * Accessors never mutate; construction completes before publication. */
 template<size_t RANK>
 struct sparse_index_t : abstract_hashed_idx_t<RANK> {
 	using base = abstract_hashed_idx_t<RANK>;
 	using IDX = typename base::IDX;
+	static_assert(RANK > 0, "SparseIdx needs at least one coordinate");
+	struct contiguous_runs_t {};
+	static constexpr contiguous_runs_t contiguous_runs{};
+	// Wrappers that own a share of this table (nested_array_types.hpp,
+	// share_sparse_index / deallocate_sparse): the last one frees it. Atomic:
+	// a map inside a threaded kernel may share a table other threads read.
+	std::atomic<size_t> holders{1};
 
 	sparse_index_t(std::string name_in, std::vector<IDX> keys)
 		: base(name_in, keys.size()) {
-		this->rank_to_tuple = std::move(keys);
-		this->tuple_to_rank.reserve(this->rank_to_tuple.size());
-		for (size_t r = 0; r < this->rank_to_tuple.size(); r++) {
-			this->tuple_to_rank[this->rank_to_tuple[r]] = r;
-		}
-		if (this->tuple_to_rank.size() != this->rank_to_tuple.size()) {
-			throw std::runtime_error("SparseIdx '" + this->name + "': duplicate key tuple");
-		}
-		this->cardinality = this->rank_to_tuple.size();
+		build_hash(std::move(keys));
 	}
 
-	// Tables are built in the constructor from the explicit key list; the
-	// inherited pure-virtual build hook has nothing to do.
-	void hash() override {}
+	sparse_index_t(std::string name_in, std::vector<IDX> keys, contiguous_runs_t)
+		: base(name_in, keys.size()) {
+		this->cardinality = keys.size();
+		runs_mode_ = try_build_runs(keys);
+		if (!runs_mode_) build_hash(std::move(keys));
+		// On success keys is this constructor's sole-owned temporary. Its
+		// destruction releases enumeration storage; no wrapper can name it.
+	}
 
-	// Presence query (allocated-fallback / membership): does the key set
-	// contain this full tuple? Hash probe, no grid to consult.
-	bool present(const IDX& t) const {
-		return this->tuple_to_rank.count(t) != 0;
+	void hash() override {} // Both representations are complete at construction.
+
+	size_t linearize(const IDX& tuple) const {
+		if (!runs_mode_) return base::linearize(tuple);
+		const size_t rank = run_rank(tuple);
+		if (rank == this->cardinality) throw std::out_of_range(BLADE_OUT_OF_KEY_SET);
+		return rank;
+	}
+
+	bool present(const IDX& tuple) const {
+		return runs_mode_ ? run_rank(tuple) != this->cardinality
+		                  : this->tuple_to_rank.count(tuple) != 0;
+	}
+
+	IDX unhash(size_t index) override {
+		if (!runs_mode_) return base::unhash(index);
+		if (index >= this->cardinality) throw std::out_of_range(BLADE_OUT_OF_KEY_SET);
+		// Starts are nondecreasing, including empty prefixes. The LAST
+		// start <= index is the nonempty run containing index, even at holes.
+		size_t lo = 0, hi = runs_.size();
+		while (lo < hi) {
+			const size_t mid = lo + (hi - lo) / 2;
+			if (runs_[mid].start <= index) lo = mid + 1; else hi = mid;
+		}
+		size_t slot = lo - 1;
+		const auto& run = runs_[slot];
+		IDX tuple{};
+		tuple[RANK - 1] = run.first + (index - run.start);
+		for (size_t d = RANK - 1; d > 0; --d) {
+			tuple[d - 1] = outer_lo_[d - 1] + slot % outer_width_[d - 1];
+			slot /= outer_width_[d - 1];
+		}
+		return tuple;
+	}
+
+private:
+	struct run_t { size_t start = 0, first = 0, length = 0; };
+	bool runs_mode_ = false;
+	std::array<size_t, RANK - 1> outer_lo_{}, outer_width_{};
+	std::vector<run_t> runs_; // Freed with the existing virtual index teardown.
+
+	// Signed order for negative domain coordinates encoded in size_t. The
+	// subsequent differences are unsigned, avoiding signed-overflow UB.
+	size_t run_rank(const IDX& tuple) const {
+		if (runs_.empty()) return this->cardinality;
+		size_t slot = 0;
+		for (size_t d = 0; d + 1 < RANK; ++d) {
+			if (static_cast<int64_t>(tuple[d]) < static_cast<int64_t>(outer_lo_[d]))
+				return this->cardinality;
+			const size_t delta = tuple[d] - outer_lo_[d];
+			if (delta >= outer_width_[d]) return this->cardinality;
+			slot = slot * outer_width_[d] + delta;
+		}
+		const auto& run = runs_[slot];
+		if (static_cast<int64_t>(tuple[RANK - 1]) < static_cast<int64_t>(run.first))
+			return this->cardinality;
+		const size_t delta = tuple[RANK - 1] - run.first;
+		return delta < run.length ? run.start + delta : this->cardinality;
+	}
+
+	bool try_build_runs(const std::vector<IDX>& keys) {
+		if (keys.empty()) return true;
+		IDX low = keys.front(), high = low;
+		for (size_t r = 0; r < keys.size(); ++r) {
+			for (size_t d = 0; d + 1 < RANK; ++d) {
+				if (static_cast<int64_t>(keys[r][d]) < static_cast<int64_t>(low[d])) low[d] = keys[r][d];
+				if (static_cast<int64_t>(keys[r][d]) > static_cast<int64_t>(high[d])) high[d] = keys[r][d];
+			}
+			if (r == 0) continue;
+			size_t d = 0;
+			while (d + 1 < RANK && keys[r][d] == keys[r - 1][d]) ++d;
+			if (d + 1 < RANK) {
+				if (static_cast<int64_t>(keys[r][d]) <= static_cast<int64_t>(keys[r - 1][d])) return false;
+			} else {
+				const auto prev = static_cast<int64_t>(keys[r - 1][d]);
+				if (prev == std::numeric_limits<int64_t>::max() ||
+				    static_cast<int64_t>(keys[r][d]) != prev + 1) return false;
+			}
+		}
+		size_t boxes = 1;
+		for (size_t d = 0; d + 1 < RANK; ++d) {
+			const size_t span = high[d] - low[d];
+			// Test before +1 or multiplication: huge/signed-crossing boxes
+			// cannot wrap into an erroneously small allocation.
+			if (span >= keys.size()) return false;
+			const size_t width = span + 1;
+			if (width > keys.size() / boxes) return false;
+			outer_lo_[d] = low[d]; outer_width_[d] = width;
+			boxes *= width;
+		}
+		if (boxes > runs_.max_size()) return false;
+		runs_.resize(boxes);
+		for (const auto& key : keys) {
+			size_t slot = 0;
+			for (size_t d = 0; d + 1 < RANK; ++d)
+				slot = slot * outer_width_[d] + (key[d] - outer_lo_[d]);
+			auto& run = runs_[slot];
+			if (run.length == 0) run.first = key[RANK - 1];
+			++run.length;
+		}
+		size_t start = 0;
+		for (auto& run : runs_) { run.start = start; start += run.length; }
+		return true;
+	}
+
+	void build_hash(std::vector<IDX> keys) {
+		this->rank_to_tuple = std::move(keys);
+		this->tuple_to_rank.reserve(this->rank_to_tuple.size());
+		for (size_t r = 0; r < this->rank_to_tuple.size(); r++)
+			this->tuple_to_rank[this->rank_to_tuple[r]] = r;
+		if (this->tuple_to_rank.size() != this->rank_to_tuple.size())
+			throw std::runtime_error("SparseIdx '" + this->name + "': duplicate key tuple");
+		this->cardinality = this->rank_to_tuple.size();
 	}
 };

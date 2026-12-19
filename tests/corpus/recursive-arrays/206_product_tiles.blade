@@ -1,0 +1,11 @@
+// TEST: A licensed product step clips partial tiles on both axes
+type R = Idx<133>
+type C = Idx<137>
+type Chunks = Chunked<R, 17>
+type Grid = <Chunks, C>
+let rec d: Array<Int64 like Grid> =
+    match d with
+    | zero -> zero
+    | h :: (i, j) where omp -> h :: 1 + h(i - 1, j) + h(i, j - 1) - h(i - 1, j - 1)
+let corner = d(132, 136)
+// EXPECT: corner = 18221

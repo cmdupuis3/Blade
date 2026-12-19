@@ -1,0 +1,15 @@
+// TEST: Nested product aliases flatten in declaration order
+type X = Idx<13>
+type Y = Idx<13>
+type Z = Idx<13>
+type Plane = <X, Y>
+type Volume = <Plane, Z>
+let rec t: Array<Int64 like Volume> =
+    match t with
+    | zero -> zero
+    | h :: (i, j, k) -> h :: {
+        if i == 0 && j == 0 && k == 0 then 1
+        else h(i - 1, j, k) + h(i, j - 1, k) + h(i, j, k - 1)
+    }
+let corner = t(1, 1, 1)
+// EXPECT: corner = 6

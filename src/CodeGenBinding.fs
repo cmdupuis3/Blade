@@ -7214,7 +7214,7 @@ and private genSparseWildcardFold (ctx: CodeGenContext) (binding: IRBinding) (pl
         [ $"{ind}// sparse wildcard terminal: no residual gather"
           $"{ind}double {name} = {exprToCppCtx ctx plan.Seed};"
           $$"""{{ind}}for (size_t {{ordinal}} = 0; {{ordinal}} < {{parent}}.idx->cardinality; ++{{ordinal}}) {"""
-          $$"""{{ind}}    if ({{parent}}.idx->rank_to_tuple[{{ordinal}}][{{plan.PinAxis}}] == (size_t){{plan.Pin}}) {"""
+          $$"""{{ind}}    if ({{parent}}.idx->unhash({{ordinal}})[{{plan.PinAxis}}] == (size_t){{plan.Pin}}) {"""
           $"{ind}        {name} = {foldName}({name}, {parent}.data[{ordinal}]);"
           $"{ind}    }}"
           $"{ind}}}" ]
@@ -7254,6 +7254,10 @@ and private genReduceOverInlineCall (ctx: CodeGenContext) (binding: IRBinding) (
     let (lines, ctx') = genReduceBinding ctx binding builder (IRParam (cname, 0, ty)) kernelExpr initExpr
     let free =
         match arrExpr, stripUnits ty with
+        | IRApp (f, _, _), ArrayElem at
+                when freshReturnOf f = FreshPool && isFreeableSparseArrayType at
+                     && not (exprMayRetain (IRReduce (arrExpr, kernelExpr, initExpr))) ->
+            [ $"{ind}nested_array_utilities::deallocate_sparse({cname});" ]
         | IRApp (f, _, _), ArrayElem at
             when freshReturnOf f = FreshPool
                  && not (exprMayRetain (IRReduce (arrExpr, kernelExpr, initExpr)))
@@ -11575,7 +11579,20 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                    forLoopFrom ind varName "__cbk" "__cbe" ],
                  [ $"{ind}}}" ])
             else (head, [ forLoopFrom ind varName loStr hiStr ], [])
-        | None -> ([], [ forLoopFrom ind varName loStr hiStr ], [])
+        | None ->
+            let omp =
+                match (Blade.OptimizePlans.plans ()).FrontTiles |> Map.tryFind vid with
+                | Some _ when not (ompThreadEmissionEnabled ()) ->
+                    [ $"{ind}// {(ompSuppressedPhrase (ompThreadsSuppressedReason ()))}" ]
+                | Some _ when not (Blade.OptimizeGates.recStepOmpEnabled ()) ->
+                    [ ind + "// " + ompSuppressedPhrase "disabled by BLADE_REC_STEP_OMP" ]
+                | Some work ->
+                    let cutoff = int64 (Blade.Knobs.ompMinLengthValue ())
+                    let count = max 2L ((cutoff + work - 1L) / work)
+                    recordOmpConstruct "" "omp parallel for schedule(static)" $"independent tiles of one tile front (a team from {count} tiles up)"
+                    [ $"{ind}#pragma omp parallel for schedule(static) if (({hiStr}) - ({loStr}) >= {count}LL)" ]
+                | None -> []
+            ([], omp @ [ forLoopFrom ind varName loStr hiStr ], [])
     let code =
         forceCode
         @ chainHead

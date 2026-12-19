@@ -1,0 +1,8 @@
+// TEST: A gather falls back to lex order. Current and future keys see zero.
+type Grid = <Idx<4>, Idx<5>>
+let rec g: Array<Int64 like Grid> =
+    match g with
+    | zero -> zero
+    | h :: (i, j) -> h :: 1 + h(i / 2, j) + h(i, j + 1)
+let v = g(3, 4)
+// EXPECT: v = 3

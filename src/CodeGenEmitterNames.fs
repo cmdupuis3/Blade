@@ -63,7 +63,7 @@ let fixedNames : string list = [
     "__run_step"; "__rv"; "__rx"; "__s"; "__sbig"; "__seg"
     "__sf"; "__si"; "__sib_c"; "__sj"; "__sk"; "__skk"; "__sm"; "__so"; "__sp"; "__sparse_r"; "__ss"; "__st"
     "__sx"; "__sxt"; "__sy_i"; "__sy_j"; "__sz"; "__t"; "__t0"; "__t1"; "__tbase"; "__tbytes"; "__tn"; "__tt"
-    "__tv"; "__ui"; "__v"; "__view"; "__w"; "__w_hi"; "__w_lo"; "__whi"; "__wi"; "__wlo"; "__x" ]
+    "__tab_base"; "__tab_key"; "__tab_rhs"; "__tab_trail"; "__tv"; "__ui"; "__v"; "__view"; "__w"; "__w_hi"; "__w_lo"; "__whi"; "__wi"; "__wlo"; "__x" ]
 
 /// OPEN families (outside the reserved prefixes). Holes: `#` the emitter fills
 /// with a NUMBER (an IR id, a level, a position, a counter); `@` with a

@@ -81,7 +81,7 @@ let rec freeVars (bound: Set<string>) (e: Expr) : Set<string> =
             match d.SeedArm with
             | Some (stepVar, se) -> freeVars (Set.union bound (Set.ofList [ d.Name; stepVar ])) se
             | None -> Set.empty
-        let inductiveBound = Set.union bound (Set.ofList [ d.Name; d.PrefixVar; d.StepVar ])
+        let inductiveBound = Set.union bound (Set.ofList (d.Name :: d.PrefixVar :: d.StepVar :: d.StepRest))
         Set.unionMany
             [ seed
               freeVars inductiveBound d.SliceExpr

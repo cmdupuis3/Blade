@@ -1,0 +1,16 @@
+// TEST: A constrained product can return one complete column from a ring
+type Pass = Idx<19>
+let static len = 61
+type Position = Idx<len>
+type Part = Idx<2>
+static struct Cells { p: Nat<Pass>, k: Nat<Position> } where k >= 2 * p
+function edge(start: Int64) -> Array<Int64 like Pass> = {
+    let rec t: Array<Int64 like Cells, Part> =
+        match t with
+        | zero -> zero
+        | h :: (p, k) -> h :: [h((p - 1, k), 0) + start, h((p, k - 1), 1) + start]
+    method_for(range<Pass>) <@> lambda(p) -> t((p, (len - 1 : Position)), 1) |> compute
+}
+let output = edge(1)
+let answer = output(18)
+// EXPECT: answer = 25

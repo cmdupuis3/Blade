@@ -1,0 +1,28 @@
+// TEST: A thread licence the tiles cannot use changes no value and is reported
+// `where omp` on a product step opens teams over rectangular tiles. A read that
+// moves forward on one factor, a key of three factors and fronts too short to
+// schedule leave the licence unused: `blade plan` says so, rule `omp`.
+type R = Idx<40>
+type C = Idx<40>
+type D = Idx<12>
+type Grid = <R, C>
+type Cube = <D, D, D>
+type Thin = <Idx<40>, Idx<3>>
+let rec slant: Array<Int64 like Grid> =
+    match slant with
+    | zero -> zero
+    | h :: (i, j) where omp -> h :: (1 + h(i - 1, j + 1) + h(i, j - 1)) % 1000003
+let rec cube: Array<Int64 like Cube> =
+    match cube with
+    | zero -> zero
+    | h :: (i, j, k) where omp -> h :: (1 + h(i - 1, j, k) + h(i, j - 1, k) + h(i, j, k - 1)) % 1000003
+let rec thin: Array<Int64 like Thin> =
+    match thin with
+    | zero -> zero
+    | h :: (i, j) where omp -> h :: 1 + h(i - 1, j) + h(i, j - 1) - h(i - 1, j - 1)
+let a = slant(39, 39)
+let b = cube(11, 11, 11)
+let c = thin(39, 2)
+// EXPECT: a = 304100
+// EXPECT: b = 797710
+// EXPECT: c = 120

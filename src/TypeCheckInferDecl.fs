@@ -2545,7 +2545,7 @@ and registerAliasDecl (env: TypeEnv) (srcName: Ident) (body: TypeExpr) : TypeRes
                           | None -> false) -> idx
                 | _ -> { idx with Tag = Some name; IxKind = ixKindOfTag (Some name) }
             Ok (TDIIndexType (name, named, chasedBody))
-        | TyDepIdx _ | TyRaggedIdx _ | TyRaggedIdxOpaque ->
+        | TyProduct _ | TyDepIdx _ | TyRaggedIdx _ | TyRaggedIdxOpaque ->
             let idx = lowerIndexType env 0 chasedBody
             Ok (TDIIndexType (name, idx, chasedBody))
         | TyIrrepsIdx _ ->
@@ -2752,6 +2752,17 @@ and registerStructDecl (env: TypeEnv) (srcName: Ident) (fields: FieldDecl list) 
     | Some e -> Error e
     | None ->
         let env = if isStatic then { env with StaticStructs = Set.add srcName (Set.add name env.StaticStructs) } else env
+        // A named Nat field inherits its factor's half-open box for enumeration.
+        // Keep the surface declaration intact for constructor checking and IDE spans.
+        let enumerationFields =
+            if not isStatic then fields else
+            fields |> StaticEval.inheritDomainBounds (fun axis ->
+                if env.Units.ContainsKey axis then None else
+                match lookupTypeDef axis env with
+                | Some (TDIIndexType (_, { IxKind = IxKPlain; Rank = 1; Symmetry = SymNone
+                                           Extent = IRLit (IRLitInt n); Dependencies = [] }, TyIdx _)) ->
+                    Some (mkExpr noSpan (ExprLit (LitInt n)))
+                | _ -> None)
         // The static evaluator's own record of this struct (the same
         // shape StaticEval.resolveStatics builds), so `staticEnvOf`
         // carries it to the index fence and the enumeration route.
@@ -2761,7 +2772,7 @@ and registerStructDecl (env: TypeEnv) (srcName: Ident) (fields: FieldDecl list) 
                     Map.add srcName
                         ({ StaticEval.StructStaticInfo.Fields = fields |> List.map (_.Name)
                            Conjuncts = structConjuncts fields constraints
-                           FieldDecls = fields
+                           FieldDecls = enumerationFields
                            Declared = constraints
                            IsStatic = isStatic } : StaticEval.StructStaticInfo)
                         env.StructStatics }

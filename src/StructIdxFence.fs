@@ -215,7 +215,7 @@ let evalConjunctsAtCell
 // tightens to `<= -1`, `>=`/`>` swap sides, `==` becomes two inequalities,
 // `abs(e) <= c` becomes `e <= c, -e <= c`, a `static` name or a
 // field-free subexpression folds to a constant. A conjunct bounds its
-// HIGHEST-INDEXED field, whose coefficient must be +-1. Difference
+// HIGHEST-INDEXED field, with signed floor or ceiling division. Difference
 // constraints (at most two fields, unit coefficients) are projected
 // (Fourier-Motzkin, innermost first) so every level's interval is exactly the
 // set with a completion; a bound with several earlier fields is attached
@@ -284,91 +284,130 @@ let rec private constraintsOf (env: StaticEnv) (fieldIx: Map<string, int>) (c: E
     | ExprBinOp (_, OpMod, _, _) -> Error "a congruence is not closed-form in v1"
     | _ -> Error "not a linear inequality (`<=`, `<`, `>=`, `>`, `==`, `abs(..) <= ..`) on the fields"
 
+/// Shared projection of a box cut by linear half-spaces. Reindexing a
+/// domain changes the walk only. Its cardinality is already known.
+let private projectForms (spec: StructBoxSpec) (card: int64 option) (forms: LinForm list) =
+    let fields = Array.ofList spec.Fields
+    let r = fields.Length
+    let emptyPlan () =
+        { Name = spec.Name
+          Levels = [ for k in 0 .. r - 1 -> { Axis = None; Field = fields[k].Field; Lo = [ { Divisor = 1L; Const = 1L; Coefs = [] } ]; Hi = [ { Divisor = 1L; Const = 0L; Coefs = [] } ] } ]
+          Card = 0L }
+    // Difference constraints `x_a - x_b <= c` (a or b = -1 for none),
+    // keyed by (a, b) with the tightest c: projected below. Every other
+    // constraint bounds its highest field by an affine form over the
+    // earlier ones and is attached to that level as it stands.
+    let diff = System.Collections.Generic.Dictionary<int * int, int64>()
+    let tighten (a: int) (b: int) (c: int64) =
+        match diff.TryGetValue((a, b)) with
+        | true, c0 when c0 <= c -> ()
+        | _ -> diff[(a, b)] <- c
+    let generalLo = Array.init r (fun _ -> ResizeArray<DomainAffine>())
+    let generalHi = Array.init r (fun _ -> ResizeArray<DomainAffine>())
+    for k in 0 .. r - 1 do
+        tighten k -1 fields[k].Hi       // x_k <= Hi
+        tighten -1 k (-fields[k].Lo)    // -x_k <= -Lo
+    let mutable bad : string option = None
+    let mutable infeasible = false
+    for f in forms do
+        if bad.IsNone then
+            match f.Vars |> Map.toList with
+            | [] -> if f.K > 0L then infeasible <- true
+            | [ (k, a) ] when a = 1L || a = -1L ->
+                // a = +1:  x_k + K <= 0  ->   x_k <= -K, key (k, -1)
+                // a = -1: -x_k + K <= 0  ->  -x_k <= -K, key (-1, k)
+                // Both store -K: key (-1, k) with c means -x_k <= c.
+                // (Storing +K here dropped every single-field lower
+                // bound -- `where i > 5` enumerated the whole box.)
+                if a = 1L then tighten k -1 (-f.K) else tighten -1 k (-f.K)
+            | [ (i, ai); (j, aj) ] when (ai = 1L || ai = -1L) && ai = -aj ->
+                if ai = 1L then tighten i j (-f.K) else tighten j i (-f.K)
+            | coefs ->
+                let k = coefs |> List.map fst |> List.max
+                let ak = coefs |> List.find (fun (v, _) -> v = k) |> snd
+                if ak = System.Int64.MinValue then
+                    bad <- Some $"in {spec.Name}, the coefficient of '{fields[k].Field}' exceeds the divisor range"
+                else
+                    let others = coefs |> List.filter (fun (v, _) -> v <> k)
+                    // a*x + rest <= 0: floor(-rest/a) above, ceil(rest/|a|) below.
+                    let add (dest: ResizeArray<DomainAffine>) (b: DomainAffine) =
+                        if b.Coefs.IsEmpty then
+                            dest.Add { b with Const = domainQuotient b.Divisor b.Const; Divisor = 1L }
+                        else dest.Add b
+                    if ak > 0L then
+                        add generalHi[k] { Divisor = ak; Const = -f.K; Coefs = others |> List.map (fun (j, a) -> (j, -a)) }
+                    else
+                        add generalLo[k] { Divisor = (if ak = -1L then 1L else ak); Const = f.K; Coefs = others }
+    match bad with
+    | Some why -> Error why
+    | None ->
+    if infeasible then Ok (emptyPlan ())
+    else
+    // Fourier-Motzkin over the difference constraints, innermost first:
+    // level v's ends are the constraints on x_v over smaller fields;
+    // eliminating v combines each lower/upper pair into a constraint
+    // among the smaller fields (so no prefix is dead for these).
+    let levels = Array.zeroCreate<DomainLevel> r
+    let mutable empty = false
+    for v in r - 1 .. -1 .. 0 do
+        let uppers = diff |> Seq.filter (fun kv -> fst kv.Key = v && snd kv.Key < v) |> Seq.map (fun kv -> snd kv.Key, kv.Value) |> List.ofSeq   // x_v <= x_b + c
+        let lowers = diff |> Seq.filter (fun kv -> snd kv.Key = v && fst kv.Key < v) |> Seq.map (fun kv -> fst kv.Key, kv.Value) |> List.ofSeq   // x_a - x_v <= c  ->  x_v >= x_a - c
+        let hiForms =
+            (uppers |> List.map (fun (b, c) -> if b < 0 then { Divisor = 1L; Const = c; Coefs = [] } else { Divisor = 1L; Const = c; Coefs = [ (b, 1L) ] }))
+            @ List.ofSeq generalHi[v]
+        let loForms =
+            (lowers |> List.map (fun (a, c) -> if a < 0 then { Divisor = 1L; Const = -c; Coefs = [] } else { Divisor = 1L; Const = -c; Coefs = [ (a, 1L) ] }))
+            @ List.ofSeq generalLo[v]
+        levels[v] <- { Axis = None; Field = fields[v].Field; Lo = loForms; Hi = hiForms }
+        for (a, c') in lowers do
+            for (b, c) in uppers do
+                if a = b then (if c + c' < 0L then empty <- true)
+                else tighten a b (c + c')
+    if empty then Ok (emptyPlan ())
+    else
+        let levelList = List.ofArray levels
+        Ok { Name = spec.Name; Levels = levelList; Card = card |> Option.defaultWith (fun () -> domainCardOf levelList) }
+
 /// The recogniser. `spec.Conjuncts` are the DECLARED conjuncts; the box is
 /// `spec.Fields`.
 let domainPlanOf (env: StaticEnv) (spec: StructBoxSpec) : Result<DomainPlan, string> =
     let fields = Array.ofList spec.Fields
-    let r = fields.Length
     let fieldIx = fields |> Array.mapi (fun i f -> f.Field, i) |> Map.ofArray
     let numbered = spec.Conjuncts |> List.mapi (fun i c -> (i + 1, c))
-    let emptyPlan () =
-        { Name = spec.Name
-          Levels = [ for k in 0 .. r - 1 -> { Field = fields[k].Field; Lo = [ { Const = 1L; Coefs = [] } ]; Hi = [ { Const = 0L; Coefs = [] } ] } ]
-          Card = 0L }
     numbered
     |> List.fold (fun acc (n, c) ->
         acc |> Result.bind (fun cs ->
             match constraintsOf env fieldIx c with
             | Ok more -> Ok (cs @ more)
             | Error why -> Error $"conjunct {n} of {spec.Name}: {why}")) (Ok [])
-    |> Result.bind (fun forms ->
-        // Difference constraints `x_a - x_b <= c` (a or b = -1 for none),
-        // keyed by (a, b) with the tightest c: projected below. Every other
-        // constraint bounds its highest field by an affine form over the
-        // earlier ones and is attached to that level as it stands.
-        let diff = System.Collections.Generic.Dictionary<int * int, int64>()
-        let tighten (a: int) (b: int) (c: int64) =
-            match diff.TryGetValue((a, b)) with
-            | true, c0 when c0 <= c -> ()
-            | _ -> diff[(a, b)] <- c
-        let generalLo = Array.init r (fun _ -> ResizeArray<DomainAffine>())
-        let generalHi = Array.init r (fun _ -> ResizeArray<DomainAffine>())
-        for k in 0 .. r - 1 do
-            tighten k -1 fields[k].Hi       // x_k <= Hi
-            tighten -1 k (-fields[k].Lo)    // -x_k <= -Lo
-        let mutable bad : string option = None
-        let mutable infeasible = false
-        for f in forms do
-            if bad.IsNone then
-                match f.Vars |> Map.toList with
-                | [] -> if f.K > 0L then infeasible <- true
-                | [ (k, a) ] when abs a = 1L ->
-                    // a = +1:  x_k + K <= 0  ->   x_k <= -K, key (k, -1)
-                    // a = -1: -x_k + K <= 0  ->  -x_k <= -K, key (-1, k)
-                    // Both store -K: key (-1, k) with c means -x_k <= c.
-                    // (Storing +K here dropped every single-field lower
-                    // bound -- `where i > 5` enumerated the whole box.)
-                    if a = 1L then tighten k -1 (-f.K) else tighten -1 k (-f.K)
-                | [ (i, ai); (j, aj) ] when abs ai = 1L && abs aj = 1L && ai = -aj ->
-                    if ai = 1L then tighten i j (-f.K) else tighten j i (-f.K)
-                | coefs ->
-                    let k = coefs |> List.map fst |> List.max
-                    let ak = coefs |> List.find (fun (v, _) -> v = k) |> snd
-                    if abs ak <> 1L then
-                        bad <- Some $"in {spec.Name}, a constraint gives field '{fields[k].Field}' the coefficient {ak}; a level's bound must have coefficient +-1 on its own field"
-                    else
-                        // ak*x_k + Σ_j a_j x_j + c <= 0:
-                        //   ak = +1 -> x_k <= -c - Σ a_j x_j   (an upper form)
-                        //   ak = -1 -> x_k >= c + Σ a_j x_j    (a lower form)
-                        let others = coefs |> List.filter (fun (v, _) -> v <> k)
-                        if ak = 1L then generalHi[k].Add { Const = -f.K; Coefs = others |> List.map (fun (j, a) -> (j, -a)) }
-                        else generalLo[k].Add { Const = f.K; Coefs = others }
-        match bad with
-        | Some why -> Error why
-        | None ->
-        if infeasible then Ok (emptyPlan ())
-        else
-        // Fourier-Motzkin over the difference constraints, innermost first:
-        // level v's ends are the constraints on x_v over smaller fields;
-        // eliminating v combines each lower/upper pair into a constraint
-        // among the smaller fields (so no prefix is dead for these).
-        let levels = Array.zeroCreate<DomainLevel> r
-        let mutable empty = false
-        for v in r - 1 .. -1 .. 0 do
-            let uppers = diff |> Seq.filter (fun kv -> fst kv.Key = v && snd kv.Key < v) |> Seq.map (fun kv -> snd kv.Key, kv.Value) |> List.ofSeq   // x_v <= x_b + c
-            let lowers = diff |> Seq.filter (fun kv -> snd kv.Key = v && fst kv.Key < v) |> Seq.map (fun kv -> fst kv.Key, kv.Value) |> List.ofSeq   // x_a - x_v <= c  ->  x_v >= x_a - c
-            let hiForms =
-                (uppers |> List.map (fun (b, c) -> if b < 0 then { Const = c; Coefs = [] } else { Const = c; Coefs = [ (b, 1L) ] }))
-                @ List.ofSeq generalHi[v]
-            let loForms =
-                (lowers |> List.map (fun (a, c) -> if a < 0 then { Const = -c; Coefs = [] } else { Const = -c; Coefs = [ (a, 1L) ] }))
-                @ List.ofSeq generalLo[v]
-            levels[v] <- { Field = fields[v].Field; Lo = loForms; Hi = hiForms }
-            for (a, c') in lowers do
-                for (b, c) in uppers do
-                    if a = b then (if c + c' < 0L then empty <- true)
-                    else tighten a b (c + c')
-        if empty then Ok (emptyPlan ())
-        else
-            let levelList = List.ofArray levels
-            Ok { Name = spec.Name; Levels = levelList; Card = domainCardOf levelList })
+    |> Result.bind (projectForms spec None)
+
+/// Bounds of the containing product, including tightened difference bounds.
+let domainBox (p: DomainPlan) =
+    let endpoint combine bs =
+        bs |> List.choose (fun b -> if b.Coefs.IsEmpty then Some b.Const else None) |> combine
+    p.Levels |> List.map (fun l ->
+        { Field = l.Field; Lo = endpoint List.max l.Lo; Hi = endpoint List.min l.Hi })
+
+/// Change coordinates to (s, x0, ..., x[r-2]), eliminating the unit last
+/// coefficient of s = tau.x. Undo rounded bounds to exact inequalities
+/// before substitution. No key enumeration, key sorting or scan of the box.
+let frontPlan (p: DomainPlan) (tau: int64 list) =
+    let box = domainBox p
+    let kept = List.take (box.Length - 1) box
+    let bound pick = (tau, box) ||> List.map2 (fun a b -> a * pick b) |> List.sum
+    let time = { Field = "__front"; Lo = bound _.Lo; Hi = bound _.Hi }
+    let unit i = { K = 0L; Vars = Map.ofList [(i, 1L)] }
+    let last =
+        tau |> List.take kept.Length |> List.mapi (fun i a -> linScale -a (unit (i+1)))
+        |> List.fold linAdd (unit 0)
+    let coord i = if i = kept.Length then last else unit (i+1)
+    let constrain i lower (b: DomainAffine) =
+        let rhs = b.Coefs |> List.fold (fun acc (j, a) -> linAdd acc (linScale a (coord j))) { K = b.Const; Vars = Map.empty }
+        let diff = linAdd (linScale (abs b.Divisor) (coord i)) (linNeg rhs)
+        if lower then linNeg diff else diff
+    let forms =
+        p.Levels |> List.mapi (fun i l ->
+            List.map (constrain i true) l.Lo @ List.map (constrain i false) l.Hi)
+        |> List.concat
+    projectForms { Name = p.Name; Fields = time :: kept; Conjuncts = [] } (Some p.Card) forms

@@ -81,11 +81,11 @@ let domainAffineCpp (fieldVar: int -> string) (f: DomainAffine) : string =
             if n = 0 then (if a < 0L then "-" + body else body)
             else (if a < 0L then " - " + body else " + " + body))
         |> String.concat ""
-    match parts, f.Const with
-    | "", c -> $"{c}LL"
-    | p, 0L -> p
-    | p, c when c < 0L -> $"{p} - {-c}LL"
-    | p, c -> $"{p} + {c}LL"
+    (match parts, f.Const with
+     | "", c -> $"{c}LL"
+     | p, 0L -> p
+     | p, c when c < 0L -> $"{p} - {-c}LL"
+     | p, c -> $"{p} + {c}LL") |> Blade.CodeGenExprSupport.domainQuotientCpp f.Divisor
 
 /// A level's end: the MAX of its lower forms, the MIN of its upper forms.
 let domainBoundCpp (fieldVar: int -> string) (isLower: bool) (b: DomainBound) : string =
@@ -95,7 +95,7 @@ let domainBoundCpp (fieldVar: int -> string) (isLower: bool) (b: DomainBound) : 
     let constForm =
         match consts with
         | [] -> []
-        | cs -> [ { Const = (if isLower then cs |> List.map _.Const |> List.max else cs |> List.map _.Const |> List.min); Coefs = [] } ]
+        | cs -> [ { Divisor = 1L; Const = (if isLower then cs |> List.map _.Const |> List.max else cs |> List.map _.Const |> List.min); Coefs = [] } ]
     match (constForm @ affine) |> List.map (domainAffineCpp fieldVar) with
     | [] -> if isLower then "INT64_MIN" else "INT64_MAX"
     | [ one ] -> one
@@ -5310,7 +5310,9 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
         // So does an unfilled buffer a body writes cell by cell (`IRUninit`: the
         // column a ring keeps beside its recursion, OptimizeRecFold C3).
         match e with
-        | IRCompute (IRApplyCombinator _) | IRArrayLit _ | IRUninit _ -> true
+        | IRCompute (IRApplyCombinator _ as map) ->
+            isFreshPoolFormWith (fun _ -> false) map
+        | IRArrayLit _ | IRUninit _ -> true
         | _ -> false
     let unrolled =
         modul.Functions
@@ -5331,7 +5333,16 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
                     match lets |> List.tryPick (fun (id, v) -> if id = rid then Some v else None) with
                     | Some (IRVar (src, _)) when src <> rid && lets |> List.exists (fun (id, _) -> id = src) -> src
                     | _ -> rid
-                let boundToLifted = lets |> List.exists (fun (id, v) -> id = root && isLifted v)
+                let boundToLifted =
+                    lets |> List.exists (fun (id, v) ->
+                        id = root
+                        && (isLifted v
+                            || (match v, inferExprType v with
+                                | IRApp (f, _, _), ArrayElem at when isFreeableSparseArrayType at ->
+                                    match resolveCallable f with
+                                    | Some c -> Map.tryFind c.Id facts = Some FreshPool
+                                    | None -> false
+                                | _ -> false)))
                 // A use that is the base of a FULL, scalar-typed element access
                 // -- a cell store `r(i, j) = v` or a cell read `r(i, j)` -- makes
                 // no second name for the pool, so it does not demote. Every
@@ -6637,7 +6648,8 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
             collectVarRefsIR retExpr |> Set.toList
         | FuncScope (Some retExpr) ->
             match retExpr with
-            | IRCompute (IRApplyCombinator _) | IRArrayLit _ -> []
+            | IRCompute (IRApplyCombinator _ as map) when isFreshPoolForm map -> []
+            | IRArrayLit _ -> []
             // `return f(x, y, z)` where f is a FreshPool callee: the returned
             // wrapper is a fresh pool with its own extents, so it can alias
             // none of the argument bindings -- and the fallthrough return arm
@@ -6718,7 +6730,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
 /// `__spectra_2(flux(u, 0.0, q))` each dropped a 64x64 field per timestep).
 /// Hoisted into `let t = f(x)`, the binding takes the ordinary site-3/3b
 /// registration and scope-exit free. Guards are exactly site 3's: FreshPool
-/// callee, dense + nullptr, no symmetry -- anything else stays inline (and
+/// callee, owning sparse or dense + nullptr without symmetry -- anything else stays inline (and
 /// keeps leaking rather than risking a wrong free). Only IRApp trees are
 /// walked: a lambda in argument position must keep its body expression-shaped.
 /// C++ argument evaluation order is unspecified, so serializing sibling
@@ -6729,12 +6741,13 @@ let hoistFreshPoolCallArgs (builder: IRBuilder) (e: IRExpr) : (IRId * IRExpr) li
         | IRApp (f, _, _) when freshReturnOf f = FreshPool ->
             (match inferExprType arg with
              | ArrayElem at ->
-                 isFreeableDenseArrayType at
-                 && classifyOutputStorage (inferExprType arg) = AllocDense
-                 && not (hasRealSymmetry (buildSymmVec (inferExprType arg)))
+                 isFreeableSparseArrayType at
+                 || (isFreeableDenseArrayType at
+                     && classifyOutputStorage (inferExprType arg) = AllocDense
+                     && not (hasRealSymmetry (buildSymmVec (inferExprType arg))))
              | _ -> false)
         | _ -> false
-    // WALKER: whitelist -- hoists FreshPool dense calls out of call ARGUMENT position only (a lambda or if-arm must not be hoisted); default ([], e) = "not hoisted", safe because the call stays inline and its pool leaks rather than risk a wrong free; a generic descent would hoist out of lazy if arms
+    // WALKER: whitelist -- hoists FreshPool dense or owning sparse calls out of call ARGUMENT position only (a lambda or if-arm must not be hoisted); default ([], e) = "not hoisted", safe because the call stays inline and its pool leaks rather than risk a wrong free; a generic descent would hoist out of lazy if arms
     let rec go (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
         match e with
         | IRApp (f, args, ty) ->
@@ -6890,6 +6903,7 @@ let registerMaterializedAllocs (ms: MaterializedAlloc list) : unit =
                 // nothing will read.
                 | Error _ -> ()
             | MatRawData (n, ownedExtents) -> registerAlloc (RawArrayData (n, ownedExtents, None))
+            | MatDomain n -> registerAlloc (ShapedAlloc (n, "deallocate_sparse", n, None))
             | MatRawBuf n -> registerAlloc (RawAlloc (n, None))
 
 /// Register a ragged/compound teardown (the W2 runtime routines). No
@@ -7803,7 +7817,7 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
         // Deterministic deallocation, site 3: `let r = f(a)` where the CALLEE
         // allocated the pool. Restricted to FreshPool callees -- a NotFresh return
         // may hand back its own parameter, so `r.data == a.data` and registering
-        // `r` would double-free. Restricted further to AllocDense with no real
+        // `r` would double-free. Sparse uses its wrapper teardown; dense is restricted to AllocDense with no real
         // symmetry: the callee allocated with ITS output type and we only know the
         // binding's, and for a symmetric/strict return a disagreement is heap
         // corruption rather than a compile error. Dense + nullptr is the one
@@ -7813,6 +7827,10 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
         // sharing the pool) is deliberately NOT covered.
         let extentBind =
             match value, resolvedTy with
+            | IRApp (fn, _, _), ArrayElem at
+                    when producesWrapper && freshReturnOf fn = FreshPool && isFreeableSparseArrayType at ->
+                registerShapedAlloc name "deallocate_sparse" name
+                []
             | IRApp (fn, _, _), ArrayElem at when
                    producesWrapper
                    && freshReturnOf fn = FreshPool

@@ -1974,7 +1974,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                 // with the GROUP's tag rather than the component space's. Both
                 // divergences are assessed in docs/formalism.md 7.3 and pinned by
                 // tests/corpus/loops/170-175.
-                at.IndexTypes |> List.collect (fun idx -> List.replicate idx.Rank (elemTypeForIterationIndex idx))
+                at.IndexTypes |> List.collect iterationComponentTypes
             else
                 let kRank = if i < kernelInputRanks.Length then kernelInputRanks[i] else 0
                 [perRowType at kRank])

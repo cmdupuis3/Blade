@@ -1591,12 +1591,38 @@ do registerSyntacticStaticBuiltin "segments" (fun env _ args ->
          | None -> Error $"Static evaluation: segments({alias}): '{alias}' is not a `Chunked<Idx<n>, k>` alias with literal extent and edge")
     | _ -> Error "Static evaluation: segments takes one argument, the name of a `Chunked<..>` alias")
 
+/// The compiler and the earlier static counting pass must see the same
+/// factor boxes. Preserve explicit field bounds and non-index Nat units.
+let inheritDomainBounds (extentOf: string -> Expr option) (fields: FieldDecl list) =
+    fields |> List.map (fun f ->
+        match f.Type, f.Bound with
+        | TyNamed ("Nat", [TyNamed (name, [])]), None ->
+            match extentOf name with
+            | Some hi ->
+                let lo = mkExpr noSpan (ExprLit (LitInt 0L))
+                { f with Bound = Some { Lo = Some lo; Hi = Some hi; HiInclusive = false } }
+            | None -> f
+        | _ -> f)
+
 let resolveStatics (decls: Located<Decl> list) : Result<StaticEnv * StaticFailure list, string> =
     // Phase 1: Collect static function definitions and static value decls
     let mutable staticFuncs : Map<string, StaticFuncDef> = Map.empty
     let mutable pendingRev : PendingStatic list = []
 
     let mutable structInfos : Map<string, StructStaticInfo> = Map.empty
+    let units =
+        decls |> List.choose (fun d -> match d.Value with DeclUnit u -> Some u.Name | _ -> None) |> Set.ofList
+    let axes =
+        decls |> List.choose (fun d ->
+            match d.Value with
+            | DeclType (TyDeclAlias (name, [], t)) -> Some (name,t)
+            | _ -> None) |> Map.ofList
+    let rec extentOf seen axis =
+        if Set.contains axis seen || Set.contains axis units then None else
+        match Map.tryFind axis axes with
+        | Some (TyIdx n) | Some (TyChunked (TyIdx n,_)) -> Some n
+        | Some (TyNamed (a,[])) | Some (TyChunked (TyNamed (a,[]),_)) -> extentOf (Set.add axis seen) a
+        | _ -> None
 
     for locDecl in decls do
         match locDecl.Value with
@@ -1609,7 +1635,7 @@ let resolveStatics (decls: Located<Decl> list) : Result<StaticEnv * StaticFailur
             structInfos <- Map.add sname {
                 Fields = sfields |> List.map (_.Name)
                 Conjuncts = structConjuncts sfields sconstraints
-                FieldDecls = sfields
+                FieldDecls = if sIsStatic then inheritDomainBounds (extentOf Set.empty) sfields else sfields
                 Declared = sconstraints
                 IsStatic = sIsStatic
             } structInfos

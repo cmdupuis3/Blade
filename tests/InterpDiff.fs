@@ -71,7 +71,9 @@ let interpExpectedUnsupported : (string * string) list =
       // a reduce over it is unsupported there; the C++ lane passes it whole (the
       // LLVM lane refuses the program and falls back to C++).
       "A map whose kernel takes its first operand WHOLE inside a function body", "reduce over a non-array value"
-      "A top-level map whose kernel takes one operand WHOLE, in either position", "reduce over a non-array value" ]
+      "A top-level map whose kernel takes one operand WHOLE, in either position", "reduce over a non-array value"
+      // a map over a STORED keyed array; a map over its domain and keyed reads are interpreted
+      "A map over a keyed array shares its key table and may outlive it", "apply over ragged/grouped/compound input" ]
       // (The G199 entry loops/690, "A Reynolds-wrapped fold map kernel reads a deferred map, then a write under the borrow", left this
       // list in the borrow round, 2026-11-23: loops/690 is a (rejects) probe now -- it wrote x while d
       // was still used -- so the interpreter differential never evaluates it.)

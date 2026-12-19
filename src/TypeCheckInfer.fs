@@ -1674,6 +1674,9 @@ and inferRangeExpr (env: TypeEnv) (idxTys: TypeExpr list) (expr: Expr) : TypeRes
      |> List.map (fun ty ->
          match ty with
          | TyHalo (innerTy, offsetsExpr) -> haloSlotsOf env innerTy offsetsExpr
+         | TyProduct _ -> Ok (lowerIndexTypeList env 0 ty)
+         | TyNamed (n, []) when (match lookupTypeDef n env with Some (TDIIndexType (_, _, TyProduct _)) -> true | _ -> false) ->
+             Ok (lowerIndexTypeList env 0 ty)
          | _ -> Ok [lowerIndexType env 0 ty])
      |> sequenceResults)
     |> Result.map List.concat
@@ -6932,7 +6935,17 @@ and recArrayWindowDecision (env: TypeEnv) (binding: Binding) (tail: Stmt list) (
                 { Blade.Effects.Rule = "rec-window"; Version = 1; Span = span
                   Subject = name; Outcome = outcome; Evidence = evidence }
         let decline (why: string) = record (Blade.Effects.Declined why) []; None
-        if not (Blade.Optimize.recWindowEnabled ()) then decline "disabled by BLADE_REC_WINDOW"
+        if not def.StepRest.IsEmpty then
+            match tail, final, lowerTypeExpr env annot with
+            | [], Some request, (ArrayElem at as ty) when Blade.Optimize.recWindowEnabled () ->
+                let snap = $"__point_{env.Shared.Builder.FreshId()}"
+                match Blade.TypeCheckDomainInduction.lower (Some (request, snap)) inferEntries env annot ty at def span with
+                | Ok (RecWindowStmts ss) ->
+                    record Blade.Effects.Applied ["ring of fronts and a point or column snapshot"]
+                    Some (ss, [], Some (mkExpr request.Span (ExprVar snap)))
+                | _ -> decline "no smaller front ring with a final point or column consumer"
+            | _ -> decline "the product result escapes or has other consumers"
+        elif not (Blade.Optimize.recWindowEnabled ()) then decline "disabled by BLADE_REC_WINDOW"
         elif def.Guard.IsSome then decline "a `while` guard: its freeze epilogue repeats the last written row over the rest of the extent"
         elif (Blade.Optimize.recognizeFreezeIdiom (fun _ -> None) def).IsSome then
             decline "the freeze-idiom shape (`if G then STEP else prefix(n - 1)`) takes the guarded form"
@@ -7007,7 +7020,8 @@ and recArrayModuleDecision (env: TypeEnv) (importedElsewhere: string option) (bi
                   Subject = name; Outcome = outcome; Evidence = evidence }
         let decline (why: string) = record (Blade.Effects.Declined ("module scope: " + why)) []; None
         let mentions (o: obj) = (Blade.StableKey.text o).Contains ("\"" + name + "\"")
-        if not (Blade.Optimize.recWindowEnabled ()) then decline "disabled by BLADE_REC_WINDOW"
+        if not def.StepRest.IsEmpty then decline "a product key uses domain induction"
+        elif not (Blade.Optimize.recWindowEnabled ()) then decline "disabled by BLADE_REC_WINDOW"
         elif not (Blade.Optimize.recReplayEnabled ()) then decline "disabled by BLADE_REC_REPLAY"
         elif importedElsewhere.IsSome then decline importedElsewhere.Value
         elif def.Guard.IsSome then decline "a `while` guard: its freeze epilogue repeats the last written row over the rest of the extent"
@@ -7112,7 +7126,11 @@ and recArrayModuleDecision (env: TypeEnv) (importedElsewhere: string option) (bi
 and inferRecArray (env: TypeEnv) (annot: TypeExpr) (annotTy: IRType) (def: RecArrayDef) (span: Span) : TypeResult<TypedExpr> =
     recArrayLower inferEntries env annot annotTy def span None false
     |> Result.bind (function
-        | RecFullTyped tv -> Ok tv
+        | RecFullTyped tv ->
+            // Typecheck the source first. A failed fusion proof retains that
+            // exact block, including its separate outer and inner histories.
+            Ok (Blade.TypeCheckDomainInduction.tryNested inferEntries env annot annotTy def span
+                |> Option.defaultValue tv)
         | RecWindowStmts _ -> Error (InternalErr $"recursive array '{def.Name}': internal error -- a full desugar returned windowed statements"))
 
 /// Bind the primary name of a let binding (single name or placeholder) with
@@ -9271,7 +9289,7 @@ and inferForExpr env source kernelOpt : TypeResult<TypedExpr> =
                         // co-iterated values and the (i, j) coordinates.
                         let nOperands = tArrays.Length
                         let idxSlotTypes =
-                            sharedRecords |> List.collect (fun r -> List.replicate r.Rank (elemTypeForIterationIndex r))
+                            sharedRecords |> List.collect iterationComponentTypes
                         let idxParamCount = idxSlotTypes.Length
                         let wantsIndices = lambdaInfo.Params.Length = nOperands + idxParamCount
                         if not wantsIndices && lambdaInfo.Params.Length <> nOperands then

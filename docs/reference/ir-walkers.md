@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-554 hand-written IR walkers in src/: 168 in state 2, 365 in state 3, 21 open findings, 0 unclassified.
+555 hand-written IR walkers in src/: 169 in state 2, 365 in state 3, 21 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -133,19 +133,20 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenCuda.fs | `materializeApplyOperands/valuesInScope` | 4 | 2 | generic descent |
 | src/CodeGenExpr.fs | `kernelOwnedLet/walk` | 35 | 2 | generic descent |
 | src/CodeGenExpr.fs | `orderFreeComponent` | 14 | 2 | generic descent |
-| src/CodeGenExpr.fs | `exprToCppCore` | 297 | 2 | generic descent |
+| src/CodeGenExpr.fs | `exprToCppCore` | 303 | 2 | generic descent |
 | src/CodeGenExpr.fs | `renderAppExpr` | 85 | 2 | exhaustive (no default arm) |
 | src/CodeGenExpr.fs | `renderProdSumExpr/isParam` | 4 | 2 | generic descent |
-| src/CodeGenExpr.fs | `renderIndexExpr` | 380 | 3 | evaluator -- chain of named read attempts (compound, wreath, lazy compact, dense partial sub-view); each default None = "not this read form", safe because the chain ends in rawSubscript, the ordinary positional read |
+| src/CodeGenExpr.fs | `renderFullTabulatedAccess` | 41 | 2 | exhaustive (no default arm) |
+| src/CodeGenExpr.fs | `renderIndexExpr` | 388 | 2 | exhaustive (no default arm) |
 | src/CodeGenExpr.fs | `renderReduceExpr` | 262 | 3 | evaluator -- renders an expression-position fold; the defaults pick the general IIFE path, "not a bare range", "dense operand", "guard needed", and a kernel that is neither callable nor a function value is refused (exprError) |
-| src/CodeGenExpr.fs | `bindInlineArrayCall` | 24 | 3 | whitelist -- binds an inline array call once; the free is admitted only for a FreshPool dense AllocDense unsymmetric call result; default "" = "no free", safe because the binding then leaks instead of dangling (G221) |
+| src/CodeGenExpr.fs | `bindInlineArrayCall` | 27 | 3 | whitelist -- binds an inline array call once; only FreshPool dense unsymmetric or owning sparse results are freed; default "" = "no free", safe because the binding then leaks instead of dangling (G221) |
 | src/CodeGenExpr.fs | `kernelLetCopy` | 69 | 3 | spine -- copies an assignable kernel-local let mut c = G of a supported stored array; the effect visitor flags every IRAssign, call (IRApp view covers IRAppAt) and callable reference; defaults keep the plain binding exactly where the interpreter aliases |
 | src/CodeGenExpr.fs | `kernelLetCopy/elementOnly` | 13 | 2 | generic descent |
-| src/CodeGenExpr.fs | `renderLetExpr` | 118 | 2 | exhaustive (no default arm) |
+| src/CodeGenExpr.fs | `renderLetExpr` | 121 | 2 | exhaustive (no default arm) |
 | src/CodeGenExpr.fs | `renderUnitStmts` | 78 | 2 | exhaustive (no default arm) |
 | src/CodeGenExpr.fs | `renderExtentExpr` | 80 | 3 | evaluator -- renders extents(a, dim): gather bind, group length, static literal, run-time extents table, range extent; the defaults fall to the general table read, and a non-array operand is refused (exprError) |
 | src/CodeGenExpr.fs | `renderExtentExpr/namesOnlyInScope` | 4 | 2 | generic descent |
-| src/CodeGenExpr.fs | `materializeInlineForm` | 119 | 3 | evaluator -- materializes the inline array forms (mask, sort, linear algebra, range, uninit, small literals); default None = "not an inline form", safe because renderLetExpr / renderUnitStmts then render the ordinary auto __v = ... binding |
+| src/CodeGenExpr.fs | `materializeInlineForm` | 126 | 3 | evaluator -- materializes the inline array forms (mask, sort, linear algebra, range, uninit, small literals); default None = "not an inline form", safe because renderLetExpr / renderUnitStmts then render the ordinary auto __v = ... binding |
 | src/CodeGenExpr.fs | `materializeSortForm` | 142 | 3 | evaluator -- emits sort(A, key) for a resolved one-parameter key, a key that is a function value (called as the value) or the identity-source / gather forms; an unresolved non-function key is refused (exprError), never sorted by a constant key |
 | src/CodeGenExprSupport.fs | `domainMapKernelsIn/walk` | 9 | 2 | generic descent |
 | src/CodeGenExprSupport.fs | `i64SplitReachOf/calls` | 5 | 2 | generic descent |
@@ -194,7 +195,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/goTail` | 7 | 3 | spine -- follows a home's let-chain tail to spare the target's own final value; default go e = the full aliasing walk (ExprShape descent), so nothing is skipped |
 | src/CodeGenLoopNest.fs | `computeScopeEscapes/fusionLeafKernels` | 5 | 3 | spine -- the map kernels of a joined fold's IRFusion tree, admitted as pool-free slots; default [] = "no slot", safe because an unnamed occurrence stays in the scope's escape seeds (no free: a leak, never a dangle) |
 | src/CodeGenLoopNest.fs | `computeScopeEscapes/slotsOf` | 34 | 3 | whitelist -- the pool-free slots of a scalar return (generic ExprShape descent over scalar nodes; folds, joined folds, IIFE lambdas); default [] for a non-scalar node = "no slot", safe because unnamed occurrences stay seeded (no free) |
-| src/CodeGenLoopNest.fs | `hoistFreshPoolCallArgs/go` | 13 | 3 | whitelist -- hoists FreshPool dense calls out of call ARGUMENT position only (a lambda or if-arm must not be hoisted); default ([], e) = "not hoisted", safe because the call stays inline and its pool leaks rather than risk a wrong free; a generic descent would hoist out of lazy if arms |
+| src/CodeGenLoopNest.fs | `hoistFreshPoolCallArgs/go` | 13 | 3 | whitelist -- hoists FreshPool dense or owning sparse calls out of call ARGUMENT position only (a lambda or if-arm must not be hoisted); default ([], e) = "not hoisted", safe because the call stays inline and its pool leaks rather than risk a wrong free; a generic descent would hoist out of lazy if arms |
 | src/CodeGenLoopNest.fs | `genArrayLiteral/walkLeaves#1` | 5 | 3 | spine -- follows a compact array literal's bracket nesting; default [(path, leaf)] = "a leaf here", safe because the compact path refuses any leaf whose path length is not the rank |
 | src/CodeGenLoopNest.fs | `genArrayLiteral/walkLeaves#2` | 7 | 3 | spine -- follows a rectangular literal's bracket nesting; default [(path, leaf)] = "a leaf here", safe because the per-element path renders a full-depth leaf via exprToCpp and deep-copies a shallower array-valued leaf |
 | src/CodeGenLoopNest.fs | `genScalarBinding/producesWrapperOf` | 41 | 3 | evaluator -- decides whether a let's C++ declaration is the Array wrapper (names, calls, set ops, fields, projections, agreeing selects); default false = the raw promote<>::type declaration of every other producer, and site-3 pool registration requires true, so an unlisted value is never registered for a free |
@@ -215,7 +216,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/EmitLlvm.fs | `setSpine/unroll` | 4 | 3 | spine -- follows a let chain to its tail, collecting the let values; default (lets, fin) = "the chain's final value", safe because setSpine then takes the tuple-tail form only for IRTuple and the whole-value walk otherwise |
 | src/EmitLlvm.fs | `setSpine/registerValue` | 7 | 3 | spine -- follows nested let chains among a block's let values; default register = "a statement value", safe because every non-chain value is registered whole, as before |
 | src/EmitLlvm.fs | `callArgsNeedOrder/isWrapper` | 8 | finding | K10b-F7 |
-| src/EmitLlvm.fs | `emitRaw` | 505 | 3 | evaluator -- emits the scalar value of each listed IR node; final default refuses "the IR node <case> in value position -- no arm in the llvm lane" (the program falls back to the C++ lane); inner defaults are per-arm refusals or the non-member-table path |
+| src/EmitLlvm.fs | `emitRaw` | 522 | 3 | evaluator -- emits the scalar value of each listed IR node; final default refuses "the IR node <case> in value position -- no arm in the llvm lane" (the program falls back to the C++ lane); inner defaults are per-arm refusals or the non-member-table path |
 | src/EmitLlvm.fs | `emitForRange/lastStmt` | 5 | 3 | spine -- follows a cell loop body's let chain to its last unit-valued statement; default None = "not the planned store", safe because emitForRange then declines the cell-epilogue chain (records the decline) |
 | src/EmitLlvm.fs | `emitProdSum` | 76 | 3 | whitelist -- marks the deferred module inputs of an inline-map operand (or the lift's let of one); default () = "not an inline map, nothing to mark", safe because every operand is then consumed by consumeArrOperandAllTotal as before |
 | src/EmitLlvm.fs | `emitBinOp` | 163 | 2 | exhaustive (no default arm) |
@@ -228,7 +229,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/EmitLlvm.fs | `bindNamed/deferredFormOf` | 7 | 3 | whitelist -- admits the forms whose binding builds a producer and evaluates nothing; default false = "binding evaluates", safe because bindNamed then classifies with BuildingDeferred off, the general eager path that forces captures |
 | src/EmitLlvm.fs | `tryBindFlatEpilogueProducer` | 122 | 2 | exhaustive (no default arm) |
 | src/EmitLlvm.fs | `classifyValue` | 34 | 2 | exhaustive (no default arm) |
-| src/EmitLlvm.fs | `emitArr` | 484 | 3 | evaluator -- emits the array value of each listed IR node; final default refuses "the IR node <case> in array position -- no arm in the llvm lane"; inner defaults are per-arm refusals |
+| src/EmitLlvm.fs | `emitArr` | 487 | 3 | evaluator -- emits the array value of each listed IR node; final default refuses "the IR node <case> in array position -- no arm in the llvm lane"; inner defaults are per-arm refusals |
 | src/EmitLlvm.fs | `emitArr/resolve` | 7 | 3 | spine -- follows a name through the module's binding values; default expr = "not a name to follow", safe because stage / the composition match then refuse anything but IRObjectFor / IRComposeObj |
 | src/EmitLlvm.fs | `emitArrayLit/flatten` | 5 | 3 | spine -- flattens nested IRArrayLit rows into cells; default [ other ] = "one cell", safe because emitArrayLit refuses a cell count that differs from the shape and emitExpr refuses an array-valued cell |
 | src/EmitLlvm.fs | `consumeArrOperand` | 48 | 2 | exhaustive (no default arm) |
@@ -273,7 +274,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/IR.fs | `functorWrapperRetType` | 4 | 3 | spine -- follows an `@>>` IRCompose to its last stage; default resolveCallable w RetType = that stage's own return (None if unresolved), safe because callers (composeFunctorWrappers, CodeGenBinding.arrayOf, CodeGenBinding.zeroType) fall back to the kernel's type |
 | src/IR.fs | `fusedSeedRepeatable` | 6 | 3 | whitelist -- admits literal/name/param and unary/binary scalar arithmetic over them; default false = "not repeatable", safe because CodeGenBinding.genReduceComputeFusedTree / EmitLlvm.emitReduceComputeBody then bind the seed once and copy it |
 | src/IR.fs | `joinSeedsOf` | 5 | 3 | spine -- follows IRLift's let chain to the join's seed IRTuple; default None = "not a join pack", safe because CodeGenBinding.tryReduceJoinEncoding takes no join route (shared-fold core refuses a tuple kernel, BL7004) and CodeGenBinding.planReduceStreamedLeaf's staging needs a resolved 2-param kernel |
-| src/IR.fs | `isFreshPoolFormWith` | 39 | 2 | exhaustive (no default arm) |
+| src/IR.fs | `isFreshPoolFormWith` | 49 | 2 | exhaustive (no default arm) |
 | src/IR.fs | `mapIRExpr` | 8 | 2 | generic descent |
 | src/IR.fs | `iterIRExpr` | 7 | 2 | generic descent |
 | src/IR.fs | `collectVarRefsIR` | 7 | 2 | generic descent |
@@ -352,10 +353,10 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/IRValidate.fs | `validateModule/spine` | 37 | 2 | exhaustive (no default arm) |
 | src/Interp/Core.fs | `shouldDeferBindingIn/leafIsDeferred` | 4 | 3 | spine -- follows a nested `guard` chain to its leaf body; default isDeferredOperand(leaf) = "the leaf's own deferral", safe because shouldDeferBindingIn then mirrors CodeGen computeDeferredIds' guard arm |
 | src/Interp/Core.fs | `groupKeysTypeInScope/scan` | 4 | 2 | generic descent |
-| src/Interp/Core.fs | `evalExpr` | 722 | 3 | evaluator -- interprets every IR node; default raises InterpUnsupported(nodeName) = "not interpreted", safe because test interp / REPL then skip (M0 parity) or fall back to the compiled lane |
+| src/Interp/Core.fs | `evalExpr` | 734 | 3 | evaluator -- interprets every IR node; default raises InterpUnsupported(nodeName) = "not interpreted", safe because test interp / REPL then skip (M0 parity) or fall back to the compiled lane |
 | src/Interp/Core.fs | `evalExpr/leafIsComp` | 4 | 3 | spine -- follows a nested `guard` chain to its leaf body; default isDeferredOperand(leaf) = "the leaf's own deferral", safe because evalExpr's IRGuard arm then mirrors genGuardBinding.leafIsComputation (same list) |
 | src/Interp/Core.fs | `evalApp` | 43 | 2 | exhaustive (no default arm) |
-| src/Interp/Core.fs | `evalAssign` | 71 | 2 | exhaustive (no default arm) |
+| src/Interp/Core.fs | `evalTabulatedIndex` | 36 | 3 | evaluator -- evaluates one keyed read; a key it cannot classify as partial is evaluated whole by evalFullTabulatedKey, and any other base raises InterpUnsupported, safe because the differential reports it |
 | src/Interp/Core.fs | `checkArrayLitRowExtents/walk` | 22 | 3 | evaluator -- walks only IRArrayLit nesting (codegen walkLeaves twin); default () = "full-rank scalar leaf, no row to guard", safe because checkArrayLitRowExtents guards every shorter-path computed row above |
 | src/Interp/Loops.fs | `forceAt` | 87 | 2 | exhaustive (no default arm) |
 | src/Interp/Loops.fs | `resolveComp` | 22 | 3 | spine -- peels compute / `<$>` / deferred vars / guard / `@>>` (resolveComputation twin); default (expr, wrappers, env) = "this is the base", safe because forceExpr then dispatches on the base and refuses an unknown one |

@@ -1503,13 +1503,22 @@ let (|TreeIdxLike|_|) (ix: IRIndexTypeG<'Ext>) : string voption =
 // ---------------------------------------------------------------------------
 
 /// `Const + Σ coef * x_level` over EARLIER levels.
-type DomainAffine = { Const: int64; Coefs: (int * int64) list }
+/// Positive divisor rounds down, negative rounds up by its magnitude.
+/// This avoids the overflowing (n + d - 1) spelling at signed boundaries.
+type DomainAffine = { Const: int64; Coefs: (int * int64) list; Divisor: int64 }
+
+let domainQuotient (d: int64) (n: int64) =
+    if d = 1L then n else
+    let m = abs d
+    let r = n % m
+    n / m + (if d > 0L && r < 0L then -1L elif d < 0L && r > 0L then 1L else 0L)
+
 
 /// One end of a level's interval: a lower bound is the MAX of its forms, an
 /// upper the MIN (a level always has at least its box bound).
 type DomainBound = DomainAffine list
 
-type DomainLevel = { Field: string; Lo: DomainBound; Hi: DomainBound }
+type DomainLevel = { Field: string; Axis: string option; Lo: DomainBound; Hi: DomainBound }
 
 type DomainPlan = {
     Name: string
@@ -1520,7 +1529,7 @@ type DomainPlan = {
 }
 
 let domainAffineValue (f: DomainAffine) (prefix: int64[]) : int64 =
-    f.Coefs |> List.fold (fun acc (j, a) -> acc + a * prefix[j]) f.Const
+    f.Coefs |> List.fold (fun acc (j, a) -> acc + a * prefix[j]) f.Const |> domainQuotient f.Divisor
 
 let domainLower (b: DomainBound) (prefix: int64[]) : int64 =
     b |> List.map (fun f -> domainAffineValue f prefix) |> List.fold max System.Int64.MinValue
@@ -1591,7 +1600,7 @@ type DomainDiagonal = { KLo: int64; KHi: int64; ILo: int64; IHi: int64; JLo: int
 /// the diagonals and must equal the plan's, or no diagonal is offered.
 let domainDiagonal (plan: DomainPlan) : DomainDiagonal option =
     match plan.Levels with
-    | [ l0; l1 ] ->
+    | [ l0; l1 ] when [l0; l1] |> List.forall (fun l -> l.Lo @ l.Hi |> List.forall (fun f -> f.Divisor = 1L)) ->
         let isConst (f: DomainAffine) = f.Coefs.IsEmpty
         let unitOnOuter (f: DomainAffine) = f.Coefs = [ (0, 1L) ]
         let loC, loA = l1.Lo |> List.partition isConst

@@ -291,6 +291,7 @@ type TypeExpr =
     // int option is the arity: None or Some 0 = scalar, Some k = rank-k array
     | TyVar of Ident * int option
     // Index types
+    | TyProduct of factors: TypeExpr list
     | TyIdx of extent: Expr
     // SymIdx<k, base> / AntisymIdx<k, base>: the rank-k symmetric /
     // antisymmetric power of a BASE index space. See `SymIdxBase` for what
@@ -657,6 +658,9 @@ and RecArrayDef = {
     SeedArm: (Ident * Expr) option
     PrefixVar: Ident
     StepVar: Ident
+    /// Remaining coordinates of a destructured leading key.
+    StepRest: Ident list
+    FrontOmp: bool
     SliceExpr: Expr
     /// `| prefix :: n while GUARD -> prefix :: SLICE` -- the convergence
     /// guard on the inductive arm (plan-match-statements.md 3). The array is

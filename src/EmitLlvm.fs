@@ -2620,7 +2620,13 @@ let private domainAffineReg (c: Ctx) (f: DomainAffine) (xs: string[]) : string =
         acc <- (match tryLitI64 acc with
                 | Some 0L -> t
                 | _ -> i64Bin c "add" acc t)
-    acc
+    if f.Divisor = 1L then acc else
+    let m = string (abs f.Divisor)
+    let q = i64Bin c "sdiv" acc m
+    let r = i64Bin c "srem" acc m
+    // The sign mask is -1 exactly when the quotient needs correcting.
+    if f.Divisor > 0L then i64Bin c "add" q (i64Bin c "ashr" r "63")
+    else i64Bin c "sub" q (i64Bin c "ashr" (i64Bin c "sub" "0" r) "63")
 
 /// A level's end: the max of its lower forms, the min of its upper forms
 /// (signed compare + select; a constant pair folds at emission).
@@ -2676,8 +2682,8 @@ let private emitDomainNest (c: Ctx) (plan: DomainPlan) (body: Val list -> Val ->
 let private emitDomainDiagonalNest (c: Ctx) (dg: DomainDiagonal) (body: Val list -> unit) : unit =
     emitCountedLoopTo c (string (dg.KHi - dg.KLo + 1L)) (fun t ->
         let k = if dg.KLo = 0L then t else i64Bin c "add" t (string dg.KLo)
-        let lo = domainBoundReg c true [ { Const = dg.ILo; Coefs = [] }; { Const = dg.JLo; Coefs = [ (0, 1L) ] } ] [| k |]
-        let hi = domainBoundReg c false [ { Const = dg.IHi; Coefs = [] }; { Const = dg.JHi; Coefs = [ (0, 1L) ] } ] [| k |]
+        let lo = domainBoundReg c true [ { Divisor = 1L; Const = dg.ILo; Coefs = [] }; { Divisor = 1L; Const = dg.JLo; Coefs = [ (0, 1L) ] } ] [| k |]
+        let hi = domainBoundReg c false [ { Divisor = 1L; Const = dg.IHi; Coefs = [] }; { Divisor = 1L; Const = dg.JHi; Coefs = [ (0, 1L) ] } ] [| k |]
         let trips = i64Bin c "add" (i64Bin c "sub" hi lo) "1"
         emitCountedLoopTo c trips (fun u ->
             let i = i64Bin c "add" lo u
@@ -3677,7 +3683,13 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
              // Until the write uses the read's keyed lookup, use C++ fallback.
              if (compactPosOf a).IsSome then
                  refuse "an element write into a compound array (keyed stores use the C++ backend)"
-             let idxs = idxExprs |> List.map (fun ix -> coerce c ScI64 (emitExpr c ix))
+             let coords =
+                 match a.Groups, idxExprs with
+                 | GDomain _ :: _, IRTuple key :: rest -> key @ rest
+                 | GDomain _ :: _, key :: _ when (match typeOf key with IRTTuple _ -> true | _ -> false) ->
+                     refuse "a tuple-valued domain store key (use the C++ backend)"
+                 | _ -> idxExprs
+             let idxs = coords |> List.map (fun ix -> coerce c ScI64 (emitExpr c ix))
              if List.length idxs <> a.Rank then
                  refuse "an element write through a partial index"
              // A write into COMPACT storage is refused, not canonicalized: a
@@ -3785,6 +3797,17 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
     // A KEYED read of a domain array, `R((i, j))`: the coordinates are field
     // values; a pool reads at the lex rank (with the membership check inside
     // `domainRankReg`), a producer checks membership and runs the kernel.
+    | IRIndex (arrExpr, key :: _, _)
+        when (not key.IsIRTuple)
+             && (match typeOf key with IRTTuple _ -> true | _ -> false)
+             && (match arrayShapeOf (typeOf arrExpr) with Some (_, GDomain _ :: _) -> true | _ -> false) ->
+        // Do not flatten projections of the original expression: that would
+        // repeat a block's checks/writes. The C++ lane binds the tuple once.
+        refuse "a tuple-valued domain read key (use the C++ backend)"
+    | IRIndex (arrExpr, IRTuple coords :: (_ :: _ as trailing), _)
+        when (match arrayShapeOf (typeOf arrExpr) with Some (_, GDomain _ :: _) -> true | _ -> false) ->
+        let a = consumeArrOperand c arrExpr
+        readCell c a ((coords @ trailing) |> List.map (fun x -> coerce c ScI64 (emitExpr c x)))
     | IRIndex (arrExpr, [ IRTuple coords ], _)
         when (match arrayShapeOf (typeOf arrExpr) with
               | Some (_, [ GDomain _ ]) -> true
@@ -7019,7 +7042,10 @@ and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
     // desugar admits.
     | IRUninit ty ->
         let (elem, groups) = requireArray "an unfilled recursive-array buffer" ty
-        if not (isDenseShape groups) then refuse "an unfilled recursive-array buffer over a non-dense shape"
+        match groups with
+        | GDomain _ :: tail when isDenseShape tail -> ()
+        | _ when isDenseShape groups -> ()
+        | _ -> refuse "an unfilled recursive-array buffer over a non-dense shape"
         let ptr = allocPool c elem (string (shapeCells groups))
         { Elem = elem; Groups = groups; Src = APool ptr; RowOpBytes = 0L }
 

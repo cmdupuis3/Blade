@@ -758,7 +758,7 @@ let rec internal occursFree (name: string) (e: Expr) : bool =
         // outer map; the prefix/step vars shadow the slice, the seed var its
         // own arm.
         d.Name = name
-        || under [d.PrefixVar; d.StepVar] ([d.SliceExpr] @ Option.toList d.Guard)
+        || under (d.PrefixVar :: d.StepVar :: d.StepRest) ([d.SliceExpr] @ Option.toList d.Guard)
         || (match d.SeedArm with
             | Some (sv, se) -> under [sv] [se]
             | None -> false)
@@ -961,7 +961,7 @@ let rec internal renameExpr (ren: Map<string, string>) (e: Expr) : Result<Expr, 
         // with the same map, so rename it here consistently. Prefix/step
         // vars are def-local binders and shadow (precise capture probe on
         // the slice/seed scopes).
-        let sliceNames = [def.PrefixVar; def.StepVar]
+        let sliceNames = def.PrefixVar :: def.StepVar :: def.StepRest
         let renSlice = shadowNames sliceNames ren
         // The guard scopes exactly like the slice (reads prefix/step under
         // the same binders), so it renames under the same shadowed map.
@@ -1165,7 +1165,9 @@ let internal expandRecArray (fname: string) (ctx: Ctx)
     // sweep below cannot express. Refused in v1. (v2: the guard declares a
     // fixed point -- exactly the structure an implicit-function-theorem
     // adjoint wants; see plan-fortran-killer.md arc 6.)
-    if def.Guard.IsSome then
+    if not def.StepRest.IsEmpty then
+        err fname $"recursive array '{name}': differentiation through product induction is not supported"
+    elif def.Guard.IsSome then
         err fname $"recursive array '{name}': a `while`-guarded recursive array is not differentiable (v1) -- the stopping ordinal is data-dependent"
     else
     match arrayLiteralExtents (resolveArrayTy ctx annot) with

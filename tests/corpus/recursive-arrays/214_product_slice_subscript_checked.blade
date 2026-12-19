@@ -1,0 +1,15 @@
+// TEST: A slice subscript of a product history is checked (aborts)
+// ABORT: BL8006
+// The key has its own membership test; the slice position e - 1 has none.
+type P = Idx<19>
+type K = Idx<61>
+type E = Idx<2>
+static struct Cells { p: Nat<P>, k: Nat<K> } where k >= 2 * p
+function bad() -> Int64 = {
+    let rec t: Array<Int64 like Cells, E> =
+        match t with
+        | zero -> zero
+        | h :: (p, k) -> h :: method_for(range<E>) <@> lambda(e) -> h((p, k - 1), e - 1) + 1 |> compute
+    t((3, 10), 1)
+}
+let v = bad()

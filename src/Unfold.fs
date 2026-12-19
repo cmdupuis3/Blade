@@ -342,12 +342,13 @@ let rec private substScoped (fresh: (string -> string) option) (m: Map<string, E
                 def.SeedArm |> Option.map (fun (v, sd) ->
                     let (ms, ren) = enter m (Set.singleton v) [sd]
                     (Map.tryFind v ren |> Option.defaultValue v, recur ms sd))
-            let (mi, ren) = enter m (set [def.PrefixVar; def.StepVar]) (def.SliceExpr :: Option.toList def.Guard)
+            let (mi, ren) = enter m (set (def.PrefixVar :: def.StepVar :: def.StepRest)) (def.SliceExpr :: Option.toList def.Guard)
             let r n = Map.tryFind n ren |> Option.defaultValue n
             Some (inheritSpan x (ExprRecArray { def with
                                                   SeedArm = seed'
                                                   PrefixVar = r def.PrefixVar
                                                   StepVar = r def.StepVar
+                                                  StepRest = List.map r def.StepRest
                                                   SliceExpr = recur mi def.SliceExpr
                                                   Guard = def.Guard |> Option.map (recur mi) }))
         | _ -> None) e

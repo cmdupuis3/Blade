@@ -1,0 +1,17 @@
+// TEST: A trailing subscript of a prefix read is checked (aborts)
+// ABORT: BL8006
+// G525: only the recursion axis has the implicit zero history. At j = 0 the
+// subscript j - 1 is outside Q, as on any array; it read the neighbouring memory.
+type P = Idx<3>
+type Q = Idx<4>
+let rec t: Array<Int64 like P, Q> =
+    match t with
+    | zero -> zero
+    | prev :: i -> prev :: {
+        let rec row: Array<Int64 like Q> =
+            match row with
+            | zero -> zero
+            | done :: j -> done :: 2 + Int64(j) + prev(i - 1, j - 1)
+        row
+    }
+let v = t(2, 3)

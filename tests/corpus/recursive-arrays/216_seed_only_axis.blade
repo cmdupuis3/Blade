@@ -1,0 +1,21 @@
+// TEST: A seeded recursion over one row runs its seed only
+// G526: the empty sweep's start was spelled as row 1 of a one-row axis (BL4003).
+type P = Idx<1>
+type Q = Idx<1>
+let rec t: Array<Int64 like P, Q> =
+    match t with
+    | zero -> zero
+    | prev :: i -> prev :: {
+        let rec row: Array<Int64 like Q> =
+            match row with
+            | zero -> zero
+            | zero :: s -> zero :: 7
+            | done :: j -> done :: (2 + Int64(j) + 1 * done(j - 1) + 3 * prev(i - 1, j)) % 1000003
+        row
+    }
+let v0 = t(0, 0)
+let v1 = t(0, 0)
+let v2 = t(0, 0)
+// EXPECT: v0 = 7
+// EXPECT: v1 = 7
+// EXPECT: v2 = 7

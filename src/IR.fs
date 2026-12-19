@@ -3012,6 +3012,18 @@ let rec joinSeedsOf (e: IRExpr) : IRExpr list option =
     | IRLet (_, _, b) -> joinSeedsOf b
     | _ -> None
 
+/// A sparse map owns its key table: over its leading range the newly built
+/// index is transferred to it, over a stored sparse value it takes a share
+/// (share_sparse_index; the last holder frees the table).
+/// Shared by freshness/escape proofs and the C++ registration of the producer.
+let sparseMapOwnsIndex (info: ApplyInfo) : bool =
+    let sparseSlot (ixs: IRIndexType list) = ixs |> List.exists (fun ix -> ix.IxKind = IxKSparse)
+    match info.OutputType, info.Arrays with
+    | ArrayElem at, IRRange ([ix], _) :: _ -> sparseSlot at.IndexTypes && ix.IxKind = IxKSparse
+    | ArrayElem at, (head :: _) when not head.IsIRRange ->
+        sparseSlot at.IndexTypes && (match info.ArrayTypes with h :: _ -> sparseSlot h.IndexTypes | [] -> false)
+    | _ -> false
+
 /// Does this value OWN a freshly allocated pool that nothing else can reach?
 /// THE one definition, shared by codegen's escape analysis
 /// (CodeGenLoopNest.isFreshPoolForm) and the optimizer's pool-reuse planner
@@ -3040,7 +3052,17 @@ let rec joinSeedsOf (e: IRExpr) : IRExpr list option =
 let rec isFreshPoolFormWith (appFresh: IRExpr -> bool) (e: IRExpr) : bool =
     match e with
     | IRCompute inner -> isFreshPoolFormWith appFresh inner
-    | IRApplyCombinator _ | IRComposeApply _ -> true
+    | IRApplyCombinator info ->
+        match info.OutputType with
+        | ArrayElem at when at.IndexTypes |> List.exists (fun ix -> ix.IxKind = IxKSparse) ->
+            sparseMapOwnsIndex info
+        | _ -> true
+    // A composed sparse map may still borrow an input index. Without a
+    // producer certificate, keep propagation through the composition.
+    | IRComposeApply info ->
+        match info.OutputType with
+        | ArrayElem at -> not (at.IndexTypes |> List.exists (fun ix -> ix.IxKind = IxKSparse))
+        | _ -> true
     | IRArrayLit _ -> true
     // An unfilled fresh pool, registered for freeing exactly like a
     // materialized map (MatPool in the C++ lane, a tracked allocPool in LLVM).

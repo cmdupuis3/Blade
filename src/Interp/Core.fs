@@ -844,6 +844,9 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
             match value, v with
             | IRVar _, VCompound cv when Set.contains id st.MutableArrayLets ->
                 VCompound { cv with Data = copyStore cv.Data }
+            // A keyed array: its own cells, the immutable key table shared.
+            | IRVar _, VSparse sv when Set.contains id st.MutableArrayLets ->
+                VSparse { sv with Data = copyStore sv.Data }
             | IRVar _, VArray ba when Set.contains id st.MutableArrayLets
                                       && isDenseCopyableArray ba ->
                 VArray (copyBladeArray ba)
@@ -858,6 +861,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                 (match forceValue st env v with
                  | VArray ba when isDenseCopyableArray ba -> VArray (copyBladeArray ba)
                  | VCompound cv -> VCompound { cv with Data = copyStore cv.Data }
+                 | VSparse sv -> VSparse { sv with Data = copyStore sv.Data }
                  | fv -> fv)
             | _ -> v
         envBind env id v |> ignore
@@ -1278,6 +1282,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
          | VArray ba ->
              let idxVals = indices |> List.map (evalExpr st env)
              ArrayOps.indexArray ba idxVals
+         | VCompound _ | VSparse _ -> evalTabulatedIndex st env forced indices
          | _ -> evalArrayNode st env expr)   // streamed / non-array source -> backend
     | IRCurry (arrExpr, idxExpr, _) ->
         (match forceValue st env (evalExpr st env arrExpr) with
@@ -1391,6 +1396,13 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     // formalism 7.5). The compiled lanes leave it unfilled; zeros here are
     // what the old fill wrote, and no read can tell them apart -- every cell
     // is written before it is read, which is the license the node carries.
+    | IRUninit (ArrayElem ({ IndexTypes = { Extent = IRSparseKeys (SkDomain plan) } :: trailing } as at)) ->
+        let keys = Blade.Types.enumerateDomain plan |> Array.ofList
+        let rankOf, card = ArrayOps.buildSparseIndex keys
+        let stride = trailing |> List.fold (fun n ix -> n * Option.get (Blade.IRPrint.tryEvalIntIR ix.Extent)) 1L
+        let pool = ArrayOps.allocDense at.ElemType [] [|card * stride|]
+        VSparse { ElemType = at.ElemType; IndexTypes = at.IndexTypes; LeadRank = plan.Levels.Length
+                  Keys = keys; RankOf = rankOf; Cardinality = card; TrailingStride = stride; Data = pool.Data }
     | IRUninit (ArrayElem at) ->
         let extents =
             at.IndexTypes
@@ -1691,6 +1703,78 @@ and tryMatch (env: Env) (scrut: Value) (pat: IRPattern) : bool =
             | Some ip, None -> tryMatch env VUnit ip
         | _ -> false
 
+/// Evaluate a full tabulated key as ONE value. Literal tuples, tuple-valued
+/// blocks, calls and variables all have the same contract. Partial sentinels
+/// remain the read dispatcher's responsibility; they cannot become zero keys.
+and evalFullTabulatedKey (st: InterpState) (env: Env) (rank: int) (key: IRExpr) : int64[] =
+    let values =
+        match evalExpr st env key with
+        | VTuple vs when vs.Length = rank -> vs
+        | (VInt _ | VInt32 _) as v when rank = 1 -> [| v |]
+        | _ -> raise (InterpUnsupported "a tabulated access requires a full key")
+    values |> Array.map (function
+        | VInt n -> n
+        | VInt32 n -> int64 n
+        | _ -> raise (InterpUnsupported "a tabulated key requires integer coordinates"))
+
+/// Read an already evaluated tabulated base. Core and the loop backend share
+/// this dispatcher, so routing a sparse/compound value never evaluates its
+/// base a second time (nor any key expressions inside that base).
+// WALKER: evaluator -- evaluates one keyed read; a key it cannot classify as partial is evaluated whole by evalFullTabulatedKey, and any other base raises InterpUnsupported, safe because the differential reports it
+and evalTabulatedIndex (st: InterpState) (env: Env) (value: Value) (indices: IRExpr list) : Value =
+    let full rank (indexTypes: IRIndexType list) scalar row =
+        match indices with
+        | key :: trailing ->
+            let coords = evalFullTabulatedKey st env rank key
+            let concrete = trailing |> List.filter (function IRLit IRLitUnit -> false | _ -> true)
+            match concrete, indexTypes.Tail with
+            | [], [] -> scalar coords 0L
+            | [t], [_] -> scalar coords (toI64 (evalExpr st env t))
+            | [], [_] -> row coords
+            | _ -> raise (InterpUnsupported "multiple trailing axes on a tabulated read")
+        | [] -> raise (InterpUnsupported "a tabulated read requires a key")
+    match value with
+    | VCompound cv ->
+        full cv.LeadRank cv.IndexTypes (ArrayOps.compoundFullScalar cv) (ArrayOps.compoundRow cv)
+    | VSparse sv ->
+        let packed =
+            match sv.LeadRank, indices with
+            | 1, first :: rest when (match typeOf first with IRTTuple _ -> false | _ -> true) ->
+                IRTuple [first] :: rest
+            | _ -> indices
+        let partial =
+            match packed with
+            | IRTuple coords :: trailing ->
+                match classifyCompoundIndexTuple sv.LeadRank coords with
+                | CompoundPartial (pinned, freePos) -> Some (pinned, freePos, trailing)
+                | CompoundFull -> None
+            | _ -> None
+        match partial with
+        | Some (pinned, freePos, trailing) ->
+            if not trailing.IsEmpty then
+                raise (InterpUnsupported "partial sparse indexing with supplied trailing indices")
+            let pinnedVals = pinned |> List.map (fun (pos, c) -> (pos, toI64 (evalExpr st env c)))
+            ArrayOps.sparsePartial sv pinnedVals freePos
+        | None -> full sv.LeadRank sv.IndexTypes (ArrayOps.sparseFullScalar sv) (ArrayOps.sparseRow sv)
+    | _ -> raise (InterpUnsupported "a tabulated read requires a sparse or compound value")
+
+/// Store order is RHS (already evaluated), base, key, then trailing offset.
+and private evalTabulatedStoreKey (st: InterpState) (env: Env) rank trailingDims stride indices =
+    match indices with
+    | key :: trailing ->
+        let coords = evalFullTabulatedKey st env rank key
+        let offset =
+            match trailing, trailingDims with
+            | [], 0 -> 0L
+            | [t], 1 ->
+                let offset = toI64 (evalExpr st env t)
+                if offset < 0L || offset >= stride then
+                    raise (InterpPanic ("BL8006", "index out of bounds", None, 0))
+                offset
+            | _ -> raise (InterpUnsupported "a tabulated store requires all trailing subscripts")
+        coords, offset
+    | [] -> raise (InterpUnsupported "a tabulated store requires a full key")
+
 /// Write `v` through an assignment target's cell. Locals write their existing
 /// cell (aliasing/closure-visible); a struct field mutates in place.
 and evalAssign (st: InterpState) (env: Env) (target: IRExpr) (v: Value) : unit =
@@ -1718,50 +1802,19 @@ and evalAssign (st: InterpState) (env: Env) (target: IRExpr) (v: Value) : unit =
              let coords = indices |> List.map (fun e -> toI64 (evalExpr st env e))
              ArrayOps.writeIndexed ba coords v
          | VCompound cv ->
-             // Full-key writes keep the backing store; compoundToDense copies it.
-             if cv.IndexTypes.Length <> 1 || cv.TrailingStride <> 1L then
-                 raise (InterpUnsupported "compound assignment with trailing axes is not supported")
-             let coords =
-                 match indices with
-                 | [IRTuple cs] -> cs
-                 | [key] when cv.LeadRank = 1 -> [key]
-                 | _ -> []
-             match classifyCompoundIndexTuple cv.LeadRank coords with
-             | CompoundFull when coords.Length = cv.LeadRank ->
-                 let key = coords |> List.map (fun e -> toI64 (evalExpr st env e)) |> Array.ofList
-                 let r = ArrayOps.compoundLinearize cv key
-                 let compact =
-                     { ElemType = cv.ElemType; IndexTypes = []
-                       Extents = [| cv.Cardinality |]; Data = cv.Data }
-                 ArrayOps.writeCell compact [int64 r] v
-             | _ -> raise (InterpUnsupported "compound assignment requires a full key")
+             let key, offset = evalTabulatedStoreKey st env cv.LeadRank (cv.IndexTypes.Length - 1) cv.TrailingStride indices
+             let r = ArrayOps.compoundLinearize cv key
+             let compact =
+                 { ElemType = cv.ElemType; IndexTypes = []
+                   Extents = [| cv.Cardinality * cv.TrailingStride |]; Data = cv.Data }
+             ArrayOps.writeCell compact [int64 r * cv.TrailingStride + offset] v
          | VSparse sv ->
-             // Sparse::operator() writes an EXISTING key's compact cell. Keep
-             // the same backing store (formal/ordinary aliases share it), not
-             // sparseToDense's copy; partial reads remain independent gathers.
-             let packed =
-                 match sv.LeadRank, indices with
-                 | 1, first :: rest when (match first with IRTuple _ -> false | _ -> true) -> IRTuple [first] :: rest
-                 | _ -> indices
-             match packed with
-             | IRTuple coords :: trailing when coords.Length = sv.LeadRank ->
-                 match classifyCompoundIndexTuple sv.LeadRank coords with
-                 | CompoundFull ->
-                     if sv.IndexTypes.Length <> 1 || sv.TrailingStride <> 1L || not trailing.IsEmpty then
-                         raise (InterpUnsupported "sparse assignment with trailing axes/indices is not supported")
-                     // evalExpr already evaluated the RHS, then the target
-                     // above; evaluate packed key coordinates once in order,
-                     // before key lookup. No trailing offset is admitted.
-                     let key = coords |> List.map (fun e -> toI64 (evalExpr st env e)) |> Array.ofList
-                     let r = ArrayOps.sparseLinearize sv key
-                     let compact =
-                         { ElemType = sv.ElemType
-                           IndexTypes = []
-                           Extents = [| sv.Cardinality * sv.TrailingStride |]
-                           Data = sv.Data }
-                     ArrayOps.writeCell compact [int64 r] v
-                 | CompoundPartial _ -> raise (InterpUnsupported "partial/wildcard sparse assignment is not supported")
-             | _ -> raise (InterpUnsupported "sparse assignment requires a full packed key")
+             let key, offset = evalTabulatedStoreKey st env sv.LeadRank (sv.IndexTypes.Length - 1) sv.TrailingStride indices
+             let r = ArrayOps.sparseLinearize sv key
+             let compact =
+                 { ElemType = sv.ElemType; IndexTypes = []
+                   Extents = [| sv.Cardinality * sv.TrailingStride |]; Data = sv.Data }
+             ArrayOps.writeCell compact [int64 r * sv.TrailingStride + offset] v
          | _ -> raise (InterpUnsupported "IRAssign to non-array index target"))
     | LVOther _ -> raise (InterpUnsupported "IRAssign to non-lvalue target")
 
@@ -1950,6 +2003,8 @@ let rec evalBinding (st: InterpState) (env: Env) (b: IRBinding) : Value =
         match b.Value, value with
         | IRVar _, VCompound cv when b.IsMutable || Set.contains b.Id st.MutableArrayLets ->
             VCompound { cv with Data = copyStore cv.Data }
+        | IRVar _, VSparse sv when b.IsMutable || Set.contains b.Id st.MutableArrayLets ->
+            VSparse { sv with Data = copyStore sv.Data }
         | IRVar _, VArray ba when (b.IsMutable || Set.contains b.Id st.MutableArrayLets)
                                   && isDenseCopyableArray ba ->
             VArray (copyBladeArray ba)

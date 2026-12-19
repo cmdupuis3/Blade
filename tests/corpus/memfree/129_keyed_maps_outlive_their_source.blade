@@ -1,0 +1,28 @@
+// TEST: A map over a keyed array shares its key table and may outlive it
+// G527: the map's result holds a share of its source's immutable key table, so it
+// can be returned past the source, and the last holder frees the table.
+type Trips = Idx<40>
+type R = Idx<19>
+type C = Idx<21>
+static struct Cells { p: Nat<R>, k: Nat<C> } where k >= p
+type A = Array<Int64 like Cells>
+function make(s: Int64) -> A = method_for(range<Cells>) <@> lambda(p, k) -> Int64(p) * Int64(k) + s |> compute
+function twice(a: A) -> A = method_for(a) <@> lambda(x) -> x * 2 |> compute
+function shifted(s: Int64) -> A = {
+    let a = make(s)
+    method_for(a) <@> lambda(x) -> x + 1 |> compute
+}
+function mapped_call(s: Int64) -> A = method_for(make(s)) <@> lambda(x) -> x + 1 |> compute
+function borrowing(s: Int64) -> Int64 = {
+    let a = make(s)
+    let b = twice(a)
+    a((3, 7)) + b((18, 20))
+}
+let borrowed = reduce(method_for(range<Trips>) <@> lambda(k) -> borrowing(Int64(k)), (+))
+let outlived = reduce(method_for(range<Trips>) <@> lambda(k) -> { let a = shifted(Int64(k))
+    let b = mapped_call(Int64(k))
+    a((18, 20)) + b((3, 7)) }, (+))
+let total = borrowed + outlived
+// EXPECT: borrowed = 31980
+// EXPECT: outlived = 16880
+// EXPECT: total = 48860
