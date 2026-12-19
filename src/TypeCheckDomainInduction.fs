@@ -82,6 +82,44 @@ let private schedule (p: DomainPlan) (lags: int64 list option list) =
         return tau, walk
     }
 
+/// Inequalities a*q <= rhs(outer) for membership of every shifted key.
+/// Use bigint while deriving them; refuse if emitted Int64 arithmetic could wrap.
+let private interiorForms (domain: DomainPlan) (walk: DomainPlan) (tau: int64 list) (deps: int64 list list) =
+    let rank = tau.Length
+    let box = Blade.StructIdxFence.domainBox walk
+    let limit = bigint System.Int64.MaxValue / 4I
+    let forms = ResizeArray<int64 * DomainAffine>()
+    let mutable safe = true
+    for d in List.distinct deps do
+        if (d |> List.tryFind ((<>) 0L) |> Option.exists (fun n -> n > 0L)) |> not then
+            safe <- false
+        for i, level in List.indexed domain.Levels do
+            for lower, b in (List.map (fun b -> true, b) level.Lo @ List.map (fun b -> false, b) level.Hi) do
+                // Lower forms are ceilings, upper forms floors. Unit divisors agree.
+                if b.Divisor = 0L || (lower && b.Divisor > 1L) || (not lower && b.Divisor < -1L) then
+                    safe <- false
+                let sign = if lower then -1I else 1I
+                let c = Array.create rank 0I
+                c[i] <- abs (bigint b.Divisor)
+                for j, a in b.Coefs do c[j] <- c[j] - bigint a
+                let k = sign * (bigint b.Const + (List.indexed d |> List.sumBy (fun (j,v) -> c[j] * bigint v)))
+                let cs = Array.init rank (fun j ->
+                    sign * (if j = 0 then c[rank-1] else c[j-1] - c[rank-1] * bigint (tau[j-1])))
+                let magnitude =
+                    abs k + (List.indexed box |> List.sumBy (fun (j,bx) ->
+                        abs (cs[j]) * max (abs (bigint bx.Lo)) (abs (bigint bx.Hi))))
+                if magnitude > limit || (cs |> Array.exists (fun n -> abs n > limit)) || abs k > limit then
+                    safe <- false
+                elif safe then
+                    forms.Add (int64 (cs[rank-1]),
+                        { Const = int64 k; Divisor = 1L
+                          Coefs = [for j in 0 .. rank-2 do if cs[j] <> 0I then yield j, int64 (-cs[j])] })
+    if safe then Some (List.ofSeq forms) else None
+
+/// Only the compiler can spell '$' in this binder. Lowering attaches the proof
+/// to its fresh IR id; a cloned loop without that id simply loses the hint.
+let isFrontInterior (name: string) = name.StartsWith frontInteriorPrefix
+
 /// Retain a point or a complete column. Linear constraints make the
 /// intersection with a fixed column an interval, so checking both endpoints
 /// proves membership for every row of the requested axis.
@@ -90,6 +128,21 @@ let private fixedResult env (def: RecArrayDef) keyed arity (domain: DomainPlan) 
         match x.Kind with
         | ExprLit (LitInt n) -> Some n
         | _ -> None
+    // A component of the retained key: any compile-time integer, its cast to
+    // the component's own factor included (`(n - 1 : I)`): the domain test
+    // below proves membership, so the cast adds nothing.
+    let fixedOrdinal (shadows: string list) axis (x: Expr) =
+        let x =
+            match x.Kind with
+            | ExprTyped (e, TyNamed (tag, [])) when Some tag = axis -> e
+            | _ -> x
+        match ordinal x with
+        | Some v -> Some v
+        | None ->
+            let names = collectFreeVars Set.empty x
+            if names.IsEmpty || (names |> Set.exists (fun k -> k = def.Name || List.contains k shadows || not (env.StaticValues.ContainsKey k)))
+            then None
+            else Blade.TypeLower.evalStaticInt64Expr env x
     let valid (values: int64 array) =
         domain.Levels |> List.mapi (fun i l ->
             values[i] >= domainLower l.Lo values && values[i] <= domainUpper l.Hi values) |> List.forall id
@@ -106,8 +159,10 @@ let private fixedResult env (def: RecArrayDef) keyed arity (domain: DomainPlan) 
                not (List.forall2 (fun x lim -> x >= 0L && x < lim) parts tailShape) then None else
             match edge, key with
             | None, _ ->
-                let values = key |> List.choose ordinal |> Array.ofList
-                if values.Length = arity && valid values then Some (None, key, rest) else None
+                let values = List.map2 (fun (l: DomainLevel) x -> fixedOrdinal [] l.Axis x) domain.Levels key |> List.choose id |> Array.ofList
+                if values.Length = arity && valid values then
+                    Some (None, List.map2 (fun (x: Expr) v -> mkExpr x.Span (ExprLit (LitInt v))) key (List.ofArray values), rest)
+                else None
             | Some (axis, param, size), [{ Kind = ExprVar v }; col] when v = param ->
                 // A checked ascription to the column's own factor is redundant
                 // after the endpoint proof. Keep all other conversions intact.
@@ -227,9 +282,48 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
             | _ -> None
         let lags = ResizeArray<int64 list option>()
         let mutable problem = None
-        let rec rewrite (e: Expr) =
+        // What every INTERIOR cell satisfies: the domain's box, narrowed by each
+        // lag (the key minus the lag is in the box too, or the cell would be on an
+        // edge). It decides the conditions a user guards the reads with (`if i > 0
+        // then h(i - 1, j) else ..`), so the interior has no branch around a read.
+        let interiorBox =
+            lazy (
+                Blade.StructIdxFence.domainBox domain |> List.mapi (fun k b ->
+                    let ds = lags |> Seq.choose id |> Seq.map (List.item k) |> List.ofSeq
+                    names[k], (b.Lo + max 0L (List.max (0L :: ds)), b.Hi + min 0L (List.min (0L :: ds)))) |> Map.ofList)
+        // None = not decided here.
+        let rec decided (e: Expr) : bool option =
+            let compare op (lo, hi) (c: int64) =
+                match op with
+                | OpGt -> if lo > c then Some true elif hi <= c then Some false else None
+                | OpGe -> if lo >= c then Some true elif hi < c then Some false else None
+                | OpLt -> if hi < c then Some true elif lo >= c then Some false else None
+                | OpLe -> if hi <= c then Some true elif lo > c then Some false else None
+                | OpEq -> if lo = c && hi = c then Some true elif c < lo || c > hi then Some false else None
+                | OpNeq -> if lo = c && hi = c then Some false elif c < lo || c > hi then Some true else None
+                | _ -> None
+            match e.Kind with
+            | ExprBinOp (Elementwise, OpAnd, a, b) ->
+                // (left to right, as the condition runs: an undecided left operand
+                // may be a checked read, which must still happen)
+                (match decided a with
+                 | Some true -> decided b
+                 | left -> left)
+            | ExprBinOp (Elementwise, OpOr, a, b) ->
+                (match decided a with
+                 | Some false -> decided b
+                 | left -> left)
+            | ExprBinOp (Elementwise, op, { Kind = ExprVar v }, { Kind = ExprLit (LitInt c) }) ->
+                Map.tryFind v (interiorBox.Force()) |> Option.bind (fun range -> compare op range c)
+            | _ -> None
+        let readsHistory (e: Expr) = (collectFreeVars Set.empty e).Contains prefix
+        let rec rewrite proved (e: Expr) =
             Blade.Unfold.mapExprPre (fun x ->
                 match x.Kind with
+                // (only to an arm that reads the history: an arm of literals would
+                // lose the width the other arm gives it)
+                | ExprIf (c, t, _) when proved && decided c = Some true && readsHistory t -> Some (rewrite proved t)
+                | ExprIf (c, _, f) when proved && decided c = Some false && readsHistory f -> Some (rewrite proved f)
                 | ExprApp ({ Kind = ExprVar n }, args) when n = prefix ->
                     let coords, trail =
                         match args with
@@ -243,22 +337,22 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                     else
                     let offsets = List.map2 shift names coords
                     let lag = if List.forall Option.isSome offsets then Some (List.choose id offsets) else None
-                    lags.Add lag
+                    if not proved then lags.Add lag
                     let lets, xs =
                         match lag with
                         | Some _ -> [], coords
                         | None ->
                             let ks = coords |> List.map (fun _ -> fresh "read")
-                            List.map2 (fun k v -> bind k None (rewrite v)) ks coords, List.map var ks
+                            List.map2 (fun k v -> bind k None (rewrite proved v)) ks coords, List.map var ks
                     let ok = bin OpAnd (inside xs) (earlier xs here)
-                    let access = { address xs (List.map rewrite trail) with Span = x.Span }
-                    let read = choose ok access zero
+                    let access = { address xs (List.map (rewrite proved) trail) with Span = x.Span }
+                    let read = if proved then access else choose ok access zero
                     Some (if lets.IsEmpty then read else syn (ExprBlock (lets, Some read)))
                 | ExprVar n when n = prefix ->
                     problem <- Some "the history must be read at a key"
                     Some zero
                 | _ -> None) e
-        let value = rewrite body
+        let value = rewrite false body
         match problem with
         | Some why -> error why
         | None ->
@@ -328,6 +422,17 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                     | None -> coord
                     | Some axis -> syn (ExprTyped (coord, TyNamed (axis, [])))
                 bind name None tagged) names domain.Levels coords
+        // The interior's coordinates lie in the domain (interiorForms), so their
+        // casts to the factors need no check (Types.frontInteriorPrefix).
+        let provedCoordBindings =
+            List.map3 (fun name (l: DomainLevel) coord ->
+                match l.Axis with
+                | None -> [bind name None coord]
+                | Some axis ->
+                    let at = frontInteriorPrefix + fresh "at"
+                    [bind at None coord; bind name None (syn (ExprTyped (var at, TyNamed (axis, []))))])
+                names domain.Levels coords
+            |> List.concat
         let sliceType = if slices.IsEmpty then elem else TyArray (elem, slices)
         let inner = tail |> List.map (fun _ -> fresh "slice")
         let offsets = List.map var inner
@@ -336,7 +441,9 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
         let loop iv lo hi body = [StmtForIn (iv, syn (ExprDotDot (lo, hi)), body)]
         let copy =
             (List.zip inner tailShape, [store]) ||> List.foldBack (fun (v,n) rest -> loop v (lit 0L) (lit n) rest)
-        let cell = coordBindings @ (bind step (Some sliceType) value :: copy)
+        let cellFor value = coordBindings @ (bind step (Some sliceType) value :: copy)
+        let provedCell value = provedCoordBindings @ (bind step (Some sliceType) value :: copy)
+        let cell = cellFor value
         let sweep body =
             (List.zip ivs plan.Levels, body)
             ||> List.foldBack (fun (v,l) rest ->
@@ -416,6 +523,13 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                         // Future reads cannot observe a recycled slot: the logical
                         // membership and earlier-key guard encloses this rewrite.
                         let ring = Blade.Zonk.recDomainBufferName arity (fresh "ring")
+                        let distances =
+                            0L :: (lags |> Seq.choose id |> Seq.map (fun d -> List.map2 (*) tau d |> List.sum) |> List.ofSeq)
+                            |> List.distinct
+                        let slots = distances |> List.map (fun d -> d, fresh "slot") |> Map.ofList
+                        let slotBindings =
+                            distances |> List.map (fun d ->
+                                bind (slots[d]) None (bin OpMod (bin OpSub indices.Head (scalar d)) (scalar depth)))
                         let redirect (e: Expr) =
                             match e.Kind with
                             | ExprApp ({ Kind = ExprVar v }, args) when v = buf ->
@@ -424,7 +538,14 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                                     | { Kind = ExprTuple xs } :: parts -> xs, parts
                                     | _ -> List.splitAt arity args
                                 let s = List.map2 (fun a x -> coeff a (integer x)) tau xs |> List.reduce add
-                                let slot = bin OpMod s (scalar depth)
+                                let offsets = List.map2 shift names xs
+                                let slot =
+                                    if List.forall Option.isSome offsets then
+                                        let distance = List.map2 (*) tau (List.choose id offsets) |> List.sum
+                                        match Map.tryFind distance slots with
+                                        | Some name -> var name
+                                        | None -> bin OpMod s (scalar depth)
+                                    else bin OpMod s (scalar depth)
                                 let cols = List.map2 (fun x (b: Blade.StructIdxFence.FieldBox) -> bin OpSub (integer x) (scalar b.Lo))
                                                      (List.take (arity-1) xs) kept
                                 Some (syn (ExprApp (var ring, slot :: (cols @ parts))))
@@ -448,8 +569,70 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                         // so a literal slice needs no array of its own (rule literal-row).
                         let captured = if rest.IsEmpty then var step else address here rest
                         let save = StmtExpr (syn (ExprAssign (target, choose hit captured target)))
-                        let ringCell = cell @ [save] |> List.map (Blade.Unfold.mapStmtPre redirect)
-                        Ok (RecWindowStmts (mutableLet ring (TyArray (elem,axes)) (fill axes) :: init :: sweep ringCell))
+                        let mapped = List.map (Blade.Unfold.mapStmtPre redirect)
+                        // Point capture happens after its front, outside the SIMD loop.
+                        // Columns and slices retain their existing capture and guarded walk.
+                        let split =
+                            if edge.IsNone && tail.IsEmpty then
+                                interiorForms domain plan tau (lags |> Seq.choose id |> List.ofSeq)
+                            else None
+                        Blade.Effects.Decisions.record
+                            { Blade.Effects.Rule = "rec-front-interior"; Version = 1; Span = span
+                              Subject = def.Name
+                              Outcome = if split.IsSome then Blade.Effects.Applied else Blade.Effects.Declined "requires a scalar point ring and representable uniform prefix intervals"
+                              Evidence = ["shared lowering; guarded edges; front-invariant ring slots"] }
+                        let ringSweep =
+                            match split with
+                            | None ->
+                                let inner =
+                                    (List.zip ivs.Tail plan.Levels.Tail, mapped (cell @ [save]))
+                                    ||> List.foldBack (fun (v,l) rest ->
+                                        loop v (bound true indices l.Lo) (add (bound false indices l.Hi) (scalar 1L)) rest)
+                                loop ivs.Head (bound true indices plan.Levels.Head.Lo)
+                                    (add (bound false indices plan.Levels.Head.Hi) (scalar 1L)) (slotBindings @ inner)
+                            | Some forms ->
+                                let maximum x y = choose (bin OpGt x y) x y
+                                let minimum x y = choose (bin OpLt x y) x y
+                                let level = List.last plan.Levels
+                                let loName, hiName = fresh "lo", fresh "hi"
+                                let aName, bName = fresh "interior_lo", fresh "interior_hi"
+                                let lo, hi = var loName, var hiName
+                                let lower, upper, tests =
+                                    ((lo,hi,[]), forms) ||> List.fold (fun (l,h,ts) (a,f) ->
+                                        if a > 0L then
+                                            l, minimum h (add (bound false indices [{ f with Divisor = a }]) (scalar 1L)), ts
+                                        elif a < 0L then
+                                            let neg = { Const = -f.Const; Coefs = f.Coefs |> List.map (fun (j,c) -> j,-c); Divisor = a }
+                                            maximum l (bound true indices [neg]), h, ts
+                                        else l, h, bin OpGe (bound true indices [f]) (scalar 0L) :: ts)
+                                let clamp x = maximum lo (minimum hi x)
+                                let feasible = tests |> List.fold (bin OpAnd) (syn (ExprLit (LitBool true)))
+                                let a = choose feasible (clamp lower) lo
+                                let b = maximum (var aName) (clamp upper)
+                                let q = List.last ivs
+                                let simd = frontInteriorPrefix + fresh "iv"
+                                let interior = mapped (provedCell (rewrite true body))
+                                let interior = interior |> List.map (Blade.Unfold.mapStmtPre (fun e ->
+                                    match e.Kind with ExprVar n when n = q -> Some (var simd) | _ -> None))
+                                let segments =
+                                    [bind loName None (bound true indices level.Lo)
+                                     bind hiName None (add (bound false indices level.Hi) (scalar 1L))
+                                     bind aName None a
+                                     bind bName None (choose feasible b lo)]
+                                    @ loop q lo (var aName) (mapped cell)
+                                    @ loop simd (var aName) (var bName) interior
+                                    @ loop q (var bName) hi (mapped cell)
+                                let middle =
+                                    (List.zip (ivs.Tail |> List.take (arity-2)) (plan.Levels.Tail |> List.take (arity-2)), segments)
+                                    ||> List.foldBack (fun (v,l) rest ->
+                                        loop v (bound true indices l.Lo) (add (bound false indices l.Hi) (scalar 1L)) rest)
+                                let targetFront = List.map2 (fun a x -> coeff a (integer x)) tau key |> List.reduce add
+                                let capture = Blade.Unfold.mapExprPre redirect (address key rest)
+                                let finish = StmtExpr (syn (ExprAssign (target,
+                                    choose (bin OpEq indices.Head targetFront) capture target)))
+                                loop ivs.Head (bound true indices plan.Levels.Head.Lo)
+                                    (add (bound false indices plan.Levels.Head.Hi) (scalar 1L)) (slotBindings @ middle @ [finish])
+                        Ok (RecWindowStmts (mutableLet ring (TyArray (elem,axes)) (fill axes) :: init :: ringSweep))
                     | None ->
                     let init =
                         TStmtLet { Name = buf; VarId = bufId; Type = annotTy; Identity = None

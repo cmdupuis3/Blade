@@ -856,6 +856,8 @@ type internal EmissionScope =
       /// allocation frame, so the owned move (`CodeGenLoopNest.renderOwnedMove`) reads
       /// its registration here. Set by renderLetExpr around the block it renders.
       mutable InlinePools: Map<string, string>
+      /// Expression-local owning sparse wrappers, scoped like InlinePools.
+      mutable InlineSparsePools: Set<string>
       /// See the note at `streamedMaskCell` in CodeGenState.fs.
       StreamedMask: Set<string> ref
       /// See the note at `deferredMaskCell` in CodeGenState.fs.
@@ -955,6 +957,7 @@ let internal newCppEmission () : CppEmission =
             I64SplitScope = false
             KernelMoves = Map.empty
             InlinePools = Map.empty
+            InlineSparsePools = Set.empty
             KernelMoveFrees = Map.empty
             StreamedMask = ref Set.empty
             DeferredMask = ref Set.empty } }

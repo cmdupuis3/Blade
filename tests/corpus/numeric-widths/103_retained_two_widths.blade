@@ -1,0 +1,8 @@
+// TEST: retained lambda remains one value at two widths (rejects)
+let k = lambda(v) -> v
+let saved = k
+let a: Array<Int32 like Idx<2>> = [2, 1]
+let r = method_for(a) <@> k |> compute
+let wide: Int64 = 5000000000
+let y = saved(wide)
+// ERROR: BL3020

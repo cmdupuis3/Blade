@@ -1,0 +1,3 @@
+// TEST: a linked literal must fit the fixed operand (rejects)
+let y = (lambda(x, y) -> x + y)(Int32(3), 5000000000)
+// ERROR: BL3020

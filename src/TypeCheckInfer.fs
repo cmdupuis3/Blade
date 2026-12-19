@@ -1193,9 +1193,38 @@ and inferGeneralApp (env: TypeEnv) (func: Expr) (args: Expr list) (expr: Expr) :
         args |> List.map (inferExpr env) |> sequenceResults |> Result.bind (fun tArgs ->
             // A lambda head is never a declared function.
             let tArgs = instantiateGenericUses tArgs
+            // Do two parameters meet as the operands of one arithmetic or comparison
+            // operator, or of a two-operand intrinsic? Then they share a width.
+            let meet (p: string) (q: string) =
+                let free (e: Expr) = collectFreeVars Set.empty e
+                let mutable found = false
+                Blade.Unfold.mapExprPre (fun x ->
+                    (match x.Kind with
+                     | ExprKind.ExprBinOp (_, (OpAdd | OpSub | OpMul | OpDiv | OpMod | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe | OpMath2 _), l, r) ->
+                         let l, r = free l, free r
+                         if (l.Contains p && r.Contains q) || (l.Contains q && r.Contains p) then found <- true
+                     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar ("atan2" | "log_base") }, args) ->
+                         if args |> List.exists (fun a -> (free a).Contains p) && args |> List.exists (fun a -> (free a).Contains q) then found <- true
+                     | _ -> ())
+                    None) body |> ignore
+                found
+            // A literal argument decides its parameter's width unless the body joins
+            // that parameter to a FIXED argument's of the same class and another
+            // width: it then stays open and adapts (formalism 2.4, G288).
+            let linkedElsewhere (p: LambdaParam) (a: TypedExpr) =
+                match literalOnlyElem env.Shared.Subst a with
+                | Some le ->
+                    List.zip parms tArgs |> List.exists (fun (q, other) ->
+                        q.Name <> p.Name
+                        && (match literalOnlyElem env.Shared.Subst other, IR.stripUnits (env.Shared.Subst.Resolve other.Type) with
+                            | None, IRTScalar et -> litClassOf et = litClassOf le && et <> le
+                            | _ -> false)
+                        && meet p.Name q.Name)
+                | None -> false
             let seeds =
                 List.zip parms tArgs |> List.map (fun (p, a) ->
                     if p.Type.IsSome || p.Default.IsSome then None
+                    elif linkedElsewhere p a then None
                     else
                         match env.Shared.Subst.Resolve a.Type with
                         | FuncElem _ | ArrayElem _ -> Some a.Type

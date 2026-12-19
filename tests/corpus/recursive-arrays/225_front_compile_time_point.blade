@@ -1,0 +1,23 @@
+// TEST: A Ring Of Fronts Keeps A Point Written With Statics And Casts
+// `t((n - 1 : R), (m - 1 : C))` is a fixed cell as `t(40, 42)` is (G529): the
+// grid path counts C(5, 2) = 10 at (2, 3), and C(i + j, i) everywhere; the
+// guards `i > 0` and `j > 0` are the user's.
+let static n = 41
+let static m = 43
+type R = Idx<n>
+type C = Idx<m>
+type Grid = <R, C>
+function paths() -> Int64 = {
+    let rec t: Array<Int64 like Grid> =
+        match t with
+        | zero -> zero
+        | h :: (i, j) -> h :: {
+            let up = if i > 0 then h(i - 1, j) else 0
+            let left = if j > 0 then h(i, j - 1) else 0
+            if i == 0 && j == 0 then 1 else (up + left) % 1000003
+        }
+    t((n - 1 : R), (m - 1 : C))
+}
+let far = paths()
+// math.comb(82, 40) % 1000003
+// EXPECT: far = 797592

@@ -1,0 +1,13 @@
+// TEST: Sort traverses an owned snapshot while keys release replaced captures
+type Trips = Idx<40>
+type I = Idx<3>
+type A = Array<Int32 like I>
+function work() -> Int32 = {
+    let mut a: A = [3, 1, 2]
+    let s = sort(a, lambda(v) -> { a = [9, 9, 9]; 0 - v })
+    s(0) * 100 + s(1) * 10 + s(2) + reduce(a, (+))
+}
+let one = work()
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> work(), (+))
+// EXPECT: one = 348
+// EXPECT: total = 13920

@@ -237,6 +237,9 @@ type WriteFacts = {
     /// boolean); a candidate it cannot resolve contributes top under
     /// UnknownIsWrite.
     Callbacks: IRId -> IRExpr list option
+    /// The whole assignment `T = R` proved to MOVE R's pool into T (the C++ generator's owned move, G92): R -> T. It leaves
+    /// no reference to anything the body was handed, so it retains nothing. No entry before that proof exists.
+    MovesInto: IRId -> IRId option
 }
 
 /// The summary of one callable: does a call write storage the caller can
@@ -928,6 +931,7 @@ let private retentionAnalyzer (facts: WriteFacts) =
                 | IRAssign (target, value) ->
                     (match target with
                      | IRVar (id, _) when locals.Contains id -> ()
+                     | IRVar (id, _) when (match value with IRVar (r, _) -> facts.MovesInto r = Some id | _ -> false) -> ()
                      | IRParam (nm, _, _) when outerNames.Contains nm -> ()
                      | IndexOfNamed (id, _, _, _) when privateRoot id -> ()
                      // a whole row's cells are COPIED: the target keeps no reference to the value
@@ -1193,12 +1197,14 @@ and scheduleFactsWith (withCallbacks: bool) (programFuncs: IRCallable list) (mod
           OuterLet = (fun id -> match lets.TryGetValue id with | true, v -> Some v | _ -> None)
           CopiedLet = copied
           UnknownIsWrite = true
+          MovesInto = (fun _ -> None)
           Callbacks = (fun _ -> None) }
     if not withCallbacks then facts
     else
         let table =
             callbackTable resolve (programFuncs @ modul.Functions) (modul.Bindings |> List.map (fun b -> (b.Id, b.Value)))
         { facts with
+            MovesInto = (fun _ -> None)
             Callbacks = (fun id ->
                 match Map.tryFind id table with
                 | Some args when not args.IsEmpty -> Some args

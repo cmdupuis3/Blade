@@ -1,0 +1,17 @@
+// TEST: A Literal Argument Of An Applied Lambda Takes The Other Argument's Width
+// Beside a fixed argument the literal adapts to it (G288); alone it keeps its
+// own default, so the body's intrinsics stay Float32.
+let alone: Float32 = (lambda(x) -> atan2(x, x))(1.0) * 4.0
+let wide: Float64 = 2.0
+let sum = (lambda(x, y) -> x + y)(wide, 1.0)
+let angle = (lambda(x, y) -> atan2(x, y))(wide, 2.0) * 4.0
+let narrow: Float32 = 2.0
+let small: Float32 = (lambda(x, y) -> x * y)(narrow, 1.5)
+let apart: Float32 = (lambda(x, unused) -> atan2(x, x))(1.0, wide)
+let ints = (lambda(x, y) -> x * y + x)(2, 3)
+// EXPECT: alone = 3.14159
+// EXPECT: sum = 3.0
+// EXPECT: angle = 3.14159265358979
+// EXPECT: small = 3.0
+// EXPECT: apart = 0.785398
+// EXPECT: ints = 8

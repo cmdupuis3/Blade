@@ -310,6 +310,10 @@ let withI64SplitScope (on: bool) (f: unit -> 'a) : 'a =
     scope.I64SplitScope <- on
     try f () finally scope.I64SplitScope <- saved
 
+/// Is `vid` the cell loop of a product recurrence's front interior (TypeCheckDomainInduction, rule `rec-front-interior`)? Its
+/// body has no branch and no dependence between cells, so it takes the split: the plain conversion would keep it scalar.
+let frontInteriorLoop (vid: IRId) : bool = (Blade.OptimizePlans.plans ()).FrontInteriors.Contains vid
+
 /// Render a function-call unary op, choosing the spelling by operand type and
 /// active dialect. Host rendering is unaryOpToCpp verbatim. In the CUDA device
 /// dialect: complex operands use thrust:: (thrust has no free real()/imag(), so
@@ -681,7 +685,11 @@ let ownedMoveStaticShape (target: IRExpr) : bool =
 /// The plan proves its body the sole owner (read in place only), so the pool it
 /// holds last dies at the block's end.
 let ownedMoveTarget (id: IRId) (value: IRExpr) : bool =
-    ownedMoveStaticShape value
+    let keyed =
+        match inferExprType value with
+        | ArrayElem at -> isFreeableSparseArrayType at
+        | _ -> false
+    (keyed || ownedMoveStaticShape value)
     && (emission ()).Facts.OwnedMoveAssigns.Value |> Map.exists (fun _ tid -> tid = id)
 
 // cppArrayTypeStr is defined ABOVE, inside the irTypeToCpp/elemTypeToCpp
@@ -1872,6 +1880,7 @@ let private codegenWriteFacts (deferred: Map<IRId, IRExpr>) : Blade.Optimize.Wri
       CopiedLet = isCopiedArrayLet
       UnknownIsWrite = true
       // a callback joins EVERY argument its call sites pass (Codex finding 22)
+      MovesInto = (fun r -> Map.tryFind r (emission ()).Facts.OwnedMoveAssigns.Value)
       Callbacks = (fun id ->
           match Map.tryFind id (programCallbackArgsCell ()).Value with
           | Some args when not args.IsEmpty -> Some args
@@ -1923,6 +1932,11 @@ let callableMayRetain (callable: IRCallable) : bool =
 /// whose cells a direct store fills privately.
 let retentionChecker () : Set<IRId> -> Set<IRId> -> IRExpr -> bool =
     Blade.Optimize.retentionCheckerWith (codegenWriteFacts Map.empty)
+
+/// The same, taking each whole assignment `T = R` of `moves` for the pool transfer it is proposed to be: the owned-move
+/// planner's reading, which declines them all when one of them fails its own checks.
+let retentionCheckerMoving (moves: Map<IRId, IRId>) : Set<IRId> -> Set<IRId> -> IRExpr -> bool =
+    Blade.Optimize.retentionCheckerWith { codegenWriteFacts Map.empty with MovesInto = (fun r -> Map.tryFind r moves) }
 
 /// May evaluating this expression (a consumer an emitter frees a temporary
 /// after) retain a reference to storage it reads? Fail closed.

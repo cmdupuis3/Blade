@@ -907,13 +907,25 @@ and inferBinaryIntrinsic ({ InferEntries.InferExpr = inferExpr } as ie) (env: Ty
                     let tA, tB = adaptLiteralOperands env (OpMath2 name) tA tB
                     pin tA |> Result.bind (fun () ->
                     pin tB |> Result.map (fun () ->
-                        // Two FLOAT32 operands give a Float32 (formalism 2.4);
-                        // otherwise Float64 regardless of operand widths: the C++
-                        // overload set promotes integers, so atan2(1, 1) is a double.
-                        let resElem =
-                            match IR.stripUnits (env.Shared.Subst.Resolve tA.Type), IR.stripUnits (env.Shared.Subst.Resolve tB.Type) with
-                            | IRTScalar ETFloat32, IRTScalar ETFloat32 -> ETFloat32
-                            | _ -> ETFloat64
-                        mkTyped (TExprBinOp (Elementwise, OpMath2 name, tA, tB)) (IRTScalar resElem)
+                        // A float literal beside an open value parameter follows
+                        // that parameter's eventual width, just as arithmetic does.
+                        // Integer operands still produce Float64. Keep the literal
+                        // tree wide until IRMono can judge its fit at the instance.
+                        let resolved (t: TypedExpr) = IR.stripUnits (env.Shared.Subst.Resolve t.Type)
+                        let openFloatPartner (p: TypedExpr) (lit: TypedExpr) =
+                            match resolved p, literalOnlyElem env.Shared.Subst lit with
+                            | IRTInfer v, Some (ETFloat32 | ETFloat64)
+                                    when env.Shared.LetLambdaParamVars |> Seq.exists (fun id ->
+                                        (env.Shared.Subst.Resolve (IRTInfer id) |> IR.stripUnits) = IRTInfer v) ->
+                                Some (IRTInfer v)
+                            | _ -> None
+                        let resTy =
+                            match openFloatPartner tA tB |> Option.orElseWith (fun () -> openFloatPartner tB tA) with
+                            | Some t -> t
+                            | None ->
+                                match resolved tA, resolved tB with
+                                | IRTScalar ETFloat32, IRTScalar ETFloat32 -> IRTScalar ETFloat32
+                                | _ -> IRTScalar ETFloat64
+                        mkTyped (TExprBinOp (Elementwise, OpMath2 name, tA, tB)) resTy
                         |> widenLiteralOnlyByValue env.Shared.Subst))
         )))

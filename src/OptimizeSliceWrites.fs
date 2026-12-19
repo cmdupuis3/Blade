@@ -450,15 +450,33 @@ let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: 
                 match enclosing with
                 | None -> Error "the row write is not inside a counted time loop with a literal start"
                 | Some (nId, lo, loopBody) ->
-                    let isN (e: IRExpr) = match e with IRVar (v, _) -> v = nId | _ -> false
+                    // A ring is admitted only with its actual leading extent,
+                    // and every lag must be positive and smaller than the ring.
+                    let ringSlots =
+                        match idxs, bufT with
+                        | [ RecRingOfStep nId r; _ ], ArrayElem at when r > 1L ->
+                            match at.IndexTypes with
+                            | ix :: _ when ix.Extent = IRLit (IRLitInt r) -> Some r
+                            | _ -> None
+                        | _ -> None
+                    let isN (e: IRExpr) =
+                        match e, ringSlots with
+                        | IRVar (v, _), None -> v = nId
+                        | RecRingOfStep nId r, Some slots -> r = slots
+                        | _ -> false
+                    let replay = modul.Bindings |> List.exists (fun b -> b.Name = subjectName && IR.isRecReplayBinding b)
                     // A row the region may read without synchronization: an
                     // earlier row this worker wrote (`n - c`, 1 <= c <= lo,
                     // so never before row 0), or a seed row written before
                     // the loop (0 <= r < lo).
                     let earlierRow (r: IRExpr) =
-                        match r with
-                        | IRBinOp (_, IRSub, IRVar (v, _), IRLit (IRLitInt c), _) -> v = nId && c >= 1L && c <= lo
-                        | IRLit (IRLitInt r) -> r >= 0L && r < lo
+                        match r, ringSlots with
+                        | IRBinOp (_, IRMod, IRUnaryOp (IRCast (ETInt64, _),
+                              IRBinOp (_, IRSub, IRVar (v, _), IRLit (IRLitInt c), _)), IRLit (IRLitInt slots), _), Some capacity ->
+                            v = nId && slots = capacity && c >= 1L && c <= lo && c < capacity
+                        | IRBinOp (_, IRSub, IRVar (v, _), IRLit (IRLitInt c), _), None -> v = nId && c >= 1L && c <= lo
+                        | IRLit (IRLitInt r), None -> r >= 0L && r < lo
+                        // A fixed seed row is not permanent storage in a ring.
                         | _ -> false
                     // Every mention of the buffer in the time loop's body: a
                     // store to the CURRENT row, or a read of an admissible
@@ -467,6 +485,10 @@ let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: 
                         let mutable ok = true
                         let rec walk (x: IRExpr) =
                             match x with
+                            // The replay emitter consumes a COMPLETE row behind
+                            // a team barrier and single, with an exit barrier.
+                            | IRReplayRow (_, IndexOfNamed (b, _, [ i0 ], _))
+                                    when replay && b = bufId && ringSlots.IsSome && isN i0 -> ()
                             | IRAssign (IndexOfNamed (b, _, i0 :: rest, _), v) when b = bufId ->
                                 if not (isN i0) then ok <- false
                                 rest |> List.iter walk

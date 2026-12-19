@@ -1,0 +1,8 @@
+// TEST: a retained alias shares its kernel first use
+let k = lambda(v) -> v
+let saved = k
+let a: Array<Int32 like Idx<2>> = [2, 1]
+let r = method_for(a) <@> k |> compute
+let y = saved(3)
+// EXPECT: r = [2, 1]
+// EXPECT: y = 3

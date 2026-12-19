@@ -287,6 +287,14 @@ let runOwnedMoveTests () : BlockResult =
          census "memfree/114 (D1): the final x and y pools die at function exit" src
              "type Trips = Idx<40>" "type Trips = Idx<4>"
              [ "one = 7.0"; "total = 780.0" ])
+    for (file, big, small, want) in
+        [ "134_whole_assignment_owns_its_copy.blade", "type Trips = Idx<40>", "type Trips = Idx<4>", [ "total = 2540.0" ]
+          "130_keyed_owned_moves.blade", "type Trips = Idx<40>", "type Trips = Idx<4>", [ "calls = 1100"; "capture_total = 1020" ]
+          "132_sort_rebinding_owned_snapshot.blade", "type Trips = Idx<40>", "type Trips = Idx<4>", [ "total = 13920" ]
+          "133_mask_map_rebinding_owned_snapshot.blade", "type Trips = Idx<40>", "type Trips = Idx<4>", [ "maps = 18000" ] ] do
+        match corpusSrc ("memfree/" + file) with
+        | None -> fail $"memfree/{file}" "corpus file not found"
+        | Some src -> census $"memfree/{file}: outstanding blocks do not grow with the trips (ASan)" src big small want
     // ---- memfree/051: the leading-axis fold's state, top level and function ---
     (match corpusSrc "memfree/051_owned_move_leading_axis_fold.blade" with
      | None -> fail "memfree/051 (G92)" "corpus file not found"

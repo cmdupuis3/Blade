@@ -2414,7 +2414,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
             | None -> if literalOnly tree then find tree else None
     let adapt (e: IRExpr) : IRExpr option =
         match e with
-        | IRBinOp ((IRElementwise | IROuter) as mode, op, l, r, loc) when (match op with IRMath2 _ -> false | _ -> true) ->
+        | IRBinOp ((IRElementwise | IROuter) as mode, op, l, r, loc) ->
             // R19 / G275 (2): a float literal tree beside a narrow partner is
             // judged BEFORE it is narrowed -- narrowLit rounds any double, so
             // `z * 1e100` over a Float32 `z` (a let-bound lambda's parameter

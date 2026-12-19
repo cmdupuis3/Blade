@@ -579,11 +579,10 @@ let private g78Case (name: string) (src: Result<string, string>) (fns: string li
             resultLine Pass name $"every pool freed by its owning scope, no escape-by-null ({counts} pools)"
             true
 
-// A replace/consume/restore body can finish with the original ArrVal and
-// pass the loop's final-state guard. Refuse at the hand-off itself. These
-// candidates must reach this exact refusal; an unrelated decline is a fail.
-let private g78HandoffRefused (steps: int) : bool =
-    let name = $"g78_llvm_handoff_refused_{steps}"
+// G78: the owner slot survives zero/many trips and holds the final value.
+let private g78HandoffOwned (steps: int) (restore: bool) (disabled: bool) : bool =
+    let mode = if restore then "restore" else "last"
+    let name = $"g78_llvm_handoff_owned_{mode}_{steps}_{disabled}"
     let src = """
 type C = Idx<3>
 type Step = Idx<STEPS>
@@ -607,15 +606,44 @@ function probe(a: Array<Float64 like C>) -> Float64 = {
 let a: Array<Float64 like C> = [10.0, 20.0, 30.0]
 let got = probe(a)
 """
-    match (try lower (src.Replace("STEPS", string steps)) with ex -> Error ex.Message) with
-    | Error e -> resultLine Fail name $"lower: {e}"; false
-    | Ok ir ->
-        match EmitLlvm.tryEmitProgramNamed name ir with
-        | Error why when why.Contains "its pool would be handed to the enclosing scope on every trip (gap G78)" ->
-            resultLine Pass name "hand-off refused before an owner slot can lose a previous trip's pool"
-            true
-        | Error why -> resultLine Fail name $"refused for another reason: {why}"; false
-        | Ok _ -> resultLine Fail name "emitted: the candidate did not reach the hand-off refusal"; false
+    let src = src.Replace("\r\n", "\n").Replace("STEPS", string steps)
+    let src = if restore then src else src.Replace("            w = a\n", "")
+    let previous = System.Environment.GetEnvironmentVariable "BLADE_OWNED_MOVE"
+    System.Environment.SetEnvironmentVariable("BLADE_OWNED_MOVE", if disabled then "0" else "1")
+    try
+        match (try lower src with ex -> Error ex.Message) with
+        | Error e -> resultLine Fail name $"lower: {e}"; false
+        | Ok ir ->
+            match EmitLlvm.tryEmitProgramNamed name ir with
+            | Error why when disabled && why.Contains "its pool would be handed to the enclosing scope on every trip (gap G78)" ->
+                resultLine Pass name "without the certificate the original hand-off stays refused"
+                true
+            | Error why -> resultLine Fail name $"unexpected refusal: {why}"; false
+            | Ok _ when disabled -> resultLine Fail name "emitted without the ownership certificate"; false
+            | Ok ll ->
+                let bodies = llvmFunctionBodies ll "bl_probe_"
+                let rx (p: string) (text: string) = System.Text.RegularExpressions.Regex.Match(text, p)
+                let check (body: string[]) =
+                    let sites = body |> Array.mapi (fun i l -> i, l) |> Array.filter (fun (_, l) -> l.Contains "; G78: owned move")
+                    let valid (i: int, _: string) =
+                        if i + 4 >= body.Length then false
+                        else
+                            let load = rx @"^\s*(%r\d+) = load ptr, ptr (%r\d+)$" (body[i + 1])
+                            let detach = rx @"^\s*store ptr null, ptr (%r\d+)$" (body[i + 3])
+                            let install = rx @"^\s*store ptr (%r\d+), ptr (%r\d+)$" (body[i + 4])
+                            load.Success && detach.Success && install.Success
+                            && body[i + 2].Trim() = $"call void @blade_free(ptr {load.Groups[1].Value})"
+                            && load.Groups[2].Value = install.Groups[2].Value
+                            && detach.Groups[1].Value <> install.Groups[2].Value
+                            && (body |> Array.exists (fun l -> l.Trim() = $"{load.Groups[2].Value} = alloca ptr"))
+                    (steps = 1 || sites.Length >= (if restore then 2 else 1)) && Array.forall valid sites
+                if not bodies.IsEmpty && List.forall check bodies then
+                    resultLine Pass name "emitted with stable owner slots and ordered free/detach/install"
+                    true
+                else
+                    resultLine Fail name "missing function, owned move, entry slot or transfer sequence"
+                    false
+    finally System.Environment.SetEnvironmentVariable("BLADE_OWNED_MOVE", previous)
 
 let private g78Pins () : bool list =
     // read relative to the CURRENT DIRECTORY (like corpusSource): run the
@@ -626,8 +654,13 @@ let private g78Pins () : bool list =
       g78Case "g78_llvm_frees_grad_and_let_rec_reader" (corpusSource "044_grad_combinator_local_read_by_loop_scope.blade") [ "bl_f__grad"; "bl_g_" ]
       // the saved full-size shape (n = 1,000,003): the tape d and its cotangent
       g78Case "g78_llvm_frees_haloadjoint_full_size" bench [ "bl_loss__grad" ]
-      g78HandoffRefused 2
-      g78HandoffRefused 5 ]
+      g78HandoffOwned 1 true false
+      g78HandoffOwned 2 true false
+      g78HandoffOwned 5 true false
+      g78HandoffOwned 1 false false
+      g78HandoffOwned 2 false false
+      g78HandoffOwned 5 false false
+      g78HandoffOwned 5 true true ]
 
 // ---------------------------------------------------------------------------
 // PM40: the CHECKPOINTED recurrence reverse sweep (round 4 wave 4 J1; rule

@@ -890,6 +890,8 @@ type private ArrVal =
 
 and private ArrSrc =
     | APool of string
+    /// A certified owned binding: its cleanup slot is also its current pointer.
+    | ASlot of string
     /// STORAGE coordinates (one i64 Val per axis) -> element value.
     | AVirt of (Ctx -> Val list -> Val)
     /// FLAT CELL ORDINAL -> element value: the cell-congruent producer.
@@ -1023,6 +1025,9 @@ and private CtxOut =
 and private CtxModule =
     { /// Every callable the module offers, including let-alias entries.
       Callables: Map<IRId, IRCallable>
+      /// Shared G92 proof, restricted to noncaptured owners in this first port.
+      OwnedMoves: Map<IRId, IRId>
+      OwnedTargets: Set<IRId>
       /// Callable id -> LLVM symbol, populated at FIRST REFERENCE so a
       /// self-recursive body can call the symbol it is still inside of.
       Emitted: Dictionary<IRId, string>
@@ -1156,6 +1161,8 @@ and private FnFrame =
       PrivateDescriptors: Dictionary<IRId, ArrVal>
       /// True while emitting an out-of-line function body (false in main).
       mutable InFunction: bool
+      /// v1 confines owned slots to outlined scalar-returning functions.
+      mutable OwnedMovesAllowed: bool
       /// ENTRY-BLOCK allocas, spliced ahead of the body at assembly time. An
       /// `alloca` inside a loop body would allocate once PER ITERATION (stack
       /// is reclaimed at function return, not at block exit), so a nest over
@@ -1399,11 +1406,12 @@ let private newFnFrame (inFunction: bool) : FnFrame =
       TupleSlots = Dictionary()
       GroupKeys = Dictionary()
       InFunction = inFunction
+      OwnedMovesAllowed = false
       DeclSpan = Blade.Ast.noSpan
       DeclName = ""
       PrivateDescriptors = Dictionary() }
 
-let private newCtx (callables: Map<IRId, IRCallable>) (facts: ModuleFacts) =
+let private newCtx (callables: Map<IRId, IRCallable>) (facts: ModuleFacts) (moves: Map<IRId, IRId>) =
     { Out =
           { Globals = ResizeArray()
             AnyFrees = false
@@ -1415,6 +1423,8 @@ let private newCtx (callables: Map<IRId, IRCallable>) (facts: ModuleFacts) =
             UsedAttrGroups = SortedSet() }
       Mod =
           { Callables = callables
+            OwnedMoves = moves
+            OwnedTargets = moves |> Map.toSeq |> Seq.map snd |> Set.ofSeq
             Emitted = Dictionary()
             Pending = Queue()
             Facts = facts
@@ -2111,8 +2121,10 @@ let private callArgsNeedOrder (c: Ctx) (args: IRExpr list) : bool =
 /// Close the innermost scope. With `emitFrees`, each tracking slot is loaded
 /// and freed -- a null slot (branch never taken, or pool kept) frees
 /// nothing. `keepReg` spares its own entry TEXTUALLY: a tracking slot only
-/// ever holds its own allocation or null, and two live allocations cannot
-/// share an address, so no runtime compare is needed. The scope-entry null
+/// ever holds its own allocation or null, except a certified ASlot owner.
+/// ASlot owners are confined to scalar-returning frames, so keepReg never
+/// names one; their cleanup loads the current pointer. Other live allocations
+/// cannot share an address, so no runtime compare is needed. The scope-entry null
 /// resets are inserted where the scope opened. Without `emitFrees` the
 /// records are simply dropped -- today's arena.
 let private popPoolScope (c: Ctx) (keepReg: string option) (emitFrees: bool) : unit =
@@ -2947,11 +2959,22 @@ let private allocPool (c: Ctx) (elem: Sc) (n: string) : string =
         c.Scope.PoolScopes[c.Scope.PoolScopes.Count - 1].Pools.Add(p, slot)
     p
 
+/// Resolve at the USE, never while installing a binding descriptor. The alloca
+/// dominates every use; a zero-trip loop leaves its initial pointer intact.
+let private currentArray (c: Ctx) (a: ArrVal) : ArrVal =
+    match a.Src with
+    | ASlot slot ->
+        let p = freshReg c
+        ln c ($"{p} = load ptr, ptr {slot}")
+        { a with Src = APool p }
+    | _ -> a
+
 /// Read one cell, at STORAGE coordinates. A pool read is a GEP + load; a
 /// producer read RUNS the deferred kernel at this index, which is what makes
 /// an unforced computation cost nothing until somebody asks for a value.
-let private readCell (c: Ctx) (a: ArrVal) (idxs: Val list) : Val =
+let rec private readCell (c: Ctx) (a: ArrVal) (idxs: Val list) : Val =
     match a.Src with
+    | ASlot _ -> readCell c (currentArray c a) idxs
     | APool p -> loadCell c a.Elem (gepCell c a.Elem p (storageOffset c a.Groups idxs))
     | AVirt f ->
         // A join's shared leaf, already evaluated at the top of this
@@ -2971,8 +2994,9 @@ let private readCell (c: Ctx) (a: ArrVal) (idxs: Val list) : Val =
 /// Read cell number `k` of the pool, ignoring shape entirely. The
 /// flat-elementwise path: legal exactly when the caller knows the ordinal
 /// means the same cell in this array as in the one it is co-iterating.
-let private readFlat (c: Ctx) (a: ArrVal) (k: Val) : Val =
+let rec private readFlat (c: Ctx) (a: ArrVal) (k: Val) : Val =
     match a.Src with
+    | ASlot _ -> readFlat c (currentArray c a) k
     | APool p -> loadCell c a.Elem (gepCell c a.Elem p k.Reg)
     | AVirtFlat f -> f c k
     | AVirt _ -> refuse "a flat read of a coordinate-bearing producer"
@@ -2980,7 +3004,7 @@ let private readFlat (c: Ctx) (a: ArrVal) (k: Val) : Val =
 /// Can this value answer a flat cell-ordinal read without materializing?
 let private hasFlatRead (a: ArrVal) : bool =
     match a.Src with
-    | APool _ | AVirtFlat _ -> true
+    | APool _ | ASlot _ | AVirtFlat _ -> true
     | AVirt _ -> false
 
 /// THE PER-COORDINATE OFFSET TABLES of the canonicalizing read (bench G34).
@@ -3093,6 +3117,7 @@ let private compactPosOf (a: ArrVal) : (string * string) option =
 /// ANY group sits on its diagonal, and the sign flips once per SWAPPED group
 /// (an XOR, not the last group's flag).
 let private canonRead (c: Ctx) (a: ArrVal) (idxs: Val list) : Val =
+    let a = currentArray c a
     if not (a.Groups |> List.exists grpCompact) then readCell c a idxs
     else
     let mutable rest = idxs
@@ -3102,7 +3127,7 @@ let private canonRead (c: Ctx) (a: ArrVal) (idxs: Val list) : Val =
     // every compact group tabulates reads at ONE pool offset computed from
     // the sorted coordinates, never the storage coordinates below.
     let useTables =
-        (match a.Src with APool _ | AVirtFlat _ -> true | AVirt _ -> false)
+        (match a.Src with APool _ | ASlot _ | AVirtFlat _ -> true | AVirt _ -> false)
         && a.Groups |> List.forall (fun g -> match g with GDense _ -> true | _ -> coordTabulable g)
     let sortedParts = ResizeArray<Grp * string[]>()
     let storage =
@@ -3247,7 +3272,7 @@ let private splitGroupsAt (k: int) (groups: Grp list) : Grp list * Grp list =
 /// pool this is one GEP -- rows of a row-major pool ARE contiguous sub-pools,
 /// which is the whole reason the skeleton is not emitted. On a producer it is
 /// index-list concatenation, with no materialization anywhere.
-let private rowView (c: Ctx) (a: ArrVal) (idxs: Val list) : ArrVal =
+let rec private rowView (c: Ctx) (a: ArrVal) (idxs: Val list) : ArrVal =
     // Peeling ONE index off a ragged pair yields the row: a rank-1 view whose
     // extent is an OPERAND (offsets[i+1] - offsets[i]) rather than a static
     // number. On a pool that is one GEP, exactly like the dense case; on the
@@ -3267,11 +3292,13 @@ let private rowView (c: Ctx) (a: ArrVal) (idxs: Val list) : ArrVal =
                                 match tail with
                                 | [ j ] -> f c2 { Reg = i64Add c2 off j.Reg; Ty = ScI64 }
                                 | _ -> refuse "a ragged row read with more than one coordinate") }
+         | ASlot _ -> refuse "an owned slot cannot carry a ragged array"
          | AVirt _ -> refuse "a row view of a coordinate-bearing ragged producer")
     | _ ->
     let k = List.length idxs
     let (lead, rest) = splitGroupsAt k a.Groups
     match a.Src with
+    | ASlot _ -> rowView c (currentArray c a) idxs
     | APool p ->
         // Offset in CELLS of the sub-pool: the leading indices addressed
         // against the full shape, times the size of what remains.
@@ -3727,14 +3754,18 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
                       let published = c.Mod.PublishWanted.Contains id
                       if published && c.Fn.InFunction then
                           refuse "a function rebinding a whole module-level array"
-                      let a = if published then materialize c (emitArr c value) else emitArr c value
-                      bindArray c id "" a
-                      c.Mod.DeferredLetValues.Remove id |> ignore
-                      (match a.Src with
-                       | APool p when c.Scope.PoolScopes |> Seq.exists (fun s -> s.KnownIds.Contains id) ->
-                           keepPool c id p
-                       | _ -> ())
-                      if published then publishBinding c id
+                      match c.Fn.ArrSlots[id].Src with
+                      | ASlot slot ->
+                          assignOwnedArray c id value (c.Fn.ArrSlots[id]) slot
+                      | _ ->
+                          let a = if published then materialize c (emitArr c value) else emitArr c value
+                          bindArray c id "" a
+                          c.Mod.DeferredLetValues.Remove id |> ignore
+                          (match a.Src with
+                           | APool p when c.Scope.PoolScopes |> Seq.exists (fun s -> s.KnownIds.Contains id) ->
+                               keepPool c id p
+                           | _ -> ())
+                          if published then publishBinding c id
                       c.Stmt.HoistedIds.Remove id |> ignore
                       refreshProducers c false
                       { Reg = ""; Ty = ScVoid }
@@ -4213,7 +4244,7 @@ and private forceLoopBodyProducers (c: Ctx) (body: IRExpr) : unit =
     let deferred =
         [ for KeyValue (id, a) in c.Fn.ArrSlots do
             match a.Src with
-            | APool _ -> ()
+            | APool _ | ASlot _ -> ()
             | AVirt _ | AVirtFlat _ -> yield (id, IRLit IRLitUnit) ]
         |> Map.ofList
     if not (Map.isEmpty deferred) then
@@ -5219,8 +5250,60 @@ and private bindScalar (c: Ctx) (varId: IRId) (name: string) (v: Val) : unit =
     if name <> "" then c.Fn.NameSlots[name] <- (slot, v.Ty)
 
 and private bindArray (c: Ctx) (varId: IRId) (name: string) (a: ArrVal) : unit =
+    // A certified owned-move target (gap G78) keeps its pool in the cleanup slot
+    // the pool already has: reset at the owner's entry, initialized here, freed at
+    // its exit. Where that slot is not at hand -- main, an inlined or array-
+    // returning body, a string, a packed shape, a borrowed pool -- the binding
+    // stays a plain register, and a rebinding in a loop refuses as before.
+    let a =
+        match a.Src with
+        | APool p when c.Mod.OwnedTargets.Contains varId
+                       && c.Fn.OwnedMovesAllowed && c.Scope.InlinedCallee = 0
+                       && a.Elem <> ScStr && a.Elem <> ScVoid
+                       && not a.Groups.IsEmpty && (a.Groups |> List.forall (function GDense _ -> true | _ -> false))
+                       && viewRoot c p = p && c.Scope.PoolScopes.Count > 0 ->
+            let owner = c.Scope.PoolScopes[c.Scope.PoolScopes.Count - 1]
+            let registrations =
+                [ for scope in c.Scope.PoolScopes do
+                    for (q, slot) in scope.Pools do
+                        if q = p then yield scope, slot ]
+            (match registrations with
+             | [ (scope, slot) ] when obj.ReferenceEquals(scope, owner) -> { a with Src = ASlot slot }
+             | _ -> a)
+        | _ -> a
     c.Fn.ArrSlots[varId] <- a
     if name <> "" then c.Fn.NameArrSlots[name] <- a
+
+/// The G92 certificate establishes exclusivity; the LLVM registrations establish
+/// actual ownership here. Evaluate the donor first, then free, detach and install.
+/// No descriptor changes: both stable-array guards retain their exact checks.
+and private assignOwnedArray (c: Ctx) (id: IRId) (value: IRExpr) (target: ArrVal) (slot: string) : unit =
+    let donor =
+        match value with
+        | IRVar (rid, _) when Map.tryFind rid c.Mod.OwnedMoves = Some id -> rid
+        | _ -> refuse "an array slot assignment without the shared owned-move certificate (gap G78)"
+    let a = emitArr c value
+    if a.Elem <> target.Elem || a.Groups <> target.Groups then
+        refuse "an owned array move changes its static shape (gap G78)"
+    match a.Src with
+    | APool p when viewRoot c p = p ->
+        let registrations =
+            [ for scope in c.Scope.PoolScopes do
+                for (q, s) in scope.Pools do
+                    if q = p then yield s ]
+        let ownerLive = c.Scope.PoolScopes |> Seq.exists (fun scope -> scope.Pools |> Seq.exists (fun (_, s) -> s = slot))
+        match registrations with
+        | [ donorSlot ] when donorSlot <> slot && ownerLive ->
+            c.Out.AnyFrees <- true
+            needShim c "blade_free"
+            ln c ($"; G78: owned move v{donor} -> v{id}")
+            let old = freshReg c
+            ln c ($"{old} = load ptr, ptr {slot}")
+            ln c ($"call void @blade_free(ptr {old})")
+            ln c ($"store ptr null, ptr {donorSlot}")
+            ln c ($"store ptr {p}, ptr {slot}")
+        | _ -> refuse "an owned array donor without one distinct live cleanup registration (gap G78)"
+    | _ -> refuse "an owned array donor is not a tracked base pool (gap G78)"
 
 /// Emit one group_keys binding: the CSR build (counts, exclusive prefix sum,
 /// scatter) in pure `.ll`, mirroring genGroupKeysBinding's static regimes
@@ -6202,7 +6285,7 @@ and private tryBindSiblingMember (c: Ctx) (id: IRId) (name: string) (ainfo: Appl
                     | Blade.Optimize.SiblingMapKind.SibFlat cells -> shapeCells a.Groups = cells
                     | Blade.Optimize.SiblingMapKind.SibHalo _ -> a.Extents = [ ext ]
                     | Blade.Optimize.SiblingMapKind.SibHaloStream _ -> false)
-            | APool _ -> false
+            | APool _ | ASlot _ -> false
         if not shapeOk then
             // fallback: the stashed pools are filled here, in member order
             for (_, sa, sp) in stash do siblingFillInto c sa sp
@@ -6962,6 +7045,7 @@ and private emitHotRowConsumer (c: Ctx) (id: IRId) (name: string) (declTy: IRTyp
 
 and private copyArr (c: Ctx) (a: ArrVal) : ArrVal =
     match a.Src with
+    | ASlot _ -> copyArr c (currentArray c a)
     | AVirt _ | AVirtFlat _ -> a
     | APool src ->
         let total = shapeCellsOp c a.Groups
@@ -7022,7 +7106,7 @@ and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
         (match c.Fn.ArrSlots.TryGetValue id with
          // a private use of an EAGERLY filled map reads the stored cells (L30)
          | true, { Src = (AVirt _ | AVirtFlat _) } when privateUseOf c id && (eagerSlotOf c id).IsSome -> eagerView c (eagerSlotOf c id).Value
-         | true, a -> a
+         | true, a -> currentArray c a
          | _ ->
              if c.Mod.LoopObjs.Contains id then
                  refuse "a loop object (method_for/object_for) used where an array is required"
@@ -7585,6 +7669,7 @@ and private fillDensePool (c: Ctx) (ptr: string) (a: ArrVal) : ArrVal =
 ///   * anything else                 -> the shape's plain nest.
 and private materialize (c: Ctx) (a: ArrVal) : ArrVal =
     match a.Src with
+    | ASlot _ -> currentArray c a
     | APool _ -> a
     | AVirtFlat f ->
         let total = shapeCellsOp c a.Groups
@@ -8679,6 +8764,10 @@ and private memoPrivateUse (c: Ctx) (p: Blade.OptimizePlans.PrivateMemoPlan) (id
 // WALKER: evaluator -- forces a value to a pool, with the hoist / slot-upgrade rules for a module name; defaults (non-IRVar) = "no slot to upgrade, no prior producer", the general materialize (emitArr) path that is correct for every other node
 and private materializeExpr (c: Ctx) (e: IRExpr) : ArrVal =
     match e with
+    | IRVar (id, _) when (match c.Fn.ArrSlots.TryGetValue id with
+                         | true, { Src = ASlot _ } -> true
+                         | _ -> false) ->
+        currentArray c (c.Fn.ArrSlots[id])
     // a private use of a memoized map: the slot (memoPrivateUse); no slot
     // upgrade -- the use reads the slot, so nothing later depends on a
     // register this branch defines
@@ -12369,6 +12458,7 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
     // A fresh frame: the slot tables, the tuple slots and group keys (which hold
     // main's REGISTERS too; a function must not see them), an empty body.
     c.Fn <- newFnFrame true
+    c.Fn.OwnedMovesAllowed <- (scalarTyOf cl.RetType).IsSome
     c.Scope.CallableStack <- [ cl.Id ]
     c.Stmt.StmtStart <- -1
     setSpine c None false
@@ -13765,7 +13855,15 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
                     eprintfn "%s" (Blade.IRPrint.ppIRExprWithNames names 1 cl.Body)
                 for b in m.Bindings do
                     eprintfn "[llvm ir-dump] binding %d (%s) = %s" b.Id b.Name (Blade.IRPrint.ppIRExprWithNames names 1 b.Value)
-            let c = newCtx callables (computeModuleFacts m callables)
+            // G92 reads these same per-emission facts in the C++ lane. beginEmission
+            // above made fresh cells; neither map is inherited from an earlier run.
+            (Blade.CodeGenExprSupport.reboundVarIdsCell ()).Value <- Blade.CodeGenExprSupport.computeReboundVarIds m
+            (Blade.CodeGenExprSupport.freshReturnFactsCell ()).Value <- Blade.CodeGenLoopNest.computeFreshReturnFacts m
+            // A target a kernel captures is admitted too (G508's certificate: a serial scalar kernel folded on the spot):
+            // this lane emits such a kernel in its reader's own frame, where the target's slot is the one slot there is;
+            // a kernel emitted out of line does not see it, and refuses.
+            let moves, _ = Blade.CodeGenLoopNest.computeOwnedMoveAssigns m
+            let c = newCtx callables (computeModuleFacts m callables) moves
             // Which bodies take the Int64 -> Float64 split: the C++ lane's set
             // (CodeGenExprSupport, "WHERE `Float64(x)`"), read per body below.
             Blade.CodeGenExprSupport.setI64SplitReach (Blade.CodeGenExprSupport.i64SplitReachOf m)

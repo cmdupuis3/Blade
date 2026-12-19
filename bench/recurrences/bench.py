@@ -37,6 +37,7 @@ CASES = {
         ("Blade, written order", "blade", "edit_cells.blade", []),
         ("Blade, fronts by hand", "blade", "edit_fronts.blade", []),
         ("C, fronts with exact bounds", "c", "edit_fronts.c", []),
+        ("Blade, product key", "blade", "edit_product.blade", []),
     ]),
     "tree": ("v", [
         ("30000 steps", {"steps": 30000}),
@@ -45,6 +46,7 @@ CASES = {
         ("Blade, cell by cell", "blade", "tree_cells.blade", []),
         ("Blade, rows (the rectangle)", "blade", "tree_rows.blade", []),
         ("C, rows over the triangle", "c", "tree.c", ["-DTRI"]),
+        ("Blade, triangular key", "blade", "tree_product.blade", []),
     ]),
     "gs": ("total", [
         ("50 sweeps of 3000 x 3000", {"sweeps": 50, "n": 3000}),

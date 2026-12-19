@@ -1931,6 +1931,10 @@ let internal subscriptClassOrRangeError (env: TypeEnv) (synthetic: bool) (ix: IR
 /// judgment's integer-into-index-parameter coercion.
 let internal checkedIndexConversion (env: TypeEnv) (tE: TypedExpr) (annoTy: IRType)
                                     (tag: string) (n: int64) (span: Span) : TypedExpr =
+    // (a coordinate of a front's interior is inside the domain by the interval
+    // proof: the block keeps its shape, so every pass knows it, and its check is
+    // the literal true, so the cell loop has no branch)
+    let proved = match tE.Kind with TExprVar (v, _, _) -> v.StartsWith frontInteriorPrefix | _ -> false
     let ckName = $"{indexCastBindingPrefix}{env.Shared.Builder.FreshId()}"
     let ckId = env.Shared.Builder.FreshId()
     let intTy = IRTScalar ETInt64
@@ -1938,6 +1942,8 @@ let internal checkedIndexConversion (env: TypeEnv) (tE: TypedExpr) (annoTy: IRTy
     let mk k ty = mkTypedSpan k ty span
     let ckVar = mk (TExprVar (ckName, ckId, None)) tE.Type
     let cond =
+        if proved then mk (TExprLit (LitBool true)) boolTy
+        else
         mk (TExprBinOp (Elementwise, OpAnd,
                         mk (TExprBinOp (Elementwise, OpLe, mk (TExprLit (LitInt 0L)) intTy, ckVar)) boolTy,
                         mk (TExprBinOp (Elementwise, OpLt, ckVar, mk (TExprLit (LitInt n)) intTy)) boolTy)) boolTy

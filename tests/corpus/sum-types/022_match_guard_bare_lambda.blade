@@ -1,0 +1,6 @@
+// TEST: a bare guard lambda needs parentheses (rejects)
+let x = match 1 with
+| n if lambda(v) -> v > 0 -> n
+| _ -> 0
+// ERROR: BL1003
+// ERROR-CONTAINS: Parenthesise a lambda in a guard

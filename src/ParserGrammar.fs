@@ -1181,7 +1181,7 @@ and manyMatchCases (tokens: Token list) : ParseResult<MatchCase list> =
     let rec loop acc toks =
         match parseMatchCase toks with
         | Ok (v, rest) -> loop (v :: acc) rest
-        | Error e when isHardParseError e -> Error e
+        | Error e when isHardParseError e || peek (skipNL toks) = Some TokPipe -> Error e
         | Error _ -> Ok (List.rev acc, toks)
     loop [] tokens
 
@@ -1235,9 +1235,35 @@ and parseArmBody (tokens: Token list) : ParseResult<Expr> =
             Ok (body, rest)
         | _ -> parseBody tokens
 
-// Restricted expression parser for match guards: stops before -> (doesn't consume it).
+// Preserve the old guard AST whenever that grammar consumes a whole guard.
+// Otherwise use the expression grammar: it owns lambda and type arrows inside
+// delimiters, and leaves the arm arrow unconsumed. A bare lambda at guard depth
+// is ambiguous with that delimiter; require parentheses around it.
 and parseGuardExpr (tokens: Token list) : ParseResult<Expr> =
-    parseGuardOr tokens
+    match parseGuardOr tokens with
+    | Ok (_, rest) as old when peek (skipNL rest) = Some (TokOp "->") -> old
+    | _ ->
+        let rec bareLambda depth toks =
+            match toks with
+            | [] -> None
+            | t :: rest ->
+                match t.Kind with
+                | TokKeyword KwLambda when depth = 0 -> Some t
+                | TokOp "->" when depth = 0 -> None
+                | TokLParen | TokLBracket | TokLBrace -> bareLambda (depth + 1) rest
+                | TokRParen | TokRBracket | TokRBrace when depth > 0 -> bareLambda (depth - 1) rest
+                | TokRParen | TokRBracket | TokRBrace | TokEOF -> None
+                | _ -> bareLambda depth rest
+        match bareLambda 0 tokens with
+        | Some t ->
+            errorC "BL1003" "Parenthesise a lambda in a guard: its unparenthesised body is ambiguous with the arm's '->'." t.Line t.Col
+        | None ->
+            withoutBodyCap (fun () -> parseExprImpl tokens) >>= fun guard rest ->
+            match peek (skipNL rest) with
+            | Some (TokOp "->") -> success guard (skipNL rest)
+            | _ ->
+                let line, col = currentPos rest
+                errorC "BL1001" "Expected '->' after guard expression; parenthesise a trailing lambda and any arrow-type ascription." line col
 
 and parseGuardOr (tokens: Token list) : ParseResult<Expr> =
     parseGuardAnd tokens >>= fun left rest ->
@@ -1318,7 +1344,7 @@ and parseGuardPrimary (tokens: Token list) : ParseResult<Expr> =
         let afterName = advance tokens
         match peek afterName with
         | Some TokLParen ->
-            advance afterName |> sepBy parseGuardExpr TokComma >>= fun args afterArgs ->
+            advance afterName |> sepBy parseGuardOr TokComma >>= fun args afterArgs ->
             expect TokRParen afterArgs >>= fun _ remaining ->
             let fn = mkExpr (headSpan tokens) (ExprVar name)
             let app = mkE tokens remaining (ExprApp (fn, args))
@@ -1326,7 +1352,7 @@ and parseGuardPrimary (tokens: Token list) : ParseResult<Expr> =
             success app remaining
         | _ -> success (mkExpr (headSpan tokens) (ExprVar name)) afterName
     | Some TokLParen ->
-        advance tokens |> parseGuardExpr >>= fun expr afterExpr ->
+        advance tokens |> parseGuardOr >>= fun expr afterExpr ->
         expect TokRParen afterExpr >>= fun _ remaining ->
         success expr remaining
     | Some (TokOp "-") ->

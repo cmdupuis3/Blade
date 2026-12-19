@@ -913,6 +913,8 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
                 | StructReturnMember f -> IRFieldAccess (carrier, f)
             let memberName = exprToCpp currentNames memberExpr
             (match ty with
+             | ArrayElem at when isFreeableSparseArrayType at ->
+                 registerShapedAlloc varName "deallocate_sparse" memberName
              | ArrayElem at ->
                  registerPoolAlloc AllocDense (elemTypeToCpp at.ElemType) (arrayRank at)
                      "nullptr" (varName + "_extents") memberName None
@@ -1695,7 +1697,7 @@ or return a scalar and materialize at the call site"
             // computeScopeEscapes; NotFresh callees keep the old shape.
             | ArrayElem _ when (match retExpr with
                                 | IRApp (f, _, _) -> freshReturnOf f = FreshPool
-                                | _ -> false) ->
+                                | e -> returnsFreshChoice e) ->
                 let frees = popAllocScopeFrees indent
                 if List.isEmpty frees then
                     stmts @ [$"{indent}return {retStr};"]
@@ -1715,6 +1717,16 @@ or return a scalar and materialize at the call site"
             // self-contained. computeScopeEscapes drops the matching return
             // seed and computeFreshReturnFacts promotes the callee to
             // FreshPool, both off this same predicate.
+            | ArrayElem at when copiedSparseChoice retExpr ->
+                let rv = $"__ret{builder.FreshId()}"
+                let source = rv + "_source"
+                let elem = elemTypeToCpp at.ElemType
+                stmts
+                @ [ $"{indent}auto {source} = {retStr};"
+                    $"{indent}{cppArrayTypeStr at} {rv} = {{ new {elem}[{source}.size()], nested_array_utilities::share_sparse_index({source}.idx), {source}.trailing_stride }};"
+                    $"{indent}std::copy_n({source}.data, {source}.size(), {rv}.data);" ]
+                @ popAllocScopeFrees indent
+                @ [ $"{indent}return {rv};" ]
             | ArrayElem sat when (returnedInteriorView lets retExpr).IsSome ->
                 let retVarName = $"__ret{builder.FreshId()}"
                 let viewName = retVarName + "_vw"

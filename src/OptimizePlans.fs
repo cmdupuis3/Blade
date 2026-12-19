@@ -954,6 +954,8 @@ type OptimizerPlans =
       /// Induction proves tile independence. Map the tile iterator to the
       /// nominal work per tile for the team's length cutoff.
       FrontTiles: Map<IRId, int64>
+      /// Scalar point-ring interiors, independent writes to distinct cells.
+      FrontInteriors: Set<IRId>
       HotRow: HotRowFamily
       EpilogueLegs: EpilogueLegsFamily
       /// OptimizeMemberHoist.fs, MemberHoistTable: host id -> its plans, in plan order.
@@ -1001,6 +1003,7 @@ type OptimizerPlans =
 let newOptimizerPlans (probes: PlanProbes) : OptimizerPlans =
     { HoistDecls = []
       FrontTiles = Map.empty
+      FrontInteriors = Set.empty
       HotRow =
           { HotRow = { ByProducer = Map.empty; ByConsumer = Map.empty }
             CellFold = { ByLoop = Map.empty; ByFoldLet = Map.empty }

@@ -1,0 +1,15 @@
+// TEST: A three-coordinate front has independent inner rows and a reused ring
+// Pin: bench/recurrences/check_front_interior.py, canonical Int64 wrapping.
+type S = Idx<9>
+type I = Idx<17>
+type J = Idx<19>
+type Grid = <S, I, J>
+function point() -> Int64 = {
+    let rec t: Array<Int64 like Grid> =
+        match t with
+        | zero -> zero
+        | h :: (s, i, j) -> h :: 1 + h(s, i - 1, j) + h(s, i, j - 1) + h(s - 1, i + 1, j) + h(s - 1, i, j + 1)
+    t(8, 16, 18)
+}
+let volume = point()
+// EXPECT: volume = -5652790471228585238

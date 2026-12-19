@@ -1,0 +1,9 @@
+// TEST: retained kernel infers Float32 arithmetic after G275
+let k = lambda(v) -> v + 1.0
+let saved = k
+let a: Array<Float32 like Idx<2>> = [16777216.0, 2.0]
+let r = method_for(a) <@> k |> compute
+let y = saved(3.0)
+let exact = Float64(r(0))
+// EXPECT: exact = 16777216.0
+// EXPECT: y = 4.0

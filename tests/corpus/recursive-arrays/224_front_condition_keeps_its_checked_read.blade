@@ -1,0 +1,17 @@
+// TEST: A Front's Interior Keeps A Condition's Checked Read (aborts)
+// Inside the interior `i > 0` is known, but `||` runs its left side first: the
+// read of a(1) must still fail (the review of rec-front-interior, G529).
+// ABORT: BL8006
+type R = Idx<41>
+type C = Idx<43>
+type Grid = <R, C>
+function bad(a: Array<Int64 like Idx<1>>) -> Int64 = {
+    let rec t: Array<Int64 like Grid> =
+        match t with
+        | zero -> zero
+        | h :: (i, j) -> h ::
+            if a(Int64(i)) == 1 || i > 0
+            then 1 + h(i - 1, j) else 0
+    t(39, 41)
+}
+let answer = bad([Int64(1)])

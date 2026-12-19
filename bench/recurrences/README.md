@@ -23,3 +23,9 @@ python bench.py --only gs -r 9
 Every program is first run once under a hard memory limit (`--cap-mb`, default 3000). Times are
 the wall time of the whole process on one thread, rounds interleaved, median of `-r` runs.
 The `.blade` files hold small default sizes; `bench.py` substitutes the measured ones.
+
+`edit_product.blade`, `tree_product.blade` and `gs_product.blade` are the same recurrences over one
+product or triangular key, where the compiler derives the fronts (`blade plan`, rules `rec-front` and
+`rec-front-interior`); section 8.3 of the plan has their times. `gs_product` reads one cell of the last
+sweep, so it is timed by itself. `check_front_interior.py` checks the interval rule against a
+brute-force walk, without the compiler.

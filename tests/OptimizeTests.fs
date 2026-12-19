@@ -1553,7 +1553,7 @@ let private foldStateEmission () : bool list =
         match viaLlvm (), withGate "BLADE_FOLD_STATE" "0" viaLlvm with
         | Ok _, Error offWhy when offWhy.Contains "rebound" ->
             resultLine Pass name "llvm emits the in-place fold; with the gate off it refuses the rebinding as before"; true
-        | Ok _, other -> resultLine Fail name $"gate-off lane result was not the rebinding refusal: {other}"; false
+        | Ok _, other -> resultLine Fail name $"gate-off lane result was not the rebinding refusal: {other.IsOk}"; false
         | Error e, _ -> resultLine Fail name $"llvm refused the in-place fold: {e}"; false
     [ on; off; llvm ]
 
@@ -1734,7 +1734,51 @@ let private recReplayEmission () : bool list =
             let runs = count cpp "blade_rt::replay_sweep("
             if full && runs = 0 then resultLine Pass name "the { 6 } buffer is back, no replay"; true
             else resultLine Fail name $"full6={full} replay_sweep calls={runs}"; false
-    [ on; off ]
+    let parallelSource =
+        System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", "recursive-arrays", "960_replay_parallel_step.blade"))
+    let persistentCase gate wanted =
+        let name = $"rec_replay_persistent: step-omp={gate}"
+        match withGate "BLADE_OMP_MIN_LENGTH" "0" (fun () ->
+                  withGate "BLADE_REC_STEP_OMP" gate (fun () -> cppOfSource name parallelSource)) with
+        | Error e -> resultLine Fail name e; false
+        | Ok cpp ->
+            let ring = cpp.Contains "_extents[2] = { 2, 3 }"
+            let full = cpp.Contains "_extents[2] = { 6, 3 }"
+            let team = cpp.Contains "BLADE_OMP_PARALLEL_NUM_THREADS(__rsT_"
+            let barrier = cpp.Contains "#pragma omp barrier"
+            let single = cpp.Contains "#pragma omp single"
+            let runs = count cpp "blade_rt::replay_sweep("
+            let ok = ring = wanted && full <> wanted && team = wanted
+                     && barrier = wanted && single = wanted && runs = (if wanted then 2 else 0)
+            resultLine (if ok then Pass else Fail) name $"ring={ring}, full={full}, team={team}, barrier={barrier}, single={single}, sweeps={runs}"
+            ok
+    let foldSource =
+        "type S = Idx<6>\ntype I = Idx<3>\n"
+        + "function step(row: Array<Float64 like I>) -> Array<Float64 like I> = {\n"
+        + "    let q = reduce(row, lambda(a, b) where omp -> a + b, 0.0)\n"
+        + "    row + q\n}\n"
+        + "let rec w: Array<Float64 like S, I> =\n"
+        + "    match w with\n    | zero -> zero\n"
+        + "    | zero :: s -> zero :: Float64([1.0, 2.0, 3.0])\n"
+        + "    | prefix :: n -> prefix :: step(prefix(n - 1))\n"
+        + "let s = reduce(w(5), (+))\n"
+    let foldCase selection gate ring runs =
+        let name = $"rec_replay_fold: print={selection}, replay={gate}"
+        match withGate "BLADE_PRINT" selection (fun () ->
+                  withGate "BLADE_REC_REPLAY" gate (fun () ->
+                    withGate "BLADE_OMP_MIN_LENGTH" "0" (fun () -> cppOfSource name foldSource))) with
+        | Error e -> resultLine Fail name e; false
+        | Ok cpp ->
+            let small = cpp.Contains "_extents[2] = { 2, 3 }"
+            let full = cpp.Contains "_extents[2] = { 6, 3 }"
+            let calls = count cpp "blade_rt::replay_sweep("
+            let ok = small = ring && full <> ring && calls = runs
+            resultLine (if ok then Pass else Fail) name $"ring={small}, full={full}, sweeps={calls}"
+            ok
+    [ on; off; persistentCase "1" true; persistentCase "0" false
+      foldCase "s" "1" true 1
+      foldCase "w,s" "1" false 0
+      foldCase "s" "0" false 0 ]
 
 /// PM47 (B6): rand/034's three bodies. The addressed draw's block floats onto
 /// the spine (`block-float`) and compute elision fuses the parameterless

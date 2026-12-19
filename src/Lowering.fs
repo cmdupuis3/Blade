@@ -1735,6 +1735,9 @@ and lowerTypedBlock env (stmts: TypedStmt list) (finalExpr: TypedExpr option) : 
                 Blade.OptimizePlans.updatePlans (fun plans ->
                     { plans with FrontTiles = Map.add varId work plans.FrontTiles })
             | None -> ()
+            if Blade.TypeCheckDomainInduction.isFrontInterior varName then
+                Blade.OptimizePlans.updatePlans (fun plans ->
+                    { plans with FrontInteriors = Set.add varId plans.FrontInteriors })
             let loIR = lowerTypedExpr env lo
             let hiIR = lowerTypedExpr env hi
             let innerEnv = bindTypedVar varName varId env
@@ -3360,6 +3363,7 @@ let private programWriteContext (modules: IRModule list) =
           OuterLet = (fun id -> match lets.TryGetValue id with | true, v -> Some v | _ -> None)
           CopiedLet = copied
           UnknownIsWrite = true
+          MovesInto = (fun _ -> None)
           Callbacks = (fun _ -> None) }
     (funcs, lets, mutableLets, chaseAlias, resolve, facts)
 
@@ -3802,6 +3806,7 @@ let private refuseWritingJoinLegs (modules: IRModule list) : unit =
     // walker applies EACH argument a call site passes for the callback.
     let parallelFacts =
         { facts with
+            MovesInto = (fun _ -> None)
             Callbacks = (fun id ->
                 let key =
                     match chaseAlias Set.empty (IRVar (id, IRTUnit)) with
@@ -8762,6 +8767,76 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
             DerivedFuncOrigins = origins |> Seq.fold (fun acc kv -> Map.add kv.Key kv.Value acc) m.DerivedFuncOrigins
             MutableArrayLets = Seq.fold (fun s id -> Set.add id s) m.MutableArrayLets copies })
 
+/// A LOCAL ARRAY KEEPS STORAGE OF ITS OWN ACROSS A WHOLE ASSIGNMENT (gaps G78, G92). `let mut w = a` copies a; `w = a`
+/// with no write that could tell was left sharing a's pool, so w no longer owned what it held and neither the pool it
+/// dropped nor any later one could be freed (1.6 GB over 20,000 calls of 10,001 cells). Such an assignment takes a copy:
+/// in straight-line code, and anywhere when w is also assigned an array made for it (`w = fresh(w); ..; w = a` in a
+/// recursion step). A loop that only switches between existing arrays keeps the cheap form: it drops no pool per pass.
+/// Function bodies only, plain dense arrays of scalars; every lane reads the copy through MutableArrayLets.
+let private ownReboundLocals (builder: IRBuilder) (modules: IRModule list) : IRModule list =
+    let plain (e: IRExpr) =
+        match typeOf e with
+        | ArrayElem at ->
+            not at.IsVirtual && Blade.Optimize.holdsNoStorage at.ElemType
+            && at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Rank = 1 && ix.Symmetry = SymNone && ix.Dependencies.IsEmpty)
+        | _ -> false
+    let deferred = lazy (IRLift.computeDeferredIds (modules |> List.collect _.Bindings))
+    modules |> List.map (fun m ->
+        let moduleIds = m.Bindings |> List.map _.Id |> Set.ofList
+        let locals = System.Collections.Generic.HashSet<IRId>()
+        let given = System.Collections.Generic.HashSet<IRId>(m.Functions |> List.collect (fun f -> f.Params |> List.map _.VarId))
+        let assigned = ResizeArray<IRId * IRExpr>()
+        for f in m.Functions do
+            iterIRExpr (fun n ->
+                match n with
+                | IRLet (id, _, _) -> locals.Add id |> ignore
+                | IRAssign (IRVar (t, _), v) -> assigned.Add((t, v))
+                | _ -> ()) f.Body
+        let target (t: IRId) = locals.Contains t && m.MutableArrayLets.Contains t
+        // an array that exists without the assignment: a parameter, a stored module array, another assignable local,
+        // or a choice of those
+        // WALKER: whitelist -- the arrays an assigned value names; default false = "an array made for the assignment", safe because the assignment then keeps the form it had
+        let rec existing (t: IRId) (v: IRExpr) =
+            match v with
+            | IRVar (s, _) when s <> t && plain v ->
+                given.Contains s || target s || (moduleIds.Contains s && not (deferred.Force().Contains s))
+            | IRIf (_, a, b) -> existing t a && existing t b
+            | _ -> false
+        let made = assigned |> Seq.filter (fun (t, v) -> target t && not v.IsIRVar && not v.IsIRIf && not v.IsIRMatch) |> Seq.map fst |> Set.ofSeq
+        // the assignments outside every loop, in the very body that binds the target (a kernel's body runs once a cell)
+        let straight = System.Collections.Generic.HashSet<struct (IRId * IRId)>()
+        let nameOf (v: IRExpr) = match v with IRVar (s, _) -> s | _ -> -1
+        for f in m.Functions do
+            let own = System.Collections.Generic.HashSet<IRId>()
+            iterIRExpr (fun n -> match n with IRLet (id, _, _) -> own.Add id |> ignore | _ -> ()) f.Body
+            let rec walk (e: IRExpr) =
+                match e with
+                | IRForRange _ -> ()
+                | IRAssign (IRVar (t, _), v) when own.Contains t -> straight.Add(struct (t, nameOf v)) |> ignore
+                | _ -> for k in childrenOf e do walk k
+            walk f.Body
+        let wanted (t: IRId) (v: IRExpr) =
+            target t && (made.Contains t || straight.Contains(struct (t, nameOf v))) && existing t v
+        if not (assigned |> Seq.exists (fun (t, v) -> wanted t v)) then m
+        else
+            let copies = System.Collections.Generic.HashSet<IRId>()
+            let functions =
+                m.Functions |> List.map (fun f ->
+                    let body =
+                        f.Body |> mapIRExpr (fun n ->
+                            match n with
+                            | IRAssign (IRVar (t, _) as target, v) when wanted t v ->
+                                let copy, ty = builder.FreshId(), typeOf v
+                                copies.Add copy |> ignore
+                                let assign = IRAssign (target, IRVar (copy, ty))
+                                if v.IsIRVar then IRLet (copy, v, assign)
+                                else
+                                    let chosen = builder.FreshId()
+                                    IRLet (chosen, v, IRLet (copy, IRVar (chosen, ty), assign))
+                            | _ -> n)
+                    { f with Body = body })
+            { m with Functions = functions; MutableArrayLets = Seq.fold (fun s id -> Set.add id s) m.MutableArrayLets copies })
+
 let private refuseDeferredWritesAndUnorderedIfs (splices: SpliceTable) (modules: IRModule list) : unit =
     // (BLADE_PHASE_TIMING: the pass's parts, printed at its end)
     let swParts = System.Diagnostics.Stopwatch.StartNew()
@@ -10205,7 +10280,7 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         irModules |> List.map (forceEffectfulModuleLets allFuncs)
     // what a callable returns is the caller's own storage (G364), before every
     // judgment below reads which names share one
-    let irModules = detachReturnedStorage openEnded env.Builder irModules
+    let irModules = detachReturnedStorage openEnded env.Builder irModules |> ownReboundLocals env.Builder
     refuseWritingJoinLegs irModules
     refuseForeignKernelCaptures irModules
     let swRules = System.Diagnostics.Stopwatch.StartNew()

@@ -1,0 +1,16 @@
+// TEST: An untaken user branch keeps its captured check unreachable after peeling
+type R = Idx<41>
+type C = Idx<43>
+type Grid = <R, C>
+function point(a: Array<Int64 like Idx<1>>) -> Int64 = {
+    let rec t: Array<Int64 like Grid> =
+        match t with
+        | zero -> zero
+        | h :: (i, j) -> h :: {
+            if i < 0 then a(Int64(i))
+            else 1 + h(i - 1, j) + h(i, j - 1) - h(i - 1, j - 1)
+        }
+    t(39, 41)
+}
+let answer = point([Int64(1)])
+// EXPECT: answer = 1680

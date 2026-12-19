@@ -1,0 +1,6 @@
+// TEST: Math2 literal on the left must fit (rejects)
+let h = lambda(v) -> atan2(1e100, v)
+let saved = h
+let a: Float32 = 1.0
+let y = h(a)
+// ERROR: BL3020

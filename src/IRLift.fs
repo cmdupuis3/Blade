@@ -858,6 +858,9 @@ type LiftContext =
       WholeRebound: IRId -> bool
       /// the names a whole assignment reaches (WholeRebound as a list)
       WholeReboundIds: IRId list
+      /// Static scalar snapshots must own a copy before captured moves can free
+      /// the operand. Collected per lift, then installed in MutableArrayLets.
+      SnapshotCopies: System.Collections.Generic.HashSet<IRId>
       /// shapeReaches over this module's callables: (node test, answer for a
       /// call it cannot read) -> expression -> reached
       Reaches: (IRExpr -> bool) -> bool -> IRExpr -> bool
@@ -1275,8 +1278,9 @@ let private refuseFoldRebindingItsOperand (lc: LiftContext) (operands: IRExpr li
 /// = [9, 9, 9]; 0 - v })` sorted the new array. Such an operand is bound to a
 /// `let` ahead of the operation, which every lane evaluates there: the
 /// operation traverses the bound name, the callables keep reading `arr` itself.
-/// A `let` of an array name is an alias in the C++ lane and the interpreter and
-/// a copy in the LLVM lane (L20), which differ only for an element write to the
+/// Static rank-one scalar snapshots are marked as owned copies (G417). Other
+/// snapshots remain aliases in C++/the interpreter and copies in LLVM (L20).
+/// These agree only in the absence of an element write to the
 /// traversed storage during the traversal: a callable that may also write
 /// ELEMENTS of the name is refused (BL6002), the one shape no lane-safe `let`
 /// holds. The condition: the operand IS the name, a whole assignment reaches the
@@ -1304,6 +1308,28 @@ let private snapshotTraversedNames (lc: LiftContext) (callables: IRExpr list) (o
                         $"and its elements are written by a callable that runs while an operation traverses `{name}`: the traversal reads the storage `{name}` held when it began, and no lane-safe `let` holds that storage against an element write")
                 let id = lc.Builder.FreshId()
                 bound[x] <- id
+                // G417: a borrowed wrapper pins the first pool while every key
+                // call replaces the original. A static rank-one scalar copy
+                // disconnects the traversal from ALL subsequent replacements.
+                // Other layouts retain the borrowed snapshot and decline moves.
+                let copyable =
+                    match stripUnits ty with
+                    | ArrayElem at when not at.IsVirtual ->
+                        let scalar =
+                            match stripUnits at.ElemType with
+                            | IRTScalar _ -> true
+                            | _ -> false
+                        let plainStatic =
+                            match at.IndexTypes with
+                            | [ix] when ix.IxKind = IxKPlain && ix.Symmetry = SymNone
+                                        && ix.Rank = 1 && ix.Dependencies.IsEmpty ->
+                                match ix.Extent with
+                                | IRLit (IRLitInt n) -> n > 0L
+                                | _ -> false
+                            | _ -> false
+                        scalar && plainStatic
+                    | _ -> false
+                if copyable then lc.SnapshotCopies.Add id |> ignore
                 ([ (id, ty, op) ], IRVar (id, ty))
             | _ -> ([], op))
     (placed |> List.collect fst, placed |> List.map snd)
@@ -2140,6 +2166,7 @@ let liftInlineFormsModuleWith (callbacks: IRId -> IRExpr list option) (programFu
           Rebindable = rebindable
           WholeRebound = wholeRebound
           WholeReboundIds = wholeReboundIds
+          SnapshotCopies = System.Collections.Generic.HashSet<IRId>()
           Reaches = shapeReachesThrough callbacks callables
           NameOf = fun id -> Map.tryFind id names }
     // A refusal the sibling order raises carries no span (the IR has none): it is
@@ -2237,7 +2264,11 @@ let liftInlineFormsModuleWith (callbacks: IRId -> IRExpr list option) (programFu
             | IRVar _ -> (dense', mask)
             | IRMask ((IRVar _ | IRParam _), _) -> (dense', mask)
             | computed -> (dense', liftExpr lc computed))
-    { modul with Bindings = liftedBindings; Functions = liftedFunctions; CompoundInits = liftedCompoundInits }
+    { modul with
+        Bindings = liftedBindings
+        Functions = liftedFunctions
+        CompoundInits = liftedCompoundInits
+        MutableArrayLets = Set.union modul.MutableArrayLets (Set.ofSeq lc.SnapshotCopies) }
 
 /// `liftInlineFormsModuleWith` with no callback table.
 let liftInlineFormsModuleIn (programFuncs: IRCallable list) (modul: IRModule) (builder: IRBuilder) : IRModule =

@@ -251,10 +251,24 @@ let private withInlinePool (id: IRId) (value: IRExpr) (render: unit -> string) :
         | IRApp (f, _, _) when freshReturnOf f <> FreshPool -> None
         | IRVar _ | IRApp _ | IRCompute _ | IRArrayLit _ ->
             (match stripUnits (inferExprType value) with
-             | ArrayElem at when ownedMoveStaticShape value && Blade.Optimize.holdsNoStorage at.ElemType ->
+             | ArrayElem at when isFreeableDenseArrayType at && ownedMoveStaticShape value && Blade.Optimize.holdsNoStorage at.ElemType ->
                  Some $"typename promote<{elemTypeToCpp at.ElemType}, {arrayRank at}>::type, nullptr"
              | _ -> None)
         | _ -> None
+    let keyed =
+        match value, stripUnits (inferExprType value) with
+        | IRApp (f, _, _), ArrayElem at ->
+            freshReturnOf f = FreshPool && isFreeableSparseArrayType at
+        | IRVar _, ArrayElem at ->
+            Set.contains id (programMutableArrayLetsCell ()).Value && isFreeableSparseArrayType at
+        | _ -> false
+    if keyed then
+        let scope = (emission ()).Scope
+        let saved = scope.InlineSparsePools
+        scope.InlineSparsePools <- Set.add (localVarName id) saved
+        try render ()
+        finally scope.InlineSparsePools <- saved
+    else
     match owned with
     | None -> render ()
     | Some args ->
@@ -2505,7 +2519,7 @@ and kernelLetCopy (subst: SubstMap) (names: Map<IRId, string>) (id: IRId) (value
         // and dependent-index ones -- symmetric and antisymmetric pools too
         let copyable =
             match vty with
-            | ArrayElem at when isCompoundArrayType at -> true
+            | ArrayElem at when isCompoundArrayType at || isFreeableSparseArrayType at -> true
             | ArrayElem at ->
                 not (isSparseArrayType at)
                 && not (isRaggedArrayType at) && not (isDepIdxArrayType at)
@@ -2553,6 +2567,7 @@ and kernelLetCopy (subst: SubstMap) (names: Map<IRId, string>) (id: IRId) (value
                             if scalarBody && (elementOnly body || ownedMoveTarget id value) then
                                 allocs |> List.collect (fun m ->
                                     match m with
+                                    | MatDomain n -> [ $"nested_array_utilities::deallocate_sparse({n});" ]
                                     | MatPoolSpec (n, spec, elem, rank, symm, extentsName, ownedExtents) ->
                                         (match deallocArgsFor spec elem rank symm extentsName with
                                          | Ok (routine, args) ->
@@ -2677,7 +2692,10 @@ and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : s
                 | _ ->
                     let bodyStr = exprToCppCore subst names' body
                     match value, stripUnits (inferExprType value) with
-                    | IRApp _, ArrayElem at when isFreeableSparseArrayType at && kernelOwnedLet id value body = Some [] ->
+                    | IRApp _, ArrayElem at
+                        when isFreeableSparseArrayType at
+                             && (kernelOwnedLet id value body = Some []
+                                 || (ownedMoveTarget id value && Blade.Optimize.holdsNoStorage (inferExprType body))) ->
                         let v = localVarName id
                         $$"""([&]() { auto {{v}} = {{valStr}}; auto __r{{id}} = {{bodyStr}}; nested_array_utilities::deallocate_sparse({{v}}); return __r{{id}}; }())"""
                     | IRApp (f, _, _), ArrayElem at when kernelOwnedLet id value body = Some [] ->
@@ -2729,8 +2747,10 @@ and renderUnitStmts (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) 
         let names' = Map.add vid varName names
         let loStr = exprToCppCore subst names lo
         let hiStr = exprToCppCore subst names hi
-        let bodyStmts = renderUnitStmts subst names' body
-        $$"""for (int64_t {{varName}} = {{loStr}}; {{varName}} < {{hiStr}}; {{varName}}++) { {{bodyStmts}} }"""
+        let bodyStmts = withI64SplitScope (i64SplitInScope () || frontInteriorLoop vid) (fun () -> renderUnitStmts subst names' body)
+        let simd =
+            if frontInteriorLoop vid then "\nBLADE_IVDEP\n" else ""
+        simd + $$"""for (int64_t {{varName}} = {{loStr}}; {{varName}} < {{hiStr}}; {{varName}}++) { {{bodyStmts}} }"""
     | IRLet (letId, value, body) ->
         // Statement-position let chain (a nested block): declare non-unit
         // values, splice unit statements, continue down the chain. Inline

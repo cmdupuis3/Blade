@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-555 hand-written IR walkers in src/: 169 in state 2, 365 in state 3, 21 open findings, 0 unclassified.
+559 hand-written IR walkers in src/: 170 in state 2, 368 in state 3, 21 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -140,10 +140,10 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenExpr.fs | `renderIndexExpr` | 388 | 2 | exhaustive (no default arm) |
 | src/CodeGenExpr.fs | `renderReduceExpr` | 262 | 3 | evaluator -- renders an expression-position fold; the defaults pick the general IIFE path, "not a bare range", "dense operand", "guard needed", and a kernel that is neither callable nor a function value is refused (exprError) |
 | src/CodeGenExpr.fs | `bindInlineArrayCall` | 27 | 3 | whitelist -- binds an inline array call once; only FreshPool dense unsymmetric or owning sparse results are freed; default "" = "no free", safe because the binding then leaks instead of dangling (G221) |
-| src/CodeGenExpr.fs | `kernelLetCopy` | 69 | 3 | spine -- copies an assignable kernel-local let mut c = G of a supported stored array; the effect visitor flags every IRAssign, call (IRApp view covers IRAppAt) and callable reference; defaults keep the plain binding exactly where the interpreter aliases |
+| src/CodeGenExpr.fs | `kernelLetCopy` | 70 | 3 | spine -- copies an assignable kernel-local let mut c = G of a supported stored array; the effect visitor flags every IRAssign, call (IRApp view covers IRAppAt) and callable reference; defaults keep the plain binding exactly where the interpreter aliases |
 | src/CodeGenExpr.fs | `kernelLetCopy/elementOnly` | 13 | 2 | generic descent |
-| src/CodeGenExpr.fs | `renderLetExpr` | 121 | 2 | exhaustive (no default arm) |
-| src/CodeGenExpr.fs | `renderUnitStmts` | 78 | 2 | exhaustive (no default arm) |
+| src/CodeGenExpr.fs | `renderLetExpr` | 124 | 2 | exhaustive (no default arm) |
+| src/CodeGenExpr.fs | `renderUnitStmts` | 80 | 2 | exhaustive (no default arm) |
 | src/CodeGenExpr.fs | `renderExtentExpr` | 80 | 3 | evaluator -- renders extents(a, dim): gather bind, group length, static literal, run-time extents table, range extent; the defaults fall to the general table read, and a non-array operand is refused (exprError) |
 | src/CodeGenExpr.fs | `renderExtentExpr/namesOnlyInScope` | 4 | 2 | generic descent |
 | src/CodeGenExpr.fs | `materializeInlineForm` | 126 | 3 | evaluator -- materializes the inline array forms (mask, sort, linear algebra, range, uninit, small literals); default None = "not an inline form", safe because renderLetExpr / renderUnitStmts then render the ordinary auto __v = ... binding |
@@ -183,15 +183,17 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenLoopNest.fs | `computeArrayDims` | 8 | 3 | spine -- follows the first element of each bracket level; default [] = "no further bracket level", safe because the rectangular literal path fills the missing inner extents from the type or refuses loudly |
 | src/CodeGenLoopNest.fs | `deepUnrollBody` | 9 | 3 | spine -- verbatim mirror of genFuncBodyWith's deepUnroll over the IRLet chain; default ([], expr) = "end of the chain", safe because the escape analysis must see exactly the statement list codegen emits, and it does |
 | src/CodeGenLoopNest.fs | `allSubExprs` | 3 | 2 | generic descent |
+| src/CodeGenLoopNest.fs | `freshCallChoice/arm` | 5 | 3 | whitelist -- the arms of a returned `if`; default false = "an arm that may name existing storage", safe because the caller then frees nothing |
 | src/CodeGenLoopNest.fs | `ownedReturnMembers/safe` | 10 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `letValuesIn` | 4 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `occursOutsideBlessedPositions` | 40 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/walk` | 21 | 2 | generic descent |
-| src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/ownsDensePool` | 6 | 3 | whitelist -- admits values that own a fresh dense pool (computed map, literal, FreshPool call, through a let prefix); default false = "not an owner", safe because the owned-move plan then declines and keeps the pointer move (leak, gap G92) |
+| src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/ownsDensePool` | 8 | 3 | whitelist -- admits values that own a fresh dense pool (computed map, literal, FreshPool call, through a let prefix); default false = "not an owner", safe because the owned-move plan then declines and keeps the pointer move (leak, gap G92) |
 | src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/chain` | 4 | 3 | spine -- follows rid's own let chain looking for the unconditional move tid = rid; default isMove e = "the tail is or is not the move", safe because false makes movedDirectly decline the owned move |
-| src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/go#1` | 19 | 2 | generic descent |
+| src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/go#1` | 26 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/insideFresh` | 10 | 2 | generic descent |
-| src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/go#2` | 61 | 2 | generic descent |
+| src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/go#2` | 70 | 2 | generic descent |
+| src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/value` | 5 | 3 | spine -- the let chain in front of the value; the default is its tail, proved a materialized fresh array by the guard above |
 | src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/goTail` | 7 | 3 | spine -- follows a home's let-chain tail to spare the target's own final value; default go e = the full aliasing walk (ExprShape descent), so nothing is skipped |
 | src/CodeGenLoopNest.fs | `computeScopeEscapes/fusionLeafKernels` | 5 | 3 | spine -- the map kernels of a joined fold's IRFusion tree, admitted as pool-free slots; default [] = "no slot", safe because an unnamed occurrence stays in the scope's escape seeds (no free: a leak, never a dangle) |
 | src/CodeGenLoopNest.fs | `computeScopeEscapes/slotsOf` | 34 | 3 | whitelist -- the pool-free slots of a scalar return (generic ExprShape descent over scalar nodes; folds, joined folds, IIFE lambdas); default [] for a non-scalar node = "no slot", safe because unnamed occurrences stay seeded (no free) |
@@ -216,7 +218,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/EmitLlvm.fs | `setSpine/unroll` | 4 | 3 | spine -- follows a let chain to its tail, collecting the let values; default (lets, fin) = "the chain's final value", safe because setSpine then takes the tuple-tail form only for IRTuple and the whole-value walk otherwise |
 | src/EmitLlvm.fs | `setSpine/registerValue` | 7 | 3 | spine -- follows nested let chains among a block's let values; default register = "a statement value", safe because every non-chain value is registered whole, as before |
 | src/EmitLlvm.fs | `callArgsNeedOrder/isWrapper` | 8 | finding | K10b-F7 |
-| src/EmitLlvm.fs | `emitRaw` | 522 | 3 | evaluator -- emits the scalar value of each listed IR node; final default refuses "the IR node <case> in value position -- no arm in the llvm lane" (the program falls back to the C++ lane); inner defaults are per-arm refusals or the non-member-table path |
+| src/EmitLlvm.fs | `emitRaw` | 526 | 3 | evaluator -- emits the scalar value of each listed IR node; final default refuses "the IR node <case> in value position -- no arm in the llvm lane" (the program falls back to the C++ lane); inner defaults are per-arm refusals or the non-member-table path |
 | src/EmitLlvm.fs | `emitForRange/lastStmt` | 5 | 3 | spine -- follows a cell loop body's let chain to its last unit-valued statement; default None = "not the planned store", safe because emitForRange then declines the cell-epilogue chain (records the decline) |
 | src/EmitLlvm.fs | `emitProdSum` | 76 | 3 | whitelist -- marks the deferred module inputs of an inline-map operand (or the lift's let of one); default () = "not an inline map, nothing to mark", safe because every operand is then consumed by consumeArrOperandAllTotal as before |
 | src/EmitLlvm.fs | `emitBinOp` | 163 | 2 | exhaustive (no default arm) |
@@ -238,7 +240,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/EmitLlvm.fs | `consumeArrOperandAllTotal` | 6 | 2 | exhaustive (no default arm) |
 | src/EmitLlvm.fs | `consumeArrOperandAnyOrderTotal` | 31 | 2 | exhaustive (no default arm) |
 | src/EmitLlvm.fs | `mustReadSlots` | 28 | 3 | whitelist -- collects the module maps a body reads in every execution; default Set.empty = "conditional or unknown, nothing is must-execute there", safe because a read it misses keeps the flagged lazy read (the fill is only ever hoisted for a read in this set) |
-| src/EmitLlvm.fs | `materializeExpr` | 177 | 3 | evaluator -- forces a value to a pool, with the hoist / slot-upgrade rules for a module name; defaults (non-IRVar) = "no slot to upgrade, no prior producer", the general materialize (emitArr) path that is correct for every other node |
+| src/EmitLlvm.fs | `materializeExpr` | 181 | 3 | evaluator -- forces a value to a pool, with the hoist / slot-upgrade rules for a module name; defaults (non-IRVar) = "no slot to upgrade, no prior producer", the general materialize (emitArr) path that is correct for every other node |
 | src/EmitLlvm.fs | `forceCopyInputs` | 64 | finding | K10b-F10 |
 | src/EmitLlvm.fs | `forceCopyInputs/root` | 8 | 3 | spine -- follows a top-level alias chain sharing the same producer slot; default x = "chain root", safe because forceCopyInputs then marks that root's children (the map's inputs), the conservative force |
 | src/EmitLlvm.fs | `forceCopyInputs/membersOf` | 5 | finding | K10b-F10 |
@@ -451,6 +453,8 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/Lowering.fs | `detachReturnedStorage/detachMembers` | 15 | 3 | spine -- memberHandsOut's own walk; default = "as written", safe because only a value memberHandsOut admits reaches it |
 | src/Lowering.fs | `detachReturnedStorage/undoneArm` | 8 | 3 | spine -- an arm's let chain to its assignment; default None = "not one assignment", safe because the arms then stay as they are |
 | src/Lowering.fs | `detachReturnedStorage/detachedArm` | 4 | 3 | spine -- the same chain; default false = "no copy was made here" |
+| src/Lowering.fs | `ownReboundLocals/existing` | 6 | 3 | whitelist -- the arrays an assigned value names; default false = "an array made for the assignment", safe because the assignment then keeps the form it had |
+| src/Lowering.fs | `ownReboundLocals/walk` | 5 | 2 | generic descent |
 | src/Lowering.fs | `splitDeferredBodyReadsModule/admissible` | 11 | 2 | generic descent |
 | src/Lowering.fs | `splitDeferredBodyReadsModule/readOffSpine` | 10 | 2 | generic descent |
 | src/Lowering.fs | `splitDeferredBodyReadsModule/walk#1` | 16 | 2 | generic descent |
@@ -478,7 +482,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/OptimizeAnalysis.fs | `writeAnalyzer/kernelRef` | 15 | 3 | whitelist -- a name resolving to a callable or callback; default false = "not judged as a callable", safe because visit then counts a function-typed name as a write and chases a data name's outer deferred value |
 | src/OptimizeAnalysis.fs | `callbackTable/scan` | 30 | 2 | generic descent |
 | src/OptimizeAnalysis.fs | `callbackTable/eval` | 42 | 3 | evaluator -- abstract function values for callbackTable; default = resolve, else fvTop for any value that may hold a function, safe because fvTop makes the callback unknown and Callbacks then answers None (UnknownIsWrite) |
-| src/OptimizeAnalysis.fs | `retentionAnalyzer/visit` | 59 | 2 | exhaustive (no default arm) |
+| src/OptimizeAnalysis.fs | `retentionAnalyzer/visit` | 60 | 2 | exhaustive (no default arm) |
 | src/OptimizeAnalysis.fs | `retentionAnalyzer/callAt` | 10 | 3 | whitelist -- retaining callee / callback candidates / combinator heads; default = found when an unresolved head gets a storage-bearing argument (the documented fail-closed rule), and visit walks the head itself afterwards |
 | src/OptimizeAnalysis.fs | `retentionAnalyzer/kernelRef` | 13 | 3 | whitelist -- callable reference in a kernel slot; default false = "not a callable", safe because walk then sets found for a function-typed name and chases a data name's outer deferred value; an unresolved callback candidate sets found |
 | src/OptimizeAnalysis.fs | `scheduleFactsWith/chaseAlias` | 7 | 3 | spine -- follows let f = g aliases to a callee; default e = "end of chain", safe because resolve then answers None and scheduleFactsWith's UnknownIsWrite = true counts the call as a write |
@@ -569,9 +573,9 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/OptimizeSliceWrites.fs | `fuseSliceWritesModule/go` | 103 | 3 | evaluator -- expands a row slice to one cell expression (maps, lets, pointwise calls); default fail "the slice is not pointwise" = refusal, safe because the slice-write fusion then declines and keeps the row copy |
 | src/OptimizeSliceWrites.fs | `fuseSliceWritesModule/isDeferredForm` | 7 | finding | K10b-F5 |
 | src/OptimizeSliceWrites.fs | `fuseSliceWritesModule/moduleReadable` | 5 | 2 | exhaustive (no default arm) |
-| src/OptimizeSliceWrites.fs | `fuseSliceWritesModule/rw` | 148 | 2 | generic descent |
+| src/OptimizeSliceWrites.fs | `fuseSliceWritesModule/rw` | 170 | 2 | generic descent |
 | src/OptimizeSliceWrites.fs | `fuseSliceWritesModule/outsideOk` | 21 | 2 | exhaustive (no default arm) |
-| src/OptimizeSliceWrites.fs | `fuseSliceWritesModule/walk` | 11 | 2 | generic descent |
+| src/OptimizeSliceWrites.fs | `fuseSliceWritesModule/walk` | 15 | 2 | generic descent |
 | src/OptimizeSliceWrites.fs | `fuseSliceWritesModule/rwInner` | 8 | 2 | generic descent |
 | src/OptimizeSliceWrites.fs | `storeLiteralRowsModule/literalTail` | 5 | 3 | spine -- a step value's lets down to its literal; default None = "no literal at the end", safe because the copy loop then stays |
 | src/OptimizeSliceWrites.fs | `fuseRowFoldsModule/walk` | 10 | 2 | generic descent |

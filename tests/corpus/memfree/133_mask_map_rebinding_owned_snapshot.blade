@@ -1,0 +1,18 @@
+// TEST: Mask and eager map preserve traversal values while freeing replacements
+type Trips = Idx<40>
+type I = Idx<3>
+type A = Array<Int32 like I>
+function masked() -> Int32 = {
+    let mut a: A = [3, 1, 2]
+    let m = mask(a, lambda(v) -> { a = [9, 9, 9]; v > 1 })
+    Int32(m(0)) * 100 + Int32(m(1)) * 10 + Int32(m(2)) + reduce(a, (+))
+}
+function mapped() -> Int32 = {
+    let mut a: A = [3, 1, 2]
+    let m = method_for(a) <@> lambda(v) -> { a = [9, 9, 9]; v + 1 } |> compute
+    m(0) * 100 + m(1) * 10 + m(2) + reduce(a, (+))
+}
+let masks = reduce(method_for(range<Trips>) <@> lambda(k) -> masked(), (+))
+let maps = reduce(method_for(range<Trips>) <@> lambda(k) -> mapped(), (+))
+// EXPECT: masks = 5120
+// EXPECT: maps = 18000

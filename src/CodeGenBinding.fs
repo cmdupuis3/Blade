@@ -651,6 +651,22 @@ let planRecPrintReplays (modul: IRModule) : unit =
             // reduction is different: replay may get another team size and
             // hence another association. Keep those, and opaque calls, out.
             let hasOmp = reach |> List.exists _.IsOmpParallel
+            // An explicitly unselected trajectory is evaluated only once: its
+            // snapshots are kept, but genPrintStatements never invokes its sweep.
+            let singleSweepFold =
+                match printSelection () with
+                | Some names when not (names.Contains xb.Name) ->
+                    let bodies = sweep :: (reach |> List.map _.Body)
+                    let fold = bodies |> List.exists (existsIRExpr (function
+                        | IRReduce _ | IRReduceCompute _ | IRProdSum _
+                        | IRGram _ | IRGramApply _ | IRMatmul _ -> true
+                        | _ -> false))
+                    let opaque = bodies |> List.exists (existsIRExpr (function
+                        | IRApp (IRVar (id, _), _, _) -> not (funcs.ContainsKey id)
+                        | IRApp _ -> true
+                        | _ -> false))
+                    hasOmp && fold && not opaque
+                | _ -> false
             let replayTeamHazard =
                 hasOmp && (sweep :: (reach |> List.map _.Body)
                     |> List.exists (existsIRExpr (function
@@ -659,8 +675,12 @@ let planRecPrintReplays (modul: IRModule) : unit =
                         | IRApp (IRVar (id, _), _, _) -> not (funcs.ContainsKey id)
                         | IRApp _ -> true
                         | _ -> false)))
-            // A step long enough for a thread team keeps the stored trajectory: one persistent team runs all its
-            // steps, which a ring's per-step team does not match (measured on rows of 4,000,037 cells: twice as slow).
+            // A long step keeps its persistent team only if slice-write fusion
+            // proved the replay ring's fixed-column ownership too.
+            let persistentReplay =
+                existsIRExpr (function
+                    | IRForRange (v, _, _, _) -> (Blade.Optimize.RecStepTable.tryStep v).IsSome
+                    | _ -> false) rb.Value
             let longStep =
                 hasOmp && ompThreadEmissionEnabled ()
                 && (let cells = extents.Tail |> List.fold (*) 1L
@@ -685,8 +705,8 @@ let planRecPrintReplays (modul: IRModule) : unit =
                 decline "the sweep reads a module binding the program assigns (the print-time replay could see a later value)"
             elif display then decline "the sweep reaches display.emit (an effect a replay would repeat)"
             elif parallelFn.IsSome then decline $"the sweep runs `{parallelFn.Value.Name}`, which requests a device / ranks or an unclassified parallel strategy"
-            elif replayTeamHazard then decline "an OpenMP sweep reaches a fold or unresolved call (replay may change the team and the association)"
-            elif longStep then decline "one step is long enough for a thread team (BLADE_OMP_MIN_LENGTH): the stored trajectory keeps one team for every step"
+            elif replayTeamHazard && not singleSweepFold then decline "an OpenMP sweep reaches a fold or unresolved call (replay may change the team and the association)"
+            elif longStep && not persistentReplay && not singleSweepFold then decline "one step is long enough for a thread team (BLADE_OMP_MIN_LENGTH): the stored trajectory keeps one team for every step"
             elif mayWrite sweep then decline "the sweep may write storage outside its own ring (the shared write analysis)"
             elif laterWriter.IsSome then decline $"a later binding (`{laterWriter.Value.Name}`) may write storage (the print-time replay must read the inputs the first run read)"
             else
@@ -702,9 +722,10 @@ let planRecPrintReplays (modul: IRModule) : unit =
                     if snaps.IsEmpty then ""
                     else " (filling the snapshots of rows " + (snaps |> List.map (fst >> string) |> String.concat ", ") + ")"
                 recordCodegenDecision "rec-print-replay" subject Blade.Effects.Applied
-                    [ $"`{xb.Name}` ({n} rows of {rowCells} cells) is never stored: its ring sweep runs at its slot{snapText} and again at its print, printing each row"
-                      "one compiled sweep body run twice (blade_rt::replay_sweep, never inlined or cloned): the printed rows are the bits the first run computed; a failing step fails in the first run, before any print"
-                      "inputs: stored, never-assigned, non-deferred, non-provider module values; the sweep and every later binding write nothing (scheduleMayWriteIn); no device, ranks or display effect is reachable; an OpenMP sweep contains maps only, with no fold or unresolved call, and its step is under the length that pays for a team"
+                    [ $"`{xb.Name}` ({n} rows of {rowCells} cells) is never stored: its ring sweep runs at its slot{snapText}" + (if singleSweepFold then "" else " and again at its print, printing each row")
+                      (if singleSweepFold then "one compiled sweep body run once: --print leaves the trajectory out, so nothing is replayed and its licensed folds keep their ordinary association"
+                       else "one compiled sweep body run twice (blade_rt::replay_sweep, never inlined or cloned): the printed rows are the bits the first run computed; a failing step fails in the first run, before any print")
+                      "inputs: stored, never-assigned, non-deferred, non-provider module values; the sweep and every later binding write nothing (scheduleMayWriteIn); no device, ranks or display effect is reachable; a replayed OpenMP sweep contains maps only, with no fold or unresolved call, and its step is short or has a proved persistent-team ring"
                       "the print-time sweep runs after the `completed in` timing line" ]
 
 /// G283: an operand's extent on axis `d` as a TRUSTED literal -- a literal
@@ -11541,7 +11562,9 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                         Id = id; Name = tempName; Type = inferExprType value
                         Value = value; IsConst = true; IsMutable = false
                     }
-                    let (code, ctx') = genBinding { accCtx with Indent = ctx.Indent + 1 } tempBinding builder
+                    let (code, ctx') =
+                        withI64SplitScope (i64SplitInScope () || frontInteriorLoop vid) (fun () ->
+                            genBinding { accCtx with Indent = ctx.Indent + 1 } tempBinding builder)
                     // ROW DESTINATION: the result is the trajectory's own row,
                     // nothing to free
                     rowDest |> Option.iter (fun p ->
@@ -11592,7 +11615,9 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                     recordOmpConstruct "" "omp parallel for schedule(static)" $"independent tiles of one tile front (a team from {count} tiles up)"
                     [ $"{ind}#pragma omp parallel for schedule(static) if (({hiStr}) - ({loStr}) >= {count}LL)" ]
                 | None -> []
-            ([], omp @ [ forLoopFrom ind varName loStr hiStr ], [])
+            let simd =
+                if frontInteriorLoop vid then [ ind + "BLADE_IVDEP" ] else []
+            ([], omp @ simd @ [ forLoopFrom ind varName loStr hiStr ], [])
     let code =
         forceCode
         @ chainHead
@@ -11658,6 +11683,14 @@ and genRecStepTimeLoop (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
         | (id, v) :: t when isRowView v -> splitLags ((id, v) :: acc) t
         | _ -> (List.rev acc, ls)
     let lagLets, afterLags = splitLags [] bodyLets
+    // A replay marker is the only additional consumer admitted here. Its
+    // complete-row read must run once, between barriers, never per worker.
+    let afterLags, replayRow =
+        match List.rev afterLags, (recReplayActiveCell ()).Value with
+        | (_, IRReplayRow (target, (IndexOfNamed (b, _, [ Blade.Optimize.RecRingOfStep vid _ ], _) as row))) :: rest,
+          Some (plan, _) when target = plan.TargetId && b = entry.BufferId && entry.Fold.Value.IsNone ->
+            List.rev rest, Some row
+        | _ -> afterLags, None
     // The cell loop's body: scalar lets (every worker private is a scalar),
     // ending in the one store `BUF[n][k] = local` (Codex objection 7).
     let cellBodyOk (cellBody: IRExpr) =
@@ -11792,9 +11825,33 @@ and genRecStepTimeLoop (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                     let lanes = foldVecLanes VecSq
                     [ i3 + $"{part}[(size_t){nVar} * (size_t){t} + (size_t)__rt] = __rhi > __rlo ? blade_fold::sq<{elem}, {lanes}>({bufName}.data[{rowSlot}] + __rlo, __rhi - __rlo) : ({elem})0;   // this worker's chunk of the row it just wrote" ]
                 else []
-            lagCode @ cellCode @ partial)
+            let replayCode =
+                match replayRow, (recReplayActiveCell ()).Value with
+                | Some row, Some (_, snaps) ->
+                    // This condition uses only the private step ordinal and
+                    // immutable shared inputs: every worker meets the same
+                    // barriers. The first sweep synchronizes at snapshots only;
+                    // the print sweep synchronizes at every completed row.
+                    let needed =
+                        "__rp_emit" :: (snaps |> Map.toList |> List.map (fun (p, _) -> $"{nVar} == {p}LL"))
+                        |> String.concat " || "
+                    [ i3 + $"if ({needed}) {{"
+                      "#if defined(_OPENMP)"
+                      "#pragma omp barrier"
+                      "#pragma omp single"
+                      "#endif"
+                      i3 + "    {"
+                      i3 + $"        __rp_k = (size_t){nVar};" ]
+                    @ genReplayRowStmt { innerCtx with Indent = ctx.Indent + 5 } row
+                    @ [ i3 + "    }"  // implicit single exit barrier protects the consumed slot
+                        i3 + "}" ]
+                | _ -> []
+            lagCode @ cellCode @ partial @ replayCode)
     let region =
-        [ ind + $"{{   // rec-step-parallel v1: one persistent team over the recursion's steps -- fixed contiguous x ownership, no per-step synchronization (a worker reads only its own cells of earlier rows)"
+        let synchronization =
+            if replayRow.IsSome then "barriers only at complete-row snapshot/print consumers"
+            else "no per-step synchronization (a worker reads only its own cells of earlier rows)"
+        [ ind + $"{{   // rec-step-parallel v1: one persistent team over the recursion's steps -- fixed contiguous x ownership, {synchronization}"
           i1 + $"const size_t {rn} = (size_t){entry.Cells}LL;"
           i1 + $"int {t} = blade_omp_get_max_threads();"
           i1 + $"if ((size_t){t} > {rn}) {t} = (int){rn};"

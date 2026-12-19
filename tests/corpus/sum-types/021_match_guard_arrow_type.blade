@@ -1,0 +1,5 @@
+// TEST: guard lambda and arrow-type delimiters are nested
+let y = match 3 with
+| n if (lambda(f: (Int32) -> Bool) -> f(1))(lambda(v) -> v > 0) -> n
+| _ -> 0
+// EXPECT: y = 3

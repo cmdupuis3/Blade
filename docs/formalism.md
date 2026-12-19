@@ -4314,3 +4314,13 @@ bound to a name, where each is the lambda it abbreviates (section 5.2).
 | S-dimension / T-dimension | From iterating inputs / introduced by kernel output |
 | SymcomState | Per-position symmetry/commutativity state (Neither/Symmetric/Commutative/Both) |
 | Virtual array | Type-level iteration source; erases in codegen |
+
+### Guard expression delimiter
+
+A match arm's `if` guard and a recursive-array arm's `while` guard accept
+expressions up to the arm's `->`. Parentheses, brackets and braces enclose
+nested expressions, including lambda bodies and arrow types. A lambda written
+at guard depth must be parenthesised: `if (lambda(v) -> v > 0)(n) -> ...`.
+An unparenthesised trailing lambda is ambiguous and is refused with BL1003.
+Parenthesise an arrow-type ascription as well. Previously accepted guards keep
+their existing precedence and syntax tree.

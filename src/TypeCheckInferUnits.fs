@@ -179,6 +179,37 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
     // is Int32 -- happened above, adaptLiteralOperands, in both
     // directions; this site also serves the array/scalar broadcast arm
     // above, whose synthesized kernel body re-enters inferBinOp.)
+    // A monomorphic lambda's ordinary arithmetic operands must share a
+    // numeric width too. Retain that equality before call literals choose a
+    // default: a fixed Int64 x in x + y fixes y, and two open parameters give
+    // adaptLiteralArgs one root on which to learn a non-literal argument.
+    // No relation for ^ (its exponent is independent), shaped parameters,
+    // signature variables, or literal-only partners.
+    let openValueParam (te: TypedExpr) =
+        match env.Shared.Subst.Resolve te.Type |> IR.stripUnits with
+        | IRTInfer v when not (env.Shared.Subst.IsPolymorphicId v)
+                          && (env.Shared.Subst.GetLiteralDefault v).IsNone
+                          && (env.Shared.Subst.GetElemCast v).IsNone
+                          && not (env.Shared.Subst.IsIndexDefault v)
+                          && (env.Shared.Subst.GetArityConstraint v).IsNone
+                          && (env.Shared.Subst.GetRankLowerBound v).IsNone
+                          && (env.Shared.LetLambdaParamVars |> Seq.exists (fun p ->
+                              (env.Shared.Subst.Resolve (IRTInfer p) |> IR.stripUnits) = IRTInfer v)) -> Some v
+        | _ -> None
+    let fixedNumber (te: TypedExpr) =
+        // (a partner with a UNIT says nothing here: fixing the parameter would fix
+        // it dimensionless, and `log(x / scale)` then read as a log of 1 / meters)
+        if (literalOnlyElem env.Shared.Subst te).IsSome || (IR.getUnits (env.Shared.Subst.Resolve te.Type)).IsSome then None
+        else
+            match env.Shared.Subst.Resolve te.Type with
+            | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) as t -> Some t
+            | _ -> None
+    if mode = Elementwise && (match op with OpAdd | OpSub | OpMul | OpDiv | OpMod -> true | _ -> false) then
+        match openValueParam tL, openValueParam tR with
+        | Some l, Some r when l <> r -> unify env.Shared.Subst (IRTInfer l) (IRTInfer r) |> ignore
+        | Some l, _ -> fixedNumber tR |> Option.iter (fun t -> unify env.Shared.Subst (IRTInfer l) t |> ignore)
+        | _, Some r -> fixedNumber tL |> Option.iter (fun t -> unify env.Shared.Subst (IRTInfer r) t |> ignore)
+        | _ -> ()
     // TWO GENERIC VARIABLES MIXED BY ARITHMETIC are ONE variable
     // (formalism 2.4: there is no promotion type in signatures, so
     // the signature names one variable and the caller converts).

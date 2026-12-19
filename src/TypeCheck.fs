@@ -513,6 +513,52 @@ let private instantiateLetLambdaKernels (imports: ImportDecl list) (decls: Locat
             | _ -> []))
         |> Set.ofList
     let arr = List.toArray decls
+    // A splice must not detach an application from the one lambda value
+    // retained by an alias, argument, tuple member or capture (formalism 4.3).
+    // Erase only the kernel occurrences this pass can actually replace, then
+    // use the shared binder-aware free-name walk on what remains. A direct call
+    // keeps no value (G205: the calls left after the splice make the binding a
+    // generic declaration, generalizeArrowLetLambdas).
+    let retainsValue start name arity dependencies =
+        let erase (k: Expr) =
+            match k.Kind with
+            | ExprKind.ExprVar n when n = name -> inheritSpan k (ExprLit (LitBool true))
+            | _ -> k
+        let rec strip (e: Expr) : Expr = mapPre owned e
+        and owned (e: Expr) : Expr option =
+            let re k = Some (inheritSpan e k)
+            match e.Kind with
+            | ExprKind.ExprBinOp (m, OpApply, l, r) -> re (ExprBinOp (m, OpApply, strip l, strip (erase r)))
+            | ExprKind.ExprObjectFor k -> re (ExprObjectFor (strip (erase k)))
+            | ExprKind.ExprReduce (a, k, init, ax) -> re (ExprReduce (strip a, strip (erase k), Option.map strip init, ax))
+            | ExprKind.ExprReynolds (k, anti) -> re (ExprReynolds (strip (erase k), anti))
+            | ExprKind.ExprSort (a, k) -> re (ExprSort (strip a, strip (erase k)))
+            | ExprKind.ExprMask (a, k) -> re (ExprMask (strip a, strip (erase k)))
+            | _ -> None
+        let mutable reachable = true
+        let mutable retained = false
+        for i in start + 1 .. arr.Length - 1 do
+            let d = arr[i].Value
+            let intro = introduces d |> Set.ofList
+            if typeLevel d || not (Set.isEmpty (Set.intersect dependencies intro)) then reachable <- false
+            let binders = bindersOf d
+            let canSplice = reachable && not (dependencies |> Set.exists binders.Contains)
+            // (a parameter of the same name is another value)
+            let bound =
+                match d with
+                | DeclFunction f -> f.Params |> List.map _.Name |> Set.ofList
+                | _ -> Set.empty
+            let rec dropCalls (x: Expr) : Expr option =
+                match x.Kind with
+                | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, args)
+                        // (a partial application keeps the lambda in a closure)
+                        when n = name && args.Length >= arity && not (args |> List.exists _.Kind.IsExprWildcard) ->
+                    Some (inheritSpan x (ExprKind.ExprTuple (args |> List.map (mapPre dropCalls))))
+                | _ -> None
+            for scope in scopesOf d do
+                let remaining = mapPre dropCalls (if canSplice then strip scope else scope)
+                if (collectFreeVars bound remaining).Contains name then retained <- true
+        retained
     // CANDIDATES are processed in declaration order over the REWRITTEN
     // declarations, so a candidate spliced into a later candidate's body is
     // already expanded when that one is spliced (any nesting depth).
@@ -574,7 +620,8 @@ let private instantiateLetLambdaKernels (imports: ImportDecl list) (decls: Locat
                  if not (importsAll || free.Contains name || assigned.Contains name
                          || (free |> Set.exists assigned.Contains)
                          || (free |> Set.exists withDefaults.Contains)
-                         || (free |> Set.exists imported.Contains)) then
+                         || (free |> Set.exists imported.Contains)
+                         || retainsValue j name parms.Length (Set.add name free)) then
                      live.Add((j, name, Set.add name free, b.Value, b.Pattern))
              | _ -> ())
         | _ -> ()

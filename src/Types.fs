@@ -484,6 +484,11 @@ let haloWinTagPrefix = "__halowin|"
 /// post-zonk subscript sweep recognize the cast by this name (formalism 3.10).
 let indexCastBindingPrefix = "__idxcast"
 
+/// The names the INTERIOR of a product recurrence's front mints (TypeCheckDomainInduction, rule `rec-front-interior`): its
+/// cell loop's variable and its coordinates, which the front's interval proof places inside the domain. No user can spell
+/// the `$`, so an index cast of such a name needs no run-time check.
+let frontInteriorPrefix = "__front_interior$"
+
 /// Parse a halo window Tag into (isCompound, inner alias name, offset list).
 /// Total: any string not shaped like a halo tag yields None.
 [<return: Struct>]

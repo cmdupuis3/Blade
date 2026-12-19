@@ -308,6 +308,22 @@ constrained key.
 4. A step that yields a literal slice allocated it in every cell (the spigot took 38.6 s); the
    capture reads the ring slot instead, and the literal is stored directly (rule `literal-row`).
 
+### 8.3 The interior of a front (2026-12-19)
+
+The cells of a front whose every history read lies in the domain form an interval, so the inner loop
+is split into a guarded edge, an interior without a single test, and a guarded edge (ledger G529).
+Same machine and method as 8.2; the programs are `bench/recurrences/*_product.blade`.
+
+| | C, written order | C, fronts | Product key before | Product key now |
+|---|---:|---:|---:|---:|
+| edit distance, 20,000 x 20,100 | 0.510 | 0.080 | 0.852 | 0.080 |
+| edit distance, 1,000 x 200,000 | 0.258 | 0.035 | 0.294 | 0.041 |
+| binomial tree, 30,000 steps | 0.239 | 0.125 | 1.060 | 0.190 |
+| Gauss-Seidel, 50 sweeps of 3,000 x 3,000, one cell read | 1.820 | 0.185 | 0.889 | 0.366 |
+
+A recurrence that keeps a column or a slice (the spigot), reads at a computed key, or runs in tiles
+still walks with its guards.
+
 ## References
 
 - R. M. Karp, R. E. Miller, S. Winograd, "The organization of computations for uniform

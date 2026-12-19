@@ -1,0 +1,25 @@
+// TEST: A Whole Assignment Of An Existing Array Keeps The Target's Own Storage
+// `x = b` left x sharing b's pool when no later write could tell, so the pool x
+// dropped was never freed, nor any made for x afterwards (1.6 GB over 20,000
+// calls). x takes a copy in straight-line code and beside a fresh assignment.
+type I = Idx<3>
+type Trips = Idx<40>
+type Step = Idx<4>
+type A = Array<Float64 like I>
+let a: A = [1.0, 2.0, 3.0]
+let b: A = [10.0, 20.0, 30.0]
+function fresh(u: A) -> A = method_for(u) <@> lambda(v) -> v + 1.0 |> compute
+function straight(k: Int64) -> Float64 = { let mut x: A = a; let p = x(2); x = b; p + x(1) + Float64(k) }
+function chosen(k: Int64) -> Float64 = { let mut x: A = a; let p = x(0); x = if k % 2 == 0 then a else b; p + x(1) }
+function restored(s: A) -> Float64 = {
+    let mut w: A = s
+    let rec xs: Array<Float64 like Step> =
+        match xs with
+        | zero -> zero
+        | zero :: q -> zero :: 0.0
+        | prefix :: n -> prefix :: { w = fresh(w); let cell = w(0); w = s; cell }
+    reduce(xs, (+)) + w(2)
+}
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> straight(k) + chosen(k) + restored(a), (+))
+// straight 23 + k, chosen 3 or 21, restored 3 * 2 + 3 = 9
+// EXPECT: total = 2540.0

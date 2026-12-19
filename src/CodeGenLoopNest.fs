@@ -5299,6 +5299,32 @@ let returnedInteriorView (scopeLets: (IRId * IRExpr) list) (retExpr: IRExpr) : I
         | _ -> None
     | _ -> None
 
+/// An `if` whose every arm is a call returning storage of its own (`if c then f(a) else g(b)`, gap G527): one arm runs, so
+/// the value is that callee's fresh pool, whichever it is. `fresh` judges a callee: the facts under construction, or the
+/// installed ones.
+let freshCallChoice (fresh: IRExpr -> bool) (e: IRExpr) : bool =
+    // WALKER: whitelist -- the arms of a returned `if`; default false = "an arm that may name existing storage", safe because the caller then frees nothing
+    let rec arm (a: IRExpr) =
+        match a with
+        | IRApp (f, _, _) -> fresh f
+        | IRIf (_, x, y) -> arm x && arm y
+        | _ -> false
+    match e with
+    | IRIf _ -> arm e
+    | _ -> false
+
+/// freshCallChoice over the installed facts.
+let returnsFreshChoice (e: IRExpr) : bool =
+    freshCallChoice (fun f -> freshReturnOf f = FreshPool) e
+
+/// A sparse conditional over stored wrappers is copied before scope teardown.
+/// The copy owns its cells and one key-table share, including a borrowed arm.
+let copiedSparseChoice (e: IRExpr) : bool =
+    match e, inferExprType e with
+    | IRIf (_, IRVar _, IRVar _), ArrayElem at ->
+        isFreeableSparseArrayType at && not (exprMayWrite e) && not (exprMayRetain e)
+    | _ -> false
+
 /// Classify array returns, and literal carriers with one proved fresh member.
 /// Missing facts mean NotFresh. The monotone fixpoint also follows array calls;
 /// a member fact is distinct from FreshPool and never licenses a whole-value free.
@@ -5318,7 +5344,11 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
         modul.Functions
         |> List.map (fun f -> (f, deepUnrollBody f.Body))
     let classify (facts: Map<IRId, FreshReturn>) (lets: (IRId * IRExpr) list) (retExpr: IRExpr) : FreshReturn =
-        if isLifted retExpr then FreshPool
+        let freshCallee (f: IRExpr) =
+            match resolveCallable f with
+            | Some c -> Map.tryFind c.Id facts = Some FreshPool
+            | None -> false
+        if isLifted retExpr || copiedSparseChoice retExpr || freshCallChoice freshCallee retExpr then FreshPool
         else
             match retExpr with
             | IRVar (rid, _) ->
@@ -5440,7 +5470,11 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
             let reused =
                 Blade.OptimizePlans.PoolReuseTable.donors ()
                 |> Map.exists (fun reuser donor -> reuser = rid || donor = rid)
-            if dense && ownedMoveStaticShape value && not reused
+            let keyed =
+                match ty with
+                | ArrayElem at -> isFreeableSparseArrayType at
+                | _ -> false
+            if (keyed || (dense && ownedMoveStaticShape value)) && not reused
                && classify facts lets value = FreshPool
                && not (exprMayWrite retExpr) && not (exprMayRetain c.Body) then
                 FreshMember (memberPath, ty)
@@ -5926,9 +5960,10 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> * Set<IRId> =
     let denseOwnedType (t: IRType) =
         match t with
         | ArrayElem at ->
-            isFreeableDenseArrayType at && not at.IsVirtual
-            && classifyOutputStorage t = AllocDense
-            && not (hasRealSymmetry (buildSymmVec t))
+            isFreeableSparseArrayType at
+            || (isFreeableDenseArrayType at && not at.IsVirtual
+                && classifyOutputStorage t = AllocDense
+                && not (hasRealSymmetry (buildSymmVec t)))
         | _ -> false
     // A value that OWNS a dense allocate<> pool (the forms the emitter
     // registers as `deallocate<..., nullptr>` storage).
@@ -5939,7 +5974,9 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> * Set<IRId> =
     let rec ownsDensePool (v: IRExpr) =
         match v with
         | IRLet (_, _, body) -> ownsDensePool body
-        | IRCompute (IRApplyCombinator _) | IRCompute (IRComposeApply _) | IRArrayLit _ -> true
+        | IRCompute (IRApplyCombinator _ as map)
+        | IRCompute (IRComposeApply _ as map) -> isFreshPoolForm map
+        | IRArrayLit _ -> true
         | IRApp (f, _, _) | IRCompute (IRApp (f, _, _)) -> freshReturnOf f = FreshPool
         | _ -> false
     let reuse = Blade.OptimizePlans.PoolReuseTable.donors () |> Map.toList
@@ -5989,6 +6026,13 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> * Set<IRId> =
                     | _ -> go a
                 match e with
                 | IRVar (id, _) -> ids.Contains id
+                // Only synchronous slots: their scalar kernel cannot escape.
+                // A traversed target reaches these through IRLift's owned
+                // snapshot. The alias-use check below rejects borrowed ones.
+                | IRSort (a, IRVar (kid, _))
+                | IRMask (a, IRVar (kid, _)) when ids.Contains kid -> go a
+                | IRCompute (IRApplyCombinator info) ->
+                    mapOperand (IRApplyCombinator info)
                 | IRReduce (a, k, seed) when (inferExprType e).IsIRTScalar ->
                     mapOperand a || go k || Option.exists go seed
                 | IRReduceCompute (a, k, seed) when (inferExprType e).IsIRTScalar ->
@@ -6000,6 +6044,12 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> * Set<IRId> =
         let allocation (v: IRExpr) =
             match v with
             | IRArrayLit _ -> true
+            | IRApp (f, _, _) ->
+                let keyed =
+                    match inferExprType v with
+                    | ArrayElem at -> isFreeableSparseArrayType at
+                    | _ -> false
+                keyed && freshReturnOf f = FreshPool
             | IRVar (src, _) when modul.MutableArrayLets.Contains tid ->
                 match Map.tryFind src bindingById with
                 | Some b -> (Blade.OptimizeStorage.storedArrayProof modul b |> Result.isOk)
@@ -6015,6 +6065,7 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> * Set<IRId> =
             do! Blade.OptimizeGates.require (allocation value) "a captured target needs a literal or a proved stored copy"
             let plainPool =
                 match inferExprType value with
+                | ArrayElem at when isFreeableSparseArrayType at -> true
                 | ArrayElem at ->
                     arrayRank at = 1 && Blade.Optimize.holdsNoStorage at.ElemType
                     && ownedMoveStaticShape (IRVar (tid, inferExprType value))
@@ -6032,7 +6083,7 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> * Set<IRId> =
             do! Blade.OptimizeGates.require (modul.Functions |> List.forall (fun f ->
                             f.Captures |> List.forall (fun c -> not (ids.Contains c.Id))))
                         "a capturing kernel is forwarded through another closure"
-            do! Blade.OptimizeGates.require (not hasValueUse) "a capturing kernel is used outside a directly consumed scalar map"
+            do! Blade.OptimizeGates.require (not hasValueUse) "a capturing kernel is used outside a synchronous scalar map, sort or mask"
             return value
         }
     let callWriteFree (f: IRExpr) =
@@ -6042,7 +6093,7 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> * Set<IRId> =
     // The allowlist over `tid`'s occurrences in its home: Some why at the
     // first occurrence that could alias its pool.
     let retainsStmt = retentionChecker ()
-    let aliasingUse (tid: IRId) (admittedR: Set<IRId>) (h: int) : string option =
+    let aliasingUse (tid: IRId) (proposed: Set<IRId>) (admittedR: Set<IRId>) (h: int) : string option =
         let mutable why : string option = None
         let flag (s: string) = if why.IsNone then why <- Some s
         let mentions (e: IRExpr) = Set.contains tid (collectVarRefsIR e)
@@ -6071,7 +6122,10 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> * Set<IRId> =
             | ArrayElem at -> not (Blade.Optimize.holdsNoStorage at.ElemType)
             | t -> not (Blade.Optimize.holdsNoStorage t)
         let insideFreshTop (e: IRExpr) =
-            if mentions e && retainsStmt Set.empty Set.empty e then
+            let retains =
+                if proposed.IsEmpty then retainsStmt
+                else retentionCheckerMoving (proposed |> Seq.map (fun r -> (r, tid)) |> Map.ofSeq)
+            if mentions e && retains Set.empty Set.empty e then
                 flag "it is read inside a computed map whose kernel may retain it (gap G221)"
             elif mentions e && contentsHoldStorage e then
                 flag "it is named by a fresh value whose cells can hold storage (gap G221: contents provenance)"
@@ -6106,6 +6160,15 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> * Set<IRId> =
                 List.iter blessed args
             // (3)
             | IRLet (_, v, body) when isMaterializedFreshArray v -> insideFreshTop v; go body
+            // ... behind the snapshots its operands are read through (IRLift.snapshotTraversedNames)
+            | IRLet (_, (IRLet _ as v), body) when isMaterializedFreshArray (snd (Blade.IRLift.peelLetChain v)) ->
+                // WALKER: spine -- the let chain in front of the value; the default is its tail, proved a materialized fresh array by the guard above
+                let rec value (v: IRExpr) =
+                    match v with
+                    | IRLet (id, IRVar (src, ty), b) when src = tid && Set.contains id modul.MutableArrayLets && denseOwnedType ty -> value b
+                    | IRLet (_, x, b) -> go x; value b
+                    | tail -> insideFreshTop tail
+                value v; go body
             // (3b) a call that may hand T back, its result read once, by the copy that
             // follows it: no name of T's pool is left after the copy
             | IRLet (s, (IRApp (f, args, _) as call), IRLet (c, IRVar (s', _), body))
@@ -6195,7 +6258,7 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> * Set<IRId> =
                         Set.contains tid modul.MutableArrayLets
                         || (match Map.tryFind tid bindingById with Some b -> b.IsMutable | None -> false)
                     | _ -> false
-                if not (denseOwnedType tTy) then Error "the target is not a plain dense array"
+                if not (denseOwnedType tTy) then Error "the target is not a plain dense or owning keyed array"
                 elif not (ownsDensePool tv || deepCopied) then Error $"the target's value ({tv.GetType().Name}) does not own a fresh dense pool (only a computed map, an array literal, a FreshPool call or an assignable copy does)"
                 elif constructorSite tid || reuseIds.Contains tid then Error "the target is a constructor or scratch-reuse site"
                 else
@@ -6213,11 +6276,15 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> * Set<IRId> =
                             // (an assignable copy `let c = s` owns its pool as a target's does: the form a whole
                             // assignment of existing storage is lowered to, Lowering.detachReturnedStorage)
                             let copied = match rv with IRVar _ -> Set.contains rid modul.MutableArrayLets | _ -> false
+                            let differentShape =
+                                match inferExprType rv, tTy with
+                                | ArrayElem ra, ArrayElem ta ->
+                                    ra.ElemType <> ta.ElemType || arrayRank ra <> arrayRank ta
+                                    || isSparseArrayType ra <> isSparseArrayType ta
+                                | _ -> true
                             if not (ownsDensePool rv || copied) then Error $"the value `{rn}` does not own a fresh dense pool"
                             elif not (denseOwnedType (inferExprType rv)) then Error $"the value `{rn}` is not a plain dense array"
-                            elif (match inferExprType rv, tTy with
-                                  | ArrayElem ra, ArrayElem ta -> ra.ElemType <> ta.ElemType || arrayRank ra <> arrayRank ta
-                                  | _ -> true) then Error $"the value `{rn}` has another element type or rank"
+                            elif differentShape then Error $"the value `{rn}` has another element type or rank"
                             elif (match refCount.TryGetValue((home, rid)) with | true, n -> n <> 1 | _ -> true)
                                  || (match refHomes.TryGetValue rid with | true, hs -> not (Set.isSubset hs homeSet) | _ -> true) then
                                 Error $"the value `{rn}` is named again besides the assignment"
@@ -6238,7 +6305,8 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> * Set<IRId> =
                 | Some why -> Error why
                 | None ->
                     let rs = checks |> List.choose (fun r -> match r with Ok r -> Some r | Error _ -> None) |> Set.ofList
-                    match aliasingUse tid rs home with
+                    let proposed = sites |> List.choose (fun (_, _, v, _) -> match v with IRVar (r, _) -> Some r | _ -> None) |> Set.ofList
+                    match aliasingUse tid proposed rs home with
                     | Some why -> Error why
                     | None -> Ok (home, rs))
         match perHome |> List.tryPick (fun r -> match r with Error e -> Some e | Ok _ -> None) with
@@ -6650,6 +6718,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
             match retExpr with
             | IRCompute (IRApplyCombinator _ as map) when isFreshPoolForm map -> []
             | IRArrayLit _ -> []
+            | e when copiedSparseChoice e || returnsFreshChoice e -> []
             // `return f(x, y, z)` where f is a FreshPool callee: the returned
             // wrapper is a fresh pool with its own extents, so it can alias
             // none of the argument bindings -- and the fallthrough return arm
@@ -7202,6 +7271,17 @@ let renderOwnedMove (captured: bool) (tName: string) (rName: string) (staticShap
         match find n with
         | Some (_, a) -> densePool a
         | None -> Map.tryFind n (emission ()).Scope.InlinePools |> Option.map (fun args -> (args, None))
+    let sparsePool (n: string) =
+        match find n with
+        | Some (_, ShapedAlloc (_, "deallocate_sparse", arg, _)) -> arg = n
+        | _ -> (emission ()).Scope.InlineSparsePools.Contains n
+    let sparseSpared =
+        match find tName with
+        | Some (Some frame, _) -> frame.SuppressNames.Contains tName
+        | _ -> false
+    if (sparsePool tName || (captured && (find tName).IsNone)) && sparsePool rName && not sparseSpared then
+        $"nested_array_utilities::deallocate_sparse({tName}); {tName} = {rName}"
+    else
     match find tName, poolOf rName with
     | Some (tFrame, ta), Some rPool ->
         // (gap G221: a target a retaining statement or a storage-holding

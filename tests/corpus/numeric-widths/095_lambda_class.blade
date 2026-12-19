@@ -1,0 +1,3 @@
+// TEST: linked literal keeps its numeric class (rejects)
+let y = (lambda(x, y) -> x + y)(Int64(3), 4.0)
+// ERROR: BL3020
