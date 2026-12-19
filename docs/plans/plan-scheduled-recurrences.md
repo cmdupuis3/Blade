@@ -2,7 +2,7 @@
 
 > **Implementation branch, 2026-12-18.** Product indices and induction share
 > the existing index machinery. Section 7 records the outstanding work.
-> The historical measurements in section 8 predate the compiler changes.
+> Section 8.1 predates the compiler changes; section 8.2 measures them.
 
 ## 1. The observation
 
@@ -83,9 +83,9 @@ let natural = reduce(method_for(range<Cells>) <@> lambda(p, k) -> 1, (+))
 
 ## 3. One prefix semantics
 
-Let the canonical enumeration of D be x[0], ..., x[N-1]. Define H[n](y)
+Let the canonical enumeration of D be x[0], ..., x[N-1]. Define `H[n](y)`
 to be the value at y when y belongs to D and its rank in that enumeration
-is less than n. Otherwise H[n](y) is zero. Step n produces the slice at
+is less than n. Otherwise `H[n](y)` is zero. Step n produces the slice at
 x[n] from x[n] and H[n]. The zero arm is the empty prefix. This is
 ordinary induction on n. Existence follows by construction. For uniqueness,
 two solutions agreeing on the first n keys give the step identical
@@ -150,7 +150,9 @@ fronts. A module-level definition of spigot would expose its full value.
    when tau.d is positive for every dependence. Try weights 0, 1 and 2
    with final weight 1, up to six factors. Minimize the bounding-box
    span, breaking ties lexicographically. A nonuniform read, an unproved
-   projection or a mean width below eight keeps the canonical walk.
+   projection or a mean width below eight keeps the canonical walk. So does
+   an array stored whole: there the fronts only stride across the rows
+   (measured 2026-12-19, edit distance 8000 x 8100: 0.45 s against 0.16 s).
    This deliberately conservative search includes (2,1,1) for Gauss-Seidel.
 3. **Reindexing.** Replace the final coordinate by s minus the weighted
    sum of the other coordinates. Substitute into the original inequalities
@@ -213,9 +215,10 @@ The following engineering and validation work is still open.
   write terminal is described in `plan-rec-array-windowing.md`.
 - Extend the induction development in `proofs/BladeInduction.v` to the
   finite-key reindexing lemma and certify projection and ring liveness.
-- Measure emitted programs against `pi_wave9` and `pi_tiles` at 1, 4,
-  8 and 16 threads. Retain the original 10% target. The hand-written C
-  results below establish potential gains only.
+- Reach the original target, within 10% of the hand-written orders. Section
+  8.2 has the first measurement: the emitted fronts do not vectorize, and
+  each cell tests membership and prefix order that its position already
+  proves. `pi_wave9` and `pi_tiles` at 4, 8 and 16 threads are unmeasured.
 
 ## 8. Measurement record
 
@@ -281,6 +284,29 @@ Found on the way: a leak of one whole grid a sweep in the written-order Gauss-Se
 (a returned recursion whose step is a recursion; ledger G523, fixed); `rec-fold-ring` declines a
 rank-3 trajectory, so the hand-fronted Gauss-Seidel sums its answer inside the recurrence; and a
 `halo` traversal covers the interior only, so it cannot supply the zero edge a front needs.
+
+### 8.2 The compiler's own orders, measured (2026-12-19)
+
+Same machine and method as 8.1 (one thread unless said, whole process, median of 5 interleaved
+runs, every result checked against the others). "Product" is the recurrence over the product or
+constrained key.
+
+| | C, written order | C, fronts | Blade today, best form | Product, ring of fronts |
+|---|---:|---:|---:|---:|
+| edit distance, 20,000 x 20,100 | 0.518 | 0.078 | 0.597 (nested) | 0.880 |
+| Gauss-Seidel, 50 sweeps of 3,000 x 3,000, one cell read | 1.820 | 0.185 | | 0.996 |
+| binomial tree, 30,000 steps | 0.240 | 0.116 | 0.248 (rows) | 1.105 |
+| pi, 10,000 digits | 1.09 (12-17) | | 0.315 (`pi_wave`) | 0.520 |
+
+1. **The order is derived and the storage is small** (1 to 3 MB in every row), but only Gauss-Seidel
+   and the spigot beat the written order, and none reaches the hand-written fronts: 1.7x behind
+   `pi_wave`, 5x to 11x behind the C fronts.
+2. **Fronts over a whole stored array lose** (edit distance 8,000 x 8,100: 0.45 s against 0.15 s in
+   canonical order), so that case now keeps the canonical walk.
+3. **Tiles with `where omp` store the whole array**: 1.5 GB for the edit distance, 1.97 s on one
+   thread and 0.69 s on eight, no better than the nested form on one.
+4. A step that yields a literal slice allocated it in every cell (the spigot took 38.6 s); the
+   capture reads the ring slot instead, and the literal is stored directly (rule `literal-row`).
 
 ## References
 

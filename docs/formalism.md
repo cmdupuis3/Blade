@@ -2738,6 +2738,12 @@ Rules, all checked syntactically:
   annihilates the term — where a hand-guarded
   `if n >= 3 then prefix(n - 3) else ZERO` says the same thing twice.
 
+  The zero belongs to the recursion axis alone (for a product key, to the
+  whole key). Every later subscript of a prefix read is an ordinary one
+  (§3.10): proven, or checked at run time, so `prefix(n - 1, j - 1)` at
+  `j = 0` is BL8006 in every lane. A read that already answers zero
+  evaluates no check. Corpus `recursive-arrays/212` to `215`.
+
   This is a guarantee about the language, not about the current storage: it
   compiles to a bounds test on the recursion ordinal, and it holds
   independently of the storage policy below. The rolling window in

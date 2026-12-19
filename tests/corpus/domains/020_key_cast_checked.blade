@@ -1,0 +1,11 @@
+// TEST: A cast inside a key is checked (aborts)
+// ABORT: BL8006
+// The numeric key (1, 3) is present, but 3 is outside Small: its check must run.
+// Reviewer variant: n = 2 passes the cast but is an absent key; still BL8006.
+type Small = Idx<3>
+static struct Cells {
+    p: Int64<min=0, max=2>, k: Int64<min=0, max=5>
+} where k >= p + 2
+let r = method_for(range<Cells>) <@> lambda(p, k) -> p + k |> compute
+let n: Int64 = 3
+let bad = r((Int64(1), (n : Small)))

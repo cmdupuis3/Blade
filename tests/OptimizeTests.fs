@@ -1036,6 +1036,41 @@ let private recFoldCorpusCases () : bool list =
             else resultLine Fail name $"wanted {want}; saw: {seen}"
             yield ok ]
 
+/// Product induction (rule `rec-front`): the schedule, its storage, and the
+/// `omp` row of a licence the tiles cannot use -- one row per licence, never silence.
+let private recFrontCorpusTable : (string * (string * Result<string, string>) list) list =
+    [ "203_front_ring.blade", [ ("rec-front", Ok "ring of 2 fronts with a point snapshot") ]
+      "204_product_gather.blade", [ ("rec-front", Error "no uniform dependence proof") ]
+      "206_product_tiles.blade", [ ("rec-front", Ok "tile diagonals, 17 by 64, omp licensed") ]
+      "208_product_edge.blade", [ ("rec-front", Ok "ring of 2 fronts with a column snapshot") ]
+      "209_product_volume.blade", [ ("rec-front", Error "stored whole") ]
+      "211_front_licence_unused.blade",
+      [ ("rec-front", Error "stored whole"); ("omp", Error "a history read moves forward on one factor")
+        ("rec-front", Error "stored whole"); ("omp", Error "tile teams are formed over two factors, this key has 3")
+        ("rec-front", Error "short fronts"); ("omp", Error "short fronts") ] ]
+
+let private recFrontCorpusCases () : bool list =
+    let dir = System.IO.Path.Combine("tests", "corpus", "recursive-arrays")
+    [ for (file, want) in recFrontCorpusTable do
+        let name = $"rec_front_corpus: {file}"
+        match decisionsOf (System.IO.File.ReadAllText (System.IO.Path.Combine(dir, file))) with
+        | Error e -> resultLine Fail name e; yield false
+        | Ok ds ->
+            let seen = ds |> List.filter (fun d -> d.Rule = "rec-front" || (d.Rule = "omp" && d.Outcome <> Blade.Effects.Applied))
+            let matches (rule: string, w: Result<string, string>) (d: Blade.Effects.Decision) =
+                d.Rule = rule
+                && (match w, d.Outcome with
+                    | Ok ev, Blade.Effects.Applied -> d.Evidence |> List.exists _.Contains(ev)
+                    | Error why, Blade.Effects.Declined r -> r.Contains why
+                    | _ -> false)
+            // a step that yields a literal slice stores it with no array of its own
+            let literal = file <> "208_product_edge.blade" || ds |> List.exists (fun d -> d.Rule = "literal-row" && d.Outcome = Blade.Effects.Applied)
+            let ok = literal && seen.Length = want.Length && List.forall2 matches want seen
+            let shown = seen |> List.map Blade.Effects.Decisions.render |> String.concat " | "
+            if ok then resultLine Pass name $"{seen.Length} decision(s) as pinned"
+            else resultLine Fail name $"wanted {want}; saw: {shown}"
+            yield ok ]
+
 /// The ring's emission: a 2-row ring indexed `% 2L` and no 1001-row buffer
 /// (gate on); the full buffer and the recorded decline (gate off); the LLVM
 /// lane takes the ringed program; the threaded step's team indexes the ring;
@@ -3085,7 +3120,7 @@ let private sparseWildcardEmission () =
                   ("parent construction/validation retained", cpp.Contains "S_compact = new double[S_idx->cardinality * S_trail]"
                       && cpp.Contains "sparse(values, keys): values length does not match key count" && cpp.Contains "Sparse<double, 2> S { S_compact, S_idx, S_trail }");
                   ("ascending supplied-key ordinals and false skips fold", cpp.Contains "for (size_t total__sparse_r = 0; total__sparse_r < S.idx->cardinality; ++total__sparse_r)"
-                      && cpp.Contains "if (S.idx->rank_to_tuple[total__sparse_r][1] == (size_t)1)"
+                      && cpp.Contains "if (S.idx->unhash(total__sparse_r)[1] == (size_t)1)"
                       && cpp.Contains "(total, S.data[total__sparse_r])");
                   ("one literal seed, original scalar output", cpp.Contains "double total = 7.0;" && cpp.Contains "total = " && cpp.Contains "vals = [");
                   ("no residual free; same main-scope parent lifetime", not (cpp.Contains "deallocate_gather_dense(total__gath)") && off.Contains "deallocate_gather_dense(total__gath)"
@@ -3372,7 +3407,26 @@ let private sparseWildcardInterpreterWrites () =
                 Blade.Interp.ArrayOps.mkDenseArray at.ElemType [] [|5L;2L|]
                     (Blade.Interp.Value.SFloat [|4.0;40.0;9.0;90.0;2.0;20.0;8.0;80.0;3.0;30.0|])
             let withTrail = Blade.Interp.ArrayOps.buildSparse trailType trailValues keys rankOf card
-            let trailing = unsupported "single_trailing_write" withTrail [IR.IRTuple [lit 2L; lit 1L]; lit 1L]
+            // A full key and its one trailing subscript name one cell: product
+            // induction over a constrained domain stores its slices this way.
+            let trailing =
+                let state = Blade.Interp.Core.makeState m Blade.Interp.Value.defaultLimits
+                let local = Blade.Interp.Value.envNew ()
+                Blade.Interp.Value.envBind local parent.Id (Blade.Interp.Value.VSparse withTrail) |> ignore
+                let cell i = asFloat (Blade.Interp.ArrayOps.sparseCompactCell withTrail i)
+                let write trail =
+                    let dst = IR.IRIndex (IR.IRVar (parent.Id, IR.mkArrayLike trailType), [IR.IRTuple [lit 2L; lit 1L]; lit trail], None)
+                    Blade.Interp.Core.evalExpr state local (IR.IRAssign (dst, IR.IRLit (IR.IRLitFloat 55.0))) |> ignore
+                let at21 = Blade.Interp.ArrayOps.sparseLinearize withTrail [|2L;1L|] * 2
+                let count = Blade.Interp.ArrayOps.sparseCompactCount withTrail
+                let before = [0 .. count - 1] |> List.map cell
+                let refusedPast = (try write 2L; false with _ -> true)
+                let kept = [0 .. count - 1] |> List.map cell = before
+                write 1L
+                let after = [0 .. count - 1] |> List.map cell
+                checkAll "sparse_wildcard_I1_single_trailing_write" "" "a full key with its trailing subscript writes exactly one cell"
+                    [ ("a trailing subscript past the slice is not written", refusedPast && kept);
+                      ("the addressed cell changes and no other", after = (before |> List.mapi (fun i v -> if i = at21 + 1 then 55.0 else v))) ]
             let row = unsupported "row_write" withTrail [IR.IRTuple [lit 2L; lit 1L]]
             let multi = { withTrail with IndexTypes = withTrail.IndexTypes @ [trailIx] }
             let multiResult = unsupported "unrepresented_multi_trailing" multi [IR.IRTuple [lit 2L; lit 1L]; lit 0L; lit 1L]
@@ -3390,7 +3444,8 @@ let private sparseWildcardInterpreterWriteSources () =
         "type I = Idx<2>\nlet mut a: Array<Float64 like I> = [2.0, 3.0]\n"
         + "function change(p: mut Array<Float64 like I>) -> Float64 = {\n    p(0) = 9.0\n    p(0)\n}\nlet total = change(a)\nlet after = a(0)\n"
     let cases =
-        [ ("sparse_alias_formal", alias, ["total = 17.0"; "original = 17.0"; "untouched = 4.0"], false);
+        // `let mut alias = S` is a copy (formalism 2.7): the write through it stays in it
+        [ ("sparse_alias_formal", alias, ["total = 17.0"; "original = 2.0"; "untouched = 4.0"], false);
           ("missing_key", missing, ["BL8006"; "a key outside the sparse key set"], true);
           ("dense_formal_control", dense, ["total = 9.0"; "after = 9.0"], false) ]
     [ for suffix, source, pins, aborts in cases do
@@ -13856,6 +13911,7 @@ let runOptimizeTests () =
           // 4 wave 6 (gap G94): the applied assertions run in the default
           // build; the `0` / `off` decline is pinned inside.
           yield! recFoldCorpusCases ()
+          yield! recFrontCorpusCases ()
           yield! rowDestCases ()
           yield! recFoldEmission ()
           // PM35's constructor table: closed by reflection, each row's walker.

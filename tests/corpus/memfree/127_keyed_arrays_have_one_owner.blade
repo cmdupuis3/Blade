@@ -1,0 +1,39 @@
+// TEST: A returned array over a constrained domain owns its cells and its key table
+// G527: a map over a domain returned from a function pointed at a key table the
+// function had freed; a returned recursion was never freed. A copy of a keyed
+// array has its own cells and shares the immutable table; its last holder frees it.
+type Trips = Idx<40>
+type R = Idx<19>
+type C = Idx<21>
+static struct Cells { p: Nat<R>, k: Nat<C> } where k >= p
+type A = Array<Int64 like Cells>
+function make(s: Int64) -> A = method_for(range<Cells>) <@> lambda(p, k) -> Int64(p) * Int64(k) + s |> compute
+function walk(s: Int64) -> A = {
+    let rec t: Array<Int64 like Cells> =
+        match t with
+        | zero -> zero
+        | h :: (p, k) -> h :: (s + h((p - 1, k)) + h((p, k - 1))) % 1003
+    t
+}
+function forward(s: Int64) -> A = make(s + 1)
+function named(s: Int64) -> A = {
+    let a = make(s)
+    a
+}
+function copied(s: Int64) -> Int64 = {
+    let a = make(s)
+    let mut b = a |> compute
+    b((18, 20)) = 1
+    a((18, 20)) + b((18, 20))
+}
+let walks = reduce(method_for(range<Trips>) <@> lambda(k) -> { let a = walk(Int64(k))
+    a((18, 20)) + a((3, 7)) }, (+))
+let copies = reduce(method_for(range<Trips>) <@> lambda(k) -> copied(Int64(k)), (+))
+let calls = reduce(method_for(range<Trips>) <@> lambda(k) -> make(Int64(k))((18, 20)) + forward(Int64(k))((3, 7)) + named(Int64(k))((0, 0)), (+))
+let folds = reduce(method_for(range<Trips>) <@> lambda(k) -> reduce(make(Int64(k)), (+)), (+))
+let total = walks + copies + calls + folds
+// EXPECT: walks = 39437
+// EXPECT: copies = 15220
+// EXPECT: calls = 17620
+// EXPECT: folds = 1071600
+// EXPECT: total = 1143877

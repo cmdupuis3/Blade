@@ -192,7 +192,9 @@ let runOwnedMoveTests () : BlockResult =
           "120_kernel_rows_and_arrays_made_by_calls_freed.blade", "memfree/120 (G518, G519)", "total = 9670.0", "total = 247.0"
           "122_returned_recursions_freed_by_the_caller.blade", "memfree/122 (G522)", "total = 19040.17578125", "total = 463.947265625"
           "123_join_tables_and_arm_arrays_freed.blade", "memfree/123 (G515, G518, G519)", "total = 2500.0", "total = 156.0"
-          "125_returned_nested_recursion_handed_out.blade", "memfree/125 (G523)", "total = 1346125.28549576", "total = 10629.2695808411" ] do
+          "125_returned_nested_recursion_handed_out.blade", "memfree/125 (G523)", "total = 1346125.28549576", "total = 10629.2695808411"
+          "127_keyed_arrays_have_one_owner.blade", "memfree/127 (G527)", "total = 1143877", "total = 96520"
+          "129_keyed_maps_outlive_their_source.blade", "memfree/129 (G527)", "total = 48860", "total = 4526" ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail gaps "corpus file not found"
          | Some src ->
@@ -215,7 +217,8 @@ let runOwnedMoveTests () : BlockResult =
         [ "119_computed_map_capture_controls.blade", "memfree/119 (G515): captures something else still names stay alive", [ "f2 = 6.5"; "again = 19.0" ]
           "121_kernel_rows_that_are_views_stay.blade", "memfree/121 (G518): rows that may be views are not freed", [ "again = 143.0" ]
           "124_borrowed_sides_and_static_tables_stay.blade", "memfree/124 (G515, G518, G519): borrowed arrays, views and static tables are not freed", [ "handed = 30.0"; "kept = 64.0"; "viewed = 12.0"; "statics = 35.0"; "rows = 45.0"; "twice = 6.0" ]
-          "126_returned_recursion_copy_controls.blade", "memfree/126 (G523): a copy a view or a keeper still needs stays a copy", [ "result = 105.0"; "after = 103.0"; "saved_sum = 9.0" ] ] do
+          "126_returned_recursion_copy_controls.blade", "memfree/126 (G523): a copy a view or a keeper still needs stays a copy", [ "result = 105.0"; "after = 103.0"; "saved_sum = 9.0" ]
+          "128_keyed_arrays_moved_or_chosen.blade", "memfree/128 (G527): moved, chosen and tupled keyed arrays are not freed early", [ "m = 369"; "even = 393"; "odd = 405" ] ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail what "corpus file not found"
          | Some src ->

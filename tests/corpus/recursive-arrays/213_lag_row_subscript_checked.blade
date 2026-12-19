@@ -1,0 +1,13 @@
+// TEST: A subscript of a lag row is checked (aborts)
+// ABORT: BL8006
+type P = Idx<19>
+type Q = Idx<4>
+function bad(e: Int64) -> Int64 = {
+    let rec t: Array<Int64 like P, Q> =
+        match t with
+        | zero -> zero
+        | zero :: s -> zero :: [Int64(1), Int64(2), Int64(3), Int64(4)]
+        | prev :: i -> prev :: method_for(range<Q>) <@> lambda(j) -> prev(i - 1)(e) + Int64(j) |> compute
+    t(18, 3)
+}
+let v = bad(-1)

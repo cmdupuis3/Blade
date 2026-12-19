@@ -343,6 +343,14 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
             let nm = $"__lag{hoisted.Count}_{def.Name}"
             hoisted.Add (key, nm, value ())
             nm
+    // A deeper partial read has user slice subscripts. Bind its row view
+    // WHERE the read runs, so neither a zero-history arm nor a user `if`
+    // can evaluate a trailing check from an untaken branch.
+    let localPartialRead (read: Expr) =
+        let raw = $"__lagpart_{env.Shared.Builder.FreshId()}"
+        synAt (ExprBlock (
+            [StmtLet { Mutability = BindLet; Pattern = mkPat span (PatVar raw)
+                       Type = None; Value = read }], Some (synAt (ExprVar raw))))
     let rewritePrefixReads (slice: Expr) : Expr =
         let slice' =
             Blade.Unfold.mapExprPre (fun x ->
@@ -359,7 +367,9 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
                         // or redirected to its ring slot (windowed; the
                         // classifier rejected prefix reads nested in
                         // `rest`, so not descending into it loses none).
-                        if isPartial then Some (synAt (ExprVar (emit key (fun () -> synAt (ExprApp (bufVar, ringIdx idx :: rest))))))
+                        if isPartial && not rest.IsEmpty then
+                            Some (localPartialRead (synAt (ExprApp (bufVar, ringIdx idx :: rest))))
+                        elif isPartial then Some (synAt (ExprVar (emit key (fun () -> synAt (ExprApp (bufVar, ringIdx idx :: rest))))))
                         elif window.IsSome then Some (synAt (ExprApp (bufVar, ringIdx idx :: rest)))
                         else None
                     else
@@ -370,7 +380,11 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
                         // is an index value; the clamp's `0` is not.)
                         let safeIdx = guardWrap needsLo needsHi idx (synAt (ExprUnaryOp (OpCast "Int64", idx))) (iLit 0L)
                         let read = synAt (ExprApp (bufVar, ringIdx safeIdx :: rest))
-                        if isPartial then
+                        if isPartial && not rest.IsEmpty then
+                            // Keep the binding for densePartialSubview, inside
+                            // the guard that decides whether the read runs.
+                            Some (guardWrap needsLo needsHi idx (localPartialRead read) (zeroSliceFor rest.Length))
+                        elif isPartial then
                             // Only the READ is hoisted (that is what the
                             // row-view wrap keys off); the select stays
                             // INLINE. Whichever consumer needs the select
@@ -473,7 +487,13 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
         match at.IndexTypes.Head, annotSlots with
         | { Tag = Some tag; IxKind = IxKPlain; Symmetry = SymNone; Rank = 1 }, Some (slot0 :: _)
                 when not (tag.StartsWith "__") ->
-            synAt (ExprTyped (iLit v, slot0))
+            // A seed-only sweep starts at the exclusive endpoint N. That
+            // endpoint is a POSITION, not a literal member of the axis:
+            // ascribing `1 : Idx<1>` wrongly refuses a perfectly empty loop.
+            // Keep checking the step body and preserve the ordinal's tag.
+            if v < n then synAt (ExprTyped (iLit v, slot0))
+            else synAt (ExprBinOp (Elementwise, OpAdd,
+                                  synAt (ExprTyped (iLit 0L, slot0)), iLit v))
         | _ -> iLit v
     // PRINT REPLAY (module scope, recArrayModuleDecision): after each
     // completed row, a marker `let __replay_row_<x> = ring(slot)` that

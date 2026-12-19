@@ -3686,6 +3686,8 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
              let coords =
                  match a.Groups, idxExprs with
                  | GDomain _ :: _, IRTuple key :: rest -> key @ rest
+                 | GDomain _ :: _, key :: _ when (match typeOf key with IRTTuple _ -> true | _ -> false) ->
+                     refuse "a tuple-valued domain store key (use the C++ backend)"
                  | _ -> idxExprs
              let idxs = coords |> List.map (fun ix -> coerce c ScI64 (emitExpr c ix))
              if List.length idxs <> a.Rank then
@@ -3795,6 +3797,13 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
     // A KEYED read of a domain array, `R((i, j))`: the coordinates are field
     // values; a pool reads at the lex rank (with the membership check inside
     // `domainRankReg`), a producer checks membership and runs the kernel.
+    | IRIndex (arrExpr, key :: _, _)
+        when (not key.IsIRTuple)
+             && (match typeOf key with IRTTuple _ -> true | _ -> false)
+             && (match arrayShapeOf (typeOf arrExpr) with Some (_, GDomain _ :: _) -> true | _ -> false) ->
+        // Do not flatten projections of the original expression: that would
+        // repeat a block's checks/writes. The C++ lane binds the tuple once.
+        refuse "a tuple-valued domain read key (use the C++ backend)"
     | IRIndex (arrExpr, IRTuple coords :: (_ :: _ as trailing), _)
         when (match arrayShapeOf (typeOf arrExpr) with Some (_, GDomain _ :: _) -> true | _ -> false) ->
         let a = consumeArrOperand c arrExpr

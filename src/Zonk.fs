@@ -314,6 +314,33 @@ let private isCompilerArrayName (name: string) : bool =
     && not (isUserProvenanceName name)
     && not (System.Text.RegularExpressions.Regex.IsMatch(name, "^__cp[0-9]+$"))
 
+/// Product induction owns its complete key, not the user-written slice
+/// subscripts after it. Carry the number of SUBSCRIPT ARGUMENTS (one for a
+/// sparse tuple key, arity for dense/ring storage) across AST rechecking.
+/// The doubled compiler prefix distinguishes this from scalar recursion names.
+let internal recDomainBufferName (keyArgs: int) (suffix: string) =
+    $"{IR.recUninitBufferPrefix}__domain_key{keyArgs}_{suffix}"
+
+/// Recursion buffers own only their leading coordinates. Row views and
+/// snapshots expose ordinary slice axes. Other synthetic arrays retain the
+/// existing whole-read exemption. These are typechecker names, not emitted
+/// C++ locals; CodeGen's per-program name table handles them as bindings.
+[<TailCall>]
+let rec private recOwnedSubscripts (name: string) : int option =
+    if not (name.StartsWith "__") then None else
+    // AD inlining may rename the buffer too; retain its slice boundary.
+    let inlined = System.Text.RegularExpressions.Regex.Match(name, "^__in[0-9]+_(.+)$")
+    if inlined.Success then recOwnedSubscripts (inlined.Groups[1].Value)
+    elif name.StartsWith (IR.recUninitBufferPrefix + "__domain_key") then
+        let m = System.Text.RegularExpressions.Regex.Match(name, "^__recu___domain_key([0-9]+)_")
+        match System.Int32.TryParse(m.Groups[1].Value) with
+        | true, n when m.Success && n > 0 -> Some n
+        | _ -> Blade.Failure.internalError "zonk" "invalid product recursion key boundary"
+    elif name.StartsWith "__lagpart_"
+         || System.Text.RegularExpressions.Regex.IsMatch(name, "^__(lag[0-9]+|snap_[0-9]+|zs[0-9]+)_") then Some 0
+    elif name.StartsWith IR.recUninitBufferPrefix || name.StartsWith "__rec_" || name.StartsWith "__ring_" then Some 1
+    else None
+
 /// A subscript the compiler's own walk owns (G192 (2)): a COORDINATE -- a
 /// `__` loop variable or lambda parameter (CoordVars), not data, not a
 /// renamed user binder -- or that coordinate plus / minus an integer
@@ -920,7 +947,14 @@ let rec private guardSubscriptsPlainAt (boundTemp: bool) (arr: TypedExpr) (idxs:
 /// selection: pureSelectionExtent).
 and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> TypedExpr option)
                                        (boundTemp: bool) (arr: TypedExpr) (idxs: TypedExpr list) : TypedExpr list =
-    let synthetic = not boundTemp && (match arr.Kind with TExprVar (n, _, _) -> isCompilerArrayName n | _ -> false)
+    let recOwned =
+        if boundTemp then None else
+        match arr.Kind with TExprVar (n, _, _) -> recOwnedSubscripts n | _ -> None
+    let synthetic = recOwned.IsNone && not boundTemp && (match arr.Kind with TExprVar (n, _, _) -> isCompilerArrayName n | _ -> false)
+    // Only recursion's leading key has the zero-history/membership guard.
+    // Compiler copy coordinates remain trusted; every user slice coordinate
+    // below goes through exactly the ordinary subscript judgment.
+    let owned k a = recOwned |> Option.exists (fun count -> k < count || isMintedCoordinate a)
     match arr.Type with
     | ArrayElem at when not synthetic && idxs.Length <= at.IndexTypes.Length
                         && not (idxs |> List.exists (_.Kind.IsTExprTuple)) ->
@@ -1006,6 +1040,7 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
                 | _ -> []
             checkedBlock j (outer @ inRange j j (mkAt j (TExprExtents arr) intTy))
         List.mapi (fun k (a: TypedExpr) ->
+            if owned k a then a else
             let ix = at.IndexTypes[k]
             // An integer EnumIdx VALUE subscripting a slot of ANOTHER type (an
             // anonymous axis) is observed: its key is the position read there.
@@ -1066,7 +1101,10 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
             // gets (the decision-6 round's ruling: not a compile-time refusal).
             | IxKPlain, SymNone when ix.Rank <= 1
                                      && isLiteralIndex a
-                                     && isAnonSlotTag ix
+                                     // Synthetic buffers skipped inference's literal
+                                     // rule too. A user slice literal needs this
+                                     // judgment even when the axis is named.
+                                     && (isAnonSlotTag ix || recOwned.IsSome)
                                      && (Blade.IRPrint.tryEvalIntIR ix.Extent).IsSome
                                      && not (anonLiteralInExtent ix a) ->
                 let n = (Blade.IRPrint.tryEvalIntIR ix.Extent).Value
@@ -1184,6 +1222,7 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
             | None -> ()
             a
         List.mapi2 (fun (s: int) (a: TypedExpr) (slot: IRIndexType option) ->
+            if owned s a then a else
             match slot with
             | Some ix when ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1
                            && isPositionType a.Type
@@ -1191,10 +1230,11 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
                            && (not (isLiteralIndex a) || (Blade.IRPrint.tryEvalIntIR ix.Extent).IsNone
                                // a literal outside an anonymous slot's static
                                // extent: guarded, like a computed position
-                               || (isAnonSlotTag ix && not (anonLiteralInExtent ix a)))
+                               || ((isAnonSlotTag ix || recOwned.IsSome) && not (anonLiteralInExtent ix a)))
                            && not (mentionsReservedName a) ->
                 let userTag = ix.Tag |> Option.filter (fun t -> not (t.StartsWith "__"))
                 let proven =
+                    if recOwned.IsSome && isLiteralIndex a then anonLiteralInExtent ix a else
                     match userTag with
                     | Some tag -> isProvenIndex (Some tag) a
                     | None -> not (isAnonSlotTag ix) || provenForAnonSlot (Blade.IRPrint.tryEvalIntIR ix.Extent) a

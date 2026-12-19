@@ -3633,8 +3633,8 @@ let rec evalArrayNode (st: InterpState) (env: Env) (expr: IRExpr) : Value =
             | Some _ -> true
         (match forceAt st cellRead (Core.evalExpr st env arrExpr) with
          | VArray a -> A.indexArray a (idxExprs |> List.map (Core.evalExpr st env))
-         | VCompound cv -> compoundIndexRead st env cv idxExprs
-         | VSparse sv -> sparseIndexRead st env sv idxExprs
+         | VCompound cv -> Core.evalTabulatedIndex st env (VCompound cv) idxExprs
+         | VSparse sv -> Core.evalTabulatedIndex st env (VSparse sv) idxExprs
          | _ -> raise (InterpUnsupported "IRIndex on non-array value"))
     | IRCurry (arrExpr, idxExpr, _) ->
         (match force st env (Core.evalExpr st env arrExpr) with
@@ -3845,66 +3845,6 @@ let rec evalArrayNode (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         materializeObjectForApp st env (typeOf expr) objInfo arrays
 
     | other -> raise (InterpUnsupported (nodeCase other))
-
-/// Read a compound value at an index tuple (full / trailing / partial),
-/// mirroring exprToCppCore's compoundRead dispatch (CodeGen.fs:1589-1712).
-/// The coordinate exprs are evaluated in `env`; wildcard positions arrive as
-/// `IRLit IRLitUnit` sentinels (classifyCompoundIndexTuple).
-and private compoundIndexRead (st: InterpState) (env: Env) (cv: CompoundValue) (idxExprs: IRExpr list) : Value =
-    // Rank-1 compound scalar sugar: `C(i)` == the 1-tuple read `C((i))`
-    // (there is no surface 1-tuple literal). CodeGen.fs:1598-1606.
-    let idxExprs =
-        match cv.LeadRank, idxExprs with
-        | 1, first :: rest when (match first with IRTuple _ -> false | _ -> true) -> IRTuple [ first ] :: rest
-        | _ -> idxExprs
-    match idxExprs with
-    | (IRTuple coords) :: trailingIdxs ->
-        match classifyCompoundIndexTuple cv.LeadRank coords with
-        | CompoundFull ->
-            let coordVals = coords |> List.map (fun c -> toI64 (Core.evalExpr st env c)) |> Array.ofList
-            // A trailing wildcard (unit sentinel) or an omitted trailing index
-            // leaves that dim free -> row sub-view; a concrete trailing index
-            // supplies the offset -> scalar (CodeGen.fs:1688-1710).
-            let concreteTrail =
-                trailingIdxs |> List.filter (function IRLit IRLitUnit -> false | _ -> true)
-            if cv.TrailingStride = 1L then
-                A.compoundFullScalar cv coordVals 0L
-            elif not (List.isEmpty concreteTrail) then
-                A.compoundFullScalar cv coordVals (toI64 (Core.evalExpr st env (List.head concreteTrail)))
-            else
-                A.compoundRow cv coordVals
-        | CompoundPartial _ ->
-            // Unreachable since the flat-subscript conversion: typecheck packs
-            // full k-tuples for compound heads and rejects wildcard/partial
-            // forms (they moved to SparseIdx). Mirror codegen's backstop.
-            raise (InterpUnsupported "internal: a partial compound index tuple reached the interpreter -- partial/wildcard reads on CompoundIdx were removed (use SparseIdx)")
-    | _ -> raise (InterpUnsupported "compound index without a tuple head")
-
-/// Sparse index read -- the sparse twin of compoundIndexRead, mirroring the
-/// same C++ read emission (full scalar / trailing row / gather partial). The
-/// classification is shared (classifyCompoundIndexTuple is shape-only).
-and private sparseIndexRead (st: InterpState) (env: Env) (sv: SparseValue) (idxExprs: IRExpr list) : Value =
-    let idxExprs =
-        match sv.LeadRank, idxExprs with
-        | 1, first :: rest when (match first with IRTuple _ -> false | _ -> true) -> IRTuple [ first ] :: rest
-        | _ -> idxExprs
-    match idxExprs with
-    | (IRTuple coords) :: trailingIdxs ->
-        match classifyCompoundIndexTuple sv.LeadRank coords with
-        | CompoundFull ->
-            let coordVals = coords |> List.map (fun c -> toI64 (Core.evalExpr st env c)) |> Array.ofList
-            let concreteTrail =
-                trailingIdxs |> List.filter (function IRLit IRLitUnit -> false | _ -> true)
-            if sv.TrailingStride = 1L then
-                A.sparseFullScalar sv coordVals 0L
-            elif not (List.isEmpty concreteTrail) then
-                A.sparseFullScalar sv coordVals (toI64 (Core.evalExpr st env (List.head concreteTrail)))
-            else
-                A.sparseRow sv coordVals
-        | CompoundPartial (pinned, freePos) ->
-            let pinnedVals = pinned |> List.map (fun (pos, c) -> (pos, toI64 (Core.evalExpr st env c)))
-            A.sparsePartial sv pinnedVals freePos
-    | _ -> raise (InterpUnsupported "sparse index without a tuple head")
 
 /// Structural value equality for `contains` (numeric-aware).
 and private valuesEqual (a: Value) (b: Value) : bool =

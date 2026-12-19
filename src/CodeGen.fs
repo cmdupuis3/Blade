@@ -920,7 +920,8 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
             [$"{indent}auto {varName} = {valStr};"]
         // Deterministic deallocation, site 3b: the FUNCTION-BODY twin of
         // site 3 (`let r = f(a)` where the CALLEE allocated the pool).
-        // Same guard set, for the same reasons: FreshPool callees only (a
+        // Sparse owns both data and index; dense keeps the nullptr guard.
+        // FreshPool callees only (a
         // NotFresh return may hand back its own parameter, so registering
         // the binding would double-free), dense + nullptr only (the one
         // storage combination whose free cannot disagree with the callee's
@@ -929,6 +930,13 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
         // such lets fell through unregistered and every intermediate of a
         // chained-step helper leaked per call (measured on 08_burgers_les:
         // dns10's nine burgers_step intermediates, 512 B each, every call).
+        | IRApp (fn, _, _) when
+            freshReturnOf fn = FreshPool
+            && (match inferExprType value with ArrayElem at -> isFreeableSparseArrayType at | _ -> false) ->
+            let valStr = exprToCpp currentNames value
+            registerShapedAlloc varName "deallocate_sparse" varName
+            currentNames <- Map.add id varName currentNames
+            [$"{indent}auto {varName} = {valStr};"]
         | IRApp (fn, _, _) when
             (match inferExprType value with
              | ArrayElem at ->
@@ -1399,6 +1407,12 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
             let bodyCtx = { ctx with VarNames = ctxF.VarNames; Indent = ctx.Indent + 1; GroupedArrays = currentGrouped; TupleChildren = currentTupleChildren
                                      DeferredComputations = ctx.DeferredComputations |> Map.filter (fun k _ -> Map.containsKey k ctxF.DeferredComputations)
                                      DeferredAliasOf = ctxF.DeferredAliasOf }
+            // A borrowed sparse index may belong to an operand temporary
+            // materialized here (no IR binding for escape seeds to name).
+            let sparseReturnMark =
+                match info.OutputType with
+                | ArrayElem at when isSparseArrayType at && not (sparseMapOwnsIndex info) -> allocRegistrationMark ()
+                | _ -> None
             let combCode = genApplyCombinator bodyCtx retVarName info builder
             // Scratch reuse at the RETURN position: the returned value takes
             // its donor's pool, which leaves with it, so the donor's scope
@@ -1417,6 +1431,9 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
                 match ctx.MemoCallable |> Option.bind Blade.OptimizeRowDest.RowDestTable.tryCallee with
                 | Some p -> writeIntoRowDest combCode retVarName (rowDestElem p) p.Cells.Length
                 | None -> combCode
+            // Keep generated sparse operand holders as well as the wrapper:
+            // a shared index must outlive the return even without freshness.
+            suppressAllocsSince sparseReturnMark
             // The returned pool leaves with the value; free everything else.
             suppressAllocName retVarName
             stmts @ combCode @ popAllocScopeFrees indent @ [$"{indent}return {retVarName};"]
@@ -1457,7 +1474,12 @@ or return a scalar and materialize at the call site"
                 Id = builder.FreshId(); Name = retVarName; Type = inferExprType retExpr
                 Value = retExpr; IsConst = false; IsMutable = true
             }
+            let sparseReturnMark =
+                match tempBinding.Type with
+                | ArrayElem at when isSparseArrayType at -> allocRegistrationMark ()
+                | _ -> None
             let (compCode, _) = genBinding bodyCtx tempBinding builder
+            suppressAllocsSince sparseReturnMark
             suppressAllocName retVarName
             stmts @ compCode @ popAllocScopeFrees indent @ [$"{indent}return {retVarName};"]
         | IRReduceCompute _ ->

@@ -614,6 +614,13 @@ let isFreeableDenseArrayType (at: IRArrayType) : bool =
     not (isCompoundArrayType at) && not (isSparseArrayType at)
     && not (isRaggedArrayType at) && not (isDepIdxArrayType at)
 
+/// Sparse wrappers whose flat data and key table can be freed together.
+/// This is a layout check only: callers must also prove FreshPool and no escape.
+let isFreeableSparseArrayType (at: IRArrayType) : bool =
+    isSparseArrayType at && not at.IsVirtual
+    && not (isCompoundArrayType at || isRaggedArrayType at || isDepIdxArrayType at)
+    && Blade.Optimize.holdsNoStorage at.ElemType
+
 // Copy-in-place mut cell (analysis lives with the deallocation block further down)
 
 /// The emission state's `Facts.CopyInPlaceMuts` (CppEmission, CodeGenState.fs).
@@ -800,7 +807,7 @@ let genSparseIndexFromKeys (source: SparseKeysSource) (keysName: string option) 
         [ $"// enumerable domain {plan.Name}: {plan.Card} solution(s) in closed form, lex order (docs/plans/structural/06)"
           $"std::vector<std::array<size_t, {rank}>> {idxName}_keys; {idxName}_keys.reserve({plan.Card});" ]
         @ opens @ [ push ] @ closes
-        @ [ $"sparse_index_t<{rank}>* {idxName} = new sparse_index_t<{rank}>(\"{idxName}\", std::move({idxName}_keys));" ]
+        @ [ $"sparse_index_t<{rank}>* {idxName} = new sparse_index_t<{rank}>(\"{idxName}\", std::move({idxName}_keys), sparse_index_t<{rank}>::contiguous_runs);" ]
     | SkRuntime _ ->
         match keysName with
         | Some kn ->
@@ -1402,7 +1409,7 @@ let private bindsFreshCallArray (body: IRExpr) : bool =
     body |> existsIRExpr (fun e ->
         match e with
         | IRLet (_, IRApp (f, _, ty), _) ->
-            (match ty with ArrayElem at -> isFreeableDenseArrayType at | _ -> false) && freshReturnOf f = FreshPool
+            (match ty with ArrayElem at -> isFreeableDenseArrayType at || isFreeableSparseArrayType at | _ -> false) && freshReturnOf f = FreshPool
         | _ -> false)
 
 let routeKernelBodyThroughCall (info: ApplyInfo) (cg: LoopNestCodeGen) : LoopNestCodeGen =

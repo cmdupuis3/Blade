@@ -3518,8 +3518,10 @@ let private materializeApplyOperands (ctx: CodeGenContext) (name: string) (ind: 
                       | IRSparseKeys ((SkStatic _ | SkDomain _) as src) ->
                           let idxLines = genSparseIndexFromKeys src None ix.Rank ($"{rname}_cidx")
                           preCode <- preCode @ (idxLines |> List.map (fun s -> ind + s))
-                          registerShapedAlloc ($"{rname}_cidx")
-                              "deallocate_compound_index_only" ($"{rname}_cidx")
+                          // Transfer the leading range's index to the output.
+                          if not (i = 0 && sparseMapOwnsIndex info) then
+                              registerShapedAlloc ($"{rname}_cidx")
+                                  "deallocate_compound_index_only" ($"{rname}_cidx")
                           // The map's fill DRIVES the affine nest
                           // (genDomainLoopHeader); the key index above is only
                           // the materialized array's read view (keyed reads,
@@ -3535,8 +3537,9 @@ let private materializeApplyOperands (ctx: CodeGenContext) (name: string) (ind: 
                            | Some keysName ->
                                let idxLines = genSparseIndexFromKeys src (Some keysName) ix.Rank ($"{rname}_cidx")
                                preCode <- preCode @ (idxLines |> List.map (fun s -> ind + s))
-                               registerShapedAlloc ($"{rname}_cidx")
-                                   "deallocate_compound_index_only" ($"{rname}_cidx")
+                               if not (i = 0 && sparseMapOwnsIndex info) then
+                                   registerShapedAlloc ($"{rname}_cidx")
+                                       "deallocate_compound_index_only" ($"{rname}_cidx")
                            | None ->
                                preCode <- preCode @ codegenError ctx ind "range<SparseIdx>: keys variable not found in scope at codegen")
                       | _ ->
@@ -4561,12 +4564,19 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
             match compoundOutputStride codeGen.Bindings inName with
             | Some stride -> stride
             | None -> if inputIsSparseRange then "1" else $"{inName}.trailing_stride"
+        // A range index has no other holder: transfer it to this wrapper so
+        // return-name suppression and owner escape protect BOTH allocations.
+        // A stored input's index is shared: each holder frees its own share.
+        let ownedIdx =
+            if sparseMapOwnsIndex info && not inputIsSparseRange then $"nested_array_utilities::share_sparse_index({idxExpr})"
+            else idxExpr
         let compDecl =
             sprintf "%snested_array_utilities::Sparse<%s, %d> %s = { new %s[%s->cardinality * %s], %s, %s };"
-                ind outputElemType leadRank name outputElemType idxExpr strideExpr idxExpr strideExpr
-        // Owns the data buffer ONLY -- the idx belongs to the driver or
-        // the input sparse (same silent-corruption hazard as compound).
-        registerShapedAlloc name "deallocate_sparse_shared_index" name
+                ind outputElemType leadRank name outputElemType idxExpr strideExpr ownedIdx strideExpr
+        let teardown =
+            if sparseMapOwnsIndex info then "deallocate_sparse"
+            else "deallocate_sparse_shared_index"
+        registerShapedAlloc name teardown name
         preCode @ streamPrologue @ [""; compDecl; ""] @ loopCode
     | _ ->
         // Deterministic deallocation, site 1: the dense HOST output. This

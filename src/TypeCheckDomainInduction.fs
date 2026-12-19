@@ -185,7 +185,8 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
         let zero = syn (ExprTyped (z, elem))
         let fresh label = $"__domain_{label}_{env.Shared.Builder.FreshId()}"
         let bufId = env.Shared.Builder.FreshId()
-        let buf = $"{Blade.IR.recUninitBufferPrefix}domain_{bufId}"
+        // The membership guard owns the key; Zonk still judges slice reads.
+        let buf = Blade.Zonk.recDomainBufferName (if keyed then 1 else arity) $"{bufId}"
         let step = fresh "value"
         let prefix = fresh "history"
         let names = vars |> List.map (fun _ -> fresh "key")
@@ -289,7 +290,6 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                                 (lags |> Seq.choose id |> Seq.forall (List.forall (fun d -> d >= 0L))) ->
                 Some (defaultArg h 64L, defaultArg w 64L)
             | _ -> None
-        let plan = match outcome, tiles with Ok (_, walk), None -> walk | _ -> domain
         let windowSpec =
             match window, outcome with
             | Some (request, snapshot), Ok (tau, _) when recWindowEnabled () && tiles.IsNone ->
@@ -306,12 +306,16 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                     ie.InferExpr caller request |> Result.isOk)
                 |> Option.map (fun point -> snapshot, point, tau, depth, widths, kept)
             | _ -> None
+        // The front order pays for itself through the ring it allows. Over the
+        // whole stored array it only strides across the rows (measured: edit
+        // distance 8000 x 8100, 0.45 s against 0.16 s), so that walk stays canonical.
+        let plan = match outcome, windowSpec with Ok (_, walk), Some _ -> walk | _ -> domain
         let ivs = vars |> List.map (fun _ -> fresh "iv")
         let indices = List.map var ivs
         let coords =
-            match outcome, tiles with
-            | Error _, _ | _, Some _ -> indices
-            | Ok (tau, _), None ->
+            match outcome, windowSpec with
+            | Error _, _ | _, None -> indices
+            | Ok (tau, _), Some _ ->
                 let kept = indices.Tail
                 let last =
                     (indices.Head, List.zip (List.take kept.Length tau) kept)
@@ -385,22 +389,33 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                             Blade.Effects.Applied, [$"tile diagonals, {h} by {w}, {threads}, canonical storage"]
                         | Ok (tau, _), None ->
                             let t = tau |> List.map string |> String.concat ", "
-                            let storage =
-                                match windowSpec with
-                                | Some (_, (edge,_,_), _, depth, _, _) ->
-                                    let target = if edge.IsSome then "column" else "point"
-                                    $"ring of {depth} fronts with a {target} snapshot"
-                                | None -> "canonical storage"
-                            Blade.Effects.Applied, [$"tau = ({t}); projected integer bounds; {storage}"]
+                            match windowSpec with
+                            | Some (_, (edge,_,_), _, depth, _, _) ->
+                                let target = if edge.IsSome then "column" else "point"
+                                Blade.Effects.Applied, [$"tau = ({t}); projected integer bounds; ring of {depth} fronts with a {target} snapshot"]
+                            | None ->
+                                Blade.Effects.Declined "the array is stored whole, where fronts only stride across its rows",
+                                [$"tau = ({t}) is legal; canonical enumeration"]
                         | Error why, _ -> Blade.Effects.Declined why, ["canonical enumeration"]
                     Blade.Effects.Decisions.record
                         { Blade.Effects.Rule = "rec-front"; Version = 1; Span = span
                           Subject = def.Name; Outcome = decision; Evidence = evidence }
+                    // A licence the schedule cannot use is reported, never dropped in silence.
+                    if def.FrontOmp && tiles.IsNone then
+                        let why =
+                            match outcome with
+                            | Error reason -> reason
+                            | Ok _ when arity <> 2 -> $"tile teams are formed over two factors, this key has {arity}"
+                            | Ok _ -> "a history read moves forward on one factor, so rectangular tiles are not independent"
+                        Blade.Effects.Decisions.record
+                            { Blade.Effects.Rule = "omp"; Version = 1; Span = span; Subject = def.Name
+                              Outcome = Blade.Effects.Declined why
+                              Evidence = ["[omp] requested but emitted serial"] }
                     match windowSpec with
                     | Some (snapshot, (edge,key,rest), tau, depth, widths, kept) ->
                         // Future reads cannot observe a recycled slot: the logical
                         // membership and earlier-key guard encloses this rewrite.
-                        let ring = Blade.IR.recUninitBufferPrefix + fresh "ring"
+                        let ring = Blade.Zonk.recDomainBufferName arity (fresh "ring")
                         let redirect (e: Expr) =
                             match e.Kind with
                             | ExprApp ({ Kind = ExprVar v }, args) when v = buf ->
@@ -429,7 +444,9 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                                 mutableLet snapshot (TyArray (elem,[axis])) (fill [axis]),
                                 syn (ExprApp (var snapshot,[here.Head])), here.Tail
                         let hit = List.map2 (fun x y -> bin OpEq (integer x) (integer y)) tested key |> List.reduce (bin OpAnd)
-                        let captured = if rest.IsEmpty then var step else syn (ExprApp (var step,rest))
+                        // A slice component is read back from the slot it was just stored in,
+                        // so a literal slice needs no array of its own (rule literal-row).
+                        let captured = if rest.IsEmpty then var step else address here rest
                         let save = StmtExpr (syn (ExprAssign (target, choose hit captured target)))
                         let ringCell = cell @ [save] |> List.map (Blade.Unfold.mapStmtPre redirect)
                         Ok (RecWindowStmts (mutableLet ring (TyArray (elem,axes)) (fill axes) :: init :: sweep ringCell))
