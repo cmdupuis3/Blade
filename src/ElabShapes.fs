@@ -1074,7 +1074,7 @@ let rec rewriteOps (st: GenState) (env: Env) (aliases: Set<string>) (elab: ElabO
         // The arms' binders (the family, the prefix, the step ordinals) shadow outer names like any binder.
         let unshaped (sc: Scope) (n: string) = Map.add n (Error "it is bound by a recursive array's arm") sc
         let seedScope = def.SeedArm |> Option.fold (fun sc (sv, _) -> unshaped sc sv) (unshaped scope def.Name)
-        let armScope = unshaped (unshaped (unshaped scope def.Name) def.PrefixVar) def.StepVar
+        let armScope = List.fold unshaped scope (def.Name :: def.PrefixVar :: def.StepVar :: def.StepRest)
         let rOptIn (sc: Scope) (o: Expr option) =
             match o with
             | None -> Ok None

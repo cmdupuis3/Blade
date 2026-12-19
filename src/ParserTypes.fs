@@ -129,6 +129,11 @@ let isNonElementBuiltinName (name: string) : bool =
 
 let rec parseTypeExpr (tokens: Token list) : ParseResult<TypeExpr> =
     match peek tokens with
+    | Some (TokOp "<") ->
+        parseSymIdxBase tokens >>= fun b rest ->
+        match b with
+        | SymBaseProduct factors -> success (TyProduct factors) rest
+        | _ -> error "Expected a product index" (fst (currentPos tokens)) (snd (currentPos tokens))
     | Some TokLParen ->
         // A parenthesized list directly before `->` is the function type's
         // PARAMETER LIST: `(A, B) -> R` takes TWO arguments (a two-slot
@@ -632,6 +637,11 @@ and parseOrbLevels (tokens: Token list) : ParseResult<(int * bool) list> =
 // Index types (Idx<extent>, SymIdx<arity, extent>, ...) are self-contained with their own < > brackets.
 and parseIndexType (tokens: Token list) : ParseResult<TypeExpr> =
     match peek tokens with
+    | Some (TokOp "<") ->
+        parseSymIdxBase tokens >>= fun b rest ->
+        match b with
+        | SymBaseProduct factors -> success (TyProduct factors) rest
+        | _ -> error "Expected a product index" (fst (currentPos tokens)) (snd (currentPos tokens))
     | Some (TokKeyword KwIdx) ->
         advance tokens |> expect (TokOp "<") >>= fun _ afterLt ->
         parseSimpleExpr afterLt >>= fun extent afterExtent ->

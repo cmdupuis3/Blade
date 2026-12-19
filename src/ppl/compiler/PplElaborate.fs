@@ -3352,7 +3352,7 @@ let private elabMh (ctx: Ctx) (span: Span) (chainName: string) (binding: Binding
                                     Name = recN
                                     SeedArm = Some ("__s", v x0N)
                                     PrefixVar = "__p"
-                                    StepVar = tN
+                                    StepVar = tN; StepRest = []; FrontOmp = false
                                     SliceExpr = appE (v stepN) [appE (v "__p") [subE (v tN) (iLit 1)]; v tN]
                                     Guard = None }) }
                 [ bind x0N (userW w x0E)
@@ -3437,7 +3437,7 @@ let private elabHmc (ctx: Ctx) (span: Span) (chainName: string) (binding: Bindin
                                 Name = recN
                                 SeedArm = Some ("__s", v x0N)
                                 PrefixVar = "__p"
-                                StepVar = tN
+                                StepVar = tN; StepRest = []; FrontOmp = false
                                 SliceExpr = appE (v stepN) [appE (v "__p") [subE (v tN) (iLit 1)]; v tN]
                                 Guard = None }) }
             Ok ([ bind x0N (userW w x0E)

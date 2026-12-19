@@ -451,6 +451,7 @@ let private instantiateLetLambdaKernels (imports: ImportDecl list) (decls: Locat
                      acc.Add def.Name |> ignore
                      acc.Add def.PrefixVar |> ignore
                      acc.Add def.StepVar |> ignore
+                     def.StepRest |> List.iter (fun n -> acc.Add n |> ignore)
                      (match def.SeedArm with Some (v, _) -> acc.Add v |> ignore | None -> ())
                  | _ -> ())
                 None) e |> ignore
@@ -1735,7 +1736,7 @@ let private sectionValuesAsLambdas (program: Program) : Program =
              | ExprKind.ExprLambda (ps, _, _) -> for p in ps do bind p.Name
              | ExprKind.ExprMatch (_, cases) -> for c in cases do patBinders c.Pattern |> List.iter bind
              | ExprKind.ExprRecArray def ->
-                 bind def.Name; bind def.PrefixVar; bind def.StepVar
+                 bind def.Name; bind def.PrefixVar; bind def.StepVar; List.iter bind def.StepRest
                  def.SeedArm |> Option.iter (fst >> bind)
              | ExprKind.ExprAssign (l, _) -> rootName l |> Option.iter (assigned.Add >> ignore)
              | ExprKind.ExprVar n -> count uses n

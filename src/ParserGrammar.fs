@@ -1779,7 +1779,7 @@ and parseRecArrayBinding (tokens: Token list) : ParseResult<Binding> =
             // --- arm 2 (optional seed) / arm 3 (required inductive):
             //     | zero :: n -> zero :: SEED
             //     | prefix :: n -> prefix :: SLICE
-            let parseConsArm (toks: Token list) : ParseResult<bool * Ident * Ident * Expr * Expr option> =
+            let parseConsArm (toks: Token list) : ParseResult<bool * Ident * Ident list * bool * Expr * Expr option> =
                 // returns (isSeedArm, prefixOrZeroName, stepVar, sliceExpr, guard)
                 expect TokPipe (skipNL toks) >>= fun _ t1 ->
                 let isSeed, pfxName, t2res =
@@ -1791,7 +1791,21 @@ and parseRecArrayBinding (tokens: Token list) : ParseResult<Binding> =
                 | Error () -> errHere t1 $"recursive array '{name}': expected `zero :: n` (seed arm) or `prefix :: n` (inductive arm) pattern"
                 | Ok t2 ->
                 expect TokColonColon t2 >>= fun _ t3 ->
-                expectIdent t3 >>= fun stepVar t4 ->
+                (match peek t3 with
+                 | Some TokLParen when not isSeed ->
+                     advance t3 |> sepBy expectIdent TokComma >>= fun names rest ->
+                     expect TokRParen rest >>= fun _ rest ->
+                     if names.Length < 2 || (List.distinct (pfxName :: names)).Length <> names.Length + 1 then
+                         errHere t3 "a product step requires distinct names for its prefix and each coordinate"
+                     else success names rest
+                 | _ -> expectIdent t3 >>= fun name rest -> success [name] rest)
+                >>= fun stepVar afterKey ->
+                (match peek afterKey with
+                 | Some (TokKeyword KwWhere) when stepVar.Length > 1 ->
+                     expect (TokKeyword KwOmp) (advance afterKey) >>= fun _ rest ->
+                     success true rest
+                 | _ -> success false afterKey)
+                >>= fun frontOmp t4 ->
                 // Optional `while GUARD` between the step var and `->`. A bare
                 // TokIdent, NOT a keyword (the `repro` where-conjunct
                 // precedent) -- a program binding `while` elsewhere still
@@ -1823,11 +1837,11 @@ and parseRecArrayBinding (tokens: Token list) : ParseResult<Binding> =
                 let _ = headOk
                 expect TokColonColon t6 >>= fun _ t7 ->
                 suppressingStructLiterals (fun () -> parseExprImpl t7) >>= fun slice t8 ->
-                success (isSeed, pfxName, stepVar, slice, guard) t8
-            parseConsArm afterBase >>= fun (isSeed1, pfx1, step1, slice1, guard1) afterArm2 ->
+                success (isSeed, pfxName, stepVar, frontOmp, slice, guard) t8
+            parseConsArm afterBase >>= fun (isSeed1, pfx1, step1, omp1, slice1, guard1) afterArm2 ->
             if isSeed1 then
                 // seed arm present; inductive arm must follow
-                parseConsArm afterArm2 >>= fun (isSeed2, pfx2, step2, slice2, guard2) afterArm3 ->
+                parseConsArm afterArm2 >>= fun (isSeed2, pfx2, step2, omp2, slice2, guard2) afterArm3 ->
                 if isSeed2 then
                     errHere afterArm2 $"recursive array '{name}': only one seed arm (`zero :: n`) is allowed; expected the inductive arm `prefix :: n -> prefix :: <slice>`"
                 else
@@ -1840,8 +1854,8 @@ and parseRecArrayBinding (tokens: Token list) : ParseResult<Binding> =
                         Pattern = mkPat (headSpan tokens) (PatVar name)
                         Type = Some ty
                         Value = mkExpr sp (ExprRecArray {
-                            Name = name; SeedArm = Some (step1, slice1)
-                            PrefixVar = pfx2; StepVar = step2; SliceExpr = slice2
+                            Name = name; SeedArm = Some (step1.Head, slice1)
+                            PrefixVar = pfx2; StepVar = step2.Head; StepRest = step2.Tail; FrontOmp = omp2; SliceExpr = slice2
                             Guard = guard2 })
                     } afterArm3
             else
@@ -1852,7 +1866,7 @@ and parseRecArrayBinding (tokens: Token list) : ParseResult<Binding> =
                     Type = Some ty
                     Value = mkExpr sp (ExprRecArray {
                         Name = name; SeedArm = None
-                        PrefixVar = pfx1; StepVar = step1; SliceExpr = slice1
+                        PrefixVar = pfx1; StepVar = step1.Head; StepRest = step1.Tail; FrontOmp = omp1; SliceExpr = slice1
                         Guard = guard1 })
                 } afterArm2
         | _ ->

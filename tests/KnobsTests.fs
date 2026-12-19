@@ -728,6 +728,8 @@ let private k16bTables : (string * K16bReader * string * (string * string option
        [ "true"; "false" ], "000000000000000000000000000000010000000000000000000000000000")
       ("OptimizeGates.callElideEnabled", K16bFn ("Blade.OptimizeGates", "callElideEnabled", [  ]), "BLADE_CALL_ELIDE", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
+      ("OptimizeGates.recFrontEnabled", K16bFn ("Blade.OptimizeGates", "recFrontEnabled", [  ]), "BLADE_REC_FRONT", [  ],
+       [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("OptimizeGates.recWindowEnabled", K16bFn ("Blade.OptimizeGates", "recWindowEnabled", [  ]), "BLADE_REC_WINDOW", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("OptimizeGates.recReplayEnabled", K16bFn ("Blade.OptimizeGates", "recReplayEnabled", [  ]), "BLADE_REC_REPLAY", [  ],

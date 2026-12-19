@@ -124,6 +124,7 @@ let rec internal substArityInTy (resolve: Ident -> int option) (unresolved: Resi
     | TyAbstractArray (el, r, sym) -> TyAbstractArray (ty el, ex r, sym)
     | TyFunc (args, ret) -> TyFunc (args |> List.map ty, ty ret)
     | TyTuple ts -> TyTuple (ts |> List.map ty)
+    | TyProduct ts -> TyProduct (ts |> List.map ty)
     | TyIdx e -> TyIdx (ex e)
     | TySymIdx (r, b) -> TySymIdx (r, sb b)
     | TyAntisymIdx (r, b) -> TyAntisymIdx (r, sb b)

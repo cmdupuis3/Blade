@@ -81,11 +81,11 @@ let domainAffineCpp (fieldVar: int -> string) (f: DomainAffine) : string =
             if n = 0 then (if a < 0L then "-" + body else body)
             else (if a < 0L then " - " + body else " + " + body))
         |> String.concat ""
-    match parts, f.Const with
-    | "", c -> $"{c}LL"
-    | p, 0L -> p
-    | p, c when c < 0L -> $"{p} - {-c}LL"
-    | p, c -> $"{p} + {c}LL"
+    (match parts, f.Const with
+     | "", c -> $"{c}LL"
+     | p, 0L -> p
+     | p, c when c < 0L -> $"{p} - {-c}LL"
+     | p, c -> $"{p} + {c}LL") |> Blade.CodeGenExprSupport.domainQuotientCpp f.Divisor
 
 /// A level's end: the MAX of its lower forms, the MIN of its upper forms.
 let domainBoundCpp (fieldVar: int -> string) (isLower: bool) (b: DomainBound) : string =
@@ -95,7 +95,7 @@ let domainBoundCpp (fieldVar: int -> string) (isLower: bool) (b: DomainBound) : 
     let constForm =
         match consts with
         | [] -> []
-        | cs -> [ { Const = (if isLower then cs |> List.map _.Const |> List.max else cs |> List.map _.Const |> List.min); Coefs = [] } ]
+        | cs -> [ { Divisor = 1L; Const = (if isLower then cs |> List.map _.Const |> List.max else cs |> List.map _.Const |> List.min); Coefs = [] } ]
     match (constForm @ affine) |> List.map (domainAffineCpp fieldVar) with
     | [] -> if isLower then "INT64_MIN" else "INT64_MAX"
     | [ one ] -> one
@@ -6890,6 +6890,7 @@ let registerMaterializedAllocs (ms: MaterializedAlloc list) : unit =
                 // nothing will read.
                 | Error _ -> ()
             | MatRawData (n, ownedExtents) -> registerAlloc (RawArrayData (n, ownedExtents, None))
+            | MatDomain n -> registerAlloc (ShapedAlloc (n, "deallocate_sparse", n, None))
             | MatRawBuf n -> registerAlloc (RawAlloc (n, None))
 
 /// Register a ragged/compound teardown (the W2 runtime routines). No

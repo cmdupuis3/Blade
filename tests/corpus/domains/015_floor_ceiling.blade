@@ -1,0 +1,10 @@
+// TEST: Signed floor and ceiling bounds on the same field
+static struct Strip {
+    x: Int64<min=-5, max=5>,
+    y: Int64<min=-5, max=5>
+} where 3 * y <= x && 3 * y >= x - 2
+let count = reduce(method_for(range<Strip>) <@> lambda(x, y) -> 1, (+))
+let keys = method_for(range<Strip>) <@> lambda(x, y) -> y |> compute
+let neg = keys((-5, -2))
+// EXPECT: count = 11
+// EXPECT: neg = -2

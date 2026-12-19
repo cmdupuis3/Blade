@@ -341,6 +341,9 @@ let callElide =
 let recompute =
     gateOn "BLADE_RECOMPUTE" []
         "Recompute selection: a cheap map read by two to eight consumers is recomputed when the cost model proves it dominant."
+let recFront =
+    gateOn "BLADE_REC_FRONT" []
+        "Schedule independent cells of a product recurrence in exact affine fronts."
 let recWindow =
     gateOn "BLADE_REC_WINDOW" []
         "Recursive-array windowing: a block or function-body let rec read at fixed rows is a K+1-row ring plus snapshots."
@@ -684,7 +687,7 @@ let all : Knob list =
       joinSelection; streamGroupAgg; epilogueLegs; groupAgg; computeElide; gatherElide
       decompactFold; sortForm; joinAgg; luCompanion; foldMapElide; siblingMaps
       joinProducer; streamGroupFold; streamMaskReplay; sortTerminal; streamFoldFuse
-      keyedProjection; transposeElide; callElide; recompute; recWindow; groupView
+      keyedProjection; transposeElide; callElide; recompute; recFront; recWindow; groupView
       groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; modeProductDest; haloCache
       foldState; recReplay; recFold; privateMemo; oneCellRead; syrkTile; antisymTile; simplexTile; tileTune
       orbitFold; domainDiagonal; foldLanes; foldRowSlots; orbitScatter; orbitPull

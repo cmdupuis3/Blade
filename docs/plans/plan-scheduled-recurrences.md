@@ -1,10 +1,8 @@
-# Plan: recurrences over index domains, in an order the compiler derives
+# Structural induction over index domains
 
-> **Status: DESIGN 2026-12-17. Nothing built. P0 MEASURED 2026-12-18: the gate is passed
-> (section 8.1).** Three witnesses below are checked by `blade test docs`; every other block is
-> a sketch. Owner decisions D1 to D7 (section 9) are open. Origin: the myPi port
-> (`bench/mypi/README.md`), where one recurrence had to be written three times, in three orders
-> chosen by hand, to be fast.
+> **Implementation branch, 2026-12-18.** Product indices and induction share
+> the existing index machinery. Section 7 records the outstanding work.
+> The historical measurements in section 8 predate the compiler changes.
 
 ## 1. The observation
 
@@ -32,226 +30,194 @@ so `pi_wave9` computes the cells outside the wedge too, about half its work.
 This plan removes the hand work: the program states the domain and the cell rule, and the
 compiler derives the order, the parallel rows, the tiles and the storage.
 
-## 2. What exists today (probed on `claude/mypi-round2`, 833e6b84)
+## 2. The index type is the induction domain
 
-A recurrence in two axes can be written already, by nesting, and runs in the written order:
+A recursive array always grows along its **first index type**. It adds one value
+of the remaining type at each step. A leading index can have more than one
+component. This distinction already matters for constrained, symmetric and
+compound slots (formalism 3.2).
+
+| Declaration | Key introduced by the step | Value added |
+|---|---|---|
+| `Array<T like P, Q>` | `i : Nat<P>` | a row over Q |
+| `Array<T like Grid>`, `type Grid = <P, Q>` | `(i, j)` | a scalar |
+| `Array<T like Cells, Part>` | one valid `(p, k)` | a slice over Part |
+
+An unrestricted product erases to consecutive dense axes. For example,
+`type Plane = <X, Y>` followed by `type Volume = <Plane, Z>` gives
+the three coordinates `(x, y, z)` in that order. In particular
+`range<Grid>` binds the same arguments as `range<P, Q>`, and its result can
+be passed to functions written over the two factors. A restricted product
+uses the existing keyed index. `range<Cells>` takes one argument per field
+and `a((p,k), part)` consumes one key and one trailing slot. A single range
+containing a sparse slot and another slot remains refused.
 
 ```blade check
-type P = Idx<5>
-type Q = Idx<7>
-let rec table: Array<Int64 like P, Q> =
-    match table with
+type Row = Idx<19>
+type Col = Idx<21>
+type Grid = <Row, Col>
+let rec paths: Array<Int64 like Grid> =
+    match paths with
     | zero -> zero
-    | prefix :: i -> prefix :: {
-        let rec row: Array<Int64 like Q> =
-            match row with
-            | zero -> zero
-            | zero :: s -> zero :: 1
-            | done :: j -> done :: done(j - 1) + prefix(i - 1, j)
-        row
+    | h :: (i, j) -> h :: {
+        if i == 0 && j == 0 then 1
+        else h(i - 1, j) + h(i, j - 1)
     }
-let corner = table(4, 6)
-// EXPECT: corner = 210
+let corner = paths(3, 4)
+// EXPECT: corner = 35
 ```
 
-`blade plan` rings the outer recursion (`rec-window v1`, 2 rows) and declines the inner one. The
-inner chain is serial: this is `pi_serial`'s order.
-
-A triangular domain is an index type already, and its natural form enumerates in closed form:
+The first component retains Row provenance and the second retains Col
+provenance. The same factor used twice has the same tag in both places.
+In a restricted product, a field `p: Nat<Pass>` inherits the box from Pass.
+The constraint filters combinations of otherwise valid coordinates.
+Explicit numeric boxes remain useful for translated and signed domains.
 
 ```blade check
-let static passes = 6
-let static len = 30
-static struct Cells { p: Int32<min=0, max=passes-1>, k: Int32<min=0, max=len-1> } where k >= 5 * p
+type Pass = Idx<6>
+type Position = Idx<30>
+static struct Cells { p: Nat<Pass>, k: Nat<Position> } where k >= 5 * p
 let natural = reduce(method_for(range<Cells>) <@> lambda(p, k) -> 1, (+))
 // EXPECT: natural = 105
 ```
 
-(`domain-enum v1`: `p in [0, 5], k in [max(0, 5 * p), 29]`, a streamed fold.) The same 105 cells
-in the hand-skewed coordinates, `{ t, p } where 6 * p <= t && t - p <= len - 1`, are NOT closed
-form: the level's own field has coefficient 6, the domain is tabled (BL4010) and a fold over it
-is refused (BL7004). So the skewed spelling is worse than the natural one even before any
-recursion is involved.
+## 3. One prefix semantics
 
-A recursion over such a domain is refused:
+Let the canonical enumeration of D be x[0], ..., x[N-1]. Define H[n](y)
+to be the value at y when y belongs to D and its rank in that enumeration
+is less than n. Otherwise H[n](y) is zero. Step n produces the slice at
+x[n] from x[n] and H[n]. The zero arm is the empty prefix. This is
+ordinary induction on n. Existence follows by construction. For uniqueness,
+two solutions agreeing on the first n keys give the step identical
+histories and therefore agree on key n.
 
-```blade rejects
-let static n = 6
-static struct Tri { t: Int32<min=0, max=n-1>, k: Int32<min=0, max=n-1> } where k <= t
-let rec tri: Array<Float64 like Tri> =
-    match tri with
-    | zero -> zero
-    | prefix :: t -> prefix :: 1.0
-// ERROR: BL3030
-```
+For products and linear constrained domains, rank comparison is lexicographic
+comparison in factor order. The proof needs no runtime rank computation.
+A nonuniform read such as `h(i / 2, j)` remains meaningful. A current key,
+a future key or an absent key reads zero even if an alternative traversal
+has physically written that address. The guard is local to **history**.
+An absent key of the finished array retains the normal checked lookup.
+The trailing slice keeps its own subscript judgment.
 
-Pieces this plan would reuse, all on master:
+The initial product form requires a nonempty static domain and repeatable
+steps with full-key scalar history reads. Dense products may carry fixed
+plain slice axes. The keyed implementation supports one trailing plain
+axis. A condition on the key supplies a seed region. Guarded termination
+and differentiation of product induction require separate semantics.
+An arbitrary key table, a symmetry quotient, or a mask needs its own
+membership and enumeration proof before it can use this lowering.
 
-| Piece | Where | What it gives |
-|---|---|---|
-| lag classification of prefix reads | `TypeCheckSupport.recArrayMaxLag`, `recArrayWindowVerdict` | which reads are constant lags |
-| ring storage, snapshots of fixed rows, columns kept beside folds | rules `rec-window`, `rec-fold-ring` (G517) | storage that follows the reads |
-| a step that writes its row; a threaded step | rules `row-dest v1` (G520), `BLADE_REC_STEP_OMP` | a row of independent cells as one loop |
-| closed-form nests for linear domains | `StructIdxFence.domainPlanOf`, `CodeGenLoopNest.genDomainLoopHeader` | exact loop bounds, Fourier-Motzkin projected |
-| chunked axes | `Chunked<I, K>`, `segments` (structural/07) | a partition of an axis the types know |
-| the unique solution of a `let rec` | `proofs/BladeInduction.v` (`letrec_unique`) | the reason any legal order is correct; nested recursions are not modelled yet |
-
-## 3. The model
-
-A recurrence is three things.
-
-- **A domain** `D`: the index type of the array's leading `k` axes, the RECURSION AXES. A
-  rectangle (`P, Q`), or a `static struct` with linear conjuncts (a triangle, a band). The
-  remaining axes are the slice, as today.
-- **A cell rule**: the inductive arm, which now binds one ordinal per recursion axis and yields
-  the slice at that cell.
-- **Its reads**: each `prefix(e1, .., ek, ..)`. On each recursion axis the argument is either
-  `ordinal - c` with `c` a compile-time integer (a LAG, any sign) or anything else (a FREE
-  argument: a gather, a whole row).
-
-Today's `let rec` is the case `k = 1`: one recursion axis, the inner axes in the slice.
-
-**Productivity rule** (syntactic, the generalization of "the recursive occurrence sits at a
-strictly smaller extent"): reading a read's arguments in axis order, the first non-zero lag is
-positive and comes before any free argument. Such a read names a cell that is EARLIER in the
-lexicographic order of the axes. That order is well-founded on a finite domain, so the
-definition has exactly one solution, and the lexicographic sweep is always a legal way to build
-it. It is the order the interpreter uses and the order every lane falls back to.
-
-**Meaning.** The binding is the unique array on `D` that satisfies the cell rule, with `prefix`
-read as that array and every read outside `D` reading zero (decision D2). Nothing in the meaning
-names an order.
-
-**Legal orders.** Write each read as its lag vector `d` over the non-free axes. An integer vector
-`tau`, zero on every axis that some read leaves free, is a SCHEDULE when `tau . d >= 1` for every
-read. The cells with `tau . x = s` form FRONT `s`. No cell of a front reads another cell of it,
-so a front is a map: it vectorizes, and it threads under a licence. This is Lamport's hyperplane
-method for the uniform recurrence equations of Karp, Miller and Winograd. For the spigot the
-lags are `(1, 0)` and `(0, 1)`, the only small schedule is `tau = (1, 1)`, and the fronts are
-the anti-diagonals. For today's `let rec` the schedule is the leading axis and the fronts are
-the rows.
-
-**Reordering is exact.** Every cell is the same expression of the same inputs in every legal
-order. No value changes, so no licence is needed for the order (threads still need `where omp`,
-D6), and `test opt-diff` can compare bytes under the reproducible build.
-
-## 4. Surface (decision D1)
-
-Proposed: the inductive arm destructures the ordinal into the recursion axes. For a
-`static struct` domain these are its fields, positionally, as a `range<R>` kernel takes them.
+## 4. The motivating program
 
 ```blade sketch
-// positions counted from the right, k = len - i, so that both reads point backwards
-static struct Cells { p: Int32<min=0, max=passes-1>, k: Int32<min=0, max=len-1> } where k >= 30 * p
-type Part = Idx<2>                      // a cell keeps its remainder and hands on its carry
+type Pass = Idx<passes>
+type Position = Idx<len>
+type Part = Idx<2>
+static struct Cells { p: Nat<Pass>, k: Nat<Position> } where k >= 30 * p
 
-let rec spigot: Array<Float64 like Cells, Part> =
-    match spigot with
-    | zero -> zero
-    | prefix :: (p, k) -> prefix :: {
-        let i = Float64(len - k)                                 // the position; 1 is leftmost
-        let kept = if p > 0 then prefix(p - 1, k, 0) else 2.0    // the remainder of the pass above
-        let x = base * kept + prefix(p, k - 1, 1) * i            // the carry from the right: zero outside Cells
-        let carry = floor(x / (2.0 * i - 1.0))
-        [x - carry * (2.0 * i - 1.0), carry]
-    }
-let head = method_for(range<Pass>) <@> lambda(p) -> spigot(p, len - 1, 1) |> compute
+function firstDigits(base: Float64) -> Array<Float64 like Pass> = {
+    let rec spigot: Array<Float64 like Cells, Part> =
+        match spigot with
+        | zero -> zero
+        | prefix :: (p, k) -> prefix :: {
+            let i = Float64(len - k)
+            let kept = if p > 0 then prefix((p - 1, k), 0) else 2.0
+            let x = base * kept + prefix((p, k - 1), 1) * i
+            let carry = floor(x / (2.0 * i - 1.0))
+            [x - carry * (2.0 * i - 1.0), carry]
+        }
+    method_for(range<Pass>) <@> lambda(p) -> spigot((p, (len - 1 : Position)), 1) |> compute
+}
 ```
 
-(Position 1's special case is left out.) This one definition would stand for `pi_serial`,
-`pi_wave9` and `pi_tiles`. What the hand versions spell out falls out of it:
+As in the original sketch, position 1's special case is omitted. On the
+boundary k = 30p the key (p,k-1) is absent and supplies zero carry. The
+output has the Pass index because the consumer explicitly requests it.
+The final map in this block requests a complete column. When both ends
+are in the domain, all intermediate keys are valid by linearity. This
+allows the compiler to capture one scalar per pass while recycling old
+fronts. A module-level definition of spigot would expose its full value.
 
-- **The truncation.** A pass that starts at `k = 30 * p` reads its right neighbour outside
-  `Cells`, which is zero: "no carry enters". No `if` guards it and no cell outside is computed.
-- **The slant.** The fronts are `t = p + k`, so front `t` holds `p <= t / 31`. The program never
-  writes it.
-- **One division a cell.** The cell is a two-cell slice, as in `pi_serial` today.
-- **The output.** `spigot(p, len - 1, 1)` for every `p` is an EDGE of the domain (one recursion
-  axis fixed). Only the edge is stored (section 5).
+## 5. Derived enumeration and storage
 
-Because the slice is a cell or a small fixed row, **no row of varying length reaches the type
-system**. That was the cost of the first proposal (a `let rec` whose rows follow a slanted
-domain); it is deferred as D7.
+1. **Restriction and projection.** A linear inequality bounds its highest
+   field. Divide by the coefficient magnitude, rounding upper bounds down
+   and lower bounds up even for negative numerators. Difference constraints
+   retain their Fourier-Motzkin projection. General constraints can leave
+   empty inner runs. The compile-time counter, interpreter, C++ streams and
+   key builder, and LLVM share the same signed integer bounds.
+2. **Dependence.** A uniform read of x-d can be scheduled by a vector tau
+   when tau.d is positive for every dependence. Try weights 0, 1 and 2
+   with final weight 1, up to six factors. Minimize the bounding-box
+   span, breaking ties lexicographically. A nonuniform read, an unproved
+   projection or a mean width below eight keeps the canonical walk.
+   This deliberately conservative search includes (2,1,1) for Gauss-Seidel.
+3. **Reindexing.** Replace the final coordinate by s minus the weighted
+   sum of the other coordinates. Substitute into the original inequalities
+   and project again. For the spigot this gives p <= floor(s/31).
+   A front consists of all solutions at fixed s. The change of coordinates
+   is bijective because the eliminated coefficient is one.
+4. **Storage.** Full consumers retain canonical storage. For a final
+   fixed-cell read or a complete column map in a block, a smaller ring
+   with 1 + max(tau.d) slots retains the live fronts. Capture the result
+   at its write. A read
+   with lag L is still live at the next L fronts. Its slot cannot be
+   overwritten before then. The membership and prefix tests precede the
+   physical slot lookup. Escaping arrays, other consumers and unproved
+   cases retain the full buffer. In particular an order-sensitive fold
+   sees the canonical sequence.
+5. **Tiles.** Componentwise nonnegative dependencies stay nonnegative
+   under coordinatewise floor division by positive tile sizes. Between
+   distinct tiles the sum of tile coordinates therefore strictly decreases.
+   Two-dimensional tile fronts can use a regular `Chunked` factor's edge,
+   defaulting to 64 on unpartitioned axes. Intersect the tile with the
+   original bounds and walk its interior in canonical order. A
+   `where omp` licence after the tuple binder admits C++ teams over
+   independent tiles with the normal length cutoff. Other lanes retain
+   serial evaluation of the same partition.
+6. **Nested definitions.** Only a returned inner recurrence with proven
+   older-row reads and same-row inner lags can collapse into one product
+   step. The original is checked first. An outer `prefix(i,j-1)` inside
+   row i always reads zero. A flat history could observe the previous
+   cell there. Keep the nested definition in that case.
 
-The alternative surface is none at all: recognise the nested form of section 2. It stays valid
-and keeps the written order. Converging the two spellings to one emission is P6.
+## 6. Where the implementation lives
 
-## 5. What the compiler derives
+| Responsibility | Code |
+|---|---|
+| Product grammar and leading key | `ParserTypes.fs`, `ParserGrammar.fs`, `Ast.fs` |
+| Factor bounds, provenance, dense expansion | `StaticEval.fs`, `TypeCheckInferDecl.fs`, `TypeLower.fs`, `TypeCheckSupport.fs` |
+| Integer bounds and coordinate changes | `Types.fs`, `StructIdxFence.fs` |
+| History, traversal admission, ring and nested recognition | `TypeCheckDomainInduction.fs`, `TypeCheckInferRecArray.fs`, `TypeCheckInfer.fs` |
+| Physical storage and tile licence | `Lowering.fs`, `OptimizePlans.fs`, `CodeGen*.fs`, `Interp/Core.fs`, `EmitLlvm.fs` |
 
-One optimizer plan in the usual template: rule `rec-front v1`, gate `BLADE_REC_FRONT` in
-`optimizerGates`, an `admission { }` that records its first failed condition, a `blade plan`
-record either way, corpus witnesses, `opt-diff`.
+`blade plan` reports `rec-front` and `rec-window`. Setting
+`BLADE_REC_FRONT=0` retains the canonical traversal, and
+`BLADE_REC_WINDOW=0` retains full storage.
 
-1. **The schedule.** Search `tau` in `{-1, 0, 1}^k`, zero on free axes, `tau . d >= 1` for every
-   read. Take the one with the fewest fronts over the domain's bounding box, ties by a fixed
-   order (D4). None found: decline, keep the lexicographic sweep. For `k = 1` this reproduces
-   today's behaviour.
-2. **The front as a loop.** Drop one axis whose `tau` component is `+-1`. A front is then indexed
-   by the other axes, and every read is a constant shift into an earlier front: unit-stride
-   loads, the shape `row-dest` and the threaded step already handle for rows.
-3. **The front's bounds.** The domain's conjuncts are rewritten in `(s, remaining axes)` and
-   projected. This needs a bound with a floor or ceiling division (`p <= t / 31`), which
-   `domainPlanOf` declines today (section 2). Lifting that is useful on its own: it closes the
-   BL4010 class "a level's bound must have coefficient +-1 on its own field" for every declared
-   domain. It is P1.
-4. **Storage, from the consumers.** A whole use stores the array in its natural layout; fronts
-   are only the order of the writes. Otherwise a ring of `max(tau . d) + 1` fronts, plus a
-   capture of each edge or fixed cell a later statement reads, taken when it is written (the
-   snapshot and kept-column mechanisms of `rec-window` and G517). Folds over the array ride the
-   sweep as `rec-fold-ring` does.
-5. **Tiles.** When every lag is non-negative on every axis, rectangular tiles are legal and the
-   grid of tiles is the same recurrence one level up, with lags in `{0, 1}^k` (Wolf and Lam's
-   fully permutable nests). So the plan applies to itself: fronts of tiles, tiles of one front
-   in parallel, fronts of cells inside a tile. A tile's inputs are the faces of its neighbours,
-   `max lag` deep: what `pi_tiles` passes around by hand as `Port`.
-6. **Threads** over the tiles of a front, under `where omp` on the inductive arm (D6), subject to
-   the existing length cutoff.
+## 7. Validation and remaining work
 
-## 6. Out-of-core arrays
+The new witnesses are under `tests/corpus/domains` and
+`tests/corpus/recursive-arrays`. Check both optimizer settings, the
+interpreter and LLVM differentials, and the OpenMP lane. Include signed
+nonunit bounds, equal-sized named axes, boundary holes, a data-dependent
+gather, a snapshot overwritten by ring reuse and clipped final tiles.
 
-`let rec` was built so that a trajectory too large for memory is produced slab by slab along
-its leading axis. Front order would break that: one anti-diagonal touches every slab. Tiles
-restore it. A tile is a rectangle in the natural coordinates, so when a recursion axis is
-`Chunked<I, K>` the tile along it is the chunk. A chunk is then computed whole and written
-once, and chunks of one tile-front are independent. With no chunked axis and a whole-array
-consumer, the tile size is a machine parameter, a decision of the kind
-`plan-fastest-way-principles.md` calls parametric (that plan is itself unbuilt).
+The following engineering and validation work is still open.
 
-This section is the least checked part of the plan. Nothing here has been tried against the
-segmented-domain code or the Zarr write path, and the write terminal for recursions (P4 of
-`plan-rec-array-windowing.md`) is itself unbuilt.
+- Generalize point and column retention to other edges and multiple
+  consumers. A fold can travel with a reordered producer
+  only under its own reorder licence or a proof of identical order.
+- Implement a bounded-memory chunk writer and tile-face exchange. Alignment
+  with chunk boundaries alone still allocates the result. A pending Zarr
+  write terminal is described in `plan-rec-array-windowing.md`.
+- Extend the induction development in `proofs/BladeInduction.v` to the
+  finite-key reindexing lemma and certify projection and ring liveness.
+- Measure emitted programs against `pi_wave9` and `pi_tiles` at 1, 4,
+  8 and 16 threads. Retain the original 10% target. The hand-written C
+  results below establish potential gains only.
 
-## 7. Non-goals and refusals
-
-- **No general polyhedral scheduling.** Lags are compile-time constants. A read such as
-  `prefix(p / 2, k)` is a free argument, never an affine dependence to analyse.
-- **No systems of arrays.** Two arrays defined in terms of each other stay refused; quantities
-  that travel together are one cell with a small slice, as above.
-- **No effects.** A step over more than one recursion axis has no written order for a write to
-  keep, so a step that writes captured storage is refused (D3).
-- **No `while` guard** on a multi-axis arm in v1, and no differentiation through one: both
-  decline with a named reason.
-- **No change to `k = 1`.** Row-valued steps stay, and stay the right spelling when a row needs
-  an intermediate that all its cells share.
-
-## 8. Phases
-
-Each phase ends with its witnesses and one test block. The full suites run once at the end of a
-phase that changes emission.
-
-| Phase | Work | Gate to go on |
-|---|---|---|
-| P0 | **Measure, no compiler work.** Write three more recurrences twice in today's Blade, in written order and hand-skewed: edit distance (lags `(1,0)`, `(0,1)`, `(1,1)`), a binomial tree (a triangle), a Gauss-Seidel sweep (its schedule is `(2, 1, 1)`, which tests whether the search range of section 5 is too small). Record the gain, and where fronts lose (short fronts, a long narrow domain). | at least two of the three gain 2x on one thread; otherwise stop and record the verdict here |
-| P1 | Division bounds in closed-form domain nests (section 5, item 3), in all three lanes. Independent of recursion. | the skewed domain of section 2 streams; `domains/` witnesses; `opt-diff` |
-| P2 | The surface and its meaning: the multi-axis arm, the productivity rule, zero outside the domain, for rectangles and linear `static struct` domains. Lexicographic sweep in the interpreter and both compiled lanes; natural storage. | the values of `pi_serial`; `test interp`, `test llvm`; formalism 7.5 updated |
-| P3 | `rec-front v1`: schedule, front loop, ring of fronts, edge captures. | the section 4 program within 10% of `pi_wave9`'s hand-skewed time, and faster than it once the triangle is declared |
-| P4 | Tiles and threads. | within 10% of `pi_tiles` at 1, 4, 8 and 16 threads |
-| P5 | Chunked axes and the out-of-core terminal (section 6). | a trajectory larger than memory, written chunk by chunk, peak memory bounded by a tile-front |
-| P6 | The nested form of section 2 takes the same plan; a SAME-EMIT pin for the two spellings. | byte-identical emission |
-| P7 | Proofs: `letrec_unique` over a well-founded order on a finite domain; every legal schedule builds that solution; work is one question a cell. | `coqc` and `coqchk` clean, no axioms; `docs/proofs.md` rows |
-
-P1 and P0 are worth doing even if the rest is not. P2 without P3 gains no speed: it is the
-language change, and should not land alone.
+## 8. Measurement record
 
 ### 8.1 P0, measured (2026-12-18)
 
@@ -291,7 +257,7 @@ What the numbers say:
 2. **The search range must reach 2.** Gauss-Seidel's schedule is `(2, 1, 1)`, and with it all
    four reads land on the front before. Its fronts are stored over `(s, i)`, two of them: 2 MB
    where the written order streams a 69 MB grid. Part of its 10x is that, not vectors.
-3. **Where fronts lose (D5).** In C, at 120 million cells: fronts of 2 cells 1.2x, of 4 cells
+3. **Where fronts lose.** In C, at 120 million cells: fronts of 2 cells 1.2x, of 4 cells
    0.9x, of 8 cells 1.5x, of 16 cells 2.2x, of 30 cells 3.8x. The cutoff is about two vectors
    wide, far shorter than the omp cutoff.
 4. **By hand, the order costs more than it gains.** Against Blade's own written order the
@@ -315,32 +281,6 @@ Found on the way: a leak of one whole grid a sweep in the written-order Gauss-Se
 (a returned recursion whose step is a recursion; ledger G523, fixed); `rec-fold-ring` declines a
 rank-3 trajectory, so the hand-fronted Gauss-Seidel sums its answer inside the recurrence; and a
 `halo` traversal covers the interior only, so it cannot supply the zero edge a front needs.
-
-## 9. Decisions for the owner
-
-| | Question | Recommendation |
-|---|---|---|
-| D1 | Surface: a multi-axis ordinal `prefix :: (p, k)`, or only the nested form? | the ordinal: one admission rule, one error message, no pattern recognition across a function call. The nested form converges later (P6) |
-| D2 | A prefix read outside the domain: zero, or the checked subscript (BL8006) a sparse-shaped array gives today? | zero. It is the implicit zero history extended to every recursion axis, and it is what makes a truncated domain need no guards. The cost: a lag that runs off an edge by mistake is silent |
-| D3 | A multi-axis step that writes captured storage | refused (BL4005), as in an `omp` body |
-| D4 | Several legal schedules | fewest fronts, fixed tie-break, named in `blade plan`; no user control |
-| D5 | Where the front order loses (short fronts) | a length rule; below it, the lexicographic sweep. P0 puts the cutoff near 8 to 16 cells a front (section 8.1, item 3), far below the omp cutoff |
-| D6 | Threads | only under `where omp` on the arm; vectorizing a front needs no licence |
-| D7 | `k = 1` over a non-rectangular domain: rows whose length follows the domain (the first proposal) | defer. It needs slice types of varying extent through function parameters, and the cell form covers the case that raised it |
-
-## 10. Risks
-
-- **The prize may be narrow.** P0 answered this for three more recurrences (section 8.1): 4x to
-  10x for the two with a skewed order, 2x for the triangle. All four are small textbook
-  kernels; none is a user's program.
-- **Fronts are not always faster.** A front shorter than a vector, or a domain a few cells wide,
-  makes the as-written chain the better order. D5 must be a measured rule, not a guess.
-- **Three lanes.** The LLVM lane must not lose to the C++ lane; a phase that lands in C++ only
-  records a gap row and is not turned on by default.
-- **Contraction.** A cell compiled in a vector loop and in a scalar one may contract differently
-  under the default floating-point policy, as any map may. Byte equality is claimed for the
-  reproducible build only.
-- **Section 6 is unchecked** (said there).
 
 ## References
 

@@ -1,0 +1,17 @@
+// TEST: An older row and an earlier column can share a product history
+type P = Idx<19>
+type Q = Idx<21>
+let rec t: Array<Int64 like P, Q> =
+    match t with
+    | zero -> zero
+    | prev :: i -> prev :: {
+        let rec row: Array<Int64 like Q> =
+            match row with
+            | zero -> zero
+            | done :: j -> done :: {
+                if j == 0 then 1 else done(j - 1) + prev(i - 1, j)
+            }
+        row
+    }
+let v = t(2, 4)
+// EXPECT: v = 15

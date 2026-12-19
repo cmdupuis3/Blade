@@ -1157,7 +1157,7 @@ let programIdentifiers (program: Program) : System.Collections.Generic.HashSet<s
                 opt c.Guard; binders c.Body
         | ExprKind.ExprBlock (ss, fe) -> List.iter stmt ss; opt fe
         | ExprKind.ExprRecArray d ->
-            acc.Add d.Name |> ignore; acc.Add d.PrefixVar |> ignore; acc.Add d.StepVar |> ignore
+            acc.Add d.Name |> ignore; acc.Add d.PrefixVar |> ignore; acc.Add d.StepVar |> ignore; d.StepRest |> List.iter (fun n -> acc.Add n |> ignore)
             (match d.SeedArm with Some (n, se) -> acc.Add n |> ignore; binders se | None -> ())
             binders d.SliceExpr; opt d.Guard
         | ExprKind.ExprBinOp (_, _, l, r) -> each [ l; r ]

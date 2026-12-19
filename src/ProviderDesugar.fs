@@ -408,7 +408,7 @@ let private desugarModule (diags: ResizeArray<Blade.Diagnostics.Diagnostic>)
             tail |> Option.iter (scanExpr final)
         | ExprKind.ExprRecArray def ->
             let inner =
-                handles |> Set.remove def.Name |> Set.remove def.PrefixVar |> Set.remove def.StepVar
+                Set.difference handles (set (def.Name :: def.PrefixVar :: def.StepVar :: def.StepRest))
             def.SeedArm |> Option.iter (fun (seedVar, seedE) -> scanExpr (Set.remove seedVar inner) seedE)
             def.Guard |> Option.iter (scanExpr inner)
             scanExpr inner def.SliceExpr

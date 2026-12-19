@@ -968,6 +968,15 @@ a compact group: a compact read yields the canonical cell's value, not a row
 displays and parses as `SymIdx<k, <I₁, ..., I_d>>`, and an unrelated
 `SymIdx<k, P>` of the same extent does not unify with it.
 
+**Unrestricted products.** `type Grid = <Row, Col>` groups the factors
+into one leading key for induction. In arrays and ranges it erases to
+consecutive dense factors in declaration order, flattening nested products
+from left to right and preserving each factor's
+nominal identity and ordinary flat subscripts. A kernel over `range<Grid>`
+takes the same arguments as one over `range<Row, Col>`. The grouping
+distinguishes an inductive step over a cell of Grid from a step over a
+whole row of `Array<T like Row, Col>`.
+
 ### 3.3 Base index types
 
 | Type | Signature | Description | Hashable |
@@ -1116,6 +1125,14 @@ refused (BL4020). Either way the slot is SparseIdx-shaped: the output is a
 sparse array over the solution set (full-key reads `R((i, j))`, flat folds in
 lex order), a domain slot is the whole iteration space (`range<R, J>` is
 refused), and an empty domain warns and iterates zero times.
+
+An unbounded field spelled `p: Nat<Pass>` in a static struct inherits
+the box [0, extent(Pass)) from a named plain static index. The closed-form
+domain retains that factor's tag when supplying a kernel or inductive
+coordinate. A tuple key must respect those tags. Membership additionally
+requires the joint predicate. In a linear inequality with a nonunit
+coefficient on the last field, an upper bound rounds down and a lower
+bound rounds up, including for negative numerators.
 
 What is closed-form TODAY, consumer by consumer (bench gap G4; corpus
 `domains/`): a closed-form domain is never lowered to a key table to be
@@ -2784,6 +2801,24 @@ Running diagnostics ride the same sweep: a `reduce` over the recursive
 array (a CFL max, a loss trace) folds in enumeration order without a second
 pass. State continuation is a second definition seeded from the first's
 final slice.
+
+**Induction over a product key.** For a leading product or closed-form
+constrained domain D, `prefix :: (i, j)` destructures one key in D. Its
+components follow declaration order. At key x, a full history read at y
+returns the stored value exactly when y belongs to D and y precedes x
+lexicographically. Otherwise it returns the element zero. The trailing
+slice coordinates are ordinary subscripts. A completed array keeps
+ordinary key lookup, including the absent-key error. A cell condition
+can provide boundary values. This form requires a nonempty static domain,
+a repeatable step and complete history reads. The seed and guard arms
+remain specific to ordinary one-axis recursion.
+
+The inductive measure is the number of preceding keys. A nonconstant
+gather therefore requires no termination proof. If every actual dependency
+strictly decreases an affine function of the key, independent keys with
+equal function value can be evaluated as one front. The enumeration
+observable through the finished array and unlicensed folds remains the
+canonical one.
 
 #### 7.5.1 The `while` guard: iterate to convergence
 

@@ -572,6 +572,7 @@
     <Compile Include="src/TypeCheckInferUnits.fs" />
     <Compile Include="src/TypeCheckInferApply.fs" />
     <Compile Include="src/TypeCheckInferEntries.fs" />
+    <Compile Include="src/TypeCheckDomainInduction.fs" />
     <Compile Include="src/TypeCheckInferRecArray.fs" />
     <Compile Include="src/TypeCheckInferArrayOps.fs" />
     <Compile Include="src/TypeCheckInferIntrinsics.fs" />

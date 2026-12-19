@@ -742,6 +742,15 @@ let recordCompoundRepresentation (subject: string) (leadRank: int) (trailingDims
             [ $"representation: hashed SparseIdx (compound_index_t<{leadRank}>, lex-sorted tuple table + reverse hash)"
               $"rank-{leadRank} mask; {trail}" ]
 
+/// Both the packed key builder and the streaming nest use signed Euclidean bounds.
+let domainQuotientCpp (d: int64) (x: string) =
+    if d = 1L then x else
+    let m = abs d
+    let adjust = if d > 0L then "-", "<" else "+", ">"
+    let op, cmp = adjust
+    $"((({x}) / {m}LL) {op} ((({x}) %% {m}LL) {cmp} 0))"
+
+
 /// Emit the construction of a standalone `sparse_index_t<RANK>` -- the sparse
 /// twin of genCompoundIndexFromMask, keyed on the SparseKeysSource branch:
 ///
@@ -774,6 +783,7 @@ let genSparseIndexFromKeys (source: SparseKeysSource) (keysName: string option) 
         let var k = $"__d{k}"
         let affine (f: DomainAffine) =
             f.Coefs |> List.fold (fun acc (j, a) -> $"{acc} + {a}LL * {var j}") $"({f.Const}LL)"
+            |> domainQuotientCpp f.Divisor
         let boundExpr (isLower: bool) (b: DomainBound) =
             let fn = if isLower then "std::max<int64_t>" else "std::min<int64_t>"
             match b |> List.map affine with

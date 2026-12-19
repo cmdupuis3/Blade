@@ -1340,6 +1340,19 @@ and private renderAssignExpr(subst: SubstMap) (names: Map<IRId, string>) (target
 /// covers), so both IRAssign arms fall through to the raw target.
 and renderIndexStore (subst: SubstMap) (names: Map<IRId, string>) arr indices (valueStr: string) : string option =
     match inferExprType arr with
+    | ArrayElem { IndexTypes = { Extent = IRSparseKeys (SkDomain p) } :: tail } ->
+        // A full key returns a reference. In particular, the trailing
+        // component is an operator() argument, never a dense [] subscript.
+        match indices with
+        | first :: rest when rest.Length = tail.Length && rest.Length <= 1 ->
+            let key = match first with IRTuple xs -> xs | _ -> [first]
+            if key.Length <> p.Levels.Length then
+                Blade.Failure.unsupported "a domain store requires a full key"
+            let coords = key |> List.map (fun x -> $"(size_t)({exprToCppCore subst names x})") |> String.concat ", "
+            let extra = rest |> List.map (fun x -> $", {exprToCppCore subst names x}") |> String.concat ""
+            let lhs = exprToCppCore subst names arr
+            Some ($$"""{{lhs}}(std::array<size_t, {{key.Length}}>{ {{coords}} }{{extra}}) = {{valueStr}}""")
+        | _ -> Blade.Failure.unsupported "a domain store requires all trailing subscripts"
     | ArrayElem arrTy when isCompoundArrayType arrTy ->
         // G507: a full compound key names stored cells, never a dense ordinal.
         // Bind RHS, base and coordinates in source order, each exactly once.
@@ -2908,6 +2921,13 @@ and materializeInlineForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
     // formalism 7.5): a dense, statically shaped pool, allocated and NOT
     // filled -- allocate<> already returns uninitialized storage, and every
     // cell is written by the recursion before any read.
+    | IRUninit (ArrayElem ({ IndexTypes = { Extent = IRSparseKeys (SkDomain plan as src) } :: trailing } as at)) ->
+        let stride = trailing |> List.fold (fun n ix -> n * Option.get (Blade.IRPrint.tryEvalIntIR ix.Extent)) 1L
+        let elem = elemTypeToCpp at.ElemType
+        let k = plan.Levels.Length
+        let idx = $"{varName}_idx"
+        let decl = $$"""nested_array_utilities::Sparse<{{elem}}, {{k}}> {{varName}} { new {{elem}}[{{idx}}->cardinality * {{stride}}LL], {{idx}}, {{stride}}LL };"""
+        Some (genSparseIndexFromKeys src None k idx @ [decl], [MatDomain varName])
     | IRUninit (ArrayElem at) when at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1) ->
         let exts = at.IndexTypes |> List.map (fun ix -> Blade.IRPrint.tryEvalIntIR ix.Extent)
         if exts |> List.exists Option.isNone then None

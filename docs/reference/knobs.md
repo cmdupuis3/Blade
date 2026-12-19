@@ -3,7 +3,7 @@
 GENERATED from the registry in `src/Knobs.fs` by `blade test knobs --write`; do not edit by hand.
 `blade test knobs` fails when this page and the registry disagree.
 
-Every environment variable the compiler, the programs it compiles and the test harness read, 119 in all, grouped by kind. `blade test` is what the suite does with the knob for its run (cleared, pinned to a value, or left alone); `toolchain` says whether `blade.toolchain.json` is read when the variable is unset (`file`) and whether bare `blade setup` persists it (`persisted`). A knob marked *no notes* has no row in the hand-written notes, `docs/reference/knob-notes.md`.
+Every environment variable the compiler, the programs it compiles and the test harness read, 120 in all, grouped by kind. `blade test` is what the suite does with the knob for its run (cleared, pinned to a value, or left alone); `toolchain` says whether `blade.toolchain.json` is read when the variable is unset (`file`) and whether bare `blade setup` persists it (`persisted`). A knob marked *no notes* has no row in the hand-written notes, `docs/reference/knob-notes.md`.
 
 ## Policies
 
@@ -75,6 +75,7 @@ Every environment variable the compiler, the programs it compiles and the test h
 | `BLADE_TRANSPOSE_ELIDE` | optimizer gate | on | `1` / `on` on (the default); `0` / `off` off; `blade plan` records `declined -- disabled by` the knob | compiler | cleared | env only | The transpose normal form: chains compose to one permutation, identities vanish, read-only aliases share storage. |
 | `BLADE_CALL_ELIDE` | optimizer gate | on | `1` / `on` on (the default); `0` / `off` off; `blade plan` records `declined -- disabled by` the knob | compiler | cleared | env only | Call elision: a direct call folded or mapped once is jointly lowered at that site; no return pool. |
 | `BLADE_RECOMPUTE` | optimizer gate | on | `1` / `on` on (the default); `0` / `off` off; `blade plan` records `declined -- disabled by` the knob | compiler | cleared | env only | Recompute selection: a cheap map read by two to eight consumers is recomputed when the cost model proves it dominant. |
+| `BLADE_REC_FRONT` | optimizer gate | on | `1` / `on` on (the default); `0` / `off` off; `blade plan` records `declined -- disabled by` the knob | compiler | cleared | env only | Schedule independent cells of a product recurrence in exact affine fronts. |
 | `BLADE_REC_WINDOW` | optimizer gate | on | `1` / `on` on (the default); `0` / `off` off; `blade plan` records `declined -- disabled by` the knob | compiler | cleared | env only | Recursive-array windowing: a block or function-body let rec read at fixed rows is a K+1-row ring plus snapshots. |
 | `BLADE_GROUP_VIEW` | optimizer gate | on | `1` / `on` on (the default); `0` / `off` off; `blade plan` records `declined -- disabled by` the knob | compiler | cleared | env only | The structural group view: a structural group_by's rows point into the source pool, and ungroup shares it. |
 | `BLADE_GROUP_ROWMAP` | optimizer gate | on | `1` / `on` on (the default); `0` / `off` off; `blade plan` records `declined -- disabled by` the knob | compiler | cleared | env only | A top-level ungroup of a per-group map over a structural grouping shares the map's pool instead of copying it. |

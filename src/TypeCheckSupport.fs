@@ -194,7 +194,7 @@ let rec collectFreeVars (bound: Set<string>) (expr: Expr) : Set<string> =
             | Some (seedStep, seedExpr) ->
                 collectFreeVars (Set.add seedStep selfBound) seedExpr
             | None -> Set.empty
-        let sliceBound = selfBound |> Set.add def.PrefixVar |> Set.add def.StepVar
+        let sliceBound = Set.union selfBound (set (def.PrefixVar :: def.StepVar :: def.StepRest))
         // The `while` guard scopes like the slice -- prefix/step are its
         // binders; anything else it reads is a genuine capture. Missing this
         // walk would silently drop guard captures from closure conversion.
@@ -2057,6 +2057,22 @@ let internal subscriptSlotPairs (arrTy: IRArrayType) (args: TypedExpr list) : (T
         let n = min xs.Length ys.Length
         List.zip (List.truncate n xs) (List.truncate n ys)
     match arrTy.IndexTypes, args with
+    | ({ Extent = IRSparseKeys (SkDomain p) } as h) :: rest, a0 :: more ->
+        // Keep the integral and nominal judgments of each field. Literal
+        // membership is checked by the lookup (or the earlier-key guard),
+        // including for domains with negative lower bounds.
+        let xs =
+            match a0.Kind with
+            | TExprTuple xs -> xs
+            | _ when p.Levels.Length = 1 -> [a0]
+            | _ -> []
+        let pairs =
+            if xs.Length > p.Levels.Length then [] else
+            (xs, List.take xs.Length p.Levels) ||> List.zip
+            |> List.choose (fun (x, l) ->
+                if x.Kind.IsTExprWildcard || (subscriptLiteralValue x).IsSome then None
+                else Some (x, { h with Rank = 1; IxKind = IxKPlain; Tag = l.Axis }))
+        pairs @ zipTrunc more rest
     | h :: rest, a0 :: more when (h.IxKind = IxKCompound || h.IxKind = IxKSparse) && a0.Kind.IsTExprTuple ->
         (a0, h) :: zipTrunc more rest
     | ixs, _ ->
@@ -11408,7 +11424,7 @@ let rec internal recBindersOf (e: Expr) : Set<string> =
          | ExprKind.ExprLambda (ps, _, _) -> add (ps |> List.map _.Name)
          | ExprKind.ExprMatch (_, cases) -> for c in cases do add (Blade.StaticEval.collectPatternBindings c.Pattern)
          | ExprKind.ExprRecArray d ->
-             add [ d.Name; d.PrefixVar; d.StepVar ]
+             add (d.Name :: d.PrefixVar :: d.StepVar :: d.StepRest)
              d.SeedArm |> Option.iter (fun (s, _) -> add [ s ])
          | ExprKind.ExprBlock (ss, _) -> for s in ss do names <- Set.union names (recStmtBinders s)
          | _ -> ())
@@ -11544,7 +11560,7 @@ let internal recArrayTailReads (name: string) (tail: Stmt list) (final: Expr opt
             | ExprKind.ExprMatch (_, cases)
                     when cases |> List.exists (fun c -> Set.contains name (Blade.StaticEval.collectPatternBindings c.Pattern)) ->
                 fail $"a match arm rebinds `{name}`"; Some x
-            | ExprKind.ExprRecArray d when d.Name = name || d.PrefixVar = name || d.StepVar = name ->
+            | ExprKind.ExprRecArray d when d.Name = name || d.PrefixVar = name || d.StepVar = name || List.contains name d.StepRest ->
                 fail $"a later recursive array rebinds `{name}`"; Some x
             | _ -> None) e |> ignore
     and scanStmt (s: Stmt) : unit =

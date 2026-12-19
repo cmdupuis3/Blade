@@ -11575,7 +11575,15 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                    forLoopFrom ind varName "__cbk" "__cbe" ],
                  [ $"{ind}}}" ])
             else (head, [ forLoopFrom ind varName loStr hiStr ], [])
-        | None -> ([], [ forLoopFrom ind varName loStr hiStr ], [])
+        | None ->
+            let omp =
+                match (Blade.OptimizePlans.plans ()).FrontTiles |> Map.tryFind vid with
+                | Some work when ompThreadEmissionEnabled () && Blade.OptimizeGates.recStepOmpEnabled () ->
+                    let cutoff = int64 (Blade.Knobs.ompMinLengthValue ())
+                    let count = max 2L ((cutoff + work - 1L) / work)
+                    [ $"{ind}#pragma omp parallel for schedule(static) if (({hiStr}) - ({loStr}) >= {count}LL)" ]
+                | _ -> []
+            ([], omp @ [ forLoopFrom ind varName loStr hiStr ], [])
     let code =
         forceCode
         @ chainHead

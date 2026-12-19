@@ -1659,6 +1659,9 @@ and lowerTypedBlock env (stmts: TypedStmt list) (finalExpr: TypedExpr option) : 
                 // UNFILLED pool instead of lowering the checked zero former.
                 // The former was still type-checked against the declared
                 // annotation, so the binding's type is the annotation's.
+                | ArrayElem { IndexTypes = { Extent = IRSparseKeys (SkDomain _) } :: _ }
+                    when binding.Name.StartsWith Blade.IR.recUninitBufferPrefix && binding.Value.Kind.IsTExprZero ->
+                    IRUninit binding.Type
                 | ArrayElem at when binding.Name.StartsWith Blade.IR.recUninitBufferPrefix
                                     && at.IndexTypes |> List.forall (fun ix ->
                                            ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1
@@ -1726,6 +1729,12 @@ and lowerTypedBlock env (stmts: TypedStmt list) (finalExpr: TypedExpr option) : 
             let dummyId = env.Builder.FreshId()
             IRLet (dummyId, lowered, rest')
         | TStmtForIn (varName, varId, lo, hi, bodyStmts) ->
+            // Only an internal domain nest can carry the reserved tile marker.
+            match Blade.TypeCheckDomainInduction.tileWork varName with
+            | Some work ->
+                Blade.OptimizePlans.updatePlans (fun plans ->
+                    { plans with FrontTiles = Map.add varId work plans.FrontTiles })
+            | None -> ()
             let loIR = lowerTypedExpr env lo
             let hiIR = lowerTypedExpr env hi
             let innerEnv = bindTypedVar varName varId env

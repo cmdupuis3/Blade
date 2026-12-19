@@ -333,6 +333,22 @@ let isDeclaredArrayAlias (env: TypeEnv) (name: string) : bool =
     | Some (TDIAlias t) -> (match t with ArrayElem _ -> true | _ -> false)
     | _ -> false
 
+/// Products associate in their written order. Expand a named subproduct
+/// before computing the tag, the subscript arity or the induction pattern.
+let productFactors env factors =
+    let rec expand seen ty =
+        match ty with
+        | TyProduct xs -> List.collect (expand seen) xs
+        | TyNamed (n, []) ->
+            match lookupTypeDef n env with
+            | Some (TDIIndexType (_, _, TyProduct xs)) ->
+                if Set.contains n seen then
+                    raise (TypeErrorRaised (IndexTypeErr $"cyclic product factor '{n}'", None))
+                List.collect (expand (Set.add n seen)) xs
+            | _ -> [ty]
+        | _ -> [ty]
+    List.collect (expand Set.empty) factors
+
 let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
     match ty with
     | TyInt32 -> IRTScalar ETInt32
@@ -735,6 +751,7 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
     // TyEquivIdx) preserve the IRTArray-with-Float64 shape -- what a
     // SymIdx<r, n> value-level type should mean isn't decided. No test
     // exercises these paths; the wrong shape is a dead-code latent bug.
+    | TyProduct _ -> raise (TypeErrorRaised (IndexTypeErr "a product index belongs in an array or range", None))
     | TyIdx extent ->
         // Value-position TyIdx lowers to IRTIdxTagged wrapping int64.
         // Per Option C: index values are int64 tagged with a nominal
@@ -855,7 +872,7 @@ and lowerElemType env ty : IRType =
             let underlying = EnumValue.underlyingElemType values
             IRTIdxTagged (IRTScalar underlying, IRefNamed ident)
         | _ -> lowerTypeExpr env ty   // struct, sum, alias, type variable, etc.
-    | TyIdx _ | TySymIdx _ | TyAntisymIdx _ | TyOrbIdx _ | TyHermitianIdx _ ->
+    | TyProduct _ | TyIdx _ | TySymIdx _ | TyAntisymIdx _ | TyOrbIdx _ | TyHermitianIdx _ ->
         // Raw index type syntax in element position (e.g., Array<Idx<3> like ...>).
         // Anonymous-tag preservation here is deferred: collapses to bare
         // int64, losing index identity (named tags are preserved elsewhere).
@@ -975,6 +992,15 @@ and symPowerIndexRecord env (id: IRId) (rank: int) (symmetry: SymmetryClass)
 /// factor has no row-major position to fold to and is refused (BL4003).
 and productFrameIndexRecord env (id: IRId) (rank: int) (symmetry: SymmetryClass)
                             (factorTys: TypeExpr list) : IRIndexType =
+    let factorTys = productFactors env factorTys
+    if symmetry = SymNone && rank = 1 then
+        for ty in factorTys do
+            match ty with
+            | TyNamed (n, []) ->
+                match lookupTypeDef n env with
+                | Some (TDIIndexType _) | Some (TDIEnumIdx _) -> ()
+                | _ -> raise (TypeErrorRaised (IndexTypeErr $"expected an index type for product factor '{n}'", None))
+            | _ -> ()
     let factors = factorTys |> List.map (lowerIndexType env 0)
     let admissible (r: IRIndexType) =
         r.Rank = 1 && r.Symmetry = SymNone && List.isEmpty r.Dependencies
@@ -988,7 +1014,10 @@ and productFrameIndexRecord env (id: IRId) (rank: int) (symmetry: SymmetryClass)
             factors |> List.map _.Extent
             |> List.reduce (fun a b ->
                 match a, b with
-                | IRLit (IRLitInt x), IRLit (IRLitInt y) -> IRLit (IRLitInt (x * y))
+                | IRLit (IRLitInt x), IRLit (IRLitInt y) ->
+                    if x > 0L && y > System.Int64.MaxValue / x then
+                        raise (TypeErrorRaised (IndexTypeErr "product cardinality exceeds Int64", None))
+                    IRLit (IRLitInt (x * y))
                 | _ -> IRBinOp (IRElementwise, IRMul, a, b, SrcLoc.Nowhere))
         let tag =
             mkProductTag (factors |> List.map (fun f ->
@@ -1117,6 +1146,7 @@ and resolveSparseKeysSource (env: TypeEnv) (keysExpr: Expr) : Result<SparseKeysS
 and lowerIndexType env (_position: int) (ty: TypeExpr) : IRIndexType =
     let id = env.Shared.Builder.FreshId()
     match ty with
+    | TyProduct factors -> productFrameIndexRecord env id 1 SymNone factors
     | TyIdx extent ->
         { Id = id; Rank = 1; Extent = lowerExtentExpr env extent
           Symmetry = SymNone; Tag = None; IxKind = IxKPlain; Kind = SDimension; Dependencies = [] }
@@ -1242,6 +1272,22 @@ and lowerIndexType env (_position: int) (ty: TypeExpr) : IRIndexType =
                                   | None -> false) ->
             (match Blade.StructIdxSpec.domainRoute (staticEnvOf env) name with
              | Ok (Blade.StructIdxSpec.DomainClosedForm plan) ->
+                 let fields = env.StructStatics[name].FieldDecls
+                 let levels =
+                     (plan.Levels, fields) ||> List.map2 (fun level field ->
+                         match field.Type with
+                         | TyNamed ("Nat", [TyNamed (axis, [])]) when not (env.Units.ContainsKey axis) ->
+                             match lookupTypeDef axis env with
+                             | Some (TDIIndexType (ident, { Extent = IRLit (IRLitInt n) }, TyIdx _)) ->
+                                 // Only issue a proof for a box wholly within its factor.
+                                 let constants bs = bs |> List.filter (fun f -> f.Coefs.IsEmpty)
+                                 if constants level.Lo |> List.exists (fun f -> f.Const >= 0L)
+                                    && constants level.Hi |> List.exists (fun f -> f.Const < n) then
+                                     { level with Axis = Some ident }
+                                 else raise (TypeErrorRaised (IndexTypeErr $"field '{field.Name}' exceeds its index type '{axis}'", None))
+                             | _ -> level
+                         | _ -> level)
+                 let plan = { plan with Levels = levels }
                  { Id = id; Rank = plan.Levels.Length; Extent = IRSparseKeys (SkDomain plan)
                    Symmetry = SymNone; Tag = Some "__sparseidx"; IxKind = IxKSparse
                    Kind = SDimension; Dependencies = [] }
@@ -1479,6 +1525,9 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
             Kind = SDimension
             Dependencies = []
         }]
+    | TyProduct factors ->
+        productFrameIndexRecord env (env.Shared.Builder.FreshId()) 1 SymNone factors |> ignore
+        productFactors env factors |> List.mapi (fun i t -> lowerIndexType env (position + i) t)
     | TyNamed (n, _) ->
         // DepIdx aliases: recurse on the stored body so the multi-record
         // expansion (outer + inner, linked by Dependencies) runs at the use
@@ -1491,7 +1540,7 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
         // `type A = DepIdx<...>`) are not handled: registerTypeDecl routes
         // that to TDIAlias, not TDIIndexType.
         match lookupTypeDef n env with
-        | Some (TDIIndexType (_, _, (TyDepIdx _ as body))) ->
+        | Some (TDIIndexType (_, _, ((TyProduct _ | TyDepIdx _) as body))) ->
             lowerIndexTypeList env position body
         | _ ->
             [lowerIndexType env position ty]
@@ -1515,6 +1564,17 @@ let elemTypeForIterationIndex (idx: IRIndexType) : IRType =
         IRTIdxTagged (IRTScalar ETInt64, IRefNamed name)
     | _ ->
         IRTScalar ETInt64
+
+/// A restricted product carries one provenance per field, even when two
+/// factors have the same extent. Other multi-component slots share one base.
+let iterationComponentTypes (idx: IRIndexType) =
+    match idx.Extent with
+    | IRSparseKeys (SkDomain p) ->
+        p.Levels |> List.map (fun l ->
+            match l.Axis with
+            | Some axis -> IRTIdxTagged (IRTScalar ETInt64, IRefNamed axis)
+            | None -> IRTScalar ETInt64)
+    | _ -> List.replicate idx.Rank (elemTypeForIterationIndex idx)
 
 // Co-iteration shape agreement (multi-axis co-iteration)
 

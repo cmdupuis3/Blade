@@ -951,6 +951,9 @@ type OptimizerPlans =
     { /// OptimizeHoist.fs, HoistDeclTable: (minted callable id, where it is
       /// located), NEWEST first (`all` reverses it to mint order).
       HoistDecls: (IRId * HoistDeclSource) list
+      /// Induction proves tile independence. Map the tile iterator to the
+      /// nominal work per tile for the team's length cutoff.
+      FrontTiles: Map<IRId, int64>
       HotRow: HotRowFamily
       EpilogueLegs: EpilogueLegsFamily
       /// OptimizeMemberHoist.fs, MemberHoistTable: host id -> its plans, in plan order.
@@ -997,6 +1000,7 @@ type OptimizerPlans =
 /// THE ONE CONSTRUCTOR: every per-compilation table, empty, with the given probes.
 let newOptimizerPlans (probes: PlanProbes) : OptimizerPlans =
     { HoistDecls = []
+      FrontTiles = Map.empty
       HotRow =
           { HotRow = { ByProducer = Map.empty; ByConsumer = Map.empty }
             CellFold = { ByLoop = Map.empty; ByFoldLet = Map.empty }

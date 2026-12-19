@@ -1391,6 +1391,13 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     // formalism 7.5). The compiled lanes leave it unfilled; zeros here are
     // what the old fill wrote, and no read can tell them apart -- every cell
     // is written before it is read, which is the license the node carries.
+    | IRUninit (ArrayElem ({ IndexTypes = { Extent = IRSparseKeys (SkDomain plan) } :: trailing } as at)) ->
+        let keys = Blade.Types.enumerateDomain plan |> Array.ofList
+        let rankOf, card = ArrayOps.buildSparseIndex keys
+        let stride = trailing |> List.fold (fun n ix -> n * Option.get (Blade.IRPrint.tryEvalIntIR ix.Extent)) 1L
+        let pool = ArrayOps.allocDense at.ElemType [] [|card * stride|]
+        VSparse { ElemType = at.ElemType; IndexTypes = at.IndexTypes; LeadRank = plan.Levels.Length
+                  Keys = keys; RankOf = rankOf; Cardinality = card; TrailingStride = stride; Data = pool.Data }
     | IRUninit (ArrayElem at) ->
         let extents =
             at.IndexTypes
@@ -1747,19 +1754,23 @@ and evalAssign (st: InterpState) (env: Env) (target: IRExpr) (v: Value) : unit =
              | IRTuple coords :: trailing when coords.Length = sv.LeadRank ->
                  match classifyCompoundIndexTuple sv.LeadRank coords with
                  | CompoundFull ->
-                     if sv.IndexTypes.Length <> 1 || sv.TrailingStride <> 1L || not trailing.IsEmpty then
-                         raise (InterpUnsupported "sparse assignment with trailing axes/indices is not supported")
-                     // evalExpr already evaluated the RHS, then the target
-                     // above; evaluate packed key coordinates once in order,
-                     // before key lookup. No trailing offset is admitted.
                      let key = coords |> List.map (fun e -> toI64 (evalExpr st env e)) |> Array.ofList
                      let r = ArrayOps.sparseLinearize sv key
+                     let offset =
+                         match trailing, sv.IndexTypes.Tail with
+                         | [], [] -> 0L
+                         | [e], [_] ->
+                             let t = toI64 (evalExpr st env e)
+                             if t < 0L || t >= sv.TrailingStride then
+                                 raise (InterpUnsupported "invalid sparse trailing offset")
+                             t
+                         | _ -> raise (InterpUnsupported "partial or multi-trailing sparse assignment")
                      let compact =
                          { ElemType = sv.ElemType
                            IndexTypes = []
                            Extents = [| sv.Cardinality * sv.TrailingStride |]
                            Data = sv.Data }
-                     ArrayOps.writeCell compact [int64 r] v
+                     ArrayOps.writeCell compact [int64 r * sv.TrailingStride + offset] v
                  | CompoundPartial _ -> raise (InterpUnsupported "partial/wildcard sparse assignment is not supported")
              | _ -> raise (InterpUnsupported "sparse assignment requires a full packed key")
          | _ -> raise (InterpUnsupported "IRAssign to non-array index target"))

@@ -1317,6 +1317,7 @@ type MaterializedAlloc =
     /// A bare `T* Name = new T[n]` scratch buffer (sort's permutation table).
     /// Freed with `delete[] Name`.
     | MatRawBuf of Name: string
+    | MatDomain of Name: string
 
 /// Module-level OpenMP test-mode flag: when set, parallel loop nests emit
 /// thread-coverage instrumentation (each region records which OpenMP threads

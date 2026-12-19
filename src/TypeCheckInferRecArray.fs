@@ -77,7 +77,18 @@ let rec recArrayLower (ie: InferEntries) (env: TypeEnv) (annot: TypeExpr) (annot
         | Some recognized -> recognized, true
         | None -> def, false
     let synAt k = mkExpr span k
+    let product =
+        match annot with
+        | TyArray (_, TyProduct _ :: _) -> true
+        | TyArray (_, TyNamed (n,[]) :: _) ->
+            match lookupTypeDef n env with
+            | Some (TDIIndexType (_,_,TyProduct _)) -> true
+            | _ -> false
+        | _ -> false
     match annotTy with
+    | ArrayElem at when product || not def.StepRest.IsEmpty ||
+                        (match at.IndexTypes with { Extent = IRSparseKeys (SkDomain { Levels = [_] }) } :: _ -> true | _ -> false) ->
+        Blade.TypeCheckDomainInduction.lower None ie env annot annotTy at def span
     | ArrayElem at when not at.IndexTypes.IsEmpty ->
         recArrayLowerArray ie env at def annot synAt window span replayRows guardIsBestEffort annotTy
     | _ ->

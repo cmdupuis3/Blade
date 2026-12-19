@@ -1,0 +1,16 @@
+// TEST: A fixed early point survives reuse of its front
+type Row = Idx<19>
+type Col = Idx<21>
+type Grid = <Row, Col>
+function early(x: Int64) -> Int64 = {
+    let rec table: Array<Int64 like Grid> =
+        match table with
+        | zero -> zero
+        | h :: (i, j) -> h :: {
+            if i == 0 && j == 0 then x
+            else h(i - 1, j) + h(i, j - 1)
+        }
+    table(3, 4)
+}
+let answer = early(2)
+// EXPECT: answer = 70
