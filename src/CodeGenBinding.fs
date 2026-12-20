@@ -11487,6 +11487,11 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
     | Ok result -> result
     | Error censusLines ->
     let forceCode = forceCode @ censusLines
+    let band = genFrontBandPipeline ctx binding builder vid loStr hiStr bodyLets _bodyFinal forceCode
+    match band with
+    | Ok result -> result
+    | Error bandCensus ->
+    let forceCode = forceCode @ bandCensus
     // Deterministic deallocation: ONE loop-body frame, pushed AFTER
     // forceDeferredPositionalReads above (whose materializations belong to the
     // OUTER scope and must not be freed per iteration). Registrations always land
@@ -11631,6 +11636,82 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
     (code, ctx')
 
 
+
+/// A band plan keeps its ordinary serial nest unless the two for-ranges
+/// survive exactly. The lambda body uses the usual binding emitter and owns
+/// one allocation frame per tile, just as a serial loop iteration does.
+and genFrontBandPipeline (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder)
+                         (vid: IRId) (loStr: string) (hiStr: string)
+                         (bodyLets: (IRId * IRExpr) list) (bodyFinal: IRExpr)
+                         (forceCode: string list) : Result<string list * CodeGenContext, string list> =
+    let ind = indentStr ctx
+    let declined why = Error [ind + "// " + ompSuppressedPhrase why]
+    match (Blade.OptimizePlans.plans ()).FrontBands |> Map.tryFind vid with
+    | None -> Error []
+    | Some _ when not (ompThreadEmissionEnabled ()) -> declined (ompThreadsSuppressedReason ())
+    | Some _ when not (Blade.OptimizeGates.recStepOmpEnabled ()) -> declined "disabled by BLADE_REC_STEP_OMP"
+    | Some work ->
+        let shape =
+            match bodyLets, bodyFinal with
+            | [(_, IRForRange (av,alo,ahi,tile))], IRLit IRLitUnit
+            | [], IRForRange (av,alo,ahi,tile) ->
+                let depends e = existsIRExpr (function IRVar (id,_) when id = vid -> true | _ -> false) e
+                if depends alo || depends ahi then None else Some (av,alo,ahi,tile)
+            | _ -> None
+        match shape with
+        | None -> declined "band pipeline: expected one inner for-range with block-independent bounds"
+        | Some (av,alo,ahi,tile) ->
+            let tileLets, tileFinal = unrollLetChain tile
+            if tileFinal <> IRLit IRLitUnit then
+                declined "band pipeline: the tile no longer ends in unit"
+            else
+            let tileLets = tileLets |> List.collect (fun (id,v) ->
+                let hv, v = hoistFreshPoolCallArgs builder v
+                hv @ [(id, v)])
+            let jName, aName = $"__kv{vid}", $"__kv{av}"
+            let tileCtx = ctx |> addVarName vid jName |> addVarName av aName
+            let aloStr, ahiStr = exprToCppCtx ctx alo, exprToCppCtx ctx ahi
+            let local suffix = avoidUserSpelled ($"__band_{binding.Id}_{suffix}")
+            let jl, jh, al, ah = local "jl", local "jh", local "al", local "ah"
+            let nj, na = local "blocks", local "bands"
+            let cutoff = Blade.Knobs.ompMinLengthValue ()
+            let count = max 2L (cutoff / work + (if cutoff % work = 0L then 0L else 1L))
+            let escapes = computeScopeEscapes tileCtx LoopScope tileLets
+            let depth = allocScopeDepth ()
+            pushAllocScope SLoop escapes
+            let tileCode, frees =
+                try
+                    let code, _ =
+                        tileLets |> List.fold (fun (acc, accCtx) (id,value) ->
+                            setAllocOwner (Some id)
+                            let tempName = localVarName id
+                            let rowDest = Blade.OptimizeRowDest.RowDestTable.trySlice id
+                            rowDest |> Option.iter (fun p -> p.Taken.Value <- true)
+                            let temp = { Id = id; Name = tempName; Type = inferExprType value
+                                         Value = value; IsConst = true; IsMutable = false }
+                            let code, next = genBinding { accCtx with Indent = ctx.Indent + 2 } temp builder
+                            rowDest |> Option.iter (fun p ->
+                                suppressAllocName tempName
+                                Blade.OptimizeRowDest.recordRowDestTaken p)
+                            acc @ code, { next with Indent = ctx.Indent }) ([],tileCtx)
+                    setAllocOwner None
+                    code, popAllocScopeFrees (ind + "        ")
+                finally truncateAllocScopeStack depth
+            recordOmpConstruct "" "omp parallel (blade_band_pipeline)"
+                $"banded front ring, lead 1, one team from {count} tiles up"
+            let code =
+                forceCode @
+                [ ind + "{"
+                  $"{ind}    const int64_t {jl} = {loStr}, {jh} = {hiStr};"
+                  $"{ind}    const int64_t {al} = {aloStr}, {ah} = {ahiStr};"
+                  $"{ind}    const int64_t {nj} = {jh} - {jl}, {na} = {ah} - {al};"
+                  // Compare the product to count without overflowing, even for
+                  // an optimized bound much larger than the original constant.
+                  $"{ind}    blade_band_pipeline({jl}, {jh}, {al}, {ah}, 1LL,"
+                  $"{ind}        {na} > 0 && {nj} > 0 && {nj} >= ({count}LL / {na} + (({count}LL %% {na}) != 0 ? 1 : 0)),"
+                  $"{ind}        [&](int64_t {jName}, int64_t {aName}) {{" ]
+                @ tileCode @ frees @ [ind + "    });"; ind + "}"]
+            Ok (code, addVarName binding.Id (bindingCppName binding) ctx)
 
 /// Wave 3, E-G5 (bench gap G5; `Blade.Optimize.RecStepTable`): the TIME loop
 /// of a `let rec` whose step's final map carried `where omp` -- the loop

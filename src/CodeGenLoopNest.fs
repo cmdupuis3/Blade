@@ -4933,6 +4933,8 @@ let runtimeHeaderNames : string list =
       // beside it, and hashed into the exe cache key with every other name in
       // this list.
       "blade_tiles.h"
+      // Licensed front-ring pipeline, C++ only; included only for a band plan.
+      "blade_band_pipeline.hpp"
       // The explicit K-lane vector fold forms (blade_fold::dot / sq / dot3 /
       // sum, review items M9 / M14) and the Path B chunk partition
       // (blade_fold::chunk_lo). INCLUDED only by a program with a licensed

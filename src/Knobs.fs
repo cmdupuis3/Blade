@@ -269,6 +269,16 @@ let siblingFolds =
 let recStepOmp =
     gateOn "BLADE_REC_STEP_OMP" []
         "The threaded let rec step: a `where omp` final map runs the whole time loop on one thread team."
+let recBandRows =
+    knob "BLADE_REC_BAND_ROWS" Policy [ Compiler ] "the first regular Chunked edge, else clamp(rows / 48, 64, 256) rounded down to a multiple of 8"
+        [ v "<n>" "positive rows per band, clamped to H + 1 through rows; malformed values use the default" ]
+        Cleared EnvOnly true
+        "Row extent of a licensed front-ring band; admission also checks representable buffer sizes."
+let recBandFronts =
+    knob "BLADE_REC_BAND_FRONTS" Policy [ Compiler ] "the second regular Chunked edge, else max(64, 131072 / band rows)"
+        [ v "<n>" "positive fronts per block; malformed values use the default" ]
+        Cleared EnvOnly true
+        "Front extent of a licensed front-ring block; the face retains two blocks plus the dependence depth."
 let memberHoist =
     gateOn "BLADE_MEMBER_HOIST" [ v "linear / bitmap / hash" "force that search structure, for A/B" ]
         "Membership hoisting: per-cell contains(B, x) probes read one search structure built over B before the host."
@@ -683,7 +693,7 @@ let all : Knob list =
     [ openblasDir; blas; blasPrefer; cublas; memcheck; ompThreads; ompMinLength; fpRepro; fpReassoc
       adHaloGather; adGatherFuse; adCheckpoint; adReplayPrune; blockFloat
       fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; cellEpilogue; compactionFusion
-      compactRowClasses; siblingFolds; recStepOmp; memberHoist; hashJoin; joinReport
+      compactRowClasses; siblingFolds; recStepOmp; recBandRows; recBandFronts; memberHoist; hashJoin; joinReport
       joinSelection; streamGroupAgg; epilogueLegs; groupAgg; computeElide; gatherElide
       decompactFold; sortForm; joinAgg; luCompanion; foldMapElide; siblingMaps
       joinProducer; streamGroupFold; streamMaskReplay; sortTerminal; streamFoldFuse
@@ -909,6 +919,10 @@ let ompMinLengthDefault = 500000L
 /// thread team. Unset, negative or malformed = the default.
 let ompMinLengthValue () : int64 =
     Parse.int64OrMore 0L (raw ompMinLength) |> Option.defaultValue ompMinLengthDefault
+
+/// Positive band overrides; read on each admission, never cached.
+let recBandRowsValue () : int64 option = Parse.int64OrMore 1L (raw recBandRows)
+let recBandFrontsValue () : int64 option = Parse.int64OrMore 1L (raw recBandFronts)
 
 /// BLADE_PRINT_BITS as the compiled programs read it (`Parse.printBits`).
 let printBitsOn () : bool =

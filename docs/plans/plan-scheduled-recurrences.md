@@ -177,6 +177,17 @@ fronts. A module-level definition of spigot would expose its full value.
    `where omp` licence after the tuple binder admits C++ teams over
    independent tiles with the normal length cutoff. Other lanes retain
    serial evaluation of the same partition.
+   Where the ring of item 4 is admitted, the licence takes BANDS of the
+   ring instead (2026-12-19, section 8.4). The first coordinate is cut into
+   bands of P rows and the fronts into blocks of W. A band runs a block once
+   the band above has finished it, and at most one block ahead of the band
+   below; no barrier separates the blocks. A band owns its rows of the ring,
+   behind a halo of the H rows above it (H is the largest row lag), so every
+   cell reads the ring and the inner loop is the one of item 4. Its last H
+   rows go down through a face of 2 W + depth fronts, copied out after each
+   front and into the halo below before each front. The storage is the ring
+   plus bands x (2 W + depth) x H cells. Block-major order is the serial
+   meaning, which the interpreter and the LLVM lane run.
 6. **Nested definitions.** Only a returned inner recurrence with proven
    older-row reads and same-row inner lags can collapse into one product
    step. The original is checked first. An outer `prefix(i,j-1)` inside
@@ -210,15 +221,16 @@ The following engineering and validation work is still open.
 - Generalize point and column retention to other edges and multiple
   consumers. A fold can travel with a reordered producer
   only under its own reorder licence or a proof of identical order.
-- Implement a bounded-memory chunk writer and tile-face exchange. Alignment
-  with chunk boundaries alone still allocates the result. A pending Zarr
-  write terminal is described in `plan-rec-array-windowing.md`.
+- Implement a bounded-memory chunk writer. Alignment with chunk boundaries
+  alone still allocates the result. A pending Zarr write terminal is
+  described in `plan-rec-array-windowing.md`. (The face exchange exists for
+  the ring, section 8.4; tiles of a stored array still store all of it.)
 - Extend the induction development in `proofs/BladeInduction.v` to the
   finite-key reindexing lemma and certify projection and ring liveness.
 - Reach the original target, within 10% of the hand-written orders. Section
   8.2 has the first measurement: the emitted fronts do not vectorize, and
   each cell tests membership and prefix order that its position already
-  proves. `pi_wave9` and `pi_tiles` at 4, 8 and 16 threads are unmeasured.
+  proves. Sections 8.3 and 8.4 close this for the spigot, on one thread and on several.
 
 ## 8. Measurement record
 
@@ -335,6 +347,43 @@ must name its part by a literal inside the slice, or the parts stay last and the
 
 A recurrence that reads at a computed key, or runs in tiles, still walks with its guards, and so
 does a kept column whose rows have weight zero (the whole column lies on one front).
+
+### 8.4 Bands of the ring on threads (2026-12-19)
+
+`where omp` on the step used to mean tiles of the stored array (8.2, point 3): for the nine-digit
+spigot that is 59 GB, so the licensed program could not run. It now means bands of the ring
+(section 5, item 5; ledger G532). `bench/mypi/pi_bands9.blade` is `pi_product9.blade` with the
+licence. Same machine, 100,000 digits, whole process, median of 5 interleaved runs, every digit
+checked; the last column pins the process to one logical processor a core (median of 7).
+
+| Threads | C (`c-mt/pi.c`) | `pi_tiles` (cut by hand) | `pi_bands9` | `pi_bands9`, one thread a core |
+|---:|---:|---:|---:|---:|
+| 1 | 7.49 | 2.35 | 1.22 | |
+| 2 | 3.77 | 1.70 | 0.82 | 0.61 |
+| 4 | 1.90 | 0.96 | 0.42 | 0.36 |
+| 8 | 1.00 | 0.80 | 0.26 | 0.22 |
+| 16 | 0.58 | 0.55 | 0.22 | |
+
+1. **The design was measured by hand first.** A C++ program with the same bands and scheduler ran
+   in 1.15 s on one thread and 0.20 to 0.23 s on 8 and 16 (its own timer). The compiler's output
+   matches it.
+2. **The ceiling is the processor.** Eight independent copies of `pi_product9` do 5.0 times the
+   work of one, sixteen 5.7 times; of the C program 7.3 and 13.3 times. A second thread on a core
+   gives this loop nothing (two threads pinned to one core: 1.06 s; to two cores: 0.61 s). libgomp
+   on Windows cannot bind threads, so unpinned runs below one thread a core vary.
+3. **What a band costs.** About 20 ns each time it starts a front: bounds, the halo copy, the face
+   copy, three loop entries. One thread, by band height: 128 rows 1.31 s, 224 rows 1.18 s, 512 rows
+   1.11 s, one band 1.05 s. With 16 threads 224 rows take 0.22 s and 512 rows 0.28 s (22 bands do
+   not keep 16 threads busy). The block length is flat from 128 to 1024 fronts. Defaults:
+   `clamp(rows / 48, 64, 256)` rows rounded down to a multiple of 8, and `131072 / rows` fronts.
+4. **A first version read the band above through a branch** in a separate first-row loop: 1.22 s
+   at 224 rows and 1.45 s at 128. The halo removed the loop and the branch.
+5. **No barrier.** `pi_tiles` waits for the slowest tile of each diagonal. Here a band waits only
+   for the band above, and a thread that cannot go on takes another band.
+
+Open: binding threads to cores on Windows; choosing the band height from the thread count at run
+time (one band on one thread would remove the 12 to 14% the licence costs there); bands for a key
+of three or more factors and for a kept column whose rows have weight zero.
 
 ## References
 

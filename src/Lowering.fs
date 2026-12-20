@@ -1735,6 +1735,11 @@ and lowerTypedBlock env (stmts: TypedStmt list) (finalExpr: TypedExpr option) : 
                 Blade.OptimizePlans.updatePlans (fun plans ->
                     { plans with FrontTiles = Map.add varId work plans.FrontTiles })
             | None -> ()
+            match Blade.TypeCheckDomainInduction.bandWork varName with
+            | Some work ->
+                Blade.OptimizePlans.updatePlans (fun plans ->
+                    { plans with FrontBands = Map.add varId work plans.FrontBands })
+            | None -> ()
             if Blade.TypeCheckDomainInduction.isFrontInterior varName then
                 Blade.OptimizePlans.updatePlans (fun plans ->
                     { plans with FrontInteriors = Set.add varId plans.FrontInteriors })

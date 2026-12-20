@@ -1,0 +1,55 @@
+// Pi by the Rabinowitz-Wagon spigot, nine digits a pass, as a recurrence over its cells, on threads.
+//
+// pi_product9.blade with two more words: `where omp` on the step. The cell of pass p and
+// position i needs what pass p - 1 left at that position and the carry from position i + 1
+// of its own pass. The order is the compiler's: it walks the fronts p + k, cuts the passes
+// into bands and the fronts into blocks, and lets a band run a block as soon as the band
+// above has finished it. A band keeps two fronts of its own rows; the last row of the band
+// above reaches it through a small buffer (`blade plan`, rules `rec-front` and `omp`).
+//
+// k counts the positions from the right (i = len - k). Nine digits make 30 positions
+// at the right end irrelevant, so the cells are a triangle: `where k >= 30 * p`.
+// The arithmetic is Float64 on integer values below 2^53, so it is exact.
+
+let static n = 100000                       // decimal digits wanted
+let static spare = 20                       // extra digits, computed and dropped
+let static passes = 1 + (n - 1 + spare + 8) / 9     // the "3", then nine digits a pass
+let static len = 30 * passes + 1                    // mixed-radix positions
+
+type Pass = Idx<passes>
+type Position = Idx<len>
+type Part = Idx<2>                          // 0: what stays at the position, 1: the carry
+static struct Cells { p: Nat<Pass>, k: Nat<Position> } where k >= 30 * p
+
+/// What leaves position 1 in each pass.
+function head_carries(base: Float64) -> Array<Float64 like Pass> = {
+    let rec spigot: Array<Float64 like Cells, Part> =
+        match spigot with
+        | zero -> zero
+        | prefix :: (p, k) where omp -> prefix :: {
+            let i = Float64(len - k)
+            let kept = if p > 0 then prefix((p - 1, k), 0) else 2.0
+            let x = base * kept + prefix((p, k - 1), 1) * i
+            let carry = floor(x / (2.0 * i - 1.0))
+            [x - carry * (2.0 * i - 1.0), carry]
+        }
+    method_for(range<Pass>) <@> lambda(p) -> spigot((p, (len - 1 : Position)), 1) |> compute
+}
+
+let head = Int64(floor(head_carries(1000000000.0)))
+
+// Position 1 is an ordinary digit (base 10^9): it keeps head mod 10^9 for the next pass
+// and hands on the rest.
+let raw = method_for(range<Pass>) <@> lambda(p) ->
+    (if p > 0 then head(p - 1) % 1000000000 else 0) + head(p) / 1000000000 |> compute
+
+// A raw group can be 10^9, a carry into the group before it. Carries run right to
+// left, so settle them from the last group.
+let last: Int64 = Int64(passes) - 1
+let rec settled: Array<Int64 like Pass> =
+    match settled with
+    | zero -> zero
+    | prefix :: j -> prefix :: raw((last - j : Pass)) + prefix(j - 1) / 1000000000
+
+/// The digits of pi, nine to a group (the last `spare` are not reliable and are dropped by the reader).
+let groups = method_for(range<Pass>) <@> lambda(p) -> settled((last - p : Pass)) % 1000000000 |> compute

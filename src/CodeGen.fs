@@ -5559,6 +5559,11 @@ let private genSelfContainedProgram (spool: Blade.OptimizePrivateSpool.Plan opti
     let includes = if (tilesUsedCell ()).Value then includes @ ["#include \"blade_tilecache.hpp\""] else includes
     // blade_packed_gemm.hpp only when the native matmul arm called it.
     let includes = if (packedGemmUsedCell ()).Value then includes @ ["#include \"blade_packed_gemm.hpp\""] else includes
+    // A band plan is licensed; ordinary front rings keep identical includes.
+    let includes =
+        if not (Blade.OptimizePlans.plans ()).FrontBands.IsEmpty then
+            includes @ ["#include \"blade_band_pipeline.hpp\""]
+        else includes
     // blade_fold_lanes.hpp only when a fold took the explicit K-lane vector
     // form or the Path B partition called blade_fold::chunk_lo.
     let includes = if (foldLanesUsedCell ()).Value then includes @ ["#include \"blade_fold_lanes.hpp\""] else includes

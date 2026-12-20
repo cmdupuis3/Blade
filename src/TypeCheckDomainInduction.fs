@@ -21,6 +21,15 @@ let tileWork (name: string) =
     | true, w when w > 0L -> Some w
     | _ -> None
 
+/// The block loop carries the work of one band/block tile. It remains an
+/// ordinary serial nest in the interpreter and LLVM lane.
+let private bandMarker = "__band$"
+let bandWork (name: string) =
+    if not (name.StartsWith bandMarker) then None else
+    match System.Int64.TryParse(name.Substring bandMarker.Length) with
+    | true, w when w > 0L -> Some w
+    | _ -> None
+
 /// Recover the boundary between the leading index and its slice before
 /// unrestricted products erase to ordinary, row-major dense axes.
 let private shape env (at: IRArrayType) head =
@@ -366,33 +375,37 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
         // Componentwise backward dependencies stay backward when each
         // coordinate is divided by its tile edge. Different tiles on the
         // same tile diagonal are therefore disjoint and independent.
-        let tiles =
-            let axisEdge = function
-                | TyNamed (alias, []) ->
-                    match Map.tryFind alias env.Segmentations with
-                    | Some { Levels = [SegRegular k] } -> Some k
-                    | _ -> None
+        let axisEdge = function
+            | TyNamed (alias, []) ->
+                match Map.tryFind alias env.Segmentations with
+                | Some { Levels = [SegRegular k] } -> Some k
                 | _ -> None
-            let factors =
-                match head with
-                | TyProduct factors -> factors
-                | TyNamed (alias, []) ->
-                    match lookupTypeDef alias env with
-                    | Some (TDIIndexType (_,_,TyProduct factors)) -> factors
-                    | _ ->
-                        match env.StructStatics.TryFind alias with
-                        | Some info -> info.FieldDecls |> List.map (fun f ->
-                            match f.Type with TyNamed ("Nat",[t]) -> t | _ -> f.Type)
-                        | None -> []
-                | _ -> []
-            match outcome, List.map axisEdge factors with
+            | _ -> None
+        let factors =
+            match head with
+            | TyProduct factors -> factors
+            | TyNamed (alias, []) ->
+                match lookupTypeDef alias env with
+                | Some (TDIIndexType (_,_,TyProduct factors)) -> factors
+                | _ ->
+                    match env.StructStatics.TryFind alias with
+                    | Some info -> info.FieldDecls |> List.map (fun f ->
+                        match f.Type with TyNamed ("Nat",[t]) -> t | _ -> f.Type)
+                    | None -> []
+            | _ -> []
+        let factorEdges = List.map axisEdge factors
+        let tiles =
+            match outcome, factorEdges with
             | Ok _, [h;w] when (def.FrontOmp || h.IsSome || w.IsSome) &&
                                 (lags |> Seq.choose id |> Seq.forall (List.forall (fun d -> d >= 0L))) ->
                 Some (defaultArg h 64L, defaultArg w 64L)
             | _ -> None
-        let windowSpec =
+        let bandCandidate =
+            def.FrontOmp && arity = 2 && recStepOmpEnabled () &&
+            (lags |> Seq.choose id |> Seq.forall (List.forall (fun d -> d >= 0L)))
+        let windowCandidate =
             match window, outcome with
-            | Some (request, snapshot), Ok (tau, _) when recWindowEnabled () && tiles.IsNone ->
+            | Some (request, snapshot), Ok (tau, _) when recWindowEnabled () && (tiles.IsNone || bandCandidate) ->
                 let box = Blade.StructIdxFence.domainBox domain
                 let kept = List.take (arity-1) box
                 let depth = 1L + (lags |> Seq.choose id |> Seq.map (fun d -> List.map2 (*) tau d |> List.sum) |> Seq.max)
@@ -406,6 +419,49 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                     ie.InferExpr caller request |> Result.isOk)
                 |> Option.map (fun point -> snapshot, point, tau, depth, widths, kept)
             | _ -> None
+        let bandPad =
+            match env.Shared.Subst.Resolve at.ElemType with
+            | IRTScalar (ETInt32 | ETFloat32) -> 16L
+            | _ -> 8L
+        let bandSpec =
+            match windowCandidate, outcome with
+            | Some (_, (edge,_,_), tau, depth, [rows], _), Ok (_, walk)
+                when bandCandidate && (edge.IsNone || tau.Head > 0L) &&
+                     (interiorForms domain walk tau (lags |> Seq.choose id |> List.ofSeq)).IsSome ->
+                let h = lags |> Seq.choose id |> Seq.map List.head |> Seq.max
+                let defaultRows =
+                    factorEdges |> List.tryHead |> Option.flatten
+                    |> Option.defaultValue (8L * (max 64L (min 256L (rows / 48L)) / 8L))
+                let p = min rows (max (h + 1L) (defaultArg (Blade.Knobs.recBandRowsValue ()) defaultRows))
+                // A block is the unit the threads hand on: long enough to pay for the hand-over,
+                // short enough that a band waits little for the one above (measured flat from
+                // 128 to 1024 fronts at 224 rows; plan-scheduled-recurrences 8.4).
+                let defaultFronts =
+                    factorEdges |> List.tryItem 1 |> Option.flatten
+                    |> Option.defaultValue (max 64L (131072L / p))
+                let w = defaultArg (Blade.Knobs.recBandFrontsValue ()) defaultFronts
+                let bands = 1L + (rows - 1L) / p
+                let front = (Blade.StructIdxFence.domainBox walk).Head
+                let blocks = 1L + (front.Hi - front.Lo) / w
+                let fd = 2I * bigint w + bigint depth
+                let padded = bigint rows + bigint (bandPad + h) * bigint bands
+                let parts = tailShape |> List.fold (fun n x -> n * bigint x) 1I
+                // Knobs must not turn address arithmetic or a static extent into
+                // wrapping Int64 arithmetic. Decline back to today's tile path.
+                let limit = bigint System.Int64.MaxValue
+                let sizes =
+                    [ bigint p * bigint w; fd; padded; bigint blocks * bigint bands
+                      bigint front.Hi + bigint w + 1I
+                      bigint depth * padded * parts
+                      bigint bands * fd * bigint (max 1L h) * parts ]
+                // Below the length cutoff no team would open: that recurrence keeps
+                // the walk it had (the normal cutoff, BLADE_OMP_MIN_LENGTH).
+                let short = bigint domain.Card * parts < bigint (Blade.Knobs.ompMinLengthValue ())
+                if short || sizes |> List.exists (fun n -> n > limit) then None
+                else Some (p, w, h, bands, blocks, int64 fd)
+            | _ -> None
+        let windowSpec = if tiles.IsNone || bandSpec.IsSome then windowCandidate else None
+        let tiles = if bandSpec.IsSome then None else tiles
         // The front order pays for itself through the ring it allows. Over the
         // whole stored array it only strides across the rows (measured: edit
         // distance 8000 x 8100, 0.45 s against 0.16 s), so that walk stays canonical.
@@ -505,7 +561,11 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                             match windowSpec with
                             | Some (_, (edge,_,_), _, depth, _, _) ->
                                 let target = if edge.IsSome then "column" else "point"
-                                Blade.Effects.Applied, [$"tau = ({t}); projected integer bounds; ring of {depth} fronts with a {target} snapshot"]
+                                let bands =
+                                    match bandSpec with
+                                    | Some (p,w,_,_,_,_) -> $"; bands of {p} rows, blocks of {w} fronts, omp licensed"
+                                    | None -> ""
+                                Blade.Effects.Applied, [$"tau = ({t}); projected integer bounds; ring of {depth} fronts with a {target} snapshot{bands}"]
                             | None ->
                                 Blade.Effects.Declined "the array is stored whole, where fronts only stride across its rows",
                                 [$"tau = ({t}) is legal; canonical enumeration"]
@@ -514,7 +574,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                         { Blade.Effects.Rule = "rec-front"; Version = 1; Span = span
                           Subject = def.Name; Outcome = decision; Evidence = evidence }
                     // A licence the schedule cannot use is reported, never dropped in silence.
-                    if def.FrontOmp && tiles.IsNone then
+                    if def.FrontOmp && tiles.IsNone && bandSpec.IsNone then
                         let why =
                             match outcome with
                             | Error reason -> reason
@@ -552,6 +612,10 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                             split.IsSome && tail.Length = 1 && literalParts && literalRow def.SliceExpr
                         let placed cols parts = if partsFirst then parts @ cols else cols @ parts
                         let ring = Blade.Zonk.recDomainBufferName (if partsFirst then arity + 1 else arity) (fresh "ring")
+                        let bandState =
+                            bandSpec |> Option.map (fun spec ->
+                                spec, fresh "band", fresh "band_lo", fresh "band_hi",
+                                Blade.Zonk.recDomainBufferName 3 (fresh "face"), fresh "band_at")
                         let distances =
                             0L :: (lags |> Seq.choose id |> Seq.map (fun d -> List.map2 (*) tau d |> List.sum) |> List.ofSeq)
                             |> List.distinct
@@ -577,9 +641,19 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                                     else bin OpMod s (scalar depth)
                                 let cols = List.map2 (fun x (b: Blade.StructIdxFence.FieldBox) -> bin OpSub (integer x) (scalar b.Lo))
                                                      (List.take (arity-1) xs) kept
+                                // A band's rows stand at its own offset in the ring, after a halo
+                                // of the H rows above it (the reads that leave the band land there).
+                                let cols =
+                                    match bandState, cols with
+                                    | Some (_,_,_,_,_,at), [row] -> [add row (var at)]
+                                    | _ -> cols
                                 Some (syn (ExprApp (var ring, slot :: placed cols parts)))
                             | _ -> None
-                        let axes = TyIdx (lit depth) :: placed (List.map (lit >> TyIdx) widths) slices
+                        let ringWidths =
+                            match bandSpec, widths with
+                            | Some (_,_,h,bands,_,_), [rows] -> [rows + (bandPad + h) * bands]
+                            | _ -> widths
+                        let axes = TyIdx (lit depth) :: placed (List.map (lit >> TyIdx) ringWidths) slices
                         let fill dims =
                             let ps : LambdaParam list =
                                 dims |> List.map (fun _ -> { Name = fresh "fill"; Type = None; Default = None; NameSpan = noSpan })
@@ -604,7 +678,126 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                               Subject = def.Name
                               Outcome = if split.IsSome then Blade.Effects.Applied else Blade.Effects.Declined "requires representable uniform prefix intervals, and a kept column a front crosses once"
                               Evidence = ["shared lowering; guarded edges; front-invariant ring slots" + (if partsFirst then "; a row of the ring per part" else "")] }
+                        let faceInit =
+                            match bandState with
+                            | Some ((_,_,h,bands,_,fd),_,_,_,face,_) when h > 0L && bands > 1L ->
+                                let dims = [TyIdx (lit bands); TyIdx (lit fd); TyIdx (lit h)] @ slices
+                                [mutableLet face (TyArray (elem,dims)) (fill dims)]
+                            | _ -> []
                         let ringSweep =
+                            match bandState, split with
+                            | Some ((p,w,h,bands,blocks,fd),band,bandLoName,bandHiName,face,bandAt), Some forms ->
+                                let maximum x y = choose (bin OpGt x y) x y
+                                let minimum x y = choose (bin OpLt x y) x y
+                                let binds = ResizeArray<Stmt>()
+                                let named tag e =
+                                    let n = fresh tag
+                                    binds.Add (bind n None e)
+                                    var n
+                                let maximum x y = maximum (named "x" x) (named "y" y)
+                                let minimum x y = minimum (named "x" x) (named "y" y)
+                                let bandLo, bandHi = var bandLoName, var bandHiName
+                                let owns row = bin OpAnd (bin OpLe bandLo row) (bin OpLt row bandHi)
+                                let guarded test stmts =
+                                    StmtExpr (choose test (syn (ExprBlock (stmts,None))) (syn (ExprLit LitUnit)))
+                                let q = ivs.Tail.Head
+                                let level = plan.Levels.Tail.Head
+                                let lo = named "lo" (maximum bandLo (bound true indices level.Lo))
+                                let hi = named "hi" (maximum lo (minimum bandHi (add (bound false indices level.Hi) (scalar 1L))))
+                                let lower, upper, tests =
+                                    ((lo,hi,[]), forms) ||> List.fold (fun (l,u,ts) (a,f) ->
+                                        if a > 0L then
+                                            l, minimum u (add (bound false indices [{ f with Divisor = a }]) (scalar 1L)), ts
+                                        elif a < 0L then
+                                            let neg = { Const = -f.Const; Coefs = f.Coefs |> List.map (fun (j,c) -> j,-c); Divisor = a }
+                                            maximum l (bound true indices [neg]), u, ts
+                                        else l, u, bin OpGe (bound true indices [f]) (scalar 0L) :: ts)
+                                let clamp x = maximum lo (minimum hi x)
+                                let feasible = tests |> List.fold (bin OpAnd) (syn (ExprLit (LitBool true)))
+                                let a = named "interior_lo" (choose feasible (clamp lower) lo)
+                                let b = named "interior_hi" (choose feasible (maximum a (clamp upper)) lo)
+                                let simd = frontInteriorPrefix + fresh "iv"
+                                let interior = mapped (provedCell (rewrite true body))
+                                let interior = interior |> List.map (Blade.Unfold.mapStmtPre (fun e ->
+                                    match e.Kind with ExprVar n when n = q -> Some (var simd) | _ -> None))
+                                let segments =
+                                    List.ofSeq binds
+                                    @ loop q lo a (mapped cell)
+                                    @ loop simd a b interior
+                                    @ loop q b hi (mapped cell)
+                                // Guard the STORE itself. A self-assignment in another
+                                // band would race with the band which owns the snapshot.
+                                let finish =
+                                    match edge with
+                                    | None ->
+                                        let targetFront = List.map2 (fun a x -> coeff a (integer x)) tau key |> List.reduce add
+                                        let capture = Blade.Unfold.mapExprPre redirect (address key rest)
+                                        [guarded (bin OpAnd (owns (integer key.Head)) (bin OpEq indices.Head targetFront))
+                                            [StmtExpr (syn (ExprAssign (target,capture)))]]
+                                    | Some axis ->
+                                        let box = kept.Head
+                                        let row, meets = fresh "row", integer key.Head
+                                        let crossing = bin OpDiv (bin OpSub indices.Head meets) (scalar tau.Head)
+                                        binds.Clear ()
+                                        let clamped = maximum (scalar box.Lo) (minimum (scalar box.Hi) crossing)
+                                        let target = syn (ExprApp (var snapshot,[syn (ExprTyped (var row,axis))]))
+                                        let capture = Blade.Unfold.mapExprPre redirect (address [var row;key.Head] rest)
+                                        List.ofSeq binds @
+                                        [bind row None clamped
+                                         guarded (bin OpAnd (owns (var row)) (bin OpEq (add (coeff tau.Head (var row)) meets) indices.Head))
+                                             [StmtExpr (syn (ExprAssign (target,capture)))]]
+                                // The H rows a band hands down travel through the face: after each
+                                // front the band copies them out, and before each front the band
+                                // below copies the fronts it may read into its halo, so every cell
+                                // reads the ring and nothing else. A cell that does not exist on a
+                                // front is copied as it lies and never read (the guard, or the
+                                // interior's proof, comes first).
+                                let r = fresh "face_row"
+                                let overParts copy =
+                                    (List.zip inner tailShape, copy) ||> List.foldBack (fun (v,n) ss -> loop v (lit 0L) (lit n) ss)
+                                let ringAt slot row =
+                                    let col = add (bin OpSub row (scalar kept.Head.Lo)) (var bandAt)
+                                    syn (ExprApp (var ring, slot :: placed [col] offsets))
+                                let faceAt owner front =
+                                    syn (ExprApp (var face, [owner; bin OpMod front (scalar fd); var r] @ offsets))
+                                let faceCopy =
+                                    if h = 0L || bands = 1L then [] else
+                                    let row = add (bin OpSub bandHi (scalar h)) (var r)
+                                    let copy = overParts [StmtExpr (syn (ExprAssign (faceAt (var band) indices.Head, ringAt (var (slots[0L])) row)))]
+                                    [guarded (bin OpLt (var band) (scalar (bands-1L))) (loop r (lit 0L) (lit h) copy)]
+                                let haloFill =
+                                    if h = 0L || bands = 1L then [] else
+                                    let row = add (bin OpSub bandLo (scalar h)) (var r)
+                                    let above = bin OpSub (var band) (scalar 1L)
+                                    // The first fronts have no front d before them: no cell to hand down,
+                                    // and no ring slot either (the slot of a negative front is negative).
+                                    let first = (Blade.StructIdxFence.domainBox plan).Head.Lo
+                                    distances |> List.filter (fun d -> d > 0L) |> List.map (fun d ->
+                                        let front = bin OpSub indices.Head (scalar d)
+                                        let copy = overParts [StmtExpr (syn (ExprAssign (ringAt (var (slots[d])) row, faceAt above front)))]
+                                        guarded (bin OpAnd (bin OpGt (var band) (scalar 0L)) (bin OpGe front (scalar first)))
+                                            (loop r (lit 0L) (lit h) copy))
+                                let block = bandMarker + string (p*w)
+                                let front = (Blade.StructIdxFence.domainBox plan).Head
+                                binds.Clear ()
+                                binds.Add (bind bandLoName None (add (scalar kept.Head.Lo) (coeff p (var band))))
+                                binds.Add (bind bandAt None (add (coeff (bandPad + h) (var band)) (scalar h)))
+                                let bandEnd = minimum (scalar (kept.Head.Hi+1L)) (add bandLo (scalar p))
+                                binds.Add (bind bandHiName None bandEnd)
+                                let start = named "block_lo" (add (scalar front.Lo) (coeff w (var block)))
+                                let stop = named "block_hi" (minimum (scalar (front.Hi+1L)) (add start (scalar w)))
+                                let last = domain.Levels.Tail.Head
+                                let start, stop =
+                                    if (last.Lo @ last.Hi) |> List.forall (fun f -> abs f.Divisor = 1L) then
+                                        let r1 = named "last_row" (bin OpSub bandHi (scalar 1L))
+                                        let at row f = add (coeff tau.Head row) (bound true [row] [f])
+                                        let low = last.Lo |> List.map (fun f -> minimum (at bandLo f) (at r1 f)) |> List.reduce maximum
+                                        let high = last.Hi |> List.map (fun f -> maximum (at bandLo f) (at r1 f)) |> List.reduce minimum
+                                        named "active_lo" (maximum start low), named "active_hi" (minimum stop (add high (scalar 1L)))
+                                    else start, stop
+                                let tile = List.ofSeq binds @ loop ivs.Head start stop (slotBindings @ haloFill @ segments @ finish @ faceCopy)
+                                loop band (lit 0L) (lit bands) tile |> loop block (lit 0L) (lit blocks)
+                            | _ ->
                             match split with
                             | None ->
                                 let inner =
@@ -683,7 +876,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                                             choose (bin OpEq (add (coeff tau.Head (var row)) meets) indices.Head) capture cell)))]
                                 loop ivs.Head (bound true indices plan.Levels.Head.Lo)
                                     (add (bound false indices plan.Levels.Head.Hi) (scalar 1L)) (slotBindings @ middle @ finish)
-                        Ok (RecWindowStmts (mutableLet ring (TyArray (elem,axes)) (fill axes) :: init :: ringSweep))
+                        Ok (RecWindowStmts (mutableLet ring (TyArray (elem,axes)) (fill axes) :: init :: (faceInit @ ringSweep)))
                     | None ->
                     let init =
                         TStmtLet { Name = buf; VarId = bufId; Type = annotTy; Identity = None

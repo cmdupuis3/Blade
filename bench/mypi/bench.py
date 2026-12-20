@@ -105,6 +105,7 @@ def main():
     product = build_blade(work, os.path.join(HERE, "pi_product.blade"), "digits")
     product9 = build_blade(work, os.path.join(HERE, "pi_product9.blade"), "groups")
     tiles = build_blade(work, os.path.join(HERE, "pi_tiles.blade"), "groups")
+    bands9 = build_blade(work, os.path.join(HERE, "pi_bands9.blade"), "groups")
 
     def c_out(n):
         return lambda out: out.strip()
@@ -125,6 +126,8 @@ def main():
     grouped.append(("Blade pi_wave9, 1 thread", [wave9], {}, b_out("groups", 9, 100000)))
     grouped.append(("Blade pi_product9, 1 thread", [product9], {}, b_out("groups", 9, 100000)))
     grouped += [(f"Blade pi_tiles, {t} thread{'s' if t > 1 else ''}", [tiles], {"OMP_NUM_THREADS": str(t)}, b_out("groups", 9, 100000))
+                for t in args.threads]
+    grouped += [(f"Blade pi_bands9, {t} thread{'s' if t > 1 else ''}", [bands9], {"OMP_NUM_THREADS": str(t)}, b_out("groups", 9, 100000))
                 for t in args.threads]
 
     for title, n, rows in (("10,000 digits, one digit a pass", 10000, plain),

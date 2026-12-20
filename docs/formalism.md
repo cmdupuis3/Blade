@@ -2826,6 +2826,10 @@ equal function value can be evaluated as one front. The enumeration
 observable through the finished array and unlicensed folds remains the
 canonical one.
 
+A `where omp` after the tuple binder (`| prefix :: (i, j) where omp -> ...`)
+licenses threads over independent parts of that schedule. It changes no
+value: every cell is computed once, from the same cells.
+
 #### 7.5.1 The `while` guard: iterate to convergence
 
 The inductive arm may carry a **convergence guard**, which turns the declared

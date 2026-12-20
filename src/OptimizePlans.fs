@@ -954,6 +954,8 @@ type OptimizerPlans =
       /// Induction proves tile independence. Map the tile iterator to the
       /// nominal work per tile for the team's length cutoff.
       FrontTiles: Map<IRId, int64>
+      /// Banded front rings: block iterator -> cells in a full band/block tile.
+      FrontBands: Map<IRId, int64>
       /// Scalar point-ring interiors, independent writes to distinct cells.
       FrontInteriors: Set<IRId>
       HotRow: HotRowFamily
@@ -1003,6 +1005,7 @@ type OptimizerPlans =
 let newOptimizerPlans (probes: PlanProbes) : OptimizerPlans =
     { HoistDecls = []
       FrontTiles = Map.empty
+      FrontBands = Map.empty
       FrontInteriors = Set.empty
       HotRow =
           { HotRow = { ByProducer = Map.empty; ByConsumer = Map.empty }
