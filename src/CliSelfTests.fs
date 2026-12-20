@@ -6553,6 +6553,15 @@ let private runIdeReferencesTests () : TH.BlockResult =
           "p param 2:17-2:18 [3:13-3:14]"
           "x local 3:9-3:10 [4:5-4:6]" ]
 
+    // 2b. A static beside a wider value becomes its literal in the typed tree
+    // (G531); the name is still a use of the static.
+    expect "a static beside a wider value is still a use"
+        "let static len = 100\nlet x: Int64 = 3\nlet y = len - x\nlet z = x + len\n"
+        [ "len value 1:12-1:15 [3:9-3:12 4:13-4:16]"
+          "x value 2:5-2:6 [3:15-3:16 4:9-4:10]"
+          "y value 3:5-3:6 []"
+          "z value 4:5-4:6 []" ]
+
     // 3. Function name and parameters, all from the parser's name tokens (the
     // decl's own span covers signature and body together and is useless here).
     expect "function and parameter definitions are name tokens, not declarations"

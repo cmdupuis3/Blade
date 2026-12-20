@@ -102,6 +102,8 @@ def main():
     serial = build_blade(work, os.path.join(HERE, "pi_serial.blade"), "digits")
     wave = build_blade(work, os.path.join(HERE, "pi_wave.blade"), "digits")
     wave9 = build_blade(work, os.path.join(HERE, "pi_wave9.blade"), "groups")
+    product = build_blade(work, os.path.join(HERE, "pi_product.blade"), "digits")
+    product9 = build_blade(work, os.path.join(HERE, "pi_product9.blade"), "groups")
     tiles = build_blade(work, os.path.join(HERE, "pi_tiles.blade"), "groups")
 
     def c_out(n):
@@ -116,10 +118,12 @@ def main():
         ("C, gcc -O3 -march=native", [c_plain_native, "10000"], {}, c_out(10000)),
         ("Blade pi_serial", [serial], {}, b_out("digits", 1, 10000)),
         ("Blade pi_wave", [wave], {}, b_out("digits", 1, 10000)),
+        ("Blade pi_product", [product], {}, b_out("digits", 1, 10000)),
     ]
     grouped = [(f"C (mt), {t} thread{'s' if t > 1 else ''} (c-mt/pi.c)", [c_mt, "100000", "-t", str(t)], {}, c_out(100000))
                for t in args.threads]
     grouped.append(("Blade pi_wave9, 1 thread", [wave9], {}, b_out("groups", 9, 100000)))
+    grouped.append(("Blade pi_product9, 1 thread", [product9], {}, b_out("groups", 9, 100000)))
     grouped += [(f"Blade pi_tiles, {t} thread{'s' if t > 1 else ''}", [tiles], {"OMP_NUM_THREADS": str(t)}, b_out("groups", 9, 100000))
                 for t in args.threads]
 

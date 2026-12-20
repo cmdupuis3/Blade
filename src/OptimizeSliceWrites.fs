@@ -639,16 +639,19 @@ let storeLiteralRowsModule (modul: IRModule) (builder: IRBuilder) : IRModule =
         | IRLet (sId, v, IRLet (_, IRForRange (kId, IRLit (IRLitInt 0L), IRLit (IRLitInt ext),
                                                IRLet (_, IRAssign (IRIndex (dst, idxs, ident), IRIndex (IRVar (s, _), [ IRVar (k1, _) ], _)), IRLit IRLitUnit)), rest))
                 when s = sId && k1 = kId && not (mentions sId rest) && not (mentions sId dst) && not (mentions kId dst) ->
-            (match literalTail [] v, List.rev idxs with
-             | Some (lets, elems, at), IRVar (k2, _) :: lead
-                    when k2 = kId && int64 elems.Length = ext
+            // (the row's axis may stand anywhere in the target: the ring of a product
+            // recurrence puts it before the rows)
+            let isRowAxis i = match i with IRVar (k2, _) when k2 = kId -> true | _ -> false
+            (match literalTail [] v, List.partition isRowAxis idxs with
+             | Some (lets, elems, at), ([ _ ], lead)
+                    when int64 elems.Length = ext
                          && (match at.ElemType with IRTScalar _ -> true | _ -> false)
                          && not (lead |> List.exists (fun i -> mentions sId i || mentions kId i)) ->
                 fired <- fired + 1
                 let cells = elems |> List.map (fun x -> builder.FreshId (), x)
                 let stores =
                     cells |> List.mapi (fun i (id, _) ->
-                        builder.FreshId (), IRAssign (IRIndex (dst, List.rev (IRLit (IRLitInt (int64 i)) :: lead), ident), IRVar (id, at.ElemType)))
+                        builder.FreshId (), IRAssign (IRIndex (dst, idxs |> List.map (fun x -> if isRowAxis x then IRLit (IRLitInt (int64 i)) else x), ident), IRVar (id, at.ElemType)))
                 List.foldBack (fun (id, x) acc -> IRLet (id, x, acc)) (lets @ cells @ stores) rest
              | _ -> e)
         | _ -> e

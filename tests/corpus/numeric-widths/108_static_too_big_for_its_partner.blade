@@ -1,0 +1,5 @@
+// TEST: An integer static too big for the width beside it is refused (rejects)
+// ERROR: BL3020
+let static wide: Int64 = 5000000000
+let y: Int32 = 5
+let q = y / wide

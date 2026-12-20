@@ -705,7 +705,8 @@ let planRecPrintReplays (modul: IRModule) : unit =
                 decline "the sweep reads a module binding the program assigns (the print-time replay could see a later value)"
             elif display then decline "the sweep reaches display.emit (an effect a replay would repeat)"
             elif parallelFn.IsSome then decline $"the sweep runs `{parallelFn.Value.Name}`, which requests a device / ranks or an unclassified parallel strategy"
-            elif replayTeamHazard && not singleSweepFold then decline "an OpenMP sweep reaches a fold or unresolved call (replay may change the team and the association)"
+            elif replayTeamHazard && not singleSweepFold then decline ("an OpenMP sweep reaches a fold or unresolved call (replay may change the team and the association): every printed row is stored"
+                             + (if hasOmp && printSelection () |> Option.forall (fun names -> names.Contains xb.Name) then $"; where `{xb.Name}` need not be printed, a --print list without it keeps only the ring" else ""))
             elif longStep && not persistentReplay && not singleSweepFold then decline "one step is long enough for a thread team (BLADE_OMP_MIN_LENGTH): the stored trajectory keeps one team for every step"
             elif mayWrite sweep then decline "the sweep may write storage outside its own ring (the shared write analysis)"
             elif laterWriter.IsSome then decline $"a later binding (`{laterWriter.Value.Name}`) may write storage (the print-time replay must read the inputs the first run read)"

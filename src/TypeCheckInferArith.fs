@@ -313,7 +313,10 @@ and inferArithJudged (ie: InferEntries) (env: TypeEnv) (op: BinOp) (mode: BinOpM
             materializeArityVar env tR "outer"
     | _ -> ()
     // ROUND 6: a literal-only operand takes the width its partner
-    // fixes (adaptLiteralOperands), before the mixing rule judges.
+    // fixes (adaptLiteralOperands), before the mixing rule judges; so does
+    // an integer static name of the other width (G531).
+    let tL, tR =
+        if mode = Elementwise || mode = Outer then staticOperandsAsLiterals env op tL tR else tL, tR
     let fitRefusal =
         if mode = Elementwise || mode = Outer then literalFitRefusal env op tL tR else None
     do! (match fitRefusal with

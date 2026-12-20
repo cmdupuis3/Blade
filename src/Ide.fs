@@ -1807,18 +1807,19 @@ let private collectVarUses (prog: Ast.Program) (tp: TypedProgram) (instanceOrigi
     // An eta-expanded wrapper and the node it wraps can report the same
     // reference twice; one entry per (binder, position).
     let seen = HashSet<IRId * (int * int * int * int)>()
+    let add (varId: IRId) (span: Span) =
+        let key = clampSpan span
+        if span.StartLine > 0 && not (declSpans.Contains key) && seen.Add((varId, key)) then
+            match acc.TryGetValue varId with
+            | true, xs -> xs.Add span
+            | _ ->
+                let xs = ResizeArray<Span>()
+                xs.Add span
+                acc[varId] <- xs
     let rec walk (te: TypedExpr) =
         (match te.Kind with
-         | TExprVar (name, varId0, _) when te.Span.StartLine > 0 && not (name.StartsWith "__") ->
-             let varId = defaultArg (Map.tryFind varId0 instanceOrigins) varId0
-             let key = clampSpan te.Span
-             if not (declSpans.Contains key) && seen.Add((varId, key)) then
-                 match acc.TryGetValue varId with
-                 | true, xs -> xs.Add te.Span
-                 | _ ->
-                     let xs = ResizeArray<Span>()
-                     xs.Add te.Span
-                     acc[varId] <- xs
+         | TExprVar (name, varId0, _) when not (name.StartsWith "__") ->
+             add (defaultArg (Map.tryFind varId0 instanceOrigins) varId0) te.Span
          | _ -> ())
         for c in Blade.TypeCheck.typedExprChildren te do walk c
     for m in tp.Modules do
@@ -1828,6 +1829,8 @@ let private collectVarUses (prog: Ast.Program) (tp: TypedProgram) (instanceOrigi
             | TDeclFunction f -> walk f.Body
             | TDeclImpl impl -> for f in impl.Methods do walk f.Body
             | _ -> ()
+    // (a static the checker replaced by its value is a use all the same)
+    for (id, span) in Blade.TypeCheckIde.IdeDeductions.getStaticUses () do add id span
     acc
 
 /// Join binders to their uses. A use bucket whose IRId matches no binder is

@@ -1,0 +1,25 @@
+// TEST: An integer static takes the width of the value beside it, on either side (G531)
+// EXPECT: left = 2999999900
+// EXPECT: right = -2999999900
+// EXPECT: scaled = 990000000000
+// EXPECT: as_float = 990000000000.0
+// EXPECT: folded = 14850000000000
+// EXPECT: below = -100
+// EXPECT: narrow = 95
+// EXPECT: both = 500000000000
+let static len = 100
+let static low: Int32 = -105
+let static wide: Int64 = 100
+let static wider: Int64 = 5000000000
+type P = Idx<len>
+let x: Int64 = 3000000000
+let y: Int32 = 5
+let left = -(len - x)
+let right = len - x
+let scaled = (method_for(range<P>) <@> lambda(k) -> len * k * 100000000 |> compute)(99)
+let as_float = (method_for(range<P>) <@> lambda(k) -> Float64(len * k * 100000000) |> compute)(99)
+let xs: Array<Int64 like P> = Int64(0..len) * 30000000
+let folded = reduce(len * xs, (+))
+let below: Int64 = low + Int64(y)
+let narrow: Int32 = wide - y
+let both = len * wider

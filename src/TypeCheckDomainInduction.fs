@@ -281,6 +281,10 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                 when n = name && c >= 0L -> Some (if op = OpSub then c else -c)
             | _ -> None
         let lags = ResizeArray<int64 list option>()
+        // Does every history read name its slice cell by a literal inside the
+        // slice? (The type checker leaves a literal out of range to the check the
+        // read carries, which a guard may keep from running.)
+        let mutable literalParts = true
         let mutable problem = None
         // What every INTERIOR cell satisfies: the domain's box, narrowed by each
         // lag (the key minus the lag is in the box too, or the cell would be on an
@@ -337,7 +341,9 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                     else
                     let offsets = List.map2 shift names coords
                     let lag = if List.forall Option.isSome offsets then Some (List.choose id offsets) else None
-                    if not proved then lags.Add lag
+                    if not proved then
+                        lags.Add lag
+                        if not (List.forall2 (fun (x: Expr) n -> match x.Kind with ExprLit (LitInt c) -> c >= 0L && c < n | _ -> false) trail tailShape) then literalParts <- false
                     let lets, xs =
                         match lag with
                         | Some _ -> [], coords
@@ -522,7 +528,30 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                     | Some (snapshot, (edge,key,rest), tau, depth, widths, kept) ->
                         // Future reads cannot observe a recycled slot: the logical
                         // membership and earlier-key guard encloses this rewrite.
-                        let ring = Blade.Zonk.recDomainBufferName arity (fresh "ring")
+                        // The capture happens after its front, outside the SIMD loop: a point lies
+                        // on one front, and a front crosses a column at one row at most when the
+                        // row's weight is positive. (With weight zero the whole column lies on
+                        // one front, and that walk keeps its capture in every cell.)
+                        let split =
+                            if edge.IsNone || tau.Head > 0L then
+                                interiorForms domain plan tau (lags |> Seq.choose id |> List.ofSeq)
+                            else None
+                        // A step that ends in a literal row stores scalars (rule literal-row), so
+                        // each part gets a row of its own, contiguous along the front: ring(slot,
+                        // part, rows..). With the parts last, every cell is reached through its own
+                        // row pointer, which no compiler vectorizes. Every history read is scalar
+                        // and complete (checked above), so the layout is this ring's own business;
+                        // with every part a literal in range, all of its subscripts are the
+                        // compiler's own (Zonk.recOwnedSubscripts).
+                        let partsFirst =
+                            let rec literalRow (e: Expr) =
+                                match e.Kind with
+                                | ExprBlock (_, Some last) -> literalRow last
+                                | ExprArrayLit es -> es.Length <= 16
+                                | _ -> false
+                            split.IsSome && tail.Length = 1 && literalParts && literalRow def.SliceExpr
+                        let placed cols parts = if partsFirst then parts @ cols else cols @ parts
+                        let ring = Blade.Zonk.recDomainBufferName (if partsFirst then arity + 1 else arity) (fresh "ring")
                         let distances =
                             0L :: (lags |> Seq.choose id |> Seq.map (fun d -> List.map2 (*) tau d |> List.sum) |> List.ofSeq)
                             |> List.distinct
@@ -548,9 +577,9 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                                     else bin OpMod s (scalar depth)
                                 let cols = List.map2 (fun x (b: Blade.StructIdxFence.FieldBox) -> bin OpSub (integer x) (scalar b.Lo))
                                                      (List.take (arity-1) xs) kept
-                                Some (syn (ExprApp (var ring, slot :: (cols @ parts))))
+                                Some (syn (ExprApp (var ring, slot :: placed cols parts)))
                             | _ -> None
-                        let axes = List.map (lit >> TyIdx) (depth :: widths) @ slices
+                        let axes = TyIdx (lit depth) :: placed (List.map (lit >> TyIdx) widths) slices
                         let fill dims =
                             let ps : LambdaParam list =
                                 dims |> List.map (fun _ -> { Name = fresh "fill"; Type = None; Default = None; NameSpan = noSpan })
@@ -570,17 +599,11 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                         let captured = if rest.IsEmpty then var step else address here rest
                         let save = StmtExpr (syn (ExprAssign (target, choose hit captured target)))
                         let mapped = List.map (Blade.Unfold.mapStmtPre redirect)
-                        // Point capture happens after its front, outside the SIMD loop.
-                        // Columns and slices retain their existing capture and guarded walk.
-                        let split =
-                            if edge.IsNone && tail.IsEmpty then
-                                interiorForms domain plan tau (lags |> Seq.choose id |> List.ofSeq)
-                            else None
                         Blade.Effects.Decisions.record
                             { Blade.Effects.Rule = "rec-front-interior"; Version = 1; Span = span
                               Subject = def.Name
-                              Outcome = if split.IsSome then Blade.Effects.Applied else Blade.Effects.Declined "requires a scalar point ring and representable uniform prefix intervals"
-                              Evidence = ["shared lowering; guarded edges; front-invariant ring slots"] }
+                              Outcome = if split.IsSome then Blade.Effects.Applied else Blade.Effects.Declined "requires representable uniform prefix intervals, and a kept column a front crosses once"
+                              Evidence = ["shared lowering; guarded edges; front-invariant ring slots" + (if partsFirst then "; a row of the ring per part" else "")] }
                         let ringSweep =
                             match split with
                             | None ->
@@ -597,6 +620,15 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                                 let loName, hiName = fresh "lo", fresh "hi"
                                 let aName, bName = fresh "interior_lo", fresh "interior_hi"
                                 let lo, hi = var loName, var hiName
+                                // Every intermediate bound has a name: `maximum x y` spells both operands
+                                // twice, so nested ones doubled with each inequality.
+                                let binds = ResizeArray<Stmt>()
+                                let named tag e =
+                                    let n = fresh tag
+                                    binds.Add (bind n None e)
+                                    var n
+                                let maximum x y = maximum (named "x" x) (named "y" y)
+                                let minimum x y = minimum (named "x" x) (named "y" y)
                                 let lower, upper, tests =
                                     ((lo,hi,[]), forms) ||> List.fold (fun (l,h,ts) (a,f) ->
                                         if a > 0L then
@@ -608,6 +640,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                                 let clamp x = maximum lo (minimum hi x)
                                 let feasible = tests |> List.fold (bin OpAnd) (syn (ExprLit (LitBool true)))
                                 let a = choose feasible (clamp lower) lo
+                                binds.Add (bind aName None a)
                                 let b = maximum (var aName) (clamp upper)
                                 let q = List.last ivs
                                 let simd = frontInteriorPrefix + fresh "iv"
@@ -616,9 +649,9 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                                     match e.Kind with ExprVar n when n = q -> Some (var simd) | _ -> None))
                                 let segments =
                                     [bind loName None (bound true indices level.Lo)
-                                     bind hiName None (add (bound false indices level.Hi) (scalar 1L))
-                                     bind aName None a
-                                     bind bName None (choose feasible b lo)]
+                                     bind hiName None (add (bound false indices level.Hi) (scalar 1L))]
+                                    @ List.ofSeq binds
+                                    @ [bind bName None (choose feasible b lo)]
                                     @ loop q lo (var aName) (mapped cell)
                                     @ loop simd (var aName) (var bName) interior
                                     @ loop q (var bName) hi (mapped cell)
@@ -626,12 +659,30 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                                     (List.zip (ivs.Tail |> List.take (arity-2)) (plan.Levels.Tail |> List.take (arity-2)), segments)
                                     ||> List.foldBack (fun (v,l) rest ->
                                         loop v (bound true indices l.Lo) (add (bound false indices l.Hi) (scalar 1L)) rest)
-                                let targetFront = List.map2 (fun a x -> coeff a (integer x)) tau key |> List.reduce add
-                                let capture = Blade.Unfold.mapExprPre redirect (address key rest)
-                                let finish = StmtExpr (syn (ExprAssign (target,
-                                    choose (bin OpEq indices.Head targetFront) capture target)))
+                                let finish =
+                                    match edge with
+                                    | None ->
+                                        let targetFront = List.map2 (fun a x -> coeff a (integer x)) tau key |> List.reduce add
+                                        let capture = Blade.Unfold.mapExprPre redirect (address key rest)
+                                        [StmtExpr (syn (ExprAssign (target,
+                                            choose (bin OpEq indices.Head targetFront) capture target)))]
+                                    | Some axis ->
+                                        // The row where this front meets the column, clamped into the column:
+                                        // the test after it is false when there is none. Every row of the
+                                        // column is in the domain (fixedResult).
+                                        let box = kept.Head
+                                        let row, meets = fresh "row", integer key.Head
+                                        let crossing = bin OpDiv (bin OpSub indices.Head meets) (scalar tau.Head)
+                                        let cell = syn (ExprApp (var snapshot, [syn (ExprTyped (var row, axis))]))
+                                        let capture = Blade.Unfold.mapExprPre redirect (address [var row; key.Head] rest)
+                                        binds.Clear ()
+                                        let clamped = maximum (scalar box.Lo) (minimum (scalar box.Hi) crossing)
+                                        List.ofSeq binds @
+                                        [bind row None clamped
+                                         StmtExpr (syn (ExprAssign (cell,
+                                            choose (bin OpEq (add (coeff tau.Head (var row)) meets) indices.Head) capture cell)))]
                                 loop ivs.Head (bound true indices plan.Levels.Head.Lo)
-                                    (add (bound false indices plan.Levels.Head.Hi) (scalar 1L)) (slotBindings @ middle @ [finish])
+                                    (add (bound false indices plan.Levels.Head.Hi) (scalar 1L)) (slotBindings @ middle @ finish)
                         Ok (RecWindowStmts (mutableLet ring (TyArray (elem,axes)) (fill axes) :: init :: ringSweep))
                     | None ->
                     let init =

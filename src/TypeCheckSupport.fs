@@ -3513,6 +3513,56 @@ let internal adaptLiteralOperands (env: TypeEnv) (op: BinOp) (tL: TypedExpr) (tR
          | None, None -> (tL, tR))
     | _ -> (tL, tR)
 
+/// G531: an INTEGER `let static` name adapts its width like a literal (formalism
+/// 2.4), so beside a partner of the other integer width, or (when it fits both) of
+/// a width not known yet, it is the literal it stands for: the literal rules give it the partner's
+/// width, refuse a value that does not fit, and settle an open partner later.
+/// (Accepted without being retyped, `len - x` over an Int64 x kept the static's
+/// Int32 and wrapped.) Beside a literal or a partner of its own width it stays the
+/// name. Of two statics the narrower one adapts. A name that a parameter or a local
+/// shadows is not in env.StaticValues. The IDE's references are told of the name.
+let internal staticOperandsAsLiterals (env: TypeEnv) (op: BinOp) (tL: TypedExpr) (tR: TypedExpr) : TypedExpr * TypedExpr =
+    let subst = env.Shared.Subst
+    // Some (Some w) = that integer width, Some None = open, None = no integer.
+    let rec width (t: IRType) =
+        match IR.stripUnits (subst.Resolve t) with
+        | IRTScalar ((ETInt32 | ETInt64) as et) -> Some (Some et)
+        | IRTNat _ -> Some (Some ETInt64)
+        | IRTIdxTagged (inner, _) ->
+            (match IR.stripUnits (subst.Resolve inner) with
+             | IRTScalar ((ETInt32 | ETInt64) as et) -> Some (Some et)
+             | _ -> Some (Some ETInt64))
+        | ArrayElem arr -> width arr.ElemType
+        | IRTInfer v when (subst.GetLiteralDefault v).IsNone ->
+            (match subst.GetElemCast v, subst.GetElemHint v with
+             | Some (_, ((ETInt32 | ETInt64) as et)), _ | None, Some ((ETInt32 | ETInt64) as et) -> Some (Some et)
+             | None, None -> Some None
+             | _ -> None)
+        | _ -> None
+    let constant (e: TypedExpr) =
+        match e.Kind, IR.stripUnits (subst.Resolve e.Type) with
+        | TExprVar (n, id, _), IRTScalar ((ETInt32 | ETInt64) as et) ->
+            (match Map.tryFind n env.StaticValues |> Option.map StaticEval.normalizeStatic with
+             | Some (StaticEval.SVInt v) -> Some (et, id, v)
+             | _ -> None)
+        | _ -> None
+    let against (e: TypedExpr) (partner: TypedExpr) =
+        match constant e with
+        | Some (own, id, v) when (literalOnlyElem subst partner).IsNone
+                                 && (match width partner.Type with
+                                     | Some (Some w) -> w <> own && (own = ETInt32 || (constant partner).IsNone)
+                                     // (a value only Int64 holds fixes an open partner at Int64)
+                                     | Some None -> LiteralDefaults.intFits ETInt32 v
+                                     | None -> false) ->
+            IdeDeductions.addStaticUse id e.Span
+            let lit n = { e with Kind = TExprLit (LitInt n) }
+            if v < 0L && v > System.Int64.MinValue then { e with Kind = TExprUnaryOp (OpNeg, lit -v) } else lit v
+        | _ -> e
+    match op with
+    | OpAdd | OpSub | OpMul | OpDiv | OpMod
+    | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe -> against tL tR, against tR tL
+    | _ -> tL, tR
+
 /// ROUND 6 (lead ruling): a literal adapts to its partner's width ONLY when
 /// its value fits that width -- `i32 + 3000000000`, or a float literal beside a
 /// Float32 that would overflow it or round a nonzero value to zero or a

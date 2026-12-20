@@ -1,0 +1,5 @@
+// TEST: A parameter that shadows a static keeps its own width (rejects)
+// ERROR: BL3020
+let static len = 100
+function f(len: Int32, x: Int64) = len - x
+let q = f(7, 8)

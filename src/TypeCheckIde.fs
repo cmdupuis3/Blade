@@ -133,7 +133,11 @@ module IdeDeductions =
         CReason: string
     }
     let internal claims = new System.Threading.AsyncLocal<ClaimInfo list | null>()
+    /// Uses of a `let static` name the checker replaced by its value (binder id and
+    /// the name's span): the typed tree no longer holds them.
+    let internal staticUses = new System.Threading.AsyncLocal<(Blade.Types.IRId * Span) list | null>()
     let reset () =
+        staticUses.Value <- []
         pairs.Value <- []
         packs.Value <- []
         kernels.Value <- []
@@ -152,6 +156,9 @@ module IdeDeductions =
     let addClaim (info: ClaimInfo) =
         claims.Value <- info :: (match claims.Value with null -> [] | v -> v)
     let getClaims () = read claims
+    let addStaticUse (id: Blade.Types.IRId) (span: Span) =
+        staticUses.Value <- (id, span) :: (match staticUses.Value with null -> [] | v -> v)
+    let getStaticUses () = read staticUses
 
 /// The VERDICT on each declared symmetry claim (`where comm(...)` /
 /// `where anticomm(...)`, a pack's included; formalism 4, deep review 2 rows

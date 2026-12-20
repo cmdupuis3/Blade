@@ -321,8 +321,20 @@ Same machine and method as 8.2; the programs are `bench/recurrences/*_product.bl
 | binomial tree, 30,000 steps | 0.239 | 0.125 | 1.060 | 0.190 |
 | Gauss-Seidel, 50 sweeps of 3,000 x 3,000, one cell read | 1.820 | 0.185 | 0.889 | 0.366 |
 
-A recurrence that keeps a column or a slice (the spigot), reads at a computed key, or runs in tiles
-still walks with its guards.
+The spigot keeps one column and a pair a cell. A front crosses a column at one row at most when
+the rows have a positive weight, so the column's cell is taken from the ring once, after the front;
+the test `weight * row + column = front` decides whether there is one. Its step is a literal pair,
+so the ring holds a contiguous row for each part (slot, part, rows): with the parts last, each cell
+was reached through its own row pointer, and that alone kept the loop scalar. Every history read
+must name its part by a literal inside the slice, or the parts stay last and the read is checked.
+
+| Seconds, one thread, every digit checked | Product key before | Product key now | `pi_wave` / `pi_wave9` | `pi_tiles` |
+|---|---:|---:|---:|---:|
+| 10,000 digits, one a pass (`bench/mypi/pi_product.blade`) | 0.567 | 0.113 | 0.301 | |
+| 100,000 digits, nine a pass (`pi_product9.blade`) | 5.604 | 1.093 | 2.677 | 2.778 |
+
+A recurrence that reads at a computed key, or runs in tiles, still walks with its guards, and so
+does a kept column whose rows have weight zero (the whole column lies on one front).
 
 ## References
 

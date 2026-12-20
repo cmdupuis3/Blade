@@ -8,6 +8,7 @@ written in Blade, and timed against that repository's C programs on one machine.
 | `pi_serial.blade` | The plain Rabinowitz-Wagon spigot (`c/pi.c`), one digit a pass, as its carry chains: integer arithmetic, one division a cell, one recurrence per position over the passes. |
 | `pi_wave.blade` | The same cells, reordered: a recurrence over anti-diagonals (pass + position), so that each step is one elementwise row. |
 | `pi_wave9.blade` | The optimized algorithm (`c-mt/pi.c`): nine digits a pass, as the same wavefront, on one thread. It computes every cell; it does not have the C version's shrinking array. |
+| `pi_product.blade`, `pi_product9.blade` | The plain and the nine-digit spigot as a recurrence over the cells (pass, position) themselves. The order is the compiler's, and the domain is the triangle of cells that matter (the C version's shrinking array). |
 | `pi_tiles.blade` | The same algorithm cut into tiles, on threads. It skips the tiles too far right to matter, which is the C version's shrinking array in steps of a tile. |
 | `bench.py` | Builds the C programs and the Blade programs, runs them interleaved, checks every output. |
 | `win_shim.h` | Windows stand-ins for the three POSIX calls the C sources use outside their loops (`fsync`, `aligned_alloc`, a replacing `rename`). The C sources are compiled unmodified. |
@@ -30,6 +31,7 @@ integers). The last column is the first measurement, at master d14a1437.
 | C, `gcc -O3 -march=native` | 1.09 s | 1.0x | 1.10 s |
 | Blade `pi_serial` | 1.07 s | level | 1.85 s |
 | Blade `pi_wave` | 0.31 s | 3.5x faster | 0.73 s |
+| Blade `pi_product` (2026-12-19) | 0.11 s | 9.6x faster | |
 
 100,000 digits, nine digits a pass:
 
@@ -40,7 +42,9 @@ integers). The last column is the first measurement, at master d14a1437.
 | 8 | 1.00 s | 0.61 s | 1.6x |
 | 16 | 0.59 s | 0.51 s | 1.2x |
 
-`pi_wave9` takes 2.80 s on its one thread (7.03 s on 2026-12-10).
+`pi_wave9` takes 2.80 s on its one thread (7.03 s on 2026-12-10), and `pi_product9`
+1.09 s (2026-12-19, beside 2.68 s for `pi_wave9` and 2.78 s for `pi_tiles` on one
+thread in the same session; the C programs were not run again that day).
 
 - **The wavefront programs beat single-threaded C** because the cells of an
   anti-diagonal do not depend on one another, so a row vectorizes. The C loop
@@ -92,15 +96,15 @@ All of these are fixed. The rows are in `bench/notes/gap-register.md`.
 
 ## What remains
 
-1. **The rows of a `let rec` have one fixed extent**, so `pi_wave9` also computes
-   the passes that have not started and those that no longer matter, about half
-   the work. `pi_tiles` avoids most of it by skipping whole tiles. Rows of
-   varying length would be a change to the language.
+1. **Threads.** `pi_product9` runs on one thread; `pi_tiles` is the one to use
+   on several.
 2. **Narrow leftovers of the leak fixes**, each recorded in its ledger row: a
    run-time-sized `join` returned under a name, through an `if` or in a tuple
    still leaves its shape table (G515); an early fixed row beside the folds of a
    THREADED step still stores the trajectory (G517); the CUDA row sites free a
    row from an `if` only when both sides are new arrays (G518).
 
-A design for the first item, and for deriving the order of a recurrence instead
-of writing it by hand, is in `docs/plans/plan-scheduled-recurrences.md`.
+`pi_wave9` computes every cell of the rectangle, about twice the work, because
+the rows of a `let rec` have one fixed extent. `pi_product9` states the triangle
+in its key type and has no such rows; how the compiler finds its order is in
+`docs/plans/plan-scheduled-recurrences.md`.

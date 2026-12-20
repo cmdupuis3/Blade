@@ -1,0 +1,14 @@
+// TEST: A literal part outside the slice is still checked on a front (aborts)
+// ABORT: BL8006
+type Row = Idx<12>
+type Col = Idx<40>
+type Part = Idx<2>
+type Grid = <Row, Col>
+function column(a: Float64) -> Array<Float64 like Row> = {
+    let rec t: Array<Float64 like Grid, Part> =
+        match t with
+        | zero -> zero
+        | h :: (p, k) -> h :: [h((p - 1, k), 2) * a + 1.0, h((p, k - 1), 1) + 1.0]
+    method_for(range<Row>) <@> lambda(p) -> t(p, (39 : Col), 1) |> compute
+}
+let x = column(0.5)
