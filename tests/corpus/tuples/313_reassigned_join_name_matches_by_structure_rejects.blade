@@ -1,0 +1,15 @@
+// TEST: Reassigned Join Name Matches By Structure (rejects)
+// ERROR: BL3004
+// Design-finding note 7 (T2), migrated by the owner ruling of 2026-12-20
+// (ledger G544): a join is typed as the FLAT tuple of its legs, so a pattern
+// over a name bound to one is decided by that type alone, before and after a
+// reassignment -- no initializer is read. `p` is a flat 3-tuple; the nested
+// pattern `(a, b), c` does not match it. (This file used to pin that a
+// reassigned name was not read as a join through its stale initializer.)
+let result = {
+    let m = method_for([1]) <@> lambda(x) -> x
+    let p = reduce(m <&!> m <&!> m, (+))
+    p = (4, 5, 6)
+    let (a, b), c = p
+    a + b + c
+}

@@ -1,0 +1,9 @@
+// TEST: An unseeded deferred product in a function body fails when the call hands it an empty array (aborts)
+// Design-finding note 4 (ruled 2026-12-19): `(*)` folds are unseeded too --
+// the one the implementation seeds them with is never the value of an empty
+// fold. The operand is a parameter, whose extent only the call knows.
+function prod_sq(v: T^1) -> T^0 = reduce(method_for(v) <@> lambda(x) -> x * x, (*))
+let n = Int64(floor(0.5))
+let none = Float64(0..n) |> compute
+let q = prod_sq(none)
+// ABORT: BL8003

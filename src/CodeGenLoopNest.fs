@@ -292,31 +292,32 @@ let genElementBindingPeel (rawRowPeel: bool) (level: LoopIndexBinding) (elem: El
     | VirtualRange offset ->
         // range<I>: kernel param gets the loop index, plus offset if present.
         //
-        // MULTI-RANK SLOTS LAND HERE TOO, and this arm is rank-1 shaped: it
-        // binds the RAW loop counter and never consults level.BoundDependencies
-        // / level.StrictOffset, which the RealArray arms below apply to reach
-        // the ABSOLUTE coordinate. So range<SymIdx<r,N>> hands the kernel the
-        // cell's left-justified PACKED STORAGE COORDINATES -- prefix offsets --
-        // where canonical[m] = p0 + ... + pm (+ m for AntisymIdx's strict step).
-        // The kernel spelling A(p0) * A(p0 + p1) is correct; A(p0) * A(p1) is
-        // the silent trap. Interp.Loops.peelElement mirrors this arm, so the
-        // differential gates see agreement, not the divergence from
-        // TypeCheck.expandedRows ("the index value at that slot") and
-        // docs/formalism.md 7.3 -- which now records this as observed behaviour
-        // pending a decision, with the convention pinned by
-        // tests/corpus/loops/170-173. Folding `deps + strict` in here (the
-        // expression the dense arm already builds) is the canonical-index fix.
+        // MULTI-RANK SLOTS LAND HERE TOO: a level of range<SymIdx<r,N>> /
+        // range<AntisymIdx<r,N>> (or of any triangular nest) counts in its
+        // left-justified row, so the param is the ABSOLUTE canonical
+        // coordinate -- the loop counter plus the levels it is measured from
+        // plus the strict step, the expression the RealArray arm's case (1)
+        // builds (docs/formalism.md 7.3: the kernel receives the canonical
+        // tuple i1 <= ... <= ir, strict for AntisymIdx). A plain level has no
+        // dependencies and no strict step, so its param is the counter.
+        // Interp.Loops.peelElement and EmitLlvm.applyToArr bind the same value.
         //
         // The binding must be int64_t, NOT size_t: the param is Int64-typed in
         // Blade (and the standalone lambda signature), and a size_t binding
         // makes negative intermediates wrap unsigned before any Float64
         // conversion -- 0.5 * (i - 1) at i=0 came out as 0.5 * 2^64-1.
         // Same signedness rule for the unhash and reverse arms above/below.
+        let counter =
+            let depParts = level.BoundDependencies |> List.map (sprintf "__i%d")
+            let offsetParts = if level.StrictOffset > 0 then [string level.StrictOffset] else []
+            match depParts @ offsetParts with
+            | [] -> level.IndexName
+            | shifts -> $"""({level.IndexName} + {(String.concat " + " shifts)})"""
         let valueExpr =
             match offset with
-            | None -> level.IndexName
-            | Some (IRLit (IRLitInt n)) -> $"({level.IndexName} + {(int64LiteralToCpp n)})"
-            | Some off -> $"({level.IndexName} + {(exprToCpp Map.empty off)})"
+            | None -> counter
+            | Some (IRLit (IRLitInt n)) -> $"({counter} + {(int64LiteralToCpp n)})"
+            | Some off -> $"({counter} + {(exprToCpp Map.empty off)})"
         let code = $"int64_t {elem.ParamName} = {valueExpr};"
         (code, elem.ParamName)
     | VirtualReverse ->
@@ -6976,6 +6977,8 @@ let registerMaterializedAllocs (ms: MaterializedAlloc list) : unit =
             | MatRawData (n, ownedExtents) -> registerAlloc (RawArrayData (n, ownedExtents, None))
             | MatDomain n -> registerAlloc (ShapedAlloc (n, "deallocate_sparse", n, None))
             | MatRawBuf n -> registerAlloc (RawAlloc (n, None))
+            | MatRaggedPool (n, pool) ->
+                if not atMain then registerAlloc (ShapedAlloc (n, "deallocate_ragged_storage", $"{n}.data, {pool}", None))
 
 /// Register a ragged/compound teardown (the W2 runtime routines). No
 /// template-argument derivation: the emission site already knows the exact

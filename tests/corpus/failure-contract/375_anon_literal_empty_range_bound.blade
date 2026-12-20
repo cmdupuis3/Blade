@@ -2,7 +2,9 @@
 // Lead wave 2b for lane w (lane c probe bnd1): both compiled lanes read past the empty array (r = 0).
 // RULING.md R1 (b) / R3: a statement that fails under the reference reading fails in every lane. A literal subscript into an
 // anonymous slot is proved only inside its static extent; any other literal is guarded at run time (BL8006).
-let a = Int64(0..0) |> compute
+// Migrated by design-finding note 4 (ruled 2026-12-19): the empty range is a run-time fact (a written `0..0` is BL3039).
+let n0 = Int64(floor(0.5))
+let a = Int64(0..n0) |> compute
 let r = reduce(method_for(a(0)..3) <@> lambda(k) -> k, (+), 0)
 
 // ABORT: BL8006

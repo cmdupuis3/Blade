@@ -1,0 +1,18 @@
+// TEST: Range AntisymIdx Canonical Indices
+// The antisymmetric half of the convention pinned by 170. AntisymIdx storage
+// is the STRICT simplex (i < j, no stored diagonal); the kernel receives each
+// canonical strict pair, so the diagonal never reaches it.
+//
+// n = 4, so the canonical strict pairs are the C(4,2) = 6 cells
+// (0,1) (0,2) (0,3) (1,2) (1,3) (2,3), printed here as 10*p0 + p1.
+// The last row is empty: at i = 3 there is no j > i.
+let A2 = method_for(range<AntisymIdx<2, 4>>) <@> lambda(p0, p1) -> 10.0 * Float64(p0) + 1.0 * Float64(p1) |> compute
+// EXPECT: A2 = [[1.0, 2.0, 3.0], [12.0, 13.0], [23.0], []]
+
+// The natural antisymmetric kernel is the right program: the skew part of a
+// dense matrix, read at the canonical pair and its mirror.
+let W: Array<Float64 like Idx<4>, Idx<4>> = [[0.0, 3.0, 1.0, 2.0], [1.0, 0.0, 6.0, 4.0], [-3.0, -2.0, 0.0, 8.0], [-4.0, -6.0, -4.0, 0.0]]
+let Sk = method_for(range<AntisymIdx<2, 4>>) <@> lambda(i, j) -> (W(i, j) - W(j, i)) / 2.0 |> compute
+// EXPECT: Sk = [[1.0, 2.0, 3.0], [4.0, 5.0], [6.0], []]
+let s31 = Sk(3, 1)
+// EXPECT: s31 = -5.0

@@ -5,13 +5,13 @@
 // across distinct array elements.
 type Maybe = Yes : Int32 | No
 let arr: Array<Maybe like Idx<3>> = [Yes(10), No, Yes(30)]
-let v0 = match arr[0] with
+let v0 = match arr(0) with
     | Yes(n) -> n
     | No -> 0
-let v1 = match arr[1] with
+let v1 = match arr(1) with
     | Yes(n) -> n
     | No -> 0
-let v2 = match arr[2] with
+let v2 = match arr(2) with
     | Yes(n) -> n
     | No -> 0
 // EXPECT: v0 = 10

@@ -1,9 +1,11 @@
 // TEST: Tuple Width Param Annotation
 // `Tuple<N>` is the WIDTH-ONLY tuple annotation of Design C
 // (docs/plan-tuples-vs-arg-packs.md 6b): the width is written, the element
-// types are inferred. It lowers to the same IRTTuple a written
-// `(Float64, Float64)` produces, with N fresh inference variables in the
-// element slots, so unify / printing / codegen see one representation.
+// types are not. It is a PARTIAL type (owner ruling 2026-12-19, design-finding
+// note 7): N components of whatever type the value has, decided per use the
+// way an unannotated parameter's type is -- each call handing a declaration's
+// `Tuple<N>` parameter a tuple is the call of its instance at that tuple's
+// type, so arrays, nested tuples and mixtures pass too (tuples/309).
 //
 // Design C requires tuple-ness to be WRITTEN, never inferred (6b, ruling 1):
 // this annotation is how a parameter says "I take the whole pair".
@@ -25,10 +27,8 @@ let fromLiteral = addPair((b, c))
 // EXPECT: fromLiteral = 3.0
 
 // Width 3: the annotation constrains only the width, and each slot is typed
-// by the body's use of it. A slot the body never reads is decided by its
-// default (Float64), so its argument must be one: an `Int64(7)` there was
-// converted silently (an explicit cast used to pass as a literal) and is
-// refused since G275 (round 4 wave 10), as a Bool there already was (R10).
+// by the argument the call hands it (a slot the body never reads is the
+// argument's type in that call's instance).
 function mixed(t: Tuple<3>) -> Float64 = t[0] + t[2]
 let m = mixed((Float64(1.5), Float64(7.0), Float64(2.5)))
 // EXPECT: m = 4.0
@@ -49,35 +49,10 @@ let lv = lam((Float64(3.0), Float64(4.0)))
 let lv2 = addPair(p)
 // EXPECT: lv2 = 3.0
 
-// KNOWN LIMIT, deliberately not pinned here (it is a check-OK / g++-fail, the
-// same class as plan 3.9): a `Tuple<N>` whose elements are ARRAYS does not
-// monomorphize. The element slots are fresh inference variables and DIRECT
-// CALLS never unify their arguments against parameter types, so the slots stay
-// free and default to `double`:
-//
-//     function first(t: Tuple<2>) -> Array<Float64 like N> = t[0]
-//     let r = first((A, B))   // g++: cannot convert double to Array<double,1>
-//
-// The written spelling `(Array<Float64 like N>, Array<Float64 like N>)` works
-// (func-arrays/008), so this is the argument-checking hole (plan 3.9, ruling
-// 4) showing through a width-only annotation, not a defect of `Tuple<N>`.
-// SCALAR element types do resolve -- every pin above is a scalar.
-//
-// UPDATE (width-schema matcher stage): the earlier note here predicted that
-// "whichever change closes the direct-call argument seam closes this too".
-// MEASURED FALSE. Both the direct-call argument CHECKS (BL3001/BL3002 at the
-// call seam) and the width-schema matcher have landed, and this still fails
-// identically. The reason is that neither of them UNIFIES: the checks compare
-// resolved classes and bind nothing (they cannot bind -- a `function`'s arrow
-// is built once with type variables SHARED across every call site), and the
-// matcher only regroups the argument LIST. Nothing writes a type into the
-// annotation's fresh element slots, so they still default to `double`. Closing
-// this needs per-call-site instantiation of the callee's arrow (a type SCHEME),
-// which is its own item.
-//
-// UPDATE 2: still true OF THIS SPELLING, and now optional. The COMPONENT-TYPED
-// spelling `Tuple<T1, ..., Tk>` (`015`) writes the element types instead of
-// inferring them, so the slots are concrete and the array case above RUNS.
-// The type SCHEME item is what would close the width-only form; until then
-// `Tuple<N>` means "N scalars I have not named" and the component-typed form
-// is what a tuple of arrays is written with.
+// A tuple of ARRAYS through `Tuple<N>` used to check and then fail in g++ (the
+// slots were one set of variables shared by every call, defaulted to
+// `double`). Each call is now the call of the declaration's instance at the
+// argument's type, so `first((A, B))` returns the array: tuples/309 pins it
+// with two calls at different component types in both orders. The
+// COMPONENT-TYPED spelling `Tuple<T1, ..., Tk>` (`015`) remains the way to
+// write the component types out.

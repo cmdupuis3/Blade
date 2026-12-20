@@ -1189,7 +1189,7 @@ and scheduleFactsWith (withCallbacks: bool) (programFuncs: IRCallable list) (mod
         && (match lets.TryGetValue id with
             | true, IRVar (_, ty) ->
                 (match stripUnits ty with
-                 | ArrayElem at -> at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
+                 | ArrayElem at -> isPlainOrRaggedCopyIndexList at.IndexTypes
                  | _ -> false)
             | _ -> false)
     let facts : WriteFacts =

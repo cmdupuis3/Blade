@@ -9,6 +9,6 @@ let m = method_for(range<S>) <@> lambda(i, j) -> Float64(i * 10 + j) |> compute
 let g = method_for(m) <@> lambda(v) -> v * 2.0
 function f(i: Int64) -> Float64 = g(i, 1)
 let a = f(0) + f(2)
-// EXPECT: a = 24.0
+// EXPECT: a = 26.0
 
 

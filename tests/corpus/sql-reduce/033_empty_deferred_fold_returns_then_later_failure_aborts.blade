@@ -1,12 +1,13 @@
-// TEST: An empty deferred unseeded fold returns, and a later failure fires (aborts)
-// Corpus 032's empty deferred fold yields its identity and execution goes
-// on: the first failure is the later integer division by zero, BL8013 at its
-// own line (line 9 once the harness drops the TEST line) -- where an
-// unseeded fold over an empty STORED array stops at the fold (031: BL8003).
-type Z = Idx<0>
-let empty: Array<Float64 like Z> = []
+// TEST: An empty deferred unseeded fold fails at the fold, before a later failure (aborts)
+// Migrated by design-finding note 4 (ruled 2026-12-19). Before, the empty
+// deferred fold yielded the identity its implementation seeded it with and
+// execution went on to the later integer division by zero (BL8013). An
+// unseeded fold over no cells now fails BL8003 in both spellings, so this
+// program stops at the fold, as the stored spelling does (031). The operand
+// is empty at run time; one empty in the source is refused (BL3039).
+let n = Int64(floor(0.5))
+let empty = Float64(0..n) |> compute
 let s = reduce(method_for(empty) <@> lambda(q) -> q * 1.0, (+))
 let d = extents(empty)
 let boom = 10 / d
-// ABORT: error[BL8013]: integer division by zero
-// ABORT: .blade:9
+// ABORT: BL8003

@@ -645,16 +645,16 @@ and tryInferReduceComputeLeaves (env: TypeEnv) (keepSpineName: unit -> bool) (co
                                 | OpMul, _ -> LitFloat 1.0
                                 | _, (ETInt32 | ETInt64) -> LitInt 0L
                                 | _ -> LitFloat 0.0
-                            // an unseeded `(+)` leg's seed carries the
-                            // UNSEEDED mark (gap G74; TypedAst.markUnseeded)
-                            let s = mkTyped (TExprLit lit) e
-                            if op = OpAdd then markUnseeded s else s)
+                            // an unseeded `(+)` / `(*)` leg's seed carries the
+                            // UNSEEDED mark (gap G74; TypedAst.markUnseeded):
+                            // over no cells the leg fails (note 4)
+                            markUnseeded (mkTyped (TExprLit lit) e))
                     let tree =
                         // G233: a leaf the prelude forces keeps its name
                         match keptTreeLeaves leaves with
                         | first :: rest ->
                             rest |> List.fold (fun acc leaf ->
-                                mkTyped (TExprFusion (acc, leaf)) (IRTTuple [acc.Type; leaf.Type])) first
+                                mkTyped (TExprFusion (acc, leaf)) (joinTupleType (env.Shared.Subst.Resolve acc.Type) (env.Shared.Subst.Resolve leaf.Type))) first
                         | [] -> tArr
                     let kCarrier = mkTyped (TExprTuple kernels) (IRTTuple (kernels |> List.map (_.Type)))
                     let sCarrier = mkTyped (TExprTuple seeds) (IRTTuple (seeds |> List.map (_.Type)))
@@ -707,8 +707,11 @@ and tryInferReduceComputeLeaves (env: TypeEnv) (keepSpineName: unit -> bool) (co
                         // TypedAst.unseededSeedSpan, Lowering.lowerUnseededSeed).
                         Ok (markUnseeded (mkTyped lit elem0))
                      | TExprSection OpMul ->
+                        // UNSEEDED too (design-finding note 4: over no cells
+                        // the fold fails); the one is the exact identity, so
+                        // every route keeps it (Lowering.resolveUnseededSeedsModule)
                         let lit = match et with ETInt32 | ETInt64 -> TExprLit (LitInt 1L) | _ -> TExprLit (LitFloat 1.0)
-                        Ok (mkTyped lit elem0)
+                        Ok (markUnseeded (mkTyped lit elem0))
                      | TExprSection _ ->
                         Error (ReductionFormErr "reduce() over a deferred computation requires an explicit init for this kernel (3-arg form `reduce(c, op, init)`) -- only (+) and (*) carry implicit identities")
                      | _ ->
@@ -733,13 +736,15 @@ and tryInferReduceComputeLeaves (env: TypeEnv) (keepSpineName: unit -> bool) (co
                     (match keptTreeLeaves leaves with
                      | first :: rest ->
                          rest |> List.fold (fun acc leaf ->
-                             mkTyped (TExprFusion (acc, leaf)) (IRTTuple [acc.Type; leaf.Type])) first
+                             mkTyped (TExprFusion (acc, leaf)) (joinTupleType (env.Shared.Subst.Resolve acc.Type) (env.Shared.Subst.Resolve leaf.Type))) first
                      | [] -> tArr)
                 | [] -> tArr
             let resultType =
                 match leaves with
                 | [_] -> elem0
-                | _ :: rest -> rest |> List.fold (fun acc _ -> IRTTuple [acc; elem0]) elem0
+                // a fused fold of k leaves: the FLAT k-tuple of accumulators
+                // (IR.joinTupleType's rule, owner ruling 2026-12-20)
+                | _ :: _ -> IRTTuple (List.replicate leaves.Length elem0)
                 | [] -> elem0
             mkTyped (TExprReduce (rebuilt, tKernel, Some tSeed)) resultType)))))))
         match built with

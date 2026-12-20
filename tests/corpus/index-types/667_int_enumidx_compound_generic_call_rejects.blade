@@ -1,11 +1,13 @@
 // TEST: A compound array of R values handed to an observing generic is refused (rejects)
 // ERROR: BL4003
-// ERROR-CONTAINS: stored as a compound array
+// ERROR-CONTAINS: stored as a compound selection
 // ============================================================================
-// R3 (Codex review of the lead round): the call would hand the callee the
-// keys as an Int64 COMPOUND array, and the callee's body may do to it what is
-// not built over compound storage (`prodsum(y, y)` here is a g++ rejection
-// for an Int64 compound too). Only a dense array of keys is handed over.
+// R3 (Codex review of the lead round), with design-finding note 8: the call is
+// the call of the callee checked at the argument's type, a COMPOUND array of
+// R, and the callee's body does to it what is not built over compound storage
+// (`prodsum(y, y)`): refused there, in the type checker, as for any compound
+// operand. (The call used to hand the callee an Int64 copy of the written
+// values, and refused every storage but a dense one.)
 // ============================================================================
 type R = EnumIdx<[300, 100, 200]>
 let codes: Array<R like Idx<3>> = [100, 200, 300]

@@ -1,0 +1,35 @@
+// TEST: A negative written value of an EnumIdx is that member
+// ============================================================================
+// Design-finding note 8 (owner, 2026-12-19): an EnumIdx maps a hidden ordinal
+// to a written value, and an array over it is keyed by the written value. A
+// written value that is a member of the enum is that member, `-1` included:
+// `let k: Nat<R> = -1` and a `-1` cell of an array of R read back as -1. (They
+// were stored raw and failed BL8006 at the first read: the literal `1` was
+// translated to its own ordinal before the negation.)
+// ============================================================================
+type R = EnumIdx<[-1, 0, 1]>
+let xs: Array<R like Idx<3>> = [-1, 1, 0]
+let k0 = Int64(xs(0))
+let k1 = Int64(xs(1))
+let k: Nat<R> = -1
+let kk = Int64(k)
+let isneg = k == -1
+let w: Array<Float64 like R> = [10.0, 20.0, 30.0]
+let wk = w(k)
+let wm = w(-1)
+let gk = group_keys(xs)
+let g = group_by(xs, gk)
+// EXPECT: xs = [-1, 1, 0]
+// EXPECT: k0 = -1
+// EXPECT: k1 = 1
+// EXPECT: k = -1
+// EXPECT: kk = -1
+// EXPECT: isneg = true
+// EXPECT: wk = 10.0
+// EXPECT: wm = 10.0
+// EXPECT: g = [[-1], [0], [1]]
+// A negative written value other than -1, as before.
+type Q = EnumIdx<[-2, 0, 1]>
+let qs: Array<Q like Idx<3>> = [-2, 1, 0]
+let q0 = Int64(qs(0))
+// EXPECT: q0 = -2

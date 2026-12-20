@@ -1,10 +1,11 @@
 // TEST: block lambdas that capture, one used at one type and one at two
-// D5 (deep review N9b, the user's ruling of 2026-11-14; formalism 4.3): a
-// lambda bound in a block is one monomorphic value when the block checks that
-// way; when its applications do not agree on one type it is generic in exactly
-// the types it is used at. `scale` is applied once (one type:
-// it stays the lambda it was); `twice` is applied to an Int32 and a Float32.
-// Both capture at their creation, as lambdas do.
+// Design-finding note 3 (the owner's ruling of 2026-12-19: lambdas behave as
+// functions do, aside from the anonymity; formalism 4.3): a lambda bound to a
+// name in a block is the nested `function` it abbreviates, generic in its
+// unannotated parameters, each call, alias or kernel slot taking its own
+// instance. (Before: D5's monomorphic-first check, generalized on failure.)
+// `scale` is applied once; `twice` to an Int32 and a Float32. Both capture
+// at their creation, as lambdas (and nested functions) do.
 function f(k: Float32) -> Float32 = {
     let scale = lambda(x) -> x * k
     let a = scale(2.0)

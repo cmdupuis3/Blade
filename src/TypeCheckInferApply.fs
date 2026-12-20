@@ -426,6 +426,32 @@ and functorMapInheritError (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr)
             compactClassInheritError ix.Symmetry (orbitLevelsOf ix) 0 fName signParities conjCommutes)
     | _ -> None
 
+/// A `<$>` / `@>>` stage over a reynolds map: record the WRAPPED KERNEL of the
+/// apply it consumes (through named deferred maps, `|> compute` and earlier
+/// stages), so the held-back antisymmetric reynolds advice naming that kernel
+/// is dropped (SharedTables.ReynoldsAntiAdvice; design-finding note 9): with
+/// the clause on the kernel every map of it is packed, and a stage over one
+/// must then be sign-odd (BL4015).
+and noteStagedReynolds (env: TypeEnv) (tC: TypedExpr) : unit =
+    // (a typed-tree spine: any other node maps no apply, and then no advice is dropped)
+    let rec applyOf (depth: int) (e: TypedExpr) =
+        if depth > 32 then None
+        else
+            match (resolveTypedExpr env e).Kind with
+            | TExprApply info -> Some info
+            | TExprCompute inner -> applyOf (depth + 1) inner
+            | TExprFunctorMap (_, c) -> applyOf (depth + 1) c
+            | _ -> None
+    match applyOf 0 tC with
+    | Some info ->
+        (match (resolveTypedExpr env info.Kernel).Kind with
+         | TExprReynolds (lam, _) ->
+             (match (resolveTypedExpr env lam).Kind with
+              | TExprLambda li -> env.Shared.ReynoldsStagedKernels.Add li.Body.Span |> ignore
+              | _ -> ())
+         | _ -> ())
+    | None -> ()
+
 /// Eta-expand a bare named-function reference used in KERNEL position:
 ///   lkm  ==>  lambda(__k0..__kn) -> lkm(__k0..__kn)
 /// A top-level `function` is bound with TypedValue = None (bindVarSimple),
@@ -557,11 +583,9 @@ and buildApplyInfo (env: TypeEnv)
     //     node it is an error demanding an annotation -- 5.2's rule one level
     //     out: the pack reading and the whole-tuple reading both type and
     //     disagree, and the body cannot vote (5.1).
-    //   * a `Tuple<k>` parameter PREFERS one tuple node of top-level width k
-    //     (direct bind), and otherwise consumes k consecutive non-tuple nodes
-    //     (regroup). Preferring the node is what makes `(A, (B,C))` and
-    //     `(A, B, C)` agree against `lambda(x, y: Tuple<2>)` -- the CONDITIONAL
-    //     equivalence 6c restores, in place of 6b's unconditional one.
+    //   * a `Tuple<k>` parameter takes one tuple node of top-level width k
+    //     (direct bind) and nothing else (the regroup of k consecutive plain
+    //     nodes is retired, below).
     //
     // Greedy is deterministic, and the other grouping is now spellable, because
     // structure survives: `(t1, a, b)` against `[y: Tuple<2>, z]` takes t1 for
@@ -570,19 +594,43 @@ and buildApplyInfo (env: TypeEnv)
     // Whatever a `Tuple<k>` parameter binds, the LOOP still iterates k operands
     // -- a tuple of arrays has nothing to iterate as a unit -- so a directly
     // bound tuple node opens into its k components here, and the tuple is
-    // rebuilt per iteration by the surface rewrite further down. Direct bind
-    // and regroup therefore produce the SAME loop; what differs is which
-    // spellings are legal, which is the whole point of the ruling.
+    // rebuilt per iteration by the surface rewrite further down.
     //
-    // Runs ONLY when some node is tuple-typed. Every pack without one is
-    // byte-identical to before, which is what keeps this off the hot path.
+    // Runs ONLY when some node is tuple-typed or some parameter is a tuple
+    // parameter; every other pack is untouched, which keeps this off the hot
+    // path.
+    //
+    // REGROUP RETIRED (design-finding note 7, owner ruling 2026-12-19: "Keep
+    // the splice, retire the regroup"): a `Tuple<k>` parameter takes ONE
+    // tuple node of width k, and k plain operands are no longer gathered into
+    // it -- `K2 <@> (A, B, C)` against `lambda(x, p: Tuple<2>)` is an arity
+    // error, and the grouping is written, `K2 <@> (A, (B, C))`. So the
+    // matcher also runs when no node is a tuple but some parameter is.
+    //
+    // A ZIP is the one operand list that IS a tuple node without being
+    // written as one: `method_for(zip(B, C))` iterates PAIRS, and its arrays
+    // arrive here as the pair's components (sharedIndexTypes non-empty). Its
+    // two readings are the splice (`lambda(a, b)`, the pair unpacked into two
+    // parameters) and the direct bind (`lambda(p: Tuple<2>)`, the pair whole);
+    // any other schema over a zip would regroup inside the pair.
+    let widthOfParam (p: TypedParam) =
+        match env.Shared.DeclaredTupleWidths.TryGetValue p.VarId with
+        | true, w -> w
+        | _ -> 1
+    let anyWideParam = lambdaInfo.Params |> List.exists (fun p -> widthOfParam p > 1)
+    let zipPack = not sharedIndexTypes.IsEmpty
     let spineMatch : TypeResult<(TypedExpr list * ArrayIdentity list * IRArrayType list * int list) option> =
-        if not (arrays |> List.exists (fun a -> (tupleNodeWidth env a).IsSome)) then Ok None
+        if zipPack then
+            match lambdaInfo.Params with
+            | p :: rest when anyWideParam
+                             && not (widthOfParam p = arrays.Length
+                                     && rest |> List.forall (fun q -> widthOfParam q = 1 && q.Default.IsSome)) ->
+                Error (KernelPackArity
+                         ($"this kernel declares a `Tuple<{widthOfParam p}>`-style tuple parameter, but its operand is a zip of {arrays.Length} arrays, which hands the kernel ONE {arrays.Length}-tuple per iteration. Take it whole (`lambda(p: Tuple<{arrays.Length}>)`) or as {arrays.Length} parameters (`lambda(a, b, ...)`); plain operands are never regrouped into a tuple parameter."))
+            | _ -> Ok None
+        elif not anyWideParam && not (arrays |> List.exists (fun a -> (tupleNodeWidth env a).IsSome)) then Ok None
         else
-            let widthOf (p: TypedParam) =
-                match env.Shared.DeclaredTupleWidths.TryGetValue p.VarId with
-                | true, w -> w
-                | _ -> 1
+            let widthOf = widthOfParam
             // A SYNTHESIZED parameter (`__`-prefixed: the eta wrappers built for
             // a named-function kernel, the Poly deferred former, sections, zero)
             // is not a name the user can annotate, so the annotation demand is
@@ -631,15 +679,10 @@ and buildApplyInfo (env: TypeEnv)
                                  ($"kernel parameter '{p.Name}' is declared `Tuple<{k}>` but the operand in that position is a {tw}-tuple. Widths are matched at the TOP LEVEL only -- a `Tuple<{k}>` cannot re-count across nesting. Write the operands flat, or change the annotation to `Tuple<{tw}>`."))
                     | None, 1 -> walk pt nt (n :: acc)
                     | None, k ->
-                        // REGROUP: k consecutive nodes, none of which may itself
-                        // be a tuple (that would be the cross-level recount).
-                        let avail = n :: nt
-                        let taken = avail |> List.truncate k
-                        if taken.Length < k || (taken |> List.exists (fun t -> (tupleNodeWidth env t).IsSome)) then
-                            Error (KernelPackArity
-                                     ($"kernel parameter '{p.Name}' is declared `Tuple<{k}>` and cannot be filled from this position: the operands here are neither one {k}-tuple nor {k} plain operands. Parenthesize the grouping you mean -- matching is greedy left to right, so `((x, y), z)` and `(x, (y, z))` are different packs."))
-                        else
-                            walk pt (avail |> List.skip k) (List.rev taken @ acc)
+                        // The REGROUP is retired: k plain operands are not
+                        // gathered into a `Tuple<k>` parameter.
+                        Error (KernelPackArity
+                                 ($"kernel parameter '{p.Name}' is declared `Tuple<{k}>`, so it takes ONE {k}-tuple operand, but the operand in that position is a plain value. Plain operands are never gathered into a tuple parameter: write the grouping, e.g. `K <@> (x, (y, z))` for `lambda(x, p: Tuple<2>)`."))
             walk lambdaInfo.Params arrays []
             |> Result.map (fun expanded ->
                 if expanded.Length = arrays.Length then None
@@ -1115,6 +1158,49 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
                 let span = if tKernel.Span = noSpan then tLoop.Span else tKernel.Span
                 emitWarning env "BL4010" span msg
                 PinSuggestions.add msg span)
+
+    // THE REYNOLDS ADVICE (design-finding note 9, ruled 2026-12-19: "keep and
+    // advise"). A clause-free `reynolds(g)` packs nothing -- its storage needs
+    // the written licence, as a deduced `comm` needs its pin -- so where the
+    // SAME array occupies adjacent positions (a run the licence would store
+    // as a triangle) it draws the advice a plain kernel draws, naming the
+    // clause for the run. The symmetric output stays packed under any stage,
+    // so its advice is emitted here; the antisymmetric one is held back
+    // (SharedTables.ReynoldsAntiAdvice, keyed by the wrapped kernel, where the
+    // clause goes) and dropped if a `<$>` / `@>>` stage consumes any map of
+    // that kernel: a packed map admits only a sign-odd stage (BL4015). Same
+    // stand-downs as the plain advice: zipped co-iteration, fold leaves, text
+    // operands, synthesized parameter names.
+    if isReynolds && List.isEmpty iterGroups && not isCoIterApply && not isFoldLeaf && not textOperand
+       && lambdaInfo.Params.Length >= 2 && lambdaInfo.Params.Length = identities.Length then
+        let names = lambdaInfo.Params |> List.map _.Name
+        // maximal runs of adjacent positions receiving the same array
+        let runs =
+            let rec go (start: int) (i: int) (acc: (int * int) list) =
+                if i >= identities.Length then List.rev ((start, i - 1) :: acc)
+                elif sameIdentity (identities[i - 1]) (identities[i]) then go start (i + 1) acc
+                else go i (i + 1) ((start, i - 1) :: acc)
+            go 0 1 []
+            |> List.filter (fun (a, b) -> b > a)
+        let span = if tKernel.Span = noSpan then tLoop.Span else tKernel.Span
+        runs |> List.iter (fun (a, b) ->
+            let run = names[a .. b]
+            if not (run |> List.exists (fun n -> n.StartsWith "__")) then
+                let clauseArgs = String.concat ", " run
+                if isReynoldsAntisym then
+                    let msg =
+                        $"reynolds(g, Antisymmetric) over the same array in positions ({clauseArgs}): output storage is DENSE today. Pin `where anticomm({clauseArgs})` on the wrapped kernel to opt into compact antisymmetric (strict-triangular, zero-diagonal) storage; on a reynolds kernel the clause is a packing licence, not a claim about the kernel (formalism 5.3)."
+                    // keyed by the WRAPPED KERNEL: the clause goes on it, so a
+                    // stage over any map of it decides
+                    let key = lambdaInfo.Body.Span
+                    let held = match env.Shared.ReynoldsAntiAdvice.TryGetValue key with | true, l -> l | _ -> []
+                    if not (held |> List.exists (fun (m, _) -> m = msg)) then
+                        env.Shared.ReynoldsAntiAdvice[key] <- held @ [ (msg, span) ]
+                else
+                    let msg =
+                        $"reynolds(g) over the same array in positions ({clauseArgs}): output storage is DENSE today. Pin `where comm({clauseArgs})` on the wrapped kernel to opt into compact symmetric (triangular) storage; on a reynolds kernel the clause is a packing licence, not a claim about the kernel (formalism 5.3)."
+                    emitWarning env "BL4010" span msg
+                    PinSuggestions.add msg span)
 
     // The BL4010 suggestion's MIRROR: the user already wrote the clause, and it
     // licenses nothing.
@@ -1968,12 +2054,10 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                 // or a CompoundIdx of mask-rank R) contributes Rank coordinate params,
                 // per the rank rule (kernel index slots = iteration rank). For rank-1
                 // (dense) indices this is one param per index type, unchanged from 1b.
-                // CAVEAT for a TRIANGULAR slot: "the index value at that slot" is the
-                // intent, but the lowering delivers the PACKED STORAGE COORDINATE
-                // (prefix offset) -- and elemTypeForIterationIndex tags every component
-                // with the GROUP's tag rather than the component space's. Both
-                // divergences are assessed in docs/formalism.md 7.3 and pinned by
-                // tests/corpus/loops/170-175.
+                // For a TRIANGULAR slot (SymIdx / AntisymIdx) the value at a slot is
+                // the cell's CANONICAL index component (i1 <= ... <= ir, strict for
+                // AntisymIdx), typed with the component space's tag
+                // (docs/formalism.md 7.3; tests/corpus/loops/170-175).
                 at.IndexTypes |> List.collect iterationComponentTypes
             else
                 let kRank = if i < kernelInputRanks.Length then kernelInputRanks[i] else 0

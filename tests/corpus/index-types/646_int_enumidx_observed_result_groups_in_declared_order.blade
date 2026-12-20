@@ -1,0 +1,22 @@
+// TEST: An observing generic returns an array of R, which groups in R's declared order
+// ============================================================================
+// R3 with design-finding note 8 (owner, 2026-12-19): a generic callee that
+// observes its argument (here a sort keyed by the value) is checked at the
+// argument's type, an array of R, so each observation reads the written value
+// (the sort orders by 100 < 200 < 300) and what it returns is still an array
+// of R. `group_keys` of an array of R numbers its groups in R's DECLARED order
+// (300, 100, 200), for the sorted array as for the original. (The call used to
+// hand the callee an Int64 copy of the written values, and the Int64 result
+// grouped by first occurrence: [[100], [200, 200], [300]].)
+// ============================================================================
+type R = EnumIdx<[300, 100, 200]>
+let codes2: Array<R like Idx<4>> = [200, 300, 100, 200]
+function srt(x: T^1) = sort(x, lambda(e) -> e)
+let back = srt(codes2)
+// EXPECT: back = [100, 200, 200, 300]
+let gk = group_keys(back)
+let g = group_by(back, gk)
+// EXPECT: g = [[300], [100], [200, 200]]
+let gk2 = group_keys(codes2)
+let g2 = group_by(codes2, gk2)
+// EXPECT: g2 = [[300], [100], [200, 200]]

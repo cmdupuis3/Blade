@@ -6,7 +6,9 @@
 // every stage's captures were forced in the pipeline's prelude.)
 let other: Array<Int64 like Idx<1>> = [0]
 let d2 = method_for(other) <@> lambda(e: Int64) -> 16 / e
-let e0: Array<Int64 like Idx<0>> = []
+// Migrated by design-finding note 4 (ruled 2026-12-19): the zero cells are data (a written Idx<0> / [] is BL3039).
+let n0 = Int64(floor(0.5))
+let e0 = 0..n0 |> compute
 let k = object_for(lambda(v: Int64) -> 8 / v) >>@ object_for(lambda(v: Int64) -> v + d2(0))
 let ys = k <@> e0 |> compute
 // EXPECT: other = [0]

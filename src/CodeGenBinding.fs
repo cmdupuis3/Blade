@@ -796,6 +796,104 @@ let private readNameAtPosition (ctx: CodeGenContext) (builder: IRBuilder) (tmpNa
     let cppName = ctx'.VarNames[tmpId]
     ($"{indentStr ctx}auto {cppName} = {exprToCppCtx ctx name};", ctx', IRVar (tmpId, ty))
 
+/// Is this deferred fold's seed GUARDED (an `IRNonEmptySeed`, design-finding note 4)?
+let private reduceSeedIsGuarded (seed: IRExpr) : bool = isGuardedFoldSeed seed
+
+/// THE EMPTY-FOLD TEST of a GUARDED deferred fold (design-finding note 4,
+/// ruled 2026-12-19: a fold with no starting value over no cells fails
+/// BL8003, stored or deferred). Emitted AFTER the fold's code: a fold over no
+/// cells ran no kernel and evaluated only its seed, so the test placed after
+/// it reports what a test before it would, and it reads the nest's bounds as
+/// the `for` headers read them (`genLoopBoundExpr`: an operand's `.extents`, a
+/// range holder's extent, a literal), never re-evaluating a range bound's
+/// expression. One condition per rectangular level of every leaf's nest (a
+/// level bounded by an outer index has no bound to read outside the nest; the
+/// deferred fold refuses those inputs). A leaf it cannot read is a coded
+/// refusal, never a fold that returns its seed over nothing.
+let private reduceNonEmptyGuard (ctx: CodeGenContext) (builder: IRBuilder) (ind: string) (compExpr: IRExpr) (_kernelExpr: IRExpr) : string list =
+    // WALKER: spine -- follows a fold's computation to its leaf applies; default Error = "no readable leaf", safe because the guard then refuses the fold (coded) instead of dropping the test
+    let rec leaves (seen: Set<IRId>) (e: IRExpr) : Result<string list, string> =
+        match e with
+        | IRLet (_, _, body) -> leaves seen body
+        | IRFusion (l, r) ->
+            (match leaves seen l, leaves seen r with
+             | Ok a, Ok b -> Ok (a @ b)
+             | Error w, _ | _, Error w -> Error w)
+        | IRVar (id, ty) when not (seen.Contains id) ->
+            (match Map.tryFind id ctx.DeferredComputations with
+             | Some d -> leaves (seen.Add id) d
+             | None ->
+                 // a leaf stored before the fold: its own extents
+                 match Map.tryFind id ctx.VarNames, stripUnits ty with
+                 | Some n, ArrayElem at when not at.IndexTypes.IsEmpty ->
+                     Ok [ for d in 0 .. (at.IndexTypes |> List.sumBy (fun ix -> max 1 ix.Rank)) - 1 -> $"{n}.extents[{d}]" ]
+                 | _ -> Error "a stored leaf with no name in scope")
+        | IRApplyCombinator info ->
+            let names =
+                info.Arrays |> List.mapi (fun i arr ->
+                    match arr with
+                    | IRVar (id, _) -> Map.tryFind id ctx.VarNames
+                    | IRRange _ -> Some (reduceRangeName i arr)
+                    | IRVirtualReverse _ -> Some $"__rev{i}"
+                    | _ -> None)
+            if names |> List.exists Option.isNone then Error "an operand with no name in scope"
+            else
+                let cg = buildLoopNestCodeGen info (names |> List.map Option.get) "acc" builder
+                let compound = compoundArrayNamesOf cg.Bindings
+                // an operand that is a still-DEFERRED map (a join share, a
+                // named producer the fold reads through) has no stored
+                // `.extents`: its level reads a stored or range element of the
+                // same level, or -- every element deferred, under an
+                // elementwise kernel, whose levels are the operand's own --
+                // the operand's own leaves
+                let deferredAt (pos: int) =
+                    match List.tryItem pos info.Arrays with
+                    | Some (IRVar (id, _)) when ctx.DeferredComputations.ContainsKey id -> Some id
+                    | _ -> None
+                let elementwise = info.KernelInputRanks |> List.forall ((=) 0)
+                let levelConds (b: LoopIndexBinding) : Result<string list, string> =
+                    match domainPlanOfLevel b with
+                    // a closed-form domain level: its static count decides
+                    // (an empty domain warns at check time and fails here)
+                    | Some plan -> if plan.Card >= 1L then Ok [] else Ok [ "0" ]
+                    | None ->
+                    // a level bounded by an outer index has no bound to read
+                    // outside the nest: no proof of a cell, so fail closed
+                    if not (b.BoundDependencies.IsEmpty && b.StrictOffset = 0) then
+                        Error "a level bounded by an outer index (its count is not readable before the nest)"
+                    else
+                    match b.Extent with
+                    | IRLit (IRLitInt n) when n >= 1L -> Ok []
+                    | _ ->
+                        match b.Elements |> List.tryFind (fun el -> (deferredAt el.ArrayPosition).IsNone) with
+                        | Some el when el.ArrayName = b.ExtentArrayRef || b.Elements.Length = 1 -> Ok [ genLoopBoundExpr compound b ]
+                        | Some el -> Ok [ genLoopBoundExpr compound { b with ExtentArrayRef = el.ArrayName; ExtentDimRef = el.DimIndex } ]
+                        | None when b.Elements.IsEmpty -> Ok [ genLoopBoundExpr compound b ]
+                        | None when elementwise ->
+                            b.Elements
+                            |> List.choose (fun el -> deferredAt el.ArrayPosition)
+                            |> List.distinct
+                            |> List.map (fun id -> leaves seen (IRVar (id, IRTUnit)))
+                            |> List.fold (fun acc r ->
+                                match acc, r with
+                                | Ok a, Ok c -> Ok (a @ c)
+                                | Error w, _ | _, Error w -> Error w) (Ok [])
+                        | None -> Error "a level over a deferred operand the kernel consumes by rows"
+                cg.Bindings
+                |> List.map levelConds
+                |> List.fold (fun acc r ->
+                    match acc, r with
+                    | Ok a, Ok c -> Ok (a @ c)
+                    | Error w, _ | _, Error w -> Error w) (Ok [])
+        | _ -> Error "a leaf that is not a map application"
+    match leaves Set.empty compExpr with
+    | Ok [] -> []
+    | Ok conds ->
+        let test = conds |> List.distinct |> List.map (fun c -> $"({c}) == 0") |> String.concat " || "
+        [ $"{ind}if ({test}) {{ blade_rt::panic(\"BL8003\", \"reduce: empty array, no reduction possible\", {declPanicArgs ()}); }}" ]
+    | Error why ->
+        codegenError ctx ind $"the unseeded fold over a computation that may have no cell cannot read its extents here ({why}); give the fold a starting value, `reduce(c, op, seed)` (design-finding note 4)"
+
 let rec genBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) : string list * CodeGenContext =
     // TAILCALLS-OFF: grows with the nesting of blocks and lets inside a binding's value; guarded by
     // StackGuard, at the binding's declaration when it has one.
@@ -1322,7 +1420,19 @@ and private genReduceComputeDispatch (ctx: CodeGenContext) (binding: IRBinding) 
     // seed (evaluated here, as the joined pass did) combined with the
     // lane partial through the leg's wrapper. The same leaf names and
     // tuple as genReduceJoinCore, so the projections are unchanged.
-    let legPlan = Blade.Optimize.EpilogueLegTable.tryJoin binding.Id
+    // A GUARDED fold (design-finding note 4) takes the fold's own form, which
+    // tests its extents after it (reduceNonEmptyGuard): a producer-carried
+    // form below has no nest of the fold's own to test, so its publication,
+    // if any, is set aside.
+    let guarded = reduceSeedIsGuarded seedExpr
+    if guarded then
+        (match Blade.Optimize.EpilogueLegTable.tryJoin binding.Id with
+         | Some lp -> lp.EmittedCpp.Value <- None
+         | None -> ())
+        (match Blade.Optimize.HotRowTable.tryConsumer binding.Id with
+         | Some plan -> plan.EmittedCpp.Value <- None
+         | None -> ())
+    let legPlan = if guarded then None else Blade.Optimize.EpilogueLegTable.tryJoin binding.Id
     match legPlan, kernelExpr, seedExpr with
     | Some lp, IRTuple ks, IRTuple ss when lp.EmittedCpp.Value.IsSome && ks.Length = lp.Legs.Length && ss.Length = lp.Legs.Length ->
         let published = lp.EmittedCpp.Value.Value
@@ -1363,7 +1473,7 @@ and private genReduceComputeDispatch (ctx: CodeGenContext) (binding: IRBinding) 
                 | Some call -> [ $"{call} stays inlined (planned for these legs under the OPT-IN BLADE_EPILOGUE_LEGS=1 arm, whose lifetime audit is incomplete, G69); its pools are still released once at the call's return-boundary event (IRReleasePools)" ]
                 | None -> []))
      | _ -> ())
-    match Blade.Optimize.HotRowTable.tryConsumer binding.Id with
+    match (if guarded then None else Blade.Optimize.HotRowTable.tryConsumer binding.Id) with
     // B1 (round-2 cell epilogues): the producer's flat sweep already fed
     // this fold (CodeGenLoopNest.tryGenFlatEpilogueNest published the
     // form). What remains is the CONSUMER's own part, at the consumer's
@@ -7711,8 +7821,13 @@ and genReduceComputeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder:
     if unheldRuntimeRange then
         (codegenError ctx (indentStr ctx) ($"the fold `{bindingCppName binding}` is a reduction join, a fused tree or a shared producer over a range with a run-time bound, which is not built (gap G209): evaluate the range once into an array (`let r = lo..hi |> compute`) and fold over it"), ctx)
     else
+    // A GUARDED fold (design-finding note 4): its empty test follows its
+    // code, read while the range holders are still registered
+    let guarded = reduceSeedIsGuarded seedExpr
     match holders with
-    | None -> genReduceComputeBindingUnheld ctx binding builder compExpr kernelExpr seedExpr
+    | None ->
+        let (code, ctx') = genReduceComputeBindingUnheld ctx binding builder compExpr kernelExpr seedExpr
+        (code @ (if guarded then reduceNonEmptyGuard ctx' builder (indentStr ctx) compExpr kernelExpr else []), ctx')
     | Some (compExpr, hs) ->
         let decls = hs |> List.map (fun (_, _, plan) -> plan)
         for (a, n, _) in hs do (emission ()).Handoffs.ReduceRangeHolders[a] <- n
@@ -7726,7 +7841,7 @@ and genReduceComputeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder:
                 raise (Blade.Diagnostics.BladeDiagnosticException
                         (Blade.Diagnostics.Codes.backendLimit Blade.Ast.noSpan
                             ($"the fold `{bindingCppName binding}` over a range with a run-time bound takes a route that does not evaluate the range at its operand stage (gap G209)")))
-            (code, ctx')
+            (code @ (if guarded then reduceNonEmptyGuard ctx' builder (indentStr ctx) compExpr kernelExpr else []), ctx')
         finally
             (emission ()).Handoffs.ReduceRangeHolderDecls.Remove binding.Id |> ignore
             for (a, _, _) in hs do (emission ()).Handoffs.ReduceRangeHolders.Remove a |> ignore
@@ -11097,7 +11212,8 @@ and genVarAliasBindingCore (ctx: CodeGenContext) (binding: IRBinding) (builder: 
             // the storage: the wrapper-by-value alias below shares Z's data
             // pointer, so mutations through `a` would silently corrupt `Z`.
             // Compound aliases copy their compact cells and share the immutable
-            // key table. Ragged/dep-idx initializers keep the historical alias.
+            // key table; ragged and dependent-index ones copy their rows over a
+            // fresh pool and share the immutable length tables (formalism 2.7).
             match Map.tryFind srcName ctx.GroupedArrays with
             | Some gkName ->
                 // A GROUPED array (group_by's row table over one CSR pool). Its
@@ -11143,8 +11259,7 @@ and genVarAliasBindingCore (ctx: CodeGenContext) (binding: IRBinding) (builder: 
                 if readOnlyAlias then None
                 elif binding.IsMutable || Set.contains binding.Id ctx.MutableArrayLets then
                     match binding.Type with
-                    | ArrayElem at when not (isRaggedArrayType at)
-                                       && not (isDepIdxArrayType at) ->
+                    | ArrayElem at ->
                         materializeArrayCopyForm emptySubst ctx.VarNames name (elemTypeToCpp at.ElemType) binding.Value
                     | _ -> None
                 else None

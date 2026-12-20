@@ -1,0 +1,26 @@
+// TEST: an explicit T^0 declares a scalar; a bare T keeps any rank
+// Design-finding note 5 (the owner's ruling of 2026-12-19): a caret counts
+// dimensions, so `T^0` is the variable `T` declared rank 0 -- the reading of
+// a concrete `Float64^0`. A bare `T` still takes a value of any rank whole
+// (D1: the body decides the output rank). A bare `T` in a signature that also
+// writes `T^0` is the same variable, a scalar. A scalar beside an array at an
+// any-rank position still lifts (arity/036); the scalar position stays scalar.
+function idg(a: T^0) -> T^0 = a
+function anyr(a: T) = a * 2.0
+function same(a: T, b: T^0) = a + b
+function rr(a: T^1) -> T^0 = reduce(a, (+))
+function gtu(a: T^0, b: U) = a > b
+let s = idg(2.5)
+let i = idg(3)
+let v = anyr([1.0, 2.0])
+let w = anyr(4.0)
+let t = same(1.0, 2.0)
+let r = rr([1.0, 2.0, 3.0])
+let g = gtu(2, Int64([1, 5, 3]))
+// EXPECT: s = 2.5
+// EXPECT: i = 3
+// EXPECT: v = [2.0, 4.0]
+// EXPECT: w = 8.0
+// EXPECT: t = 3.0
+// EXPECT: r = 6.0
+// EXPECT: g = [true, false, false]

@@ -583,21 +583,6 @@ let private forceValue (st: InterpState) (env: Env) (v: Value) : Value =
         | None -> raise (InterpUnsupported "force (no loop/array backend installed)")
     | _ -> v
 
-/// Is this array eligible for the assignable-let deep copy? Mirrors the
-/// C++ side's guard in genVarAliasBinding: it ADMITS every pool kind the C++
-/// lane copies as one `Array<T,N>` -- plain dense AND compact (SymIdx /
-/// AntisymIdx / HermitianIdx, wreath) pools, despite the name -- and refuses
-/// the ragged family, dep-idx, compound and sparse index tags and any ragged
-/// backing store, which keep the historical alias. (Not the private memo's
-/// test: its slot keeps every array kind, Loops.privateEval.)
-let isDenseCopyableArray (ba: BladeArray) : bool =
-    (match ba.Data with SRagged _ -> false | _ -> true)
-    && ba.IndexTypes |> List.forall (fun ix ->
-        not (isRaggedRowKind ix.IxKind)
-        && ix.IxKind <> IxKCompound
-        && ix.IxKind <> IxKCompoundDynamic
-        && ix.IxKind <> IxKSparse)
-
 /// An EnumIdx admissible value -> the interpreter Value used to compare against a
 /// key array's element (Case-2 EnumIdx reverse lookup).
 let private enumValueToValue (ev: EnumValue) : Value =
@@ -838,8 +823,9 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         // existing array (`let mut a = Z` -- st.MutableArrayLets): deep-copy
         // the store so mutations through `a` never corrupt `Z`, mirroring
         // CodeGen's fresh-alloc + pool-copy (genVarAliasBinding). Only an
-        // IRVar initializer aliases; ragged stores keep the historical alias
-        // (matching the C++ side's dense-only guard).
+        // IRVar initializer aliases; EVERY storage class copies its cells --
+        // dense, compact, ragged, dependent-index and grouped stores too
+        // (formalism 2.7; design-finding note 2).
         let v =
             match value, v with
             | IRVar _, VCompound cv when Set.contains id st.MutableArrayLets ->
@@ -847,8 +833,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
             // A keyed array: its own cells, the immutable key table shared.
             | IRVar _, VSparse sv when Set.contains id st.MutableArrayLets ->
                 VSparse { sv with Data = copyStore sv.Data }
-            | IRVar _, VArray ba when Set.contains id st.MutableArrayLets
-                                      && isDenseCopyableArray ba ->
+            | IRVar _, VArray ba when Set.contains id st.MutableArrayLets ->
                 VArray (copyBladeArray ba)
             // A block / function-body assignable alias of a DEFERRED array is
             // a forcing use of its source, the copy made here (CodeGen's
@@ -859,7 +844,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
             | IRVar (_, vty), VDeferred _ when Set.contains id st.MutableArrayLets
                                                && (match stripUnits vty with ArrayElem _ -> true | _ -> false) ->
                 (match forceValue st env v with
-                 | VArray ba when isDenseCopyableArray ba -> VArray (copyBladeArray ba)
+                 | VArray ba -> VArray (copyBladeArray ba)
                  | VCompound cv -> VCompound { cv with Data = copyStore cv.Data }
                  | VSparse sv -> VSparse { sv with Data = copyStore sv.Data }
                  | fv -> fv)
@@ -1391,6 +1376,9 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     // Lowering.resolveUnseededSeedsModule replaces every one before the
     // optimizer (gap G74): reaching the interpreter is an internal error.
     | IRUnseededSeed _ -> raise (InterpUnsupported "internal: an unresolved unseeded-fold seed (IRUnseededSeed)")
+    // The guarded seed evaluates its seed; the fold it seeds tests its cell
+    // count (Loops' IRReduceCompute arm; design-finding note 4).
+    | IRNonEmptySeed s -> evalExpr st env s
 
     // The let-rec buffer whose zero fill the desugar proved dead (IR.IRUninit;
     // formalism 7.5). The compiled lanes leave it unfilled; zeros here are
@@ -1998,15 +1986,14 @@ let rec evalBinding (st: InterpState) (env: Env) (b: IRBinding) : Value =
         // Copy semantics for assignable top-level array bindings whose
         // initializer references an existing array (`let U = Z`) -- the
         // differential twin of genVarAliasBinding's mut-copy path (every
-        // non-static let is assignable, IRBinding.IsMutable). Ragged stores
-        // keep the historical alias, matching the C++ dense-only guard.
+        // non-static let is assignable, IRBinding.IsMutable). Every storage
+        // class copies, ragged and dependent-index stores included.
         match b.Value, value with
         | IRVar _, VCompound cv when b.IsMutable || Set.contains b.Id st.MutableArrayLets ->
             VCompound { cv with Data = copyStore cv.Data }
         | IRVar _, VSparse sv when b.IsMutable || Set.contains b.Id st.MutableArrayLets ->
             VSparse { sv with Data = copyStore sv.Data }
-        | IRVar _, VArray ba when (b.IsMutable || Set.contains b.Id st.MutableArrayLets)
-                                  && isDenseCopyableArray ba ->
+        | IRVar _, VArray ba when b.IsMutable || Set.contains b.Id st.MutableArrayLets ->
             VArray (copyBladeArray ba)
         // A scalar binding holds its DECLARED width (`int32_t mx =
         // 2147483647L`, `float a = ...`).

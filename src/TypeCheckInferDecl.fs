@@ -293,6 +293,7 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
         let identity = match binding.Pattern.Kind with PatternKind.PatVar n -> Some (AIDVariable n) | _ -> None
         let assign = assignOfBindingMut binding.Mutability
         let (varId, env') = bindLetPatVar env name identity assign tValue
+        noteIntDefaultLet env binding varId tValue
         // Top-level pure deferred alias classes (formalism 10.2 / 8.3):
         // a root map or an alias of one joins the class whose members are
         // one array for the identity groups (loopOperandIdentity).
@@ -357,31 +358,18 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
                 // fold below is a pure expression with nowhere to return
                 // one from) rather than letting fresh vars paper over the
                 // overflow, which used to check OK and die in g++.
-                (match tupleDestructureArityError env pats tValue.Type with
-                 | Some e -> patternError <- Some e
-                 | None -> ())
-                // Resolve and determine which type list to use for binding
-                let resolvedTy = env.Shared.Subst.Resolve(tValue.Type)
-                let typeList =
-                    match resolvedTy with
-                    | IRTTuple ts ->
-                        if pats.Length = ts.Length then
-                            // Structural match: (w, z) against ((alpha,beta), gamma) -> w:(alpha,beta), z:gamma
-                            ts
-                        else
-                            // Try flat match: (x, y, z) against ((alpha,beta), gamma) -> x:alpha, y:beta, z:gamma
-                            let flat = IR.flattenTupleLeaves resolvedTy
-                            if pats.Length = flat.Length then flat
-                            else ts  // arity already parked above
-                    | _ -> []
-                let (entries, slots) = tuplePatternSlots pats
-                destructure <- DSTupleAt (entries |> List.map (fun (_, _, s) -> s), slots)
-                entries
-                |> List.fold (fun e (n, posOpt, _) ->
-                    let eTy =
-                        match posOpt with
-                        | Some i when i < typeList.Length -> env.Shared.Subst.Resolve(typeList[i])
-                        | _ -> env.Shared.Subst.Fresh()
+                // Each leaf, at any depth, takes the type of the component it
+                // names and reads it along its own path (tuplePatternLeaves).
+                let leaves =
+                    match tupleDestructureArityError env pats tValue.Type with
+                    | Some e -> patternError <- Some e; []
+                    | None ->
+                        match tuplePatternLeaves env pats tValue.Type with
+                        | Error e -> patternError <- Some e; []
+                        | Ok ls -> ls
+                destructure <- DSTupleAt (leaves |> List.map (fun (_, path, _) -> path))
+                leaves
+                |> List.fold (fun e (n, _, eTy) ->
                     let subId = env.Shared.Builder.FreshId()
                     subBindings <- subBindings @ [(n, subId, eTy)]
                     bindVarSimple n subId eTy e) env'
@@ -600,26 +588,16 @@ and checkStaticDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * T
         let env'' =
             match binding.Pattern.Kind with
             | PatternKind.PatTuple pats ->
-                (match tupleDestructureArityError env pats tValue.Type with
-                 | Some e -> patternError <- Some e
-                 | None -> ())
-                let resolvedTy = env.Shared.Subst.Resolve(tValue.Type)
-                let typeList =
-                    match resolvedTy with
-                    | IRTTuple ts ->
-                        if pats.Length = ts.Length then ts
-                        else
-                            let flat = IR.flattenTupleLeaves resolvedTy
-                            if pats.Length = flat.Length then flat else ts
-                    | _ -> []
-                let (entries, slots) = tuplePatternSlots pats
-                destructure <- DSTupleAt (entries |> List.map (fun (_, _, s) -> s), slots)
-                entries
-                |> List.fold (fun e (n, posOpt, _) ->
-                    let eTy =
-                        match posOpt with
-                        | Some i when i < typeList.Length -> env.Shared.Subst.Resolve(typeList[i])
-                        | _ -> env.Shared.Subst.Fresh()
+                let leaves =
+                    match tupleDestructureArityError env pats tValue.Type with
+                    | Some e -> patternError <- Some e; []
+                    | None ->
+                        match tuplePatternLeaves env pats tValue.Type with
+                        | Error e -> patternError <- Some e; []
+                        | Ok ls -> ls
+                destructure <- DSTupleAt (leaves |> List.map (fun (_, path, _) -> path))
+                leaves
+                |> List.fold (fun e (n, _, eTy) ->
                     let subId = env.Shared.Builder.FreshId()
                     subBindings <- subBindings @ [(n, subId, eTy)]
                     bindVarSimple n subId eTy e) env'
@@ -1012,6 +990,22 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
             let v = env.Shared.Subst.Fresh()
             (match v with IRTInfer id -> env.Shared.Subst.MarkPolymorphic id | _ -> ())
             v)
+    // A WIDTH-ONLY `Tuple<N>` parameter is a partial type (design-finding note
+    // 7): N components of whatever type the argument has, decided per use the
+    // way an unannotated parameter's type is. Its component variables are
+    // generic, and a call handing it a tuple is the call of an instance at
+    // that tuple (arrowArrayArgs); see SharedTables.TupleWidthSlotVars.
+    if not funcDecl.IsStatic then
+        List.zip funcDecl.Params paramTypes |> List.iter (fun (p, pty) ->
+            match p.Type, pty with
+            | Some (TyTupleWidth _), IRTTuple slots ->
+                for s in slots do
+                    match s with
+                    | IRTInfer id ->
+                        env.Shared.Subst.MarkPolymorphic id
+                        env.Shared.TupleWidthSlotVars.Add id |> ignore
+                    | _ -> ()
+            | _ -> ())
     let retType = match funcDecl.ReturnType with
                   | Some t -> lowerTypeExpr env t
                   | None -> env.Shared.Subst.Fresh()
@@ -1153,6 +1147,13 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
     env.Shared.FuncCoIterObligations.Remove funcVarId |> ignore
     env.Shared.FuncUnitTransform.Remove funcVarId |> ignore
     env.Shared.FuncUnitEqualities.Remove funcVarId |> ignore
+    // A signature that writes `T^0` declares those positions scalar (note 5),
+    // judged at every call (declaredScalarArgClash) and at the return below.
+    let declaredScalars =
+        declaredScalarsOf env (funcDecl.Params |> List.map _.Type) funcDecl.ReturnType
+    (match declaredScalars with
+     | None -> env.Shared.FuncDeclaredScalars.Remove funcVarId |> ignore
+     | Some v -> env.Shared.FuncDeclaredScalars[funcVarId] <- v)
 
     // `x: mut T` params bind MutPassable so the body may assign into them
     // (gradient out-buffers). Array-typed only: the C++ ABI passes the
@@ -1505,7 +1506,8 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         env.Shared.ArrowDeclSources.Remove funcVarId |> ignore
         if env.Shared.FuncArrowObligations.ContainsKey funcVarId
            || env.Shared.FuncAxisSubscriptParams.ContainsKey funcVarId
-           || env.Shared.FuncRankGenericParams.ContainsKey funcVarId then
+           || env.Shared.FuncRankGenericParams.ContainsKey funcVarId
+           || (not funcDecl.IsStatic && funcDecl.Params |> List.exists (fun p -> match p.Type with Some (TyTupleWidth _) -> true | _ -> false)) then
             env.Shared.ArrowDeclSources[funcVarId] <- (funcDecl, envWithFunc, fixedParams, funcVarId)
         // IDENTITY SENSITIVITY (plan 2.2): which parameters' sharing a
         // call's partition decides, and whether this declaration may be
@@ -1528,6 +1530,16 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         | Some levels ->
             Error (OrbitStorageUnsupported
                      (levels, $"function '{shownName}' returns a deduced wreath class"))
+        | None ->
+        // A return written over `T^0` declares a scalar (note 5): a body that
+        // computes an array there is refused as under `-> Float64^0`.
+        let declaredScalarReturn =
+            match env.Shared.FuncDeclaredScalars.TryGetValue funcVarId with
+            | true, decl -> declaredScalarReturnClash env (Some decl) tBody.Type
+            | _ -> None
+        match declaredScalarReturn with
+        | Some name ->
+            Error (DeclaredScalarArray (name, ppIRType (env.Shared.Subst.Resolve tBody.Type)))
         | None ->
         // Declared-return introduce-site: wrap the body so the joint
         // check fires at the return (the single verification point).
@@ -2045,6 +2057,19 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
             |> List.ofSeq
         if not kept.IsEmpty then
             env.Shared.FuncGenericObligations[funcVarId] <- kept
+            // A declaration that observes a generic parameter has ARRAY
+            // INSTANCES too: a call handing that parameter an array of
+            // EnumIdx values is the call of the declaration checked at the
+            // argument's type (TypeCheckSupport.enumKeyArrayInstanceOf;
+            // design-finding note 8). Recorded here, after the obligations
+            // exist; the sharing judgment above (noteSharingRelevance) has
+            // already been made, so the record changes no sharing instance.
+            // Not for a static function (compile time) or a pack (its one
+            // parameter spans several arguments).
+            if not funcDecl.IsStatic
+               && not (env.Shared.ArrowDeclSources.ContainsKey funcVarId)
+               && not (typedParams |> List.exists (fun tp -> (env.Shared.Subst.Resolve tp.Type).IsIRTPoly)) then
+                env.Shared.ArrowDeclSources[funcVarId] <- (funcDecl, envWithFunc, fixedParams, funcVarId)
         // Bounded PARAMETERS and RETURN (`x: Sal`, `-> Float64<min=0.0>`,
         // through aliases too): runtime guards at entry and at the return,
         // the same BL8001 guards a bounded `let` gets. Wrapped LAST, after
@@ -2727,9 +2752,9 @@ and registerStructDecl (env: TypeEnv) (srcName: Ident) (fields: FieldDecl list) 
                 why f.Type |> Option.map (fun w -> StaticStructField (name, f.Name, w)))
     // Bounds that CROSS, decided statically: `min=` strictly above
     // `max=`. Only the INCLUSIVE spelling is checked -- `in lo .. hi` is
-    // pre-existing syntax whose empty case (`in 0 .. 0`) has always been
-    // accepted, and an empty solution set is a warning-class event per
-    // the constrained-index plan, not an error. Only fires when both
+    // pre-existing syntax; a static struct whose box or conjuncts admit no
+    // cell at all (`in 0 .. 0` included) is BL3040 after registration
+    // (emptyStaticDomainErr, G537). Only fires when both
     // ends fold; a bound referencing an earlier field is not decidable
     // here and is left to the conjuncts.
     let invertedBoundErr =
@@ -2897,8 +2922,101 @@ and registerStructDecl (env: TypeEnv) (srcName: Ident) (fields: FieldDecl list) 
                         Error (StructWhereError (name, formatTypeError e))))
                 (Ok ())
         wherePredicateAnnotationCheck env name allConstraints |> Result.bind (fun () ->
-        conjCheck |> Result.map (fun () ->
-            registerDeclaredTypeDef srcName name (TDIStruct (name, typeParams, fieldTypes, allConstraints)) env))
+        conjCheck |> Result.bind (fun () ->
+            let env' = registerDeclaredTypeDef srcName name (TDIStruct (name, typeParams, fieldTypes, allConstraints)) env
+            // BL3040 is HELD (SharedTables.HeldDeclErrors): the struct stays
+            // registered so its `range<R>` / `idx_card(R)` uses resolve instead
+            // of cascading into "not a declared index type".
+            match (if isStatic then emptyStaticDomainErr env' srcName name fields constraints else None) with
+            | Some e -> env.Shared.HeldDeclErrors.Add e
+            | None -> ()
+            Ok env'))
+
+/// G537 (the owner's ruling of 2026-12-20): a `static struct` whose
+/// constraints admit NO cell of its box is an error, BL3040, at its
+/// declaration -- a struct never used as a range is refused too. The proof is
+/// the one the domain enumeration already makes (StructIdxSpec.domainRoute:
+/// the closed-form plan's count, or the counting layer's table); a domain it
+/// cannot decide (not enumerable, over the table cap) is left alone, and a
+/// conjunct that only NARROWS a field and leaves cells is legal. When ONE
+/// declared conjunct over ONE field already contradicts that field's declared
+/// bounds -- the constraint bounds a variable its type already bounds, and the
+/// two cannot both hold -- the message says exactly that and points at the
+/// conjunct.
+and private emptyStaticDomainErr (env: TypeEnv) (srcName: Ident) (name: string) (fields: FieldDecl list) (constraints: Expr list) : TypeError option =
+    let senv = Blade.TypeLower.staticEnvOf env
+    // The closed-form plan's count when the conjuncts have one (no
+    // enumeration); else the counting layer over a box under the table cap,
+    // exactly what `range<R>` enumerates. A struct neither can count (an
+    // unbounded field, a box over the cap) is not proved empty and passes.
+    let card =
+        try
+            match Blade.StructIdxFence.structStaticFence senv srcName with
+            | Error _ -> None
+            | Ok spec ->
+                match Blade.StructIdxFence.domainPlanOf senv spec with
+                | Ok plan -> Some plan.Card
+                | Error _ when Blade.StructIdxSpec.boxVolume spec.Fields <= int64 Blade.StructIdxSpec.maxBoxCells ->
+                    (match Blade.StructIdxSpec.enumerateBox spec.Name spec.Fields (Blade.StructIdxSpec.cellPredicateOf senv spec) with
+                     | Ok counted -> Some (int64 counted.Card)
+                     | Error _ -> None)
+                | Error _ -> None
+        with ex when not (Blade.Failure.mustSurface ex) -> None
+    match card with
+    | Some 0L ->
+        let fold (e: Expr) =
+            match evalStaticValueExpr env e with
+            | Ok (StaticEval.SVInt v) -> Some v
+            | _ -> None
+        let fieldNames = fields |> List.map (_.Name) |> Set.ofList
+        // the field's declared box, both ends static (inclusive)
+        let boxOf (f: FieldDecl) =
+            match f.Bound with
+            | Some { Lo = Some lo; Hi = Some hi; HiInclusive = incl } ->
+                (match fold lo, fold hi with
+                 | Some l, Some h -> Some (l, (if incl then h else h - 1L))
+                 | _ -> None)
+            | _ -> None
+        let literal (at: Expr) (v: int64) =
+            if v < 0L then inheritSpan at (ExprUnaryOp (OpNeg, inheritSpan at (ExprLit (LitInt (-v)))))
+            else inheritSpan at (ExprLit (LitInt v))
+        // a declared conjunct naming exactly one field that no value of the
+        // field's declared box satisfies
+        let contradiction =
+            constraints |> List.tryPick (fun c ->
+                match StaticEval.collectFreeNames c |> Set.intersect fieldNames |> Set.toList with
+                | [ fname ] ->
+                    (match fields |> List.tryFind (fun f -> f.Name = fname) |> Option.bind boxOf with
+                     | Some (l, h) when h >= l && h - l < 100000L ->
+                         let holds (v: int64) =
+                             let c' = Blade.Unfold.substFree (Map.ofList [ (fname, literal c v) ]) c
+                             match StaticEval.evalExpr senv StaticEval.maxSteps c' with
+                             | Ok (StaticEval.SVBool b) -> Some b
+                             | _ -> None
+                         let verdicts = [ for v in l .. h -> holds v ]
+                         if verdicts |> List.forall (fun r -> r = Some false) then Some (c, fname, l, h) else None
+                     | _ -> None)
+                | _ -> None)
+        let at (s: Span) (e: TypeError) =
+            relocateErrorSpan e s
+            Some e
+        match contradiction with
+        | Some (c, fname, l, h) ->
+            EmptyStructDomainErr
+                ($"static struct {name}: the constraint on '{fname}' contradicts its declared bounds -- '{fname}' is already "
+                 + $"bounded by its type to {l} .. {h} (inclusive), and no value in that range satisfies this conjunct, so the "
+                 + "struct has no cell. Drop the conjunct or correct the field's bounds")
+            |> at c.Span
+        | None ->
+            let err =
+                EmptyStructDomainErr
+                    ($"static struct {name}: the constraints together admit no cell of the box (the fields' declared bounds "
+                     + "and the `where` conjuncts cannot all hold at once), so the struct has no cell. Correct the bounds or "
+                     + "the constraints")
+            match constraints with
+            | c :: _ -> err |> at c.Span
+            | [] -> Some err
+    | _ -> None
 
 and registerMutualGroupDecl (env: TypeEnv) (members: (Ident * TypeExpr) list) (constraints: Expr list) : TypeResult<TypeEnv> =
     // Members register as ordinary transparent aliases -- unannotated use

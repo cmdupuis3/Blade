@@ -38,11 +38,11 @@ let G = Gains { lo = 2.0, hi = 3.0 }
 // SUGGEST: function 'layer_loose' judges equivariant under O3: add 'where ml.equiv(O3)' [signature: x transforms as IrrepsIdx<[(0, 0, 1), (1, 1, 1)]>, ws invariant -> IrrepsIdx<[(0, 0, 1), (1, 1, 1)]>]
 function layer_loose(x: Array<Float64 like IrrepsIdx<S>>, ws: Array<Float64 like Idx<2>, Idx<WD>>)
                      -> Array<Float64 like IrrepsIdx<S>> =
-    ml.derive_linear(S, S, ws[0], x)
+    ml.derive_linear(S, S, ws(0), x)
 
 function layer_pinned(x: Array<Float64 like IrrepsIdx<S>>, ws: Array<Float64 like Idx<2>, Idx<WD>>)
                       where ml.equiv(O3) -> Array<Float64 like IrrepsIdx<S>> =
-    ml.derive_linear(S, S, ws[0], x)
+    ml.derive_linear(S, S, ws(0), x)
 
 // Field read of an invariant global. Before the arm: the body classified
 // `Opaque` and disagreed with the declared `Float` return.

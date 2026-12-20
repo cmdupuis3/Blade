@@ -6,8 +6,10 @@
 // constraint as 022_cons_destructure_expr_position; see the honest accounting
 // of what is and is not asserted at the bottom of this file.
 //
-// The gap this probe covers: `(a, b, c)` against ((Int, Int), Int) is a FLAT
-// match — three names against TWO structural slots. Expression position used
+// The gap this probe covers: `((a, b), c)` against ((Int, Int), Int) is a
+// NESTED match (it used to be written as the flat `(a, b, c)`, which a pattern
+// no longer means over a nested value: design-finding note 7).
+// Originally: three names against TWO structural slots. Expression position used
 // to desugar the STRUCTURAL shape only and drop a flat pattern into the
 // value-only fallback, which binds no leaf at all, so a, b and c would surface
 // later as UnboundVariable. It now emits one let per FLAT leaf, each reached by
@@ -17,7 +19,7 @@
 // IR.flattenTupleLeaves hands the declaration-position path.
 let x = (Int64(1), Int64(2))
 let y = (x, Int64(3))
-let probe = let (a, b, c) = y
+let probe = let ((a, b), c) = y
 
 // The DECLARATION-position flat destructure of the very same scrutinee, pinned
 // by value. This is the order contract the expression-position desugar above
@@ -26,7 +28,7 @@ let probe = let (a, b, c) = y
 // pattern takes them in that order. Scalar-tuple mirror of
 // tuple-views/004_tuple_view_scalar_flat, kept here so this file states the
 // contract it is about in one place.
-let (d, e, f) = y
+let ((d, e), f) = y
 // EXPECT: d = 1
 // EXPECT: e = 2
 // EXPECT: f = 3

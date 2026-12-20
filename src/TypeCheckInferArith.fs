@@ -533,19 +533,10 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
                 let r = ixL.Rank
                 let pNames = List.init r (fun m -> $"__sg{uid}_{m}")
                 let pVar m = synAt (ExprVar (pNames[m]))
-                let lit (n: int) = synAt (ExprLit (LitInt (int64 n)))
-                let add a b = synAt (ExprBinOp (Elementwise, OpAdd, a, b))
-                // The kernel receives the range's PREFIX OFFSETS
-                // (loops/170, 173): a SymIdx coordinate is
-                // p0 + .. + pm, an AntisymIdx one adds the strict step m.
-                // A dense range hands the coordinates themselves.
-                let coords =
-                    match result with
-                    | None -> List.init r pVar
-                    | Some cls ->
-                        List.init r (fun m ->
-                            let prefix = List.init (m + 1) pVar |> List.reduce add
-                            if cls = SymAntisymmetric && m > 0 then add prefix (lit m) else prefix)
+                // The kernel receives the range's canonical coordinates
+                // (formalism 7.3), for a SymIdx / AntisymIdx range as for
+                // a dense one.
+                let coords = List.init r pVar
                 let rangeTy =
                     match result with
                     | Some SymSymmetric -> [ TySymIdx (r, SymBaseExtent baseExpr) ]

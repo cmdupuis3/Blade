@@ -1,0 +1,7 @@
+// TEST: Array Read With Brackets (rejects)
+// ERROR: BL3035
+// Design-finding note 7 (T3): `[]` projects a tuple or a pack, `()`
+// subscripts an array. `a[1]` on an array used to be read silently as the
+// subscript `a(1)`; it is refused, naming the parentheses.
+let a = [1.0, 2.0]
+let x = a[1]

@@ -1,0 +1,16 @@
+// TEST: A static struct whose selection rules cannot all hold is refused, table route (rejects)
+// G537 (owner ruling 2026-12-20): a + b == s with the sum forced both even and
+// odd admits no cell of the 4 x 4 x 7 box. The conjuncts are not closed-form,
+// so the counting layer enumerates the box (the route `range<R>` would take)
+// and finds nothing: BL3040 at the declaration's first conjunct, even though
+// the struct is only counted, never iterated. Formerly index-types/147's
+// `Impossible`, counted 0 warning-free.
+static struct Impossible {
+    a: Int32<min=0, max=3>,
+    b: Int32<min=0, max=3>,
+    s: Int32<min=0, max=6>
+} where a + b == s, s % 2 == 0, (a + b) % 2 == 1
+
+let static EMPTY = idx_card(Impossible)
+// ERROR: BL3040 @ 11:9-11:19
+// ERROR-CONTAINS: the constraints together admit no cell of the box

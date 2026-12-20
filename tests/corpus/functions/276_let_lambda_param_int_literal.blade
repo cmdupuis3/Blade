@@ -11,17 +11,17 @@ let b: Float64 = incf(Float64(2.5))
 // EXPECT: a = 1
 // EXPECT: b = 3.5
 
-// A lambda also used as a VALUE (the alias `h`) stays ONE body, and its first
-// call decides its parameter: an Int64 here. Before, a direct call bound
-// nothing and the parameter fell to the Float64 default (`f(6) / 4` = 1.75).
+// The alias `h` names the same declaration (design-finding note 3, 2026-12-19:
+// a named lambda is the function it abbreviates), so each call is its own
+// instance and a literal argument takes its default: the width is written.
 let f = lambda(x) -> x + 1
 let h = f
 let c: Int64 = f(Int64(6)) / 4
-let d: Int64 = h(10)
+let d: Int64 = h(Int64(10))
 // EXPECT: c = 1
 // EXPECT: d = 11
 
-// A Float64 first call decides Float64; a later integer argument converts
+// Each call is its own instance; an integer argument meant as a float converts
 // explicitly (an integer literal never means a float, formalism 2.4).
 let k = lambda(x) -> x + x
 let k2 = k

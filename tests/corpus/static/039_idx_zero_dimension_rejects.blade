@@ -1,0 +1,8 @@
+// TEST: An index type of static extent zero is a dimension with no content (rejects)
+// Design-finding note 4 (ruled 2026-12-19): Idx<0> is not something a program
+// writes; the empty case is `zero` (a fold's seed, a recursive array's base
+// arm). The extent is static through a `let static` name too.
+let static n = 2 - 2
+type Nothing = Idx<n>
+let r = method_for(range<Nothing>) <@> lambda(i) -> Float64(i) |> compute
+// ERROR: BL3039

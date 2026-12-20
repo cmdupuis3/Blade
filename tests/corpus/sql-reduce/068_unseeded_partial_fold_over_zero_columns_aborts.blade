@@ -1,0 +1,10 @@
+// TEST: An unseeded partial fold over rows with no cells fails (aborts)
+// Design-finding note 4 (ruled 2026-12-19): the partial fold (default
+// `axes = 1`) folds each row's run of cells, and a run of no cells without a
+// starting value fails BL8003, as the full fold does; with one each row is its
+// seed (sql-reduce/063). The zero columns are a run-time fact.
+type R = Idx<2>
+let n0 = Int64(floor(0.5))
+let M = method_for(range<R>, 0..n0) <@> lambda(i, j) -> Float64(i) * 0.0 |> compute
+let rows = reduce(method_for(M) <@> lambda(v: Float64) -> v * v + 1.0, (+))
+// ABORT: BL8003

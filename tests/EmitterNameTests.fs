@@ -152,7 +152,7 @@ let private extract (root: string) : Token list =
 /// counter). A `#` hole of the table may be filled only by these.
 let private numericHoleTexts =
     Set.ofList [
-        "%d"; "(List.findIndex ((=) n) invIdx)"; "Map.count srcAliases"; "b.Id"; "bJ.Id"; "binding.Id"
+        "%d"; "(List.findIndex ((=) n) invIdx)"; "Map.count srcAliases"; "av"; "b.Id"; "bJ.Id"; "binding.Id"
         "builder.FreshId()"; "c.Id"; "callable.Id"; "d"; "e.ArrayPosition"; "e.FoldLetId"; "elem.ArrayPosition"
         "f.Id"; "flatIdx.Length"; "g"; "gkId"; "hostId"; "i"; "id"; "int binding.Id"; "ix.Id"; "j"; "k"; "l"; "l.Slot"
         "level.Level"; "nestNo"; "p"; "p.VarId"; "pi"; "re.ArrayPosition"; "setId"; "sumId"; "t"; "tmp"; "vid"; "w.Index" ]

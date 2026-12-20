@@ -1,12 +1,14 @@
 // TEST: Tuple View Structural 3-Way
 // Structural view of 3-way parallel: (inner, c) against ((α, β), γ)
+// (Migrated, owner ruling 2026-12-20, ledger G544: an infix join chain is
+// typed as the FLAT tuple of its legs, as the reduction-join forms are.)
+// The chain is the flat 3-tuple (a, b, c): one name per leg.
 let A = Float64([1.0, 2.0, 3.0])
 let L = method_for(A)
 let f = lambda(x) -> x + 10.0
 let g = lambda(x) -> x * 2.0
 let h = lambda(x) -> x * x
-let (inner, squares) = (L <@> f) <&> (L <@> g) <&> (L <@> h) |> compute
-let (sums, prods) = inner
+let (sums, prods, squares) = (L <@> f) <&> (L <@> g) <&> (L <@> h) |> compute
 // EXPECT: sums = [11.0, 12.0, 13.0]
 // EXPECT: prods = [2.0, 4.0, 6.0]
 // EXPECT: squares = [1.0, 4.0, 9.0]

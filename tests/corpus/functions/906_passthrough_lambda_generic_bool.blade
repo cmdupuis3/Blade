@@ -1,0 +1,14 @@
+// TEST: A Pass-Through Lambda Given A Float Then A Generic Bool
+// Design-finding note 3 (the owner's ruling of 2026-12-19: lambdas behave as
+// functions do, aside from the anonymity; formalism 4.3): the named lambda is
+// the declaration it abbreviates, so this use takes its own instance and the
+// program is accepted, as the `function` spelling is. (Before, a refusal:
+// R11, `f(1.0)` having decided the one lambda's parameter.) `f(1.0)` is the
+// Float32 instance, `f(b)` at `outer(true)` the Bool one: no conversion anywhere.
+function outer(b) = {
+    let f = lambda(x) -> x
+    let a = f(1.0)
+    f(b)
+}
+let r = outer(true)
+// EXPECT: r = true

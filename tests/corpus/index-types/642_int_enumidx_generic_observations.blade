@@ -1,7 +1,7 @@
 // TEST: Generic negation, cast, kernel and selecting fold at R compute on keys
 // ============================================================================
 // R3: each generic body below observes its parameter's values, so the call
-// hands an array of R over as its keys (the first three were BL4003). The
+// computes on the written values of an array of R (the first three were BL4003). The
 // selecting fold's `a > b` orders the keys and returns the largest one.
 // ============================================================================
 type R = EnumIdx<[300, 100, 200]>

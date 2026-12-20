@@ -19,7 +19,9 @@
 function lmean(row: T^1) -> T^0 = reduce(row, (+)) / Float64(extents(row))
 function center(v: T^1) -> T^1 = v - lmean(v)
 
-let none: Array<Float64 like Idx<0>> = []
+// Migrated by design-finding note 4 (ruled 2026-12-19): the empty operand is empty at run time (a written Idx<0> / [] is BL3039).
+let n0 = Int64(floor(0.5))
+let none = Float64(0..n0) |> compute
 let centered_none = center(none)
 let n_centered_none = extents(centered_none)
 // EXPECT: n_centered_none = 0

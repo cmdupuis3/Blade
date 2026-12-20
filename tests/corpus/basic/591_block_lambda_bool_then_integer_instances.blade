@@ -1,0 +1,13 @@
+// TEST: a block lambda called with a Bool, then an integer, two instances
+// Design-finding note 3 (the owner's ruling of 2026-12-19: lambdas behave as
+// functions do, aside from the anonymity; formalism 4.3): the named lambda is
+// the declaration it abbreviates, so each call -- direct, through the alias, or
+// a map's kernel -- takes its own instance and nothing converts. (Before, a
+// refusal: the one lambda value decided by its first use.)
+let r = {
+    let f = lambda(x) -> 42
+    let alias = f
+    let a = f(true)
+    f(2)
+}
+// EXPECT: r = 42

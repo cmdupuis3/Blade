@@ -1,0 +1,23 @@
+// TEST: a written T^0 inside a tuple, a pack, a function type or a nested function takes scalars
+// Design-finding note 5: a WRITTEN `^0` means rank 0 wherever it is written --
+// a tuple component (parameter and return), a pack's element, a function-typed
+// parameter's parameter and result, and a nested function's parameter and
+// return. The accepted twins of arity/517-522.
+function first(p: Tuple<T^0, Int32>) = p[0]
+let a = first((2.5, 0))
+function mk(x: T) -> Tuple<T^0, Int32> = (x, 1)
+let b = mk(1.5)
+function ap(f: (T^0) -> T^0, x: Float64) = f(x)
+function g(v: Float64) -> Float64 = v * 2.0
+let c = ap(g, 1.5)
+let d = {
+    function sq(x: T^0) -> T^0 = x * x
+    sq(3.0)
+}
+function sum2(a: Poly<T^0>) = a[0] + a[1]
+let s = sum2(1.0, 2.0)
+// EXPECT: a = 2.5
+// EXPECT: b = (1.5, 1)
+// EXPECT: c = 3.0
+// EXPECT: d = 9.0
+// EXPECT: s = 3.0

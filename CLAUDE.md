@@ -302,7 +302,14 @@ type EarthArray = Array<Float64 like LatIdx, LonIdx>
   `(k * 8) / 4`, `i - j` are POSITIONS of the left operand's type (never proven; checked as
   subscripts), annotated (`i: Nat<I>`) or not; beside a float it is BL3020 (`Float64(i)`).
 - `()` is application/indexing (curried); `[]` is ONLY tuple/pack structural access
-  (`t[0]`, `args[k]`), never array indexing.
+  (`t[0]`, `args[k]`), never array indexing. The wrong bracket is refused: `a[i]` on an array
+  is BL3035, `t(k)` on a tuple or a pack is BL3036. A tuple pattern matches the value's
+  structure at every depth (`let (a, b), (c, d) = ((1, 2), (3, 4))`; four flat names there are
+  BL3004) and each leaf has its component's type. An infix join chain is the FLAT tuple of its
+  legs (`reduce(m1 <&!> m2 <&!> m3, (+))` is a 3-tuple: `let (s, ss, n) = ...`, `j[2]`). A
+  width-only `Tuple<N>` parameter takes a tuple of any component types (each call is checked at
+  its own), and a tuple parameter takes ONE tuple argument or operand, never k plain ones, at a
+  direct call (`f((a, b))`) and at `<@>` alike (BL3002).
 - A tuple is a value: `(g, 1.0)` evaluates every deferred map member AT CONSTRUCTION, as
   `g |> compute` would — a failing member fails that statement even if never projected
   (members that write run left to right; a tuple of ONLY deferred computations stays
@@ -355,7 +362,8 @@ type EarthArray = Array<Float64 like LatIdx, LonIdx>
   Float32 is, `1e400` anywhere) is BL3020, never wrapped or rounded to inf / zero. With nothing
   fixing it the DEFAULT is the smaller width: Int32 (Int64 only past Int32's range), Float32
   (Float64 only outside Float32's finite range). So `let x = 0.5` is a Float32 VARIABLE: spell
-  `let x: Float64 = 0.5` when you mean a Float64. **Nothing converts implicitly**, not even a
+  `let x: Float64 = 0.5` when you mean a Float64. A named integer is Int32 the same way
+  (`let k = 2`): annotate it `Int64` when it meets an extent or a count. **Nothing converts implicitly**, not even a
   widening at a call (BL3020): annotate, or cast with the type name in call position
   (`Float64(n)`, `Float64(xs)`).
 - Arithmetic is defined on NUMBERS ONLY (formalism §2.4): a Bool, String, struct, sum-type
@@ -516,12 +524,17 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   writes no storage; but an operand that rebinds an array whole beside another operand reading
   it (`rd(arr, { arr = [7]; 0 })`) is BL6002 where no lane can keep source order — give the
   rebinding its own statement, or read a copy first (`let a0 = arr |> compute`).
-- **A block-bound lambda is monomorphic when the block checks that way**; otherwise it is
-  generic in exactly the types it is applied at (formalism 4.3). An operator section bound to a
-  name (`let op = (+)`) IS the lambda `lambda(x, y) -> x + y` (`op(a, b)` and `a :op: b` are
-  direct calls); a section in a kernel slot (`reduce(A, (+))`) is the slot's operator.
+- **A lambda bound to a name is the function it abbreviates**: `let f = lambda(v) -> body`, at
+  top level or in a block, is typed and instantiated as `function f(v) = body` (each call, alias,
+  map kernel takes its own instance); `let mut`, an ascription, a reassigned name, or the name
+  passed as an argument / put in a tuple / used in a non-map kernel slot keeps it ONE value
+  (formalism 4.3 lists them). An operator section
+  bound to a name (`let op = (+)`) IS the lambda `lambda(x, y) -> x + y` (`op(a, b)` and
+  `a :op: b` are direct calls); a section in a kernel slot (`reduce(A, (+))`) is the slot's operator.
 - **A function that reads a field names the struct**: `function getx(p) = p.x` with `p`
-  unannotated is BL3024.
+  unannotated is BL3024, and so is a lambda bound to a name and called (`let getx = lambda(p) ->
+  p.x`, in a block as at top level); an inline kernel or a directly applied lambda is typed by
+  its operand.
 - **Don't hand-optimize.** No manual triangular index math, no hand-placed OpenMP pragmas,
   no manual BLAS calls. Declare `comm`/`anticomm`/`omp` and use array identity at the call
   site; the compiler derives triangular storage/iteration (r! savings), pragma placement,

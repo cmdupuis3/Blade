@@ -1,0 +1,16 @@
+// TEST: Lambdas typed by their operand read fields unannotated; annotated named ones too
+// G542 (2026-12-20) covers a lambda BOUND TO A NAME and called. An inline kernel
+// and a directly applied lambda are typed by their operand and stay accepted;
+// a named lambda used only as a map's kernel is typed by its cells, in a block
+// and at top level alike; an annotated named lambda is accepted anywhere.
+struct P { x: Float64, y: Float64 }
+let p = P { x = 1.0, y = 2.0 }
+let ps = [p, P { x = 3.0, y = 4.0 }]
+let inline = method_for(ps) <@> lambda(v) -> v.x |> compute
+let direct = (lambda(v) -> v.y)(p)
+let kernel_only = { let gx = lambda(v) -> v.x; method_for(ps) <@> gx |> compute }
+let annotated = { let gy = lambda(v: P) -> v.y; gy(p) + gy(ps(1)) }
+// EXPECT: inline = [1.0, 3.0]
+// EXPECT: direct = 2.0
+// EXPECT: kernel_only = [1.0, 3.0]
+// EXPECT: annotated = 6.0

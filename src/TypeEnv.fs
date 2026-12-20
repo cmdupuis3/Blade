@@ -712,6 +712,24 @@ and SharedTables() =
     /// FuncWitnessBodies / FuncPackBodies -- a prover would read the body it
     /// had first, not the one a call reaches (G448). Shared by reference.
     member val AssignedNames : System.Collections.Generic.HashSet<string> = System.Collections.Generic.HashSet<string>() with get
+    /// The reynolds ADVICE held back for an ANTISYMMETRIC clause-free
+    /// `reynolds(g, Antisymmetric)` over a repeated array (design-finding
+    /// note 9): wrapped kernel body span -> (message, warning span) list.
+    /// Emitted by checkProgram after every module is checked, unless a `<$>`
+    /// / `@>>` stage consumes a map of that kernel (ReynoldsStagedKernels):
+    /// with the clause every map of the kernel is packed and such a stage must
+    /// be sign-odd (BL4015), so the pin could make the program invalid.
+    /// Shared by reference.
+    member val ReynoldsAntiAdvice : System.Collections.Generic.Dictionary<Span, (string * Span) list> = System.Collections.Generic.Dictionary<Span, (string * Span) list>() with get
+    /// Body spans of the reynolds-wrapped kernels a `<$>` / `@>>` stage consumes a map of.
+    member val ReynoldsStagedKernels : System.Collections.Generic.HashSet<Span> = System.Collections.Generic.HashSet<Span>() with get
+    /// A declaration's error that must not cost the program the declaration
+    /// itself: the declaration registers (so its uses resolve and do not
+    /// cascade into "unknown name" errors), and its error is held here and
+    /// reported by the driver against that declaration (TypeCheck's decl loop
+    /// drains it after every checkDecl). G537: an empty static struct, BL3040.
+    /// Shared by reference.
+    member val HeldDeclErrors : ResizeArray<TypeError> = ResizeArray<TypeError>() with get
     /// Function BINDER ID -> (name, pack parameter id, pack parameter name,
     /// every parameter id, typed body) of a PURE function with ONE `Poly`
     /// pack parameter: the pack bodies the claim witness unrolls when a pack
@@ -794,6 +812,16 @@ and SharedTables() =
     /// buildApplyInfo's schema matcher and by the direct-call arg pairing.
     /// Shared by reference.
     member val DeclaredTupleWidths : System.Collections.Generic.Dictionary<IRId, int> = System.Collections.Generic.Dictionary<IRId, int>() with get
+    /// The component variables of a DECLARATION's width-only `Tuple<N>`
+    /// parameter (design-finding note 7: `Tuple<N>` is a partial type, N
+    /// components of whatever type the value has, decided per use). They are
+    /// generic, and every call that hands the parameter a tuple is the call
+    /// of the declaration's INSTANCE at that tuple's type (arrowArrayArgs,
+    /// checkArrowVariant), so a component read of one -- `r[0][1]` -- is
+    /// typed in the instance, where the component is known; the generic
+    /// declaration's read of it is not refused (collectGenericProjectionErrors).
+    /// Written by checkFunctionDeclWith. Shared by reference.
+    member val TupleWidthSlotVars : System.Collections.Generic.HashSet<int> = System.Collections.Generic.HashSet<int>() with get
     // ---- C. Array instances and sharing instances of declarations. ----
     /// Function BINDER ID (of a declaration with ArrowObligations, or with
     /// FuncAxisSubscriptParams) -> what its
@@ -905,6 +933,21 @@ and SharedTables() =
     /// by the ids its TExprVar nodes record, so a later binding that shadows a
     /// name does not hide (or replace) what an alias denotes.
     member val BinderValues : System.Collections.Generic.Dictionary<IRId, TypedExpr> = System.Collections.Generic.Dictionary<IRId, TypedExpr>() with get
+    /// An unannotated, non-static `let NAME = <integer literal-only>` that took
+    /// the DEFAULT width Int32, by binder id: (the binding's keyword, the value's
+    /// spelling). Read only by the mixing rule's message (note 6): a named
+    /// Int32 that meets an Int64 is told which `let` fixed its width.
+    member val IntDefaultLets : System.Collections.Generic.Dictionary<IRId, string * string> = System.Collections.Generic.Dictionary<IRId, string * string>() with get
+    /// DECLARED SCALARS (design-finding note 5, the owner's ruling of
+    /// 2026-12-19): a callable whose signature WRITES `T^0` on a type variable
+    /// declares that variable rank 0. Keyed by the declaration's binder id (a
+    /// `function`) or by its first parameter's id (a lambda, defaultsKeyOfVar):
+    /// (parameter annotations, return annotation, the names written `^0` at any
+    /// structural depth: a tuple component, a pack element, an arrow's parts). A
+    /// signature fact, judged at each call and at the declaration's return --
+    /// never a pin in the substitution, where the body's arithmetic merges
+    /// variables of different rank.
+    member val FuncDeclaredScalars : System.Collections.Generic.Dictionary<IRId, TypeExpr option list * TypeExpr option * Set<string>> = System.Collections.Generic.Dictionary<IRId, TypeExpr option list * TypeExpr option * Set<string>>() with get
     /// Dist value provenance: varId -> source set (underlying array names for
     /// module-level dists, `func.param` tokens for Dist params). Consumed by
     /// Dist +/- dispatch and where-clause discharge. Shared by reference, like Warnings.
@@ -1735,6 +1778,8 @@ the array's flat storage holds them in." shape detail
     | RankBoundViolation (needed, got) -> $"this value flows into a position that requires a rank-{needed} (or higher) array, but it resolved to {got}"
     | ScalarPinnedArray got ->
         $"rank mismatch: this generic value must be a scalar -- its elementwise result (a comparison or cast of it) is used as a scalar in the function (a declared scalar return such as `-> Bool`, or an `if` condition) -- but it is given {got}. A call neither broadcasts nor reduces rank: drop the scalar return annotation so the result follows the argument's rank (comparison and arithmetic are elementwise at every rank), or pass a scalar."
+    | DeclaredScalarArray (name, got) ->
+        $"rank mismatch: `{name}^0` declares a scalar, but it is given {got}. A call site neither broadcasts nor reduces rank, and a result is returned at its declared rank -- pass a scalar, or write the type variable bare (`{name}`), which takes a value of any rank whole."
     | ProviderImportByModule (suggestion, providers) -> $"provider modules are imported by module name -- write `import {suggestion} as <alias>` (the Providers.* spelling was removed; registered providers: {providers})"
     | ProviderNoSelectiveImport pname -> $"provider module '{pname}' does not support selective import -- use `import {pname} as <alias>` and call <alias>.load/read/write"
     | IndexTypeArithForbidden name -> $"an index value of '{name}' is an integer (an Int64 carrying its index type), and it does not combine with a non-integer operand: Blade converts nothing implicitly. Convert it with the type in call position -- Float64(i) -- or convert the other operand to an integer."
@@ -1744,6 +1789,8 @@ the array's flat storage holds them in." shape detail
     | InternalErr msg | GenericVarErr msg | ReductionFormErr msg | CompactStorageErr msg
     | IndexSpaceErr msg | StaticValueErr msg | SegmentedDomainErr msg | RecArrayFormErr msg
     | HaloFormErr msg | WildcardErr msg | NotYetSupportedErr msg | WhereClauseErr msg
+    | ArrayBracketErr msg | TupleParenErr msg
+    | EmptyDimensionErr msg | EmptyStructDomainErr msg
     | Other msg -> msg
 
 /// Render the compiler's INTERNAL type spellings the way a reader can use them.
@@ -1841,7 +1888,7 @@ let diagnosticOfCompileError (e: CompileError) : Blade.Diagnostics.Diagnostic =
             // over (library vs store).
             | ProviderStoreUnresolvable _ -> "BL2008"
             | TypeMismatch _ | ArgRankMismatch _ | ArgTypeMismatch _ | DenseCaretCompactArg _ | HaloWindowEscapes _
-            | ScalarPinnedArray _ -> "BL3001"
+            | ScalarPinnedArray _ | DeclaredScalarArray _ -> "BL3001"
             | CaretHeadSpelling _ -> "BL1004"
             | ArityMismatch _ | KernelPackArity _ | IndexOverApplied _ -> "BL3002"
             | InvalidApplication _ -> "BL3003"
@@ -2002,6 +2049,10 @@ let diagnosticOfCompileError (e: CompileError) : Blade.Diagnostics.Diagnostic =
             | WildcardErr _ -> "BL3032"
             | NotYetSupportedErr _ -> "BL3033"
             | WhereClauseErr _ -> "BL3034"
+            | ArrayBracketErr _ -> "BL3035"
+            | TupleParenErr _ -> "BL3036"
+            | EmptyDimensionErr _ -> "BL3039"
+            | EmptyStructDomainErr _ -> "BL3040"
             // The residual: a type error no family above names.
             | Other _ -> "BL3999"
     Blade.Diagnostics.mkError code (Blade.Diagnostics.Codes.phaseOfCode code) e.Span (formatTypeError e.Error)

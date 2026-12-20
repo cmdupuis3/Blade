@@ -1,4 +1,7 @@
 // TEST: Join Projection Controls
+// (Migrated, owner ruling 2026-12-20, ledger G544: an infix join chain is
+// typed as the FLAT tuple of its legs, as the reduction-join forms are.)
+// So `t[k]` is leaf k, and the nested reads below are written flat.
 // Gap G42 controls (Codex review of W2-F): the flat-leaf translation must hold
 // for a FOUR-leaf join (type (((F, F), F), F)), through an ALIAS of the join,
 // for a returned nested SUB-tuple, and must leave a genuine nested USER tuple
@@ -6,18 +9,18 @@
 function four(x: Float64^1) -> Float64 = {
     let l = method_for(x)
     let t = reduce((l <@> lambda(v) -> v) <&!> (l <@> lambda(v) -> 2.0 * v) <&!> (l <@> lambda(v) -> 3.0 * v) <&!> (l <@> lambda(v) -> 4.0 * v), (+))
-    t[1] * 1000.0 + t[0][1] * 100.0 + t[0][0][1] * 10.0 + t[0][0][0]
+    t[3] * 1000.0 + t[2] * 100.0 + t[1] * 10.0 + t[0]
 }
 function aliased(x: Float64^1) -> Float64 = {
     let l = method_for(x)
     let t = reduce((l <@> lambda(v) -> v) <&!> (l <@> lambda(v) -> 2.0 * v) <&!> (l <@> lambda(v) -> 3.0 * v), (+))
     let u = t
-    u[1] * 100.0 + u[0][1]
+    u[2] * 100.0 + u[1]
 }
 function sub(x: Float64^1) -> ((Float64, Float64), Float64) = {
     let l = method_for(x)
     let t = reduce((l <@> lambda(v) -> v) <&!> (l <@> lambda(v) -> 2.0 * v) <&!> (l <@> lambda(v) -> 3.0 * v) <&!> (l <@> lambda(v) -> 4.0 * v), (+))
-    t[0]
+    ((t[0], t[1]), t[2])
 }
 function user(y: Float64) -> Float64 = {
     let nt = ((y, 2.0 * y), 3.0 * y)

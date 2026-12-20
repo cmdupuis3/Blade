@@ -112,6 +112,9 @@ let closedNames : (string * string) list = [ ]
 /// emission.
 let mintedAvoiding : (string * string) list = [
     "__v#", "CodeGenState.localVarName: avoidUserSpelled against the program's spellings"
+    // CodeGenBinding's band pipeline (a product recurrence's threaded bands):
+    // the block and band bounds of one binding
+    "__band_#_*", "CodeGenBinding (band pipeline): avoidUserSpelled against the program's spellings"
     // CodeGen.fs `free` (the same-cell return kernel): the stem, else the stem
     // plus 1, 2, ... -- the first spelling neither in the scope's names map nor a
     // token of the emitted body

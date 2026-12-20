@@ -359,7 +359,8 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRExpr.IRSubset.start", ChChild; "IRExpr.IRSubset.length", ChChild; "IRExpr.IRRange.Item1", ChType;
       "IRExpr.IRRange.offset", ChChild; "IRExpr.IRVirtualReverse.Item", ChType; "IRExpr.IRHaloUnhash.window", ChChild;
       "IRExpr.IRArity.resolved", ChInert; "IRExpr.IRZero.ty", ChType; "IRExpr.IRUnseededSeed.baseSeed", ChChild;
-      "IRExpr.IRUnseededSeed.ty", ChType; "IRExpr.IRUninit.ty", ChType; "IRExpr.IRRank.array", ChChild;
+      "IRExpr.IRUnseededSeed.ty", ChType; "IRExpr.IRNonEmptySeed.seed", ChChild;
+      "IRExpr.IRUninit.ty", ChType; "IRExpr.IRRank.array", ChChild;
       "IRExpr.IRPolyIndex.pack", ChChild; "IRExpr.IRPolyIndex.index", ChChild; "IRExpr.IRPolyTail.pack", ChChild;
       "IRExpr.IRPolyTail.drop", ChInert; "IRExpr.IRExtent.array", ChChild; "IRExpr.IRExtent.dim", ChInert;
       "IRExpr.IRRaggedLookup.lengths", ChChild; "IRExpr.IRCompoundMask.mask", ChChild;

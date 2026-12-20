@@ -1,0 +1,11 @@
+// TEST: A block-bound lambda reading a field of an unannotated parameter is refused (rejects)
+// ERROR: BL3024
+// ERROR-CONTAINS: this declaration reads the field `n` of a value whose type is one of its GENERIC parameters'
+// G542, the owner's ruling of 2026-12-20: "The block lambda should behave
+// exactly as lambdas outside of blocks". A lambda bound to a name and called
+// is the declaration it abbreviates; a declaration that reads a field of an
+// unannotated parameter is BL3024 (structs/062, 063), in a block as at top
+// level. Annotating the parameter (`r: Rec`) accepts it (structs/064).
+struct Rec { n: Int64 }
+let rs = [Rec { n = 9007199254740993 }]
+let z = { let get = lambda(r) -> r.n; get(rs(0)) }

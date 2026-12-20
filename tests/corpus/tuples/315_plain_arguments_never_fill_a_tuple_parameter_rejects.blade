@@ -1,0 +1,9 @@
+// TEST: Plain Arguments Never Fill A Tuple Parameter (rejects)
+// ERROR: BL3002
+// ERROR-CONTAINS: Write the grouping: `mix(x1, (x2, x3))`
+// Owner ruling 2026-12-20 (ledger G543): `mix(1.0, 2.0, 3.0)` against
+// `mix(x: Float64, p: Tuple<2>)` used to gather the last two plain arguments
+// into `p`; the direct-call regroup is retired, and the call is refused,
+// naming the grouping to write (tuples/314 writes it).
+function mix(x: Float64, p: Tuple<2>) -> Float64 = x * 100.0 + p[0] * 10.0 + p[1]
+let v = mix(1.0, 2.0, 3.0)

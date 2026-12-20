@@ -496,8 +496,13 @@ let private sfAdmit (ctx: SfContext) (tentative: SfUnit[]) (freeVarsOf: IRExpr -
                             | IRVar (y, _) when y = jid -> all <- all + 1
                             | ProjOfNamed (y, _, k, isFlat) when y = jid ->
                                 proj <- proj + 1
-                                // (two leaves: the pair IS the flat tuple)
-                                if (not isFlat && leaves.Length > 2) || k >= leaves.Length then structural <- structural + 1
+                                // A join is typed as the FLAT tuple of its legs
+                                // (IR.joinTupleType, owner ruling 2026-12-20),
+                                // so a structural projection k reads leaf k as a
+                                // flat one does; only an index past the leaves is
+                                // not a leaf read.
+                                ignore isFlat
+                                if k >= leaves.Length then structural <- structural + 1
                             | _ -> ()) v.Value
                     sfFor desc (admission {
                         do! require (not (all <> proj || capturedIds.Contains jid)) "the join's tuple is used whole, not only projected"

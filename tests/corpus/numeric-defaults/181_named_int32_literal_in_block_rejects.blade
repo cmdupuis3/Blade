@@ -1,0 +1,10 @@
+// TEST: a block's named integer literal meeting an Int64 count names its binding (rejects)
+// ERROR: BL3020
+// ERROR-CONTAINS: Write `let mut k: Int64 = 3`, or convert at the use with the type in call position, Int64(k)
+// Design-finding note 6: the same message inside a function body, for a
+// `let mut`.
+function f(a: Float64^1) -> Int64 = {
+    let mut k = 3
+    extents(a) - k
+}
+let z = f([1.0])

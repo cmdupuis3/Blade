@@ -1,0 +1,11 @@
+// TEST: an alias call of a named lambda decides its own instance
+// ============================================================================
+// Design-finding note 3 (formalism 4.3): the alias names the generic
+// declaration, so its call is an instance at the argument's type; nothing
+// defaults to Float64 and nothing converts. This was BL3020 under G275.
+// ============================================================================
+let h = lambda(v) -> v
+let saved = h
+let a: Float32 = 1.0
+let y = saved(a)
+// EXPECT: y = 1.0

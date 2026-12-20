@@ -1,0 +1,8 @@
+// TEST: A range whose static bounds hold no position is a dimension with no content (rejects)
+// Design-finding note 4 (ruled 2026-12-19): `0..0` is not a valid range. A
+// dimension with no content written in the source is refused at the range,
+// before any fold of it is reached; the same range empty only at run time is
+// legal, and a fold of it without a starting value then fails BL8003
+// (sql-reduce/064).
+let s = reduce(0..0, (+))
+// ERROR: BL3039

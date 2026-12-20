@@ -1,0 +1,8 @@
+// TEST: An empty array literal is a dimension with no content (rejects)
+// Design-finding note 4 (ruled 2026-12-19): `[]` written as a value is
+// refused (BL3039). An empty ROW of a literal is content of the enclosing
+// array and stays legal: the strict triangle's last row below, `[]`, is how
+// an AntisymIdx<2, 3> literal is spelled.
+let K: Array<Int64 like AntisymIdx<2, 3>> = [[1, 2], [3], []]
+let none: Array<Float64 like Idx<2>> = []
+// ERROR: BL3039

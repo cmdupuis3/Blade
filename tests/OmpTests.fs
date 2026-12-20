@@ -176,26 +176,32 @@ let private ompDepthCases : (string * string * string) list =
       // one level licensed of a two-row node is a plain `parallel for`, both
       // levels licensed is `collapse(2)`. Before the split, BOTH of these were
       // a hard BL3034 refusal (any where-clause + any tuple param).
+      // The tuple parameter takes ONE written 2-tuple operand (design-finding
+      // note 7: plain operands are never gathered into it), so each kernel
+      // has a plain parameter beside it and the operands are `((A, B), C)`.
       ("tuple_param_depth_1_no_collapse",
        "let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\n" +
        "let B: Array<Float64 like Idx<3>> = [10.0, 20.0, 30.0]\n" +
-       "let f = lambda(p: Tuple<2>) where omp(p: 1) -> p[0] * p[1]\n" +
-       "let m = object_for(f) <@> (A, B) |> compute\n",
+       "let C: Array<Float64 like Idx<2>> = [1.0, 2.0]\n" +
+       "let f = lambda(p: Tuple<2>, z) where omp(p: 1) -> p[0] * p[1] * z\n" +
+       "let m = object_for(f) <@> ((A, B), C) |> compute\n",
        "#pragma omp parallel for")
       ("tuple_param_depth_2_collapses",
        "let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\n" +
        "let B: Array<Float64 like Idx<3>> = [10.0, 20.0, 30.0]\n" +
-       "let f = lambda(p: Tuple<2>) where omp(p: 2) -> p[0] * p[1]\n" +
-       "let m = object_for(f) <@> (A, B) |> compute\n",
+       "let C: Array<Float64 like Idx<2>> = [1.0, 2.0]\n" +
+       "let f = lambda(p: Tuple<2>, z) where omp(p: 2) -> p[0] * p[1] * z\n" +
+       "let m = object_for(f) <@> ((A, B), C) |> compute\n",
        "#pragma omp parallel for collapse(2)")
       // The same licence reached through the NAMED-function eta wrapper, which
       // renames the params ONCE (to `__k<uid>_<i>`) before the tuple expansion
       // renames them again. The two remappings have to compose.
       ("tuple_param_named_function_depth_1",
-       "function f(p: Tuple<2>) where omp(p: 1) = p[0] * p[1]\n" +
+       "function f(p: Tuple<2>, z: Float64) where omp(p: 1) = p[0] * p[1] * z\n" +
        "let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\n" +
        "let B: Array<Float64 like Idx<3>> = [10.0, 20.0, 30.0]\n" +
-       "let m = object_for(f) <@> (A, B) |> compute\n",
+       "let C: Array<Float64 like Idx<2>> = [1.0, 2.0]\n" +
+       "let m = object_for(f) <@> ((A, B), C) |> compute\n",
        "#pragma omp parallel for") ]
 
 /// Comm-licensed parallel REDUCTIONS (Phase 2 of
@@ -2009,11 +2015,13 @@ let runOmpPragmaTests () : Blade.Tests.TestHarness.BlockResult =
     // refused, the base's own first index is proven; an UNSEEDED fold over an
     // empty row (BL3007 at the front end) is refused, the seeded one admitted;
     // a view of a rank-3 array and a view of a deferred computation decline.
+    // The empty row is hand-built too (w's type with a literal column extent
+    // 0): a statically empty dimension is never written in source (BL3039,
+    // design-finding note 4).
     (let name = "g51_row_view_walk_identity_empty_rank_deferred"
      let src =
-         "type Ix = Idx<7>\ntype Jx = Idx<7>\ntype Kx = Idx<5>\ntype Ex = Idx<0>\n"
+         "type Ix = Idx<7>\ntype Jx = Idx<7>\ntype Kx = Idx<5>\n"
          + "let w = method_for(range<Jx, Kx>) <@> lambda(j, k) -> Float64(j * k) |> compute\n"
-         + "let e = method_for(range<Jx, Ex>) <@> lambda(j, k) -> Float64(j * k) |> compute\n"
          + "let c = method_for(range<Jx, Kx, Kx>) <@> lambda(j, k, l) -> Float64(j * k + l) |> compute\n"
          + "let ix = method_for(range<Ix>) <@> lambda(i) -> Float64(i) |> compute\n"
          + "let t = reduce(w((0 : Jx)), (+))\n"
@@ -2034,8 +2042,8 @@ let runOmpPragmaTests () : Blade.Tests.TestHarness.BlockResult =
              match b.Type with
              | ArrayElem at -> List.tryHead at.IndexTypes
              | _ -> None
-         match find "w", find "e", find "c", find "ix", kernel with
-         | Some bw, Some be, Some bc, Some bi, Some k ->
+         match find "w", find "c", find "ix", kernel with
+         | Some bw, Some bc, Some bi, Some k ->
              (match ixOf bi, ixOf bw with
               | Some ixI, Some ixJ ->
                   let coord = IRVar (987654321, IRTScalar ETInt64)
@@ -2052,6 +2060,13 @@ let runOmpPragmaTests () : Blade.Tests.TestHarness.BlockResult =
                           let colDyn = { at.IndexTypes[1] with Extent = IRVar (987654322, IRTScalar ETInt64) }
                           Some (IRIndex (IRVar (bw.Id, mkArrayLike { at with IndexTypes = [ at.IndexTypes[0]; colDyn ] }), [ coord ], None))
                       | _ -> None
+                  // a row of extent 0: w's type with the column extent a literal 0
+                  let emptyView =
+                      match bw.Type with
+                      | ArrayElem at ->
+                          let col0 = { at.IndexTypes[1] with Extent = IRLit (IRLitInt 0L) }
+                          IRIndex (IRVar (bw.Id, mkArrayLike { at with IndexTypes = [ at.IndexTypes[0]; col0 ] }), [ coord ], None)
+                      | _ -> view bw
                   let checks =
                       (match dynView with
                        | Some dv ->
@@ -2061,8 +2076,8 @@ let runOmpPragmaTests () : Blade.Tests.TestHarness.BlockResult =
                       @
                       [ ("a coordinate of a same-extent other index", walk ixI (IRReduce (view bw, k, None)), Some "row-view subscript not proven in range")
                         ("the base's own first index", walk ixJ (IRReduce (view bw, k, None)), None)
-                        ("an unseeded fold over an empty row", walk ixJ (IRReduce (view be, k, None)), Some "BL8003: an unseeded fold over an empty row")
-                        ("a seeded fold over an empty row", walk ixJ (IRReduce (view be, k, Some (IRLit (IRLitFloat 1.0)))), None)
+                        ("an unseeded fold over an empty row", walk ixJ (IRReduce (emptyView, k, None)), Some "BL8003: an unseeded fold over an empty row")
+                        ("a seeded fold over an empty row", walk ixJ (IRReduce (emptyView, k, Some (IRLit (IRLitFloat 1.0)))), None)
                         ("a view of a rank-3 array", walk ixJ (IRReduce (view bc, k, None)), Some "not dense rank 2")
                         ("a view of a deferred computation", walkWith (fun id -> id = bw.Id) ixJ (IRReduce (view bw, k, None)), Some "reads a deferred computation") ]
                   let bad =
@@ -2308,14 +2323,12 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
         // thread limit (a dynamic or limited runtime could hand back a team of
         // one and make the identity checks vacuous): at T = 4 and 7 the team
         // must have > 1 member and > 1 thread must have done rows. A small rn
-        // (3 rows, gate lowered) pins the clamp T = min(T, rn); rn = 0 pins the
-        // empty guard (no region, the seed is the value). Every run's checksum
-        // line must equal the T = 1 run's.
+        // (3 rows, gate lowered) pins the clamp T = min(T, rn). Every run's
+        // checksum line must equal the T = 1 run's. (The rn = 0 case, the
+        // empty guard, is gone: the row slots need a static row count, and a
+        // static count of zero is a dimension with no content, BL3039,
+        // design-finding note 4.)
         // -------------------------------------------------------------------
-        let zeroRowsSrc =
-            "type Z = Idx<0>\ntype J = Idx<5>\n"
-            + "let w = method_for(range<J>) <@> lambda(j) -> Float64(j) + 0.5 |> compute\n"
-            + "let s = reduce(method_for(range<Z>) <@> lambda(i) -> reduce(method_for(range<J>) <@> lambda(j) -> w(j) * 2.0, (+)), lambda(u, v) where omp -> u + v, 0.25)\n"
         // (name, source, BLADE_TILE_TUNE, BLADE_FOLD_ROW_SLOTS, max team size
         // the clamp allows, expected `s` line or ""). The two rowSlotSym2 walks
         // are ones the ordered orbit scatter also admits, and since round 3
@@ -2325,7 +2338,6 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
         let rowSlotCoverage : (string * string * (string | null) * (string | null) * int * string) list =
             [ ("row_slots_team_rank2", rowSlotSym2 521 rowSlotOmpOuter "g(i, j) * g(i, j)", null, "prefer", 64, "")
               ("row_slots_team_small_rn_clamped", rowSlotSym2 3 rowSlotOmpOuter "g(i, j) * g(i, j)", "rowslots_min=1", "prefer", 3, "")
-              ("row_slots_zero_rows_keeps_seed", zeroRowsSrc, "rowslots_min=0", null, 0, "s = 0.25")
               // G51: the stencil checksum shape -- row-view folds -- observed too
               // (quarter-integer data: the value is exact, 66298.5 = 0.5 + sum u)
               ("row_slots_team_row_view", rowViewSrc 521 "reduce(u(i), (+))" rowSlotOmpOuter, null, null, 64, "s = 66298.5") ]
@@ -3257,10 +3269,11 @@ let private g7ProductFusedSrc =
     g7ProductPrelude
     + "let l = method_for(x)\n"
     + "let (f1, f2) = reduce((l <@> lambda(v) -> v) <&!> (l <@> lambda(v) -> v * v), lambda(u, v) where omp -> u * v, 2.0)\n"
-/// A ZERO-extent seeded join: no team opens, every leg is its seed.
+/// A ZERO-extent seeded join: no team opens, every leg is its seed. The zero
+/// extent is a run-time fact (a written Idx<0> is BL3039, design-finding note 4).
 let private g7ZeroSrc =
-    "type Z = Idx<0>\n"
-    + "let x = method_for(range<Z>) <@> lambda(i) -> Float64(Int64(i)) + 1.0 |> compute\n"
+    "let n0 = Int64(floor(0.5))\n"
+    + "let x = method_for(0..n0) <@> lambda(i) -> Float64(Int64(i)) + 1.0 |> compute\n"
     + "let l = method_for(x)\n"
     + "let (z1, z2) = reduce((l <@> lambda(v) -> v) <&!> (l <@> lambda(v) -> v * v), lambda(u, v) where omp -> u + v, 10.0)\n"
     + "let (y1, y2) = object_for(<&!>) <@> (reduce(x, lambda(p, q) where omp -> p + q, Float64(20.0)), reduce(x, (+), Float64(30.0)))\n"

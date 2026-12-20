@@ -1,0 +1,10 @@
+// TEST: A static extent is read in its own module, not in a later module binding the same name
+// MODULE: Lib
+// Design-finding note 4 (BL3039, a dimension with no content written in the
+// source): `Idx<n>` here reads THIS module's `let static n = 2`. The main
+// module binds its own `n = 0`; the check read every module's statics in one
+// table, so the later `n` refused Lib's `Idx<n>` as an empty dimension.
+module Lib
+let static n = 2
+type I = Idx<n>
+let v: Array<Float64 like I> = [1.0, 2.0]

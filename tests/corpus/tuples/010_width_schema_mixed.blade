@@ -2,13 +2,11 @@
 // The width-schema matcher itself (docs/plan-tuples-vs-arg-packs.md 6c): a
 // kernel's parameter list is a SCHEMA matched greedily, left to right, against
 // the pack's TOP-LEVEL SPINE -- an unannotated parameter takes one plain node,
-// `Tuple<k>` prefers one k-wide tuple node and otherwise regroups k plain
-// nodes.
+// `Tuple<k>` takes one k-wide tuple node. The regroup of k plain nodes into a
+// `Tuple<k>` parameter is retired (owner ruling 2026-12-19, design-finding
+// note 7; tuples/311 pins the refusal), so the grouping is always written.
 //
-// `lambda(x, y: Tuple<2>)` therefore slices a 3-node pack as 1 + 2, and slices
-// `(A, (B, C))` as 1 + <that node>. Both give y the same pair, which is the
-// CONDITIONAL equivalence `f(a, (b,c)) == f(a, b, c)` -- conditional because
-// the annotation is what licenses it. Without the annotation the two spellings
+// `lambda(x, y: Tuple<2>)` slices `(A, (B, C))` as 1 + <that node>. Without the annotation the two spellings
 // are different packs (diagnostics/061), which is exactly what 6c bought back
 // from 6b's unconditional deep-flatten.
 
@@ -18,8 +16,8 @@ let C: Array<Float64 like Idx<2>> = [100.0, 200.0]
 
 let K = object_for(lambda(x, y: Tuple<2>) -> x + y[0] + y[1])
 
-// Fully flat: three plain nodes, sliced 1 + 2 by REGROUPING the last two.
-let s0 = K <@> (A, B, C) |> compute
+// The grouping written (three plain nodes used to be REGROUPED 1 + 2 here).
+let s0 = K <@> (A, (B, C)) |> compute
 // The group written as a node: two nodes, and y takes the second DIRECTLY
 // because its top-level width is 2. Same loop, same values as s0.
 let s1 = K <@> (A, (B, C)) |> compute
@@ -41,7 +39,7 @@ let s4 = K <@> (A, u) |> compute
 // and the same pack reads the other grouping:
 let M = object_for(lambda(p: Tuple<2>, z) -> p[0] + p[1] + z)
 let s7 = M <@> ((A, B), C) |> compute
-let s8 = M <@> (A, B, C) |> compute
+let s8 = M <@> ((A, B), C) |> compute
 // EXPECT: s7 = [111.0, 211.0, 121.0, 221.0, 112.0, 212.0, 122.0, 222.0]
 // EXPECT: s8 = [111.0, 211.0, 121.0, 221.0, 112.0, 212.0, 122.0, 222.0]
 // (Equal to s0 here only because `+` is associative and commutative over these
@@ -51,15 +49,11 @@ let s8 = M <@> (A, B, C) |> compute
 // The tuple param need not be LAST: the schema is a fold over the parameter
 // list, not a trailing-rest rule.
 let L = object_for(lambda(y: Tuple<2>, x) -> y[0] * 10.0 + y[1] + x)
-let s5 = L <@> (A, B, C) |> compute
+let s5 = L <@> ((A, B), C) |> compute
 // EXPECT: s5 = [120.0, 220.0, 130.0, 230.0, 130.0, 230.0, 140.0, 240.0]
 
-// A width-3 parameter absorbing the WHOLE pack -- ruling 2's "`lambda(r:
-// Tuple<4>)` also legal", one arity down.
-let M3 = object_for(lambda(p: Tuple<3>) -> p[0] + p[1] + p[2])
-let s6 = M3 <@> (A, B, C) |> compute
-// EXPECT: s6 = [111.0, 211.0, 121.0, 221.0, 112.0, 212.0, 122.0, 222.0]
-// Identical to s0, as it must be: same three leaves, same grid, and
-// `x + y[0] + y[1]` and `p[0] + p[1] + p[2]` are the same sum. Only the
-// SLICING of the schema differs, and slicing is not supposed to be observable
-// in the iteration.
+// A width-3 parameter absorbing the WHOLE pack of three plain operands was the
+// regroup at full width (`lambda(p: Tuple<3>)` over `(A, B, C)`); it is retired
+// with the regroup. A named tuple offered as the operand list is the pack it
+// names (the splice), so `let t3 = (A, B, C)` there is the same three plain
+// operands.

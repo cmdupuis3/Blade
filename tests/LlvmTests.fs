@@ -1489,9 +1489,8 @@ let seen = G(0)
 let x = Float64([1.0, 2.0, 3.0])
 let l = method_for(x)
 let t = reduce((l <@> lambda(v) -> v) <&!> (l <@> lambda(v) -> 2.0 * v) <&!> (l <@> lambda(v) -> 3.0 * v), (+))
-let q1 = t[1]
-let q01 = t[0][1]
-let ((n0, n1), n2) = t
+let q1 = t[2]
+let q01 = t[1]
 let (m0, m1, m2) = t
 """
      let name = "G42: tuples/032's three-leaf projections emit natively"
@@ -2490,8 +2489,18 @@ let one = contains(evens, Int64(44))
         match Blade.Tests.Corpus.category "memfree" |> List.tryFind (fun (n, _) -> n = title) with
         | None -> fail pin ("missing corpus witness: " + title)
         | Some (_, src) ->
+            // The two ZERO-TRIP witnesses (memfree/064, 067) take their empty
+            // range from a run-time bound since design-finding note 4 (a written
+            // `0..0` is BL3039), and the lane refuses a run-time extent before it
+            // reaches the rebinding. Either refusal keeps the program out of the
+            // lane, which is what these pins hold; the day the lane takes run-time
+            // extents the refusal by name is the only one left, and an emission
+            // still fails here.
+            let zeroTrip = pin = "g204_zero_trip_rebinding_refused" || pin = "g204_rebinding_after_stored_read_refused"
             match emitUnder [ ("BLADE_CALL_ELIDE", Some "0") ] "facts" src with
             | Error e when e.Contains "rebound inside" -> pass pin "refused by name; the C++ lane takes it"
+            | Error e when zeroTrip && e.Contains "a loop level with a runtime extent" ->
+                pass pin "refused before the rebinding is reached (the zero-trip loop has a run-time extent); the C++ lane takes it"
             | Error e -> fail pin ("refused for another reason: " + e)
             | Ok _ -> fail pin "emitted: the rebinding inside the loop would be read after it"
     // G205 (round 4 wave 7): a let-bound lambda spliced at each KERNEL use
@@ -3812,19 +3821,19 @@ let private simplexCorpusCases =
       "symmetry", "Antisymm pin (declared) - strict triangle without reynolds"
       "symmetry", "Antisymmetric triangular storage (1D strict simplex)"
       "symmetry", "Flat Elementwise Sym Compact"
-      "loops", "Range SymIdx Prefix Offsets (r=2)"
+      "loops", "Range SymIdx Canonical Indices (r=2)"
       "loops", "Range SymIdx Named Alias Carries The Component Tag"
       // RANK 3. The blocked arms run serial at rank 3 (the blocked schedule is
       // rank-2 only), so for these the gate is really "the rank-r nest agrees
       // with the C++ lane three times over" -- which is exactly what wants
-      // watching while the arithmetic is new. `Range SymIdx Prefix Offsets
-      // (r=3)` is the sharpest of them: it pins the packed COORDINATE the
+      // watching while the arithmetic is new. `Range SymIdx Canonical Indices
+      // (r=3)` is the sharpest of them: it pins the canonical INDEX the
       // emitter hands every cell, so a wrong prefix term shows up as a wrong
       // printed value rather than as a crash. The literals cover the
       // canonicalizing read (mirrors and the diagonal); the antisym pair
       // covers the cumulative strict shift that a previous rank-3 build got
       // wrong (index-types/040's header records that bug).
-      "loops", "Range SymIdx Prefix Offsets (r=3)"
+      "loops", "Range SymIdx Canonical Indices (r=3)"
       "index-types", "Rank-3 Symmetric Literal"
       "index-types", "Unannotated Triangular Literal Infers Rank-3 Symmetric"
       "index-types", "AntisymIdx Rank-3 Consumed By Kernel"

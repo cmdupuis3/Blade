@@ -1,0 +1,13 @@
+// TEST: an integer literal through an alias of a named lambda takes the Int32 instance
+// ============================================================================
+// Design-finding note 3 (the owner's ruling of 2026-12-19: lambdas behave as
+// functions do, aside from the anonymity; formalism 4.3): the named lambda is
+// the declaration it abbreviates, so this use takes its own instance and the
+// program is accepted, as the `function` spelling is. (Before, a refusal:
+// G275, the alias call meeting a parameter defaulted to Float64.) A literal
+// argument nothing else fixes takes its default, as at any generic call.
+// ============================================================================
+let h = lambda(v) -> v
+let saved = h
+let y = saved(1)
+// EXPECT: y = 1

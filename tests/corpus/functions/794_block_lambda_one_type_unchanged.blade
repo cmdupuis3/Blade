@@ -1,9 +1,10 @@
-// TEST: a block lambda applied twice at one type stays monomorphic
-// D5 (deep review N9b, the user's ruling of 2026-11-14; formalism 4.3): a
-// lambda bound in a block is one monomorphic value when the block checks that
-// way; when its applications do not agree on one type it is generic in exactly
-// the types it is used at. Two applications at one type: the
-// block checks as written and nothing about it changes.
+// TEST: a block lambda applied twice at one type
+// Design-finding note 3 (the owner's ruling of 2026-12-19: lambdas behave as
+// functions do, aside from the anonymity; formalism 4.3): a lambda bound to a
+// name in a block is the nested `function` it abbreviates, generic in its
+// unannotated parameters, each call, alias or kernel slot taking its own
+// instance. (Before: D5's monomorphic-first check, generalized on failure.)
+// Two applications at one type: one instance.
 function f() -> Float32 = {
     let sq = lambda(x) -> x * x
     sq(2.0) + sq(3.0)

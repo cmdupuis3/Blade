@@ -590,6 +590,56 @@
         "docs/formalism.md"
       ]
     },
+    "BL3035": {
+      "title": "array read with tuple brackets",
+      "explanation": "Square brackets `t[k]` project a component of a tuple or an element of a `Poly` pack; an array is subscripted with parentheses, `a(i)`. An array read with `[]` (or a `T^k` parameter, an array in every instance) is refused at the read rather than taken as the subscript it resembles.",
+      "fix": "Write the subscript with parentheses: `a(i)`.",
+      "examples": [
+        "tests/corpus/tuples/305_array_read_with_brackets_rejects.blade",
+        "tests/corpus/tuples/306_caret_param_read_with_brackets_rejects.blade"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
+    "BL3036": {
+      "title": "tuple or pack read with array parentheses",
+      "explanation": "A tuple's component and a `Poly` pack's element are read with square brackets, `t[k]` / `args[k]`; parentheses subscript an array or call a function. A tuple or a pack read with `()` is refused at the read (it used to fail in g++ or in IR validation).",
+      "fix": "Write the projection with square brackets: `t[k]` (k an integer literal) or `args[k]`.",
+      "examples": [
+        "tests/corpus/tuples/307_tuple_read_with_parens_rejects.blade",
+        "tests/corpus/tuples/308_pack_read_with_parens_rejects.blade"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
+    "BL3039": {
+      "title": "dimension with no content",
+      "explanation": "The source writes a dimension that holds no position: a range whose static bounds satisfy lo >= hi (`0..0`, `3..1`), an index type of static extent zero (`Idx<0>`, a compact index type over a base of extent zero), or an empty array literal `[]` written as a value. Blade never writes an empty dimension; the empty case is `zero` (a fold's starting value, a recursive array's base arm). A range or array that turns out empty at run time (a run-time bound, a mask that keeps nothing) stays legal.",
+      "fix": "Give the dimension its content, or let the data be empty at run time. A fold that may meet no cells takes a starting value: `reduce(xs, op, seed)`.",
+      "examples": [
+        "tests/corpus/anon-ranges/020_static_empty_range_rejects.blade",
+        "tests/corpus/static/039_idx_zero_dimension_rejects.blade",
+        "tests/corpus/static/040_empty_array_literal_rejects.blade"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
+    "BL3040": {
+      "title": "constraints admit no cell",
+      "explanation": "A `static struct` whose field bounds and `where` conjuncts admit no cell of its box is refused at its declaration (gap G537, ruled 2026-12-20): its constraints disagree with their author, as a written `Idx<0>` does (BL3039). The proof is the one the domain enumeration already makes: the closed-form plan's count, or the counting layer over a box of at most 100,000 cells. When one conjunct over one field contradicts that field's declared bounds (`x: Int64<min=0, max=2>` with `where x < 0`: the type already bounds x, and the two cannot both hold), the message names the field, its declared range and the conjunct, at that conjunct; otherwise it says the constraints together admit no cell, at the first conjunct. A conjunct that only narrows a field (`where x < 2` on the same field) stays legal. A struct the enumeration cannot count (an unbounded field, a box over the cap) is not judged.",
+      "fix": "Drop or correct the contradicting conjunct, or the field's bounds, so that at least one cell satisfies every constraint.",
+      "examples": [
+        "tests/corpus/sql-reduce/069_unseeded_fold_over_empty_static_domain_rejects.blade",
+        "tests/corpus/index-types/266_domain_empty_rejects.blade",
+        "tests/corpus/index-types/758_idx_card_impossible_rejects.blade"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
     "BL3999": {
       "title": "type error",
       "explanation": "The type band's residual code. Until deep review #49 it was a catch-all carried by every checker error without a code of its own; those families now have their own codes (BL3024 - BL3034) or the existing code they belong to (BL3007, BL3016, BL4002, BL9001, ...). No checker path raises it today; it stays registered for error sources that have no family yet.",

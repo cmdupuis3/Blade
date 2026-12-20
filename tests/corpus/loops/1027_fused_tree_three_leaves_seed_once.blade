@@ -12,4 +12,4 @@ let r = method_for(x) <@> lambda(v) -> v - 1.0
 let s = reduce(p <&!> q <&!> r, lambda(a, b) -> a + b, { n(0) = n(0) + 1.0; Float64(0) })
 // EXPECT: x = [1.0, 2.0]
 // EXPECT: n = [1.0]
-// EXPECT: s = ((6.0, 5.0), 1.0)
+// EXPECT: s = (6.0, 5.0, 1.0)

@@ -1,0 +1,40 @@
+// TEST: A generic callee that observes an array of R keeps R on what it returns
+// ============================================================================
+// Design-finding note 8 (owner, 2026-12-19): a call of a generic function with
+// an array of EnumIdx values at a parameter the body observes is the call of
+// the declaration checked at that argument's type, as an array instance
+// (formalism 4.3). `pick` folds over `v` (the fold adds written values) and
+// returns `v`: the result is the array of R, written values intact, exactly as
+// the annotated twin `pick_t` returns it. A body that computes on the values
+// returns what it computes (`twice` is an Int64 array).
+// ============================================================================
+type R = EnumIdx<[100, 200, 300]>
+let xs: Array<R like Idx<4>> = [300, 100, 300, 200]
+function ident(v) = v
+function pick(v) = if reduce(v, (+)) > 5 then v else v
+function twice(v) = v + v
+function pick_t(v: Array<R like Idx<4>>) = if reduce(v, (+)) > 5 then v else v
+let a = ident(xs)
+let ys = pick(xs)
+let yt = pick_t(xs)
+let tw = twice(xs)
+let total = reduce(pick(xs), (+))
+// EXPECT: a = [300, 100, 300, 200]
+// EXPECT: ys = [300, 100, 300, 200]
+// EXPECT: yt = [300, 100, 300, 200]
+// EXPECT: tw = [600, 200, 600, 400]
+// EXPECT: total = 900
+// ys is an array of R: an R annotation accepts it, and group_keys groups it in
+// R's declared order, as it groups xs (first cell 100 for both).
+let yr: Array<R like Idx<4>> = pick(xs)
+let gx = group_keys(xs)
+let cx = group_by(xs, gx)
+let gy = group_keys(ys)
+let cy = group_by(ys, gy)
+let cx0 = Int64(cx(0, 0))
+let cy0 = Int64(cy(0, 0))
+// EXPECT: yr = [300, 100, 300, 200]
+// EXPECT: cx = [[100], [200], [300, 300]]
+// EXPECT: cy = [[100], [200], [300, 300]]
+// EXPECT: cx0 = 100
+// EXPECT: cy0 = 100

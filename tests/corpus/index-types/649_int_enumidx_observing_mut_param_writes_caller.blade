@@ -1,0 +1,18 @@
+// TEST: An observing generic with a mut parameter writes the caller's array of R
+// ============================================================================
+// R3 with design-finding note 8 (owner, 2026-12-19): an array of R handed to
+// an observing generic parameter is no longer converted to an Int64 copy; the
+// call is the call of the callee checked at the argument's type. So a `mut`
+// parameter aliases the caller's array as it does for any array, its writes
+// land there (cs(0) takes cs(1)'s value), and the cast reads the written
+// value. (The copy is why the call used to be refused, BL4003.)
+// ============================================================================
+type R = EnumIdx<[300, 100, 200]>
+function bump(x: mut Array<T like Idx<3>>) -> Int64 = {
+    x(0) = x(1)
+    Int64(x(1)) + 1
+}
+let mut cs: Array<R like Idx<3>> = [100, 200, 300]
+let v = bump(cs)
+// EXPECT: v = 201
+// EXPECT: cs = [200, 200, 300]

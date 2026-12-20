@@ -1,0 +1,19 @@
+// TEST: Range SymIdx Canonical Indices (r=2)
+// Pins the INDEX CONVENTION of `range<SymIdx<r, N>>`, which 067 promises
+// ("a single MULTI-RANK index type (SymIdx<2,N>) also yields two params") but
+// never pins the VALUES of.
+//
+// The kernel receives each canonical cell's INDEX TUPLE (p0 <= p1), in
+// canonical (storage) order -- docs/formalism.md 7.3, the owner's ruling of
+// 2026-12-19 (design-finding note 1). Until then it received the cell's
+// left-justified packed storage coordinates, whose running sum is the tuple;
+// the pins below would have read 0, 1, 2, 10, 11, 20.
+//
+// Probe kernel 10*p0 + p1 makes each param readable as one decimal digit, so
+// storage cell (row i, slot) prints the pair the kernel saw:
+//
+//   row 0: (0,0) (0,1) (0,2)  ->  0,  1,  2
+//   row 1: (1,1) (1,2)        -> 11, 12
+//   row 2: (2,2)              -> 22
+let S = method_for(range<SymIdx<2, 3>>) <@> lambda(p0, p1) -> 10.0 * Float64(p0) + 1.0 * Float64(p1) |> compute
+// EXPECT: S = [[0.0, 1.0, 2.0], [11.0, 12.0], [22.0]]

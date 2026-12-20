@@ -1,0 +1,15 @@
+// TEST: A fold with a starting value over a range empty at run time is that value, stored or deferred
+// Design-finding note 4 (ruled 2026-12-19, "We'll return the seed"): the
+// range 0..n with n = 0 at run time is legal, and a fold WITH a starting value
+// over it gives the starting value in both spellings; a product's too.
+let n = Int64(floor(0.5))
+let stored = method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0 |> compute
+let stored_sum = reduce(stored, (+), 7.0)
+let deferred_sum = reduce(method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0, (+), 7.0)
+let deferred_prod = reduce(method_for(0..n) <@> lambda(i) -> Float64(i) + 2.0, (*), 3.0)
+let count = extents(stored)
+// EXPECT: stored = []
+// EXPECT: stored_sum = 7.0
+// EXPECT: deferred_sum = 7.0
+// EXPECT: deferred_prod = 3.0
+// EXPECT: count = 0

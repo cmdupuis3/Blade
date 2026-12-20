@@ -295,6 +295,17 @@ type IRExpr =
     /// the cells; on a licensed route by `baseSeed`, unchanged byte for byte.
     /// No pass after that one, no emitter and no interpreter sees the node.
     | IRUnseededSeed of baseSeed: IRExpr * ty: IRTypeG<IRExpr> * inRepro: bool
+    /// THE SEED OF AN UNSEEDED FOLD THAT MAY FOLD NO CELL (design-finding
+    /// note 4, ruled 2026-12-19: a fold with no starting value over no cells
+    /// fails, stored or deferred). Built only by
+    /// Lowering.resolveUnseededSeedsModule, around the seed it picked for an
+    /// `IRReduceCompute` (each leg's seed of a join) whose computation is not
+    /// proved to have a cell. It evaluates to `seed`; the fold it seeds panics
+    /// BL8003 when it folds no cell (the interpreter counts the cells it
+    /// folds; the C++ lane tests the nest's extents after the fold; the LLVM
+    /// lane declines it). A seed that is not a literal, so a plan that needs
+    /// a literal or total seed declines the fold.
+    | IRNonEmptySeed of seed: IRExpr
     /// A FRESH array of the carried (dense, statically shaped) array type
     /// whose cells are written before any is read, so no fill is emitted:
     /// the recursive-array buffer when the desugar PROVED every row is
@@ -1685,6 +1696,24 @@ let rec stripUnits (ty: IRType) : IRType =
     | IRTUnitAnnotated (inner, _) -> stripUnits inner
     | _ -> ty
 
+/// The index lists whose `let b = a` copy is a plain row-by-row copy in every
+/// lane (formalism 2.7): plain unsymmetric axes, and the ragged-family and
+/// dependent inner axes of a ragged or dependent-index store. The write and
+/// storage analyses read a second name of such an array as its own storage.
+let isPlainOrRaggedCopyIndexList (ixs: IRIndexType list) : bool =
+    ixs |> List.forall (fun ix ->
+        (ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
+        || isRaggedFamilyKind ix.IxKind || ix.IxKind = IxKDepInner)
+
+/// The seed of a GUARDED fold: an `IRNonEmptySeed`, or a join's seed tuple
+/// with one among its legs (design-finding note 4). The fold it seeds fails
+/// BL8003 when it folds no cell.
+let isGuardedFoldSeed (seed: IRExpr) : bool =
+    match seed with
+    | IRNonEmptySeed _ -> true
+    | IRTuple ss -> ss |> List.exists (function IRNonEmptySeed _ -> true | _ -> false)
+    | _ -> false
+
 /// Extract unit signature from a type, if present
 let getUnits (ty: IRType) : UnitSig option =
     match ty with
@@ -1726,6 +1755,17 @@ let rec flattenTupleType (ty: IRType) : IRType =
         IRTTuple flattened
     | _ -> ty
 
+/// THE TYPE OF A JOIN (owner ruling 2026-12-20, ledger G544: "`j` should be
+/// flat"): an infix `<&!>` / `<&>` chain is the FLAT tuple of its legs, as
+/// the reduction-join forms are. Joining concatenates legs, so a leg whose
+/// type is a tuple -- a join, named or not (`let j2 = a <&!> b; j2 <&!> c`)
+/// -- contributes its components; any other leg (a map, a fold) is one
+/// component. The checker (TypeCheckInfer's join arms) and every lane's value
+/// (`typeOf`, the interpreter's forceTreeShaped, the emitters' flat
+/// `make_tuple`) read this one rule.
+let joinTupleType (l: IRType) (r: IRType) : IRType =
+    let legs (t: IRType) = match t with IRTTuple ts -> ts | t -> [ t ]
+    IRTTuple (legs l @ legs r)
 /// Extract the flat leaf types from a potentially nested tuple.
 /// ((a, b), c) -> [a; b; c]
 let rec flattenTupleLeaves (ty: IRType) : IRType list =
@@ -2533,6 +2573,8 @@ let (|ExprShape|) (expr: IRExpr) : IRExpr list * (IRExpr list -> IRExpr) =
         [], (function [] -> expr | _ -> badChildren "leaf")
     // the unseeded-fold seed's base value is its one child (gap G74)
     | IRUnseededSeed (b, ty, r) -> [b], (function [b'] -> IRUnseededSeed (b', ty, r) | _ -> badChildren "IRUnseededSeed")
+    // the guarded seed of an unseeded fold that may fold no cell (note 4)
+    | IRNonEmptySeed s -> [s], (function [s'] -> IRNonEmptySeed s' | _ -> badChildren "IRNonEmptySeed")
     | IRRange (idxTys, offset) ->
         Option.toList offset,
         (function
@@ -2935,6 +2977,9 @@ let irNodeMayAbort (e: IRExpr) : bool =
     // -- cannot abort on their own ------------------------------------------
     | IRLit _ | IRVar _ | IRParam _ | IRNth | IRZero _ | IRUnseededSeed _ | IRUninit _ | IROpaqueExtent
     | IRArity _ | IRRange _ | IRVirtualReverse _ -> false
+    // the guarded seed evaluates its seed; the BL8003 is its fold's
+    // (IRReduceCompute, a reduction, answers yes)
+    | IRNonEmptySeed _ -> false
     // Integer `/` and `%` by zero abort (BL8013 in every lane, the arithmetic
     // contract of docs/formalism.md section 2.4). The node is judged without
     // its operand types, so a division / modulo answers yes unless its
@@ -3087,7 +3132,7 @@ let rec isFreshPoolFormWith (appFresh: IRExpr -> bool) (e: IRExpr) : bool =
     | IRParallel _ | IRFusion _ | IRFunctorMap _ | IRZip _ -> false
     | IRVar _ | IRIndex _ | IRSlice _ | IRCurry _ | IRSubset _ | IRShift _ | IRReverse _
     | IRDiag _ | IRAlign _ | IRTuple _ | IRTupleProj _ | IRFieldAccess _ | IRIf _ | IRMatch _ -> false
-    | IRLit _ | IRParam _ | IRNth | IRZero _ | IRUnseededSeed _ | IROpaqueExtent | IRArity _ | IRRange _
+    | IRLit _ | IRParam _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IROpaqueExtent | IRArity _ | IRRange _
     | IRVirtualReverse _ | IRBinOp _ | IRUnaryOp _ | IRComplex _ | IRFma _ | IRRandAt _
     | IRTupleCons _ | IRTupleDecons _ | IRStructLit _ | IRLet _
     | IRMethodFor _ | IRObjectFor _ | IRBind _ | IRComposeObj _ | IRCompose _ | IRPure _
@@ -3688,6 +3733,7 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
          // A cast's type is its target, whatever the operand resolved to.
          | IRCast (et, _) -> IRTScalar et)
     | IRTuple exprs -> IRTTuple (exprs |> List.map typeOf)
+    | IRNonEmptySeed s -> typeOf s
     | IRFma (a, b, c) ->
         (match stripUnits (typeOf a), stripUnits (typeOf b), stripUnits (typeOf c) with
          | IRTScalar ETFloat32, IRTScalar ETFloat32, IRTScalar ETFloat32 -> IRTScalar ETFloat32
@@ -3807,8 +3853,8 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
         (match typeOf cont with
          | FuncElem (_, retTy) -> retTy
          | t -> t)
-    | IRParallel (l, r, _) -> IRTTuple [typeOf l; typeOf r]
-    | IRFusion (l, r) -> IRTTuple [typeOf l; typeOf r]
+    | IRParallel (l, r, _) -> joinTupleType (typeOf l) (typeOf r)
+    | IRFusion (l, r) -> joinTupleType (typeOf l) (typeOf r)
     | IRMask (arr, _) ->
         // Bool presence array over the source's own index space (verbatim
         // records -- index-space identity feeds compound()).
@@ -4117,12 +4163,16 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
             // types flat, and every projection is `get<i>`.
             IRTTuple (seeds |> List.map typeOf)
         | _ ->
-            // WALKER: evaluator -- types a fused-fold terminal's IRFusion tree as nested pairs; default typeOf seed = "one leaf's accumulator", correct because a non-join comp is a fusion tree or one leaf (a kept spine name is one leaf only, TypeCheckInferReduce.tryInferReduceComputeLeaves)
-            let rec shape e =
+            // WALKER: evaluator -- counts a fused-fold terminal's IRFusion leaves (the flat k-tuple of accumulators); default 1 = "one leaf", correct because a non-join comp is a fusion tree or one leaf (a kept spine name is one leaf only, TypeCheckInferReduce.tryInferReduceComputeLeaves)
+            let rec leaves e =
                 match e with
-                | IRFusion (l, r) -> IRTTuple [shape l; shape r]
-                | _ -> typeOf seed
-            shape comp
+                | IRFusion (l, r) -> leaves l + leaves r
+                | _ -> 1
+            // A fused fold of k leaves is the FLAT k-tuple of their
+            // accumulators (joinTupleType's rule); one leaf is its accumulator.
+            match leaves comp with
+            | 1 -> typeOf seed
+            | k -> IRTTuple (List.replicate k (typeOf seed))
     | IRProdSum args ->
         // Scalar: the fused fold of rank-1 operands (TypeCheck enforces rank 1).
         (match args with
@@ -4270,6 +4320,7 @@ let rec exprTypeIfKnown (expr: IRExpr) : IRType option =
     // exists to enforce: every leaf type still comes from `CarriedType`, and a
     // tuple with even one unknown component still answers None rather than
     // inventing a partial type.
+    | IRNonEmptySeed s -> exprTypeIfKnown s
     | IRTuple es ->
         let comps = es |> List.map exprTypeIfKnown
         if comps |> List.forall Option.isSome then

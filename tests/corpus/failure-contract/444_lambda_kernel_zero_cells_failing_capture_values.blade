@@ -7,7 +7,9 @@ type I = Idx<5>
 let r1: Array<Int64 like I> = [1, 0, 2, 0, 1]
 let g2 = method_for(r1) <@> lambda(v) -> 10 / v
 function h(w: Array<Int64 like I>) -> Int64 = w(0)
-let e0: Array<Int64 like Idx<0>> = []
+// Migrated by design-finding note 4 (ruled 2026-12-19): the zero cells are data (a written Idx<0> / [] is BL3039).
+let n0 = Int64(floor(0.5))
+let e0 = 0..n0 |> compute
 let k = method_for(e0) <@> lambda(v) -> v + g2(1)
 let s = reduce(k, (+), 0)
 // EXPECT: s = 0

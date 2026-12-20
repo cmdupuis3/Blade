@@ -1,6 +1,8 @@
 // TEST: Private transpose over zero original columns has no output chains
+// Migrated by design-finding note 4 (ruled 2026-12-19): the zero columns are
+// a run-time fact (a written Idx<0> / [] is BL3039).
 type R = Idx<2>
-type C = Idx<0>
-let M: Array<Float64 like R, C> = [[], []]
-let rows: Array<Float64 like C> = reduce(transpose(M, [0, 1]), lambda(a: Float64, b: Float64) -> a * 10.0 + b, 7.0)
+let n0 = Int64(floor(0.5))
+let M = method_for(range<R>, 0..n0) <@> lambda(i, j) -> Float64(i) * 0.0 |> compute
+let rows = reduce(transpose(M, [0, 1]), lambda(a: Float64, b: Float64) -> a * 10.0 + b, 7.0)
 // EXPECT: rows = []

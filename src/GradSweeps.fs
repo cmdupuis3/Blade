@@ -1302,8 +1302,8 @@ let rec internal tangentOfExpr (rc: RevCtx) (e: Expr) : Result<Expr, string> =
 /// exactly this: the tangent of a structurally symmetric primal is
 /// invariant under the joint pair swap. The declared-comm gate is
 /// load-bearing (semantic_hypothesis_insufficient refutes relaxing it),
-/// and `range<SymIdx>` hands the kernel PREFIX OFFSETS, so canonical
-/// indices are the prefix sums of the params.
+/// and `range<SymIdx>` hands the kernel the canonical indices themselves
+/// (formalism 7.3).
 ///
 /// Route A, arity-polymorphic kernels: a `Poly<T^k>` pack kernel is UNROLLED
 /// against the operand count before anything else runs, so what the rules
@@ -1411,7 +1411,7 @@ and internal tangentOfMapCore (rc: RevCtx) (e: Expr) (bm: BinOpMode) (arrays: Ex
                 // `rank1` already excludes every multi-axis operand, so a
                 // rank-carrying parameter cannot reach here anyway; the gate
                 // is written out so the exclusion is a statement rather than
-                // a consequence -- SymIdx prefix offsets index CELLS, and a
+                // a consequence -- SymIdx canonical indices index CELLS, and a
                 // fiber read is not a cell.
                 if allSame && rank1 && commAll && allRank0 then
                     let n =
@@ -1422,16 +1422,11 @@ and internal tangentOfMapCore (rc: RevCtx) (e: Expr) (bm: BinOpMode) (arrays: Ex
                 else None
     match symCase with
     | Some (aname, r, n) ->
-        // canonical cells only: params are PREFIX OFFSETS, indices are their
-        // prefix sums; no `where comm` on the emitted kernel (silently
+        // canonical cells only: the params ARE the canonical indices
+        // (formalism 7.3); no `where comm` on the emitted kernel (silently
         // discarded on range operands) and SymIdx spelled inline.
         let offNames = List.init r (fun _ -> fresh rc.Ctx "__cp")
-        let canonical =
-            offNames
-            |> List.fold (fun (acc, prev) nm ->
-                let ix = match prev with None -> v nm | Some p -> add p (v nm)
-                (acc @ [ix], Some ix)) ([], None)
-            |> fst
+        let canonical = offNames |> List.map v
         List.zip ps canonical
         |> List.fold (fun accE (p, ix) ->
             accE |> Result.bind (substParam rc.Fname p.Name (syn (ExprApp (v aname, [ix])))))

@@ -1,0 +1,8 @@
+// TEST: a block lambda whose parameter is written T^0 refuses an array (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: the parameter expects a scalar (T^0)
+// Design-finding note 5: a lambda's written `T^0` parameter is a scalar.
+let r = {
+    let f = lambda(v: T^0) -> v
+    f([1.0, 2.0])
+}

@@ -10,21 +10,12 @@
 // DIRECT-BINDS -- it is not spliced into its components. So r is the pair of
 // pairs, and the inner structure is reachable.
 //
-// KNOWN LIMIT, and the reason this pin uses the fully WRITTEN nested type
-// rather than `Tuple<2>`: a `Tuple<N>` annotation lowers to N FRESH inference
-// variables in the element slots, and nothing at a direct call writes into
-// them (tuples/002's note). So under `r: Tuple<2>` the slots default to
-// `double`, `r[0]` is typed a scalar, and the CHAIN `r[0][0]` emits
-// `std::get<0>(std::get<0>(r))` on a double -- a g++ failure, not a Blade
-// error. The chain itself is fine: parse, typing and lowering all handle it,
-// as this pin shows. It is the width-only annotation that cannot carry element
-// types, which is the same gap tuples/002 records and wants per-call-site
-// instantiation of the callee's arrow to close.
-//
-// UPDATE: the fully written type is no longer the ONLY way to say this. The
-// component-typed spelling `Tuple<Tuple<Float64, Float64>, Tuple<Float64,
-// Float64>>` is the same node as the type below and carries the inner types
-// just as well -- `tuples/015` pins the identical program in that spelling.
+// The parameter below writes the nested type out; the component-typed spelling
+// `Tuple<Tuple<Float64, Float64>, Tuple<Float64, Float64>>` is the same node
+// (`tuples/015` pins the identical program in it), and the width-only
+// `r: Tuple<2>` works too since `Tuple<N>` became a partial type (design-finding
+// note 7): each call is the call of the declaration's instance at the
+// argument's type, so `r[0][1]` reads a known component (tuples/309).
 function outer(r: ((Float64, Float64), (Float64, Float64))) -> Float64 =
     r[0][0] + r[0][1] * 10.0 + r[1][0] * 100.0 + r[1][1] * 1000.0
 let deep = outer(((Float64(1.0), Float64(2.0)), (Float64(3.0), Float64(4.0))))

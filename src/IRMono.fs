@@ -1890,19 +1890,24 @@ let adaptFoldOneSeedsModule (modul: IRModule) : IRModule =
         match exprTypeIfKnown k with
         | Some (FuncElem (_, ret)) -> Some ret
         | _ -> None
+    // the seed's `1.0`, bare or under the unseeded mark / guard a `(*)` fold
+    // with no starting value carries (design-finding note 4): the mark stays
+    let adapt (k: IRExpr) (s: IRExpr) : IRExpr =
+        let one () = kernelRet k |> Option.bind oneFor
+        match s with
+        | IRLit (IRLitFloat 1.0) -> one () |> Option.defaultValue s
+        | IRUnseededSeed (IRLit (IRLitFloat 1.0), ty, r) ->
+            (match one () with Some o -> IRUnseededSeed (o, ty, r) | None -> s)
+        | IRNonEmptySeed (IRLit (IRLitFloat 1.0)) ->
+            (match one () with Some o -> IRNonEmptySeed o | None -> s)
+        | _ -> s
     let resolve (e: IRExpr) : IRExpr =
         match e with
-        | IRReduceCompute (comp, k, IRLit (IRLitFloat 1.0)) ->
-            (match kernelRet k |> Option.bind oneFor with
-             | Some one -> IRReduceCompute (comp, k, one)
-             | None -> e)
         | IRReduceCompute (comp, (IRTuple ks as kt), IRTuple seeds) when ks.Length = seeds.Length ->
-            let seeds' =
-                List.map2 (fun k s ->
-                    match s with
-                    | IRLit (IRLitFloat 1.0) -> kernelRet k |> Option.bind oneFor |> Option.defaultValue s
-                    | _ -> s) ks seeds
-            IRReduceCompute (comp, kt, IRTuple seeds')
+            IRReduceCompute (comp, kt, IRTuple (List.map2 adapt ks seeds))
+        | IRReduceCompute (comp, k, seed) ->
+            let seed' = adapt k seed
+            if obj.ReferenceEquals(seed', seed) then e else IRReduceCompute (comp, k, seed')
         | _ -> e
     { modul with
         Functions = modul.Functions |> List.map (fun f -> { f with Body = mapIRExpr resolve f.Body })

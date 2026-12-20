@@ -287,8 +287,13 @@ let rec copyStore (s: Store) : Store =
     | SBool a -> SBool (Array.copy a)
     | SObj a -> SObj (Array.copy a)
     | SNested a -> SNested (a |> Array.map copyStore)
+    // A ragged copy owns its cells and SHARES the offset table: the table is
+    // the copy's shape, written once where the store is built, and its
+    // identity is the grouping's identity (Loops.materializeGroupedZipPeel) --
+    // a second name of a grouped array is still grouped by the same
+    // group_keys, as the compiled lanes resolve it (sql-group-by/052).
     | SRagged (rows, lens, offsets) ->
-        SRagged (rows |> Array.map copyStore, Array.copy lens, Array.copy offsets)
+        SRagged (rows |> Array.map copyStore, Array.copy lens, offsets)
 
 /// Deep-copy a BladeArray (fresh extents + fresh backing pool). The
 /// differential twin of CodeGen's materializeArrayCopyForm (fresh allocate<>

@@ -39,7 +39,9 @@ let normalized = rms_normalize(x)
 // An EMPTY row runs no cell, so the kernel never evaluated `mean` -- which
 // panics BL8003 on an empty fold. The hoisted value is bound under the
 // nest's own non-emptiness: still nothing evaluated, nothing raised.
-let none: Array<Float64 like Idx<0>> = []
+// Migrated by design-finding note 4 (ruled 2026-12-19): the empty operand is empty at run time (a written Idx<0> / [] is BL3039).
+let n0 = Int64(floor(0.5))
+let none = Float64(0..n0) |> compute
 let centered_none = center(none)
 let normalized_none = rms_normalize(none)
 let n_centered_none = extents(centered_none)

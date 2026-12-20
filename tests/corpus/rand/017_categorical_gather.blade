@@ -23,13 +23,13 @@ import rand as r
 let V: Array<Float64 like Idx<4>> = [10.0, 20.0, 30.0, 40.0]
 let W: Array<Float64 like Idx<4>> = [1.0, 1.0, 2.0, 4.0]
 let pick = r.categorical(101, W, 4096)
-let resampled = method_for(pick) <@> lambda(i) -> V[i] |> compute
+let resampled = method_for(pick) <@> lambda(i) -> V(i) |> compute
 let mean = reduce(resampled, (+)) / 4096.0
 let meanPreserved = abs(mean - 31.25) < 0.6
 // The same gather on a handful of draws, pinned exactly: this fixes WHICH
 // slot each index reads, which the aggregate mean above cannot see.
 let head = r.categorical(101, W, 6)
-let headVals = method_for(head) <@> lambda(i) -> V[i] |> compute
+let headVals = method_for(head) <@> lambda(i) -> V(i) |> compute
 // EXPECT: head = [3, 3, 2, 1, 0, 3]
 // EXPECT: headVals = [40.0, 40.0, 30.0, 20.0, 10.0, 40.0]
 // EXPECT: meanPreserved = true

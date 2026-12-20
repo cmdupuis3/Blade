@@ -1454,8 +1454,19 @@ let private aliasPlanChain (programFuncs: IRCallable list) (modul: IRModule) : I
             | _ -> None
         | v when not (Map.containsKey b.Id modul.ProviderReads)
                  && not (modul.CompoundInits.ContainsKey b.Id || modul.SparseInits.ContainsKey b.Id || modul.RandomInits.ContainsKey b.Id) ->
+            // A call whose computed arguments were hoisted into a let prelude
+            // (`f(xs + 0)`) is still that call: the prelude's binders are local
+            // to the value (reachOf skips them), its result is the call's, and
+            // aliasWriteClosure audits the reach the prelude names. The
+            // checker's root form (TypeCheckSupport.storedRootForm) admits the
+            // same call, so without this the identity cross-check failed.
+            // WALKER: spine -- follows let preludes to the value's own form; any other node is that form, which the match below admits only as a named call or a compute
+            let rec preludeBody (e: IRExpr) =
+                match e with
+                | IRLet (_, _, body) -> preludeBody body
+                | e -> e
             let how =
-                match v with
+                match preludeBody v with
                 | CallOfNamed (fid, _, _, _) when funcsById.ContainsKey fid ->
                     Some $"a call of `{funcsById[fid].SourceName}` (its reach is never written either)"
                 // A `|> compute` that is no fresh pool (freshStoredChain

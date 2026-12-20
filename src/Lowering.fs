@@ -268,34 +268,19 @@ let private unboundLambdaWhat (info: TypedLambdaInfo) : string =
         | OpMath name | OpCast name -> name
     | _ -> "lambda"
 
-/// Flat-vs-structural projection mode for a destructuring binding, plus the
-/// slot each sub-binding reads.
-///
-/// The WIDTH that decides the mode is the pattern's slot count, which is only
-/// the same as `SubBindings.Length` when every pattern position binds a name.
-/// A wildcard binds nothing yet still covers a component, so the checker
-/// states both numbers explicitly (DSTupleAt); re-deriving either one from the
-/// sub-binding list is what made `let (_, g) = f(x)` read element 0.
-/// Non-tuple shapes (struct fields, cons leaves, no destructuring) keep the
-/// identity mapping and the historical count.
-let destructureLayout (binding: TypedBinding) : bool * (int -> int) =
-    let slotOfSub, slots =
-        match binding.Destructure with
-        | DSTupleAt (components, slots) ->
-            let arr = List.toArray components
-            (fun i -> if i < arr.Length then arr[i] else i), slots
-        | DSPositional | DSConsRest -> id, binding.SubBindings.Length
-    let isFlat =
-        match binding.Type with
-        | IRTTuple _ ->
-            let structCount = match binding.Type with IRTTuple ts -> ts.Length | _ -> 0
-            let flatCount = IR.flattenTupleLeaves binding.Type |> List.length
-            slots = flatCount && slots <> structCount
-        | _ -> false
-    (isFlat, slotOfSub)
+/// The place each sub-binding of a destructuring binding reads: the
+/// structural path the checker stated (DSTupleAt, one projection per step),
+/// or element i for the other shapes (struct fields, cons leaves, no
+/// destructuring), which keep the identity mapping.
+let destructureLayout (binding: TypedBinding) : int -> int list =
+    match binding.Destructure with
+    | DSTupleAt paths ->
+        let arr = List.toArray paths
+        (fun i -> if i < arr.Length then arr[i] else [ i ])
+    | DSPositional | DSConsRest -> (fun i -> [ i ])
 
 /// Value expression for destructured sub-binding #i of `binding`, reading
-/// tuple slot `slot` (they differ only when a pattern position binds nothing).
+/// the component at `path` (element i, unless a tuple pattern stated a path).
 ///
 /// Positional destructuring reads element i of the tuple (or, for a struct
 /// scrutinee, the field carrying the sub-binding's own name). A CONS binding
@@ -308,13 +293,13 @@ let destructureLayout (binding: TypedBinding) : bool * (int -> int) =
 /// 1-tuple (`(x)` is just `x`); TypeCheck's PatCons arm types the leaf by the
 /// identical rule, so the declared type and this value always agree.
 ///
-/// `isFlat` only ever applies to positional projections: a cons binding has
-/// fewer leaves than the tuple has slots, so checkDecl's flat-vs-structural
-/// test never selects flat for one, and the remainder must index the
-/// scrutinee structurally in any case.
-let subBindingValue (binding: TypedBinding) (isStruct: bool) (isFlat: bool) (i: int) (slot: int) (name: string) : IRExpr =
+/// A tuple pattern's leaf reads its path as a chain of STRUCTURAL
+/// projections, one per step (`let ((a, b), c) = v` reads `a` as
+/// `v[0][0]`); a pattern of plain names over a nested value's flattened
+/// leaves reads each leaf the same way, along that leaf's own path.
+let subBindingValue (binding: TypedBinding) (isStruct: bool) (i: int) (path: int list) (name: string) : IRExpr =
     let baseVar = IRVar (binding.VarId, binding.Type)
-    // Cons/pack shapes never remap (slot = i there), so the rest-leaf test and
+    // Cons/pack shapes never remap (path = [i] there), so the rest-leaf test and
     // the pack reads below stay on the sub-binding index they were written for.
     let isConsBinding = match binding.Destructure with DSConsRest -> true | DSPositional | DSTupleAt _ -> false
     let isRestLeaf = isConsBinding && i = binding.SubBindings.Length - 1
@@ -330,7 +315,36 @@ let subBindingValue (binding: TypedBinding) (isStruct: bool) (isFlat: bool) (i: 
         | IRTTuple ts when isRestLeaf && ts.Length > i ->
             let rest = [ for j in i .. ts.Length - 1 -> IRTupleProj (baseVar, j, false) ]
             if rest.Length = 1 then rest.Head else IRTuple rest
-        | _ -> IRTupleProj (baseVar, slot, isFlat)
+        | _ ->
+        // The projection forms the emitters bind BY REFERENCE (a flat pack
+        // member, `auto& s = __tup_N_k`) and the optimizer's plans match:
+        //   * a pattern whose leaves are all at depth 1 reads element k
+        //     structurally, as it always did;
+        //   * a leaf of a NESTED pattern that names a non-tuple component reads
+        //     the leaf by its FLAT position in the value (the flat projection,
+        //     IRTupleProj's third field);
+        //   * only a nested leaf naming a tuple component reads its path as a
+        //     chain of structural projections.
+        let nested =
+            match binding.Destructure with
+            | DSTupleAt paths -> paths |> List.exists (fun p -> p.Length > 1)
+            | DSPositional | DSConsRest -> false
+        // (flat offset, component type) of the leaf at `path` in `ty`.
+        let rec locate (ty: IRType) (p: int list) (off: int) : (int * IRType) option =
+            match p, IR.stripUnits ty with
+            | [], t -> Some (off, t)
+            | k :: rest, IRTTuple cs when k >= 0 && k < cs.Length ->
+                let before = cs |> List.take k |> List.sumBy (fun c -> (IR.flattenTupleLeaves c).Length)
+                locate (cs[k]) rest (off + before)
+            | _ -> None
+        let structural () = path |> List.fold (fun acc k -> IRTupleProj (acc, k, false)) baseVar
+        match path with
+        | [ k ] when not nested -> IRTupleProj (baseVar, k, false)
+        | _ ->
+            match locate binding.Type path 0 with
+            | Some (off, compTy) when not (IR.stripUnits compTy).IsIRTTuple ->
+                IRTupleProj (baseVar, off, true)
+            | _ -> structural ()
 
 /// THE ASSOCIATIVITY OF A FOLD KERNEL (ledger G444), grafted on its IR
 /// callable: judged for a two-parameter callable that a `comm` clause (or a
@@ -1701,7 +1715,7 @@ and lowerTypedBlock env (stmts: TypedStmt list) (finalExpr: TypedExpr option) : 
                 // a projection IRLet per pattern leaf after the primary
                 // binding -- without these the leaf VarIds dangle.
                 let isStruct = match binding.Type with IRTNamed _ -> true | _ -> false
-                let (isFlat, slotOf) = destructureLayout binding
+                let pathOf = destructureLayout binding
                 let env'' = binding.SubBindings |> List.fold (fun e (name, subId, _) -> bindTypedVar name subId e) env'
                 let body = lowerTypedBlock env'' rest finalExpr
                 // Constraint guards run right after the destructure, before
@@ -1713,7 +1727,7 @@ and lowerTypedBlock env (stmts: TypedStmt list) (finalExpr: TypedExpr option) : 
                     binding.SubBindings |> List.mapi (fun i (name, subId, _subTy) -> (i, name, subId))
                 let chained =
                     List.foldBack (fun (i, name, subId) acc ->
-                        let projExpr = subBindingValue binding isStruct isFlat i (slotOf i) name
+                        let projExpr = subBindingValue binding isStruct i (pathOf i) name
                         IRLet (subId, projExpr, acc)) indexedSubs withChecks
                 IRLet (binding.VarId, value, chained)
         | TStmtAssign (lhs, rhs) ->
@@ -2194,9 +2208,9 @@ let lowerTypedDecl (env: TypedLowerEnv) (decl: TypedDecl) : (Choice<IRFuncDef, I
         let (irBinding, env') = lowerTypedBinding env binding
         // Emit sub-bindings for destructured patterns (tuple, cons, struct)
         let isStruct = match binding.Type with IRTNamed _ -> true | _ -> false
-        let (isFlat, slotOf) = destructureLayout binding
+        let pathOf = destructureLayout binding
         let subIRBindings = binding.SubBindings |> List.mapi (fun i (name, subId, subTy) ->
-            let projExpr = subBindingValue binding isStruct isFlat i (slotOf i) name
+            let projExpr = subBindingValue binding isStruct i (pathOf i) name
             { Id = subId; Name = name; Type = subTy; Value = projExpr; IsConst = true; IsMutable = false })
         let env'' = binding.SubBindings |> List.fold (fun e (name, subId, _) -> bindTypedVar name subId e) env'
         // Constraint guards run right after the destructure. Their IRIds were
@@ -2257,7 +2271,7 @@ let lowerTypedDecl (env: TypedLowerEnv) (decl: TypedDecl) : (Choice<IRFuncDef, I
         // direct constants, falling back to tuple projection of the primary
         // binding for shapes the static evaluator didn't reach.
         let isStruct = match binding.Type with IRTNamed _ -> true | _ -> false
-        let (isFlat, slotOf) = destructureLayout binding
+        let pathOf = destructureLayout binding
         let (subIRBindings, envFinal) =
             binding.SubBindings |> List.mapi (fun i (name, subId, subTy) -> (i, name, subId, subTy))
             |> List.fold (fun (acc, e) (i, name, subId, subTy) ->
@@ -2271,7 +2285,7 @@ let lowerTypedDecl (env: TypedLowerEnv) (decl: TypedDecl) : (Choice<IRFuncDef, I
                           IsConst = true; IsMutable = false }
                     | None ->
                         // Projection fallback -- same shape as TDeclLet's branch.
-                        let projExpr = subBindingValue binding isStruct isFlat i (slotOf i) name
+                        let projExpr = subBindingValue binding isStruct i (pathOf i) name
                         { Id = subId; Name = name; Type = subTy; Value = projExpr
                           IsConst = true; IsMutable = false }
                 (acc @ [bd], bindTypedVar name subId e)
@@ -3354,13 +3368,14 @@ let private programWriteContext (modules: IRModule list) =
         match chaseAlias Set.empty e with
         | IRVar (id, _) -> Map.tryFind id funcs
         | _ -> None
-    // `let mut a = Z` over a dense array deep-copies Z in every lane.
+    // `let mut a = Z` over a dense, ragged or dependent-index array
+    // deep-copies Z in every lane.
     let copied (id: IRId) =
         mutableLets.Contains id
         && (match lets.TryGetValue id with
             | true, (IRVar (_, ty)) ->
                 (match stripUnits ty with
-                 | ArrayElem at -> at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
+                 | ArrayElem at -> isPlainOrRaggedCopyIndexList at.IndexTypes
                  | _ -> false)
             | _ -> false)
     let facts : Optimize.WriteFacts =
@@ -3689,21 +3704,71 @@ let resolveUnseededSeedsModule (programFuncs: IRCallable list) (modul: IRModule)
             match exprTypeIfKnown b |> Option.bind addIdentityLiteralOf with
             | Some l -> l
             | None -> b
+    // A `(*)` fold's synthesized seed is its exact identity on every route
+    // (one carries no sign to lose); only the `(+)` zero takes the strict
+    // route's -0.0.
+    // WALKER: whitelist -- a literal one under casts; default false = "not a one", safe because the seed then takes the (+) route's resolution, which is the existing behaviour
+    let rec isOneLiteral (b: IRExpr) =
+        match b with
+        | IRLit (IRLitInt 1L) | IRLit (IRLitFloat 1.0) | IRLit (IRLitFloat32 1.0f) -> true
+        | IRUnaryOp (IRCast _, x) -> isOneLiteral x
+        | _ -> false
     let pick (strict: unit -> bool) (seed: IRExpr) =
         match seed with
+        | IRUnseededSeed (b, _, _) when isOneLiteral b -> b
         | IRUnseededSeed (b, ty, r) -> if r || strict () then identityOf b ty else b
         | other -> other
+    // DESIGN-FINDING NOTE 4 (ruled 2026-12-19): a fold with no starting value
+    // over no cells fails (BL8003), stored or deferred, in every lane. The
+    // synthesized seed stands in for the empty case only where the fold is
+    // PROVED to have a cell -- every axis of every leaf a literal extent of at
+    // least one (a closed-form domain: its static count) -- and is otherwise
+    // wrapped in `IRNonEmptySeed`, the guard the lanes read. An unknown type
+    // is not a proof.
+    let provedNonEmpty (comp: IRExpr) =
+        let rec arraysOf (t: IRType) : IRArrayType list option =
+            match stripUnits t with
+            | ArrayElem at -> Some [ at ]
+            | IRTTuple ts ->
+                let parts = ts |> List.map arraysOf
+                if parts |> List.forall Option.isSome then Some (parts |> List.collect Option.get) else None
+            | _ -> None
+        let axisHasCell (ix: IRIndexType) =
+            match ix.IxKind, ix.Extent with
+            | IxKPlain, IRLit (IRLitInt n) -> n >= 1L && ix.Dependencies.IsEmpty
+            | IxKSparse, IRSparseKeys (SkDomain plan) -> plan.Card >= 1L
+            | _ -> false
+        // the leaves' types, through the lift prelude's lets and a fused tree
+        // WALKER: spine -- follows a fold's computation to its leaves' carried types; default = "a leaf, typed by exprTypeIfKnown", safe because an unknown type is no proof (the fold keeps its guard)
+        let rec leafTypes (e: IRExpr) : IRType list option =
+            match e with
+            | IRLet (_, _, body) -> leafTypes body
+            | IRFusion (l, r) ->
+                (match leafTypes l, leafTypes r with
+                 | Some a, Some b -> Some (a @ b)
+                 | _ -> None)
+            | _ -> exprTypeIfKnown e |> Option.map List.singleton
+        match leafTypes comp |> Option.bind (fun ts -> arraysOf (IRTTuple ts)) with
+        | Some ats when not ats.IsEmpty ->
+            ats |> List.forall (fun at -> not at.IndexTypes.IsEmpty && at.IndexTypes |> List.forall axisHasCell)
+        | _ -> false
     let resolve (foldDead: bool) (e: IRExpr) =
         match e with
         | IRReduceCompute (comp, k, init) when hasMark init ->
             let strict = lazy (repro || kernelRepro k || mayWrite (if foldDead then IRMono.foldConstMatchesExpr comp else comp))
             let strictFor () = strict.Value
+            let guarded = lazy (not (provedNonEmpty comp))
+            let pickLeg (seed: IRExpr) =
+                match seed with
+                | IRUnseededSeed _ when guarded.Value -> IRNonEmptySeed (pick strictFor seed)
+                | _ -> pick strictFor seed
             (match init with
-             | IRTuple ss -> IRReduceCompute (comp, k, IRTuple (ss |> List.map (pick strictFor)))
-             | _ -> IRReduceCompute (comp, k, pick strictFor init))
+             | IRTuple ss -> IRReduceCompute (comp, k, IRTuple (ss |> List.map pickLeg))
+             | _ -> IRReduceCompute (comp, k, pickLeg init))
         | _ -> e
     let leftover (e: IRExpr) =
         match e with
+        | IRUnseededSeed (b, _, _) when isOneLiteral b -> b
         | IRUnseededSeed (b, ty, r) -> if repro || r then identityOf b ty else b
         | _ -> e
     let rewriteWith (foldDead: bool) (x: IRExpr) = x |> mapIRExpr (resolve foldDead) |> mapIRExpr leftover
@@ -5737,7 +5802,7 @@ let private swFnValueCandidates (w: StorageWalk) (owner: IRCallable option) (f: 
     | None -> fallback ()
 // `let a = Z` that every lane deep-copies: an ASSIGNABLE let (a block /
 // body MutableArrayLets member, or a non-static module binding) of a
-// plain dense array (the copy is dense-only in every lane).
+// plain dense, ragged or dependent-index array.
 // CAPTURE MODE (deep review D9, the rule on who may write a captured
 // plain `let`; set only by `storageOfCapture` below): a rename of a
 // COMPACT array (SymIdx / AntisymIdx / Hermitian over plain slots) is a
@@ -5758,6 +5823,9 @@ let private swIsProvedCopy (w: StorageWalk) (id: IRId) (v: IRExpr) =
                 at.IndexTypes |> List.forall (fun ix ->
                     ix.IxKind = IxKPlain
                     && (ix.Symmetry = SymNone || (w.CaptureMode.Value && ix.Dependencies.IsEmpty)))
+                // a ragged or dependent-index array's rows are copied too
+                // (design-finding note 2), its length tables shared
+                || isPlainOrRaggedCopyIndexList at.IndexTypes
                 // a filtered array's cells are copied too, its key table shared (G507)
                 || (match at.IndexTypes with
                     | head :: tail -> head.IxKind = IxKCompound && tail |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
@@ -6020,7 +6088,7 @@ let rec private swStorageAt (w: StorageWalk) (seen: System.Collections.Generic.H
         | IRGroupSizes _ | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _ | IRZip _ | IRAlign _
         | IRGram _ | IRGramApply _ | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _
         | IRArrayNegate _ | IRArrayConjugate _ | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _
-        | IRNth | IRZero _ | IRUnseededSeed _ | IRUninit _ | IRBeginPoolScope _ | IRReleasePools _ | IRRank _ | IRExtent _
+        | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRBeginPoolScope _ | IRReleasePools _ | IRRank _ | IRExtent _
         | IRRaggedLookup _ | IRCompoundMask _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent
         | IRAssign _ | IRForRange _ | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ ->
             Some Set.empty
@@ -6696,7 +6764,7 @@ let rec private borrowValueSuccs (w: StorageWalk) (refs: IRExpr -> IRId list) (s
     | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _ | IRGroupBy _
     | IRGroupKeys _ | IRGroupBucket _ | IRGroupSizes _ | IRUngroup _ | IRUngroupGrid _ | IRUngroupRows _
     | IRDisplayEmit _ | IRDisplayJson _ | IRDisplayNum _ | IRDisplayStr _ | IRSegments _ | IRSegmentsGrid _
-    | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRUninit _
+    | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _
     | IRBeginPoolScope _ | IRReleasePools _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRRaggedLookup _
     | IRCompoundMask _ | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ | IRAssign _ | IRForRange _ | IRRange _ -> []
 
@@ -6979,7 +7047,7 @@ let rec private borrowWalk (ctx: BorrowCtx) (owner: IRCallable option) (span: Bl
     | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _ | IRReverse _ | IRShift _
     | IRDiag _ | IRGroupBy _ | IRGroupKeys _ | IRGroupBucket _ | IRGroupSizes _ | IRUngroup _ | IRUngroupGrid _
     | IRUngroupRows _ | IRDisplayEmit _ | IRDisplayJson _ | IRDisplayNum _ | IRDisplayStr _ | IRSegments _
-    | IRSegmentsGrid _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _
+    | IRSegmentsGrid _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _
     | IRUninit _ | IRBeginPoolScope _ | IRReleasePools _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent
     | IRRaggedLookup _ | IRCompoundMask _ | IRCompoundProject _ | IRConstraintCheck _ | IRBreakIf _
     | IRReplayRow _ ->

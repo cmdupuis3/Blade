@@ -1,13 +1,14 @@
-// TEST: T^0 scalar function lifts over an array argument
+// TEST: a bare-T function takes an array argument whole
 // ============================================================================
-// The BASELINE of the arity-lift family: one rank-0 abstract parameter, one
-// array argument. `T^0` is a SCALAR type variable, so a rank-1 argument is a
-// call site one rank above the declaration -- and arity polymorphism's promise
-// is that such a call deduces its output rank from the argument rather than
-// refusing. This is the shape that already worked; it is pinned here so the
-// mixed-rank cases below (036-038) cannot be "fixed" by regressing it.
+// The BASELINE of the arity-lift family: one bare abstract parameter, one
+// array argument. A bare `T` takes any rank whole (D1), so the elementwise
+// body answers an array of the argument's rank: the output rank is deduced
+// from the argument rather than refused. (`T^0` declares a scalar since the
+// owner's ruling of 2026-12-19, design-finding note 5: it would refuse the
+// array.) Pinned so the mixed-rank cases below (036-038) cannot be "fixed" by
+// regressing it.
 // ============================================================================
-function sq0(x: T^0) -> T^0 = x * x
+function sq0(x: T) -> T = x * x
 
 let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
 let r = sq0(A)

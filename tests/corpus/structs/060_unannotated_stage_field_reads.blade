@@ -6,7 +6,9 @@
 // field orders by the INTEGER (9007199254740993 and 9007199254740992 tie as
 // doubles, so a key that fell to a Float64 default kept them in input order),
 // and a block-bound lambda called directly returns the Int64 field (master:
-// 9.00719925474099e+15, the field converted to a Float64 default).
+// 9.00719925474099e+15, the field converted to a Float64 default) -- written
+// with the struct it reads since G542 (the owner's ruling of 2026-12-20: a
+// block-bound lambda behaves as one at top level, BL3024 unannotated).
 struct Point { x: Float64, y: Float64 }
 struct Rec { n: Int64, ok: Bool, f: Float32 }
 let ps = [Point { x = 1.0, y = 2.0 }, Point { x = 3.0, y = 4.0 }]
@@ -22,7 +24,7 @@ let keep = mask(rs, lambda(r) -> r.ok)
 let kept = compound(rs, keep)
 let nkept = extents(kept)
 let direct = (lambda(q) -> q.x)(ps(1))
-let n0 = { let getn = lambda(r) -> r.n; getn(rs(0)) }
+let n0 = { let getn = lambda(r: Rec) -> r.n; getn(rs(0)) }
 // EXPECT: wrapped = [2.0, 4.0]
 // EXPECT: staged = [3.0, 7.0]
 // EXPECT: piped = [20.0, 40.0]

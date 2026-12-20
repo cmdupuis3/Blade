@@ -1,11 +1,12 @@
 // TEST: private-memo 161 (LLVM emission): a nested traversal of static zero extent never fills
+// Migrated by design-finding note 4 (ruled 2026-12-19): the zero cells are a run-time fact (a written `0..0` / `Idx<0>` is BL3039); the LLVM lane bakes extents, so it now declines this program.
 // Decision-6 round, lead ruling L30 item 5 (lane v, the LLVM lane's hoisted fill): the inner fold over
 // zero cells reads the failing gi in every cell of it; its head's trip guard keeps the fill from running for
 // every outer cell, so gi never fails and the program completes. Lanes: C++, LLVM, interpreter agree.
 type I = Idx<5>
-type Z = Idx<0>
 let ri: Array<Int64 like I> = [1, 2, 0, 4, 5]
+let n0 = Int64(floor(0.5))
 let gi = method_for(ri) <@> lambda(v) -> 60 / v
-function f(k: Int64) -> Int64 = reduce(method_for(range<I>) <@> lambda(i) -> reduce(method_for(range<Z>) <@> lambda(j) -> gi(i), (+), 0) + Int64(i), (+)) + k
+function f(k: Int64) -> Int64 = reduce(method_for(range<I>) <@> lambda(i) -> reduce(method_for(0..n0) <@> lambda(j) -> gi(i), (+), 0) + Int64(i), (+)) + k
 let a = f(1)
 // EXPECT: a = 11

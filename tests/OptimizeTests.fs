@@ -2309,6 +2309,13 @@ let private selectedTerminalDeclaredIndexPayload () =
                   "local type demand retains both stores", retained local Set.empty "index type"
                   "foreign type demand retains both stores", foreignRefs.Contains keep.Id && retained m foreignRefs "another module" ])
 
+/// An interpreter arm's Result for a failure message: the error text, or the
+/// route flag with the run's exit code and output (never the type's name).
+let private showInterpArm (r: Result<'a * Blade.Interp.Run.InterpResult, string>) : string =
+    match r with
+    | Ok (route, res) -> $"Ok(route {route}, exit {res.ExitCode}, stdout [{res.Stdout.Trim()}], stderr [{res.Stderr.Trim()}])"
+    | Error e -> $"Error({e})"
+
 /// An optimizer bug can agree in the interpreter and C++ lanes because both
 /// consume rewritten IR. Compare interpreter ON/OFF AND independent small
 /// pins, and assert admission happened; inert tests cannot pass this gate.
@@ -2317,7 +2324,7 @@ let private selectedTerminalInterpreterCases () =
         [ "ordered_noncommutative", selectedTerminalSrc, "22.0"
           "empty_seed", selectedTerminalSrc.Replace("v > 0.0", "v > 100.0").Replace(", 1.0)\n", ", -7.25)\n"), "-7.25"
           "all_selected", selectedTerminalSrc.Replace("v > 0.0", "v > -100.0"), "48.0"
-          "empty_input", "let x: Array<Float64 like Idx<0>> = []\nlet keep = mask(x, lambda(v) -> v > 0.0)\nlet y = compound(x, keep)\nlet result = reduce(y, (+), 3.25)\n", "3.25"
+          "empty_input", "let n0 = Int64(floor(0.5))\nlet x = Float64(0..n0) |> compute\nlet keep = mask(x, lambda(v) -> v > 0.0)\nlet y = compound(x, keep)\nlet result = reduce(y, (+), 3.25)\n", "3.25"
           "cancellation", "let x = Float64([1e16, 1.0, -1e16, 3.0])\nlet keep = mask(x, lambda(v) -> v == v)\nlet y = compound(x, keep)\nlet result = reduce(y, (+), 0.0)\n", "3.0"
           "negative_zero_seed", "let x = Float64([0.0, -0.0])\nlet keep = mask(x, lambda(v) -> v > 1.0)\nlet y = compound(x, keep)\nlet result = reduce(y, (+), -0.0)\n", "-0.0" ]
     [ for suffix, src, expected in cases do
@@ -2338,7 +2345,7 @@ let private selectedTerminalInterpreterCases () =
                                                      && on.Stdout = off.Stdout && on.Stderr = off.Stderr
                                                      && on.Stdout.Contains ($"result = {expected}") ->
                 resultLine Pass name "admitted route agrees with unoptimized IR and independent scalar pin"; true
-            | a, b -> resultLine Fail name ($"ON={a}; OFF={b}"); false) ]
+            | a, b -> resultLine Fail name ($"ON={showInterpArm a}; OFF={showInterpArm b}"); false) ]
 
 // PM10: the named input stays stored/printed. Only its anonymous mapped
 // rank-2 intermediate is private; result rows keep their original R index.
@@ -2613,6 +2620,10 @@ let private partialRowsLlvmMalformedPeel () =
                     resultLine Pass name why; yield true
                 | other -> resultLine Fail name ($"changed={changed}, emission={other}"); yield false ]))
 
+// (The zero-row and zero-column cases are gone: the plan admits only a stored
+// source of static extent, and a static extent of zero is a dimension with no
+// content, BL3039, design-finding note 4 -- the admitted empty path is no
+// longer reachable from source, gap G535.)
 let private partialRowsInterpreterCases () =
     let cases =
         [ "sum", partialRowsSrc, "[24.0, 87.0]", true
@@ -2620,8 +2631,6 @@ let private partialRowsInterpreterCases () =
           "total_block_and_callee",
               "function square_plus(v: Float64) -> Float64 = {\n    let w = v * v\n    w + 1.0\n}\n"
               + partialRowsSrc.Replace("v * v + 1.0, (+)", "square_plus(v), (+)"), "[24.0, 87.0]", true
-          "zero_columns", partialRowsSrc.Replace("Idx<3>", "Idx<0>").Replace("[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]", "[[], []]").Replace("7.0)", "-7.25)"), "[-7.25, -7.25]", true
-          "zero_rows", partialRowsSrc.Replace("Idx<2>", "Idx<0>").Replace("[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]", "[]"), "[]", true
           "cancellation", partialRowsSrc.Replace("[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]", "[[1e16, 1.0, -1e16], [1e16, -1e16, 1.0]]").Replace("v * v + 1.0", "v * 1.0").Replace("7.0)", "0.0)"), "[0.0, 1.0]", true
           "negative_zero_seed", partialRowsSrc.Replace("(+), 7.0", "lambda(a, b) -> a, -0.0"), "[-0.0, -0.0]", true
           "paired_failure", partialRowsFailureSrc, "late_producer_failure", false
@@ -2648,7 +2657,7 @@ let private partialRowsInterpreterCases () =
                          && not (output.Contains "early_fold_failure")
                 if good then resultLine Pass name "actual route/refusal agrees with original IR and independent result/failure pin"; true
                 else resultLine Fail name output; false
-            | a, b -> resultLine Fail name ($"ON={a}; OFF={b}"); false) ]
+            | a, b -> resultLine Fail name ($"ON={showInterpArm a}; OFF={showInterpArm b}"); false) ]
 
 let private partialRowsRefusals () =
     let named = partialRowsNamedSrc
@@ -2989,12 +2998,12 @@ let private transposeRowsSeedFailureSrc =
     "function transpose_seed_failure() -> Float64 = {\n    let z: Int64 = 0\n    Float64(1 / z)\n}\n"
     + transposeRowsSrc.Replace("7.0)", "transpose_seed_failure())")
 
+// (The R0 / C0 / negative-zero empty-axis cases are gone for the reason the
+// partial-row ones are: the plan needs a static-extent source, and a static
+// zero extent is BL3039 -- gap G535.)
 let private transposeRowsInterpreterCases () =
     let cases =
         [ ("ordered", transposeRowsSrc, "[714.0, 725.0, 736.0]", true);
-          ("R0", transposeRowsSrc.Replace("Idx<2>", "Idx<0>").Replace("[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]", "[]").Replace("7.0)", "-7.25)"), "[-7.25, -7.25, -7.25]", true);
-          ("C0", transposeRowsSrc.Replace("Idx<3>", "Idx<0>").Replace("[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]", "[[], []]"), "[]", true);
-          ("negative_zero", transposeRowsSrc.Replace("Idx<2>", "Idx<0>").Replace("[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]", "[]").Replace("7.0)", "-0.0)"), "[-0.0, -0.0, -0.0]", true);
           ("cancellation", transposeRowsSrc.Replace("Idx<2>", "Idx<9>").Replace("Idx<3>", "Idx<2>").Replace("Idx<9>", "Idx<3>")
               .Replace("[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]", "[[1e16, 1e16], [1.0, -1e16], [-1e16, 1.0]]").Replace("a * 10.0 + b", "a + b").Replace("7.0)", "0.0)"), "[0.0, 1.0]", true);
           ("stored_alias", transposeRowsSrc.Replace("let M:", "let storage:").Replace("let rows:", "let M = storage\nlet rows:"), "[714.0, 725.0, 736.0]", true);
@@ -3019,7 +3028,7 @@ let private transposeRowsInterpreterCases () =
                 checkAll name on.Stdout "independent value/failure pin plus actual route/refusal and optimizer OFF comparison"
                     [ ("pin and admission", pin && routed = admitted);
                       ("same output/error/status", on.ExitCode = off.ExitCode && on.Stdout = off.Stdout && on.Stderr = off.Stderr) ]
-            | a, b -> resultLine Fail name ($"ON={a}; OFF={b}"); false) ]
+            | a, b -> resultLine Fail name ($"ON={showInterpArm a}; OFF={showInterpArm b}"); false) ]
 
 let private transposeRowsRefusals () =
     let scalar = transposeRowsSrc.Replace("let rows: Array<Float64 like C>", "let total: Float64").Replace("7.0)", "7.0, axes = 2)")
@@ -8640,8 +8649,10 @@ let private siblingWriteBeforeCalleeSrc =
     + "let mut xm: Array<Float64 like R> = [1.0, 2.0, 3.0]\n"
     + "let answer = bump(xm) + stats(xm)\n"
 
-/// A shared-fold tree read by a structural projection (`t[1]` of the nested
-/// pairs ((s1, s2), s3) is s3, not leg 1): declined.
+/// A shared-fold tree read by position: the join is the FLAT tuple of its legs
+/// (owner ruling 2026-12-20), so `t[1]` is leg 1 and the tree may take the
+/// sibling fold. Before the ruling the type was the nested pairs
+/// ((s1, s2), s3), `t[1]` was s3, and the join declined.
 let private siblingStructuralProjSrc =
     "type R = Idx<3>\n"
     + "function shared(x: Array<Float64 like R>) -> Float64 = {\n"
@@ -8836,8 +8847,9 @@ let private siblingCases () =
           (declinedMentioning "different or non-builtin operators") "declined: licensed legs fold with (+) and (*)"
       siblingPlanCase "decision_sibling_folds_declined_write_before_callee" siblingSerialPins siblingWriteBeforeCalleeSrc
           (declinedMentioning "stats(xm) not inlined: its statement may write") "declined: a writing call earlier in the statement keeps stats a call"
-      siblingPlanCase "decision_sibling_folds_declined_structural_projection" siblingSerialPins siblingStructuralProjSrc
-          (declinedMentioning "structural (nested-pair) projection") "declined: a shared tree read by t[1]"
+      siblingPlanCase "decision_sibling_folds_positional_projection_joins" siblingSerialPins siblingStructuralProjSrc
+          (fun d -> applied d && evidenceMentioning "4 folds over {x} share one traversal (R: 3 cells)" d)
+          "applied: a shared tree read by t[1] is a leaf read, so the sibling fold joins"
       // G45: the writer runs at its own let, BETWEEN `a` and the other two
       // folds -- so `a` (before the write) must stay out of any join, while
       // the alias fold and `b` (both after it) may share one traversal.
@@ -8963,12 +8975,14 @@ let private selectedTupleFailures =
     + "    let z = Int64(floor(b - b))\n    a + Float64(1 / z)\n}\n"
     + selectedTupleSrc.Replace("lambda(v) -> v > 0.0", "late_selected_predicate").Replace("reduce(y, (+), 7.0)", "reduce(y, early_selected_fold, 7.0)")
 
+// (The empty-INPUT case is gone: the joined route needs one plain dense
+// literal-extent axis, and a literal extent of zero is BL3039 -- gap G535.
+// The empty SELECTION case, a mask that keeps nothing, stays.)
 let private selectedTupleInterpreterCases () =
     let cases =
         [ ("ordered", selectedTupleSrc, "(13.0, -1868.0)", true);
           ("empty", selectedTupleSrc.Replace("v > 0.0", "v > 100.0"), "(7.0, -2.0)", true);
           ("stored_alias", selectedTupleSrc.Replace("let x =", "let storage =").Replace("let keep =", "let x = storage\nlet keep ="), "(13.0, -1868.0)", true);
-          ("empty_input", selectedTupleSrc.Replace("let x = Float64([-2.0, 0.0, 1.0, 3.0, -1.0, 2.0])", "let x: Array<Float64 like Idx<0>> = []"), "(7.0, -2.0)", true);
           ("cancellation", selectedTupleSrc.Replace("[-2.0, 0.0, 1.0, 3.0, -1.0, 2.0]", "[1e16, -1e16, 1.0]").Replace("v > 0.0", "v != 0.0").Replace("(+), 7.0", "(+), 1.0").Replace("a * 10.0 + b", "a - b"), "(1.0, -3.0)", true);
           ("zero_seed_bits", selectedTupleSrc.Replace("v > 0.0", "v > 100.0").Replace("(+), 7.0", "(+), 0.0").Replace(", -2.0)", ", -0.0)"), "(0.0, -0.0)", true);
           ("paired_failure", selectedTupleFailures, "late_selected_predicate", false) ]
@@ -8993,7 +9007,7 @@ let private selectedTupleInterpreterCases () =
                     [ ("independent value/failure and route", outcome);
                       ("ON/sibling-OFF/reference stdout", on.Stdout = separate.Stdout && on.Stdout = off.Stdout);
                       ("ON/sibling-OFF/reference stderr", on.Stderr = separate.Stderr && on.Stderr = off.Stderr) ]
-            | a, b, c -> resultLine Fail name ($"ON={a}; sibling-off={b}; OFF={c}"); false) ]
+            | a, b, c -> resultLine Fail name ($"ON={showInterpArm a}; sibling-off={showInterpArm b}; OFF={showInterpArm c}"); false) ]
 
 let private selectedTupleRefusals () =
     let cases =
@@ -10660,7 +10674,7 @@ let private ceEmptySrc =
     + "    let x = method_for(a) <@> lambda(v) -> v * 2.0 + 1.0 |> compute\n"
     + "    reduce(x, (+))\n"
     + "}\n"
-    + "let none: Array<Float64 like Idx<0>> = []\n"
+    + "let n0 = Int64(floor(0.5))\nlet none = Float64(0..n0) |> compute\n"
     + "let t = total(none)\n"
 
 // Codex review witnesses (a reader in the seed, a reader in a type's extent,
@@ -12249,7 +12263,7 @@ let private clWriteSrc =
 
 let private clEmptySrc =
     clPrep
-    + "let none: Array<Float64 like Idx<0>> = []\n"
+    + "let n0 = Int64(floor(0.5))\nlet none = Float64(0..n0) |> compute\n"
     + "let t = reduce(prep(none), (+))\n"
 
 let private clValueRefSrc =

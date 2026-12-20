@@ -7,7 +7,9 @@
 // forced at the traversal's prelude; before that it was refused, BL7004, behind the earlier leaf p.)
 let other: Array<Int64 like Idx<1>> = [0]
 let dd = method_for(other) <@> lambda(v) -> 6 / v
-let e0: Array<Int64 like Idx<0>> = []
+// Migrated by design-finding note 4 (ruled 2026-12-19): the zero cells are data (a written Idx<0> / [] is BL3039).
+let n0 = Int64(floor(0.5))
+let e0 = 0..n0 |> compute
 let p = method_for(e0) <@> lambda(v) -> 8 / v
 let q = method_for(e0) <@> lambda(v) -> v + dd(0)
 let (s, t) = p <&> q |> compute

@@ -1,0 +1,13 @@
+// TEST: an alias call at Float32 before a direct call at Float64
+// ============================================================================
+// Design-finding note 3 (formalism 4.3): each use of a named lambda is its own
+// instance, in either order. This was BL3020 under G275.
+// ============================================================================
+let f64: Float64 = 2.0
+let f32: Float32 = 1.0
+let h = lambda(v) -> v
+let saved = h
+let y = saved(f32)
+let x = h(f64)
+// EXPECT: y = 1.0
+// EXPECT: x = 2.0

@@ -615,6 +615,11 @@ type TypeError =
     /// is one) met an array. Accepting it truncated the elementwise result to
     /// one value (formalism 6.1: comparison is elementwise at every rank).
     | ScalarPinnedArray of got: string
+    /// BL3001. A declaration's type variable WRITTEN `T^0` (a declared scalar,
+    /// design-finding note 5, the owner's ruling of 2026-12-19) is returned an
+    /// array: the refusal a concrete `-> Float64^0` draws. Carries the
+    /// variable's name and the rendered actual.
+    | DeclaredScalarArray of name: string * got: string
     /// BL4003. A RANGE used as a subscript (`A(1..3)`): a slice, which is
     /// planned but not built. Carries the slot's rendered index type.
     | SubscriptIsRange of slot: string
@@ -741,6 +746,17 @@ type TypeError =
     | NotYetSupportedErr of string
     /// BL3034: a `where` clause on a declaration it cannot apply to.
     | WhereClauseErr of string
+    /// BL3035: an array read with `[]` (an array is subscripted with `()`).
+    | ArrayBracketErr of string
+    /// BL3036: a tuple or a pack read with `()` (its components are read with `[]`).
+    | TupleParenErr of string
+    /// BL3039: a dimension with no content written in the source (`0..0`, a
+    /// reversed static range, `Idx<0>`, an empty literal `[]`;
+    /// design-finding note 4).
+    | EmptyDimensionErr of string
+    /// BL3040: the constraints of a static struct admit no cell of its box
+    /// (G537, the owner's ruling of 2026-12-20).
+    | EmptyStructDomainErr of string
     | Other of string
 
 /// A compile error with source location and context stack

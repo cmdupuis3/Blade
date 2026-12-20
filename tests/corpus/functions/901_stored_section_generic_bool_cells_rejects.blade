@@ -1,6 +1,8 @@
 // TEST: A Stored Section Applied To Generic Bool Cells Is Refused (rejects)
-// ERROR: BL3001 @ 16:15
-// ERROR-CONTAINS: applies `+` to a value of its generic parameter type, and this call makes that type Bool
+// ERROR: BL3001 @ 15:13
+// ERROR-CONTAINS: arithmetic is defined on numbers only: `+` meets a Bool value (a generic function instantiated at a non-numeric type)
+// Design-finding note 3 (2026-12-19): the named lambda is generic, so the Bool
+// (or struct) instance is refused by the instance's own numbers-only judgment.
 // ============================================================================
 // R11: `let f = (+)` is lifted over Float64 parameters whatever it is
 // applied to; applied to the cells of outer's generic array, instantiated at

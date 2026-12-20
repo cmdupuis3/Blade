@@ -1,6 +1,8 @@
 // TEST: A Map Kernel Forwarding Generic Bool Cells To A Float-Decided Lambda Is Refused (rejects)
-// ERROR: BL3001 @ 11:26
-// ERROR-CONTAINS: is not a number, and Blade converts nothing implicitly
+// ERROR: BL3001 @ 10:26
+// ERROR-CONTAINS: arithmetic is defined on numbers only: `*` meets a Bool value (a generic function instantiated at a non-numeric type)
+// Design-finding note 3 (2026-12-19): the named lambda is generic, so the Bool
+// (or struct) instance is refused by the instance's own numbers-only judgment.
 // ============================================================================
 // R11: `h` forwards each Bool cell to `g`, an alias of `f`, whose parameter
 // `f(1.0)` decided: base printed `r = 2.0` (true doubled), both lanes.

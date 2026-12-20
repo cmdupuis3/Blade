@@ -1,14 +1,18 @@
-// TEST: Fold-Map Elision Leaves The Fold's Empty-Input Behaviour
+// TEST: Fold-Map Elision Leaves The Fold's Empty-Input Behaviour (aborts)
 // ============================================================================
 // The fold node is kept as written (kernel, seed, extent): over an EMPTY
 // axis the centered fold behaves exactly as with the centered array stored.
 // The mean is seeded so the program reaches the variance fold.
-type E = Idx<0>
-function spread(a: Array<Float64 like E>) -> Float64 = {
+// Migrated by design-finding note 4 (ruled 2026-12-19): the variance fold has
+// no starting value, so over no cells it fails BL8003 -- as the stored
+// spelling always did; before, the elided (deferred) spelling returned 0.0.
+// The axis is empty at run time (a written `Idx<0>` is refused, BL3039).
+function spread(a: T^1) -> Float64 = {
     let m = reduce(a, (+), 0.0)
     let c = a - m
     reduce(c * c, (+))
 }
-let none: Array<Float64 like E> = []
+let n = Int64(floor(0.5))
+let none = Float64(0..n) |> compute
 let s = spread(none)
-// EXPECT: s = 0.0
+// ABORT: BL8003

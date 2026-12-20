@@ -1,0 +1,9 @@
+// TEST: a named integer literal meeting an Int64 extent names its binding (rejects)
+// ERROR: BL3020 @ 8:22
+// ERROR-CONTAINS: `k` is an Int32 because `let k = 2` gives an integer literal the default width, Int32, when nothing in the binding fixes another. Write `let k: Int64 = 2`
+// Design-finding note 6 (the owner's ruling of 2026-12-19): the integer
+// default stays Int32, beside Float32 and Complex64; the refusal says which
+// `let` fixed the width and what to write.
+let a = [1.0, 2.0, 3.0]
+let k = 2
+let m = extents(a) * k

@@ -1,0 +1,7 @@
+// TEST: a bare T beside a written T^0 is the same variable, a scalar (rejects)
+// ERROR: BL3001 @ 6:12
+// ERROR-CONTAINS: rank mismatch
+// Design-finding note 5: `T^0` in the return declares the variable `T` rank 0,
+// and the parameter `a: T` is that variable, so an array argument is refused.
+function rr(a: T) -> T^0 = a
+let y = rr([2.5, 1.0])

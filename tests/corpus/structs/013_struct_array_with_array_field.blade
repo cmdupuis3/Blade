@@ -14,7 +14,7 @@ let arr: Array<Trace like Idx<2>> = [
     Trace { id = 1, samples = [1.0, 2.0] },
     Trace { id = 2, samples = [3.0, 4.0] }
 ]
-let v0 = arr[0].samples[1]
-let v1 = arr[1].id
+let v0 = arr(0).samples(1)
+let v1 = arr(1).id
 // EXPECT: v0 = 2.0
 // EXPECT: v1 = 2

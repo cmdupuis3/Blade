@@ -1,0 +1,14 @@
+// TEST: A Block Lambda Called At Int32 Then At A Generic Float
+// Design-finding note 3 (the owner's ruling of 2026-12-19: lambdas behave as
+// functions do, aside from the anonymity; formalism 4.3): the named lambda is
+// the declaration it abbreviates, so this use takes its own instance and the
+// program is accepted, as the `function` spelling is. (Before, a refusal:
+// R11, `f(1)` having decided an Int32 parameter.) `f(1)` is the Int32 instance
+// and `f(b)` at `outer(2.5)` the Float32 one: 2.5 + 2.5 loses nothing.
+function outer(b) = {
+    let f = lambda(x) -> x + x
+    let a = f(1)
+    f(b)
+}
+let r = outer(2.5)
+// EXPECT: r = 5.0

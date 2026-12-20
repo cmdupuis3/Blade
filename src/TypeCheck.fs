@@ -264,40 +264,35 @@ and assignedUserVariables (modul: TypedModule) : System.Collections.Generic.Hash
         | _ -> ()
     acc
 
-/// LET-POLYMORPHISM FOR A LAMBDA'S ARROW PARAMETER (formalism 4.3).
+/// A TOP-LEVEL LAMBDA BOUND TO A NAME IS A DECLARATION (design-finding note 3,
+/// the owner's ruling of 2026-12-19: "Lambdas should behave like functions do,
+/// aside from the anonymity"; formalism 4.3).
 ///
-/// `let u = lambda(c) -> c(0) + 1.0` applies its unannotated parameter, so `c`
-/// is an ARROW whose kind -- array or function -- only a use can decide. A
-/// lambda is ONE emitted body (a lifted callable behind a `std::function` in
-/// main), so its first use used to decide for every later one, and
-/// `u([5.0, 6.0]); u(lambda(i) -> Float64(i))` was refused at the second.
-/// A `function` declaration's arrow parameter is GENERIC instead: each call
-/// decides (TypeCheckSupport.arrowObligationClash) and IR monomorphization
-/// emits one body per kind. Such a binding IS that declaration whenever
-/// nothing observes the difference, so it is checked as one -- the value
-/// restriction, stated for this language:
-///   * a plain, unannotated, top-level `let NAME = lambda(...) -> body`: not
-///     `let mut`, no `where` clause (kernel metadata -- comm/omp -- that rides
-///     the lambda VALUE into a loop), no parameter defaults, not
-///     self-referencing; some parameter is unannotated (a declaration's
-///     unannotated parameter is GENERIC whatever its use -- an arrow, or a
-///     value each call types, so `let inc = lambda(x) -> x + 1` is
-///     `inc(6) = 7`, an Int64, exactly as `function inc(x) = x + 1` is;
-///     the lambda's call judgment binds nothing, so its parameter would
-///     fall to zonk's Float64 default);
-///   * every later use of NAME is an ordinary APPLICATION `NAME(args)`. A
-///     use as a VALUE -- a kernel (`method_for(A) <@> u`, `object_for(u)`,
-///     `reduce(A, u)`), an argument, an alias, a reassignment -- needs ONE
-///     value, and keeps the lambda (and its first-use rule);
-///   * no variable the lambda captures is ever assigned: a lambda captures at
-///     its creation, a declaration reads the module binding when called.
-/// Anything else stays a lambda, exactly as before.
+/// `let NAME = lambda(params) -> body` is checked as `function NAME(params) =
+/// body` -- the same parameters, annotations, defaults and `where` clause --
+/// so it is typed, generalized and instantiated as that declaration is: each
+/// call, alias, kernel slot or argument takes its own instance, and IR
+/// monomorphization emits one body per type. What keeps a binding one value is
+/// the value restriction, as for any value of function type:
+///   * `let mut`, or a type ascription on the binding, or NAME assigned
+///     anywhere (a reassigned binding holds several values of one type);
+///   * every parameter annotated (one type in either reading);
+///   * a self-reference (a `let` does not see its own name, so it is another
+///     program than the recursive `function`);
+///   * for now, a use a generic declaration is not instantiated at (the name
+///     passed as an argument, held in a tuple, named in an unspliced non-map
+///     kernel slot: TypeCheckSupport.namedLambdaHeldAsValue), and a body that
+///     applies an unannotated parameter (an arrow) used anywhere but in a
+///     direct call -- the `function` spelling of either is an internal failure
+///     on master (note 3's gap rows).
+/// A captured binding needs no condition: a lambda shares a reassigned capture
+/// with its scope (formalism 5.2), exactly as a declaration reads it.
 /// The let-bound lambdas `instantiateLetLambdaKernels` spliced at a kernel use
-/// (gap G205), by their binding PATTERN object: such a lambda was used as a
-/// VALUE in the source, so it keeps the lambda semantics (its unit judgment
-/// defers to the use, `generalizeArrowLetLambdas` does not turn it into a
-/// generic declaration) even when the splice removed its last value use
-/// (Codex diff review round 3: `log(x / scale)` over metres, BL3006).
+/// (gap G205), by their binding PATTERN object: each spliced use is already its
+/// own instance, typed at the use (where a unit-generic body such as `log(x /
+/// scale)` over metres cancels -- numeric-defaults/104), so such a binding
+/// becomes the declaration only for the uses left; with none left it stays
+/// the lambda it was and its body is never checked alone.
 let private splicedLambdaBindings = System.Runtime.CompilerServices.ConditionalWeakTable<Pattern, objnull>()
 
 let private generalizeArrowLetLambdas (decls: Located<Decl> list) : Located<Decl> list =
@@ -339,6 +334,9 @@ let private generalizeArrowLetLambdas (decls: Located<Decl> list) : Located<Decl
                      | _ -> ())
                     None) e |> ignore
         acc
+    // Does NAME occur free at all (a call, a kernel, an alias, an argument)?
+    let usedAt (name: string) (bound: Set<string>) (e: Expr) =
+        Set.contains name (collectFreeVars bound e)
     // Does NAME occur free in `e` other than as the head of an application?
     let usedAsValue (name: string) (bound: Set<string>) (e: Expr) =
         let rec dropCalls (x: Expr) : Expr option =
@@ -352,21 +350,51 @@ let private generalizeArrowLetLambdas (decls: Located<Decl> list) : Located<Decl
     let arr = List.toArray decls
     arr |> Array.mapi (fun i ld ->
         match ld.Value with
-        | DeclLet b when b.Mutability = BindLet && b.Type.IsNone
-                         && (let mutable o = null in not (splicedLambdaBindings.TryGetValue(b.Pattern, &o))) ->
+        | DeclLet b when b.Mutability = BindLet && b.Type.IsNone ->
             match b.Pattern.Kind, b.Value.Kind with
-            | PatternKind.PatVar name, ExprKind.ExprLambda (parms, None, body)
+            | PatternKind.PatVar name, ExprKind.ExprLambda (parms, whereClause, body)
                     when not parms.IsEmpty
-                         && parms |> List.forall (_.Default.IsNone)
                          && parms |> List.exists (_.Type.IsNone) ->
                 let captured = collectFreeVars (parms |> List.map (_.Name) |> Set.ofList) body
                 let later = arr |> Array.skip (i + 1)
+                let usedLater =
+                    later |> Array.exists (fun d ->
+                        declScopes d.Value |> List.exists (fun (bound, e) -> usedAt name bound e))
+                // A binding whose kernel uses were spliced (instantiateLetLambdaKernels)
+                // is typed at each of those uses already; it is the declaration
+                // only for the uses left (direct calls), so one with none left
+                // stays the lambda it was (its own body is never checked alone:
+                // numeric-defaults/104).
+                let spliced = (let mutable o = null in splicedLambdaBindings.TryGetValue(b.Pattern, &o))
+                // A lambda whose body uses an unannotated parameter where a
+                // declaration is typed differently (it applies it -- an arrow --,
+                // reads a field or component of it, or hands it to a binary math
+                // intrinsic: TypeCheckSupport.namedLambdaDeclarationGap) and that is
+                // used as a VALUE (an argument, an alias, a kernel left unspliced)
+                // stays the one value it was (the `function` spelling is refused or
+                // fails on master; gap rows in note 3).
+                // (A `where` clause too: kernel metadata riding the lambda VALUE
+                // into a loop; only a spliced kernel use carries it.)
+                let arrowValue =
+                    (namedLambdaDeclarationGap parms body || whereClause.IsSome)
+                    && later |> Array.exists (fun d ->
+                        declScopes d.Value |> List.exists (fun (bound, e) -> usedAsValue name bound e))
+                // ...and so does one a later declaration holds as a VALUE where a
+                // generic declaration is not instantiated (an argument, a tuple, a
+                // block's value, an unspliced kernel slot other than a map's, a
+                // mask's or a sort's: TypeCheckSupport.namedLambdaHeldAsValue).
+                let heldAsValue =
+                    later |> Array.exists (fun d ->
+                        match d.Value with
+                        // a top-level alias `let s = NAME` names the declaration
+                        | DeclLet ab when (match ab.Value.Kind with ExprKind.ExprVar n -> n = name | _ -> false) -> false
+                        | dv -> declScopes dv |> List.exists (fun (bound, e) -> namedLambdaHeldAsValue name bound e))
                 let ok =
                     not (captured.Contains name)
-                    && not (captured |> Set.exists assigned.Contains)
                     && not (assigned.Contains name)
-                    && later |> Array.forall (fun d ->
-                        declScopes d.Value |> List.forall (fun (bound, e) -> not (usedAsValue name bound e)))
+                    && (usedLater || not spliced)
+                    && not arrowValue
+                    && not heldAsValue
                 if not ok then ld
                 else
                     let fd : FunctionDecl =
@@ -375,8 +403,8 @@ let private generalizeArrowLetLambdas (decls: Located<Decl> list) : Located<Decl
                           Params =
                               parms |> List.map (fun p ->
                                   { Name = p.Name; Type = p.Type; Mutability = Immutable
-                                    Default = None; NameSpan = p.NameSpan } : ParamDecl)
-                          WhereClause = None
+                                    Default = p.Default; NameSpan = p.NameSpan } : ParamDecl)
+                          WhereClause = whereClause
                           ReturnType = None
                           Body = body
                           IsStatic = false
@@ -1102,6 +1130,11 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
             try checkDecl envWithCtx d.Value, None
             with TypeErrorRaised (te, code) -> Error te, code
         restoreWarnings ()
+        // A held declaration error (SharedTables.HeldDeclErrors, BL3040) is
+        // this declaration's, reported beside a declaration that registered.
+        for held in currentEnv.Shared.HeldDeclErrors do
+            errors <- locateError d.Span currentEnv held :: errors
+        currentEnv.Shared.HeldDeclErrors.Clear()
         match declResult with
         | Ok (td, env') ->
             decls <- td :: decls
@@ -1500,6 +1533,14 @@ let checkProgram (program: Program) : TypedProgram * IRBuilder * CompileError li
         moduleExports <- Map.add moduleName export moduleExports
     allErrors <- allErrors @ crossModuleDeclErrors env program
     if List.isEmpty allErrors then allErrors <- providerTypeClashErrors env program
+    // The held-back antisymmetric reynolds advice (design-finding note 9): a
+    // map no `<$>` / `@>>` stage consumes draws it now (TypeCheckInferApply,
+    // buildApplySymmetry; SharedTables.ReynoldsAntiAdvice).
+    for KeyValue (kernelSpan, held) in env.Shared.ReynoldsAntiAdvice |> Seq.sortBy (fun kv -> kv.Key) do
+        if not (env.Shared.ReynoldsStagedKernels.Contains kernelSpan) then
+            for (msg, span) in held do
+                emitWarning env "BL4010" span msg
+                PinSuggestions.add msg span
     // env.Shared.Warnings is shared by reference across all envWithExports updates
     // (mutable ResizeArray, not a Map), so all module-scope warnings
     // accumulate here.
@@ -1709,6 +1750,152 @@ let private degenerateFloatLiteralErrors (program: Program) : CompileError list 
             $"the float literal `{text}` {what}, so it fits no float type -- Blade never rounds a literal to an infinity or to zero (formalism 2.4). "
             + "Write a literal that fits (`0.0` if zero is meant), or produce the value by arithmetic"
         ({ Error = ImplicitNumericMix msg; Span = sp; Context = []; Code = None } : CompileError))
+    |> List.ofSeq
+
+/// DESIGN-FINDING NOTE 4 (ruled 2026-12-19): a DIMENSION WITH NO CONTENT
+/// WRITTEN IN THE SOURCE is refused, BL3039 -- "Idx<0> isn't something a user
+/// would write intentionally"; where an empty case is needed it is `zero`, a
+/// fold's seed or a let-rec base arm. One walk over the program AS PARSED,
+/// like the float-literal pass above, so only the user's own text is judged
+/// (an extent the compiler mints, a deduced empty compact pool, a range or a
+/// filter empty at run time are legal). What it refuses:
+///   * an index type whose extent is statically zero: `Idx<0>`, `SymIdx<r, 0>`,
+///     `AntisymIdx<r, 0>`, `HermitianIdx<0>` -- the extent a literal or
+///     arithmetic over literals and `let static` integer names (any position a
+///     type is written: an alias, an annotation, a parameter, a return, a
+///     `range<...>`, a typed expression);
+///   * an empty array literal `[]` written as a value (not as a row of an
+///     enclosing literal: the last row of a strict triangle, `[[1, 2], [3], []]`,
+///     and a ragged literal's empty row are content of a non-empty array).
+/// The static range `lo..hi` with lo >= hi is refused where it is typed
+/// (TypeCheckInfer.inferDotDotRange), the static evaluator being there.
+let private emptyDimensionErrors (program: Program) : CompileError list =
+    let found = ResizeArray<Span * string>()
+    // the `let static` integer names of the module being walked, by name: each
+    // extent is read in its OWN module's statics (a name another module binds
+    // is not this module's), set per module below. A name imported from
+    // another module is not followed: unread, so never refused here.
+    let statics = ref (System.Collections.Generic.Dictionary<string, Expr>())
+    let staticsOf (m: ModuleDecl) =
+        let d = System.Collections.Generic.Dictionary<string, Expr>()
+        for decl in m.Decls do
+            match decl.Value with
+            | DeclStatic { Pattern = { Kind = PatternKind.PatVar n }; Value = v } -> d[n] <- v
+            | _ -> ()
+        d
+    let rec staticInt (depth: int) (e: Expr) : int64 option =
+        if depth > 32 then None
+        else
+            match e.Kind with
+            | ExprKind.ExprLit (LitInt n) -> Some n
+            | ExprKind.ExprVar n ->
+                (match statics.Value.TryGetValue n with
+                 | true, v -> staticInt (depth + 1) v
+                 | _ -> None)
+            | ExprKind.ExprUnaryOp (OpNeg, x) -> staticInt (depth + 1) x |> Option.map (fun v -> -v)
+            | ExprKind.ExprBinOp (_, op, l, r) ->
+                (match staticInt (depth + 1) l, staticInt (depth + 1) r with
+                 | Some a, Some b ->
+                     (match op with
+                      | OpAdd -> Some (a + b)
+                      | OpSub -> Some (a - b)
+                      | OpMul -> Some (a * b)
+                      | OpDiv when b <> 0L -> Some (a / b)
+                      | _ -> None)
+                 | _ -> None)
+            | _ -> None
+    let zeroExtent (what: string) (e: Expr) =
+        match staticInt 0 e with
+        | Some 0L -> found.Add((e.Span, what))
+        | _ -> ()
+    let rec walkTy (ty: TypeExpr) : unit =
+        match ty with
+        | TyIdx e -> zeroExtent "Idx<0>" e
+        | TyHermitianIdx e -> zeroExtent "HermitianIdx<0>" e
+        | TySymIdx (_, b) | TyAntisymIdx (_, b) | TyOrbIdx (_, b) ->
+            (match b with
+             | SymBaseExtent e -> zeroExtent "a compact index type over a base of extent 0" e
+             | SymBaseIndex t -> walkTy t
+             | SymBaseProduct ts -> ts |> List.iter walkTy)
+        | TyNamed (_, args) -> args |> List.iter walkTy
+        | TyBounded (b, _, _) -> walkTy b
+        | TyArray (el, ixs) -> walkTy el; ixs |> List.iter walkTy
+        | TyDist (_, el, axes) -> walkTy el; axes |> List.iter walkTy
+        | TyAbstractArray (el, _, _) -> walkTy el
+        | TyFunc (args, ret) -> args |> List.iter walkTy; walkTy ret
+        | TyTuple ts -> ts |> List.iter walkTy
+        | TyChunked (inner, _) -> walkTy inner
+        | TyEquivIdx (_, g, r) -> walkTy g; walkTy r
+        | TyDepIdx (o, _, body) -> walkTy o; walkTy body
+        | TyHalo (inner, _) -> walkTy inner
+        | TyConstrained (t, _) | TyPoly t -> walkTy t
+        | _ -> ()
+    let walkBinding (b: Binding) = b.Type |> Option.iter walkTy
+    let rec walk (e: Expr) : unit =
+        Blade.Unfold.mapExprPre (fun x ->
+            match x.Kind with
+            | ExprKind.ExprArrayLit [] -> found.Add((x.Span, "an empty array literal `[]`")); None
+            // a row of a literal is content of the enclosing array: its
+            // elements' own expressions are still walked
+            | ExprKind.ExprArrayLit elems ->
+                let rec rows (el: Expr) =
+                    match el.Kind with
+                    | ExprKind.ExprArrayLit inner -> inner |> List.iter rows
+                    | _ -> walk el
+                elems |> List.iter rows
+                Some x
+            | ExprKind.ExprLambda (ps, _, _) ->
+                for p in ps do
+                    p.Default |> Option.iter walk
+                    p.Type |> Option.iter walkTy
+                None
+            | ExprKind.ExprTyped (_, ty) -> walkTy ty; None
+            | ExprKind.ExprRange tys -> tys |> List.iter walkTy; None
+            | ExprKind.ExprReverse ty -> walkTy ty; None
+            | ExprKind.ExprHalo (ty, _) -> walkTy ty; None
+            | ExprKind.ExprLet (b, _) -> walkBinding b; None
+            | ExprKind.ExprBlock (stmts, _) ->
+                let rec st (s: Stmt) =
+                    match s with
+                    | StmtLet b -> walkBinding b
+                    | StmtSpanned (inner, _) -> st inner
+                    | _ -> ()
+                stmts |> List.iter st
+                None
+            | _ -> None) e |> ignore
+    let walkParams (ps: ParamDecl list) =
+        for p in ps do
+            p.Default |> Option.iter walk
+            p.Type |> Option.iter walkTy
+    let walkFn (f: FunctionDecl) =
+        walkParams f.Params
+        f.ReturnType |> Option.iter walkTy
+        walk f.Body
+    for m in program.Modules do
+        statics.Value <- staticsOf m
+        for d in m.Decls do
+            match d.Value with
+            | DeclFunction f -> walkFn f
+            | DeclLet b | DeclStatic b -> walkBinding b; walk b.Value
+            | DeclImpl impl -> walkTy impl.ForType; impl.Methods |> List.iter walkFn
+            | DeclInterface i -> for s in i.Methods do walkParams s.Params; walkTy s.ReturnType
+            | DeclType (TyDeclStruct (_, _, fields, _, _)) ->
+                for fd in fields do
+                    walkTy fd.Type
+                    fd.Default |> Option.iter walk
+            | DeclType (TyDeclMutualGroup (members, _)) -> for (_, ty) in members do walkTy ty
+            | DeclType (TyDeclAlias (_, _, body)) -> walkTy body
+            | DeclType (TyDeclSum (_, _, variants)) -> for v in variants do v.Data |> Option.iter walkTy
+            | DeclUnit _ | DeclImport _ -> ()
+    found
+    |> Seq.distinctBy fst
+    |> Seq.map (fun (sp, what) ->
+        let msg =
+            $"{what} is a dimension with no content: Blade never writes one (design-finding note 4). "
+            + "Give the dimension its content, or let the data be empty at run time (a range with a run-time bound, "
+            + "a mask that keeps nothing); where the empty case itself is meant, it is `zero` -- a fold's starting value "
+            + "(`reduce(xs, op, seed)`) or a recursive array's base arm"
+        ({ Error = EmptyDimensionErr msg; Span = sp; Context = []; Code = None } : CompileError))
     |> List.ofSeq
 
 /// G288 (a), floor round (the lead's ruling, reading 1, accepted by the
@@ -1943,7 +2130,7 @@ and private typeCheckStages (program: Program) : Result<TypedProgram * IRBuilder
     IdeDeductions.reset ()
     // F5: a float literal that rounds to an infinity or a false zero fits no
     // width -- judged on the program as written, before anything rewrites it.
-    match degenerateFloatLiteralErrors program with
+    match degenerateFloatLiteralErrors program @ emptyDimensionErrors program with
     | _ :: _ as errs -> Error errs
     | [] ->
     // G288 (a): a section bound to a name is the lambda it abbreviates.

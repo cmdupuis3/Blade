@@ -1,10 +1,13 @@
 // TEST: private-memo 150 (LLVM emission): an eager map over zero cells
 // Decision-6 round, lead ruling L30 (lane v, the LLVM lane's eager fill): z has no cells; its eager fill allocates nothing to read,
 // and a function's fold over it returns the seed.
-type Z = Idx<0>
-let zs = method_for(range<Z>) <@> lambda(i) -> Float64(i) |> compute
+// Migrated by design-finding note 4 (ruled 2026-12-19): the axis is empty at run time (a written `Idx<0>` is refused,
+// BL3039), and the fold carries its starting value (an unseeded fold over no cells fails BL8003). The LLVM lane bakes
+// extents, so it now declines this program and the C++ lane runs it.
+let n = Int64(floor(0.5))
+let zs = method_for(0..n) <@> lambda(i) -> Float64(i) |> compute
 let z = method_for(zs) <@> lambda(v) -> v * 2.0
-function f(q: Int64) -> Float64 = reduce(method_for(range<Z>) <@> lambda(i) -> z(i), (+)) + Float64(q)
+function f(q: Int64) -> Float64 = reduce(method_for(0..n) <@> lambda(i) -> z(i), (+), 0.0) + Float64(q)
 let a = f(3)
 // EXPECT: zs = []
 // EXPECT: a = 3.0

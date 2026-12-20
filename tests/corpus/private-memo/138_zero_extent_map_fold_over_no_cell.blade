@@ -1,10 +1,11 @@
 // TEST: private-memo 138 a zero-extent map read by a fold over no cell
+// Migrated by design-finding note 4 (ruled 2026-12-19): the zero cells are a run-time fact (a written `0..0` / `Idx<0>` is BL3039); the fold carries its starting value, since an unseeded fold over no cells fails BL8003.
 // Decision-6 round, lead ruling L30 (lane c): the map has no cell and its extent `0..n` is a computed bound (a lazy
 // plan, as in 137): the fold over no cell reads nothing, so nothing is filled and nothing fails. Same values with
 // BLADE_PRIVATE_MEMO=0, in the LLVM lane and the interpreter.
 let n: Int64 = 0
 let w = method_for(0..n) <@> lambda(i) -> Float64(i) * 1.5
-let s = reduce(method_for(0..n) <@> lambda(i) -> w(i) * 2.0, (+))
+let s = reduce(method_for(0..n) <@> lambda(i) -> w(i) * 2.0, (+), 0.0)
 let t = 3
 // EXPECT: n = 0
 // EXPECT: s = 0.0

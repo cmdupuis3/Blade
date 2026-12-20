@@ -1,0 +1,6 @@
+// TEST: an array as a pack element written T^0 is refused (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: where the parameter's type writes `T^0` inside it
+// Design-finding note 5: every element of a `Poly<T^0>` pack is a scalar.
+function sum2(a: Poly<T^0>) = a[0]
+let r = sum2([1.0, 2.0], [3.0, 4.0])

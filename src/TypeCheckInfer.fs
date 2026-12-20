@@ -34,13 +34,6 @@ open Blade.TypeCheckInferIntrinsics
 open Blade.TypeCheckInferArith
 open Blade.TypeCheckInferReduce
 
-/// The reading the block that DRIVES a monomorphic-first check has put its
-/// nest under (inferBlock, deep review D5): 0 = no block is driving, 1 = as
-/// written, 2 = eligible block lambdas generalized. Per thread: the test
-/// harness checks programs concurrently in one process.
-let private blockLambdaModeTL = new System.Threading.ThreadLocal<int ref>(fun () -> ref 0)
-let internal blockLambdaMode () = blockLambdaModeTL.Value
-
 /// A CURRIED TREE-READ SPINE: `T(p1)(p2)...(pk)` decomposed into the base
 /// variable and its argument groups, defined only when every group has exactly
 /// one argument and the base names an array whose SOLE index slot is a tree.
@@ -125,10 +118,11 @@ let internal tryArityLiftCall (env: TypeEnv) (func: Expr) (args: Expr list)
                                   && args.Length = tArgs.Length
                                   && args.Length > 1
                                   && not (paramTys |> List.exists (fun t -> (env.Shared.Subst.Resolve t).IsIRTPoly)) ->
-        // Every parameter must be an OPEN, rank-0 signature variable: `T^0`,
-        // or its caret-free spellings `T` / `T<u>` which lower to the same
-        // node. `GetArityConstraint` is what separates those from `T^k`:
-        // `LookupOrCreateTypeVar` records the pin only when the caret is >= 1.
+        // Every parameter must be an OPEN signature variable of any rank: the
+        // caret-free spellings `T` / `T<u>`. `GetArityConstraint` is what
+        // separates those from `T^k` (`LookupOrCreateTypeVar` records the pin
+        // only when the caret is >= 1); a written `T^0` is a declared scalar
+        // (declaredScalarsOfCallee, below).
         let openRank0Var (t: IRType) =
             match env.Shared.Subst.Resolve t with
             | IRTInfer id
@@ -139,7 +133,20 @@ let internal tryArityLiftCall (env: TypeEnv) (func: Expr) (args: Expr list)
             | _ -> None
         let varIds = paramTys |> List.map openRank0Var
         let argRanks = tArgs |> List.map (fun a -> concreteRankOf env.Shared.Subst a.Type)
-        if (varIds |> List.exists Option.isNone) || (argRanks |> List.exists Option.isNone) then None
+        // A position the signature WRITES `T^0` at declares a scalar (note 5):
+        // an array there is refused at the call, never lifted around. (A scalar
+        // there beside an array at an any-rank position still lifts.)
+        let declaresScalar =
+            match func.Kind with
+            | ExprKind.ExprVar name ->
+                (match lookupVar name env with
+                 | Some vi ->
+                     (declaredScalarArgClash env (mkTyped (TExprVar (name, vi.VarId, None)) vi.Type)
+                                             (tArgs |> List.map (_.Type))).IsSome
+                 | None -> false)
+            | _ -> false
+        if declaresScalar then None
+        elif (varIds |> List.exists Option.isNone) || (argRanks |> List.exists Option.isNone) then None
         else
             let ids = varIds |> List.map Option.get
             let ranks = argRanks |> List.map Option.get
@@ -1689,10 +1696,8 @@ and inferRangeExpr (env: TypeEnv) (idxTys: TypeExpr list) (expr: Expr) : TypeRes
                 emitWarning env "BL4010" expr.Span
                     $"range<{n}>: the domain's constraints are not closed-form ({why}), so its {card} solution(s) were enumerated over the whole box at compile time and baked as a key table; the loop visits the solutions only, but the box is capped at {Blade.StructIdxSpec.maxBoxCells} cells. Writing the constraints as linear inequalities on the fields (`i - j <= w`, `abs(i - j) <= w`, `l3 <= l1 + l2`, `m1 + m2 == m_out`) enumerates them in closed form, uncapped"
                 Ok ()
-            | Ok (Blade.StructIdxSpec.DomainClosedForm plan) when plan.Card = 0L ->
-                emitWarning env "BL4010" expr.Span
-                    $"range<{n}>: the domain is EMPTY -- its constraints admit no cell of the box, so this loop runs zero times and its output has no cells"
-                Ok ()
+            // An EMPTY domain never reaches here: its declaration is BL3040
+            // (G537; TypeCheckInferDecl.emptyStaticDomainErr).
             | Ok _ -> Ok ())) (Ok ())
     |> Result.bind (fun () ->
     // A TyHalo slot builds through haloSlotsOf (static-offset validation +
@@ -1868,6 +1873,18 @@ and inferDotDotRange (env: TypeEnv) (lo: Expr) (hi: Expr) : TypeResult<TypedExpr
         // codegen cannot evaluate (`extents(L..H)` refused BL7004).
         let literalOf (t: TypedExpr) (v: int64) =
             { t with Kind = TExprLit (LitInt v); Type = IRTScalar ETInt64 }
+        // A range whose static bounds hold no position (`0..0`, `3..1`) is a
+        // dimension with no content written in the source: refused here, at
+        // the range (design-finding note 4, ruled 2026-12-19). A bound known
+        // only at run time may still give an empty range, which stays legal.
+        match foldBound lo tLo, foldBound hi tHi with
+        | Some a, Some b when b <= a ->
+            if lo.Span.StartLine > 0 then setCurrentExprSpan lo.Span
+            Error (EmptyDimensionErr
+                     ($"the range {a}..{b} holds no position: `lo..hi` counts lo, lo + 1, ..., hi - 1, so its bounds must satisfy lo < hi. "
+                      + "A dimension with no content is never written in Blade; a range that turns out empty at run time is legal, "
+                      + "and a fold over one needs a starting value (`reduce(xs, op, seed)`)."))
+        | _ ->
         let (extentExpr, tLo, tHi) =
             match foldBound lo tLo, foldBound hi tHi with
             | Some a, Some b -> (IRLit (IRLitInt (b - a)), literalOf tLo a, literalOf tHi b)
@@ -2407,7 +2424,8 @@ and inferReductionJoin (env: TypeEnv) (legs: Expr list) (_site: Expr) : TypeResu
             let one () = match et with
                          | ETInt32 | ETInt64 -> TExprLit (LitInt 1L)
                          | _ -> TExprLit (LitFloat 1.0)
-            // An unseeded `reduce(x, (+))` leg is UNSEEDED (marked, gap G74);
+            // An unseeded `reduce(x, (+))` or `reduce(x, (*))` leg is UNSEEDED
+            // (marked, gap G74; over no cells it fails, design-finding note 4);
             // a `prodsum` leg is the sum FROM ZERO, so its synthesized zero is
             // a real seed and stays unmarked (the condition is joinLegSurface's
             // prodsum arm).
@@ -2416,11 +2434,11 @@ and inferReductionJoin (env: TypeEnv) (legs: Expr list) (_site: Expr) : TypeResu
                 | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar "prodsum" }, args) ->
                     not args.IsEmpty && (lookupVar "prodsum" env).IsNone
                 | _ -> false
-            let markAdd (s: TypedExpr) = if isProdsumLeg then s else markUnseeded s
+            let markLeg (s: TypedExpr) = if isProdsumLeg then s else markUnseeded s
             match (resolveTypedExpr env tK).Kind with
-            | TExprSection OpAdd when isOpenElemType env elem -> Ok (markAdd (mkTyped TExprZero elem))
-            | TExprSection OpAdd -> Ok (markAdd (mkTyped (lit ()) elem))
-            | TExprSection OpMul -> Ok (mkTyped (one ()) elem)
+            | TExprSection OpAdd when isOpenElemType env elem -> Ok (markLeg (mkTyped TExprZero elem))
+            | TExprSection OpAdd -> Ok (markLeg (mkTyped (lit ()) elem))
+            | TExprSection OpMul -> Ok (markLeg (mkTyped (one ()) elem))
             | TExprSection _ ->
                 Error (ReductionFormErr $"reduction-join leg {i + 1} needs an explicit init (`reduce(x, op, init)`): only (+) and (*) carry implicit identities, and a joined fold cannot seed from its first element.")
             | _ ->
@@ -2823,25 +2841,18 @@ and inferTupleIndex (env: TypeEnv) tuple index : TypeResult<TypedExpr> =
     inferExpr env tuple |> Result.bind (fun tT ->
     inferExpr env index |> Result.bind (fun tI ->
         match env.Shared.Subst.Resolve(tT.Type) with
-        | ArrayElem arrTy ->
-            // One bracket = one index dimension. Mirrors ExprApp's
-            // tArgs.Length <= arrTy.IndexTypes.Length check.
-            let identity = match tT.Kind with TExprVar (_, _, id) -> id | _ -> None
-            // The whole subscript judgment on the single index -- the SAME
-            // function as the call spelling (class, literal range, nominal
-            // tag, synthesized-buffer suppression), so the one-bracket
-            // spelling cannot drift from `A(i)`.
-            match (if arrTy.IndexTypes.IsEmpty then Ok () else checkArrayIndexTags env tT arrTy [tI]) with
-            | Error err -> Error err
-            | Ok () ->
-                if 1 = arrTy.IndexTypes.Length then
-                    Ok (mkTyped (TExprIndex (tT, [tI], identity)) arrTy.ElemType)
-                elif 1 < arrTy.IndexTypes.Length then
-                    let remaining = arrTy.IndexTypes |> List.skip 1
-                    Ok (mkTyped (TExprIndex (tT, [tI], identity))
-                                (mkArrayLike { arrTy with IndexTypes = remaining }))
-                else
-                    Error (ArgCountErr "array indexing: too many indices for array rank")
+        // THE WRONG BRACKET (design-finding note 7, owner ruling 2026-12-19):
+        // `[]` projects a tuple or a pack, `()` subscripts an array. An array
+        // read with `[]` used to be taken as the subscript it resembles; it
+        // is refused, naming the spelling. A `T^k` (k >= 1) parameter is an
+        // array in every instance, so it is refused at the declaration.
+        | ArrayElem _ ->
+            if tT.Span.StartLine > 0 then setCurrentExprSpan tT.Span
+            Error (ArrayBracketErr "an array is subscripted with parentheses: write `a(i)`. Square brackets `t[k]` project a component of a tuple or an element of a `Poly` pack.")
+        | IRTInfer vid | IRTUnitAnnotated (IRTInfer vid, _)
+            when env.Shared.Subst.GetArityConstraint vid |> Option.exists (fun k -> k >= 1) ->
+            if tT.Span.StartLine > 0 then setCurrentExprSpan tT.Span
+            Error (ArrayBracketErr "this value is an array in every instance (a `T^k` parameter, k >= 1), and an array is subscripted with parentheses: write `a(i)`. Square brackets `t[k]` project a component of a tuple or an element of a `Poly` pack.")
         | IRTTuple ts when (match tI.Kind with TExprLit (LitInt k) -> k >= 0L && int k < ts.Length | _ -> false) ->
             // A LITERAL projection of a tuple whose element types are known
             // names that element's type. Answering a fresh variable here
@@ -2887,6 +2898,19 @@ and inferTupleIndex (env: TypeEnv) tuple index : TypeResult<TypedExpr> =
                       env.Shared.Subst.GetArityConstraint vid |> Option.exists (fun k -> k >= 1)
                   | _ -> false) ->
             Ok (mkTyped (TExprTupleIndex (tT, tI)) baseTy)
+        // A component of a width-only `Tuple<N>` parameter's component
+        // (`r[0][1]`): known only per call, in the instance each call makes
+        // (SharedTables.TupleWidthSlotVars). In the generic declaration it is
+        // one more generic variable of the same kind, so one call's type
+        // never decides the next call's.
+        | IRTInfer v | IRTUnitAnnotated (IRTInfer v, _) when env.Shared.TupleWidthSlotVars.Contains v ->
+            let r = env.Shared.Subst.Fresh()
+            (match r with
+             | IRTInfer rid ->
+                 env.Shared.Subst.MarkPolymorphic rid
+                 env.Shared.TupleWidthSlotVars.Add rid |> ignore
+             | _ -> ())
+            Ok (mkTyped (TExprTupleIndex (tT, tI)) r)
         | _ ->
             // Poly-pack / tuple indexing: result type is fresh -- codegen
             // resolves via std::get based on flat-leaf paths.
@@ -2948,7 +2972,18 @@ and inferMask (env: TypeEnv) array pred : TypeResult<TypedExpr> =
     // A NAMED function predicate (`mask(xs, pos)`) is eta-wrapped like a
     // kernel (`lambda(__k) -> pos(__k)`): left a bare function reference, the
     // mask lowering found no unary lambda and every cell read `true`.
-    (match etaExpandFunctionKernel env pred with
+    // (A NESTED generic function keeps its master reading here: the eta
+    // wrapper's call of a lifted nested function is not emitted in the mask
+    // lowering's scope. A named block lambda used as a predicate stays one
+    // value -- TypeCheckSupport.namedLambdaHeldAsValue.)
+    let nestedPred =
+        match pred.Kind with
+        | ExprKind.ExprVar n ->
+            (match lookupVar n env with
+             | Some info -> isNestedGenericFunction env info
+             | None -> false)
+        | _ -> false
+    (match (if nestedPred then None else etaExpandFunctionKernel env pred) with
      | Some r -> r
      | None -> inferExpr env pred) |> Result.bind (fun tPred ->
         requireArrayArg env tArr "mask" |> Result.bind (fun arrTy ->
@@ -3604,14 +3639,14 @@ and inferBinOpCore env mode op left right : TypeResult<TypedExpr> =
         inferExpr env right |> Result.bind (fun tR ->
             match wreathLeafRefusal "<&>" [tL; tR] with
             | Some e -> Error e
-            | None -> Ok (mkTyped (TExprParallel (tL, tR)) (IRTTuple [tL.Type; tR.Type]))))
+            | None -> Ok (mkTyped (TExprParallel (tL, tR)) (joinTupleType (env.Shared.Subst.Resolve tL.Type) (env.Shared.Subst.Resolve tR.Type)))))
 
     | OpFusion ->
         inferExpr env left |> Result.bind (fun tL ->
         inferExpr env right |> Result.bind (fun tR ->
             match wreathLeafRefusal "<&!>" [tL; tR] with
             | Some e -> Error e
-            | None -> Ok (mkTyped (TExprFusion (tL, tR)) (IRTTuple [tL.Type; tR.Type]))))
+            | None -> Ok (mkTyped (TExprFusion (tL, tR)) (joinTupleType (env.Shared.Subst.Resolve tL.Type) (env.Shared.Subst.Resolve tR.Type)))))
 
     | OpFunctor ->
         // <$> : (alpha -> beta) x Computation alpha -> Computation beta
@@ -3620,6 +3655,7 @@ and inferBinOpCore env mode op left right : TypeResult<TypedExpr> =
         inferExpr env right |> Result.bind (fun tC ->
             // Output type: same array shape, element type from f's return
             let outputType = functorMapOutputType env tF tC
+            noteStagedReynolds env tC
             match functorMapInheritError env tF tC with
             | Some e -> Error e
             | None -> Ok (mkTyped (TExprFunctorMap (tF, tC)) outputType)))
@@ -4372,7 +4408,12 @@ and etaExpandFunctionKernelSeeded (env: TypeEnv) (kernelExpr: Expr) (seeds: IRTy
         // TypedValue = Some and MUST keep its existing resolve-at-apply path
         // (eta-wrapping it would turn the lambda into a std::function capture
         // and break compose chains like `object_for(f) >>@ object_for(g)`).
-        | Some info when Option.isNone info.TypedValue ->
+        // A NESTED function -- a block's `function`, or a block lambda bound to
+        // a name, generic as a declaration is (design-finding note 3) -- takes
+        // this path too: its signature is closed (FuncSigVarRange), and the
+        // kernel slot takes an instance of it, as a top-level function's does,
+        // instead of binding its own variables to this one use.
+        | Some info when Option.isNone info.TypedValue || isNestedGenericFunction env info ->
             match env.Shared.Subst.Resolve info.Type with
             | FuncElem (paramTys, retTy)
                     when not paramTys.IsEmpty
@@ -4577,6 +4618,7 @@ and inferApplyObjectForSection (env: TypeEnv) (objInfo: TypedObjectForInfo) (rR:
             // `f <$> acc`.
             let applyFmap (accR: TypeResult<TypedExpr>) (f: TypedExpr) : TypeResult<TypedExpr> =
                 accR |> Result.bind (fun acc ->
+                    noteStagedReynolds env acc
                     match functorMapInheritError env f acc with
                     | Some e -> Error e
                     | None ->
@@ -4602,7 +4644,7 @@ and inferApplyObjectForSection (env: TypeEnv) (objInfo: TypedObjectForInfo) (rR:
             let folder (acc: TypedExpr) (elem: TypedExpr) =
                 let resTy = 
                     match op with
-                    | OpParallel | OpFusion -> IRTTuple [acc.Type; elem.Type]
+                    | OpParallel | OpFusion -> joinTupleType (env.Shared.Subst.Resolve acc.Type) (env.Shared.Subst.Resolve elem.Type)
                     | _ -> acc.Type
                 let kind =
                     match op with
@@ -5127,6 +5169,15 @@ and inferLambdaFullHinted env parms whereClause body (seeds: IRType option list)
             env.Shared.DeclaredTupleWidths[varId] <- w)
         paramEnv <- bindVarSimple p.Name varId ty paramEnv
         { Name = p.Name; Type = ty; Index = i; VarId = varId; Default = None; NameSpan = p.NameSpan } : TypedParam)
+    // A lambda (a nested `function` among them) whose signature writes `T^0`
+    // declares those positions scalar (note 5), keyed by its first parameter
+    // (declaredScalarsOfCallee), as a `function` declaration's are.
+    (match typedParams with
+     | tp0 :: _ ->
+         (match declaredScalarsOf env (parms |> List.map (_.Type)) retAnnot with
+          | None -> ()
+          | Some v -> env.Shared.FuncDeclaredScalars[tp0.VarId] <- v)
+     | [] -> ())
     // G275 (2): this lambda is a let's whole value (SharedTables.PendingLetLambda,
     // consumed by the first lambda judged under that let): its open
     // parameters are the ones a later call decides.
@@ -5247,6 +5298,12 @@ and inferLambdaFullHinted env parms whereClause body (seeds: IRType option list)
             match retCheck with
             | Error e -> Error e
             | Ok () ->
+            // A written `-> T^0` (at any structural depth) declares a scalar
+            // result, for a lambda or a nested `function` as for a declaration
+            // (design-finding note 5): an array body there is refused.
+            match declaredScalarReturnClash env (declaredScalarsOf env (parms |> List.map (_.Type)) retAnnot) tBody.Type with
+            | Some name -> Error (DeclaredScalarArray (name, ppIRType (env.Shared.Subst.Resolve tBody.Type)))
+            | None ->
             let info : TypedLambdaInfo = {
                 Params = typedParams; Body = tBody; ReturnType = tBody.Type
                 CommGroups = commGroups; AntisymGroups = antisymGroups; Captures = captures
@@ -5644,6 +5701,19 @@ and checkExprInner (env: TypeEnv) (expected: IRType) (expr: Expr) : TypeResult<T
     // so `P { a = -1 }` failed where `P { a = 1 }` succeeded. Deliberately
     // narrow: only a LITERAL operand, so this is literal retyping and not
     // general bidirectional propagation through arithmetic.
+    // A negated literal whose value is a WRITTEN VALUE of an integer EnumIdx
+    // (`EnumIdx<[-1, 0, 1]>`, `let k: Nat<R> = -1`, a `-1` cell of an array
+    // of R) is that member: ONE literal typed R, which zonk represents as
+    // its hidden ordinal like any other member (Zonk.intEnumEdges). As a
+    // negation of the literal `1` typed R, the operand was translated to
+    // ITS ordinal first and the negation then stood for no member, so the
+    // value was stored raw and failed BL8006 at its first read. Where the
+    // enum does not list the value, the negation is left as it was.
+    | AstNegIntLit v, _
+        when (match IR.stripUnits resolved with
+              | IntTaggedIndex tag -> intEnumKeysOfTag env tag |> Option.exists (List.contains (-v))
+              | _ -> false) ->
+        Ok (mkTyped (TExprLit (LitInt (-v))) resolved)
     | AstNegIntLit v, _
         when v > 1L && (match namedIndexParam env resolved with Some (_, Some _) -> true | _ -> false) ->
         // A negative index-typed value: only `-1`, group_by's "excluded"
@@ -5920,6 +5990,9 @@ and checkExprDefault (env: TypeEnv) (expr: Expr) (expected: IRType) : TypeResult
             | None ->
                 match e with
                 | IndexRankMismatch _ -> Error e
+                // A written `T^0` met an array: its own sentence names the
+                // declaration (note 5).
+                | DeclaredScalarArray _ -> Error e
                 // Re-resolve at REPORT time: the failed unify may still
                 // have bound inner vars (e.g. the fresh scalar under a
                 // bare-quantity ascription), and the entry-time `resolved`
@@ -7308,34 +7381,6 @@ and structFieldTypesOf (env: TypeEnv) (scrutTy: IRType) : (string * IRType) list
         | _ -> []
     | _ -> []
 
-/// Flat leaves of a (possibly nested) tuple type, as (path, leafType) pairs
-/// in left-to-right order. `path` is the STRUCTURAL indices from root to
-/// leaf, OUTERMOST FIRST: for ((alpha, beta), gamma) the leaves are ([0;0],alpha), ([0;1],beta),
-/// ([1],gamma) -- i.e. get<0>(get<0>(x)), get<1>(get<0>(x)), get<1>(x). A
-/// non-tuple is one leaf at the empty path.
-///
-/// Paths rather than a flat index: a flat projection IS the composition of
-/// structural projections along the path, letting expression position
-/// destructure with ordinary chained TExprTupleIndex nodes (TypedAst has no
-/// `isFlat` flag; adding one would ripple through TypedAst, Lowering, Zonk
-/// and five sites here). CodeGen's flat IRTupleProj arm computes exactly
-/// this path at emit time, so the two agree on what a flat projection means.
-///
-/// LEAF ORDER MUST MATCH IR.flattenTupleLeaves: declaration position takes
-/// flat leaf TYPES from that function while expression position takes leaf
-/// PATHS from this one, so the same source text must destructure identically
-/// at top level and inside an expression. The recursion is deliberately the
-/// same shape, so `flatTupleLeafPaths ty |> List.map snd =
-/// IR.flattenTupleLeaves ty` holds by structural induction.
-and flatTupleLeafPaths (ty: IRType) : (int list * IRType) list =
-    match ty with
-    | IRTTuple ts ->
-        ts
-        |> List.mapi (fun i t ->
-               flatTupleLeafPaths t |> List.map (fun (path, leafTy) -> (i :: path, leafTy)))
-        |> List.concat
-    | _ -> [([], ty)]
-
 /// Desugar a destructuring `let` in EXPRESSION position into a CHAIN of
 /// single-name `TExprLet`s: one temp bound to the scrutinee, then one let per
 /// leaf bound to its projection out of that temp, innermost-out.
@@ -7387,23 +7432,10 @@ and inferLetBinding env binding body : TypeResult<TypedExpr> =
 
         | PatternKind.PatTuple pats ->
             // A tuple destructure in expression position desugars to a nested
-            // let chain (destructureLetChain). TWO pattern shapes, tried in
-            // the same priority order as declaration position (checkDecl's
-            // PatTuple arm): STRUCTURAL -- (w, z) against ((alpha, beta), gamma): one
-            // leaf per top-level slot, one projection each. FLAT -- (x, y, z)
-            // against ((alpha, beta), gamma): one leaf per FLATTENED leaf, reached by a
-            // PATH of projections (without this arm, this shape falls
-            // through to letValueOnlyChain and binds NOTHING, so every name
-            // resurfaces as UnboundVariable). Structural wins the tie (a flat
-            // tuple is its own flattening).
-            //
-            // Paths rather than a flat projection node: TypedAst's
-            // TExprTupleIndex has no flat flag, but a flat projection IS the
-            // composition of structural projections along the path, so
-            // chaining ordinary TExprTupleIndex nodes says the same thing
-            // with no DU/Lowering/Zonk change. flatTupleLeafPaths documents
-            // why its leaf order agrees with IR.flattenTupleLeaves, which the
-            // declaration-position arm flattens with.
+            // let chain (destructureLetChain): one let per leaf, at any depth,
+            // projected along the leaf's PATH (TypeCheckIde.tuplePatternLeaves,
+            // the walk the declaration and statement forms read too), so the
+            // same source text destructures identically in every position.
             let resolvedTy = env.Shared.Subst.Resolve(tValue.Type)
             let intLit i = mkTyped (TExprLit (LitInt (int64 i))) (IRTScalar ETInt64)
             // Fold one leaf's path into chained projections, innermost first.
@@ -7424,44 +7456,22 @@ and inferLetBinding env binding body : TypeResult<TypedExpr> =
                         // consistent if that ever stops holding.
                         | other -> other
                     mkTyped (TExprTupleIndex (acc, intLit idx)) elemTy) src
-            let structural =
-                match resolvedTy with
-                | IRTTuple ts when ts.Length = pats.Length ->
-                    Some (ts |> List.mapi (fun i t -> ([i], t)))
-                | _ -> None
-            // Flat leaves are only consulted when the structural arity does NOT
-            // match, and only when the pattern supplies exactly one leaf per
-            // flat leaf -- the same test checkDecl's PatTuple arm applies before
-            // it switches to IR.flattenTupleLeaves.
-            let flat =
-                match structural, resolvedTy with
-                | None, IRTTuple _ ->
-                    let leaves = flatTupleLeafPaths resolvedTy
-                    if leaves.Length = pats.Length then Some leaves else None
-                | _ -> None
-            // Wildcards and compound leaves bind no let, in EITHER shape. A
-            // compound leaf would need a recursive desugar; leaving its names
-            // unbound turns a silent dangling-IRId miscompile into an honest
-            // UnboundVariable.
-            let leavesOf (leafInfo: (int list * IRType) list) =
-                pats
-                |> List.mapi (fun i p -> (i, p))
-                |> List.choose (fun (i, p) ->
-                    match p.Kind with
-                    | PatternKind.PatVar n ->
-                        let (path, leafTy) = leafInfo[i]
-                        Some (n, env.Shared.Subst.Resolve leafTy, projectPath path)
-                    | _ -> None)
-            let chosen = if structural.IsSome then structural else flat
             match tupleDestructureArityError env pats tValue.Type with
             // Neither reading covers the names. Without this the leaves bind
             // NOTHING and every one of them resurfaces as UnboundVariable,
             // which names the symptom rather than the cause.
             | Some err -> Error err
             | None ->
-            match chosen with
-            | Some leafInfo -> destructureLetChain env tValue (leavesOf leafInfo) body
-            | None -> letValueOnlyChain env tValue body
+            match resolvedTy with
+            | IRTTuple _ ->
+                // Every leaf, at any depth, with its component's type and the
+                // path the chain projects it along (tuplePatternLeaves, the
+                // same walk the declaration and statement forms read).
+                tuplePatternLeaves env pats tValue.Type
+                |> Result.bind (fun leaves ->
+                    let chain = leaves |> List.map (fun (n, path, leafTy) -> (n, leafTy, projectPath path))
+                    destructureLetChain env tValue chain body)
+            | _ -> letValueOnlyChain env tValue body
 
         | PatternKind.PatCons (headPat, tailPat) ->
             // `let head :: tail = t` in expression position. Same leaf rules as
@@ -7837,128 +7847,154 @@ and tryScalarFill (env: TypeEnv) (tE: TypedExpr) (expected: IRType) : TypedExpr 
         Some (build arr.IndexTypes)
     | _ -> None
 
-/// BLOCK LAMBDAS ARE GENERIC ONLY IN THE TYPES THEY ARE USED AT (deep review
-/// D5 / N9b, the user's ruling of 2026-11-14; formalism 4.3). A `let f =
-/// lambda(..)` bound in a block is ONE monomorphic value, and stays one
-/// whenever the block checks that way: the block is checked exactly as written
-/// first, so every program that checked before is checked, lowered and emitted
-/// as before. Only when that check FAILS is the block checked again with each
-/// eligible lambda bound as a nested `function` is (BindConst: its unannotated
-/// parameters generic per call, one lifted body per type it is used at, by IR
-/// monomorphization) -- so `let idl = lambda(x) -> x; idl(1); idl(2.0)` is
-/// two instances, Int32 and Float32, and nothing else. If the second check
-/// fails too, the block is checked a third time as written and THAT refusal is
-/// reported: a program that was refused keeps its diagnostic, word for word.
+/// A BLOCK LAMBDA BOUND TO A NAME IS A NESTED FUNCTION (design-finding note 3,
+/// the owner's ruling of 2026-12-19: "Lambdas should behave like functions do,
+/// aside from the anonymity"; formalism 4.3). A `let f = lambda(..)` bound in a
+/// block is typed, generalized and instantiated exactly as `function f(..) =
+/// ..` in the same place would be: it is bound as a nested `function` is
+/// (BindConst: its unannotated parameters generic, each call, kernel slot or
+/// alias taking its own instance, one lifted body per type by IR
+/// monomorphization). This replaces D5's monomorphic-first check and its
+/// retries: there is one reading.
 ///
-/// Eligible -- the value restriction, as TypeCheck.generalizeArrowLetLambdas
-/// states it for the top level: a plain unannotated `let NAME = lambda(...)`
-/// with no `where` clause and no parameter defaults, some parameter
-/// unannotated, not self-referencing; NAME is applied at two or more sites in
-/// the rest of the block (one site is one type), is never used as a VALUE
-/// there (a kernel, an argument, an alias: those need one value) and is never
-/// assigned. It stays a lambda (it captures at its creation), so no condition
-/// on its captures is needed.
+/// Eligible -- what makes a binding a variable rather than a declaration: a
+/// plain `let NAME = lambda(...)` (not `let mut`, no type ascription on the
+/// binding), some parameter unannotated (a lambda whose parameters are all
+/// annotated has one type either way), not self-referencing (a `let` does not
+/// see its own name), and NAME never assigned in the rest of the block (a
+/// reassigned binding holds several values of one type). Scope-aware: an inner
+/// binding of the same name is another variable.
 /// Returns the block's statements with the eligible bindings marked, or None.
-and private generalizableBlockLambdas (stmts: Stmt list) (finalExpr: Expr option) : (Stmt list * Expr list) option =
+and private generalizableBlockLambdas (stmts: Stmt list) (finalExpr: Expr option) : Stmt list option =
     let mapPre = Blade.Unfold.mapExprPre
     let arr = List.toArray stmts
-    // Applications of NAME in an expression. By spelling (an inner binding of
-    // the same name is counted too): it only decides whether one site could be
-    // two types, and an over-count costs nothing but the second check.
-    let applications (name: string) (e: Expr) : int =
-        let apps = ref 0
-        mapPre (fun x ->
-            (match x.Kind with
-             | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, args) when n = name && not args.IsEmpty ->
-                 apps.Value <- apps.Value + 1
-             | _ -> ())
-            None) e |> ignore
-        apps.Value
-    // Does NAME occur free other than as the head of an application? SCOPE-
-    // AWARE (collectFreeVars): an inner `let NAME = ..` binds its own NAME, so
-    // a use or an assignment of that one is not this lambda's. An assignment
-    // `NAME = e` of THIS binding is a free non-call occurrence, so it counts
-    // as a value use and the lambda is not generalized.
-    let usedAsValue (name: string) (e: Expr) =
-        let rec dropCalls (x: Expr) : Expr option =
+    // Is NAME (this binding, not an inner one of the same name) ASSIGNED in
+    // `e`? Every assignment whose target's root is NAME is rewritten to a bare
+    // `NAME`, every other occurrence of NAME erased; the scope-aware free-name
+    // walk (collectFreeVars) then finds NAME free only at an assignment of the
+    // outer binding.
+    let assignedIn (name: string) (e: Expr) =
+        let rec root (x: Expr) =
             match x.Kind with
-            | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, args)
-                    when n = name && not args.IsEmpty
-                         && args |> List.forall (fun a -> match a.Kind with ExprKind.ExprWildcard -> false | _ -> true) ->
-                Some (mkExpr x.Span (ExprKind.ExprTuple (args |> List.map (mapPre dropCalls))))
+            | ExprKind.ExprVar n -> Some n
+            | ExprKind.ExprApp (f, _) -> root f
+            | ExprKind.ExprField (y, _) | ExprKind.ExprTupleIndex (y, _) | ExprKind.ExprTyped (y, _) -> root y
             | _ -> None
-        Set.contains name (collectFreeVars Set.empty (mapPre dropCalls e))
-    let bodies = ResizeArray<Expr>()
+        let marker (x: Expr) = mkExpr x.Span (ExprKind.ExprVar name)
+        let rec rw (x: Expr) : Expr = mapPre f x
+        and f (x: Expr) : Expr option =
+            match x.Kind with
+            | ExprKind.ExprAssign (l, r) when root l = Some name ->
+                Some (mkExpr x.Span (ExprKind.ExprTuple [ marker x; rw r ]))
+            | ExprKind.ExprVar n when n = name -> Some (mkExpr x.Span (ExprKind.ExprLit (LitBool true)))
+            | ExprKind.ExprBlock (ss, fin) ->
+                let rec stmt (s: Stmt) : Stmt =
+                    match s with
+                    | StmtSpanned (inner, sp) -> StmtSpanned (stmt inner, sp)
+                    | StmtAssign (l, _, r) when root l = Some name -> StmtExpr (mkExpr x.Span (ExprKind.ExprTuple [ marker x; rw r ]))
+                    | StmtAssign (l, op, r) -> StmtAssign (rw l, op, rw r)
+                    | StmtLet b -> StmtLet { b with Value = rw b.Value }
+                    | StmtExpr y -> StmtExpr (rw y)
+                    | StmtForIn (v, range, body) -> StmtForIn (v, rw range, body |> List.map stmt)
+                Some (mkExpr x.Span (ExprKind.ExprBlock (ss |> List.map stmt, Option.map rw fin)))
+            | _ -> None
+        Set.contains name (collectFreeVars Set.empty (rw e))
+    let mutable any = false
+    // Nested functions already in the block (a `function`, or a named lambda
+    // marked here): a lambda whose body names one keeps the one-value reading
+    // (a nested generic function referenced from another one's lifted
+    // specialization is emitted out of its scope: basic/597, gap row).
+    let nested = System.Collections.Generic.HashSet<string>()
+    // ...and so does one whose body names ANY let-bound lambda of the block (a
+    // nested function calling a one-value lambda with its generic parameter is
+    // left unresolved: basic/597's `g` over `f`, gap row).
+    let letLambdas = System.Collections.Generic.HashSet<string>()
+    let recordLetLambda (raw: Stmt) =
+        match unwrapStmt raw with
+        | StmtLet lb ->
+            (match lb.Pattern.Kind, lb.Value.Kind with
+             | PatternKind.PatVar n, ExprKind.ExprLambda _ -> letLambdas.Add n |> ignore
+             | _ -> ())
+        | _ -> ()
     let marked =
         arr |> Array.mapi (fun i raw ->
+          let decided =
             match unwrapStmt raw with
+            | StmtLet b when b.Mutability = BindConst ->
+                (match b.Pattern.Kind, b.Value.Kind with
+                 | PatternKind.PatVar name, ExprKind.ExprLambda _ -> nested.Add name |> ignore
+                 | _ -> ())
+                raw
             | StmtLet b when b.Mutability = BindLet && b.Type.IsNone ->
                 (match b.Pattern.Kind, b.Value.Kind with
+                 // (A `where` clause is kernel metadata -- comm / omp -- that rides
+                 // the lambda VALUE into a loop; a nested function's kernel instance
+                 // does not carry it: basic/012's triangle came back square.)
                  | PatternKind.PatVar name, ExprKind.ExprLambda (parms, None, body)
                        when not parms.IsEmpty
-                            && parms |> List.forall _.Default.IsNone
-                            && parms |> List.exists _.Type.IsNone ->
+                            && parms |> List.exists _.Type.IsNone
+                            && not (collectFreeVars (parms |> List.map (_.Name) |> Set.ofList) body
+                                    |> Set.exists (fun n -> nested.Contains n || letLambdas.Contains n)) ->
                      let rest = mkExpr noSpan (ExprKind.ExprBlock (List.ofArray (arr[i + 1 ..]), finalExpr))
                      let selfRef = Set.contains name (collectFreeVars (parms |> List.map (_.Name) |> Set.ofList) body)
-                     if applications name rest >= 2 && not selfRef && not (usedAsValue name rest) then
-                         bodies.Add body
+                     // A body that uses an unannotated parameter where a declaration is
+                     // typed differently (it applies it -- an arrow: a nested function's
+                     // array instance of it is not built, its result falls to the
+                     // default width --, reads a field or component of it, or hands it
+                     // to a binary math intrinsic: namedLambdaDeclarationGap) keeps the
+                     // one-value reading.
+                     // (A field or component read is the declaration's when the lambda is
+                     // only called -- BL3024, as at top level (G542) --, and keeps the one-
+                     // value reading under any other use, as at top level.)
+                     let appliesArrow =
+                         namedLambdaGapOf false parms body
+                         || (namedLambdaGapOf true parms body && namedLambdaUsedAsValue name Set.empty rest)
+                     // ...and so does one the rest of the block holds as a VALUE
+                     // somewhere a nested generic function is not instantiated (an
+                     // argument, a tuple, a block's value, a kernel slot other than
+                     // a map's, a mask's or a sort's: namedLambdaHeldAsValue).
+                     // ...and so does one a later LET-BOUND lambda of the block names in
+                     // its body (that lambda's lifted body would call the nested function
+                     // out of its scope: basic/597, gap row).
+                     let namedByLetLambda =
+                         let found = ref false
+                         let visitStmts (ss: Stmt list) =
+                             for s in ss do
+                                 match unwrapStmt s with
+                                 | StmtLet lb ->
+                                     (match lb.Value.Kind with
+                                      | ExprKind.ExprLambda (lps, _, lbody)
+                                            when Set.contains name (collectFreeVars (lps |> List.map (_.Name) |> Set.ofList) lbody) ->
+                                          found.Value <- true
+                                      | _ -> ())
+                                 | _ -> ()
+                         visitStmts (List.ofArray arr[i + 1 ..])
+                         mapPre (fun x ->
+                             (match x.Kind with
+                              | ExprKind.ExprBlock (ss, _) -> visitStmts ss
+                              | _ -> ())
+                             None) rest |> ignore
+                         found.Value
+                     if not selfRef && not appliesArrow && not (assignedIn name rest)
+                        && not namedByLetLambda
+                        && not (namedLambdaHeldAsValue name Set.empty rest) then
+                         any <- true
+                         nested.Add name |> ignore
                          let s = StmtLet { b with Mutability = BindConst }
                          (match raw with
                           | StmtSpanned (_, sp) -> StmtSpanned (s, sp)
                           | _ -> s)
                      else raw
                  | _ -> raw)
-            | _ -> raw)
-    if bodies.Count = 0 then None else Some (List.ofArray marked, List.ofSeq bodies)
+            | _ -> raw
+          recordLetLambda raw
+          decided)
+    if any then Some (List.ofArray marked) else None
 
-/// ONE DRIVER per nest: the outermost block holding an eligible lambda runs the
-/// three checks, and every block nested in it (lexically, or through a lambda
-/// or kernel body) follows the driver's current reading instead of retrying on
-/// its own -- a failing block costs at most three checks of its nest whatever
-/// its depth (each level retrying alone was 3^depth: Codex review, 2026-11-14).
-/// The second reading therefore generalizes EVERY eligible lambda of the nest,
-/// not only the one whose applications disagreed; that is unobservable but for
-/// which lifted bodies are emitted, and only in a program that was refused.
 and inferBlock env stmts finalExpr (expectedFinal: IRType option) : TypeResult<TypedExpr> =
     match generalizableBlockLambdas stmts finalExpr with
     | None -> inferBlockCore env stmts finalExpr expectedFinal
-    | Some (generalized, _) ->
-        let mode = blockLambdaMode ()
-        match mode.Value with
-        | 1 -> inferBlockCore env stmts finalExpr expectedFinal
-        | 2 -> inferBlockCore env generalized finalExpr expectedFinal
-        | _ ->
-            let under (m: int) (f: unit -> TypeResult<TypedExpr>) =
-                mode.Value <- m
-                try f () finally mode.Value <- 0
-            let nested0 = System.Collections.Generic.HashSet<Expr>(env.Shared.NestedFunctionBodies, HashIdentity.Reference)
-            let rollback = trialRestorePoint env
-            match under 1 (fun () -> inferBlockCore env stmts finalExpr expectedFinal) with
-            | Ok t -> Ok t
-            | Error _ ->
-                rollback ()
-                let rollback = trialRestorePoint env
-                let numbersOnly0 = numbersOnlyInstanceRefusals.Value
-                match under 2 (fun () -> inferBlockCore env generalized finalExpr expectedFinal) with
-                | Ok t -> Ok t
-                | Error e2 when numbersOnlyInstanceRefusals.Value > numbersOnly0
-                                 && (match e2 with TypeMismatchErr _ | BuiltinArgErr _ -> true | _ -> false) ->
-                    // The generalized reading got past the as-written one's refusal
-                    // (a lambda used at two types) and was refused only because an
-                    // instance computes on a non-number (R10: `dbl(true)` beside
-                    // `dbl(1)`). That is the program's defect: report IT, at the
-                    // application, rather than the as-written type mismatch the
-                    // generalization exists to look past. No rollback: the module
-                    // is refused, and the span cells must keep the application's.
-                    Error e2
-                | Error _ ->
-                    rollback ()
-                    // (A body the second check marked but never reached must
-                    // not read as a nested function's in the third.)
-                    let marks = env.Shared.NestedFunctionBodies
-                    for b in List.ofSeq marks do
-                        if not (nested0.Contains b) then marks.Remove b |> ignore
-                    under 1 (fun () -> inferBlockCore env stmts finalExpr expectedFinal)
+    | Some generalized -> inferBlockCore env generalized finalExpr expectedFinal
 
 and inferBlockCore env stmts finalExpr (expectedFinal: IRType option) : TypeResult<TypedExpr> =
     let mutable curEnv = env
@@ -8037,10 +8073,10 @@ and inferBlockCore env stmts finalExpr (expectedFinal: IRType option) : TypeResu
                 // Without the range, `{ function idl(x: T) -> T = x; idl(2.0) }`
                 // bound the declaration's `T` at its first call and left a
                 // `T^1` body open (BL6001). Only `function` / `let static`
-                // lambdas (BindConst): a plain `let f = lambda` in a block stays
-                // monomorphic. (At TOP level, one that applies an unannotated
-                // parameter and is only ever applied is checked as a `function`
-                // declaration: TypeCheck.generalizeArrowLetLambdas.)
+                // lambdas (BindConst) -- and a plain `let f = lambda` bound to a
+                // name, which inferBlock marks BindConst (design-finding note 3:
+                // a named lambda is the declaration it abbreviates; at TOP level,
+                // TypeCheck.generalizeArrowLetLambdas).
                 let nestedFunction =
                     match binding.Mutability, binding.Pattern.Kind, binding.Value.Kind with
                     | BindConst, PatternKind.PatVar _, ExprKind.ExprLambda _ -> true
@@ -8187,6 +8223,7 @@ and inferBlockCore env stmts finalExpr (expectedFinal: IRType option) : TypeResu
                     let assign = assignOfBindingMut binding.Mutability
                     (blockLocalVids ()).Add varId |> ignore   // a block let (the reduce alias chase, G60)
                     curEnv.Shared.BinderValues[varId] <- tValue   // R10: aliases are followed by binder id
+                    noteIntDefaultLet curEnv binding varId tValue
                     curEnv <- bindVarFull name varId tValue.Type identity assign (Some tValue) curEnv
                     // Dist provenance: in-block dist lets (e.g. `let h =
                     // 2.0 * d` on a licensed parameter) derive from the RHS.
@@ -8206,7 +8243,7 @@ and inferBlockCore env stmts finalExpr (expectedFinal: IRType option) : TypeResu
                     let mutable subBindings : (string * IRId * IRType) list = []
                     // Shape tag handed to Lowering (see TypedAst.DestructureShape).
                     let mutable destructure = DSPositional
-                    (match stmtDestructureBindings curEnv binding.Pattern tValue.Type with
+                    (match stmtDestructureBindings curEnv binding.Pattern tValue with
                      | Error e -> err <- Some e
                      | Ok (leafEnv, leaves, shape) ->
                         curEnv <- leafEnv
@@ -8314,8 +8351,9 @@ and inferBlockCore env stmts finalExpr (expectedFinal: IRType option) : TypeResu
 /// TYPES come from the same helpers checkDecl/DeclLet reads
 /// (consDestructureLeaves, structFieldTypesOf), so the two positions cannot
 /// drift on typing rules. A non-destructuring pattern records nothing.
-and stmtDestructureBindings (env: TypeEnv) (pat: Pattern) (valueTy: IRType)
+and stmtDestructureBindings (env: TypeEnv) (pat: Pattern) (tValue: TypedExpr)
                             : TypeResult<TypeEnv * (string * IRId * IRType) list * DestructureShape> =
+    let valueTy = tValue.Type
     let mutable e = env
     let mutable subs : (string * IRId * IRType) list = []
     let bindLeaf (n: string) (ty: IRType) =
@@ -8333,24 +8371,12 @@ and stmtDestructureBindings (env: TypeEnv) (pat: Pattern) (valueTy: IRType)
         match tupleDestructureArityError env pats valueTy with
         | Some err -> Error err
         | None ->
-        let resolvedTy = e.Shared.Subst.Resolve valueTy
-        let typeList =
-            match resolvedTy with
-            | IRTTuple ts ->
-                if pats.Length = ts.Length then ts
-                else
-                    // Flat match: (x, y, z) against ((alpha,beta), gamma)
-                    let flat = IR.flattenTupleLeaves resolvedTy
-                    if pats.Length = flat.Length then flat else ts
-            | _ -> []
-        let (entries, slots) = tuplePatternSlots pats
-        for (n, posOpt, _) in entries do
-            let eTy =
-                match posOpt with
-                | Some i when i < typeList.Length -> e.Shared.Subst.Resolve(typeList[i])
-                | _ -> e.Shared.Subst.Fresh()
-            bindLeaf n eTy
-        Ok (e, subs, DSTupleAt (entries |> List.map (fun (_, _, s) -> s), slots))
+        // Each leaf, at any depth, takes the type of the component it names
+        // and reads it along its own path (tuplePatternLeaves).
+        tuplePatternLeaves env pats valueTy
+        |> Result.map (fun leaves ->
+            for (n, _, eTy) in leaves do bindLeaf n eTy
+            (e, subs, DSTupleAt (leaves |> List.map (fun (_, path, _) -> path))))
     | PatternKind.PatCons (h, t) ->
         // `let head :: tail = tup`. Flatten/typing/reject rules live in
         // consDestructureLeaves, shared with the top-level, `let static` and
@@ -8441,7 +8467,7 @@ and inferForIn (env: TypeEnv) (varName: string) (rangeExpr: Expr) (bodyStmts: St
                             // UnboundVariable.
                             let mutable subBindings : (string * IRId * IRType) list = []
                             let mutable destructure = DSPositional
-                            (match stmtDestructureBindings bodyEnv binding.Pattern tValue.Type with
+                            (match stmtDestructureBindings bodyEnv binding.Pattern tValue with
                              | Error e -> bodyErr <- Some e
                              | Ok (leafEnv, leaves, shape) ->
                                 bodyEnv <- leafEnv

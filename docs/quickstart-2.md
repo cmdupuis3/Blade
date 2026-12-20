@@ -449,7 +449,11 @@ let s01 = symmetrized(0, 1)
 let a01 = antisym(0, 1)
 // EXPECT: s01 = 2.5
 // EXPECT: a01 = -1.5
+// WARN: BL4010
 ```
+
+(Both lines draw the BL4010 advice: the result is stored dense, and the
+compiler names the clause that would pack it. The next block takes it.)
 
 `reynolds(g)` sums `g` over permutations of its *value arguments* (with
 signs, in the antisymmetric case), making the wrapped kernel commutative by
@@ -489,7 +493,11 @@ let d001 = det(0, 0, 1)      // repeated index: zero
 // EXPECT: d012 = 2.0
 // EXPECT: d102 = -2.0
 // EXPECT: d001 = 0.0
+// WARN: BL4010
 ```
+
+(The BL4010 advice here names `where anticomm(a, b, c)`: with it the 64 cells
+become the 4 strict triples.)
 
 Reynolds wraps scalar-argument lambdas; partial symmetrization over a subset
 of positions is not provided.

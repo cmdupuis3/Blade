@@ -1860,3 +1860,4 @@ and resolveTypedExprDeep (env: TypeEnv) (texpr: TypedExpr) : TypedExpr =
                 if System.Object.ReferenceEquals(r, e) then e else chase (fuel - 1) r
             | _ -> e
     chase 64 texpr
+

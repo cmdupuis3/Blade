@@ -68,23 +68,94 @@ let declaredTupleWidth (t: TypeExpr option) : int option =
 /// Deliberately silent for every other NON-tuple scrutinee: a struct,
 /// or a type still unresolved at this point is somebody else's judgement, and
 /// answering here would turn inference order into a diagnostic.
+///
+/// A pattern matches the value's TOP-LEVEL width (design-finding note 7: a
+/// nested value is destructured by a nested pattern, `let (a, b), (c, d) =
+/// ((1, 2), (3, 4))`). A join is typed flat (IR.joinTupleType, owner ruling
+/// 2026-12-20), so its legs are its top-level components like any tuple's.
 let tupleDestructureArityError (env: TypeEnv) (pats: Pattern list) (valueTy: IRType) : TypeError option =
     match env.Shared.Subst.Resolve valueTy with
     | IRTTuple ts ->
         let flat = IR.flattenTupleLeaves (IRTTuple ts)
-        if pats.Length = ts.Length || pats.Length = flat.Length then None
+        if pats.Length = ts.Length then None
         else
-            let flatNote =
+            let shape =
+                ts |> List.mapi (fun i t ->
+                    match env.Shared.Subst.Resolve t with
+                    | IRTTuple cs -> "(" + String.concat ", " (cs |> List.mapi (fun j _ -> "x" + string i + string j)) + ")"
+                    | _ -> "x" + string i)
+                |> String.concat ", "
+            let nestedNote =
                 if flat.Length <> ts.Length
-                then $" ({flat.Length} leaves when flattened)"
+                then " Its components are tuples themselves: destructure them with a nested pattern, `let " + shape + " = ...`."
                 else ""
-            Some (PatternErr ($"this `let` binds {pats.Length} names, but the value is a {ts.Length}-tuple{flatNote}. A tuple pattern needs one name per component -- or one per flattened leaf -- so write {ts.Length}, or project the components you want with `t[i]`."))
+            Some (PatternErr ($"this `let` binds {pats.Length} names, but the value is a {ts.Length}-tuple. A tuple pattern names each top-level component once.{nestedNote}"))
     // A Poly PACK is not a tuple: `let (head, tail) = args` reached IR
     // validation as a dangling reference (BL6001). The pack forms are the
     // cons pattern and structural indexing.
     | IRTPoly _ ->
         Some (PatternErr "a `Poly` pack does not destructure with a tuple pattern: write `let head :: tail = args` (the first element and the REMAINING pack), or index an element with `args[k]`.")
     | _ -> None
+
+/// THE LEAVES OF A TUPLE PATTERN, at any depth: one (name, path, type) per
+/// bound name, in binding order. `path` is the structural projection from the
+/// value to the leaf, outermost first (`((a, b), c)` binds `a` at [0; 0]), and
+/// the type is EXACTLY the type of the component the name stands at -- a leaf
+/// of a nested pattern is typed like any other binding of that component
+/// (design-finding note 7: every leaf of a nested pattern used to take a
+/// fresh variable that zonked to Float64).
+///
+/// Shared by every destructuring site (top-level `let`, `let static`, a block
+/// statement, a `let` in expression position), so the four cannot drift. A
+/// wildcard or a literal binds nothing but still covers its component, so a
+/// leaf after it keeps its own path.
+///
+/// The value side reads the same path: Lowering projects a sub-binding by
+/// chaining one structural projection per step (DSTupleAt), never by a flat
+/// leaf count.
+///
+/// The pattern matches the value's structure at every depth: its width is the
+/// value's top-level width, and a nested sub-pattern meets its component the
+/// same way (a component that is not a tuple of that width is an error). A
+/// value whose type is still open binds each name at a fresh variable along
+/// the pattern's own paths (nothing to read yet; the arity judgment above is
+/// silent on it too).
+let tuplePatternLeaves (env: TypeEnv) (pats: Pattern list) (valueTy: IRType)
+                       : Result<(string * int list * IRType) list, TypeError> =
+    let where (path: int list) = List.rev path |> List.map string |> String.concat "."
+    let rec leavesOf (path: int list) (p: Pattern) (compTy: IRType option)
+                     : Result<(string * int list * IRType) list, TypeError> =
+        match p.Kind with
+        | PatternKind.PatVar n ->
+            let ty = match compTy with Some t -> env.Shared.Subst.Resolve t | None -> env.Shared.Subst.Fresh()
+            Ok [ (n, List.rev path, ty) ]
+        | PatternKind.PatWildcard | PatternKind.PatLit _ -> Ok []
+        | PatternKind.PatTyped (inner, _) -> leavesOf path inner compTy
+        | PatternKind.PatTuple subs ->
+            match compTy |> Option.map env.Shared.Subst.Resolve with
+            | Some (IRTTuple ts) when ts.Length = subs.Length ->
+                seqLeaves path subs (ts |> List.map Some)
+            | Some (IRTTuple ts) ->
+                Error (PatternErr ($"the nested pattern at component {where path} names {subs.Length} components, but that component is a {ts.Length}-tuple. A nested pattern matches its component's own width."))
+            | Some (IRTInfer _) | None ->
+                seqLeaves path subs (subs |> List.map (fun _ -> None))
+            | Some other ->
+                Error (PatternErr ($"the nested pattern at component {where path} is a tuple pattern, but that component is not a tuple (it is {ppIRType other}). Bind it to one name instead."))
+        | _ ->
+            Error (PatternErr "a pattern nested in a `let` tuple pattern is a name, `_`, or another tuple pattern; bind the component to a name and destructure it in its own `let`.")
+    and seqLeaves (path: int list) (subs: Pattern list) (tys: IRType option list) =
+        List.zip subs tys
+        |> List.mapi (fun i (p, t) -> leavesOf (i :: path) p t)
+        |> List.fold (fun acc r ->
+            match acc, r with
+            | Ok xs, Ok ys -> Ok (xs @ ys)
+            | (Error _ as e), _ -> e
+            | _, (Error _ as e) -> e) (Ok [])
+    match env.Shared.Subst.Resolve valueTy with
+    | IRTTuple ts when ts.Length = pats.Length ->
+        seqLeaves [] pats (ts |> List.map Some)
+    | IRTTuple _ -> Ok []
+    | _ -> seqLeaves [] pats (pats |> List.map (fun _ -> None))
 
 /// Fourth family member -- see `TypeEnv.WarningLog` for the storage and why it
 /// has to live down there (its only writer is `emitWarning`, and TypeEnv cannot

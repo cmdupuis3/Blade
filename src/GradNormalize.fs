@@ -100,10 +100,10 @@ let private dropDeadLoopBindings (stmts: Stmt list) (fin: Expr option) : Stmt li
     |> fst
 
 /// The extent of an index type, when it is a literal `Idx<n>` after alias
-/// resolution. Deliberately narrow: `SymIdx`/`AntisymIdx` hand a `range`
-/// kernel PREFIX OFFSETS rather than canonical indices
-/// (`plan-ad-combinators.md` 1a), so a dense loop over them would compute the
-/// wrong cells silently -- they must fail this test and be refused by name.
+/// resolution. Deliberately narrow: a `SymIdx`/`AntisymIdx` range builds a
+/// PACKED array of its canonical cells, which a dense construction loop over
+/// the iteration space does not address -- it must fail this test and be
+/// refused by name.
 let private literalIdxExtent (ctx: Ctx) (t: TypeExpr) : int option =
     match resolveTy ctx t with
     | TyIdx { Kind = ExprKind.ExprLit (LitInt n) } -> Some (int n)
@@ -297,7 +297,7 @@ let internal expandEagerMap (fname: string) (ctx: Ctx)
                 (match literalIdxExtent ctx t with
                  | Some n -> Ok { Axes = [n]; Readers = [ fun ixs -> List.head ixs ]; Window = None }
                  | None ->
-                     err fname "reverse mode lowers `range<I>` loops over a literal `Idx<n>` only (v1): a `SymIdx`/`AntisymIdx`/compound range hands the kernel PREFIX OFFSETS rather than canonical indices, so a dense construction loop would address the wrong cells")
+                     err fname "reverse mode lowers `range<I>` loops over a literal `Idx<n>` only (v1): a `SymIdx`/`AntisymIdx`/compound range builds a PACKED or masked array (its canonical cells only), whose cells a dense construction loop over the iteration space does not address")
             | ExprKind.ExprRange _ ->
                 err fname "reverse mode lowers single-index `range<I>` loops only (v1); a multi-index `range<I, J>` is not supported -- spell it as `method_for(range<I>, range<J>)`"
             | ExprKind.ExprVar n ->

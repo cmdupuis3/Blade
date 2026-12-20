@@ -1,0 +1,13 @@
+// TEST: String Concatenation Through A Generic Wrapper
+// Design-finding note 3 (the owner's ruling of 2026-12-19: lambdas behave as
+// functions do, aside from the anonymity; formalism 4.3): the named lambda is
+// the declaration it abbreviates, so this use takes its own instance and the
+// program is accepted, as the `function` spelling is. (Before, a refusal:
+// R11, at the call `f(b)`.) `+` joins two Strings (formalism 2.4); the
+// direct spelling is functions/915.
+function outer(b) = {
+    let f = lambda(x) -> x + "!"
+    f(b)
+}
+let r = outer("a")
+// EXPECT: r = "a!"

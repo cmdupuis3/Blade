@@ -1,0 +1,15 @@
+// TEST: An Int64 Cell Through An Aliased Lambda Stays Integer At 2^53
+// Design-finding note 3 (the owner's ruling of 2026-12-19: lambdas behave as
+// functions do, aside from the anonymity; formalism 4.3): the named lambda is
+// the declaration it abbreviates, so this use takes its own instance and the
+// program is accepted, as the `function` spelling is. (Before, a refusal:
+// R11, at the kernel's call through the alias.) The Int64 instance keeps
+// `(x + 1) - x` exact at 2^53, where double arithmetic would round it away.
+function test() = {
+    let f = lambda(x) -> (x + 1) - x
+    let g = f
+    let xs: Array<Int64 like Idx<1>> = [9007199254740992]
+    method_for(xs) <@> lambda(v) -> g(v) |> compute
+}
+let r = test()
+// EXPECT: r = [1]

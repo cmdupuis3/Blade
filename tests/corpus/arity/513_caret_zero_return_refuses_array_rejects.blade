@@ -1,0 +1,7 @@
+// TEST: a body returning an array under a declared T^0 return is refused (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: `T^0` declares a scalar
+// Design-finding note 5: `-> T^0` declares a scalar result, as `-> Float64^0`
+// does; an elementwise body over a rank-1 parameter computes an array.
+function bad(a: T^1) -> T^0 = a * 2.0
+let y = bad([2.5, 1.0])

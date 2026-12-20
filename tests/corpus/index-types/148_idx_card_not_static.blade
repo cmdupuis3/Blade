@@ -12,12 +12,12 @@
 // This is a deliberate design ruling, not an implementation limitation, so it
 // gets a test rather than a comment. Two reasons decided it:
 //
-//   1. THE EMPTINESS WARNING. A derived-empty solution set warns, because a
-//      user who believed their constraints satisfiable has written a no-op
-//      `range<R>`. That warning is only meaningful for a struct the user
-//      INTENDED as an index. Under structural eligibility it would fire at
-//      ordinary constrained records that never asked to be index types —
-//      turning a real signal into noise.
+//   1. THE EMPTINESS ERROR. A derived-empty solution set is refused (BL3040
+//      since 2026-12-20; a warning before), because a user who believed
+//      their constraints satisfiable has written a no-op `range<R>`. That
+//      refusal is only meaningful for a struct the user INTENDED as an index.
+//      Under structural eligibility it would fire at ordinary constrained
+//      records that never asked to be index types.
 //   2. NO ACTION AT A DISTANCE. Under structural eligibility, adding a bound
 //      to the last field of an unrelated struct would silently PROMOTE it to
 //      an index type and removing one would silently DEMOTE it. The plan

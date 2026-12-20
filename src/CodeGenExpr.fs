@@ -639,6 +639,9 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
     // Lowering.resolveUnseededSeedsModule replaces every one before the
     // optimizer (gap G74): reaching an emitter is an internal error.
     | IRUnseededSeed _ -> exprError "internal: an unresolved unseeded-fold seed (IRUnseededSeed) reached codegen"
+    // The guarded seed renders its seed; the fold it seeds tests the nest's
+    // extents after the fold (CodeGenBinding.reduceNonEmptyGuard; note 4).
+    | IRNonEmptySeed s -> exprToCppCore subst names s
     | IRPolyIndex (pack, idx) ->
         // For static index, use std::get; otherwise runtime indexing
         match idx with
@@ -2514,15 +2517,15 @@ and kernelLetCopy (subst: SubstMap) (names: Map<IRId, string>) (id: IRId) (value
     match value with
     | IRVar _ when Set.contains id (programMutableArrayLetsCell ()).Value ->
         let vty = stripUnits (inferExprType value)
-        // the shapes genVarAliasBinding copies (and the interpreter's
-        // isDenseCopyableArray plus VCompound): every store but sparse, ragged
-        // and dependent-index ones -- symmetric and antisymmetric pools too
+        // the shapes genVarAliasBinding copies (and the interpreter's IRLet
+        // arm): every store but a non-freeable sparse one -- symmetric and
+        // antisymmetric pools, ragged and dependent-index stores too
         let copyable =
             match vty with
             | ArrayElem at when isCompoundArrayType at || isFreeableSparseArrayType at -> true
+            | ArrayElem at when isRaggedArrayType at || isDepIdxArrayType at || declaresAsRaggedRow at -> true
             | ArrayElem at ->
                 not (isSparseArrayType at)
-                && not (isRaggedArrayType at) && not (isDepIdxArrayType at)
                 && at.IndexTypes |> List.forall (fun ix -> ix.IxKind <> IxKCompoundDynamic)
                 // a pool the copy form can allocate (no wreath class)
                 && (match classifyOutputStorage vty with
@@ -2568,6 +2571,7 @@ and kernelLetCopy (subst: SubstMap) (names: Map<IRId, string>) (id: IRId) (value
                                 allocs |> List.collect (fun m ->
                                     match m with
                                     | MatDomain n -> [ $"nested_array_utilities::deallocate_sparse({n});" ]
+                                    | MatRaggedPool (n, pool) -> [ $"nested_array_utilities::deallocate_ragged_storage({n}.data, {pool});" ]
                                     | MatPoolSpec (n, spec, elem, rank, symm, extentsName, ownedExtents) ->
                                         (match deallocArgsFor spec elem rank symm extentsName with
                                          | Ok (routine, args) ->
@@ -4388,6 +4392,34 @@ and materializeArrayCopyForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
               $$"""{{cppArrayTypeStr arrTy}} {{varName}} = { new {{elemTypeStr}}[{{source}}.size()], nested_array_utilities::share_sparse_index({{source}}.idx), {{source}}.trailing_stride };"""
               $"std::copy_n({source}.data, {source}.size(), {varName}.data);" ]
         Some (stmts, [MatDomain varName])
+     // A RAGGED ROW (a peeled row of a ragged, dependent-index or grouped
+     // array, `RaggedRow<T>`): its own cells, its length kept.
+     | ArrayElem arrTy when declaresAsRaggedRow arrTy ->
+        let source = avoidUserSpelled ($"{varName}__copy_source")
+        let stmts =
+            [ $"auto {source} = {arrName};"
+              $$"""{{cppArrayTypeStr arrTy}} {{varName}} = { new {{elemTypeStr}}[{{source}}.len > 0 ? {{source}}.len : 1], {{source}}.len };"""
+              $"std::copy_n({source}.data, {source}.len, {varName}.data);" ]
+        Some (stmts, [MatRawData (varName, None)])
+     // A RAGGED or DEPENDENT-INDEX array (`Ragged<T>`): a fresh row table over
+     // one fresh pool laid out by the row lengths, the immutable extents /
+     // lens / offsets shared -- the layout a shape-preserving ragged map
+     // produces (formalism 2.7: a second name owns its cells). Row 0 is the
+     // pool base even with no rows.
+     | ArrayElem arrTy when isRaggedArrayType arrTy || isDepIdxArrayType arrTy ->
+        let source = avoidUserSpelled ($"{varName}__copy_source")
+        let pool = avoidUserSpelled ($"{varName}__pool")
+        let rows = avoidUserSpelled ($"{varName}__rows")
+        let stmts =
+            [ $"auto {source} = {arrName};"
+              $"size_t {varName}__nrows = {source}.extents[0], {varName}__ncells = 0;"
+              $$"""for (size_t __r = 0; __r < {{varName}}__nrows; __r++) {{varName}}__ncells += {{source}}.lens[__r];"""
+              $"{elemTypeStr}* {pool} = new {elemTypeStr}[{varName}__ncells > 0 ? {varName}__ncells : 1];"
+              $"{elemTypeStr}** {rows} = new {elemTypeStr}*[{varName}__nrows > 0 ? {varName}__nrows : 1];"
+              $"{rows}[0] = {pool};"
+              $$"""for (size_t __r = 0, __o = 0; __r < {{varName}}__nrows; __o += {{source}}.lens[__r], __r++) { {{rows}}[__r] = {{pool}} + __o; std::copy_n({{source}}.data[__r], {{source}}.lens[__r], {{rows}}[__r]); }"""
+              $"{cppArrayTypeStr arrTy} {varName} = {{ {rows}, {source}.extents, {source}.lens, {source}.offsets }};" ]
+        Some (stmts, [MatRaggedPool (varName, pool)])
      | ArrayElem arrTy ->
         let rank = arrTy.IndexTypes |> List.sumBy (fun ix -> max 1 ix.Rank)
         let extentsName = $"{varName}_extents"

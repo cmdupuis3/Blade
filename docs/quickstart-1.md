@@ -225,13 +225,14 @@ Say we want an average global temperature over a
 `temps : Array<Float64 like Idx<100>, Idx<120>>`. The primitive `+` has type
 `T^0 -> T^0 -> T^0`; Blade looks at *all* the dimensions in a call before
 iterating. Adding a scalar to a 2D array wraps `+` in two loops, and so does
-calling a scalar function on two arrays of one shape — the arrays are
-co-iterated, element by element:
+calling a function written over a bare type variable `T` (any rank, taken
+whole) on two arrays of one shape — its elementwise body co-iterates them,
+element by element. (`T^0` would declare a scalar, and refuse the arrays.)
 
 ```blade prelude
 let A = [[1.0, 2.0], [3.0, 4.0]]
 let B = [[10.0, 20.0], [30.0, 40.0]]
-function add(a: T^0, b: T^0) -> T^0 = a + b
+function add(a: T, b: T) -> T = a + b
 ```
 
 ```blade

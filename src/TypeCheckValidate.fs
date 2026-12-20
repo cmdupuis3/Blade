@@ -1042,8 +1042,9 @@ let rec internal collectNumericMixErrors (env: TypeEnv) (expr: TypedExpr) : Comp
 
 /// G290 (floor round): a field read `r.n` or a literal tuple projection `r[k]`
 /// whose OBJECT is still a value of a GENERIC variable when its declaration is
-/// checked -- `function getn(r) = r.n`, a top-level `let getn = lambda(r) -> r.n`
-/// that IS that declaration (formalism 4.3), a kernel over a generic array's
+/// checked -- `function getn(r) = r.n`, a `let getn = lambda(r) -> r.n` that IS
+/// that declaration (formalism 4.3; in a block as at top level, G542, the owner's
+/// ruling of 2026-12-20), a kernel over a generic array's
 /// cells -- was typed as a variable nothing links to the parameter, so every
 /// instance computed the field at the zonk default and CONVERTED it
 /// (`getn(rs(0))` over an Int64 field 9007199254740993 printed
@@ -1053,9 +1054,12 @@ let rec internal collectNumericMixErrors (env: TypeEnv) (expr: TypedExpr) : Comp
 /// where a generic variable is still open; a read whose object a kernel slot or
 /// a call already decided (F2's settleOpenProjections) never reaches here.
 let rec internal collectGenericProjectionErrors (env: TypeEnv) (expr: TypedExpr) : CompileError list =
+    // A component of a width-only `Tuple<N>` parameter is known in every
+    // instance that reads it (SharedTables.TupleWidthSlotVars): each call
+    // handing the parameter a tuple is the call of the instance at its type.
     let genericObj (t: TypedExpr) =
         match IR.stripUnits (env.Shared.Subst.Resolve t.Type) with
-        | IRTInfer v -> env.Shared.Subst.IsPolymorphicId v
+        | IRTInfer v -> env.Shared.Subst.IsPolymorphicId v && not (env.Shared.TupleWidthSlotVars.Contains v)
         | _ -> false
     let here =
         let at = expr.Span

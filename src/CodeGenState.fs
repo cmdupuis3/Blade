@@ -1321,6 +1321,12 @@ type MaterializedAlloc =
     /// Freed with `delete[] Name`.
     | MatRawBuf of Name: string
     | MatDomain of Name: string
+    /// `Ragged<Elem> Name = { rows, ... }` whose row table and contiguous
+    /// element pool `Pool` this form allocated, its extents / lens / offsets
+    /// borrowed from the source (the second name of a ragged or
+    /// dependent-index array, formalism 2.7). Freed with
+    /// `deallocate_ragged_storage(Name.data, Pool)`.
+    | MatRaggedPool of Name: string * Pool: string
 
 /// Module-level OpenMP test-mode flag: when set, parallel loop nests emit
 /// thread-coverage instrumentation (each region records which OpenMP threads

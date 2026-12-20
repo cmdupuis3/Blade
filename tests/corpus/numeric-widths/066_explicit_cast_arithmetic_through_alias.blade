@@ -1,0 +1,14 @@
+// TEST: explicitly cast Float64 arithmetic through an alias keeps its own instance
+// Design-finding note 3 (the owner's ruling of 2026-12-19: lambdas behave as
+// functions do, aside from the anonymity; formalism 4.3): the named lambda is
+// the declaration it abbreviates, so each call -- direct, through the alias, or
+// a map's kernel -- takes its own instance and nothing converts. (Before, a
+// refusal: the one lambda value decided by its first use.)
+// An explicit cast is a fixed-width VALUE (G275): the alias call is the
+// Float64 instance and `h(Float32(2.0))` the Float32 one; nothing narrows.
+let h = lambda(v) -> v
+let saved = h
+let a = saved(Float64(1e100) + Float64(1e100))
+let b = h(Float32(2.0))
+// EXPECT: a = 2e+100
+// EXPECT: b = 2.0

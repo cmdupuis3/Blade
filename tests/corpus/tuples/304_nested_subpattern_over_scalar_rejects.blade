@@ -1,0 +1,6 @@
+// TEST: Nested Subpattern Over A Scalar Component (rejects)
+// ERROR: BL3004
+// Design-finding note 7 (T2): a nested sub-pattern needs a tuple component.
+// Component 0 of `(1, (3, 4))` is an Int32, so `(a, b)` at that position is
+// refused; bind it to one name.
+let (a, b), d = (1, (3, 4))

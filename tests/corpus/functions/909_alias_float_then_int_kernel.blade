@@ -1,0 +1,17 @@
+// TEST: An Aliased Lambda Given A Float Then An Int64 Cell
+// Design-finding note 3 (the owner's ruling of 2026-12-19: lambdas behave as
+// functions do, aside from the anonymity; formalism 4.3): the named lambda is
+// the declaration it abbreviates, so this use takes its own instance and the
+// program is accepted, as the `function` spelling is. (Before, a refusal:
+// R11, `g(3.0)` having made the parameter a Float64.) `g(3.0)` is the Float32
+// instance (`x / 2` = 1.5) and the kernel's `g(v)` the Int64 one (integer division).
+function test() = {
+    let f = lambda(x) -> x / 2
+    let g = f
+    let a = g(3.0)
+    let xs: Array<Int64 like Idx<2>> = [3, 5]
+    let ys = method_for(xs) <@> lambda(v) -> g(v) |> compute
+    (a, ys)
+}
+let r = test()
+// EXPECT: r = (1.5, [1, 2])

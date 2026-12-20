@@ -1,0 +1,25 @@
+// TEST: Tuple Parameter Takes One Tuple Argument
+// Owner ruling 2026-12-20 (ledger G543): the direct-call regroup is retired.
+// A tuple parameter takes ONE tuple argument at a direct call, as it does at
+// the `<@>` seam: the written grouping or a bound tuple. A direct call never
+// splices, so `two(t)` on two plain parameters stays a type mismatch
+// (diagnostics), and `two(1.0, 2.0)` is the ordinary call.
+function addPair(p: Tuple<2>) -> Float64 = p[0] + p[1]
+function mix(x: Float64, p: Tuple<2>) -> Float64 = x * 100.0 + p[0] * 10.0 + p[1]
+function written(p: (Float64, Float64)) -> Float64 = p[0] * p[1]
+function two(x: Float64, y: Float64) -> Float64 = x + y
+let b: Float64 = 1.0
+let c: Float64 = 2.0
+let t = (b, c)
+let s1 = addPair((b, c))
+let s2 = addPair(t)
+let s3 = mix(3.0, (b, c))
+let s4 = mix(3.0, t)
+let s5 = written((Float64(3.0), Float64(4.0)))
+let s6 = two(1.0, 2.0)
+// EXPECT: s1 = 3.0
+// EXPECT: s2 = 3.0
+// EXPECT: s3 = 312.0
+// EXPECT: s4 = 312.0
+// EXPECT: s5 = 12.0
+// EXPECT: s6 = 3.0

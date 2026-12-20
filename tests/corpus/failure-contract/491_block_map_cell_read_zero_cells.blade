@@ -9,13 +9,15 @@
 // the read, so nothing fails.
 // Lanes today (claude/d6-f-off): C++, LLVM and the interpreter agree.
 // ----------------------------------------------------------------------------
+// Migrated by design-finding note 4 (ruled 2026-12-19): the empty range is a run-time fact (a written `0..0` is BL3039).
+let n0 = Int64(floor(0.5))
 type I = Idx<4>
 let ys: Array<Int64 like I> = [10, 20, 30, 40]
 let z: Array<Int64 like I> = [1, 0, 1, 1]
 let r = {
     let badb = method_for(z) <@> lambda(v) -> 1 / v
     let hb = lambda(q: Int64) -> q + badb(0)
-    let zs = method_for(0..0) <@> lambda(i) -> hb(Int64(i)) |> compute
+    let zs = method_for(0..n0) <@> lambda(i) -> hb(Int64(i)) |> compute
     extents(zs)
 }
 // EXPECT: ys = [10, 20, 30, 40]

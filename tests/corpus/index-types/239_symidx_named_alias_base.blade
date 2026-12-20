@@ -23,14 +23,14 @@ let B: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
 // Symmetric: triangular pool, canonical cells only.
 let symAlias = method_for(range<SymIdx<2, N3>>) <@> lambda(i, j) -> A(i) * A(j) |> compute
 let symLiteral = method_for(range<SymIdx<2, 3>>) <@> lambda(i, j) -> B(i) * B(j) |> compute
-// EXPECT: symAlias = [[1.0, 2.0, 3.0], [2.0, 4.0], [3.0]]
-// EXPECT: symLiteral = [[1.0, 2.0, 3.0], [2.0, 4.0], [3.0]]
+// EXPECT: symAlias = [[1.0, 2.0, 3.0], [4.0, 6.0], [9.0]]
+// EXPECT: symLiteral = [[1.0, 2.0, 3.0], [4.0, 6.0], [9.0]]
 
 // Antisymmetric twin: same arm, strict simplex with no stored diagonal.
 let antiAlias = method_for(range<AntisymIdx<2, N3>>) <@> lambda(i, j) -> A(i) - A(j) |> compute
 let antiLiteral = method_for(range<AntisymIdx<2, 3>>) <@> lambda(i, j) -> B(i) - B(j) |> compute
-// EXPECT: antiAlias = [[0.0, -1.0], [1.0], []]
-// EXPECT: antiLiteral = [[0.0, -1.0], [1.0], []]
+// EXPECT: antiAlias = [[-1.0, -2.0], [-1.0], []]
+// EXPECT: antiLiteral = [[-1.0, -2.0], [-1.0], []]
 
 // BACKWARD COMPATIBILITY: a `let static` name in the same slot is a VALUE, it
 // resolves first, and it still means "extent 3" -- an anonymous dense base.
@@ -41,4 +41,4 @@ let antiLiteral = method_for(range<AntisymIdx<2, 3>>) <@> lambda(i, j) -> B(i) -
 // warning and not three.
 let static n: Int64 = 3
 let byExtent = method_for(range<SymIdx<2, n>>) <@> lambda(i, j) -> A(i) + A(j) |> compute
-// EXPECT: byExtent = [[2.0, 3.0, 4.0], [3.0, 4.0], [4.0]]
+// EXPECT: byExtent = [[2.0, 3.0, 4.0], [4.0, 5.0], [6.0]]

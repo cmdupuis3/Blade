@@ -1,0 +1,27 @@
+// TEST: Nested Pattern Matches Value Depth
+// Design-finding note 7 (T2): a tuple pattern matches the value's structure
+// at every depth. Over `((1, 2), (3, 4))`, two names bind the two pairs and a
+// nested pattern binds the four Int32 leaves; four flat names are refused
+// (tuples/302). A join is no exception: an infix join chain is the FLAT tuple
+// of its legs (owner ruling 2026-12-20, ledger G544), so three names match a
+// three-leg join by width, named or not.
+let p, q = ((1, 2), (3, 4))
+let (a, b), (c, d) = ((1, 2), (3, 4))
+let s = a + b + c + d
+let x = Float64([1.0, 2.0, 3.0])
+let l = method_for(x)
+let (s0, s1, s2) = reduce((l <@> lambda(v) -> v) <&!> (l <@> lambda(v) -> v * v) <&!> (l <@> lambda(v) -> v / v), (+))
+let j = reduce((l <@> lambda(v) -> v) <&!> (l <@> lambda(v) -> v * v) <&!> (l <@> lambda(v) -> v / v), (+))
+let (j0, j1, j2) = j
+// EXPECT: p = (1, 2)
+// EXPECT: q = (3, 4)
+// EXPECT: a = 1
+// EXPECT: d = 4
+// EXPECT: s = 10
+// EXPECT: s0 = 6.0
+// EXPECT: s1 = 14.0
+// EXPECT: s2 = 3.0
+// EXPECT: j = (6.0, 14.0, 3.0)
+// EXPECT: j0 = 6.0
+// EXPECT: j1 = 14.0
+// EXPECT: j2 = 3.0

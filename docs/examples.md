@@ -153,9 +153,12 @@ let p01 = packed(1, 0)
 // EXPECT: a01 = -1.5
 // EXPECT: a10 = 1.5
 // EXPECT: p01 = 2.5
+// WARN: BL4010
 ```
 
-With DISTINCT arrays the output is dense and not index-symmetric even with the
+The two clause-free forms draw the BL4010 advice: the same array sits in both
+positions, so the compiler names the `where comm(x, y)` / `where anticomm(x, y)`
+clause that would pack the result. With DISTINCT arrays the output is dense and not index-symmetric even with the
 clause: identity is still required.
 
 ## 7. Stencil smoothing

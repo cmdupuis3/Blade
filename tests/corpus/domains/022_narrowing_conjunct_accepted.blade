@@ -1,0 +1,23 @@
+// TEST: A conjunct that narrows a field's declared bounds is legal; only one that leaves no cell is refused
+// G537 (owner ruling 2026-12-20): a `where` conjunct over a field already
+// bounded by its type is BL3040 only when the struct is left with no cell
+// (sql-reduce/069, index-types/266). Narrowing is not that: `where x < 2` on
+// 0 .. 2 keeps x = 0 and 1, and `where i < j && j <= 1` on two 0 .. 3 fields
+// keeps the single cell (0, 1). Both iterate, and an unseeded fold over them
+// has cells, so it folds.
+static struct Low { x: Int64<min=0, max=2> } where x < 2
+let static low_card = idx_card(Low)
+let low_sum = reduce(method_for(range<Low>) <@> lambda(x) -> x + 10, (+))
+let low = method_for(range<Low>) <@> lambda(x) -> x * x |> compute
+let low_count = extents(low)
+static struct One {
+    i: Int64<min=0, max=3>,
+    j: Int64<min=0, max=3>
+} where i < j && j <= 1
+let static one_card = idx_card(One)
+let one_sum = reduce(method_for(range<One>) <@> lambda(i, j) -> 10 * i + j, (+))
+// EXPECT: low_card = 2
+// EXPECT: low_sum = 21
+// EXPECT: low_count = 2
+// EXPECT: one_card = 1
+// EXPECT: one_sum = 1

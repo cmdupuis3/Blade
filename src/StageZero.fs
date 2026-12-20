@@ -66,10 +66,15 @@ let private noteBinding (t: Tables) (b: TypedBinding) =
     match b.Value.Kind with
     | TExprTuple es ->
         b.SubBindings |> List.iteri (fun k (_, id, _) ->
+            // A leaf of a nested pattern reads a component's component: only a
+            // top-level leaf is one of the written components here.
             let slot =
                 match b.Destructure with
                 | DSPositional -> Some k
-                | DSTupleAt (comps, _) -> List.tryItem k comps
+                | DSTupleAt paths ->
+                    match List.tryItem k paths with
+                    | Some [ s ] -> Some s
+                    | _ -> None
                 | DSConsRest -> None
             match slot |> Option.bind (fun s -> List.tryItem s es) with
             | Some e -> t.Components[id] <- e

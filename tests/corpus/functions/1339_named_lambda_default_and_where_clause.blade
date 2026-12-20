@@ -1,0 +1,14 @@
+// TEST: a named lambda's default and where clause are the declaration's
+// Design-finding note 3 (formalism 4.3): `let f = lambda(a, b = 2.0) -> a * b`
+// is `function f(a, b = 2.0) = a * b`; `let m = lambda(x, y) where comm(x, y)`
+// is a commuting declaration, used as a kernel and called directly.
+let f = lambda(a, b = 2.0) -> a * b
+let r1 = f(1.5)
+let r2 = f(2.5, 1.0)
+let m = lambda(x, y) where comm(x, y) -> x * y
+let g = method_for([1.0, 2.0], [1.0, 2.0]) <@> m |> compute
+let s = m(2, 3)
+// EXPECT: r1 = 3.0
+// EXPECT: r2 = 2.5
+// EXPECT: g = [[1.0, 2.0], [2.0, 4.0]]
+// EXPECT: s = 6

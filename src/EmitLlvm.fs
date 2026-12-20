@@ -10084,11 +10084,17 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
                         let v =
                             match el.Virtual with
                             | VirtualRange offset ->
+                                // The ABSOLUTE coordinate, as a real array's
+                                // dense read takes it: on a level of
+                                // range<SymIdx> / range<AntisymIdx> that is the
+                                // canonical index (formalism 7.3), on a plain
+                                // level the counter. The C++ lane's
+                                // VirtualRange arm binds the same value.
                                 let off =
                                     match offset with
                                     | Some o -> Blade.IRPrint.tryEvalIntIR o |> Option.defaultValue 0L
                                     | None -> 0L
-                                addI64 c2 (idxs[li]) { Reg = string off; Ty = ScI64 }
+                                addI64 c2 (absoluteAt c2 li idxs) { Reg = string off; Ty = ScI64 }
                             | VirtualReverse ->
                                 let d = freshReg c2
                                 ln c2 (renderBin { Dest = d; Opcode = "sub"; Flags = ""; Ty = ScI64
@@ -11425,6 +11431,12 @@ and private emitOrbitAction (c: Ctx) (p: Blade.OrbitFold.ActionPlan) (pool: ArrV
 /// answers a flat pack of scalars, which is how "several statistics in one
 /// pass" costs one traversal.
 and private emitReduceCompute (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExpr) (initExpr: IRExpr) : Val list =
+    // A GUARDED fold (design-finding note 4: an unseeded fold over a
+    // computation not proved to have a cell fails BL8003 over none): this
+    // lane has no empty-fold test for it, so it declines and the C++ lane,
+    // which tests the nest's extents, runs the program.
+    if isGuardedFoldSeed initExpr then
+        refuse "an unseeded fold over a computation that may have no cell (its BL8003 empty test is built in the C++ lane and the interpreter)"
     // G41: a fold over a deferred computation whose kernels WRITE keeps its
     // serial chain in this lane too (no fold FMF), as the C++ lane does.
     let saved = c.Scope.FoldOperandWrites

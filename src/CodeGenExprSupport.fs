@@ -1848,12 +1848,13 @@ let programCallbackArgsCell () : Map<IRId, IRExpr list> ref = (emission ()).Fact
 /// The emission state's `Facts.ProgramMutableArrayLets` (CppEmission, CodeGenState.fs).
 let programMutableArrayLetsCell () : Set<IRId> ref = (emission ()).Facts.ProgramMutableArrayLets
 
-/// The dense, plain-index array shapes whose assignable let deep-copies its
-/// initializer (the shapes genVarAliasBinding / the interpreter copy; a
-/// compound / ragged / dependent-index store keeps the historical alias).
+/// The plain-index array shapes, dense or ragged / dependent-index, whose
+/// assignable let deep-copies its initializer in every lane
+/// (genVarAliasBinding, the interpreter's IRLet arm, the LLVM lane's copyArr;
+/// formalism 2.7).
 let isDenseCopyLetType (t: IRType) : bool =
     match t with
-    | ArrayElem at -> at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
+    | ArrayElem at -> isPlainOrRaggedCopyIndexList at.IndexTypes
     | _ -> false
 
 /// `let x = Z` (Z an existing dense array) whose x is assignable: x holds a

@@ -5,10 +5,12 @@
 // ran ZERO times saw `a` (6.0) instead of `out` (0.0). Every rebinding of an
 // outer array inside a loop body is now refused by name and the C++ lane
 // takes the program (`after` = 0.0 in every lane).
+// Migrated by design-finding note 4 (ruled 2026-12-19): the empty range is a run-time fact (a written `0..0` is BL3039).
+let n0 = Int64(floor(0.5))
 type C = Idx<3>
 let a: Array<Float64 like C> = [1.0, 2.0, 3.0]
 let mut out: Array<Float64 like C> = [0.0, 0.0, 0.0]
-let got = reduce(method_for(0..0) <@> lambda(t) -> {
+let got = reduce(method_for(0..n0) <@> lambda(t) -> {
     out = a
     Float64(t)
 }, (+), 0.0)

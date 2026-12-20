@@ -328,7 +328,9 @@ let runStructIdxSpecTests () : BlockResult =
         [ structDecl "Nope" true
               [ fieldHalfOpen "a" (lit 0L) (lit 4L); fieldHalfOpen "b" (lit 0L) (lit 4L) ]
               [ bin OpEq (bin OpMul (lit 2L) (v "a")) (bin OpAdd (bin OpMul (lit 2L) (v "b")) (lit 1L)) ] ]
-    check "idx_card of an unsatisfiable static struct folds to 0 (no error, no warning)"
+    // The COUNTING layer counts an unsatisfiable struct as 0; the type checker
+    // refuses its declaration (BL3040, G537), so no program reaches this fold.
+    check "the counting layer folds idx_card of an unsatisfiable static struct to 0"
           (foldIdxCard (envOf emptyDecls) (v "Nope") = Ok (SVInt 0L)) ""
 
     // THE DEPENDENCY EDGE. `let static C = idx_card(R)` names no static at

@@ -74,8 +74,8 @@ let peelRowPragma = CodeGenLoopNest.peelRowPragma
 /// Rebuilding at the return keeps the FLAT convention everywhere the emitters
 /// own (accumulators, TupleChildren, destructures) and pays the one nesting
 /// exactly where the ABI demands it. The caller needs no change: its
-/// destructure already navigates the nested declared type (TypeCheck's
-/// flatTupleLeafPaths and CodeGen's flat IRTupleProj arm agree on that path),
+/// destructure already navigates the nested declared type (TypeCheckIde's
+/// tuplePatternLeaves paths and CodeGen's flatTupleProjection agree on it),
 /// which is precisely why it was the RETURN that was wrong, not the read.
 ///
 /// Applicability is deliberately narrow -- a registered flat-children entry
@@ -4935,10 +4935,14 @@ let genPrintStatements (modul: IRModule) : string list =
                 //       rectangular (one scalar per outer iteration) -- flat print.
                 //   (c) Sub-view binding (Value is IRIndex, e.g. r(1)): neither
                 //       was emitted; printing would reference undefined names -- skip.
+                //   (d) A second name (Value is IRVar): its own copy of the
+                //       source's rows with the source's lens/extents (formalism
+                //       2.7), or the source's wrapper under the read-only alias
+                //       plan -- printed like the literal.
                 let isRaggedLiteralBinding =
                     (isRaggedArrayType arrType || isDepIdxArrayType arrType) &&
                     (match b.Value with
-                     | IRArrayLit _ -> true
+                     | IRArrayLit _ | IRVar _ -> true
                      | _ -> false)
                 // A FULL compound read that leaves trailing dims (B((i,j)) or
                 // B((i,j), _) on Array<T like CompoundIdx<m>, Idx<...>>) binds
@@ -4979,7 +4983,7 @@ let genPrintStatements (modul: IRModule) : string list =
                 // `.len`, so it is printable directly.
                 let isRaggedRowBinding =
                     isRaggedRowType arrType &&
-                    (b.Value.IsIRIndex)
+                    (b.Value.IsIRIndex || b.Value.IsIRVar)
                 // A GROUPED array (group_by, or a copy of one): rows are
                 // slices of one CSR pool whose lengths live in the grouping's
                 // offsets -- the value's own inner extent is the ragged

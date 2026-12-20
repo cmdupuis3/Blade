@@ -1052,15 +1052,18 @@ let runOrbitScatterTests () : BlockResult =
             if repro && not negZero then fail name "no identity seed in the REPRO emission (the strict route would keep +0.0)"
             elif not repro && negZero then fail name "a -0.0 seed in the LICENSED emission (the base seed must be kept byte for byte)"
             else pass name (if repro then "identity seeds present" else "no -0.0 anywhere in the emission")
-        // (3) the empty deferred fold: its identity on the strict route, the base on the licensed one
+        // (3) the empty deferred fold. It returned its seed (the identity on the
+        // strict route, the base on the licensed one) until design-finding note
+        // 4 (ruled 2026-12-19): an unseeded fold over no cells fails BL8003,
+        // stored or deferred, on every route and in every lane. The operand is
+        // empty at run time (a written Idx<0> / [] is BL3039).
         let emptySrc =
-            "type Z = Idx<0>\nlet empty: Array<Float64 like Z> = []\n"
+            "let n0 = Int64(floor(0.5))\nlet empty = Float64(0..n0) |> compute\n"
             + "let s = reduce(method_for(empty) <@> lambda(q) -> q * 1.0, (+))\n"
         use _pe = pinEnv "BLADE_PRINT" "s"
         for (lane, repro) in [ ("cpp", true); ("cpp", false); ("llvm", true); ("llvm", false) ] do
             let lname = if lane = "cpp" then "C++" else "LLVM"
-            let wantBits = if repro then "8000000000000000" else "0000000000000000"
-            let name = $"""G74 route, {lname} {(if repro then "REPRO" else "default")}: an EMPTY deferred unseeded fold is #{wantBits}"""
+            let name = $"""G74 route, {lname} {(if repro then "REPRO" else "default")}: an EMPTY deferred unseeded fold fails BL8003"""
             if lane = "llvm" && not llvmOn then skip name "no clang (BLADE_LLVM_CLANG)"
             else
             use _rp = pinEnv "BLADE_FP_REPRO" (if repro then "1" else null)
@@ -1070,11 +1073,9 @@ let runOrbitScatterTests () : BlockResult =
             | Error e -> fail name e
             | Ok (exe, _) ->
             match runAt exe "1" None with
-            | Error e -> fail name ("run: " + e)
-            | Ok (out, _) ->
-            match Map.tryFind "s" (bitsOf out) with
-            | Some b when b = wantBits -> pass name $"s = #{b}"
-            | other -> fail name $"""s = #{(match other with Some b -> b | None -> "<missing>")}, wanted #{wantBits}"""
+            | Error e when e.Contains "BL8003" -> pass name "aborts BL8003"
+            | Error e -> fail name ("run failed without BL8003: " + e)
+            | Ok (out, _) -> fail name ("ran to completion, wanted BL8003: " + out.Trim())
         // (4) THE EFFECTIVE ROUTE, witnessed in every lane (W4B-D; the second
         // Codex look of W4-3, NEW 1 / NEW 2 / scope): one program per case,
         // built C++ and LLVM and run through the interpreter, in the default
@@ -1231,7 +1232,7 @@ let runOrbitScatterTests () : BlockResult =
         // (4f) the EMPTY deferred fold in the DEFAULT interpreter: the licensed
         // base seed, +0.0 (the compiled default lanes are pinned above; the
         // REPRO interpreter below)
-        let edName = "G74 route, interpreter (default-lowered): an EMPTY deferred unseeded fold prints 0.0"
+        let edName = "G74 route, interpreter (default-lowered): an EMPTY deferred unseeded fold fails BL8003"
         // (4g) G80 twin hygiene (second look of W4B-D, finding 2): a named
         // kernel whose body lifts a lambda capturing its PARAMETER, folded in a
         // repro body -- the twin shares the parameter ids, so the capture binds
@@ -1280,23 +1281,21 @@ let runOrbitScatterTests () : BlockResult =
             | Error e -> fail edName ("lower: " + e)
             | Ok ir ->
                 match (try Ok (Blade.Interp.Run.runProgram ir "oempty_interp_d" Blade.Interp.Value.defaultLimits) with ex -> Error ex.Message) with
-                | Error e -> fail edName ("interpreter raised: " + e)
-                | Ok res ->
-                    match Map.tryFind "s" (linesOfOut res.Stdout) with
-                    | Some "0.0" -> pass edName "s = 0.0"
-                    | other -> fail edName $"""s = {(match other with Some x -> x | None -> "<missing>")}, wanted 0.0"""
+                | Error e when e.Contains "BL8003" -> pass edName "the interpreter raised BL8003"
+                | Error e -> fail edName ("interpreter raised without BL8003: " + e)
+                | Ok res when res.ExitCode <> 0 && (res.Stdout + res.Stderr).Contains "BL8003" -> pass edName "aborts BL8003"
+                | Ok res -> fail edName $"wanted BL8003, got exit {res.ExitCode}: {res.Stdout.Trim()} {res.Stderr.Trim()}"
         edProbe ()
-        let ename = "G74 route, interpreter (REPRO-lowered): an EMPTY deferred unseeded fold prints -0.0"
+        let ename = "G74 route, interpreter (REPRO-lowered): an EMPTY deferred unseeded fold fails BL8003"
         use _rp = pinEnv "BLADE_FP_REPRO" "1"
         match (try lower emptySrc with ex -> Error ex.Message) with
         | Error e -> fail ename ("lower: " + e)
         | Ok ir ->
             match (try Ok (Blade.Interp.Run.runProgram ir "oempty_interp" Blade.Interp.Value.defaultLimits) with ex -> Error ex.Message) with
-            | Error e -> fail ename ("interpreter raised: " + e)
-            | Ok res ->
-                match Map.tryFind "s" (linesOfOut res.Stdout) with
-                | Some "-0.0" -> pass ename "s = -0.0"
-                | other -> fail ename $"""s = {(match other with Some x -> x | None -> "<missing>")}, wanted -0.0"""
+            | Error e when e.Contains "BL8003" -> pass ename "the interpreter raised BL8003"
+            | Error e -> fail ename ("interpreter raised without BL8003: " + e)
+            | Ok res when res.ExitCode <> 0 && (res.Stdout + res.Stderr).Contains "BL8003" -> pass ename "aborts BL8003"
+            | Ok res -> fail ename $"wanted BL8003, got exit {res.ExitCode}: {res.Stdout.Trim()} {res.Stderr.Trim()}"
     routeLeg ()
     // ---- THE ROW ORBIT ACTION (round 3, D-P2 / gap G73) ---------------------
     // A generated program of rank-2 ROW ACTIONS `a<k> = method_for(range<V>)

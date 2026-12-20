@@ -1,0 +1,15 @@
+// TEST: A Block Lambda Called At Int32 And At A Generic Int64 Keeps Both Widths
+// Design-finding note 3 (the owner's ruling of 2026-12-19: lambdas behave as
+// functions do, aside from the anonymity; formalism 4.3): the named lambda is
+// the declaration it abbreviates, so this use takes its own instance and the
+// program is accepted, as the `function` spelling is. (Before, a refusal:
+// R11, `f(1)` having decided an Int32 parameter.) `f(1)` is the Int32
+// instance and `f(b)` the Int64 one: 2 * 5000000000 does not wrap.
+function outer(b) = {
+    let f = lambda(x) -> x + x
+    let a = f(1)
+    f(b)
+}
+let big: Int64 = 5000000000
+let r = outer(big)
+// EXPECT: r = 10000000000

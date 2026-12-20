@@ -1,5 +1,4 @@
 // TEST: Keys of a closed-form domain are ranked by runs, negative keys included
-// WARN: BL4010
 static struct Strip {
     x: Int64<min=-5, max=5>, y: Int64<min=-5, max=5>
 } where 3 * y <= x && 3 * y >= x - 2
@@ -22,13 +21,9 @@ let fallback = thin((4, 2, 0))
 static struct Line { x: Int64<min=-3, max=3> } where x <= 1
 let line = method_for(range<Line>) <@> lambda(x) -> x * x |> compute
 let rank_one = line(-2)
-static struct Empty { x: Int64<min=0, max=2> } where x < 0
-let empty = method_for(range<Empty>) <@> lambda(x) -> x |> compute
-let empty_count = extents(empty)
 // EXPECT: negative = -2
 // EXPECT: strip_total = -4
 // EXPECT: corner = 418
 // EXPECT: middle_sum = 1050
 // EXPECT: fallback = 6
 // EXPECT: rank_one = 4
-// EXPECT: empty_count = 0

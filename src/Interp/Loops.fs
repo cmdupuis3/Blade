@@ -368,7 +368,7 @@ and private forceAt (st: InterpState) (cellRead: bool) (v: Value) : Value =
                          (match st.Global |> Option.bind (fun g -> envTryFind g srcId) with
                           | Some srcCell ->
                               (match force st denv srcCell.V with
-                               | VArray ba when Core.isDenseCopyableArray ba -> VArray (copyBladeArray ba)
+                               | VArray ba -> VArray (copyBladeArray ba)
                                | VCompound cv -> VCompound { cv with Data = copyStore cv.Data }
                                | other -> other)
                           | None -> forceExpr st denv expr)
@@ -411,7 +411,7 @@ and private forceAt (st: InterpState) (cellRead: bool) (v: Value) : Value =
                      (match st.Global |> Option.bind (fun g -> envTryFind g srcId) with
                       | Some srcCell ->
                           (match force st denv srcCell.V with
-                           | VArray ba when Core.isDenseCopyableArray ba -> VArray (copyBladeArray ba)
+                           | VArray ba -> VArray (copyBladeArray ba)
                            | VCompound cv -> VCompound { cv with Data = copyStore cv.Data }
                            | other -> other)
                       | None -> forceExpr st denv expr)
@@ -746,20 +746,19 @@ and private forceParallelTree (st: InterpState) (env: Env) (expr: IRExpr) (wrapp
         raise (InterpUnsupported "functor-map wrapper over a parallel/fusion tree")
     forceTreeShaped st env expr
 
-/// Force a parallel/fusion tree to a structured tuple mirroring the tree
-/// shape -- VTuple [| left; right |] per IRParallel/IRFusion node: `a <&> b
-/// <&> c` is ((a,b),c). CodeGen emits a flat make_tuple plus a TupleChildren
-/// map genTupleProjBinding consults for structural projections; the
-/// interpreter's projections are shape-driven (Core.projectStruct/
-/// projectFlat), so the value shape itself must carry the structure. A flat
-/// projection flattens through nested VTuples (countLeaves), so both
-/// destructure styles resolve identically to the compiled binary (pinned by
-/// tuple-views structural 3-way: a flat 3-tuple made structural proj 0
-/// returned leaf a instead of (a,b) -- BL8003 downstream).
+/// Force a parallel/fusion tree to the FLAT tuple of its legs (owner ruling
+/// 2026-12-20, IR.joinTupleType): `a <&> b <&> c` is (a, b, c), and a leg
+/// whose TYPE is a tuple -- a named join joined again -- contributes its
+/// components. CodeGen emits the same flat make_tuple.
 and private forceTreeShaped (st: InterpState) (env: Env) (e: IRExpr) : Value =
     match e with
     | IRParallel (l, r, _) | IRFusion (l, r) ->
-        VTuple [| forceTreeShaped st env l; forceTreeShaped st env r |]
+        let legs (x: IRExpr) =
+            let v = forceTreeShaped st env x
+            match Blade.IR.typeOf x, v with
+            | IRTTuple _, VTuple els -> List.ofArray els
+            | _ -> [ v ]
+        VTuple (Array.ofList (legs l @ legs r))
     | IRVar (id, _) ->
         (match envTryFind env id with
          | Some cell ->
@@ -2580,20 +2579,16 @@ and private interpretNest
                     (curArrays: Map<int, BladeArray>) (sliced: Set<int>) : Map<int, BladeArray> * Set<int> =
         let i = idxVals[b.Level]
         match elem.Virtual with
-        // range<I>: the param is the raw loop counter (plus a literal offset).
-        // As in CodeGen's VirtualRange arm, b.BoundDependencies / b.StrictOffset
-        // are NOT folded in, so a multi-rank slot (range<SymIdx<r,N>>) delivers
-        // packed storage coordinates -- prefix offsets, canonical[m] = p0+...+pm
-        // (+ m for antisym). Mirroring that arm is what keeps the differential
-        // gates quiet; see docs/formalism.md 7.3 for the assessment and
-        // tests/corpus/loops/170-173 for the pins. Any change to the convention
-        // must land in BOTH arms.
-        | VirtualRange (Some off) ->
-            let offV = toI64 (Core.evalExpr st kenv off)
-            paramCells[elem.ParamVarId].V <- VInt (i + offV)
-            (curArrays, sliced)
-        | VirtualRange None ->
-            paramCells[elem.ParamVarId].V <- VInt i
+        // range<I>: the param is the ABSOLUTE coordinate -- the loop counter
+        // plus the levels it is measured from plus the strict step (plus a
+        // literal offset). For a plain level that is the counter; for a level
+        // of range<SymIdx<r,N>> / range<AntisymIdx<r,N>> it is the canonical
+        // index (docs/formalism.md 7.3). CodeGen's VirtualRange arm and
+        // EmitLlvm.applyToArr bind the same value.
+        | VirtualRange off ->
+            let canonical = i + (b.BoundDependencies |> List.sumBy (fun d -> idxVals[d])) + int64 b.StrictOffset
+            let offV = match off with Some o -> toI64 (Core.evalExpr st kenv o) | None -> 0L
+            paramCells[elem.ParamVarId].V <- VInt (canonical + offV)
             (curArrays, sliced)
         | VirtualReverse ->
             paramCells[elem.ParamVarId].V <- VInt (extent - 1L - i)
@@ -2780,19 +2775,38 @@ let private resolveFusedArraySource (st: InterpState) (env: Env) (arr: IRExpr) :
 /// (value-identical to CodeGen's staggered merged nest, since leaves don't
 /// interact). Single leaf = scalar; fusion tree = a structured tuple
 /// mirroring the tree shape (same rationale as forceTreeShaped).
-let rec private forceReduceCompute (st: InterpState) (env: Env) (comp: IRExpr) (kernel: IRExpr) (seedReadIds: Set<IRId>) (seedF: unit -> Value) : Value =
+/// The cell counters of one GUARDED fold (design-finding note 4): which legs
+/// carry the guard, and one counter per guarded leg's fold kernel.
+type private FoldCellCounts = { Guarded: int -> bool; Counts: System.Collections.Generic.List<int64 ref> }
+
+/// `cells`: the cell counters of a GUARDED fold (an `IRNonEmptySeed` seed,
+/// design-finding note 4): each leg whose seed is guarded gets its own
+/// counter, every application of that leg's fold kernel counts one cell, and
+/// the caller refuses the fold when a guarded leg folded none (BL8003). An
+/// explicitly seeded leg of a join is not counted.
+let rec private forceReduceCompute (st: InterpState) (env: Env) (comp: IRExpr) (kernel: IRExpr) (seedReadIds: Set<IRId>) (seedF: unit -> Value) (cells: FoldCellCounts option) : Value =
     // G243: this fold's private operands are its own (a fold nested in a
     // kernel opens its own scope; the enclosing fold's are restored after)
     let saved = st.PrivateOperandVals
     st.PrivateOperandVals <- Map.empty
-    try forceReduceComputeBody st env comp kernel seedReadIds seedF
+    try forceReduceComputeBody st env comp kernel seedReadIds seedF cells
     finally st.PrivateOperandVals <- saved
 
-and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (kernel: IRExpr) (seedReadIds: Set<IRId>) (seedF: unit -> Value) : Value =
+and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (kernel: IRExpr) (seedReadIds: Set<IRId>) (seedF: unit -> Value) (cells: FoldCellCounts option) : Value =
     // G207: the SEED is evaluated where the compiled lanes initialize the
     // accumulators -- after the capture prelude and (one leg) the deferred
     // operand forcing, before the traversal; once (memoized)
     let seedL = lazy (seedF ())
+    // leg `leg`'s fold kernel, counting the cells it folds when that leg is
+    // guarded (its own counter)
+    let foldOfLeg (leg: int) (k: IRExpr) : Value -> Value -> Value =
+        let f = resolveBinaryFold st env k
+        match cells with
+        | Some c when c.Guarded leg ->
+            let n = ref 0L
+            c.Counts.Add n
+            fun acc v -> n.Value <- n.Value + 1L; f acc v
+        | _ -> f
     // HOISTED-OPERAND PRELUDE -- the twin of CodeGen.genReduceComputeBinding's.
     // The lift pass pulls a synthesized loop application out of the
     // combinator's `Arrays` slot into its own let, so a deferred computation
@@ -2858,10 +2872,10 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
     if storedRoot then
         match force st env (Core.evalExpr st env comp) with
         | VArray a when a.Extents.Length = 1 ->
-            A.reduceArray a (resolveBinaryFold st env kernel) (Some (seedL.Force()))
+            A.reduceArray a (foldOfLeg 0 kernel) (Some (seedL.Force()))
         | _ ->
             match storedLeafRewrite () with
-            | Some rewritten -> forceReduceComputeBody st env rewritten kernel seedReadIds (fun () -> seedL.Force())
+            | Some rewritten -> forceReduceComputeBody st env rewritten kernel seedReadIds (fun () -> seedL.Force()) cells
             | None -> raise (InterpUnsupported "reduce over a stored spine that is not a plain dense array (gap G233)")
     else
     let infos = leaves |> List.choose (function IRApplyCombinator i -> Some i | _ -> None)
@@ -2870,17 +2884,18 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
         // is never run, so it has no capture-prelude position): its stored-
         // leaf traversal (G233), the C++ lane's reroute of a stored leaf
         match storedLeafRewrite () with
-        | Some rewritten -> forceReduceComputeBody st env rewritten kernel seedReadIds seedF
+        | Some rewritten -> forceReduceComputeBody st env rewritten kernel seedReadIds seedF cells
         | None -> raise (InterpUnsupported "reduce over a deferred computation with non-apply leaves")
     else
     // JOIN ENCODING (IR.fs, IRReduceCompute): per-leg kernels and seeds. The
     // interpreter needs no shared-value machinery -- sharing a named deferred
     // map is a per-iteration CSE of a pure map, so the values are identical
     // either way, and each leg gets its own nest here as it always has.
-    let legFolds =
-        match kernel with
-        | IRTuple ks when ks.Length = infos.Length -> ks |> List.map (resolveBinaryFold st env)
-        | _ -> infos |> List.map (fun _ -> resolveBinaryFold st env kernel)
+    // lazy: a rewritten re-entry below registers its own counters
+    let legFoldsL =
+        lazy (match kernel with
+              | IRTuple ks when ks.Length = infos.Length -> ks |> List.mapi foldOfLeg
+              | _ -> infos |> List.mapi (fun i _ -> foldOfLeg i kernel))
     let legSeed (li: int) : Value =
         match seedL.Force() with
         | VTuple ss when ss.Length = infos.Length -> ss[li]
@@ -3161,7 +3176,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
                 for (id, (_, ev)) in shareEvals do memo[id] <- ev coords
                 legEvals |> List.iteri (fun li le ->
                     let v = match le with Choice1Of2 (_, ev) -> ev coords | Choice2Of2 sid -> memo[sid]
-                    accs[li] <- legFolds[li] (accs[li]) v)
+                    accs[li] <- legFoldsL.Value[li] (accs[li]) v)
             else
                 let mutable i = 0L
                 while i < jointExtents[lvl] do
@@ -3211,10 +3226,10 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
                  | _ -> None)
             | _ -> None
         match single1 with
-        | Some a -> A.reduceArray a (resolveBinaryFold st env kernel) (Some (seedL.Force()))
+        | Some a -> A.reduceArray a (foldOfLeg 0 kernel) (Some (seedL.Force()))
         | None ->
             match storedLeafRewrite () with
-            | Some rewritten -> forceReduceComputeBody st env rewritten kernel seedReadIds (fun () -> seedL.Force())
+            | Some rewritten -> forceReduceComputeBody st env rewritten kernel seedReadIds (fun () -> seedL.Force()) cells
             | None -> raise (InterpUnsupported "reduce over a fusion tree whose kernel captures one of its leaves, a leaf that is not a plain dense array (gap G233)")
     else
     // G233 (Codex design review: the forcing closure includes captures
@@ -3236,11 +3251,11 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
                     | _ -> ()
             storedLeafRewrite ()
     match privateStoredRewrite with
-    | Some rewritten -> forceReduceComputeBody st env rewritten kernel seedReadIds (fun () -> seedL.Force())
+    | Some rewritten -> forceReduceComputeBody st env rewritten kernel seedReadIds (fun () -> seedL.Force()) cells
     | None ->
     let accVals =
         match infos with
-        | [ info ] -> [ runLeg 0 info (legFolds[0]) ignore ]
+        | [ info ] -> [ runLeg 0 info (legFoldsL.Value[0]) ignore ]
         | _ ->
             // a reduction JOIN forces no operand up front (per-cell shares):
             // its seeds are initialized right after the capture prelude; a
@@ -3341,7 +3356,7 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
                 infos |> List.mapi (fun li info ->
                     let cells = ref -1L
                     let fold (a: Value) (v: Value) =
-                        let r = legFolds[li] a v
+                        let r = legFoldsL.Value[li] a v
                         cells.Value <- cells.Value + 1L
                         r
                     try Ok (runLeg li info fold (fun () -> cells.Value <- 0L))
@@ -3386,21 +3401,13 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
               | _ -> false) ->
         VTuple (Array.ofList accVals)
     | _ ->
-        // Reassemble the accumulators into the TREE shape (accVals is the
-        // in-order leaf list, so consuming it left-to-right while walking the
-        // fusion tree reproduces the type's nesting exactly).
-        // WALKER: evaluator -- rebuilds the fusion tree's tuple shape from the leaf accumulators; default takes one accumulator or raises InterpUnsupported on a shape mismatch, safe because collect used the same tree
-        let rec assemble (e: IRExpr) (accs: Value list) : Value * Value list =
-            match resolveDeferred e with
-            | IRFusion (l, r) ->
-                let (lv, rest) = assemble l accs
-                let (rv, rest') = assemble r rest
-                (VTuple [| lv; rv |], rest')
-            | _ ->
-                match accs with
-                | a :: rest -> (a, rest)
-                | [] -> raise (InterpUnsupported "reduce-compute: accumulator/tree shape mismatch")
-        fst (assemble comp accVals)
+        // A fused fold of k leaves is the FLAT k-tuple of their accumulators
+        // (IR.typeOf's IRReduceCompute arm, owner ruling 2026-12-20); one leaf
+        // is its accumulator.
+        match accVals with
+        | [ a ] -> a
+        | [] -> raise (InterpUnsupported "reduce-compute: no accumulator")
+        | _ -> VTuple (Array.ofList accVals)
 
 // Standalone virtual-array materialization (rare: a bare printed range/reverse).
 
@@ -3508,7 +3515,30 @@ let rec evalArrayNode (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                 | IRApp (_, args, _) | IRProdSum args -> args |> List.iter (function IRVar (id, _) -> addChain (Set.singleton id) id | _ -> ())
                 | _ -> ()) seedExpr
             Set.ofSeq ids
-        forceReduceCompute st env comp kernel seedReadIds (fun () -> Core.evalExpr st env seedExpr)
+        // A GUARDED fold (an `IRNonEmptySeed` seed, or one per join leg;
+        // design-finding note 4): no starting value, and no proof that the
+        // computation has a cell, so a fold that folded no cell fails BL8003
+        // here, after its (empty) traversal -- the compiled lanes' test of
+        // the nest's extents.
+        let guarded =
+            match seedExpr with
+            | IRNonEmptySeed _ -> true
+            | IRTuple ss -> ss |> List.exists (function IRNonEmptySeed _ -> true | _ -> false)
+            | _ -> false
+        if not guarded then
+            forceReduceCompute st env comp kernel seedReadIds (fun () -> Core.evalExpr st env seedExpr) None
+        else
+            let guardedLeg =
+                match seedExpr with
+                | IRTuple ss -> fun (i: int) -> (match List.tryItem i ss with Some (IRNonEmptySeed _) -> true | _ -> false)
+                | _ -> fun _ -> true
+            let counts = { Guarded = guardedLeg; Counts = System.Collections.Generic.List<int64 ref>() }
+            let v = forceReduceCompute st env comp kernel seedReadIds (fun () -> Core.evalExpr st env seedExpr) (Some counts)
+            // no guarded leg's fold was even built (a path that ran no
+            // traversal at all) is no cells too
+            if counts.Counts.Count = 0 || counts.Counts |> Seq.exists (fun n -> n.Value = 0L) then
+                raise (InterpPanic ("BL8003", "reduce: empty array, no reduction possible", None, 0))
+            v
     | IRProdSum args ->
         let arrs = args |> List.map (fun e -> match force st env (Core.evalExpr st env e) with VArray a -> a | _ -> raise (InterpUnsupported "prodsum over non-array"))
         // G249: the co-iteration extent guard (BL8011), the compiled IIFE's

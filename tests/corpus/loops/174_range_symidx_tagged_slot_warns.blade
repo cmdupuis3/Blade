@@ -8,7 +8,7 @@
 // counts -- no alias AND a literal extent -- so there is no component tag
 // anywhere to inherit: the params come out plain Int64, every read of the
 // I3-tagged array `v` is an untagged-integer index, and that is BL4003 as a
-// WARNING, twice (v(p0) and v(p0 + p1)). The program compiles and runs to
+// WARNING, twice (v(p0) and v(p1)). The program compiles and runs to
 // 172's values.
 //
 // This file is the CONTROL for the other two spellings, which both name the
@@ -24,6 +24,6 @@
 // See docs/formalism.md 7.3.
 type I3 = Idx<3>
 let v: Array<Float64 like I3> = [2.0, 3.0, 5.0]
-let sym = method_for(range<SymIdx<2, 3>>) <@> lambda(p0, p1) -> v(p0) * v(p0 + p1) |> compute
+let sym = method_for(range<SymIdx<2, 3>>) <@> lambda(p0, p1) -> v(p0) * v(p1) |> compute
 // WARN: BL4003  (untagged index into an I3-tagged slot)
 // EXPECT: sym = [[4.0, 6.0, 10.0], [9.0, 15.0], [25.0]]

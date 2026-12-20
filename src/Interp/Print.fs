@@ -508,15 +508,17 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
             // Ragged-family classification (mirrors genPrintStatements): the
             // three stdout-producing shapes defer (M2.7); a bare ragged sub-view
             // is comment-only (no stdout).
+            // (a second name, `let s = r`, owns a copy of r's rows and prints
+            // like the literal: genPrintStatements' case (d))
             let isRaggedLiteralBinding =
                 (Blade.CodeGen.isRaggedArrayType arrType || Blade.CodeGen.isDepIdxArrayType arrType)
-                && b.Value.IsIRArrayLit
+                && (b.Value.IsIRArrayLit || b.Value.IsIRVar)
             let isRaggedPeelOutput =
                 Blade.CodeGen.isRaggedArrayType arrType
                 && (match unwrapMaterialization b.Value with IRApplyCombinator _ -> true | _ -> false)
             let isRaggedRowBinding =
                 Blade.CodeGen.isRaggedRowType arrType
-                && b.Value.IsIRIndex
+                && (b.Value.IsIRIndex || b.Value.IsIRVar)
             if isRaggedPeelOutput || isRaggedRowBinding || isRaggedLiteralBinding then
                 // Ragged literals, rank-1 ragged ROWS, and apply-produced ragged
                 // PEEL OUTPUTS all render as the flat backing-pool value sequence,
