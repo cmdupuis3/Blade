@@ -697,13 +697,14 @@ reproduced and fixed here:
 | 2 | `method_for(C, -(-C))` was dense where `method_for(C, C)` was packed, for a named view `C` | A chain over a name was read through to its root while the bare name kept its own identity | The bare name is keyed as a chain over it is (`TypeCheckSupport.loopOperandIdentity`): a neutral view is its root, and a later binding of a view is the first name that holds it. Corpus `052` |
 | 3 | `method_for(Q, N)` with `let N = -Q` under a dense ascription missed the private mirror the inline `-Q` gets | The certificate's two-variable case stopped at the identity comparison | Two names that are not one array are read structurally, as chains are. Corpus `053` |
 
-Codex reviewed the follow-ups (verdict BLOCK on the first pass):
+Codex reviewed the follow-ups (verdict BLOCK on the first two passes):
 
 | # | Finding | Fix |
 |---|---|---|
 | 1 | The float law was first an identity of real polynomials. `((a + 1e308) + b) - 1e308` is commutative, odd and zero on the diagonal over the reals; in floats its diagonal overflows (dense `inf`, packed `0.0`) | The law is read off the tree: commutative up to the operand order of `+` and `*`, no association moved, nothing cancelled |
 | 2 | A divisor `((a + 1.0) - a) + 1.0` passed "reads neither parameter" after cancellation: the real constant 2, the float 1 at a large `a` (packed -1e16, dense -5e15) | A divisor is a non-zero literal, judged on the expression as written |
 | 3 | The mirror fill's `__dcG_n` collided with a user binding of that name | The new names are rows of `CodeGenEmitterNames.familyPatterns` |
+| 4 | (second pass; older than this work) `decompact` of a pair group behind a leading axis of ANOTHER extent, `2 x SymIdx<2, 3>`, took every bound from the first axis: the C++ lane allocated 2 x 2 x 2 and read past it, the interpreter truncated, the LLVM lane was right | Each leading axis keeps its own extent and the group reads its own (`CodeGenExpr.materializeDecompactForm`, `Interp.ArrayOps.decompactArray`). Corpus `symmetry/291`. An antisymmetric group behind a leading axis is already refused (BL3033) |
 
 Open after steps 3 to 5 and the follow-ups.
 

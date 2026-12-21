@@ -3982,8 +3982,15 @@ and materializeDecompactForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
         // makes that legible. Decompaction is precisely the case where the
         // literal pays: the freed axes re-range over the full [0, n) and the
         // inner ones are short.
-        let nDim = extentDimOfArray arrTy arrName 0
+        // The GROUP's extent is its own first dense axis, which follows the
+        // leading free dims; each leading dim keeps its OWN extent (`leadDim`).
+        // Reading every bound off dense axis 0 was right only for a sole
+        // compact slot or leading dims of the group's extent: `2 x SymIdx<2,
+        // 3>` allocated 2 x 2 x 2 and filled eight cells (Codex review of the
+        // mirror fill, 2026-12-21; the interpreter made the same assumption).
+        let nDim = extentDimOfArray arrTy arrName leadingN
         let nExpr = fst nDim
+        let leadDim (j: int) = extentDimOfArray arrTy arrName j
         (match sym with
          | SymSymmetric when r >= 2 ->
             // ----- General symmetric fission (gather) -----
@@ -4027,7 +4034,8 @@ and materializeDecompactForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
             // the same `n`, so the table is static-constexpr exactly when that
             // one extent is pinned.
             let (extentDecl, ownedExtents) =
-                emitExtentsTable "" extentsName totalRank [ for _ in 1 .. totalRank -> nDim ]
+                emitExtentsTable "" extentsName totalRank
+                    ([ for j in 0 .. leadingN - 1 -> leadDim j ] @ [ for _ in 1 .. r -> nDim ])
             let allocDecl =
                 arrayAlloc { Ind = ""; Elem = elemTypeStr; Rank = totalRank; Name = varName
                              Symm = symmArg; Strict = None; Extents = extentsName }
@@ -4055,7 +4063,7 @@ and materializeDecompactForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
                 let src = arrName + leadSubs
                 let leads =
                     [ for j in 0 .. leadingN - 1 ->
-                        $$"""{{String.replicate j "    "}}for (size_t {{leadVar j}} = 0; {{leadVar j}} < {{n}}; {{leadVar j}}++) {""" ]
+                        $$"""{{String.replicate j "    "}}for (size_t {{leadVar j}} = 0; {{leadVar j}} < {{fst (leadDim j)}}; {{leadVar j}}++) {""" ]
                 let fill =
                     [ $$"""for (size_t {{a}} = 0; {{a}} < {{n}}; {{a}}++)"""
                       $$"""    for (size_t {{b}} = {{a}}; {{b}} < {{n}}; {{b}}++)"""
@@ -4108,7 +4116,7 @@ and materializeDecompactForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
             let leadLines =
                 [ for j in 0 .. leadingN - 1 ->
                     let ind = String.replicate j "    "
-                    $$"""{{ind}}for (size_t {{(leadVar j)}} = 0; {{(leadVar j)}} < {{nExpr}}; {{(leadVar j)}}++) {""" ]
+                    $$"""{{ind}}for (size_t {{(leadVar j)}} = 0; {{(leadVar j)}} < {{fst (leadDim j)}}; {{(leadVar j)}}++) {""" ]
             let mutable depth = leadingN
             let (lLines, lSubs, lLogs) = emitGroupNest "L" aLen depth
             depth <- depth + aLen

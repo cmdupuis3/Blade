@@ -1,0 +1,33 @@
+// TEST: Decompact Keeps A Leading Axis Of Another Extent
+// A fission changes the grouping of a compact group, never an axis: the
+// result has the operand's logical extents, axis for axis. Every bound used
+// to be read off the operand's FIRST axis, right only for a sole compact
+// slot or a leading axis of the group's own extent: `2 x SymIdx<2, 3>`
+// allocated 2 x 2 x 2 (the C++ lane then read past it, the interpreter
+// truncated; the LLVM lane was right). A shorter and a longer leading axis,
+// both cuts of the pair group.
+type I = Idx<3>
+type J = Idx<2>
+type K = Idx<4>
+let u: Array<Int64 like J> = [10, 20]
+let w: Array<Int64 like K> = [10, 20, 30, 40]
+let v: Array<Int64 like I> = [1, 2, 3]
+let P = method_for(u, v, v) <@> lambda(c, a, b) where comm(a, b) -> c + a * b |> compute
+let G = decompact(P, 1)
+let H = decompact(P, 2)
+let R = method_for(w, v, v) <@> lambda(c, a, b) where comm(a, b) -> c + a * b |> compute
+let L = decompact(R, 1)
+let g = G(1, 2, 0)
+let h = H(1, 0, 2)
+let l = L(3, 2, 1)
+let g_total = reduce(G, (+), axes = 3)
+let h_total = reduce(H, (+), axes = 3)
+let l_total = reduce(L, (+), axes = 3)
+// EXPECT: G = [11, 12, 13, 12, 14, 16, 13, 16, 19, 21, 22, 23, 22, 24, 26, 23, 26, 29]
+// EXPECT: H = [11, 12, 13, 12, 14, 16, 13, 16, 19, 21, 22, 23, 22, 24, 26, 23, 26, 29]
+// EXPECT: g = 23
+// EXPECT: h = 23
+// EXPECT: l = 46
+// EXPECT: g_total = 342
+// EXPECT: h_total = 342
+// EXPECT: l_total = 1044
