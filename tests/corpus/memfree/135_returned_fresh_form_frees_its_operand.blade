@@ -1,0 +1,63 @@
+// TEST: A Returned Decompact Or Transpose Frees Its Local Operand
+// A function whose return value is a statement-shaped fresh form -- here
+// `decompact(<local packed triangle>, 0)` and `transpose(<local map>, [0, 1])`
+// -- copies its operand into a fresh return pool, yet the escape analysis
+// pinned the operand as if the return could alias it: the packed triangle
+// leaked every call (66 KB a call at 128 x 128, both with the triangle bound
+// first and written inline), and so did the transposed map. Bound to a let
+// and returned by name, the same body freed it. The operand is now freed
+// before the return in both spellings; the pins hold the values, the sanitizer
+// (`blade run --memcheck`) shows no growth with the number of calls.
+// Beside them, shapes whose storage must NOT be freed by the callee: the packed
+// array itself returned, a packed parameter decompacted, a `mut` parameter and
+// a row view of a local array transposed.
+type S = Idx<5>
+type I = Idx<24>
+type A = Array<Float64 like I, I>
+type PS = Array<Float64 like SymIdx<2, 24>>
+let start: A = method_for(range<I>, range<I>) <@> lambda(i, j) -> Float64((i + 2 * j) % 5) * 0.125 |> compute
+function inline_step(X: A) -> A =
+    decompact(method_for(X, X) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) * 0.125 |> compute, 0)
+function bound_step(X: A) -> A = {
+    let P = method_for(X, X) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) * 0.125 |> compute
+    decompact(P, 0)
+}
+function turned(X: A) -> A =
+    transpose(method_for(range<I>, range<I>) <@> lambda(i, j) -> X(i, j) * 0.5 + X(j, i) * 0.25 |> compute, [0, 1])
+let rec w1: Array<Float64 like S, I, I> =
+    match w1 with
+    | zero -> zero
+    | zero :: t -> zero :: start
+    | prefix :: t -> prefix :: inline_step(prefix(t - 1))
+let rec w2: Array<Float64 like S, I, I> =
+    match w2 with
+    | zero -> zero
+    | zero :: t -> zero :: start
+    | prefix :: t -> prefix :: bound_step(prefix(t - 1))
+let rec w3: Array<Float64 like S, I, I> =
+    match w3 with
+    | zero -> zero
+    | zero :: t -> zero :: start
+    | prefix :: t -> prefix :: turned(prefix(t - 1))
+let a1 = w1(2, 3, 7)
+let a2 = w2(2, 3, 7)
+let a3 = w3(4, 7, 3)
+function packed(Y: A) = method_for(Y, Y) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) * 0.125 |> compute
+function opened(Q: PS) -> A = decompact(Q, 0)
+function flipped(Y: mut A) -> A = transpose(Y, [0, 1])
+function row_flipped(Y: A) -> A = {
+    let Z = method_for(range<Idx<2>>, range<I>, range<I>) <@> lambda(k, i, j) -> Y(i, j) * Float64(k + 1) |> compute
+    transpose(Z(1), [0, 1])
+}
+let P0 = packed(start)
+let D0 = opened(P0)
+let mut M = start |> compute
+let F0 = flipped(M)
+let R0 = row_flipped(start)
+let b1 = D0(3, 7) - D0(7, 3) + P0(3, 7)
+let b2 = F0(2, 7) + R0(2, 7) + M(7, 2)
+// EXPECT: a1 = 0.115108489990234
+// EXPECT: a2 = 0.115108489990234
+// EXPECT: a3 = 0.09912109375
+// EXPECT: b1 = 0.1953125
+// EXPECT: b2 = 0.5

@@ -6753,6 +6753,18 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
             // every step -- 1.4 GB over the run). `sequence` is NOT in this
             // arm: it ALIASES its children (isFreshPoolForm says so).
             | IRStack _ | IRJoin _ -> []
+            // Every other STATEMENT-SHAPED FRESH form -- decompact, transpose,
+            // negate / conjugate, gram, matmul, solve, eigh, sort, mask, the set
+            // ops: the same statement-shaped return arm builds it into a fresh
+            // `__retN` pool with its own extents table before the scope frees
+            // (`isFreshPoolForm` holds out every form that borrows an operand's
+            // storage or extents), so its operands are dead when freed. This is
+            // the judgment a fresh-pool LET already gets from `propagate` below:
+            // `let D = decompact(P, 0); D` freed P, while the direct `decompact(P,
+            // 0)` return seeded P and leaked its packed pool every call (66 KB a
+            // call for a 128 x 128 triangle; `transpose(<computed>, [0, 1])`
+            // leaked its 128 KB operand the same way).
+            | e when isStatementShapedValue e && isFreshPoolForm e -> []
             | _ ->
                 match inferExprType retExpr with
                 | IRTScalar _ | IRTUnit -> []
