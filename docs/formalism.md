@@ -3311,8 +3311,8 @@ to the dense result everywhere else, with the first failed condition on
   jointly sign-odd (a sum of two odd terms is odd), its diagonal is an odd
   term plus its exchange, or has such a factor, and BELOW A SUM stand only
   the two cells, literals, and sums, negations and `abs` of them: no product
-  or quotient, no capture, no doubling (`x + x` in any spelling), over a
-  STORED array (`c * (a + b)`
+  or quotient, no capture, no recognized doubling (`x + x`, `a - (-a)`,
+  `(a + b) + (b + a)`), over a STORED array (`c * (a + b)`
   and `(a + b) * abs(a * b)` are admitted; `a * a * a + b * b * b` is not).
   A deduced antisymmetric result over floats is not required to reproduce
   the dense form at the ulp level, but no bound on a rounding error is a
@@ -3330,8 +3330,10 @@ to the dense result everywhere else, with the first failed condition on
   (q_i, -q_j), up to the sign of a zero (a cancelled sum is +0 under either
   sign), at every input; and its diagonal value is a zero, or not a number
   where an intermediate overflows (`0 * inf`, `inf - inf`: no Blade value;
-  the triangle reads 0). What is NOT proved is what a build does at the
-  kernel's edges: a product that stands above the kernel's sums can be fused
+  the triangle reads 0). What is NOT proved is what a build does: inside
+  the kernel, a compiler that finds a doubling may fuse it, which differs
+  from the kernel as written only where the doubling overflows; and at the
+  kernel's edges, a product that stands above the kernel's sums can be fused
   into an addition of the consumer, and a product computed outside can reach
   the kernel's sum if a build forwards it through a stored cell. One of the
   packed and dense forms may then fuse where the other does not: a rounding

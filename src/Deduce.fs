@@ -3638,14 +3638,18 @@ let floatPairLaw (resolve: IRType -> IRType) (typeOfVar: IRId -> IRType option)
         | TExprLit (LitFloat c) -> litAtWidth (resolve e.Type) c <> 0.0 && float (float32 c) <> 0.0
         | TExprUnaryOp (OpNeg, x) -> nonZeroLiteral x
         | _ -> false
-    // The same tree, node for node.
+    // The same value by its tree: node for node, the two operands of a `+`
+    // or a `*` in either order (a compiler numbers `a + b` and `b + a` as
+    // one value).
     let rec identical (l: TypedExpr) (r: TypedExpr) : bool =
         let (l, r) = (strip l, strip r)
         match l.Kind, r.Kind with
         | TExprVar (_, idL, _), TExprVar (_, idR, _) -> idL = idR
         | TExprLit x, TExprLit y -> x = y
         | TExprBinOp (BinOpMode.Elementwise, oA, lA, rA), TExprBinOp (BinOpMode.Elementwise, oB, lB, rB) ->
-            oA = oB && identical lA lB && identical rA rB
+            oA = oB
+            && ((identical lA lB && identical rA rB)
+                || ((oA = OpAdd || oA = OpMul) && identical lA rB && identical rA lB))
         | TExprUnaryOp (oA, x), TExprUnaryOp (oB, y) -> oA = oB && identical x y
         | _ -> false
     // A term with its unary minuses counted off: (negated an odd number of
@@ -3655,8 +3659,11 @@ let floatPairLaw (resolve: IRType -> IRType) (typeOfVar: IRId -> IRType option)
         | TExprUnaryOp (OpNeg, x) -> signedCore (not neg) x
         | _ -> (neg, strip e)
     // `l + r` or `l - r` that IS x + x once its signs are counted (`a + a`,
-    // `a - (-a)`, `a + -(-a)`): gcc rewrites a doubling as `2 * x` and may
-    // fuse that into the sum around it.
+    // `a - (-a)`, `a + -(-a)`, `(a + b) + (b + a)`): gcc rewrites a doubling
+    // as `2 * x` and may fuse that into the sum around it, which differs
+    // from the sum as written only where the doubling overflows. A guard,
+    // not a proof that no compiler finds another doubling: that case is the
+    // stated overflow exception of the claim.
     let doubles (subtract: bool) (l: TypedExpr) (r: TypedExpr) : bool =
         let (nl, cl) = signedCore false l
         let (nr, cr) = signedCore subtract r

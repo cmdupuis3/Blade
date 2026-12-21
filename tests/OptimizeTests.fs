@@ -13997,6 +13997,8 @@ let private relativeAntisymFloatDoubling = mirrorPrelude + """let A = method_for
 """
 let private relativeAntisymFloatDoublingBySign = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> ((a - (-a)) + b) + ((b - (-b)) + a) |> compute
 """
+let private relativeAntisymFloatDoublingReordered = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> ((a + b) + (b + a)) - (a + b) |> compute
+"""
 let private relativeAntisymFloatDoublingAtTop = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a + b) + (a + b) |> compute
 """
 let private relativeAntisymFloatAbsOfSquare = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (abs(a * a) + abs(b * b)) * (a + b) |> compute
@@ -14132,6 +14134,8 @@ let private privateMirrorCases () : bool list =
           (declinedMentioning "not a kernel of two float cells") "declined: x + x"
       decisionCase "relative_action_antisymmetric_declines_x_minus_minus_x" relativeAntisymFloatDoublingBySign "relative-action"
           (declinedMentioning "not a kernel of two float cells") "declined: a - (-a) is a doubling"
+      decisionCase "relative_action_antisymmetric_declines_a_reordered_doubling" relativeAntisymFloatDoublingReordered "relative-action"
+          (declinedMentioning "not a kernel of two float cells") "declined: (a + b) + (b + a) is a doubling"
       decisionCase "relative_action_antisymmetric_declines_a_doubled_sum" relativeAntisymFloatDoublingAtTop "relative-action"
           (declinedMentioning "not a kernel of two float cells") "declined: (a + b) + (a + b) at the kernel's top"
       decisionCase "relative_action_antisymmetric_declines_abs_of_a_square" relativeAntisymFloatAbsOfSquare "relative-action"

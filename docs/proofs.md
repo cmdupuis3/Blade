@@ -2807,10 +2807,15 @@ stand between the two, each found by review.
    addition of the consumer. The mirrored factors are exact negations, so
    both forms fuse the same real number when both fuse; they differ by one
    rounding of that product when only one does.
-3. *`x + x`.* gcc may rewrite it as 2·x and fuse it into a following sum,
-   which can differ from x + x only when x + x overflows. The compiler
-   declines a doubling in any of its spellings (`a + a`, `a - (-a)`,
-   `a + -(-a)`), at every sum of the kernel.
+3. *`x + x`, inside the kernel.* gcc may rewrite a doubling as 2·x and fuse
+   it into a following sum, which can differ from the sum as written only
+   where the doubling overflows (`((a + b) + (b + a)) - (a + b)` at a =
+   10³⁰⁸, b = 0: ∞ as written, 10³⁰⁸ from gcc). The compiler declines the
+   doublings it recognizes -- two operands that are one term up to counted
+   signs and the operand order of `+` (`a + a`, `a - (-a)`, `a + -(-a)`,
+   `(a + b) + (b + a)`), at every sum of the kernel. That is a guard, not a
+   proof that no compiler finds another: a build may differ from the kernel
+   as written where an intermediate doubling overflows.
 
 Items 1 and 2 are a rounding difference at ONE contraction site: one form
 rounds a product that the other fuses. That is not a bound on the result.
