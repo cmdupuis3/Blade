@@ -13981,7 +13981,7 @@ let private relativeAntisymFloatReassociated = mirrorPrelude + """let A = method
 // after simplifying the spelling exactly (three Codex passes found a negated
 // negation, a quotient by 2.0, a multiplication by 1.0, a subtracted negated
 // product and `abs` of a square). The float law admits none: a plain kernel
-// has one value in every build (proofs/BladeFloatMirror.v, plain_single).
+// has one value as written (proofs/BladeFloatMirror.v, plain_single).
 let private relativeAntisymFloatTimesOne = mirrorPrelude + """let c: Float64 = 2.0
 let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a * c) * 1.0 + (b * c) * 1.0 |> compute
 """
@@ -13994,6 +13994,10 @@ let private relativeAntisymFloatCaptureInSum = mirrorPrelude + """let c: Float64
 let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a + b) * ((abs(a) + abs(b)) + c) |> compute
 """
 let private relativeAntisymFloatDoubling = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a + a) + (b + b) |> compute
+"""
+let private relativeAntisymFloatDoublingBySign = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> ((a - (-a)) + b) + ((b - (-b)) + a) |> compute
+"""
+let private relativeAntisymFloatDoublingAtTop = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a + b) + (a + b) |> compute
 """
 let private relativeAntisymFloatAbsOfSquare = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (abs(a * a) + abs(b * b)) * (a + b) |> compute
 """
@@ -14126,6 +14130,10 @@ let private privateMirrorCases () : bool list =
           (declinedMentioning "not a kernel of two float cells") "declined: a capture below a sum"
       decisionCase "relative_action_antisymmetric_declines_x_plus_x" relativeAntisymFloatDoubling "relative-action"
           (declinedMentioning "not a kernel of two float cells") "declined: x + x"
+      decisionCase "relative_action_antisymmetric_declines_x_minus_minus_x" relativeAntisymFloatDoublingBySign "relative-action"
+          (declinedMentioning "not a kernel of two float cells") "declined: a - (-a) is a doubling"
+      decisionCase "relative_action_antisymmetric_declines_a_doubled_sum" relativeAntisymFloatDoublingAtTop "relative-action"
+          (declinedMentioning "not a kernel of two float cells") "declined: (a + b) + (a + b) at the kernel's top"
       decisionCase "relative_action_antisymmetric_declines_abs_of_a_square" relativeAntisymFloatAbsOfSquare "relative-action"
           (declinedMentioning "not a kernel of two float cells") "declined: abs(a * a) below a sum"
       decisionCase "relative_action_antisymmetric_float_abs_factor" relativeAntisymFloatAbs "relative-action"

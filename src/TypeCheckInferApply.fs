@@ -283,7 +283,7 @@ let private relativePairLaw (env: TypeEnv) (cl: StructuralChain) (cr: Structural
             Some (PairLayout.Antisymmetric,
                   [ views
                     $"the kernel's two orders differ only in the order of the operands of `+` and `*`, it is jointly sign-odd, k(-{a.Name}, -{b.Name}) = -k({a.Name}, {b.Name}), and its diagonal k(x, -x) is an odd term plus its exchange: the result is antisymmetric up to the sign of a zero"
-                    "no product stands below a sum (nothing a build can fuse), no association is moved and every divisor is a non-zero literal: the stored cell is the mirrored cell's own value"
+                    "below a sum stand only the two stored cells and literals (no product a build could fuse inside the kernel), no association is moved and every divisor is a non-zero literal: evaluated as written, the stored cell is the mirrored cell's own value"
                     "the kernel cannot fail and writes nothing: the pairs and the diagonal a strict triangle skips are not observable"
                     "one storage and iteration group (AntisymIdx: a swapped read is negated); the operands stay two arrays, each read by position"
                     stable ])

@@ -2757,8 +2757,9 @@ bounds nothing. It states which values are LEGAL.
 - `mirrored_cell`, `symmetric_cell`, `antisymmetric_cell` — for a kernel
   that is its own exchange and has a joint parity, the value stored for
   (i, j), negated when the kernel is odd, is the same number as a legal value
-  of the dense cell (j, i). The packed array is one of the arrays the dense
-  program may compute, cell for cell, up to the sign of a zero.
+  of the dense cell (j, i). Off the diagonal, and for the contractions `ev`
+  lists, each cell of the packed array is a value the dense program may
+  compute there, up to the sign of a zero.
 - `diagonal` — a legal value of an odd kernel's diagonal is a zero, OR NOT A
   NUMBER, when the kernel is an odd term plus its exchange (or has such a
   factor). A strict triangle reads 0 there. The theorem does not say 0 is
@@ -2808,12 +2809,18 @@ stand between the two, each found by review.
    rounding of that product when only one does.
 3. *`x + x`.* gcc may rewrite it as 2·x and fuse it into a following sum,
    which can differ from x + x only when x + x overflows. The compiler
-   declines a sum of two identical operands.
+   declines a doubling in any of its spellings (`a + a`, `a - (-a)`,
+   `a + -(-a)`), at every sum of the kernel.
 
-Items 1 and 2 are one rounding of one product: the ulp-level difference the
-owner's ruling allows, and one the dense program already shows between two
-builds of itself. They are the stated limit of the claim, not something a
-restriction of the kernel's text can remove. Removing them needs a rounding
+Items 1 and 2 are a rounding difference at ONE contraction site: one form
+rounds a product that the other fuses. That is not a bound on the result.
+Arithmetic after the site can magnify it: with k(a, b) = (a + b)·2¹⁰⁴ and a
+cell that a build forwards as the unrounded product (1 + u)(1 − u), the
+kernel gives −1 where the rounded cell gives 0. The dense program shows the
+same two results between two builds of itself, and reflection only negates
+a stored value, so the packing adds nothing to this; no case was found where
+it does, and no theorem here says it cannot. This is the stated limit of the
+claim, not something a restriction of the kernel's text can remove. Removing them needs a rounding
 boundary in the emitted code (the kernel's operations emitted without
 permission to contract); the existing switch (`where repro`) is a call per
 cell and too slow to use here. Also trusted: the F# judgment, which no

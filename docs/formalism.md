@@ -3311,7 +3311,8 @@ to the dense result everywhere else, with the first failed condition on
   jointly sign-odd (a sum of two odd terms is odd), its diagonal is an odd
   term plus its exchange, or has such a factor, and BELOW A SUM stand only
   the two cells, literals, and sums, negations and `abs` of them: no product
-  or quotient, no capture, no `x + x`, over a STORED array (`c * (a + b)`
+  or quotient, no capture, no doubling (`x + x` in any spelling), over a
+  STORED array (`c * (a + b)`
   and `(a + b) * abs(a * b)` are admitted; `a * a * a + b * b * b` is not).
   A deduced antisymmetric result over floats is not required to reproduce
   the dense form at the ulp level, but no bound on a rounding error is a
@@ -3322,7 +3323,7 @@ to the dense result everywhere else, with the first failed condition on
   is x + y over the reals and overflows on the diagonal; `(1 + 1e16) - 1e16`
   is not `1 + (1e16 - 1e16)`); no divisor reads a parameter or can be zero,
   where the sign of a zero would become the sign of an infinity; and the
-  kernel holds nothing a build can fuse into a multiply-add. What is PROVED
+  kernel as written holds no product that feeds a sum. What is PROVED
   (`proofs/BladeFloatMirror.v`, an abstract model whose IEEE hypotheses are
   assumed: `plain_antisymmetric_cell`, `plain_diagonal`): evaluated as
   written, the kernel's value at (q_j, -q_i) is the negation of its value at
@@ -3333,9 +3334,10 @@ to the dense result everywhere else, with the first failed condition on
   kernel's edges: a product that stands above the kernel's sums can be fused
   into an addition of the consumer, and a product computed outside can reach
   the kernel's sum if a build forwards it through a stored cell. One of the
-  packed and dense forms may then fuse where the other does not -- one
-  rounding of that product, the ulp-level difference the rule allows, which
-  the dense program shows between two builds of itself. A sum of products
+  packed and dense forms may then fuse where the other does not: a rounding
+  difference at one contraction site, which arithmetic after it can magnify,
+  exactly as between two builds of the dense program itself (reflection only
+  negates a stored value). A sum of products
   stays dense until such a kernel can be evaluated with contraction off. The
   symmetric (even) law above keeps its exact judgment. Otherwise the result
   is dense;
