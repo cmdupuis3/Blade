@@ -2696,7 +2696,12 @@ Steps 3 to 5 are implemented in first versions (formalism §8.3 "Relative
 views", "Private mirrors"). An odd integer pair law stores the strict
 triangle when `Deduce.exactDiagonalZero` proves the diagonal the zero
 polynomial; the model is `BladeKernelMirror.detect` answering `StrictUpper`
-and `BladeWrapMirror` for the wrapping arithmetic. The private mirror
+and `BladeWrapMirror` for the wrapping arithmetic. Over float cells the same
+type is stored on a law read off the kernel's tree (`Deduce.floatPairLaw`;
+owner ruling 2026-12-21): no theorem covers it, and the model's exact
+statements are about the integer case -- the float result agrees with the
+dense form up to contraction rounding and the sign of a zero, by the
+argument in formalism §8.3, not by a proof here. The private mirror
 (`OptimizePrivateMirror.selectModule`) realizes B: `b_exact` is the read of
 the reconstructed dense layout, `b_forward` the order of the representatives,
 `b_context` the equality of what a later consumer observes. The compiler's

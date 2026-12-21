@@ -4031,6 +4031,51 @@ and materializeDecompactForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
             let allocDecl =
                 arrayAlloc { Ind = ""; Elem = elemTypeStr; Rank = totalRank; Name = varName
                              Symm = symmArg; Strict = None; Extents = extentsName }
+            if r = 2 then
+                // ----- Symmetric rank-2: MIRROR FILL -----
+                // Either cut of a pair group gives the dense n x n result, the
+                // same allocation as the general gather below (every axis its
+                // own group), so only the fill differs. The general gather
+                // sorts the pair and reads the packed source through two
+                // subscripts for EVERY cell; here each cell is still written
+                // exactly once, by one of two passes:
+                //   (1) the upper triangle, row by row -- packed row a IS the
+                //       dense cells [a][a..n), a contiguous copy;
+                //   (2) the lower triangle, mirrored out of the dense upper
+                //       one in TILES, so the column-strided reads of a tile
+                //       stay in cache while its rows are written in order.
+                // Values are copied, never recomputed: the same bits as the
+                // gather, cell for cell.
+                let tile = 32
+                let li = String.replicate leadingN "    "
+                let n = $"__dc{varName}_n"
+                let (a, b) = ($"__dc{varName}_a", $"__dc{varName}_b")
+                let (i0, i1, j0, j1, je) = ($"__dc{varName}_i0", $"__dc{varName}_i1", $"__dc{varName}_j0", $"__dc{varName}_j1", $"__dc{varName}_je")
+                let dst = varName + leadSubs
+                let src = arrName + leadSubs
+                let leads =
+                    [ for j in 0 .. leadingN - 1 ->
+                        $$"""{{String.replicate j "    "}}for (size_t {{leadVar j}} = 0; {{leadVar j}} < {{n}}; {{leadVar j}}++) {""" ]
+                let fill =
+                    [ $$"""for (size_t {{a}} = 0; {{a}} < {{n}}; {{a}}++)"""
+                      $$"""    for (size_t {{b}} = {{a}}; {{b}} < {{n}}; {{b}}++)"""
+                      $"        {dst}[{a}][{b}] = {src}[{a}][{b} - {a}];"
+                      $$"""for (size_t {{i0}} = 0; {{i0}} < {{n}}; {{i0}} += {{tile}}) {"""
+                      $"    const size_t {i1} = {i0} + {tile} < {n} ? {i0} + {tile} : {n};"
+                      $$"""    for (size_t {{j0}} = 0; {{j0}} <= {{i0}}; {{j0}} += {{tile}}) {"""
+                      $"        const size_t {j1} = {j0} + {tile} < {n} ? {j0} + {tile} : {n};"
+                      $$"""        for (size_t {{a}} = {{i0}}; {{a}} < {{i1}}; {{a}}++) {"""
+                      $"            const size_t {je} = {j1} < {a} ? {j1} : {a};"
+                      $$"""            for (size_t {{b}} = {{j0}}; {{b}} < {{je}}; {{b}}++)"""
+                      $"                {dst}[{a}][{b}] = {dst}[{b}][{a}];"
+                      "        }"
+                      "    }"
+                      "}" ]
+                let closes = [ for j in leadingN - 1 .. -1 .. 0 -> String.replicate j "    " + "}" ]
+                Some (extentDecl @ [ allocDecl; $"const size_t {n} = (size_t)({nExpr});" ]
+                      @ leads @ (fill |> List.map (fun s -> li + s)) @ closes,
+                      [MatPool (varName, elemTypeStr, totalRank, symmArg, None, ownedExtents)])
+            else
             // Emit a left-justified canonical nest for a group. Returns the
             // generated loop-open lines, the storage subscript ("[v0][v1]..")
             // and the names of the per-level LOGICAL vars (prefix sums).

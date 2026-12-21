@@ -1,0 +1,30 @@
+// TEST: Deferred Map With An Inline Operand Read From A Nested Kernel
+// A deferred map whose operand is written inline (`-v`, a transpose) has that
+// operand bound to a let of the map's own value, computed at the map's
+// binding. A kernel nested in a kernel that reads the map forces it
+// privately inside a function lifted to namespace scope, where that let was
+// a local of main: the generated C++ named an undeclared variable (BL9002).
+// The fold of every logical cell of a PACKED deferred map, `reduce(A, (+),
+// axes = 2)`, is such a nest, so the relative and structural views that pack
+// these maps reached the old defect (ChatGPT review of 7c232bd6, finding 1);
+// `nested` is the same shape with no packed result, which failed before them.
+type I = Idx<3>
+type R = Idx<2>
+let v: Array<Int64 like I> = [2, 5, 9]
+let Q: Array<Int64 like R, I> = [[1, 2, 4], [8, 16, 32]]
+let M: Array<Int64 like R, I> = [[1, 2, 3], [4, 5, 6]]
+let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> a + b
+let anti = reduce(A, (+), axes = 2)
+let B = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> a * b
+let sym = reduce(B, (+), axes = 2)
+let C = method_for(Q, -Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b)
+let rows = reduce(C, (+), axes = 2)
+let T = method_for(transpose(M, [0, 1]), transpose(M, [0, 1])) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b)
+let turned = reduce(T, (+), axes = 2)
+let D = method_for(v, -v) <@> lambda(a, b) -> a * b
+let nested = reduce(method_for(range<I>) <@> lambda(i) -> reduce(method_for(range<I>) <@> lambda(j) -> D(i, j), (+)), (+))
+// EXPECT: anti = 0
+// EXPECT: sym = -256
+// EXPECT: rows = -1701
+// EXPECT: turned = 261
+// EXPECT: nested = -256

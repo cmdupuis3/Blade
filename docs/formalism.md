@@ -3197,12 +3197,15 @@ negated, and conjugated, an odd number of times -- never its spelling:
   `transpose(Q, [0, 1])` (the same root under two coordinate maps is not
   exchangeable), `Q` beside `-Q`.
 - A module-level plain `let C = transpose(Q, [0, 1])` (no ascription, never
-  written) NAMES its view. `C` keeps the identity it always had and the view
-  takes it: a chain operand with C's summary over `Q` is `C`, so
-  `f(C, transpose(Q, [0, 1]))` shares, and a chain written over `C` is a
-  chain over `Q`, so `transpose(C, [0, 1])` is `Q`. The first binding of a
-  view names it; a second binding of the same view is another stored copy
-  with its own identity (fail closed).
+  written) NAMES its view: a chain operand with C's summary over `Q` is `C`,
+  so `f(C, transpose(Q, [0, 1]))` shares, and a chain written over `C` is a
+  chain over `Q`, so `transpose(C, [0, 1])` is `Q`. The BARE name is keyed
+  exactly as a chain over it is, so a neutral chain over a name is that name
+  whatever the name holds: the first binding of a view names it, a later
+  binding of the same view is that first name (`let D = -v` then
+  `let E = -v`: `E` is `D`, and `method_for(E, -(-E))`, `method_for(E, E)` and
+  `method_for(D, E)` are one pair space), and a name bound to a neutral chain
+  is its root (`let C = -(-v)`: `C` is `v`).
 
 The summary uses what the index type certifies: an antisymmetric group's
 transpose is its negation and a Hermitian group's its conjugation, so two of
@@ -3221,7 +3224,7 @@ copies of a double transpose are still made and the packed result reads two
 equal operands by position. `blade plan` records each judged chain,
 `[structural-identity v1] <chain>: applied [...]` or `declined -- <first failed
 condition>`, and each module-level binding of a chain under its own name.
-Corpus `structural-identity/001`-`021`.
+Corpus `structural-identity/001`-`021`, `052`.
 
 ```blade
 type I = Idx<2>
@@ -3293,20 +3296,39 @@ to the dense result everywhere else, with the first failed condition on
   never trusted -- a claim that is only CONSISTENT, or proved only as a
   polynomial identity, is not evidence here, because half the pairs are never
   evaluated;
-- a jointly sign-ODD kernel (`a + b`) gives an antisymmetric pair space,
-  R(j, i) = -R(i, j). It is stored as the strict triangle `AntisymIdx<2, I>`
-  when the whole read contract of that type holds: the elements are `Int32`
-  or `Int64` (the only arithmetic in which the odd law and the negated read
-  are exact), the kernel takes two cells, and its diagonal k(x, -x) is proved
-  the ZERO POLYNOMIAL in a fragment where a polynomial identity is an
-  identity of the machine (integer literals, variables, `+`, `-`, `*`, unary
-  minus) -- oddness alone gives a diagonal that is its own negation, which
-  the minimum integer is too. Otherwise the result is dense;
+- a jointly sign-ODD kernel (`a + b`, the pairwise difference q_i - q_j)
+  gives an antisymmetric pair space, R(j, i) = -R(i, j). It is stored as the
+  strict triangle `AntisymIdx<2, I>` when the whole read contract of that
+  type holds, for a kernel of two cells:
+  over `Int32` / `Int64` cells the odd law and the negated read are exact,
+  and the diagonal k(x, -x) is proved the ZERO POLYNOMIAL in a fragment where
+  a polynomial identity is an identity of the machine (integer literals,
+  variables, `+`, `-`, `*`, unary minus) -- oddness alone gives a diagonal
+  that is its own negation, which the minimum integer is too;
+  over `Float32` / `Float64` cells the law is read off the kernel's TREE
+  (`+`, `-`, `*`, unary minus, `abs`, `/` by a non-zero literal): its two
+  orders differ only in the order of the operands of `+` and `*`, it is
+  jointly sign-odd (a sum of two odd terms is odd), and its diagonal is an
+  odd term plus its exchange, or has such a factor. A deduced antisymmetric
+  result over floats is not required to reproduce the dense form at the ulp
+  level: the strict triangle may differ from it in contraction rounding (a
+  sum beside a product rounds a different product in each order) and in the
+  sign of a zero (a cancelled diagonal is +0 and reads as the stored 0), and
+  in nothing else. That is why the law is not an identity of real
+  polynomials: no association is moved and nothing is cancelled, so an
+  intermediate that overflows or absorbs in one order does in the other
+  (`((a + 1e308) + b) - 1e308` is x + y over the reals and overflows on the
+  diagonal), and no divisor reads a parameter or can be zero, where the sign
+  of a zero would become the sign of an infinity. The symmetric (even) law
+  above keeps its exact judgment. Otherwise the result is dense;
 - a kernel in the closed language that the effect summary also finds unable
   to fail, with no `cuda` or `mpi` strategy;
 - no dense ascription at the boundary (which keeps the generic elaboration).
 
-Corpus `structural-identity/022`-`039`.
+A deferred map with an inline operand (`let A = method_for(v, -v) <@> k`, no
+`|> compute`) computes that operand at the map's binding; every reader of the
+map, a kernel nested in a kernel included, reads that one value. Corpus
+`structural-identity/022`-`039`, `050`, `051`.
 
 ```blade
 type I = Idx<3>
@@ -3317,10 +3339,13 @@ let D: Array<Float64 like I, I> = method_for(Q, -Q) <@> lambda(a, b) where comm(
 let G = gram(Q, -Q)
 let v: Array<Int64 like I> = [1, 2, 5]
 let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> a + b |> compute
+let f: Array<Float64 like I> = [1.0, 2.5, 4.0]
+let F = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> a + b |> compute
 // EXPECT: R = [[-5.0, -11.0, -17.0], [-25.0, -39.0], [-61.0]]
 // EXPECT: D = [[-5.0, -11.0, -17.0], [-11.0, -25.0, -39.0], [-17.0, -39.0, -61.0]]
 // EXPECT: G = [[-5.0, -11.0, -17.0], [-11.0, -25.0, -39.0], [-17.0, -39.0, -61.0]]
 // EXPECT: A = [[-1, -4], [-3], []]
+// EXPECT: F = [[-1.5, -3.0], [-1.5], []]
 ```
 
 **Private mirrors** (the same plan, steps 3 to 5; NOT a language change: no
@@ -3334,7 +3359,8 @@ triangle and reconstruct the declared layout. Three judgments, each on its
 own:
 
 - THE LAW (the values). The two operands are one array, equal views of one
-  stable root, or a stable array beside its negation, and the pair space is
+  stable root, or a stable array beside its negation (written inline, or
+  through a name that holds it: `let N = -Q`), and the pair space is
   symmetric bit for bit by the proofs of relative views: a declared
   `comm(a, b)`, the closed kernel language, a kernel that cannot fail or
   write, exact commutativity, and for the negated pair exact joint
@@ -3345,13 +3371,16 @@ own:
   of each operand; the operands are matrices read in storage order (a
   transposed view declines), so each row is one contiguous run; the kernel
   reads its rows only as whole operands of a `prodsum`; and the row length is
-  a compile-time constant with at least 128 cells of kernel arithmetic per
-  pair. The triangle is produced in forward streams. The dense layout comes
-  from the existing compact-to-dense conversion, whose mirrored half is a
-  gather: the one stream that is not forward, admitted as the language's own
-  conversion and paid for by the work threshold -- below it the conversion
-  costs more than the evaluations it saves (measured; `knob-notes.md` has the
-  table).
+  a compile-time constant with enough kernel arithmetic per pair: 16 cells
+  for one array twice, 128 for an array beside its negation. The triangle is
+  produced in forward streams. The dense layout comes from the existing
+  compact-to-dense conversion (`decompact`), a mirror fill: the stored half
+  of each dense row is copied forward from its packed row, and the mirrored
+  half is copied out of the dense upper triangle in tiles -- the one stream
+  that is not forward, admitted as the language's own conversion and paid for
+  by the work threshold. Each threshold is where its case was measured to
+  win, never where the algebra first allows it (`knob-notes.md` has the
+  tables).
 - THE OBSERVATIONS. The application is COMPUTED (an uncomputed dense map has
   no storage and borrows its operands; a triangle would be a snapshot) and is
   the whole value of a top-level binding. The typed tree keeps the dense
@@ -3367,7 +3396,8 @@ own:
 
 `blade plan` records `[private-mirror v1] Q, Q: applied [Result ...; Storage
 ...; Partner ...; Read ...; Production ...; Conversion ...; Work ...]` or
-`declined -- <first failed condition>`. Corpus `structural-identity/040`-`049`.
+`declined -- <first failed condition>`. Corpus `structural-identity/040`-`049`,
+`053`, `054`.
 
 ```blade
 type I = Idx<3>

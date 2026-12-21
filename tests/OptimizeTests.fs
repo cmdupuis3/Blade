@@ -13912,13 +13912,27 @@ let private sinkStreamDeclineCases () : bool list =
 // ---------------------------------------------------------------------------
 let private mirrorPrelude = """type I = Idx<3>
 type J = Idx<128>
-type L = Idx<16>
+type L = Idx<8>
+type M = Idx<64>
 let Q: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
 let P: Array<Float64 like I, L> = method_for(range<I>, range<L>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
+let W: Array<Float64 like I, M> = method_for(range<I>, range<M>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
 let v: Array<Float64 like I> = [1.0, 2.0, 3.0]
 let z: Array<Int64 like I> = [1, 2, 3]
 """
 let private mirrorShortRows = mirrorPrelude + """let R: Array<Float64 like I, I> = method_for(P, P) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+"""
+// Rows of 64: above the threshold for one array twice (16), below the one
+// for an array beside its negation (128) -- each case is scheduled where it
+// was measured to win.
+let private mirrorMidRows = mirrorPrelude + """let R: Array<Float64 like I, I> = method_for(W, W) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+"""
+let private mirrorMidRowsNegated = mirrorPrelude + """let R: Array<Float64 like I, I> = method_for(W, -W) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+"""
+// Two NAMES that are different views of one root (`let N = -Q`) are read
+// structurally, as the inline chain is (ChatGPT review of 7c232bd6, finding 3).
+let private mirrorNamedNegation = mirrorPrelude + """let N = -Q
+let G: Array<Float64 like I, I> = method_for(Q, N) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
 """
 let private mirrorNoFold = mirrorPrelude + """let N: Array<Float64 like I, I> = method_for(Q, Q) <@> lambda(a: T^1, b: T^1) where comm(a, b) -> 1.0 |> compute
 """
@@ -13942,6 +13956,24 @@ let F = f(Q)
 let private relativeAntisym = mirrorPrelude + """let A = method_for(z, -z) <@> lambda(a, b) where comm(a, b) -> a + b |> compute
 """
 let private relativeAntisymFloat = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> a + b |> compute
+"""
+// A divisor is a non-zero literal: one that reads a parameter would turn the
+// sign of a zero into the sign of an infinity, and a capture can be zero.
+let private relativeAntisymFloatQuotient = mirrorPrelude + """let c: Float64 = 2.0
+let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a + b) / c |> compute
+"""
+let private relativeAntisymFloatScaled = mirrorPrelude + """let c: Float64 = 2.0
+let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a * a * a + b * b * b) * c / 2.0 |> compute
+"""
+let private relativeAntisymFloatAbs = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a + b) * abs(a * b) |> compute
+"""
+// The two counterexamples of the Codex review of the first (real-polynomial)
+// version. As real polynomials both are commutative, odd and zero on the
+// diagonal; the first overflows on it, and the second's divisor is the real
+// constant 2 and the float 1 at a large `a`.
+let private relativeAntisymFloatReassociated = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> ((a + 1e308) + b) - 1e308 |> compute
+"""
+let private relativeAntisymFloatCancellingDivisor = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a + b) / (((a + 1.0) - a) + 1.0) |> compute
 """
 
 let private privateMirrorCases () : bool list =
@@ -13980,7 +14012,13 @@ let private privateMirrorCases () : bool list =
       decisionCase "private_mirror_declines_a_kernel_of_cells" mirrorCells rule
           (declinedMentioning "one row of each operand") "declined: the kernel takes cells"
       decisionCase "private_mirror_declines_short_rows" mirrorShortRows rule
-          (declinedMentioning "16 cells of arithmetic") "declined: a pair costs too little"
+          (declinedMentioning "8 cells of arithmetic") "declined: a pair costs too little"
+      decisionCase "private_mirror_applies_to_one_array_at_64_cells" mirrorMidRows rule
+          (fun d -> applied d && evidenceHas "16 cells of arithmetic for one array twice" d) "applied: one array twice above its threshold"
+      decisionCase "private_mirror_declines_a_negated_pair_at_64_cells" mirrorMidRowsNegated rule
+          (declinedMentioning "below 128") "declined: beside a negation the threshold is 128"
+      decisionCase "private_mirror_reads_two_names_structurally" mirrorNamedNegation rule
+          (fun d -> applied d) "applied: Q beside the name of its negation"
       // Codex review of step 4: no fabricated fold, and no mirror where
       // nothing lies below the diagonal.
       decisionCase "private_mirror_declines_a_kernel_with_no_fold" mirrorNoFold rule
@@ -13991,7 +14029,7 @@ let private privateMirrorCases () : bool list =
           (declinedMentioning "storage order") "declined: rows of a transposed view"
       decisionCase "private_mirror_records_its_streams" mirrorCertified rule
           (fun d -> applied d && evidenceHas "Production  the representatives (i, j) with i <= j" d
-                    && evidenceHas "Conversion  the existing compact-to-dense conversion" d
+                    && evidenceHas "Conversion  the existing compact-to-dense conversion, its mirror fill" d
                     && evidenceHas "rows of 128 cells" d)
           "applied with production, conversion and work recorded separately"
       decisionCase "private_mirror_declines_a_local_binding" mirrorLocal rule
@@ -14032,8 +14070,31 @@ let private privateMirrorCases () : bool list =
             if on <> "Array<Float64 like I, I>" then yield $"type is `{on}`" ])
       decisionCase "relative_action_antisymmetric_applied" relativeAntisym "relative-action"
           (fun d -> applied d && evidenceHas "zero polynomial" d) "applied with the diagonal proof"
-      decisionCase "relative_action_antisymmetric_declines_floats" relativeAntisymFloat "relative-action"
-          (declinedMentioning "not proved EXACT") "declined: a float sum of mirrors" ]
+      // Owner ruling 2026-12-21: a kernel of two float cells whose tree is
+      // commutative up to operand order, jointly odd and zero on the
+      // diagonal stores the strict triangle.
+      decisionCase "relative_action_antisymmetric_applied_over_floats" relativeAntisymFloat "relative-action"
+          (fun d -> applied d && evidenceHas "operand" d && evidenceHas "non-zero literal" d)
+          "applied on the float law"
+      check "relative_action_antisymmetric_float_type" (fun () ->
+          match lower relativeAntisymFloat with
+          | Error e -> [ "error: " + e ]
+          | Ok p ->
+              let ty =
+                  p.Modules
+                  |> List.tryPick (fun m -> m.Bindings |> List.tryFind (fun b -> b.Name = "A") |> Option.map (fun b -> Blade.IRPrint.ppIRType b.Type))
+                  |> Option.defaultValue "missing"
+              [ if not (ty.Contains "AntisymIdx") then yield $"type is `{ty}`" ])
+      decisionCase "relative_action_antisymmetric_float_cubic_scaled" relativeAntisymFloatScaled "relative-action"
+          applied "applied: a cubic times a capture over a literal"
+      decisionCase "relative_action_antisymmetric_float_abs_factor" relativeAntisymFloatAbs "relative-action"
+          applied "applied: an odd sum times an even factor"
+      decisionCase "relative_action_antisymmetric_declines_a_capture_divisor" relativeAntisymFloatQuotient "relative-action"
+          (declinedMentioning "not a kernel of two float cells") "declined: a divisor that can be zero"
+      decisionCase "relative_action_antisymmetric_declines_a_moved_association" relativeAntisymFloatReassociated "relative-action"
+          (declinedMentioning "not a kernel of two float cells") "declined: commutative only by reassociation"
+      decisionCase "relative_action_antisymmetric_declines_a_cancelling_divisor" relativeAntisymFloatCancellingDivisor "relative-action"
+          (fun d -> not (applied d)) "declined: a divisor that reads a parameter" ]
 
 let runOptimizeTests () =
     printHeader "Blade-DSL: Optimization Layer Tests"

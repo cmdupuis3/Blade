@@ -3558,6 +3558,124 @@ let exactDiagonalZero (resolve: IRType -> IRType) (typeOfVar: IRId -> IRType opt
         (fun () -> match poly (flattenBindings body) with Some p -> p.IsEmpty | None -> false)
         (fun () -> false)
 
+/// What a kernel of two FLOAT cells is under the exchange and the joint
+/// negation of its two parameters (`floatPairLaw`).
+type FloatPairLaw =
+    { /// The body with its parameters exchanged is the body, up to the order
+      /// of the two operands of a `+` or a `*`.
+      Commutes: bool
+      /// Negating both parameters leaves the value (SEven) or negates it
+      /// (SOdd), up to the sign of a zero.
+      JointSign: SignParity
+      /// k(x, -x) is a zero whenever it is a number.
+      DiagonalZero: bool }
+
+/// THE PAIR LAW OF A KERNEL OF TWO FLOAT CELLS, read off its tree (owner
+/// ruling 2026-12-21: a deduced antisymmetric result over floats need not
+/// reproduce the dense form at the ulp level). The exact judgments above
+/// answer "one machine computation, bit for bit, whatever a compiler
+/// contracts", which no float sum of two mirror terms is. This one allows the
+/// two differences the ruling allows and no other: CONTRACTION ROUNDING (a
+/// sum beside a product may round a different product in each order) and
+/// THE SIGN OF A ZERO (a cancelled sum is +0 under either sign). It proves
+/// nothing by algebra: no association is moved and nothing is cancelled, so
+/// an intermediate that overflows or absorbs in one order does in the other
+/// (a Codex review of a first version, which compared polynomials over the
+/// reals, found both: `((a + 1e308) + b) - 1e308` is a real polynomial that
+/// is commutative, odd and zero on the diagonal, and overflows on it; and a
+/// divisor `((a + 1.0) - a) + 1.0` is the real constant 2 and the float 1).
+///   * FRAGMENT: every node computes in floats; float literals, variables,
+///     `+`, `-`, `*`, unary minus, `abs`, bindings inlined; `/` only by a
+///     NON-ZERO LITERAL -- a divisor that reads a parameter turns the sign
+///     of a zero into the sign of an infinity, and one that is a capture can
+///     be zero. Anything else answers None.
+///   * COMMUTES: node for node, the exchanged tree is the tree with the two
+///     operands of some `+` and `*` in the other order -- each such node
+///     computes the same two values, so without contraction the two orders
+///     are the same bits.
+///   * JOINT SIGN: a parameter is odd; a subtree reading neither is even;
+///     `+` / `-` of two terms of one parity keeps it (a cancelled odd sum is
+///     +0 under both signs: the sign of a zero); `*` and `/` multiply the
+///     parities exactly; unary minus keeps it; `abs` is even.
+///   * DIAGONAL: k(x, -x) is a zero, or not a number, when the body is a
+///     sum `l + r` of a jointly ODD term and its exchange (r at (x, -x) is l
+///     at (-x, x), the negation of l at (x, -x)); a product with such a
+///     factor; a sum or difference of two such; such a term negated, under
+///     `abs`, or divided by a literal. Under contraction a diagonal of
+///     products may be a rounding residue instead of 0: the allowed
+///     difference, which nothing here can enlarge (no divisor can be zero).
+let floatPairLaw (resolve: IRType -> IRType) (typeOfVar: IRId -> IRType option)
+                 (pa: IRId) (pb: IRId) (body: TypedExpr) : FloatPairLaw option =
+    let numOf = exactNumOfNode resolve typeOfVar
+    let reads (e: TypedExpr) = usesVar pa e || usesVar pb e
+    let rec strip (e: TypedExpr) =
+        match e.Kind with
+        | TExprCompute x | TExprPure x | TExprBlock ([], Some x) -> strip x
+        | _ -> e
+    let rec nonZeroLiteral (e: TypedExpr) =
+        match (strip e).Kind with
+        | TExprLit (LitFloat c) -> litAtWidth (resolve e.Type) c <> 0.0 && float (float32 c) <> 0.0
+        | TExprUnaryOp (OpNeg, x) -> nonZeroLiteral x
+        | _ -> false
+    let rec inFragment (e: TypedExpr) : bool =
+        StackGuard.check "type checking" e.Span
+        numOf e = XFloat
+        && (match (strip e).Kind with
+            | TExprLit (LitFloat _) | TExprVar _ -> true
+            | TExprBinOp (BinOpMode.Elementwise, (OpAdd | OpSub | OpMul), l, r) -> inFragment l && inFragment r
+            | TExprBinOp (BinOpMode.Elementwise, OpDiv, l, r) -> inFragment l && nonZeroLiteral r
+            | TExprUnaryOp ((OpNeg | OpMath "abs"), x) -> inFragment x
+            | _ -> false)
+    // `r` is `l` with the two parameters exchanged, up to the operand order
+    // of `+` and `*`.
+    let rec exchanged (l: TypedExpr) (r: TypedExpr) : bool =
+        let (l, r) = (strip l, strip r)
+        match l.Kind, r.Kind with
+        | TExprVar (_, idL, _), TExprVar (_, idR, _) ->
+            (idL = pa && idR = pb) || (idL = pb && idR = pa) || (idL = idR && idL <> pa && idL <> pb)
+        | TExprLit x, TExprLit y -> x = y
+        | TExprBinOp (BinOpMode.Elementwise, oA, lA, rA), TExprBinOp (BinOpMode.Elementwise, oB, lB, rB) when oA = oB ->
+            (match oA with
+             | OpAdd | OpMul -> (exchanged lA lB && exchanged rA rB) || (exchanged lA rB && exchanged rA lB)
+             | OpSub | OpDiv -> exchanged lA lB && exchanged rA rB
+             | _ -> false)
+        | TExprUnaryOp (oA, x), TExprUnaryOp (oB, y) when oA = oB -> exchanged x y
+        | _ -> false
+    let rec parity (e: TypedExpr) : SignParity =
+        if not (reads e) then SEven else
+        let e = strip e
+        let product (x: SignParity) (y: SignParity) =
+            match x, y with
+            | SEven, SEven | SOdd, SOdd -> SEven
+            | SOdd, SEven | SEven, SOdd -> SOdd
+            | _ -> SUnknown
+        match e.Kind with
+        | TExprVar (_, id, _) -> if id = pa || id = pb then SOdd else SEven
+        | TExprBinOp (BinOpMode.Elementwise, (OpAdd | OpSub), l, r) ->
+            (match parity l, parity r with
+             | SEven, SEven -> SEven
+             | SOdd, SOdd -> SOdd
+             | _ -> SUnknown)
+        | TExprBinOp (BinOpMode.Elementwise, (OpMul | OpDiv), l, r) -> product (parity l) (parity r)
+        | TExprUnaryOp (OpNeg, x) -> parity x
+        | TExprUnaryOp (OpMath "abs", x) -> (match parity x with SUnknown -> SUnknown | _ -> SEven)
+        | _ -> SUnknown
+    let rec zeroOnDiagonal (e: TypedExpr) : bool =
+        let e = strip e
+        match e.Kind with
+        | TExprBinOp (BinOpMode.Elementwise, OpAdd, l, r) ->
+            (exchanged l r && parity l = SOdd) || (zeroOnDiagonal l && zeroOnDiagonal r)
+        | TExprBinOp (BinOpMode.Elementwise, OpSub, l, r) -> zeroOnDiagonal l && zeroOnDiagonal r
+        | TExprBinOp (BinOpMode.Elementwise, OpMul, l, r) -> zeroOnDiagonal l || zeroOnDiagonal r
+        | TExprBinOp (BinOpMode.Elementwise, OpDiv, l, _) -> zeroOnDiagonal l
+        | TExprUnaryOp ((OpNeg | OpMath "abs"), x) -> zeroOnDiagonal x
+        | _ -> false
+    let law () =
+        let body = flattenBindings body
+        if not (inFragment body) then None
+        else Some { Commutes = exchanged body body; JointSign = parity body; DiagonalZero = zeroOnDiagonal body }
+    StackGuard.abstainWhenTooDeep law (fun () -> None)
+
 /// Which deduction proved a claimed pair: the parity tables (MIRROR-EXACT:
 /// both orders are the same floating-point computation), the ring normal
 /// form (EQUAL AS POLYNOMIALS), the TRANSPOSED law proved from the kernel's

@@ -4,24 +4,30 @@
 // consequence of the algebra), with its reason on `blade plan`:
 //  * a kernel of two cells (S) -- a skipped pair saves a contiguous read and
 //    the reconstruction's mirrored read is a gather;
-//  * short rows (R: 16 cells) -- below 128 cells of arithmetic per pair the
-//    reconstruction costs more than the evaluations it saves (measured);
+//  * short rows -- below the measured break-even the reconstruction costs
+//    more than the evaluations it saves: 16 cells of arithmetic per pair for
+//    one array twice (R: rows of 8), 128 for an array beside its negation
+//    (RN: rows of 64, which one array twice would be scheduled at);
 //  * transposed views (V) -- their rows are strided through the root, or
 //    cost a copy.
 type I = Idx<3>
 type J = Idx<128>
-type L = Idx<16>
+type L = Idx<8>
+type M = Idx<64>
 let Q: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
 let P: Array<Float64 like I, L> = method_for(range<I>, range<L>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
+let W: Array<Float64 like I, M> = method_for(range<I>, range<M>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
 let v: Array<Float64 like I> = [1.0, 2.0, 3.0]
 let S: Array<Float64 like I, I> = method_for(v, v) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
 let R: Array<Float64 like I, I> = method_for(P, P) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let RN: Array<Float64 like I, I> = method_for(W, -W) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
 let V: Array<Float64 like J, J> = method_for(transpose(Q, [0, 1]), transpose(Q, [0, 1])) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
 let v13 = V(1, 3)
 let v31 = V(3, 1)
 let v02 = V(0, 2)
 // EXPECT: S = [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [3.0, 6.0, 9.0]]
-// EXPECT: R = [[40.0, 64.0, 88.0], [64.0, 104.0, 144.0], [88.0, 144.0, 200.0]]
+// EXPECT: R = [[20.0, 32.0, 44.0], [32.0, 52.0, 72.0], [44.0, 72.0, 100.0]]
+// EXPECT: RN = [[-160.0, -256.0, -352.0], [-256.0, -416.0, -576.0], [-352.0, -576.0, -800.0]]
 // EXPECT: v13 = 29.0
 // EXPECT: v31 = 29.0
 // EXPECT: v02 = 14.0

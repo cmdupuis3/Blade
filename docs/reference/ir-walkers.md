@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-562 hand-written IR walkers in src/: 170 in state 2, 371 in state 3, 21 open findings, 0 unclassified.
+563 hand-written IR walkers in src/: 170 in state 2, 372 in state 3, 21 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -57,6 +57,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGen.fs | `computeMainLocalFuncIds/go` | 9 | 2 | generic descent |
 | src/CodeGen.fs | `repeatableCallables/walk` | 27 | 2 | generic descent |
 | src/CodeGen.fs | `rewriteOneCellReads/root` | 4 | 3 | spine -- follows a deferred alias chain to its root binder; default id = "this binder is the root", safe because the caller then reads that binder's value and rewrites only a plain map |
+| src/CodeGen.fs | `genModuleBinding/openingLets` | 4 | 3 | spine -- the lets a module binding's value OPENS with are |
 | src/CodeGen.fs | `genPrintStatements/printableValue` | 6 | 3 | evaluator -- decides whether a binding value prints; default true = "a value", safe because isPrintableBinding first drops deferred, unforced and streamed bindings, and the interpreter's Print mirrors the same rule |
 | src/CodeGen.fs | `genPrintStatements/unwrapMaterialization` | 4 | 3 | spine -- peels IRCompute wrappers; default e = "the operative form", safe because isRaggedPeelOutput then tests only for IRApplyCombinator and every other form takes the ordinary print path |
 | src/CodeGenBinding.fs | `rowViewFoldOf/spine` | 4 | 3 | spine -- follows a row body's IRLet chain to its value; default = "the value", safe because rowViewFoldOf then admits only IRReduce over a row view and returns None (no row-view record) for anything else |

@@ -14,7 +14,10 @@ their first versions: an odd integer pair law infers `AntisymIdx`, and the
 private mirror (option B) is selected for a computed pair space under a
 declared dense layout, with its traversal judged on its own and every
 observation of the dense elaboration kept (rule `private-mirror v1`,
-formalism §8.3 "Private mirrors"; "Built: steps 3 to 5" below).
+formalism §8.3 "Private mirrors"; "Built: steps 3 to 5" below). The same
+day, after landing: floats in the antisymmetric deduction, a mirror fill for
+`decompact`, the leak of a returned conversion's operand, and three findings
+of an outside review ("After landing: follow-ups" below).
 
 [StructuralTransform.fs](../../src/StructuralTransform.fs) now owns the
 uniform transformation algebra. The compiler uses it at these existing
@@ -661,18 +664,60 @@ the lowered program. The comparison script checks the compiler's
 antisymmetric decision against `detect` (`StrictUpper` wherever the strict
 triangle is stored) and has six new rows for the mirror (2,101 in all).
 
-Open after steps 3 to 5.
+#### After landing: follow-ups (2026-12-21, branch `claude/mirror-followups`)
 
-* **The conversion is slow.** `decompact` emits one `std::sort` of the index
-  pair per cell and reads through a row-pointer table. A two-loop mirror fill
-  (copy the stored half, gather or tile the mirrored half) would lower the
-  break-even from about 64 to 128 cells toward a few cells, and the same
-  emission serves every hand-written `decompact`.
-* **Function returns and block-local bindings.** They need the release of a
-  function-local packed array at the function's exit (the leak above) and
-  the conversion's inline form in both emitters.
-* **The gain between 64 and 128 cells** for one array twice (its triangle
-  takes the packed tile) is left unused by the one threshold.
+| Change | What it does | Where |
+|---|---|---|
+| Floats in the antisymmetric deduction (owner ruling: a deduced antisymmetric result over floats need not reproduce the dense form at the ulp level) | Over `Float32` / `Float64` cells `method_for(f, -f) <@> k` stores the strict triangle when the law can be read off the tree of `k`: its two orders differ only in the operand order of `+` and `*`, it is jointly sign-odd, and its diagonal is an odd term plus its exchange (`+`, `-`, `*`, unary minus, `abs`, `/` by a non-zero literal). `a + b` is the pairwise difference. The packed and dense forms differ in contraction rounding and the sign of a zero only. The even (symmetric) law keeps its exact judgment | `Deduce.floatPairLaw`, `TypeCheckInferApply.relativePairLaw`; corpus `024`, `050`, `039` |
+| Mirror fill | `decompact` of a symmetric pair group copies the stored half of each dense row forward and the mirrored half out of the dense upper triangle in tiles of 32 rows. It replaces one sorted pair and two subscripted reads per cell, for every hand-written `decompact` of a pair group too | `CodeGenExpr.materializeDecompactForm`; corpus `054` |
+| Thresholds from the new measurements | One array twice is scheduled from 16 cells of arithmetic per pair; an array beside its negation keeps 128 | `OptimizePrivateMirror.minPairWork`, `minRelativePairWork`; corpus `046`, `053` |
+| The leak | A returned statement-shaped fresh form (`decompact`, `transpose`, ...) no longer pins its function-local operand: the packed triangle is freed before the return (it leaked 66 KB a call at 128 x 128). Fixed by an Opus agent, checked with the sanitizer build | `CodeGenLoopNest.computeScopeEscapes`; corpus `memfree/135` |
+
+Dense time over mirrored time with the mirror fill (medians of interleaved
+runs, default build, this host):
+
+| Rows of | 1 | 3 | 5 | 9 | 17 | 33 | 65 | 131 |
+|---|---|---|---|---|---|---|---|---|
+| One array twice, n = 151 | 0.59 | 0.56 | | 1.32 | | 1.28 | | |
+| One array twice, n = 601 | 0.88 | 0.89 | | 1.73 | | 2.61 | | 2.90 |
+| One array twice, n = 2001 | 0.63 | 0.72 | 1.07 | 1.06 | 1.30 | 1.23 | 1.88 | 2.44 |
+| Beside its negation, n = 601 | 1.03 | 1.42 | | 0.90 | | 0.83 | | 1.84 |
+| Beside its negation, n = 2001 | 0.62 | 1.01 | 0.83 | 0.77 | 1.08 | 1.06 | 1.16 | 1.49 |
+
+One array twice now breaks even between 5 and 9 cells (it was about 45); the
+negated pair is within the noise of 1 up to 65 cells and wins at 131, so its
+threshold did not move.
+
+An outside review of master `7c232bd6` (ChatGPT) reported three defects, all
+reproduced and fixed here:
+
+| # | Finding | Cause | Fix |
+|---|---|---|---|
+| 1 | `reduce(A, (+), axes = 2)` over an uncomputed packed `A = method_for(v, -v) <@> k` failed in the C++ back end (BL9002) | An older defect the new packed results reach: a deferred map's inline operand is a let of the map's own value, declared in `main`, and a kernel nested in a kernel forces the map inside a namespace-scope function. `nested` in corpus `051` fails the same way with no packed result | The opening lets of a demanded deferred map are declared at namespace scope with the map (`CodeGen.genModuleBinding`) |
+| 2 | `method_for(C, -(-C))` was dense where `method_for(C, C)` was packed, for a named view `C` | A chain over a name was read through to its root while the bare name kept its own identity | The bare name is keyed as a chain over it is (`TypeCheckSupport.loopOperandIdentity`): a neutral view is its root, and a later binding of a view is the first name that holds it. Corpus `052` |
+| 3 | `method_for(Q, N)` with `let N = -Q` under a dense ascription missed the private mirror the inline `-Q` gets | The certificate's two-variable case stopped at the identity comparison | Two names that are not one array are read structurally, as chains are. Corpus `053` |
+
+Codex reviewed the follow-ups (verdict BLOCK on the first pass):
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | The float law was first an identity of real polynomials. `((a + 1e308) + b) - 1e308` is commutative, odd and zero on the diagonal over the reals; in floats its diagonal overflows (dense `inf`, packed `0.0`) | The law is read off the tree: commutative up to the operand order of `+` and `*`, no association moved, nothing cancelled |
+| 2 | A divisor `((a + 1.0) - a) + 1.0` passed "reads neither parameter" after cancellation: the real constant 2, the float 1 at a large `a` (packed -1e16, dense -5e15) | A divisor is a non-zero literal, judged on the expression as written |
+| 3 | The mirror fill's `__dcG_n` collided with a user binding of that name | The new names are rows of `CodeGenEmitterNames.familyPatterns` |
+
+Open after steps 3 to 5 and the follow-ups.
+
+* **Function returns and block-local bindings** are still not mirrored. The
+  leak that kept returns out is fixed; what remains is the selection itself
+  (the row-destination interplay of a mirrored return, corpus `045`) and the
+  conversion's inline form in both emitters.
+* **The negated pair's threshold** (128) is far above one array's (16): its
+  triangle takes the general packed nest, not the packed tile, and both forms
+  pay for a negated copy of the operand.
+* **The even law over floats** keeps its exact judgment: `a * a + b * b`
+  beside a negation stays dense. The ruling that admitted floats was given
+  for the antisymmetric result; whether it extends is the owner's call.
+* **The LLVM lane's `decompact`** is still the per-cell canonical read.
 * **A row length known only at run time** is declined.
 * **Antisymmetric private mirrors** (a negated reconstruction) and
   **indexed actions** (the shifted and alternating layouts of "Ask what a

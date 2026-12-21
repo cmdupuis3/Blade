@@ -3455,6 +3455,33 @@ let private genModuleBinding
     let code = code @ eagerFill
     if not (Set.contains binding.Id hoistIds) then (code, ctx')
     else
+        // A demanded DEFERRED map whose value opens with lets (`let A =
+        // method_for(v, -v) <@> k`: the lift pass binds the inline `-v` to a
+        // let of A's own value). Those lets are emitted here, at the binding,
+        // as main() locals, and the deferred form that names them is forced
+        // privately inside the namespace-scope body that reads the map -- a
+        // kernel nested in a kernel, lifted to a free function, spelled a
+        // main() local (BL9002 at g++; ChatGPT review of 7c232bd6, finding
+        // 1: a packed `reduce(A, (+), axes = 2)` is such a nest). Their
+        // declarations move to namespace scope with the map's own; each is
+        // still assigned at this program point, as before.
+        // WALKER: spine -- the lets a module binding's value OPENS with are
+        // exactly the names its emission declares in main() ahead of the
+        // deferred form; any other node declares none here.
+        let rec openingLets (e: IRExpr) : IRId list =
+            match e with
+            | IRLet (id, _, body) -> id :: openingLets body
+            | _ -> []
+        let code =
+            if not (Map.containsKey binding.Id emittedCtx.DeferredComputations) then code
+            else
+                (code, openingLets binding.Value |> List.choose (fun id -> Map.tryFind id emittedCtx.VarNames))
+                ||> List.fold (fun lines letName ->
+                    match tryHoistModuleBindingDecl letName lines with
+                    | Some (decl, rewritten) ->
+                        (moduleGlobalDeclsCell ()).AppendDistinct decl
+                        rewritten
+                    | None -> lines)
         let name = bindingCppName binding
         match tryHoistModuleBindingDecl name code with
         | Some (decl, rewritten) ->

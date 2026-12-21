@@ -5873,7 +5873,11 @@ let aliasRootOf (env: TypeEnv) (name: string) (vid: IRId) : (string * IRId) opti
 /// found two (the sharing one here, the stored-alias one beside
 /// witnessArrayKey), and the later would have shadowed the earlier for every
 /// inference site typed after it.
-let loopOperandIdentity (env: TypeEnv) (name: string) (vid: IRId) : ArrayIdentity =
+///
+/// This is the identity of the NAME. `loopOperandIdentity` below, which every
+/// former calls, first reads a named structural view through to the array it
+/// holds.
+let private nameOperandIdentity (env: TypeEnv) (name: string) (vid: IRId) : ArrayIdentity =
     if env.DenseAscription then AIDAlias (AIDLiteral (env.Shared.Builder.FreshId()), name) else
     match env.Shared.SharingParamIdentities.TryGetValue vid with
     | true, shared when (match Map.tryFind name env.Variables with
@@ -6064,6 +6068,59 @@ let internal structuralRootStability (env: TypeEnv) (name: string) (vid: IRId) :
              r)
     | _ ->
         Error $"`{name}` is not a module array v1 proves stable (a pure deferred map, or a stored array -- an array literal, a `|> compute`, a declared function's call result -- that nothing in the program writes)"
+
+/// THE identity of a loop former's VARIABLE operand. A bare variable that is
+/// a NAMED STRUCTURAL VIEW (StructuralViewBinders: `let C = -(-v)`, `let E =
+/// -v`) is keyed exactly as a chain written over it is (structuralChainIdentity
+/// reads `-(-C)` through `C` to `v`), so a neutral chain over a name is that
+/// name whatever the name holds: a neutral view is its ROOT, and a later
+/// binding of a view an earlier name already holds is that FIRST name
+/// (`let D = -v; let E = -v`: `E` is `D`). Before this the bare name kept its
+/// own identity while the chain went to the root, and `method_for(C, -(-C))`
+/// was dense where `method_for(C, C)` was packed (ChatGPT review of 7c232bd6,
+/// finding 2). The view's own first name, a name that is no view, and a root
+/// not proved stable here keep the name's identity (nameOperandIdentity), as
+/// do a dense ascription's re-check and a callable body, where no chain is
+/// read through either. Records nothing: the chain rule records chains.
+let loopOperandIdentity (env: TypeEnv) (name: string) (vid: IRId) : ArrayIdentity =
+    let own () = nameOperandIdentity env name vid
+    let resolves (n: string) (v: IRId) =
+        match Map.tryFind n env.Variables with
+        | Some vi -> vi.VarId = v
+        | None -> false
+    if env.DenseAscription || env.InCallableBody || name.Contains "." then own () else
+    match env.Shared.StructuralViewBinders.TryGetValue vid with
+    | true, (rootName, rootVid, qual, viewOps) when qual = env.ModuleQualifier && resolves name vid && resolves rootName rootVid ->
+        let arrayType =
+            Map.tryFind name env.Variables
+            |> Option.bind (fun vi ->
+                match IR.stripUnits (env.Shared.Subst.Resolve vi.Type) with
+                | ArrayElem at when not at.IsVirtual && not at.IndexTypes.IsEmpty -> Some at
+                | _ -> None)
+        (match arrayType, structuralRootStability env rootName rootVid with
+         | Some at, Ok _ ->
+             let rank = at.IndexTypes |> List.sumBy (fun ix -> max 1 ix.Rank)
+             let realElem =
+                 match IR.stripUnits (env.Shared.Subst.Resolve at.ElemType) with
+                 | IRTScalar (ETComplex64 | ETComplex128) -> false
+                 | IRTScalar _ -> true
+                 | _ -> false
+             let ops = if realElem then viewOps |> List.filter (fun o -> o <> Blade.StructuralTransform.TnfConj) else viewOps
+             let p, a = Blade.StructuralTransform.summarize rank ops
+             let classId =
+                 match aliasRootOf env rootName rootVid with
+                 | Some (_, classVid) -> classVid
+                 | None -> rootVid
+             if p = Array.init rank id && not a.Negated && not a.Conjugated then
+                 AIDAlias (nameOperandIdentity env rootName rootVid, name)
+             else
+                 match env.Shared.StructuralViewNames.TryGetValue (structuralViewKey classId p a) with
+                 | true, (_, viewVid) when viewVid = vid -> own ()
+                 | true, (viewName, viewVid) when resolves viewName viewVid ->
+                     AIDAlias (nameOperandIdentity env viewName viewVid, name)
+                 | _ -> AIDAlias (AIDMapped (nameOperandIdentity env rootName rootVid, List.ofArray p, a.Negated, a.Conjugated), name)
+         | _ -> own ())
+    | _ -> own ()
 
 /// THE identity of a CHAIN operand (structuralChainOf), or None when the
 /// operand is no chain or its root is not proved stable (the caller then

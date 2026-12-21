@@ -80,8 +80,9 @@ let privateMirrorRule = "private-mirror"
 /// kernel arithmetic (the row length times the kernel's row folds). The
 /// mirror saves one kernel evaluation per pair below the diagonal and pays
 /// for a packed temporary and the compact-to-dense conversion, whose
-/// mirrored half is a gather. Measured 2026-12-20 on this host (medians of
-/// interleaved runs, default build, dense time / mirrored time):
+/// mirrored half was a gather through a sorted pair per cell. Measured
+/// 2026-12-20 on this host with that conversion (medians of interleaved
+/// runs, default build, dense time / mirrored time):
 ///
 ///     rows of      33     65     97    131    257
 ///     (Q, Q)   n =  601   0.94   1.39   1.77   2.16   2.67
@@ -89,11 +90,27 @@ let privateMirrorRule = "private-mirror"
 ///     (Q, -Q)  n =  601   0.84   0.95   1.17   1.35
 ///     (Q, -Q)  n = 2001   0.76   0.84   1.08   1.33
 ///
-/// One array twice breaks even near 45 cells (its triangle takes the packed
-/// tile), an array beside its negation near 90. ONE conservative threshold:
-/// the mirror is scheduled only where it wins on both, and the gain between
-/// 64 and 128 cells for one array twice is left open.
-let minPairWork = 128L
+/// and 2026-12-21 with the conversion's MIRROR FILL (the stored half of each
+/// dense row copied forward, the mirrored half copied out of the dense upper
+/// triangle in tiles; CodeGenExpr.materializeDecompactForm):
+///
+///     rows of       1      3      5      9     17     33     65    131
+///     (Q, Q)   n =  151   0.59   0.56          1.32          1.28
+///     (Q, Q)   n =  601   0.88   0.89          1.73          2.61          2.90
+///     (Q, Q)   n = 2001   0.63   0.72   1.07   1.06   1.30   1.23   1.88   2.44
+///     (Q, -Q)  n =  601   1.03   1.42          0.90          0.83          1.84
+///     (Q, -Q)  n = 2001   0.62   1.01   0.83   0.77   1.08   1.06   1.16   1.49
+///
+/// One array twice (its triangle takes the packed tile) now breaks even near
+/// 5 to 9 cells and wins from 9 on every size measured, so its threshold is
+/// 16. An array beside its negation (the general packed nest, and a negated
+/// copy of the operand either way) is within the noise of 1 up to 65 cells
+/// and wins at 131: it keeps 128. Each threshold is where its case was
+/// measured to win, never where the algebra first allows it.
+let minPairWork = 16L
+
+/// `minPairWork` for a pair space over an array beside its NEGATION.
+let minRelativePairWork = 128L
 
 /// The certified pair of an application's identities: (the first operand's
 /// identity, the second operand's own identity), when the certificate's
@@ -193,9 +210,9 @@ let private descriptor (info: ApplyInfo) : string list =
       "Partner     (j, i)"
       "Read        the stored cell itself on reflected cells (the pair law is exact: nothing is negated or conjugated)"
       "Production  the representatives (i, j) with i <= j, stored in packed row-major order; scheduled as the same-array pair space is (the packed nest, or its packed tile over groups of rows): forward streams over operand rows and packed rows, each operand row a contiguous run of its storage"
-      "Conversion  the existing compact-to-dense conversion: each dense row written forward, its stored half copied forward, its mirrored half gathered one cell per earlier row (the one stream that is not forward: the conversion's own schedule)"
+      "Conversion  the existing compact-to-dense conversion, its mirror fill: the stored half of each dense row copied forward from its packed row, then the mirrored half copied out of the dense upper triangle in tiles of 32 rows (the one stream that is not forward: the conversion's own schedule)"
       (match rowLength info with
-       | Some m -> $"Work        rows of {m} cells: one kernel evaluation saved per pair below the diagonal, against about {minPairWork} cells of arithmetic for a reconstructed pair (measured)"
+       | Some m -> $"Work        rows of {m} cells: one kernel evaluation saved per pair below the diagonal, above the measured break-even of the reconstruction ({minPairWork} cells of arithmetic for one array twice, {minRelativePairWork} beside a negation)"
        | None -> "Work        rows of unknown length")
       "Lanes       the compiled lanes; the interpreter evaluates every pair" ]
 
