@@ -51,7 +51,7 @@ computed pins.  `count-theorems.ps1` is the mechanical implementation --
 run it with `-Check` to verify the numbers below and the headline in
 `docs/proofs.md`, which quotes the same total.
 
-## Contents (2205 theorems total)
+## Contents (2412 theorems total)
 
 - BladeCore.v (16): Group Law both halves (diagonal swap sound; per-dim
   product swap refuted), counting lemma (no lossless product layout),
@@ -1026,6 +1026,72 @@ run it with `-Check` to verify the numbers below and the headline in
   physical old-version availability are modelled. Pure nodes never read
   mutable backing and scalars are total; failing/effectful cells and
   source-to-graph lowering remain outside the theorem.
+
+- BladeStructuralCalls.v (22): First-occurrence classes over any number of
+  relevant arguments, with opaque positions kept fresh. Alias substitution
+  preserves the inferred pair layout and canonical reader. An exact exchange
+  law permits comparison to dense reads. Checked arbitrary-rank swap
+  composition and commuting involutions preserve structural reads, including
+  implicit zeros. A late identity chain can still have a dense call type.
+- BladeBorrowExecution.v (18): Simulates deferred reads of current backing
+  against finite caches under the live and dirty transfer rules. Includes
+  branches, unknown writes, detached snapshots, a slot count, and a reserved
+  temporary elimination theorem. Requires complete root/use summaries and
+  pure total cells. No lifetime or summary extraction proof.
+- BladeBorrowLoop.v (15): Two passes over a fixed summarized body cover
+  any finite iteration count with varying branch choices under scope_ok.
+  The equal-dirty shortcut is sufficient with stable live membership.
+  Includes concrete witnesses for cross-iteration reads and the scope
+  obligation. The proof does not establish scoping from the F# IR.
+
+- BladeBorrowScope.v (11): Lexical dominance of binds permits the range
+  shortcut when Live grows. The continuation can see outer IDs and its
+  own bindings. Covers a fixed body with fresh branch choices.
+- BladeBorrowIR.v (19): Finite graph closure, forward and reverse
+  mentions, footprints and print forcing for a restricted IR. Connects
+  these summaries to finite cell evaluation and use-trace simulation.
+- BladeStoredAlias.v (4): Checks a single-binder module's sharing and
+  writing closures. Stored reads survive writes under a coverage premise.
+- BladeRelativeAction.v (25): Alias guards, neutral chains, relative
+  actions, exact exchange and triangle reconstruction. Includes an
+  integer Gram instance using BladeLayout, and counterexamples to
+  deriving compactness from commutativity or a fixed action alone.
+- BladeKernelMirror.v (7): A candidate detector over two-variable integer
+  kernels with addition, subtraction and products of affine expressions.
+  Its inclusive, strict and dense readers agree with direct evaluation.
+  The arithmetic is mathematical Z. This detector runs only in the probe.
+- BladeIndexedAction.v (22): Compose arbitrary words of coordinate maps
+  with indexed payload operations. Derive relative maps by inversion or
+  factorization. Normalize permutations, signs and offsets over Z.
+- BladeOrbitEmission.v (17): Generator paths agree on reached payloads.
+  Certified routes read back a forward packed stream and preserve strict
+  folds. A translated, permuted outer sum uses the rank-two DMWF
+  enumeration and the closed-form triangular offset from BladeSafety.
+- BladeBorrowEffects.v (10): Close view, splice, extent and call edges.
+  A clean call preserves indirect queries under graph coverage.
+- BladeNestedBorrow.v (6): Check a supplied invariant at each range entry
+  and back edge. Private cache elimination holds for all finite executions
+  of the certified nested block.
+- BladeWrapMirror.v (9): The sign detector also preserves result bits when
+  every addition, subtraction and multiplication wraps modulo 2^32 or 2^64.
+- BladeSharedTransform.v (10): The shared F# fold modeled in Rocq agrees
+  with the permutation and parity equations. Proves replay, relative
+  detection, sign dispatch for exact +, - and *, and wreath obligations.
+- BladeStructuralAB.v (12): A preserves canonical pair layout and reads
+  under equal oriented keys. B realizes a fixed dense reader through a
+  private forward triangle under an exact kernel exchange law. The
+  substitution preserves downstream materialization observations.
+
+### Comparing structural calls and borrow transfers with the compiler
+
+Build the tower and run `dotnet build Blade.fsproj -c Release` from the repo
+root. Then run `dotnet fsi --exec proofs/check-structural-borrows.fsx` there,
+optionally passing the path to `coqc` as the last argument. The script calls
+the Release assembly and CLI and checks the observations in a temporary Rocq
+file. It uses private helpers, so changes to their shapes can require a
+harness update. See [the plan](../docs/plans/plan-identity-transpose-compute.md)
+for the finite test domain and the proof boundary. The generated comparisons
+are outside the theorem count.
 
 ## Outside the tower: conditional on Coq's Reals axioms
 

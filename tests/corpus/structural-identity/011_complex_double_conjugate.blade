@@ -1,0 +1,13 @@
+// TEST: Structural Identity Double Conjugate And Real Conjugate
+// Conjugation is the second payload action. Twice is the identity; once over
+// a REAL element type is the identity on every cell too, so `conj(R)` is R;
+// once over a complex array is a different view.
+type I = Idx<2>
+let Z: Array<Complex128 like I, I> = [[complex(1.0, 1.0), complex(2.0, 0.0)], [complex(0.0, 3.0), complex(4.0, -1.0)]]
+let R: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+let G1 = gram(Z, conj(conj(Z)))
+let G2 = gram(R, conj(R))
+let G3 = gram(Z, conj(Z))
+// EXPECT: G1 = [[(6.0,0.0), (11.0,-1.0)], [(26.0,0.0)]]
+// EXPECT: G2 = [[5.0, 11.0], [25.0]]
+// EXPECT: G3 = [[(4.0,2.0), (5.0,1.0)], [(5.0,1.0), (6.0,-8.0)]]

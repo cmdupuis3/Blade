@@ -132,16 +132,71 @@ type ArrayIdentity =
     /// fails closed to the operand's own `AIDVariable` whenever the class is
     /// not proved.
     | AIDAlias of root: ArrayIdentity * name: string
+    /// A STRUCTURAL VIEW of the array `root` (plan-identity-transpose-compute,
+    /// "What to implement in Blade" step 1; formalism 8.3): the value a chain
+    /// of transposes, whole-array negations and conjugations reads from ONE
+    /// stable version of `root`, as the chain's SUMMARY -- base component k
+    /// reads the view's axis `perm[k]`, and each cell is negated / conjugated
+    /// iff the chain does so an odd number of times
+    /// (StructuralTransform.summarize; proofs/BladeStructuralAB.v `key`). Two
+    /// views are one array exactly when root, permutation and action agree. A
+    /// NEUTRAL chain (identity permutation, no action) is never spelled with
+    /// this case: it IS `root`. Minted by TypeCheckSupport.operandIdentity
+    /// alone, which proves the root stable first and fails closed to a fresh
+    /// identity otherwise; always under an `AIDAlias` carrying the operand as
+    /// written, so no consumer mistakes the operand for the bare root.
+    | AIDMapped of root: ArrayIdentity * perm: int list * negated: bool * conjugated: bool
+    /// A RELATED operand (plan-identity-transpose-compute, "What to implement
+    /// in Blade" step 2; formalism 8.3 "Relative views"; rule `relative-action
+    /// v1`): the operand IS `self` -- a different array from `anchor`, read
+    /// by position like any other -- and a proved law of the consuming kernel
+    /// makes the pair space over (`anchor`, `self`) symmetric, so the two
+    /// positions form ONE GROUP for output storage and iteration. Only
+    /// `sameGroupIdentity` (IRLoopStructure's grouping) reads the anchor;
+    /// `sameIdentity` reads `self`, so every "same cells" question -- `gram`'s
+    /// same-array form, a sharing partition, the wreath tie -- still sees two
+    /// arrays. Minted by TypeCheckInferApply.relativeActionIdentities alone.
+    | AIDRelated of anchor: ArrayIdentity * self: ArrayIdentity
 
 /// Check if two array identities are the same
 let rec sameIdentity a b =
     match a, b with
+    | AIDRelated (_, s), _ -> sameIdentity s b
+    | _, AIDRelated (_, s) -> sameIdentity a s
     | AIDAlias (r, _), _ -> sameIdentity r b
     | _, AIDAlias (r, _) -> sameIdentity a r
+    | AIDMapped (r1, p1, n1, c1), AIDMapped (r2, p2, n2, c2) ->
+        p1 = p2 && n1 = n2 && c1 = c2 && sameIdentity r1 r2
     | AIDVariable n1, AIDVariable n2 -> n1 = n2
     | AIDParameter (n1, i1), AIDParameter (n2, i2) -> n1 = n2 && i1 = i2
     | AIDLiteral id1, AIDLiteral id2 -> id1 = id2
     | _ -> false
+
+/// The identity an operand GROUPS under for output storage and iteration: a
+/// related operand's anchor, anything else itself.
+let rec groupIdentity (a: ArrayIdentity) : ArrayIdentity =
+    match a with
+    | AIDRelated (anchor, _) -> groupIdentity anchor
+    | _ -> a
+
+/// Do two operands form one storage / iteration group? The same array, or a
+/// pair a proved kernel law relates (AIDRelated). NOT a statement that they
+/// hold the same cells: only the grouping rule may ask this.
+let sameGroupIdentity (a: ArrayIdentity) (b: ArrayIdentity) : bool =
+    sameIdentity (groupIdentity a) (groupIdentity b)
+
+/// An identity spelled for a decision record or a diagnostic: the operand as
+/// written (a variable, an alias, a parameter), or the structural view's
+/// summary over its root.
+let rec identityText (a: ArrayIdentity) : string =
+    match a with
+    | AIDVariable n | AIDAlias (_, n) | AIDParameter (n, _) -> n
+    | AIDLiteral id -> $"<literal #{id}>"
+    | AIDRelated (_, s) -> identityText s
+    | AIDMapped (r, perm, neg, conj) ->
+        let axes = perm |> List.map string |> String.concat ", "
+        let acts = (if neg then ", negated" else "") + (if conj then ", conjugated" else "")
+        $"{identityText r} under axes [{axes}]{acts}"
 
 /// A PROVIDER VARIABLE's array identity (plan-identity-transpose-compute 2.7):
 /// the STORE it belongs to and its name in that store. `storeKey` is minted

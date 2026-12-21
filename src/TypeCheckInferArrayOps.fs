@@ -536,10 +536,12 @@ and inferGram ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) leftE righ
                     // 2.2); FRESH under a dense ascription (plan 2.3), which
                     // is why the same spelling alone does not count), exactly
                     // as the loop formers' identity groups see them.
+                    // A chain of transposes / negations / conjugations over
+                    // a stable root is a structural view with an identity of
+                    // its own (operandIdentityOpt): a neutral one is the root.
                     let sameArray =
-                        match tL.Kind, tR.Kind with
-                        | TExprVar (n1, v1, _), TExprVar (n2, v2, _) ->
-                            sameIdentity (loopOperandIdentity env n1 v1) (loopOperandIdentity env n2 v2)
+                        match operandIdentityOpt env tL, operandIdentityOpt env tR with
+                        | Some l, Some r -> sameIdentity l r
                         | _ -> false
                     let freshSlot (ext: IRExpr) (sym: SymmetryClass) (rank: int) =
                         { Id = env.Shared.Builder.FreshId(); Rank = rank; Extent = ext
@@ -548,7 +550,7 @@ and inferGram ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) leftE righ
                         if sameArray then
                             // Square m x m, compact group of arity 2 carrying the
                             // (anti-)symmetry: Hermitian (complex) or symmetric.
-                            let sym = if isComplex then SymHermitian else SymSymmetric
+                            let sym = StructuralTransform.gramMirror isComplex |> StructuralTransform.classOf
                             let grp = { (freshSlot lOuter sym 2) with Extent = lOuter }
                             mkArrayArrow [grp] outElem None
                         else

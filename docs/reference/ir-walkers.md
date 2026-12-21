@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-563 hand-written IR walkers in src/: 170 in state 2, 372 in state 3, 21 open findings, 0 unclassified.
+562 hand-written IR walkers in src/: 170 in state 2, 371 in state 3, 21 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -282,9 +282,9 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/IR.fs | `iterIRExpr` | 7 | 2 | generic descent |
 | src/IR.fs | `collectVarRefsIR` | 7 | 2 | generic descent |
 | src/IR.fs | `typeOf` | 27 | 2 | exhaustive (no default arm) |
-| src/IR.fs | `typeOfReconstruct` | 621 | 2 | exhaustive (no default arm) |
-| src/IR.fs | `typeOfReconstruct/shape` | 4 | 3 | evaluator -- types a fused-fold terminal's IRFusion tree as nested pairs; default typeOf seed = "one leaf's accumulator", correct because a non-join comp is a fusion tree or one leaf (a kept spine name is one leaf only, TypeCheckInferReduce.tryInferReduceComputeLeaves) |
-| src/IR.fs | `exprTypeIfKnown` | 191 | 3 | whitelist -- answers only node-carried types and fixed functions of known children; default None = "type not carried", safe because IRMono HM sites then use the callee's declared vars, OptimizeHoist.valueType falls back to typeOf, Lowering.identityOf keeps the base, IRMono.adapt does not narrow |
+| src/IR.fs | `typeOfReconstruct` | 625 | 2 | exhaustive (no default arm) |
+| src/IR.fs | `typeOfReconstruct/leaves` | 4 | 3 | evaluator -- counts a fused-fold terminal's IRFusion leaves (the flat k-tuple of accumulators); default 1 = "one leaf", correct because a non-join comp is a fusion tree or one leaf (a kept spine name is one leaf only, TypeCheckInferReduce.tryInferReduceComputeLeaves) |
+| src/IR.fs | `exprTypeIfKnown` | 215 | 3 | whitelist -- answers only node-carried types and fixed functions of known children; default None = "type not carried", safe because IRMono HM sites then use the callee's declared vars, OptimizeHoist.valueType falls back to typeOf, Lowering.identityOf keeps the base, IRMono.adapt does not narrow |
 | src/IRDeferredTupleProj.fs | `membersOfWith` | 7 | 3 | spine -- follows nested structural projections `t[i][j]`; default delegates to IRLift.deferredTupleMembersOf (None = left as written), which follows a binder's value through aliases, tuples and projections |
 | src/IRDeferredTupleProj.fs | `namedTupleBase` | 15 | 3 | spine -- follows a projection's base through projections and projection-valued names to the named tuple it denotes; default None = "the base is as written", safe because the projection is then left exactly as before |
 | src/IRDeferredTupleProj.fs | `rewriteWith/f` | 23 | 2 | generic descent |
@@ -368,7 +368,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/Interp/Loops.fs | `applyWrappersToValue/wrapperFn` | 4 | 3 | spine -- splits IRCompose(k, f) into f.k; default resolveUnaryKernel w = "a single kernel", safe because applyWrappersToValue then runs it, and resolveUnaryKernel refuses an unresolvable one |
 | src/Interp/Loops.fs | `stageResultElem/declaredRet` | 10 | 3 | spine -- follows IRCompose to the last stage's declared scalar return; default typeOf/resolveKernel or None = "unknown", safe because stageResultElem then falls back to the first cell's kind, then the input's element type |
 | src/Interp/Loops.fs | `forceExpr` | 63 | 2 | exhaustive (no default arm) |
-| src/Interp/Loops.fs | `forceTreeShaped` | 12 | 2 | exhaustive (no default arm) |
+| src/Interp/Loops.fs | `forceTreeShaped` | 17 | 2 | exhaustive (no default arm) |
 | src/Interp/Loops.fs | `forceLeaf` | 4 | 2 | exhaustive (no default arm) |
 | src/Interp/Loops.fs | `forceGuard` | 50 | 2 | exhaustive (no default arm) |
 | src/Interp/Loops.fs | `resolveContRef` | 7 | 3 | spine -- follows deferred vars to a bind continuation; default e = "end of chain", safe because forceBind then needs resolveCallable to succeed, else raises InterpUnsupported |
@@ -386,7 +386,6 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/Interp/Loops.fs | `forceReduceComputeBody/jointTraversal` | 137 | 3 | evaluator -- one shared nest for a join with shared operands; every admission default is None = "not admitted", safe because the caller then keeps the per-leg nests and the failure-order probe |
 | src/Interp/Loops.fs | `forceReduceComputeBody/collectIds#1` | 4 | 3 | spine -- fusion-tree leaf ids; default Some id for a var leaf else None = "no share", safe because jointTraversal then folds that leg on its own nest (a length mismatch disables all shares) |
 | src/Interp/Loops.fs | `forceReduceComputeBody/collectIds#2` | 4 | 3 | spine -- fusion-tree leaf ids; default Some id for a var leaf else None = "no share", safe because shareOrderIds then names no share for that leg and jointTraversal declines |
-| src/Interp/Loops.fs | `forceReduceComputeBody/assemble` | 10 | 3 | evaluator -- rebuilds the fusion tree's tuple shape from the leaf accumulators; default takes one accumulator or raises InterpUnsupported on a shape mismatch, safe because collect used the same tree |
 | src/Interp/Loops.fs | `evalArrayNode` | 442 | finding | K10-F10 |
 | src/Interp/Print.fs | `checkAmbientSelection/printableValue` | 6 | 3 | spine -- peels `\|> compute` to decide printability (CodeGen.printableValue twin, identical text); default true = "prints", safe because checkAmbientSelection then type-dispatches and raises PrintUnsupported on what it cannot print |
 | src/Interp/Print.fs | `printBindingsOnly/unwrapMaterialization` | 4 | 3 | spine -- peels `\|> compute`; default e = "the materialization node", safe because the ragged-peel test at printArrayBinding then just answers false and keeps the dense print route |

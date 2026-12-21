@@ -378,7 +378,9 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRIndexTypeG.Dependencies", ChInert;
       // ArrayIdentity
       "ArrayIdentity.AIDLiteral.Item", ChInert; "ArrayIdentity.AIDParameter.idx", ChInert;
-      "ArrayIdentity.AIDAlias.root", ChInert;
+      "ArrayIdentity.AIDAlias.root", ChInert; "ArrayIdentity.AIDMapped.root", ChInert;
+      "ArrayIdentity.AIDMapped.perm", ChInert;
+      "ArrayIdentity.AIDRelated.anchor", ChInert; "ArrayIdentity.AIDRelated.self", ChInert;
       // IRMatchCase
       "IRMatchCase.Pattern", ChContainer; "IRMatchCase.Guard", ChChild; "IRMatchCase.Body", ChChild;
       // IRPattern

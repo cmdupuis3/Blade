@@ -159,6 +159,7 @@
     <!-- The stable, injective printer of a structural cache key (K17), in place of `%A`. -->
     <Compile Include="src/StableKey.fs" />
     <Compile Include="src/Types.fs" />
+    <Compile Include="src/StructuralTransform.fs" />
     <!-- Effect summaries + the optimization decision record (plan-fortran-
          killer-2.md section 3, P0): needs only Ast.Span, read by IR.fs
          (IRCallable.Effects), TypeEnv/TypeCheck (computation), IRMono and

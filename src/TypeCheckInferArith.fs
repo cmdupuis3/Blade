@@ -479,28 +479,12 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
                 (match aL.IndexTypes, aR.IndexTypes with
                  | [ ixL ], [ ixR ]
                      when ixL.Rank >= 2 && ixL.Rank = ixR.Rank
-                          && ixL.IxKind = IxKPlain && ixR.IxKind = IxKPlain
-                          && (ixL.Symmetry = SymAntisymmetric || ixR.Symmetry = SymAntisymmetric)
-                          && (ixL.Symmetry = SymAntisymmetric || ixL.Symmetry = SymSymmetric)
-                          && (ixR.Symmetry = SymAntisymmetric || ixR.Symmetry = SymSymmetric) ->
-                     let ch (ix: IRIndexType) = if ix.Symmetry = SymAntisymmetric then -1 else 1
-                     let cL, cR = ch ixL, ch ixR
-                     let result =
-                         match op with
-                         // S / A is sign-odd, but its diagonal is s / 0
-                         // (inf/NaN, or BL8013 for integers), which a
-                         // strict class would silently store as 0: the
-                         // result is DENSE so the diagonal is computed.
-                         // A / A keeps SYMMETRIC: that range has a stored
-                         // diagonal, computed (0 / 0) like any cell.
-                         | OpDiv when cR < 0 && cL > 0 -> None
-                         | OpMul | OpDiv -> Some (if cL * cR < 0 then SymAntisymmetric else SymSymmetric)
-                         | OpAdd | OpSub when cL = cR -> Some (if cL < 0 then SymAntisymmetric else SymSymmetric)
-                         | _ -> None
-                     // A ± A keeps the record: the zip's joint-parity
-                     // gate certifies it (buildApplyInfo).
-                     if result = Some SymAntisymmetric && cL < 0 && cR < 0 then None
-                     else Some (ixL, ixR, result)
+                          && ixL.IxKind = IxKPlain && ixR.IxKind = IxKPlain ->
+                     match StructuralTransform.signRoute op ixL.Symmetry ixR.Symmetry with
+                     | StructuralTransform.Reuse -> None
+                     | StructuralTransform.Full -> Some (ixL, ixR, None)
+                     | StructuralTransform.Gather odd ->
+                         Some (ixL, ixR, Some (if odd then SymAntisymmetric else SymSymmetric))
                  | _ -> None)
             | _ -> None
         // The base the result's range is spelled over: the operands'

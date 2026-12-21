@@ -307,6 +307,9 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
              // step): a never-written `let B = A` over a stored array.
              recordStoredAliasMember env binding.Mutability binding.Type.IsSome
                                      surfaceVar varId name tValue
+             // ... and NAMED STRUCTURAL VIEWS (formalism 8.3): a never-written
+             // `let C = transpose(M, ..)` over a stable root names that view.
+             recordStructuralViewMember env binding.Mutability binding.Type.IsSome binding.Pattern.Span varId name tValue
          | _ -> ())
 
         // A module-level let-bound lambda is a callee like a declared

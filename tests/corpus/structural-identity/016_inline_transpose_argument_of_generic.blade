@@ -1,0 +1,11 @@
+// TEST: Structural Identity Inline Transpose Argument Of A Generic
+// A transpose written inline is a typed argument for call-site
+// specialization: a generic callee whose only array argument is one learns
+// its element type and shape from it (it was BL6001 after `blade check`
+// passed; binding the transpose to a `let` first worked).
+type I = Idx<2>
+type J = Idx<3>
+let R: Array<Float64 like I, J> = [[1.0, 2.0, 5.0], [3.0, 4.0, 6.0]]
+function g(x: T^2) = x + x
+let P = g(transpose(R, [0, 1]))
+// EXPECT: P = [[2.0, 6.0], [4.0, 8.0], [10.0, 12.0]]

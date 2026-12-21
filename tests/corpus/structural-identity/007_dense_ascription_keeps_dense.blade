@@ -1,0 +1,10 @@
+// TEST: Structural Identity Dense Ascription Keeps Dense
+// A dense ascription fixes the layout and the elaboration at its boundary
+// (formalism 8.3): the call under it is the generic dense one whatever the
+// arguments' identities.
+type I = Idx<2>
+let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+function f(x: T^2, y: T^2) where comm(x, y) =
+    method_for(x, y) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let XD: Array<Float64 like I, I> = f(Q, transpose(transpose(Q, [0, 1]), [0, 1]))
+// EXPECT: XD = [[5.0, 11.0], [11.0, 25.0]]

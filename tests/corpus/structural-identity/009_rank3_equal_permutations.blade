@@ -1,0 +1,13 @@
+// TEST: Structural Identity Rank Three Equal Permutations
+// Identity is the composed permutation, not the spelling: three swaps that
+// compose to the exchange of axes 0 and 2 are the single transpose [0, 2].
+// A different permutation over the same root is a different view.
+type I = Idx<2>
+let A: Array<Float64 like I, I, I> = [[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]]
+let k2 = lambda(a: T^2, b: T^2) where comm(a, b) -> reduce(reduce(a * b, (+)), (+))
+let P1 = method_for(transpose(transpose(transpose(A, [0, 1]), [1, 2]), [0, 1]), transpose(A, [0, 2])) <@> k2 |> compute
+let P2 = method_for(transpose(A, [0, 2]), transpose(A, [0, 2])) <@> k2 |> compute
+let P3 = method_for(transpose(A, [0, 1]), transpose(A, [0, 2])) <@> k2 |> compute
+// EXPECT: P1 = [[84.0, 100.0], [120.0]]
+// EXPECT: P2 = [[84.0, 100.0], [120.0]]
+// EXPECT: P3 = [[68.0, 82.0], [100.0, 122.0]]

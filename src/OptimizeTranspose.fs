@@ -10,6 +10,7 @@ open Blade.OptimizeGates
 open Blade.OptimizeAnalysis
 open Blade.OptimizeStorage
 open Blade.OptimizePlans
+open Blade.StructuralTransform
 
 // ===========================================================================
 // TRANSPOSE NORMAL FORM (P2 entry, docs/plans/plan-identity-transpose-compute.md
@@ -431,41 +432,6 @@ let private axisIds (t: IRType) : IRId list option =
     | ArrayElem at -> Some (at.IndexTypes |> List.map _.Id)
     | _ -> None
 
-/// Compose a swap chain (INNERMOST first) into p: base component k of the
-/// result's cell j is j[p[k]] (each swap acts on the cell's index tuple).
-let private composeSwaps (rank: int) (swaps: (int * int) list) : int[] =
-    let p = Array.init rank id
-    for (d1, d2) in swaps do
-        for k in 0 .. rank - 1 do
-            p[k] <- (if p[k] = d1 then d2 elif p[k] = d2 then d1 else p[k])
-    p
-
-/// The MINIMAL swap sequence of p (INNERMOST first), deterministic: peel the
-/// outermost swap (k, p k) for the smallest moved k; each step fixes k and
-/// every point p already fixed, so rank - cycles swaps (the minimum).
-let private minimalSwaps (p: int[]) : (int * int) list =
-    let q = Array.copy p
-    let outerFirst = ResizeArray<int * int>()
-    let mutable k = 0
-    while k < q.Length do
-        if q[k] = k then k <- k + 1
-        else
-            let a, b = min k (q[k]), max k (q[k])
-            outerFirst.Add((a, b))
-            for x in 0 .. q.Length - 1 do
-                q[x] <- (if q[x] = a then b elif q[x] = b then a else q[x])
-    outerFirst |> Seq.rev |> List.ofSeq
-
-/// One node of a transpose chain in the normal form's typed map/action
-/// algebra (plan section 3): a COORDINATE SWAP of two plain dims, or a
-/// whole-array PAYLOAD ACTION -- the antisymmetric transpose's negation
-/// (`negate_pool`), the Hermitian transpose's (or an array `conj`'s)
-/// conjugation (`conjugate_pool`). The actions stay explicit: a single one is
-/// today's materialization; only a chain whose actions cancel loses them.
-type private TnfOp =
-    | TnfSwap of int * int
-    | TnfNeg
-    | TnfConj
 
 let private tnfOpText (op: TnfOp) =
     match op with
@@ -512,12 +478,7 @@ let private dimCount (t: IRType) : int option =
 /// Returns the permutation, the normal form, and whether the minimal swaps
 /// reproduce the permutation.
 let private tnfNormal (rank: int) (ops: TnfOp list) : int[] * TnfOp list * bool =
-    let swaps = ops |> List.choose (function TnfSwap (a, b) -> Some (a, b) | _ -> None)
-    let p = composeSwaps rank swaps
-    let ms = minimalSwaps p
-    let odd (o: TnfOp) = (ops |> List.filter (fun x -> x = o) |> List.length) % 2 = 1
-    let nf = (ms |> List.map TnfSwap) @ (if odd TnfNeg then [ TnfNeg ] else []) @ (if odd TnfConj then [ TnfConj ] else [])
-    (p, nf, composeSwaps rank ms = p)
+    normal rank ops
 
 /// What the normal form does with one chain (records are the caller's).
 type private TnfOutcome =

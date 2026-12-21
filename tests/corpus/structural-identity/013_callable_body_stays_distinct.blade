@@ -1,0 +1,11 @@
+// TEST: Structural Identity Callable Body Stays Distinct
+// v1 proves a root stable at module level only: in `h`'s body `q` may be a
+// caller's array, so the chain over it is its own class and the call is the
+// dense generic `f` (recorded as a decline on `blade plan`).
+type I = Idx<2>
+let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+function f(x: T^2, y: T^2) where comm(x, y) =
+    method_for(x, y) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+function h(q: T^2) = f(q, transpose(transpose(q, [0, 1]), [0, 1]))
+let PH = h(Q)
+// EXPECT: PH = [[5.0, 11.0], [11.0, 25.0]]

@@ -995,6 +995,23 @@ and SharedTables() =
     /// Ok evidence | Error first failed condition. The default refuses
     /// (fail closed). Shared by reference (one cell for the program).
     member val StoredAliasNeverWritten : (string -> bool -> string list -> Result<string, string>) ref = ref (fun _ _ _ -> Error "the module's never-written proof was not installed (fail closed)") with get
+    /// THE STABILITY VERDICT of a stored class member as the ROOT of a
+    /// structural view (TypeCheckSupport.structuralRootStability), by binder
+    /// id: the module's never-written proof is a closure over every
+    /// declaration, so each root is judged once. Shared by reference.
+    member val StructuralRootStability : System.Collections.Generic.Dictionary<IRId, Result<string, string>> = System.Collections.Generic.Dictionary<IRId, Result<string, string>>() with get
+    /// NAMED STRUCTURAL VIEWS (TypeCheckSupport.recordStructuralViewMember):
+    /// binder id of a module-level plain `let C = <chain over a stable root>`
+    /// that nothing in the program writes -> (root name, root binder id,
+    /// module qualifier, the chain's operations over the ROOT, innermost
+    /// first). A chain written over `C` is a chain over the root. Populated by
+    /// checkDecl only. Shared by reference.
+    member val StructuralViewBinders : System.Collections.Generic.Dictionary<IRId, string * IRId * string option * Blade.StructuralTransform.TnfOp list> = System.Collections.Generic.Dictionary<IRId, string * IRId * string option * Blade.StructuralTransform.TnfOp list>() with get
+    /// THE NAME OF A VIEW: (root binder id, summary) -> the FIRST named view
+    /// with that summary (name, binder id). A chain operand whose summary has
+    /// a name takes that binder's identity, so `C` keeps the identity it
+    /// always had and every equal view joins it. Shared by reference.
+    member val StructuralViewNames : System.Collections.Generic.Dictionary<struct (IRId * string), string * IRId> = System.Collections.Generic.Dictionary<struct (IRId * string), string * IRId>() with get
     /// The OUTER slot ids of `group_by(_, segments(A))` results, by the
     /// alias they came from: how `ungroup(G)` finds the axis to restore
     /// when G's outer slot carries one of these ids (inferGroupBy mints the

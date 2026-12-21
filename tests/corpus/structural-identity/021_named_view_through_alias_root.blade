@@ -1,0 +1,16 @@
+// TEST: Structural Identity Named View Through An Alias Of Its Root
+// Views are keyed by the root's CLASS, so naming one cannot split a pair that
+// was equal before: with `let B = Q` (a never-written stored alias), `-Q` and
+// `-B` are one view of Q before `let C = -Q` names it and after.
+type I = Idx<2>
+let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+let B = Q
+function f(x: T^2, y: T^2) where comm(x, y) =
+    method_for(x, y) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let before = f(-Q, -B)
+let C = -Q
+let after = f(-Q, -B)
+let named = f(C, -B)
+// EXPECT: before = [[5.0, 11.0], [25.0]]
+// EXPECT: after = [[5.0, 11.0], [25.0]]
+// EXPECT: named = [[5.0, 11.0], [25.0]]

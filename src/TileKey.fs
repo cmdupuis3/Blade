@@ -163,6 +163,10 @@ and private identity (p: Printer) (a: ArrayIdentity) : unit =
     | AIDVariable n -> p.Out ("var:" + quote n)
     | AIDParameter (n, i) -> p.Out ("par:" + quote n + ":" + string i)
     | AIDAlias (root, n) -> p.Out "alias("; identity p root; p.Out (":" + quote n + ")")
+    | AIDRelated (anchor, self) -> p.Out "related("; identity p anchor; p.Out ";"; identity p self; p.Out ")"
+    | AIDMapped (root, perm, neg, conj) ->
+        p.Out "mapped("; identity p root
+        p.Out (":" + (perm |> List.map string |> String.concat ",") + (if neg then ":n" else ":") + (if conj then "c" else "") + ")")
 
 and private pattern (p: Printer) (pat: IRPattern) : unit =
     match pat with

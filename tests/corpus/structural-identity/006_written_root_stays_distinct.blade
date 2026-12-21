@@ -1,0 +1,13 @@
+// TEST: Structural Identity Written Root Stays Distinct
+// The summary speaks of ONE version of the root. Q is written in the program,
+// so a chain over it is a snapshot that a later write can separate from Q:
+// the chain keeps its own identity (fail closed) and both calls stay dense.
+type I = Idx<2>
+let mut Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+function f(x: T^2, y: T^2) where comm(x, y) =
+    method_for(x, y) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let P1 = f(Q, transpose(transpose(Q, [0, 1]), [0, 1]))
+Q(0, 0) = 9.0
+let P2 = f(Q, transpose(transpose(Q, [0, 1]), [0, 1]))
+// EXPECT: P1 = [[5.0, 11.0], [11.0, 25.0]]
+// EXPECT: P2 = [[85.0, 35.0], [35.0, 25.0]]

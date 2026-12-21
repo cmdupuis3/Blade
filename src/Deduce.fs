@@ -3288,6 +3288,220 @@ let tablesPairLaw (resolver: IRId -> SignParity list option) (pi: IRId) (pj: IRI
 /// the walker does not model counts as a mention.)
 let bodyReads (id: IRId) (body: TypedExpr) : bool = usesVar id (flattenBindings body)
 
+// ---------------------------------------------------------------------------
+// BIT-EXACT laws (the relative-action rule, formalism 8.3 "Relative views";
+// TypeCheckInferApply.relativeActionIdentities is their one reader)
+//
+// The parity tables above answer laws that hold as VALUES up to the sign of
+// a zero, away from one integer, and before contraction: `(-x) + (-y)` and
+// `-(x + y)` are both +0 when x = -y, where the law wants -0; `(-x) / 2` is
+// not `-(x / 2)` at the minimum integer, which is its own negation; and
+// `a*a + b*b` contracted to `fma(a, a, b*b)` rounds a different product in
+// each order. That is the right standard for a law a user CLAIMS. The
+// relative-action rule DEDUCES a storage class from two laws nobody wrote,
+// and half the cells are then never evaluated, so it asks for more: the
+// kernel is written in a small CLOSED LANGUAGE that cannot fail, force a
+// deferred value or diverge, and inside it the two evaluations are the same
+// machine computation, or differ by sign flips that every operation on the
+// way carries exactly, with or without FMA contraction. Each judgment is a
+// closed world: a node kind it does not list answers "no".
+// ---------------------------------------------------------------------------
+
+/// The arithmetic a node's type computes in: wrapping integers (a ring, so
+/// every polynomial law is exact), binary floats (a sign-symmetric product,
+/// quotient and FMA, and a sum whose sign law fails at a cancellation), or
+/// neither known (complex included: its product is a sum of products).
+type private ExactNum = XInt | XFloat | XOther
+
+let private exactNumOf (resolve: IRType -> IRType) (t: IRType) : ExactNum =
+    let rec go (fuel: int) (t: IRType) =
+        if fuel = 0 then XOther else
+        match stripUnits (resolve t) with
+        | IRTIdxTagged (inner, _) -> go (fuel - 1) inner
+        | IRTScalar (ETInt32 | ETInt64) -> XInt
+        | IRTScalar (ETFloat32 | ETFloat64) -> XFloat
+        | ArrayElem at -> go (fuel - 1) at.ElemType
+        | _ -> XOther
+    go 8 t
+
+/// The arithmetic of a NODE: its resolved type, or -- a kernel is judged
+/// before its body is re-stamped, so a node's own type can still be open --
+/// read off its operands, down to `typeOfVar` (a parameter's operand element
+/// type) and the literals. Nothing converts implicitly, so `l + r`, `l * r`
+/// and `l / r` compute in the arithmetic both operands have.
+let rec private exactNumOfNode (resolve: IRType -> IRType) (typeOfVar: IRId -> IRType option) (e: TypedExpr) : ExactNum =
+    let numOf = exactNumOfNode resolve typeOfVar
+    match exactNumOf resolve e.Type with
+    | XOther ->
+        (match e.Kind with
+         | TExprVar (_, id, _) ->
+             (match typeOfVar id with
+              | Some t -> exactNumOf resolve t
+              | None -> XOther)
+         | TExprLit (LitInt _) -> XInt
+         | TExprLit (LitFloat _) -> XFloat
+         | TExprBinOp (BinOpMode.Elementwise, (OpAdd | OpSub | OpMul | OpDiv), l, r) ->
+             (match numOf l, numOf r with
+              | a, b when a = b -> a
+              | _ -> XOther)
+         | TExprUnaryOp ((OpNeg | OpMath "abs"), x) | TExprArrayNegate x | TExprCompute x | TExprPure x
+         | TExprBlock ([], Some x) | TExprReduce (x, _, _) -> numOf x
+         | _ -> XOther)
+    | known -> known
+
+/// THE CLOSED KERNEL LANGUAGE of the relative-action rule, judged on the body
+/// AS WRITTEN (before any binding is inlined, so an unused binding counts):
+/// integer and float literals; the kernel's parameters; a `let` and the name
+/// it binds; a captured variable whose type is a real SCALAR number (a scalar
+/// `let` is evaluated at its let: reading it forces nothing); elementwise
+/// `+`, `-`, `*`, `/`; unary minus and `abs`; whole-array negation; and a
+/// two-operand `prodsum`. No call (a callee can diverge or fail), no captured
+/// array (it can be a deferred map whose forcing fails), no `if`, `match`,
+/// index, fold with a kernel, outer `[op]` (exchanging its operands
+/// transposes the result) or block statement. Whether an integer `/` may
+/// stay is the caller's failure judgment, not this one's.
+let exactKernelLanguage (resolve: IRType -> IRType) (parms: IRId list) (body: TypedExpr) : bool =
+    let scalarNumber (t: IRType) =
+        let rec go (fuel: int) (t: IRType) =
+            fuel > 0
+            && (match stripUnits (resolve t) with
+                | IRTIdxTagged (inner, _) -> go (fuel - 1) inner
+                | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64) -> true
+                | _ -> false)
+        go 8 t
+    let rec ok (bound: Set<IRId>) (e: TypedExpr) : bool =
+        StackGuard.check "type checking" e.Span
+        match e.Kind with
+        | TExprLit (LitInt _ | LitFloat _) -> true
+        | TExprVar (_, id, _) -> bound.Contains id || scalarNumber e.Type
+        | TExprBinOp (BinOpMode.Elementwise, (OpAdd | OpSub | OpMul | OpDiv), l, r) -> ok bound l && ok bound r
+        | TExprUnaryOp ((OpNeg | OpMath "abs"), x) | TExprArrayNegate x
+        | TExprCompute x | TExprPure x | TExprBlock ([], Some x) -> ok bound x
+        | TExprProdSum [ x; y ] -> ok bound x && ok bound y
+        | TExprLet (_, id, v, b) -> ok bound v && ok (bound.Add id) b
+        | _ -> false
+    StackGuard.abstainWhenTooDeep (fun () -> ok (Set.ofList parms) body) (fun () -> false)
+
+/// Are `l` and `r` (closed language, bindings inlined) EXACT MIRRORS under
+/// the exchange of `pi` and `pj`: does `l` evaluated at (y, x) give the bits
+/// `r` gives at (x, y)? `l` and `r` are two different sites of the kernel's
+/// code, so the answer may rest on no choice a compiler makes per site.
+///   * Over INTEGERS (a ring, nothing is rounded): the same tree with the
+///     parameters exchanged, up to exchanging the operands of `+` and `*`.
+///   * Over FLOATS: the same, but with NO sum or difference anywhere in
+///     either tree -- a float sum beside a product may be contracted to an
+///     FMA at one site and not at the other, or round a different product
+///     (`a*a + b*b` as `fma(a, a, b*b)`); products, quotients, unary minus
+///     and `abs` leave a compiler nothing to choose, and `x * y` is `y * x`.
+/// Stricter than `mirrorEq`, which commutes float sums at every depth
+/// (`(a*a + b*b) * (a*a + b*b)`, a Codex review witness) and knows no
+/// arithmetic. Any other arithmetic (complex, unknown) mirrors nothing.
+let private exactMirror (numOf: TypedExpr -> ExactNum) (pi: IRId) (pj: IRId) (l: TypedExpr) (r: TypedExpr) : bool =
+    let rec strip (e: TypedExpr) =
+        match e.Kind with
+        | TExprCompute x | TExprPure x | TExprBlock ([], Some x) -> strip x
+        | _ -> e
+    let rec xm (l: TypedExpr) (r: TypedExpr) : bool =
+        StackGuard.check "type checking" l.Span
+        let (l, r) = (strip l, strip r)
+        match l.Kind, r.Kind with
+        | TExprVar (_, idL, _), TExprVar (_, idR, _) ->
+            (idL = pi && idR = pj) || (idL = pj && idR = pi) || (idL = idR && idL <> pi && idL <> pj)
+        | TExprLit a, TExprLit b -> a = b
+        | TExprBinOp (BinOpMode.Elementwise, oA, lA, rA), TExprBinOp (BinOpMode.Elementwise, oB, lB, rB) when oA = oB ->
+            (match oA, numOf l, numOf r with
+             // Integers: every ring identity is exact.
+             | (OpAdd | OpMul), XInt, XInt -> (xm lA lB && xm rA rB) || (xm lA rB && xm rA lB)
+             | OpSub, XInt, XInt -> xm lA lB && xm rA rB
+             // Floats: no sum or difference inside a mirror pair.
+             | OpMul, XFloat, XFloat -> (xm lA lB && xm rA rB) || (xm lA rB && xm rA lB)
+             | OpDiv, XFloat, XFloat -> xm lA lB && xm rA rB
+             | _ -> false)
+        | TExprUnaryOp (oA, x), TExprUnaryOp (oB, y) when oA = oB && (oA = OpNeg || oA = OpMath "abs") -> xm x y
+        | TExprArrayNegate x, TExprArrayNegate y -> xm x y
+        | _ -> false
+    xm l r
+
+/// Is `body` (in the closed language, bindings inlined, a prodsum read as its
+/// fold) with the parameters `pi` and `pj` exchanged THE SAME MACHINE
+/// COMPUTATION as `body`? A node is invariant when it reads neither
+/// parameter; when it is a PRODUCT whose operands are exact mirrors
+/// (exactMirror: x * y against y * x is one multiplication, and one FMA step
+/// when a parent sum contracts it -- fma is symmetric in its two factors);
+/// when it is a SUM of two exact mirrors over INTEGERS; or when every operand
+/// is invariant (each site then sees the same values, or its two factors
+/// exchanged, in both orders).
+let exactSwapInvariant (resolve: IRType -> IRType) (typeOfVar: IRId -> IRType option)
+                       (pi: IRId) (pj: IRId) (body: TypedExpr) : bool =
+    let uses (e: TypedExpr) = usesVar pi e || usesVar pj e
+    let numOf = exactNumOfNode resolve typeOfVar
+    let mirror = exactMirror numOf pi pj
+    let rec inv (e: TypedExpr) : bool =
+        StackGuard.check "type checking" e.Span
+        if not (uses e) then true else
+        match e.Kind with
+        | TExprBinOp (BinOpMode.Elementwise, OpMul, l, r) when numOf e <> XOther && mirror l r -> true
+        | TExprBinOp (BinOpMode.Elementwise, OpAdd, l, r) when numOf e = XInt && mirror l r -> true
+        | TExprBinOp (BinOpMode.Elementwise, (OpAdd | OpSub | OpMul | OpDiv), l, r) -> inv l && inv r
+        | TExprUnaryOp ((OpNeg | OpMath "abs"), x) | TExprArrayNegate x
+        | TExprCompute x | TExprPure x | TExprBlock ([], Some x) -> inv x
+        | TExprReduce (arr, { Kind = TExprSection OpAdd }, None) -> inv arr
+        | _ -> false
+    StackGuard.abstainWhenTooDeep (fun () -> inv (flattenBindings body)) (fun () -> false)
+
+/// What `body` (in the closed language, a prodsum read as its fold) does, BIT
+/// FOR BIT, when EVERY parameter in `ids` is negated at once: unchanged
+/// (SEven), negated (SOdd), or no law (SUnknown). The rules, each exact in
+/// the arithmetic it names, with or without FMA contraction:
+///   * a subtree reading no tracked parameter is unchanged; a tracked
+///     parameter is negated;
+///   * unchanged operands give an unchanged result under any operation;
+///   * `*` multiplies the two signs over INTEGERS and FLOATS (the sign of a
+///     float product is the XOR of its operands' signs, zeros and infinities
+///     included, inside an FMA too; integers are a ring) -- not over complex
+///     numbers, whose product is a sum of products;
+///   * `/` does the same over FLOATS only -- an integer quotient of a negated
+///     operand is not the negated quotient at the minimum integer;
+///   * `+` / `-` of two negated operands is negated over INTEGERS only -- a
+///     float sum that cancels is +0 under either sign;
+///   * unary minus and whole-array negation carry the sign; `abs` of a
+///     negated operand is unchanged;
+///   * the `(+)` fold of a prodsum carries a negation over INTEGERS only.
+let exactJointSign (resolve: IRType -> IRType) (typeOfVar: IRId -> IRType option) (ids: IRId list) (body: TypedExpr) : SignParity =
+    let uses (e: TypedExpr) = ids |> List.exists (fun id -> usesVar id e)
+    let numOf = exactNumOfNode resolve typeOfVar
+    let rec sign (e: TypedExpr) : SignParity =
+        StackGuard.check "type checking" e.Span
+        if not (uses e) then SEven else
+        match e.Kind with
+        | TExprVar (_, id, _) -> if List.contains id ids then SOdd else SEven
+        | TExprBinOp (BinOpMode.Elementwise, op, l, r) ->
+            let product (a: SignParity) (b: SignParity) =
+                match a, b with
+                | SEven, SEven | SOdd, SOdd -> SEven
+                | SOdd, SEven | SEven, SOdd -> SOdd
+                | _ -> SUnknown
+            (match op, sign l, sign r with
+             | (OpAdd | OpSub | OpMul | OpDiv), SEven, SEven -> SEven
+             | OpMul, a, b when numOf e <> XOther -> product a b
+             | OpDiv, a, b when numOf e = XFloat -> product a b
+             | (OpAdd | OpSub), SOdd, SOdd when numOf e = XInt -> SOdd
+             | _ -> SUnknown)
+        | TExprUnaryOp (op, x) ->
+            (match op, sign x with
+             | (OpNeg | OpMath "abs"), SEven -> SEven
+             | OpNeg, SOdd -> SOdd
+             | OpMath "abs", SOdd -> SEven
+             | _ -> SUnknown)
+        | TExprArrayNegate x | TExprCompute x | TExprPure x | TExprBlock ([], Some x) -> sign x
+        | TExprReduce (arr, { Kind = TExprSection OpAdd }, None) ->
+            (match sign arr with
+             | SEven -> SEven
+             | SOdd when numOf e = XInt -> SOdd
+             | _ -> SUnknown)
+        | _ -> SUnknown
+    StackGuard.abstainWhenTooDeep (fun () -> sign (flattenBindings body)) (fun () -> SUnknown)
+
 /// Which deduction proved a claimed pair: the parity tables (MIRROR-EXACT:
 /// both orders are the same floating-point computation), the ring normal
 /// form (EQUAL AS POLYNOMIALS), the TRANSPOSED law proved from the kernel's

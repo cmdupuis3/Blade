@@ -1,0 +1,14 @@
+// TEST: Structural Identity Named View Shares With Its Chain
+// A module-level plain `let C = transpose(Q, [0, 1])` over a stable root,
+// itself never written, NAMES that view of Q: C keeps the identity it always
+// had, and a chain operand with C's summary over Q is C. So the call shares
+// one array and is packed; C beside Q is two views and stays dense.
+type I = Idx<2>
+let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+function f(x: T^2, y: T^2) where comm(x, y) =
+    method_for(x, y) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let C = transpose(Q, [0, 1])
+let P1 = f(C, transpose(Q, [0, 1]))
+let P5 = f(C, Q)
+// EXPECT: P1 = [[10.0, 14.0], [20.0]]
+// EXPECT: P5 = [[7.0, 15.0], [10.0, 22.0]]

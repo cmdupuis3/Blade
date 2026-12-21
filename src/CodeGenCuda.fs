@@ -1996,6 +1996,7 @@ let private recordApplyStructure (name: string) (info: ApplyInfo) : unit =
             | AIDAlias (_, n) -> n
             | AIDParameter (n, _) -> n
             | AIDLiteral id -> $"<literal #{id}>"
+            | AIDMapped _ | AIDRelated _ -> Blade.Types.identityText a
         let operands = info.Identities |> List.map showId |> String.concat ", "
         // Identity-transparent aliases (plan-identity-transpose-compute 2.1):
         // the operand is named as written above; its root is named here.

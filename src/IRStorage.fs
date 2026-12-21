@@ -790,44 +790,57 @@ type internal RectangularBehavior() =
         member _.Canonicalize () = CanonNone        // dense: indices already canonical
         member _.ReadTransform () = TfIdentity
 
+// Whole-pool transpose and scalar read are two realizations of one
+// generator. Canonicalization (including a strict diagonal) stays separate.
+let private simpleTransforms = function
+    | StructuralTransform.Preserve -> TIdentity, TfIdentity
+    | StructuralTransform.Negate -> TNegatedCopy, TfNegateOnSwap
+    | StructuralTransform.Conjugate -> TConjugatedCopy, TfConjugateOnSwap
+
 /// Symmetric: triangular storage; transpose within the group is the identity
 /// (A(i,j) = A(j,i), canonical storage unchanged).
 type internal SymmetricBehavior() =
+    let mirror = StructuralTransform.Preserve
+    let transpose, read = simpleTransforms mirror
     interface IIndexTypeBehavior with
         member _.ClassName = "Symmetric"
-        member _.Symmetry = SymSymmetric
+        member _.Symmetry = StructuralTransform.classOf mirror
         member _.Validate ix =
             if ix.Rank < 2 then Error $"Symmetric index requires rank >= 2 (got {ix.Rank}): a symmetry relation needs at least two components"
             else Ok ()
-        member _.TransposeWithin () = TIdentity
+        member _.TransposeWithin () = transpose
         member _.Canonicalize () = CanonSort        // sort within group, diagonal kept
-        member _.ReadTransform () = TfIdentity      // symmetric: no change on swap
+        member _.ReadTransform () = read
 
 /// Antisymmetric: strict-simplex storage; transpose within the group negates
 /// the whole array (any transposition is an odd permutation -> parity -1).
 type internal AntisymmetricBehavior() =
+    let mirror = StructuralTransform.Negate
+    let transpose, read = simpleTransforms mirror
     interface IIndexTypeBehavior with
         member _.ClassName = "Antisymmetric"
-        member _.Symmetry = SymAntisymmetric
+        member _.Symmetry = StructuralTransform.classOf mirror
         member _.Validate ix =
             if ix.Rank < 2 then Error $"Antisymmetric index requires rank >= 2 (got {ix.Rank}): an antisymmetry relation needs at least two components"
             else Ok ()
-        member _.TransposeWithin () = TNegatedCopy
+        member _.TransposeWithin () = transpose
         member _.Canonicalize () = CanonSortStrict  // sort; implicit-zero on repeat
-        member _.ReadTransform () = TfNegateOnSwap   // negate on odd parity
+        member _.ReadTransform () = read
 
 /// Hermitian: shares symmetric (upper-triangle) storage, conjugation on read;
 /// transpose within the group conjugates the whole array. Rank-2 only.
 type internal HermitianBehavior() =
+    let mirror = StructuralTransform.Conjugate
+    let transpose, read = simpleTransforms mirror
     interface IIndexTypeBehavior with
         member _.ClassName = "Hermitian"
-        member _.Symmetry = SymHermitian
+        member _.Symmetry = StructuralTransform.classOf mirror
         member _.Validate ix =
             if ix.Rank <> 2 then Error $"Hermitian index requires rank = 2 (got {ix.Rank}): the Hermitian relation is defined on a matrix (two components)"
             else Ok ()
-        member _.TransposeWithin () = TConjugatedCopy
+        member _.TransposeWithin () = transpose
         member _.Canonicalize () = CanonSort        // sort within group, diagonal kept (real)
-        member _.ReadTransform () = TfConjugateOnSwap  // conjugate on odd parity
+        member _.ReadTransform () = read
 
 /// Iterated wreath (OrbIdx, depth >= 2): compact storage over
 /// S_r1 wr ... wr S_rd with the character the product of the level signs.

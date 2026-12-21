@@ -3075,8 +3075,11 @@ At a call site, **neighboring identical arguments** form identity groups
 licenses symmetry only *within* an identity group.
 
 Two arguments are IDENTICAL when they name the same array, OR when they name
-two members of one top-level IDENTITY-TRANSPARENT ALIAS CLASS. There are two
-kinds (`docs/plans/plan-identity-transpose-compute.md` §2.1):
+two members of one top-level IDENTITY-TRANSPARENT ALIAS CLASS, OR when they are
+STRUCTURAL VIEWS of one stable array with the same summary (below). Two
+arguments that are not identical still form one group when a PROVED law of the
+kernel relates them (RELATIVE VIEWS, below). There are
+two kinds of alias class (`docs/plans/plan-identity-transpose-compute.md` §2.1):
 
 - A TOP-LEVEL PURE DEFERRED ALIAS CLASS (§10.2): a module-level `let g2 = g`
   (chains `let g3 = g2` included) over a pure deferred map binds the same
@@ -3144,9 +3147,10 @@ relevant positions, with two or more distinct array PARAMETERS as bare
 operands there; those parameters are its RELEVANT ones. A call of it is
 specialized on the normalized SHARING PARTITION of its relevant arguments --
 classes numbered in first-occurrence order, two arguments in one class when
-they are identical in the sense above (the same array, or members of one
-deferred alias class; an argument that is not a bare variable is its own
-class) -- in addition to its ordinary type instance. The all-distinct
+they are identical in the sense above (the same array, members of one alias
+class, or structural views with one summary; an argument that is neither a
+bare variable nor such a view is its own class) -- in addition to its
+ordinary type instance. The all-distinct
 partition is the declaration itself; any other partition is an INSTANCE of it,
 checked with each relevant parameter carrying its class's identity, so
 `function f(x: T^1, y: T^1) where comm(x, y) = method_for(x, y) <@> lambda(a,
@@ -3173,6 +3177,141 @@ cotangents; tied differentiation is written `h(a) = floss(a, a)`); and an
 instance that does not check under the shared identities. An applied record
 reads `[sharing-partition v1] f: applied [partition [0,0] of (x, y); instance
 f__share1: ...]`. Corpus `symmetry/149`, `161`-`167`, `ad-jvp-comb/115`, `multifile/043`.
+
+**Structural views** (`docs/plans/plan-identity-transpose-compute.md`, "What
+to implement in Blade" step 1; LANGUAGE CHANGE, no knob; the model is change A
+of `proofs/BladeStructuralAB.v`). An operand written as a CHAIN of `transpose`,
+whole-array negation and `conj` over a bare variable reads one array through a
+coordinate permutation and a payload action. Its identity is the chain's
+SUMMARY -- the root, the composed permutation, and whether the cells are
+negated, and conjugated, an odd number of times -- never its spelling:
+
+- A NEUTRAL chain is its root. `transpose(transpose(Q, [0, 1]), [0, 1])` and
+  `-(-Q)` are `Q` in every identity group, in `gram`'s same-array test and in
+  a call's sharing partition, so `f(Q, transpose(transpose(Q, [0, 1]), [0,
+  1]))` is the `[0,0]` instance, packed, as `f(Q, Q)` is.
+- Two chains with the same summary over one root are one array:
+  `f(transpose(Q, [0, 1]), transpose(Q, [0, 1]))`, and three swaps that
+  compose to the exchange of axes 0 and 2 beside `transpose(A, [0, 2])`.
+- Any other two views are two arrays, as before: `Q` beside
+  `transpose(Q, [0, 1])` (the same root under two coordinate maps is not
+  exchangeable), `Q` beside `-Q`.
+- A module-level plain `let C = transpose(Q, [0, 1])` (no ascription, never
+  written) NAMES its view. `C` keeps the identity it always had and the view
+  takes it: a chain operand with C's summary over `Q` is `C`, so
+  `f(C, transpose(Q, [0, 1]))` shares, and a chain written over `C` is a
+  chain over `Q`, so `transpose(C, [0, 1])` is `Q`. The first binding of a
+  view names it; a second binding of the same view is another stored copy
+  with its own identity (fail closed).
+
+The summary uses what the index type certifies: an antisymmetric group's
+transpose is its negation and a Hermitian group's its conjugation, so two of
+either cancel (a symmetric group's transpose is erased at typing and was always
+the array itself), and a conjugation over a real element type is no action.
+The rule speaks of ONE version of the root, so the root must be STABLE: a
+member of a pure deferred alias class, or a stored array of the forms a stored
+alias's root has for which the module's never-written proof above holds. A
+chain is evaluated where the operand is -- a snapshot -- and a write to the root
+between that and the consumer's reads would separate the two, so over any other
+root (a written array, a parameter or local of a callable body, another
+module's binding) and under a dense ascription the chain keeps an identity of
+its own: fail closed, the meaning it always had. The decision is made at
+typecheck and no optimizer gate changes it: with `BLADE_TRANSPOSE_ELIDE=0` both
+copies of a double transpose are still made and the packed result reads two
+equal operands by position. `blade plan` records each judged chain,
+`[structural-identity v1] <chain>: applied [...]` or `declined -- <first failed
+condition>`, and each module-level binding of a chain under its own name.
+Corpus `structural-identity/001`-`021`.
+
+```blade
+type I = Idx<2>
+let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+function f(x: T^2, y: T^2) where comm(x, y) =
+    method_for(x, y) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let PDD = f(Q, transpose(transpose(Q, [0, 1]), [0, 1]))
+let PTT = f(transpose(Q, [0, 1]), transpose(Q, [0, 1]))
+let PQT = f(Q, transpose(Q, [0, 1]))
+// EXPECT: PDD = [[5.0, 11.0], [25.0]]
+// EXPECT: PTT = [[10.0, 14.0], [20.0]]
+// EXPECT: PQT = [[7.0, 10.0], [15.0, 22.0]]
+```
+
+**Relative views** (the same plan, step 2, first slice; LANGUAGE CHANGE, no
+knob; `proofs/BladeRelativeAction.v`). Two views of one stable array that are
+NOT equal can still make a symmetric pair space, when a law of the kernel says
+so. `method_for(Q, -Q) <@> k` computes R(i, j) = k(q_i, -q_j). When `k`
+declares `comm(a, b)`, is written in the CLOSED KERNEL LANGUAGE below, and the
+checker PROVES, bit for bit, that it is commutative (k(x, y) and k(y, x) are
+one machine computation) and jointly sign-even (k(-x, -y) = k(x, y), every
+sign flip carried exactly by the operations on the way), then k(q_j, -q_i) =
+k(-q_i, q_j) = k(q_i, -q_j): R is symmetric cell for cell and bit for bit, so
+the two positions are ONE identity group for output storage and iteration and
+the result is the packed `SymIdx<2, I>`. `a * b`, `prodsum(a, b)` (read as
+the fold of the elementwise product), `2.0 * (a * b) + 1.0` and
+`k * (a * b) + abs(a) * abs(b)` with a scalar `k` are such kernels.
+
+The closed kernel language is integer and float literals, the two
+parameters, a `let` and its name, a captured SCALAR number, elementwise
+`+ - * /`, unary minus, `abs`, and a two-operand `prodsum`. Nothing in it can
+fail, force a deferred value or diverge, which matters because half the pairs
+are never evaluated: a call, a captured array, an `if`, an index, a fold with
+a kernel, an outer `[op]` and a block statement are all outside it, and so is
+anything the effect summary says may fail (an integer `/`).
+
+Inside it the two laws are judged more strictly than a claimed `comm` is
+(§4), by rules that hold with or without FMA contraction:
+
+- COMMUTATIVE: a product of two operands that are EXACT MIRRORS of each
+  other is one multiplication in either order (and one FMA step when a parent
+  sum contracts it); a SUM of two exact mirrors is exact over integers only;
+  otherwise every operand must be invariant itself. Two operands are exact
+  mirrors when one is the other with the parameters exchanged, and, over
+  floats, neither holds a sum or difference at any depth: the two are
+  different sites of the kernel's code, and a float sum beside a product may
+  be contracted at one site and not the other, or round a different product
+  (`a * a + b * b` as `fma(a, a, b * b)`). Over integers nothing is rounded.
+- JOINTLY SIGN-EVEN: a sign flip passes exactly through an integer or float
+  product, a float quotient, a unary minus and `abs`, and through a sum only
+  of unchanged terms. A float sum of two sign-flipped terms that cancels is
+  +0 under either sign, so `(a + b) * (a + b)` is admitted over integers (a
+  wrapping ring) and not over floats; an integer quotient is not sign-odd at
+  the minimum integer; a complex product is a sum of products and carries no
+  sign law.
+
+The two operands stay two arrays. Every lane evaluates each by position, and
+nothing that asks whether two operands hold the same cells is told they do:
+`gram(Q, -Q)` is not the same-array gram, and a call `f(Q, -Q)` keeps two
+classes in its sharing partition. The rule is the first slice and fails closed
+to the dense result everywhere else, with the first failed condition on
+`blade plan` (`[relative-action v1] Q, -Q: applied [...]` or `declined -- ...`):
+
+- exactly two operands of a map application, both views of one STABLE root
+  (the condition of structural views) under one coordinate map, differing by a
+  negation only (a conjugation declines), over plain axes, with the kernel
+  consuming the same part of each;
+- a declared `comm(a, b)`: structure is declared, and the law is then proved,
+  never trusted -- a claim that is only CONSISTENT, or proved only as a
+  polynomial identity, is not evidence here, because half the pairs are never
+  evaluated;
+- a jointly sign-ODD kernel (`a + b`) gives an antisymmetric pair space; the
+  strict triangle needs its diagonal proved the stored zero, and v1 declines;
+- a kernel in the closed language that the effect summary also finds unable
+  to fail, with no `cuda` or `mpi` strategy;
+- no dense ascription at the boundary (which keeps the generic elaboration).
+
+Corpus `structural-identity/022`-`036`.
+
+```blade
+type I = Idx<3>
+type J = Idx<2>
+let Q: Array<Float64 like I, J> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+let R = method_for(Q, -Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let D: Array<Float64 like I, I> = method_for(Q, -Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let G = gram(Q, -Q)
+// EXPECT: R = [[-5.0, -11.0, -17.0], [-25.0, -39.0], [-61.0]]
+// EXPECT: D = [[-5.0, -11.0, -17.0], [-11.0, -25.0, -39.0], [-17.0, -39.0, -61.0]]
+// EXPECT: G = [[-5.0, -11.0, -17.0], [-11.0, -25.0, -39.0], [-17.0, -39.0, -61.0]]
+```
 
 **Declared signatures and ascriptions** (plan §2.3, LANGUAGE CHANGE). An
 explicit annotation fixes the externally visible layout AND the elaboration at

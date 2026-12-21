@@ -1,0 +1,12 @@
+// TEST: Relative Action Float Cancellation Stays Dense
+// The rule asks for laws that hold BIT FOR BIT. A float sum of two sign-odd
+// terms is not exactly sign-odd: where it cancels it is +0 under either sign,
+// and a product then takes the other factor's sign. So `(a + b) * (a + b)`
+// over floats is not admitted (it is over integers, 029), and neither is the
+// review's witness, whose two triangles differ in the sign of a zero.
+type I = Idx<3>
+let v: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let S = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a + b) * (a + b) |> compute
+let Z = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a + b) * ((a - a) + (b - b)) |> compute
+// EXPECT: S = [[0.0, 1.0, 4.0], [1.0, 0.0, 1.0], [4.0, 1.0, 0.0]]
+// EXPECT: Z = [[0.0, -0.0, -0.0], [0.0, 0.0, -0.0], [0.0, 0.0, 0.0]]

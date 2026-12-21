@@ -4454,6 +4454,30 @@ let rec exprTypeIfKnown (expr: IRExpr) : IRType option =
     // keep their operand's shape and element.
     | IRLet (_, _, body) -> exprTypeIfKnown body
     | IRArrayNegate a | IRArrayConjugate a | IRSort (a, _) -> exprTypeIfKnown a
+    // A TRANSPOSE written inline -- `f(transpose(Q, [0, 1]))` -- carried no
+    // type, so a generic callee whose array arguments were all transposes
+    // learned nothing about its type variables and the program died in
+    // BL6001 after `blade check` passed; binding the transpose to a `let`
+    // first worked (a binding reference is an `IRVar`). The rule is
+    // TypeCheck's (inferTranspose) and typeOf's: the two slots exchanged,
+    // nothing else changed. Answered only over a KNOWN operand whose slots
+    // are all plain arity-1 axes -- the one case TExprTranspose is built for
+    // across slots, where a dimension number IS a slot number -- and with no
+    // array identity, as the let-bound spelling's binding type has none. A
+    // VIRTUAL operand (a range) stays unanswered: inferTranspose types its
+    // transpose as a STORED array, and `{ at with .. }` would keep the
+    // virtual flag (Codex review of the rule).
+    | IRTranspose (a, d1, d2) ->
+        (match exprTypeIfKnown a with
+         | Some (ArrayElem at)
+             when not at.IsVirtual
+                  && d1 >= 0 && d2 >= 0 && d1 < at.IndexTypes.Length && d2 < at.IndexTypes.Length
+                  && at.IndexTypes |> List.forall (fun ix -> ix.Rank <= 1 && ix.Symmetry = SymNone && ix.IxKind = IxKPlain) ->
+             let swapped =
+                 at.IndexTypes |> List.mapi (fun i ix ->
+                     if i = d1 then at.IndexTypes[d2] elif i = d2 then at.IndexTypes[d1] else ix)
+             Some (mkArrayLike { at with IndexTypes = swapped; Identity = None })
+         | _ -> None)
     // SET OPERATIONS written inline -- `center(intersect(x, [2.0, 6.0]))` --
     // carry no type, so the call site taught its generic callee nothing and
     // the program died in BL6001 after `blade check` passed; binding the

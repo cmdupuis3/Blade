@@ -5784,6 +5784,48 @@ let internal arrowObligationClash (env: TypeEnv) (tFunc: TypedExpr) (paramTys: I
             | t -> refuse t)
     | _ -> None
 
+// The two judgments of a STORED root (TypeCheckSupport.recordStoredAliasMember,
+// whose doc comment states the rule; structuralRootStability below reads the
+// same two, so a structural view's root is stored exactly as an alias's is).
+let internal storedAliasableType (env: TypeEnv) (t: IRType) : bool =
+    match IR.stripUnits (env.Shared.Subst.Resolve t) with
+    | ArrayElem at ->
+        not at.IsVirtual
+        && not at.IndexTypes.IsEmpty
+        && at.IndexTypes |> List.forall (fun ix ->
+            ix.IxKind = IxKPlain
+            && (match ix.Symmetry with SymNone | SymSymmetric | SymAntisymmetric | SymHermitian -> true | _ -> false))
+    | _ -> false
+
+/// How a top-level binding's value is stored at its own site, and whether its
+/// cells may be SHARED with what the value names (a call's result -- the
+/// callee may hand back an argument's or a captured array's storage -- or a
+/// `|> compute` of anything but a map, which can be the identity on a stored
+/// name, view or call: formalism 10.2): the never-written proof then also
+/// covers everything the root's declaration reaches (Codex review of this
+/// rule, finding 1: `id1(X) |> compute` shares X). FRESH, with no reach, only:
+/// an array literal and a `|> compute` of an apply combinator (a map's pool).
+let internal storedRootForm (env: TypeEnv) (tValue: TypedExpr) : (string * bool) option =
+    match tValue.Kind with
+    | TExprArrayLit _ -> Some ("an array literal", false)
+    | TExprCompute inner ->
+        match inner.Kind with
+        // `X |> compute` of a NAMED value is not proved a fresh pool (the
+        // read-only alias plan's freshRootForm refuses it too).
+        | TExprVar _ -> None
+        | TExprApply _ -> Some ("a `|> compute` of a map (a fresh pool)", false)
+        | _ -> Some ("a `|> compute` (its reach is never written either: it may share what it names)", true)
+    | TExprApp (h, _) ->
+        let rec head (e: TypedExpr) =
+            match e.Kind with
+            | TExprApp (f, _) -> head f
+            | TExprVar (_, fid, _) -> Some fid
+            | _ -> None
+        match head h with
+        | Some fid when env.Shared.DeclaredFuncIds.Contains fid -> Some ("a call of a declared function (the callee forces its result)", true)
+        | _ -> None
+    | _ -> None
+
 /// The ROOT of an identity-transparent alias, when the class is visible as
 /// proved at this use: a non-root member of a top-level pure deferred alias
 /// class (recordDeferredAliasMember) or of a stored alias class
@@ -5841,6 +5883,312 @@ let loopOperandIdentity (env: TypeEnv) (name: string) (vid: IRId) : ArrayIdentit
     match aliasRootOf env name vid with
     | Some (rootName, _) -> AIDAlias (AIDVariable rootName, name)
     | None -> AIDVariable name
+
+// ---------------------------------------------------------------------------
+// STRUCTURAL OPERAND IDENTITY (docs/plans/plan-identity-transpose-compute.md,
+// "What to implement in Blade" step 1; formalism 8.3 "Structural views";
+// proofs/BladeStructuralAB.v, change A; rule `structural-identity v1`)
+//
+// An operand that is a CHAIN of transposes, whole-array negations and
+// conjugations over a bare variable reads ONE array through a coordinate
+// permutation and a payload action. Its identity is the chain's SUMMARY over
+// the root (StructuralTransform.summarize, the algebra the transpose normal
+// form already uses), never its spelling:
+//   * a NEUTRAL chain (identity permutation, no residual action --
+//     `transpose(transpose(Q, [0, 1]), [0, 1])`, `-(-Q)`) IS the root, so it
+//     joins the root's class in every identity group and sharing partition;
+//   * two chains with the SAME permutation and action over one root are one
+//     array (`f(transpose(Q, [0, 1]), transpose(Q, [0, 1]))`);
+//   * anything else is a different view (`Q` against `transpose(Q, [0, 1])`,
+//     `Q` against `-Q`): its own class, exactly as before.
+// LANGUAGE RULE, no knob: the decision is made here, at typecheck, so it is
+// the same with every optimizer gate on or off and in every lane -- each lane
+// still evaluates the operand as written (two equal values), or reads the
+// root when the transpose normal form has removed the chain.
+//
+// The summary speaks of ONE VERSION of the root, so the root must be STABLE
+// (structuralRootStability): a pure deferred map (a registered deferred class
+// member) or a stored class member that nothing in the program can write (the
+// module's never-written proof, the one stored aliases rest on). A chain is a
+// snapshot taken where the operand is evaluated; were the root written
+// between that and the consumer's reads, the snapshot and the root would
+// differ. Fails closed -- a fresh identity, today's meaning -- for every
+// other root, in a callable body, and under a dense ascription.
+//
+// NAMED VIEWS. A module-level plain `let C = transpose(M, [0, 1])` over a
+// stable root, itself never written, holds that view of M for its whole
+// lifetime (recordStructuralViewMember). `C` keeps the identity it always had
+// (its own name), and the VIEW takes C's: a chain operand with C's summary
+// over M is `C` (`f(C, transpose(M, [0, 1]))` shares), and a chain written
+// over `C` is a chain over M (`transpose(C, [0, 1])` is M).
+// ---------------------------------------------------------------------------
+
+/// `[structural-identity v1]` -- the rule name of every record below.
+let internal structuralIdentityRule = "structural-identity"
+
+/// A chain spelled over its root for a record (the operations as elaborated:
+/// an antisymmetric array's transpose is its negation).
+let internal structuralChainText (name: string) (ops: Blade.StructuralTransform.TnfOp list) : string =
+    ops |> List.fold (fun (acc: string) op ->
+        match op with
+        | Blade.StructuralTransform.TnfSwap (x, y) -> $"transpose({acc}, [{x}, {y}])"
+        | Blade.StructuralTransform.TnfNeg -> if acc.StartsWith "-" then $"-({acc})" else $"-{acc}"
+        | Blade.StructuralTransform.TnfConj -> $"conj({acc})") name
+
+/// A typed operand read as a chain over a ROOT variable.
+type internal StructuralChain =
+    { /// The variable the chain reads: the base as written, or the root of
+      /// the named view the base is.
+      Root: string
+      RootId: IRId
+      /// The LOGICAL dimension count of the root's array type.
+      Rank: int
+      /// The operations over the ROOT, innermost first.
+      Ops: Blade.StructuralTransform.TnfOp list
+      /// The root's CLASS binder: the root of the identity-transparent alias
+      /// class the root variable belongs to (aliasRootOf), or RootId itself.
+      /// Views are keyed by this, so `-Q` and `-B` with `let B = Q` are one
+      /// view whether or not a binding names it (Codex review of the rule).
+      ClassId: IRId
+      /// The operand as written (the record's spelling).
+      Text: string
+      /// `C = <its view>` when the written base is a named view.
+      Through: string option }
+
+/// The (root, summary) key of StructuralViewNames.
+let internal structuralViewKey (rootId: IRId) (p: int[]) (a: Blade.StructuralTransform.Action) : struct (IRId * string) =
+    struct (rootId, (p |> Array.map string |> String.concat ",") + (if a.Negated then "|n" else "|") + (if a.Conjugated then "c" else ""))
+
+/// A typed operand as a view of a variable: a chain over it, or -- the EMPTY
+/// chain -- the variable itself (a bare named view reads through to its
+/// root, so `N` with `let N = -Q` is the chain `-Q`). None for a base that is
+/// not a variable or not a stored-shape array. A base that is a NAMED VIEW
+/// visible here (StructuralViewBinders: module level, this module,
+/// unqualified, both names resolving to their binders) is read through to its
+/// root. A conjugation over an element type known to be REAL is the identity
+/// on every cell and is dropped; over an open or complex element it stays.
+let rec internal structuralOperandOf (env: TypeEnv) (te: TypedExpr) : StructuralChain option =
+    structuralViewOf env true te
+
+/// A typed operand as a CHAIN over a variable: structuralOperandOf, None for
+/// a bare variable (no chain is written, so the operand's identity is its
+/// name's).
+and internal structuralChainOf (env: TypeEnv) (te: TypedExpr) : StructuralChain option =
+    structuralViewOf env false te
+
+and private structuralViewOf (env: TypeEnv) (allowBare: bool) (te: TypedExpr) : StructuralChain option =
+    let rec peel (acc: Blade.StructuralTransform.TnfOp list) (e: TypedExpr) =
+        match e.Kind with
+        | TExprTranspose (inner, d1, d2) -> peel (Blade.StructuralTransform.TnfSwap (d1, d2) :: acc) inner
+        | TExprArrayNegate inner -> peel (Blade.StructuralTransform.TnfNeg :: acc) inner
+        | TExprArrayConjugate inner -> peel (Blade.StructuralTransform.TnfConj :: acc) inner
+        | _ -> (acc, e)
+    match peel [] te with
+    | [], _ when not allowBare -> None
+    | ops, ({ Kind = TExprVar (name, vid, _) } as b) ->
+        (match IR.stripUnits (env.Shared.Subst.Resolve b.Type) with
+         | ArrayElem at when not at.IsVirtual && not at.IndexTypes.IsEmpty ->
+             let rank = at.IndexTypes |> List.sumBy (fun ix -> max 1 ix.Rank)
+             let realElem =
+                 match IR.stripUnits (env.Shared.Subst.Resolve at.ElemType) with
+                 | IRTScalar (ETComplex64 | ETComplex128) -> false
+                 | IRTScalar _ -> true
+                 | _ -> false
+             let text = structuralChainText name ops
+             let resolves (n: string) (v: IRId) =
+                 match Map.tryFind n env.Variables with
+                 | Some vi -> vi.VarId = v
+                 | None -> false
+             let root, rootId, ops, through =
+                 match env.Shared.StructuralViewBinders.TryGetValue vid with
+                 | true, (rootName, rootVid, qual, viewOps)
+                     when not env.InCallableBody && qual = env.ModuleQualifier
+                          && not (name.Contains ".") && resolves name vid && resolves rootName rootVid ->
+                     (rootName, rootVid, viewOps @ ops, Some $"`{name}` = {structuralChainText rootName viewOps}")
+                 | _ -> (name, vid, ops, None)
+             let ops = if realElem then ops |> List.filter (fun o -> o <> Blade.StructuralTransform.TnfConj) else ops
+             let inRange = ops |> List.forall (function
+                                               | Blade.StructuralTransform.TnfSwap (x, y) -> x >= 0 && y >= 0 && x < rank && y < rank
+                                               | _ -> true)
+             let classId =
+                 match aliasRootOf env root rootId with
+                 | Some (_, classVid) -> classVid
+                 | None -> rootId
+             if inRange then Some { Root = root; RootId = rootId; ClassId = classId; Rank = rank; Ops = ops; Text = text; Through = through } else None
+         | _ -> None)
+    | _ -> None
+
+/// Is every read of the variable `name`, anywhere in the program, a read of
+/// the SAME cells? Ok evidence | Error first failed condition. Module level
+/// only (a callable body's parameter may be a caller's array that the callee
+/// of the very call being judged writes through a captured name; v1 does not
+/// judge callee effects here), unqualified, the name resolving to its binder,
+/// and the binder a member of
+///   * a pure deferred alias class (recordDeferredAliasMember: repeatable,
+///     write-free, its outside reads transitively admissible), or
+///   * a stored alias class (recordStoredAliasMember) whose root's value is
+///     stored at its own site and for which the module's never-written proof
+///     holds over the root and this name.
+let internal structuralRootStability (env: TypeEnv) (name: string) (vid: IRId) : Result<string, string> =
+    let resolves (n: string) (v: IRId) =
+        match Map.tryFind n env.Variables with
+        | Some vi -> vi.VarId = v
+        | None -> false
+    if env.InCallableBody then
+        Error $"`{name}` is read in a callable body (v1 proves a root stable at module level only)"
+    elif name.Contains "." then
+        Error $"`{name}` is a qualified name (another module's declarations are not judged here)"
+    elif not (resolves name vid) then
+        Error $"`{name}` does not resolve to its binder here"
+    else
+    match env.Shared.DeferredAliasRoots.TryGetValue vid with
+    | true, (rootName, rootVid, qual) when qual = env.ModuleQualifier && resolves rootName rootVid ->
+        Ok $"`{rootName}` is a pure deferred map: repeatable and write-free, so every evaluation reads the same cells"
+    | _ ->
+    match env.Shared.StoredAliasRoots.TryGetValue vid with
+    | true, (rootName, rootVid, qual) when qual = env.ModuleQualifier && resolves rootName rootVid ->
+        (match env.Shared.StructuralRootStability.TryGetValue vid with
+         | true, r -> r
+         | _ ->
+             let rootValue =
+                 match Map.tryFind rootName env.Variables with
+                 | Some vi -> vi.TypedValue
+                 | None -> None
+             let r =
+                 match rootValue |> Option.bind (storedRootForm env) with
+                 | None -> Error $"`{rootName}` no longer resolves to its stored root"
+                 | Some (how, isCall) ->
+                     env.Shared.StoredAliasNeverWritten.Value rootName isCall (List.distinct [ rootName; name ])
+                     |> Result.map (fun why -> $"storage of `{rootName}`: {how}; {why}")
+             env.Shared.StructuralRootStability[vid] <- r
+             r)
+    | _ ->
+        Error $"`{name}` is not a module array v1 proves stable (a pure deferred map, or a stored array -- an array literal, a `|> compute`, a declared function's call result -- that nothing in the program writes)"
+
+/// THE identity of a CHAIN operand (structuralChainOf), or None when the
+/// operand is no chain or its root is not proved stable (the caller then
+/// mints the fresh identity it always has). Records the decision either way.
+let internal structuralChainIdentity (env: TypeEnv) (te: TypedExpr) : ArrayIdentity option =
+    if env.DenseAscription then None else
+    match structuralChainOf env te with
+    | None -> None
+    | Some { Root = name; RootId = vid; ClassId = classId; Rank = rank; Ops = ops; Text = text; Through = through } ->
+        let through = through |> Option.map (fun t -> $"read through the named view {t}") |> Option.toList
+        let record (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
+            if Blade.Effects.Decisions.active () then
+                let span = if te.Span.StartLine > 0 then te.Span else currentExprSpan ()
+                Blade.Effects.Decisions.record
+                    { Rule = structuralIdentityRule; Version = 1; Span = span; Subject = text
+                      Outcome = outcome; Evidence = evidence }
+        match structuralRootStability env name vid with
+        | Error why ->
+            record (Blade.Effects.Declined why) [ "the operand is its own array for the identity groups and the sharing partition" ]
+            None
+        | Ok stable ->
+            let p, a = Blade.StructuralTransform.summarize rank ops
+            let rootId = loopOperandIdentity env name vid
+            let neutral = p = Array.init rank id && not a.Negated && not a.Conjugated
+            if neutral then
+                record Blade.Effects.Applied
+                    ([ $"the chain is neutral (identity permutation, no residual action): the operand IS `{name}` for the identity groups and the sharing partition" ]
+                     @ through @ [ stable ])
+                Some (AIDAlias (rootId, text))
+            else
+                let mapped = AIDMapped (rootId, List.ofArray p, a.Negated, a.Conjugated)
+                // The view's NAME, when a module binding holds it and still
+                // resolves here: that binder's own identity.
+                let named =
+                    match env.Shared.StructuralViewNames.TryGetValue (structuralViewKey classId p a) with
+                    | true, (viewName, viewVid)
+                        when (match Map.tryFind viewName env.Variables with
+                              | Some vi -> vi.VarId = viewVid
+                              | None -> false) -> Some (viewName, viewVid)
+                    | _ -> None
+                match named with
+                | Some (viewName, viewVid) ->
+                    record Blade.Effects.Applied
+                        ([ $"a view of `{name}`: {identityText mapped}; the module binding `{viewName}` holds this view and is never written, so the operand IS `{viewName}`" ]
+                         @ through @ [ stable ])
+                    Some (AIDAlias (loopOperandIdentity env viewName viewVid, text))
+                | None ->
+                    record Blade.Effects.Applied
+                        ([ $"a view of `{name}`: {identityText mapped}; one array with every operand of the same root, permutation and action" ]
+                         @ through @ [ stable ])
+                    Some (AIDAlias (mapped, text))
+
+/// NAMED STRUCTURAL VIEWS, the checker's half (the header above). Called by
+/// checkDecl for every module-level `let` with a plain-variable pattern,
+/// BEFORE the name is bound. Registers, fail closed, a plain `let` (not
+/// `mut`) with no type ascription whose typed value is a chain over a root
+/// proved stable (structuralRootStability; a chain over an earlier named view
+/// is a chain over that view's root) and for which the module's never-written
+/// proof holds over the new name itself -- the binding is a stored copy of
+/// the view, equal to it for as long as neither is written. The first view
+/// with a given summary over a root names that view (StructuralViewNames); a
+/// later binding of the same view keeps its own identity. A NEUTRAL chain
+/// names nothing (its summary is the root's own). Records the verdict as
+/// `[structural-identity v1]`.
+let recordStructuralViewMember (env: TypeEnv) (mutability: BindingMut) (hasAscription: bool)
+                               (nameSpan: Blade.Ast.Span) (varId: IRId) (name: string) (tValue: TypedExpr) : unit =
+    if not env.InCallableBody && not env.DenseAscription then
+        match structuralChainOf env tValue with
+        | None -> ()
+        | Some chain ->
+            let record (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
+                if Blade.Effects.Decisions.active () then
+                    Blade.Effects.Decisions.record
+                        { Rule = structuralIdentityRule; Version = 1; Span = nameSpan; Subject = name
+                          Outcome = outcome; Evidence = evidence }
+            let verdict =
+                if mutability <> BindLet then Error $"`{name}` is not a plain `let` (an assignable copy by declaration)"
+                elif hasAscription then Error $"`{name}` carries a type ascription (a declared type fixes its own elaboration)"
+                else
+                    match structuralRootStability env chain.Root chain.RootId with
+                    | Error why -> Error why
+                    | Ok stable ->
+                        match env.Shared.StoredAliasNeverWritten.Value name false [ name ] with
+                        | Error why -> Error why
+                        | Ok why -> Ok [ stable; $"`{name}`: {why}" ]
+            match verdict with
+            | Error why ->
+                record (Blade.Effects.Declined why)
+                    [ $"`{name}` = {chain.Text} names no view: a chain over `{name}` is its own array for the identity groups" ]
+            | Ok evidence ->
+                let p, a = Blade.StructuralTransform.summarize chain.Rank chain.Ops
+                let neutral = p = Array.init chain.Rank id && not a.Negated && not a.Conjugated
+                env.Shared.StructuralViewBinders[varId] <- (chain.Root, chain.RootId, env.ModuleQualifier, chain.Ops)
+                let key = structuralViewKey chain.ClassId p a
+                let naming =
+                    if neutral then $"the chain is neutral: `{name}` holds `{chain.Root}`'s cells, and a chain over `{name}` is a chain over `{chain.Root}`"
+                    elif env.Shared.StructuralViewNames.ContainsKey key then
+                        let (first, _) = env.Shared.StructuralViewNames[key]
+                        $"`{first}` already names this view of `{chain.Root}`; a chain over `{name}` is still a chain over `{chain.Root}`"
+                    else
+                        env.Shared.StructuralViewNames[key] <- (name, varId)
+                        $"`{name}` names the view {identityText (AIDMapped (AIDVariable chain.Root, List.ofArray p, a.Negated, a.Conjugated))}: every operand with that summary is `{name}`"
+                record Blade.Effects.Applied ([ $"`{name}` = {chain.Text}"; naming ] @ evidence)
+
+/// THE identity of an OPERAND EXPRESSION whenever it has one: a bare variable
+/// (loopOperandIdentity) or a chain over a stable root
+/// (structuralChainIdentity). ONE recognizer for the loop formers, `gram` and
+/// the sharing partition of a call.
+let internal operandIdentityOpt (env: TypeEnv) (te: TypedExpr) : ArrayIdentity option =
+    match te.Kind with
+    | TExprVar (name, vid, _) -> Some (loopOperandIdentity env name vid)
+    | _ -> structuralChainIdentity env te
+
+/// The identity of a non-variable operand: its chain identity, or a FRESH
+/// literal identity (equal to nothing else), as every former minted before.
+let internal chainOrFreshIdentity (env: TypeEnv) (te: TypedExpr) : ArrayIdentity =
+    match structuralChainIdentity env te with
+    | Some id -> id
+    | None -> AIDLiteral (env.Shared.Builder.FreshId())
+
+/// The identity of any operand expression (operandIdentityOpt, else fresh).
+let internal operandIdentity (env: TypeEnv) (te: TypedExpr) : ArrayIdentity =
+    match te.Kind with
+    | TExprVar (name, vid, _) -> loopOperandIdentity env name vid
+    | _ -> chainOrFreshIdentity env te
 
 // ---------------------------------------------------------------------------
 // SHARING-PARTITION INSTANCES (docs/plans/plan-identity-transpose-compute.md
@@ -6041,10 +6389,7 @@ let internal sharingInstanceHead (env: TypeEnv) (tFunc: TypedExpr) (tArgs: Typed
     // The arguments' own identities (a dense ascription's fresh-operand rule
     // is for the operands it re-checks, not for telling this call's sharing).
     let idEnv = if env.DenseAscription then { env with DenseAscription = false } else env
-    let idOf (p: int) =
-        match (List.item p tArgs).Kind with
-        | TExprVar (name, vid, _) -> Some (loopOperandIdentity idEnv name vid)
-        | _ -> None
+    let idOf (p: int) = operandIdentityOpt idEnv (List.item p tArgs)
     // Classes in first-occurrence order over the relevant positions.
     let reps = ResizeArray<ArrayIdentity>()
     let cls =
@@ -10836,45 +11181,6 @@ let recordDeferredAliasMember (env: TypeEnv) (isPlainLet: bool) (hasAscription: 
 /// Every candidate alias (a plain top-level `let B = A` of an array binding of
 /// this module that is not a deferred class member) records its verdict in
 /// Types.StoredAliasIdentity, which Lowering reports as `[alias-identity v1]`.
-let private storedAliasableType (env: TypeEnv) (t: IRType) : bool =
-    match IR.stripUnits (env.Shared.Subst.Resolve t) with
-    | ArrayElem at ->
-        not at.IsVirtual
-        && not at.IndexTypes.IsEmpty
-        && at.IndexTypes |> List.forall (fun ix ->
-            ix.IxKind = IxKPlain
-            && (match ix.Symmetry with SymNone | SymSymmetric | SymAntisymmetric | SymHermitian -> true | _ -> false))
-    | _ -> false
-
-/// How a top-level binding's value is stored at its own site, and whether its
-/// cells may be SHARED with what the value names (a call's result -- the
-/// callee may hand back an argument's or a captured array's storage -- or a
-/// `|> compute` of anything but a map, which can be the identity on a stored
-/// name, view or call: formalism 10.2): the never-written proof then also
-/// covers everything the root's declaration reaches (Codex review of this
-/// rule, finding 1: `id1(X) |> compute` shares X). FRESH, with no reach, only:
-/// an array literal and a `|> compute` of an apply combinator (a map's pool).
-let private storedRootForm (env: TypeEnv) (tValue: TypedExpr) : (string * bool) option =
-    match tValue.Kind with
-    | TExprArrayLit _ -> Some ("an array literal", false)
-    | TExprCompute inner ->
-        match inner.Kind with
-        // `X |> compute` of a NAMED value is not proved a fresh pool (the
-        // read-only alias plan's freshRootForm refuses it too).
-        | TExprVar _ -> None
-        | TExprApply _ -> Some ("a `|> compute` of a map (a fresh pool)", false)
-        | _ -> Some ("a `|> compute` (its reach is never written either: it may share what it names)", true)
-    | TExprApp (h, _) ->
-        let rec head (e: TypedExpr) =
-            match e.Kind with
-            | TExprApp (f, _) -> head f
-            | TExprVar (_, fid, _) -> Some fid
-            | _ -> None
-        match head h with
-        | Some fid when env.Shared.DeclaredFuncIds.Contains fid -> Some ("a call of a declared function (the callee forces its result)", true)
-        | _ -> None
-    | _ -> None
-
 let recordStoredAliasMember (env: TypeEnv) (mutability: BindingMut) (hasAscription: bool)
                             (surfaceVar: string option) (varId: IRId) (name: string)
                             (tValue: TypedExpr) : unit =
@@ -11018,30 +11324,15 @@ let compactClassInheritError
         (paramName: string)
         (signParities: Blade.Deduce.SignParity list)
         (conjCommutes: bool list) : TypeError option =
-    match cls with
-    | SymNone | SymSymmetric -> None
-    // An all-'+' wreath's mirror is the identity, exactly like SymSymmetric, so
-    // any map preserves it. A single '-' level anywhere makes the mirror carry a
-    // negation, and then the SAME sign-ODD certificate the depth-1
-    // antisymmetric case needs applies -- an inner '-' level must not silently
-    // skip BL4015 just because the outer class is spelled differently.
-    // (A wreath output is currently refused at the storage boundary before
-    // this can fire; the gate is here so it is RIGHT if/when that refusal
-    // lifts.)
-    | SymWreath when wreathLevels |> List.forall snd -> None
-    | SymWreath ->
+    match StructuralTransform.inheritedMirror cls wreathLevels with
+    | StructuralTransform.Preserve -> None
+    | StructuralTransform.Negate ->
         (match List.tryItem argPos signParities with
          | Some Blade.Deduce.SOdd -> None
          | Some Blade.Deduce.SEven ->
              Some (AntisymMapNotOdd (paramName, "provably sign-EVEN (f(-x) = f(x))"))
          | _ -> Some (AntisymMapNotOdd (paramName, "of UNKNOWN sign parity")))
-    | SymAntisymmetric ->
-        (match List.tryItem argPos signParities with
-         | Some Blade.Deduce.SOdd -> None
-         | Some Blade.Deduce.SEven ->
-             Some (AntisymMapNotOdd (paramName, "provably sign-EVEN (f(-x) = f(x))"))
-         | _ -> Some (AntisymMapNotOdd (paramName, "of UNKNOWN sign parity")))
-    | SymHermitian ->
+    | StructuralTransform.Conjugate ->
         (match List.tryItem argPos conjCommutes with
          | Some true -> None
          | _ -> Some (HermitianMapNotReal paramName))

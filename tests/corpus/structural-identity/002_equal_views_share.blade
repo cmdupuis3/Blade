@@ -1,0 +1,10 @@
+// TEST: Structural Identity Equal Views Share
+// Two chains with the SAME permutation and action over one stable root are
+// one array: both arguments are Q's transpose, so the partition is [0,0] and
+// the result is the packed Gram of Q's columns.
+type I = Idx<2>
+let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+function f(x: T^2, y: T^2) where comm(x, y) =
+    method_for(x, y) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let PTT = f(transpose(Q, [0, 1]), transpose(Q, [0, 1]))
+// EXPECT: PTT = [[10.0, 14.0], [20.0]]

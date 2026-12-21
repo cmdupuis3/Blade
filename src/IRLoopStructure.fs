@@ -127,7 +127,7 @@ let fuseJointSLevels
             List.contains k cg &&
             cg |> List.exists (fun q ->
                 (q = k + 1 || q + 1 = k) && q < identities.Length && k < identities.Length &&
-                sameIdentity identities[k] identities[q]))
+                sameGroupIdentity identities[k] identities[q]))
     let sRecordsByArray =
         arrayTypes |> List.map (fun arr ->
             arr.IndexTypes |> List.filter (fun idx -> idx.Kind = SDimension))
@@ -200,9 +200,11 @@ let rawAxisGroups
     (rawLevels: LoopLevelInfo list) : int list =
     let inSameCommGroup i j =
         commGroups |> List.exists (fun cg -> List.contains i cg && List.contains j cg)
+    // The GROUP identity: the same array, or a pair a proved kernel law
+    // relates (Types.AIDRelated) -- the one question grouping may ask.
     let sameArrayIdentity i j =
         i < identities.Length && j < identities.Length &&
-        sameIdentity identities[i] identities[j]
+        sameGroupIdentity identities[i] identities[j]
     let sLevelCount =
         let counts = rawLevels |> List.countBy _.ArrayIndex |> Map.ofList
         fun arrIdx -> match counts.TryFind arrIdx with Some c -> c | None -> 0
@@ -298,7 +300,7 @@ let partitionIntoIdentityGroups (identities: ArrayIdentity list) : IdentityGroup
         let mutable currentGroup = { StartIndex = 0; Rank = 1; Identity = first }
         
         for i, id in List.indexed rest do
-            if sameIdentity id currentGroup.Identity then
+            if sameGroupIdentity id currentGroup.Identity then
                 currentGroup <- { currentGroup with Rank = currentGroup.Rank + 1 }
             else
                 groups <- groups @ [currentGroup]
@@ -339,7 +341,7 @@ let computeAllSymcomStates
 
         let sameArrayIdentity i j =
             i < identities.Length && j < identities.Length &&
-            sameIdentity identities[i] identities[j]
+            sameGroupIdentity identities[i] identities[j]
 
         // Commutative licensing: identity required (shared index spaces
         // license nothing -- shared_units_insufficient), and each

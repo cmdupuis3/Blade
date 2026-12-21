@@ -54,6 +54,173 @@ type ApplyGroups =
       /// stage 3), for the claim check at buildApplyKernelGrid.
       Stage3Pairs: Blade.Deduce.Parity list }
 
+// ---------------------------------------------------------------------------
+// RELATIVE ACTION (docs/plans/plan-identity-transpose-compute.md, "What to
+// implement in Blade" step 2, first slice; formalism 8.3 "Relative views";
+// proofs/BladeRelativeAction.v `relative_sound`, `derive_exchange`,
+// `triangle_read`; rule `relative-action v1`)
+//
+// `method_for(Q, -Q) <@> k` reads ONE stable array through two views that
+// differ by a whole-array negation rho. The result is R(i, j) = k(q_i, -q_j),
+// and R(j, i) = k(q_j, -q_i). When the kernel is
+//   * written in a small CLOSED LANGUAGE (Deduce.exactKernelLanguage) that
+//     cannot fail, force a deferred value or diverge, and is also judged
+//     unable to fail (Effects.isMovable): half the pairs are not evaluated,
+//   * EXACTLY commutative, k(x, y) and k(y, x) one machine computation, with
+//     or without FMA contraction (Deduce.exactSwapInvariant), and
+//   * EXACTLY jointly sign-even, k(-x, -y) = k(x, y) with every sign flip
+//     carried exactly by the operations on the way (Deduce.exactJointSign =
+//     SEven),
+// then k(q_j, -q_i) = k(-q_i, q_j) = k(q_i, -q_j): R is symmetric, cell for
+// cell and bit for bit, so the pair space is ONE group and the result is the
+// packed SymIdx<2, I> the same-array spelling has. The two operands stay TWO
+// arrays (Types.AIDRelated): every lane reads each by position, and nothing
+// that asks whether two operands hold the same cells is told they do.
+//
+// The two laws are NOT the parity tables' (tablesPairLaw, deduceSignParities):
+// those hold as values up to the sign of a cancelled zero and away from the
+// minimum integer, the standard for a law a user claims, and a Codex review
+// of this rule showed both gaps change a packed cell (`(a / 2) * (b / 2)` at
+// the minimum Int64; `1.0 / ((a + b) * ((a - a) + (b - b)))`). Its second
+// pass found four more through wider kernels: a complex product, an outer
+// `a [*] b`, `a*a + b*b` under FMA contraction, and a failure reached through
+// a captured deferred map or a recursive callee. Hence the closed language.
+//
+// First slice, fail closed everywhere else (the dense result, as before):
+// exactly two operands of a map application whose kernel declares
+// `comm(a, b)`; both views of one stable root (structuralRootStability) with
+// one coordinate map and a residual action of negation only; plain axes; a
+// kernel whose value is repeatable and writes nothing outside itself, with no
+// `cuda` / `mpi` strategy. A jointly ODD kernel (k(x, y) = x + y) gives an
+// antisymmetric R whose strict storage needs the diagonal proved the stored
+// zero; v1 declines it.
+// ---------------------------------------------------------------------------
+
+/// `[relative-action v1]` -- the rule name of every record below.
+let internal relativeActionRule = "relative-action"
+
+/// A kernel body with every two-operand `prodsum(x, y)` read as its
+/// definition, `reduce(x * y, (+))`, for the two exact queries below: they
+/// are a closed world that lists the fold and the product but not their fused
+/// spelling. The two are the same computation for both laws asked here --
+/// each cell's product commutes exactly (as one FMA step too), and a jointly
+/// EVEN product is the same bits under both signs, so the fold adds the same
+/// terms in whatever order it associates. (A jointly ODD product under the
+/// fold gets no float law from exactJointSign: its sum can cancel.) The
+/// failure judgment reads the body as written, where a prodsum cannot fail
+/// and an unseeded `reduce` can. Only the node kinds the exact rules read are
+/// descended; any other node is left as written and certifies nothing.
+let rec private prodsumAsFold (e: TypedExpr) : TypedExpr =
+    let f = prodsumAsFold
+    let k (kind: TypedExprKind) = { e with Kind = kind }
+    match e.Kind with
+    | TExprProdSum [ x; y ] ->
+        let (x, y) = (f x, f y)
+        let product = { x with Kind = TExprBinOp (BinOpMode.Elementwise, OpMul, x, y) }
+        k (TExprReduce (product, { e with Kind = TExprSection OpAdd }, None))
+    | TExprBinOp (m, op, l, r) -> k (TExprBinOp (m, op, f l, f r))
+    | TExprUnaryOp (op, x) -> k (TExprUnaryOp (op, f x))
+    | TExprArrayNegate x -> k (TExprArrayNegate (f x))
+    | TExprArrayConjugate x -> k (TExprArrayConjugate (f x))
+    | TExprIf (c, t, el) -> k (TExprIf (f c, f t, f el))
+    | TExprCompute x -> k (TExprCompute (f x))
+    | TExprPure x -> k (TExprPure (f x))
+    | TExprBlock ([], Some x) -> k (TExprBlock ([], Some (f x)))
+    | TExprLet (n, id, v, b) -> k (TExprLet (n, id, f v, f b))
+    | _ -> e
+
+/// The identities of a map application's operands with a proved relative
+/// pair made ONE GROUP (the header above): `identities` unchanged, or with
+/// the second operand `AIDRelated (first, second)`. Records the decision for
+/// every CANDIDATE -- two operands that are views of one stable root with one
+/// coordinate map and different actions -- and nothing for any other pair.
+let relativeActionIdentities (env: TypeEnv) (arrays: TypedExpr list) (identities: ArrayIdentity list)
+                             (arrayTypes: IRArrayType list) (sharedIndexTypes: IRIndexType list)
+                             (lambdaInfo: TypedLambdaInfo) (kernelInputRanks: int list) (isReynolds: bool) (span: Span)
+                             : ArrayIdentity list =
+    match arrays, identities with
+    | [ l; r ], [ idL; idR ] when not env.DenseAscription && not (sameIdentity idL idR) ->
+        (match structuralOperandOf env l, structuralOperandOf env r with
+         | Some cl, Some cr when cl.ClassId = cr.ClassId && cl.Rank = cr.Rank ->
+             let pl, al = Blade.StructuralTransform.summarize cl.Rank cl.Ops
+             let pr, ar = Blade.StructuralTransform.summarize cr.Rank cr.Ops
+             let rho = Blade.StructuralTransform.compose al ar
+             if pl <> pr || (not rho.Negated && not rho.Conjugated) then identities
+             else
+             let subject = $"{cl.Text}, {cr.Text}"
+             let record (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
+                 if Blade.Effects.Decisions.active () then
+                     Blade.Effects.Decisions.record
+                         { Rule = relativeActionRule; Version = 1; Span = span; Subject = subject
+                           Outcome = outcome; Evidence = evidence }
+             let plainAxes (at: IRArrayType) =
+                 not at.IsVirtual && not at.IndexTypes.IsEmpty
+                 && at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1)
+             let verdict : Result<string list, string> =
+                 if rho.Conjugated then Error "the views differ by a conjugation (v1 relates two operands by a negation only)"
+                 elif isReynolds then Error "under `reynolds` the wrapper owns the output symmetry"
+                 elif not sharedIndexTypes.IsEmpty then Error "a co-iteration reads one cell of each operand, not a pair space"
+                 elif lambdaInfo.Params.Length <> 2 then Error "the kernel does not take exactly the two operands"
+                 elif (match kernelInputRanks with [ ra; rb ] -> ra <> rb | _ -> true) then
+                     Error "the kernel consumes a different part of each operand (a row of one, a cell of the other): the two positions are not one pair space"
+                 elif arrayTypes.Length <> 2 || not (arrayTypes |> List.forall plainAxes) then
+                     Error "an operand is not a stored array over plain axes"
+                 elif not lambdaInfo.AntisymGroups.IsEmpty
+                      || not (lambdaInfo.CommGroups |> List.exists (fun g -> List.contains 0 g && List.contains 1 g)) then
+                     Error "the kernel does not declare `comm` over its two parameters (structure is declared; the law below is then proved, never trusted)"
+                 elif lambdaInfo.Parallel |> List.exists (function Blade.Ast.Cuda _ | Blade.Ast.Mpi -> true | Blade.Ast.Omp _ -> false) then
+                     Error "the kernel carries a `cuda` or `mpi` strategy (v1 is proved for the host lanes)"
+                 else
+                 match structuralRootStability env cl.Root cl.RootId, structuralRootStability env cr.Root cr.RootId with
+                 | Error why, _ | _, Error why -> Error why
+                 | Ok stable, Ok _ ->
+                 let body = lambdaInfo.Body
+                 let (a, b) = (lambdaInfo.Params[0], lambdaInfo.Params[1])
+                 // Both judged on the body AS WRITTEN: an unused binding that
+                 // can fail still fails in the dense elaboration, and a call
+                 // or a captured array can fail or diverge where no effect
+                 // summary says so (a deferred map forced inside, a recursion).
+                 let effects = effectsOfBody env None body
+                 if not (Blade.Deduce.exactKernelLanguage env.Shared.Subst.Resolve [ a.VarId; b.VarId ] body) then
+                     Error "the kernel is outside the closed language v1 proves exact: its parameters, scalar captures and literals under elementwise `+ - * /`, unary minus, `abs` and a two-operand `prodsum` (no call, captured array, `if`, index, fold, outer `[op]` or block statement)"
+                 elif not (Blade.Effects.isMovable effects)
+                      || not (outerWritesOfBody env env body).IsEmpty
+                      || (parallelCalleeWriteError env [ a.VarId; b.VarId ] body).IsSome then
+                     Error $"the kernel is not a pure value that cannot fail ({Blade.Effects.describe effects}): a packed result evaluates half the pairs, so an evaluation it skips must be unable to write or to fail"
+                 else
+                 let body = prodsumAsFold body
+                 // The arithmetic a parameter computes in is its operand's
+                 // element type: the parameter is a cell or a row of that
+                 // operand, unified with it just below this stage's grouping
+                 // (the body's own nodes are re-stamped later still).
+                 let typeOfVar (id: IRId) =
+                     if id = a.VarId then Some arrayTypes[0].ElemType
+                     elif id = b.VarId then Some arrayTypes[1].ElemType
+                     else None
+                 if not (Blade.Deduce.exactSwapInvariant env.Shared.Subst.Resolve typeOfVar a.VarId b.VarId body) then
+                     Error $"`comm({a.Name}, {b.Name})` is not proved EXACT: the two orders must be one machine computation, which a product of two mirror operands is, a float sum of two mirror products is not (a contraction rounds a different product in each order), and a law that holds as values, as polynomials or on samples is not"
+                 else
+                 match Blade.Deduce.exactJointSign env.Shared.Subst.Resolve typeOfVar [ a.VarId; b.VarId ] body with
+                 | Blade.Deduce.SEven ->
+                     Ok [ $"both operands are views of `{cl.Root}` under one coordinate map; the second is the first negated"
+                          $"`comm({a.Name}, {b.Name})` is exact and the kernel is exactly jointly sign-even, k(-{a.Name}, -{b.Name}) = k({a.Name}, {b.Name}): the result is symmetric bit for bit"
+                          "the kernel cannot fail and writes nothing: the pairs a packed result skips are not observable"
+                          "one storage and iteration group; the operands stay two arrays, each read by position"
+                          stable ]
+                 | Blade.Deduce.SOdd ->
+                     Error $"the kernel is jointly sign-ODD, k(-{a.Name}, -{b.Name}) = -k({a.Name}, {b.Name}): the result is antisymmetric, and v1 does not store a strict triangle on a deduced law (its diagonal must be proved the stored zero)"
+                 | Blade.Deduce.SUnknown ->
+                     Error $"the kernel is not proved exactly jointly sign-even: a float sum of sign-odd terms cancels to +0 under either sign, an integer quotient is not sign-odd at the minimum integer, and a complex product carries no sign law"
+             match verdict with
+             | Ok evidence ->
+                 record Blade.Effects.Applied evidence
+                 [ idL; AIDRelated (idL, idR) ]
+             | Error why ->
+                 record (Blade.Effects.Declined why) [ "the operands are two arrays for the identity groups: the result is dense" ]
+                 identities
+         | _ -> identities)
+    | _ -> identities
+
 /// The CLAIM CHECK of a lambda kernel's declared `comm` / `anticomm` groups
 /// (formalism 4; TypeCheckIde.ClaimVerdicts): every claimed pair -- the
 /// consecutive members of each group, in parameter order, which generate the
@@ -691,7 +858,7 @@ and buildApplyInfo (env: TypeEnv)
                         expanded |> List.map (fun (ta: TypedExpr) ->
                             match ta.Kind with
                             | TExprVar (name, vid, _) -> loopOperandIdentity env name vid
-                            | _ -> AIDLiteral (env.Shared.Builder.FreshId()))
+                            | _ -> chainOrFreshIdentity env ta)
                     let ats =
                         expanded |> List.map (fun (ta: TypedExpr) ->
                             match ta.Type with
@@ -1677,6 +1844,16 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
           ApplyOperands.LambdaInfo = lambdaInfo; ApplyOperands.Loop = tLoop; ApplyOperands.Kernel = tKernel
           ApplyOperands.IsReynolds = isReynolds; ApplyOperands.IsReynoldsAntisym = isReynoldsAntisym } = applyOps
     let { ApplyGroups.IterGroups = iterGroups; ApplyGroups.AntisymStorageGroups = antisymStorageGroups } = applyGroups
+
+    // RELATIVE ACTION (rule `relative-action v1`): two views of one stable
+    // array that differ by a negation are ONE storage / iteration group when
+    // the kernel's laws are proved exact. Decided HERE, the first stage that
+    // knows how much of each operand the kernel consumes, and rebinds
+    // `identities` for every grouping decision below and every later stage;
+    // `sameIdentity` still answers two arrays.
+    let identities =
+        relativeActionIdentities env arrays identities arrayTypes sharedIndexTypes lambdaInfo kernelInputRanks isReynolds
+            (if tKernel.Span = noSpan then tLoop.Span else tKernel.Span)
 
     // Infer T-dimensions from the kernel's resolved return type (section 9.2).
     // If the kernel returns an array, its index types become T-dimensions

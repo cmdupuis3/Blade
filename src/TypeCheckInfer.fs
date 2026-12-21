@@ -4755,7 +4755,7 @@ and inferApplyObjectFor (env: TypeEnv) (tRight: TypedExpr) (objInfo: TypedObject
     let identities = flatArrays |> List.map (fun arr ->
         match arr.Kind with
         | TExprVar (name, vid, _) -> loopOperandIdentity env name vid
-        | _ -> AIDLiteral (env.Shared.Builder.FreshId()))
+        | _ -> chainOrFreshIdentity env arr)
     // S1 SEAM 3 (docs/plan-kernel-body-materialization.md, M-B): the
     // operand-shape fallback just below degrades anything that is not
     // already an IRTArray to a RANK-0 record, which types the whole apply
@@ -4964,7 +4964,7 @@ and inferApplyComposeObj (env: TypeEnv) (tRight: TypedExpr) (rL: TypedExpr) (tLe
             Identities = arrayExprs |> List.map (fun arr ->
                 match (resolveTypedExpr env arr).Kind with
                 | TExprVar (name, vid, _) -> loopOperandIdentity env name vid
-                | _ -> AIDLiteral (env.Shared.Builder.FreshId()))
+                | _ -> chainOrFreshIdentity env arr)
             ArrayTypes = arrayExprs |> List.map (fun a ->
                 match a.Type with
                 | ArrayElem at -> at
@@ -8578,7 +8578,7 @@ and inferMethodForOperands env arrays : TypeResult<TypedExpr> =
                 match arr.Kind, ta.Kind with
                 | ExprKind.ExprVar name, TExprVar (tn, vid, _) when tn = name -> loopOperandIdentity env name vid
                 | ExprKind.ExprVar name, _ -> AIDVariable name
-                | _ -> AIDLiteral (env.Shared.Builder.FreshId())) zipExprs tZipArrays
+                | _ -> chainOrFreshIdentity env ta) zipExprs tZipArrays
             // Resolved shape, defaulted element -- see loopOperandArrayType. This
             // is the arm a compound zip operand reaches (`(A - m) * (B - m)`).
             tZipArrays |> List.iter (fun ta -> materializeGenericLoopOperand env ta "method_for")
@@ -8640,7 +8640,7 @@ and inferMethodForOperands env arrays : TypeResult<TypedExpr> =
                 let identities = zipExprs |> List.map (fun te ->
                     match te.Kind with
                     | TExprVar (name, vid, _) -> loopOperandIdentity env name vid
-                    | _ -> AIDLiteral (env.Shared.Builder.FreshId()))
+                    | _ -> chainOrFreshIdentity env te)
                 match zipExprs |> List.map (fun te -> demandNamedLoopOperand env te "method_for") |> sequenceResults with
                 | Error e -> Error e
                 | Ok _ ->
@@ -8711,7 +8711,7 @@ and inferMethodForOperands env arrays : TypeResult<TypedExpr> =
             let identities = leafArrays |> List.map (fun ta ->
                 match ta.Kind with
                 | TExprVar (name, vid, _) -> loopOperandIdentity env name vid
-                | _ -> AIDLiteral (env.Shared.Builder.FreshId()))
+                | _ -> chainOrFreshIdentity env ta)
             // No surface expr to fall back on (a node may have come out of a
             // tuple VALUE), so the defaulted-shape thunk stands in -- the same
             // one the let-bound-zip arm above uses for exactly this reason.
@@ -8740,7 +8740,7 @@ and inferMethodForOperands env arrays : TypeResult<TypedExpr> =
             match arr.Kind, ta.Kind with
             | ExprKind.ExprVar name, TExprVar (tn, vid, _) when tn = name -> loopOperandIdentity env name vid
             | ExprKind.ExprVar name, _ -> AIDVariable name
-            | _ -> AIDLiteral (env.Shared.Builder.FreshId())) arrays tArrays
+            | _ -> chainOrFreshIdentity env ta) arrays tArrays
         // S1 SEAM 3, method_for orientation (see the object_for site): a
         // caret-shorthand `T^k` operand is an arity-constrained var, so
         // loopOperandArrayType takes its `fallback ()` branch and the loop
@@ -9299,7 +9299,7 @@ and inferForExpr env source kernelOpt : TypeResult<TypedExpr> =
                 match arr.Kind, ta.Kind with
                 | ExprKind.ExprVar name, TExprVar (tn, vid, _) when tn = name -> loopOperandIdentity env name vid
                 | ExprKind.ExprVar name, _ -> AIDVariable name
-                | _ -> AIDLiteral (env.Shared.Builder.FreshId())) arrays tArrays
+                | _ -> chainOrFreshIdentity env ta) arrays tArrays
             // For co-iteration, all arrays use the shared index space. A
             // generic declaration's unannotated parameter has no caret to
             // read: see materializeGenericLoopOperand.

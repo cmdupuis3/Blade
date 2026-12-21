@@ -1,0 +1,11 @@
+// TEST: Structural Identity Gram Of Equal Views
+// `gram`'s same-array test is the identity test: a neutral chain is the left
+// operand, and two equal views are one array.
+type I = Idx<2>
+let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+let G = gram(Q, transpose(transpose(Q, [0, 1]), [0, 1]))
+let GT = gram(transpose(Q, [0, 1]), transpose(Q, [0, 1]))
+let GD = gram(Q, transpose(Q, [0, 1]))
+// EXPECT: G = [[5.0, 11.0], [25.0]]
+// EXPECT: GT = [[10.0, 14.0], [20.0]]
+// EXPECT: GD = [[7.0, 10.0], [15.0, 22.0]]

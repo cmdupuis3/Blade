@@ -1,0 +1,8 @@
+// TEST: Relative Action Needs A Declared Comm
+// Structure is declared: without `where comm(a, b)` the rule does not apply,
+// however symmetric the body is, exactly as a same-array pair stays dense
+// without the clause.
+type I = Idx<3>
+let v: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let R6 = method_for(v, -v) <@> lambda(a, b) -> a * b |> compute
+// EXPECT: R6 = [[-1.0, -2.0, -3.0], [-2.0, -4.0, -6.0], [-3.0, -6.0, -9.0]]

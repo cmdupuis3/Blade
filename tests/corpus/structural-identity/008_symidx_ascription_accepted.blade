@@ -1,0 +1,10 @@
+// TEST: Structural Identity SymIdx Ascription Accepted
+// The packed type is the call's inferred type, so the matching ascription
+// holds (it was a type mismatch while the chain was its own class).
+type I = Idx<2>
+type S2 = SymIdx<2, I>
+let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+function f(x: T^2, y: T^2) where comm(x, y) =
+    method_for(x, y) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let XS: Array<Float64 like S2> = f(Q, transpose(transpose(Q, [0, 1]), [0, 1]))
+// EXPECT: XS = [[5.0, 11.0], [25.0]]

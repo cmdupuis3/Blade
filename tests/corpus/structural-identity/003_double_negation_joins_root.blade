@@ -1,0 +1,12 @@
+// TEST: Structural Identity Double Negation Joins Root
+// The payload actions are part of the summary: `-(-Q)` flips each sign bit
+// twice and is Q; `-Q` is Q under a residual negation, a different view, so
+// `f(Q, -Q)` keeps the dense generic elaboration.
+type I = Idx<2>
+let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+function f(x: T^2, y: T^2) where comm(x, y) =
+    method_for(x, y) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let PNN = f(Q, -(-Q))
+let PN = f(Q, -Q)
+// EXPECT: PNN = [[5.0, 11.0], [25.0]]
+// EXPECT: PN = [[-5.0, -11.0], [-11.0, -25.0]]

@@ -27,6 +27,7 @@
 #load "../../src/Ast.fs"
 #load "../../src/Diagnostics.fs"
 #load "../../src/Types.fs"
+#load "../../src/StructuralTransform.fs"
 #load "../../src/PerfCounters.fs"
 #load "../../src/OrbRank.fs"
 #load "../../src/SimplexBlocksCore.fs"

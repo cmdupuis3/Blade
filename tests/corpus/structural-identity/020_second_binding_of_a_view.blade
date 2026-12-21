@@ -1,0 +1,14 @@
+// TEST: Structural Identity Second Binding Of A View Keeps Its Own Identity
+// The FIRST binding of a view names it. A second binding of the same view is
+// another stored copy with its own name: beside the first it is a second
+// array (dense, fail closed), while a chain over it still reads the root.
+type I = Idx<2>
+let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+function f(x: T^2, y: T^2) where comm(x, y) =
+    method_for(x, y) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let C = transpose(Q, [0, 1])
+let C2 = transpose(Q, [0, 1])
+let P6 = f(C, C2)
+let P7 = f(Q, transpose(C2, [0, 1]))
+// EXPECT: P6 = [[10.0, 14.0], [14.0, 20.0]]
+// EXPECT: P7 = [[5.0, 11.0], [25.0]]
