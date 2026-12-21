@@ -3293,13 +3293,20 @@ to the dense result everywhere else, with the first failed condition on
   never trusted -- a claim that is only CONSISTENT, or proved only as a
   polynomial identity, is not evidence here, because half the pairs are never
   evaluated;
-- a jointly sign-ODD kernel (`a + b`) gives an antisymmetric pair space; the
-  strict triangle needs its diagonal proved the stored zero, and v1 declines;
+- a jointly sign-ODD kernel (`a + b`) gives an antisymmetric pair space,
+  R(j, i) = -R(i, j). It is stored as the strict triangle `AntisymIdx<2, I>`
+  when the whole read contract of that type holds: the elements are `Int32`
+  or `Int64` (the only arithmetic in which the odd law and the negated read
+  are exact), the kernel takes two cells, and its diagonal k(x, -x) is proved
+  the ZERO POLYNOMIAL in a fragment where a polynomial identity is an
+  identity of the machine (integer literals, variables, `+`, `-`, `*`, unary
+  minus) -- oddness alone gives a diagonal that is its own negation, which
+  the minimum integer is too. Otherwise the result is dense;
 - a kernel in the closed language that the effect summary also finds unable
   to fail, with no `cuda` or `mpi` strategy;
 - no dense ascription at the boundary (which keeps the generic elaboration).
 
-Corpus `structural-identity/022`-`036`.
+Corpus `structural-identity/022`-`039`.
 
 ```blade
 type I = Idx<3>
@@ -3308,9 +3315,68 @@ let Q: Array<Float64 like I, J> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
 let R = method_for(Q, -Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
 let D: Array<Float64 like I, I> = method_for(Q, -Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
 let G = gram(Q, -Q)
+let v: Array<Int64 like I> = [1, 2, 5]
+let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> a + b |> compute
 // EXPECT: R = [[-5.0, -11.0, -17.0], [-25.0, -39.0], [-61.0]]
 // EXPECT: D = [[-5.0, -11.0, -17.0], [-11.0, -25.0, -39.0], [-17.0, -39.0, -61.0]]
 // EXPECT: G = [[-5.0, -11.0, -17.0], [-11.0, -25.0, -39.0], [-17.0, -39.0, -61.0]]
+// EXPECT: A = [[-1, -4], [-3], []]
+```
+
+**Private mirrors** (the same plan, steps 3 to 5; NOT a language change: no
+type, diagnostic or interpreter result depends on it; gate
+`BLADE_PRIVATE_MIRROR`; `proofs/BladeStructuralAB.v` `b_forward`, `b_exact`,
+`b_context`). A declared dense layout fixes the layout and the elaboration
+(next paragraph): every pair of `let G: Array<Float64 like I, I> =
+method_for(Q, Q) <@> k |> compute` is evaluated. Where which pairs are
+evaluated is not observable, the compiled lanes evaluate the inclusive
+triangle and reconstruct the declared layout. Three judgments, each on its
+own:
+
+- THE LAW (the values). The two operands are one array, equal views of one
+  stable root, or a stable array beside its negation, and the pair space is
+  symmetric bit for bit by the proofs of relative views: a declared
+  `comm(a, b)`, the closed kernel language, a kernel that cannot fail or
+  write, exact commutativity, and for the negated pair exact joint
+  sign-evenness. A law that is only claimed certifies nothing: the claim
+  licenses the canonical evaluation of a packed result, and the declared
+  dense layout declined it.
+- THE TRAVERSAL (the schedule). The kernel returns a scalar and takes one row
+  of each operand; the operands are matrices read in storage order (a
+  transposed view declines), so each row is one contiguous run; the kernel
+  reads its rows only as whole operands of a `prodsum`; and the row length is
+  a compile-time constant with at least 128 cells of kernel arithmetic per
+  pair. The triangle is produced in forward streams. The dense layout comes
+  from the existing compact-to-dense conversion, whose mirrored half is a
+  gather: the one stream that is not forward, admitted as the language's own
+  conversion and paid for by the work threshold -- below it the conversion
+  costs more than the evaluations it saves (measured; `knob-notes.md` has the
+  table).
+- THE OBSERVATIONS. The application is COMPUTED (an uncomputed dense map has
+  no storage and borrows its operands; a triangle would be a snapshot) and is
+  the whole value of a top-level binding. The typed tree keeps the dense
+  application, and the interpreter evaluates every pair wherever the
+  mirrored node is still the one the selection made (a later pass that
+  rewrites it further hands the interpreter that pass's form: the same
+  value, without this independent comparison), so `blade test interp`
+  compares every pair against the triangle and `blade test opt-diff`
+  compares the two compiled forms. In the reproducible build the two are
+  identical bit for bit; in the default build each cell is a licensed fold in
+  either form, as it is between the packed and dense spellings of one pair
+  space.
+
+`blade plan` records `[private-mirror v1] Q, Q: applied [Result ...; Storage
+...; Partner ...; Read ...; Production ...; Conversion ...; Work ...]` or
+`declined -- <first failed condition>`. Corpus `structural-identity/040`-`049`.
+
+```blade
+type I = Idx<3>
+type J = Idx<128>
+let Q: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
+let G: Array<Float64 like I, I> = method_for(Q, Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let g21 = G(2, 1)
+// EXPECT: G = [[320.0, 512.0, 704.0], [512.0, 832.0, 1152.0], [704.0, 1152.0, 1600.0]]
+// EXPECT: g21 = 1152.0
 ```
 
 **Declared signatures and ascriptions** (plan §2.3, LANGUAGE CHANGE). An

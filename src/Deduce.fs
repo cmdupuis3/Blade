@@ -3502,6 +3502,62 @@ let exactJointSign (resolve: IRType -> IRType) (typeOfVar: IRId -> IRType option
         | _ -> SUnknown
     StackGuard.abstainWhenTooDeep (fun () -> sign (flattenBindings body)) (fun () -> SUnknown)
 
+/// Is the DIAGONAL of the pair space over a stable array and its negation
+/// the stored zero: is `body` with `pb` read as `-pa` the ZERO POLYNOMIAL?
+/// (The relative-action rule's antisymmetric result stores a strict triangle
+/// and reads its diagonal as 0, so the cell nobody evaluates must be 0, not
+/// merely its own negation -- the minimum integer is that too.) Judged in a
+/// fragment where a polynomial identity over the integers IS an identity of
+/// the machine: every node computes in wrapping integers (a commutative
+/// ring), and the body is integer literals, variables, `+`, `-`, `*` and
+/// unary minus, bindings inlined. No quotient, `abs`, fold or float: any
+/// other node answers "no". The normal form is a map from monomials to
+/// integer coefficients; a body past `diagonalTermCap` terms answers "no".
+let diagonalTermCap = 256
+
+let exactDiagonalZero (resolve: IRType -> IRType) (typeOfVar: IRId -> IRType option)
+                      (pa: IRId) (pb: IRId) (body: TypedExpr) : bool =
+    let numOf = exactNumOfNode resolve typeOfVar
+    // A monomial: its variables with their exponents, ascending by id.
+    let rec mmul (x: (IRId * int) list) (y: (IRId * int) list) : (IRId * int) list =
+        match x, y with
+        | [], m | m, [] -> m
+        | (i, a) :: xs, (j, b) :: ys ->
+            if i = j then (i, a + b) :: mmul xs ys
+            elif i < j then (i, a) :: mmul xs y
+            else (j, b) :: mmul x ys
+    let padd (p: Map<(IRId * int) list, bigint>) (q: Map<(IRId * int) list, bigint>) =
+        (p, q) ||> Map.fold (fun acc m c ->
+            let s = (Map.tryFind m acc |> Option.defaultValue bigint.Zero) + c
+            if s.IsZero then Map.remove m acc else Map.add m s acc)
+    let pneg (p: Map<(IRId * int) list, bigint>) = p |> Map.map (fun _ c -> -c)
+    let pmul (p: Map<(IRId * int) list, bigint>) (q: Map<(IRId * int) list, bigint>) =
+        (Map.empty, p) ||> Map.fold (fun acc m1 c1 ->
+            (acc, q) ||> Map.fold (fun acc m2 c2 -> padd acc (Map.ofList [ (mmul m1 m2, c1 * c2) ])))
+    let small (p: Map<(IRId * int) list, bigint>) = if p.Count > diagonalTermCap then None else Some p
+    let rec poly (e: TypedExpr) : Map<(IRId * int) list, bigint> option =
+        StackGuard.check "type checking" e.Span
+        if numOf e <> XInt then None else
+        match e.Kind with
+        | TExprLit (LitInt n) -> Some (if n = 0L then Map.empty else Map.ofList [ ([], bigint n) ])
+        | TExprVar (_, id, _) ->
+            if id = pb then Some (Map.ofList [ ([ (pa, 1) ], bigint.MinusOne) ])
+            else Some (Map.ofList [ ([ (id, 1) ], bigint.One) ])
+        | TExprBinOp (BinOpMode.Elementwise, ((OpAdd | OpSub | OpMul) as op), l, r) ->
+            (match poly l, poly r with
+             | Some p, Some q ->
+                 small (match op with
+                        | OpAdd -> padd p q
+                        | OpSub -> padd p (pneg q)
+                        | _ -> pmul p q)
+             | _ -> None)
+        | TExprUnaryOp (OpNeg, x) -> poly x |> Option.map pneg
+        | TExprCompute x | TExprPure x | TExprBlock ([], Some x) -> poly x
+        | _ -> None
+    StackGuard.abstainWhenTooDeep
+        (fun () -> match poly (flattenBindings body) with Some p -> p.IsEmpty | None -> false)
+        (fun () -> false)
+
 /// Which deduction proved a claimed pair: the parity tables (MIRROR-EXACT:
 /// both orders are the same floating-point computation), the ring normal
 /// form (EQUAL AS POLYNOMIALS), the TRANSPOSED law proved from the kernel's

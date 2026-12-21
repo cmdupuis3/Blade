@@ -164,6 +164,7 @@ and private identity (p: Printer) (a: ArrayIdentity) : unit =
     | AIDParameter (n, i) -> p.Out ("par:" + quote n + ":" + string i)
     | AIDAlias (root, n) -> p.Out "alias("; identity p root; p.Out (":" + quote n + ")")
     | AIDRelated (anchor, self) -> p.Out "related("; identity p anchor; p.Out ";"; identity p self; p.Out ")"
+    | AIDMirror (anchor, self) -> p.Out "mirror("; identity p anchor; p.Out ";"; identity p self; p.Out ")"
     | AIDMapped (root, perm, neg, conj) ->
         p.Out "mapped("; identity p root
         p.Out (":" + (perm |> List.map string |> String.concat ",") + (if neg then ":n" else ":") + (if conj then "c" else "") + ")")

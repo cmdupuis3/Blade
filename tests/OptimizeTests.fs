@@ -13905,6 +13905,136 @@ let private sinkStreamDeclineCases () : bool list =
             + "let d = method_for(halo<CX, [-1, 0, 1]>) <@> lambda(w) -> A(w(1)) - A(w(-1)) |> compute\n")
            "halo-chunk-cache" (fun d -> d.Subject = "d" && declinedMentioning "cap 256 MiB" d) "declined: the slots of a 320 MB chunk exceed the cap") ]
 
+// ---------------------------------------------------------------------------
+// The private mirror and the antisymmetric relative result (rules
+// `private-mirror v1`, `relative-action v1`; plan-identity-transpose-compute,
+// "What to implement in Blade" steps 3 to 5; BLADE_PRIVATE_MIRROR)
+// ---------------------------------------------------------------------------
+let private mirrorPrelude = """type I = Idx<3>
+type J = Idx<128>
+type L = Idx<16>
+let Q: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
+let P: Array<Float64 like I, L> = method_for(range<I>, range<L>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
+let v: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let z: Array<Int64 like I> = [1, 2, 3]
+"""
+let private mirrorShortRows = mirrorPrelude + """let R: Array<Float64 like I, I> = method_for(P, P) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+"""
+let private mirrorNoFold = mirrorPrelude + """let N: Array<Float64 like I, I> = method_for(Q, Q) <@> lambda(a: T^1, b: T^1) where comm(a, b) -> 1.0 |> compute
+"""
+let private mirrorOneRow = """type I = Idx<1>
+type J = Idx<128>
+let Q: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
+let O: Array<Float64 like I, I> = method_for(Q, Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+"""
+let private mirrorTransposed = mirrorPrelude + """let V: Array<Float64 like J, J> = method_for(transpose(Q, [0, 1]), transpose(Q, [0, 1])) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+"""
+let private mirrorCertified = mirrorPrelude + """let G: Array<Float64 like I, I> = method_for(Q, Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+"""
+let private mirrorCells = mirrorPrelude + """let S: Array<Float64 like I, I> = method_for(v, v) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+"""
+let private mirrorLocal = mirrorPrelude + """function f(X: Array<Float64 like I, J>) -> Array<Float64 like I, I> = {
+    let G = method_for(X, X) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+    G
+}
+let F = f(Q)
+"""
+let private relativeAntisym = mirrorPrelude + """let A = method_for(z, -z) <@> lambda(a, b) where comm(a, b) -> a + b |> compute
+"""
+let private relativeAntisymFloat = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> a + b |> compute
+"""
+
+let private privateMirrorCases () : bool list =
+    let rule = "private-mirror"
+    let check (name: string) (f: unit -> string list) =
+        try
+            match f () with
+            | [] -> resultLine Pass name "as pinned"; true
+            | ps -> resultLine Fail name (String.concat "; " ps); false
+        with ex -> resultLine Fail name ex.Message; false
+    /// The value of the top-level binding `name` in a lowered program.
+    let valueOf (name: string) (p: Blade.IR.IRProgram) : Blade.IR.IRExpr option =
+        p.Modules |> List.tryPick (fun m -> m.Bindings |> List.tryFind (fun b -> b.Name = name) |> Option.map _.Value)
+    let isTwin (e: Blade.IR.IRExpr) =
+        match e with
+        | Blade.OptimizePrivateMirror.PrivateTwin _ -> true
+        | _ -> false
+    let isDenseCertified (e: Blade.IR.IRExpr) =
+        match e with
+        | Blade.IR.IRCompute (Blade.IR.IRApplyCombinator info) ->
+            (match info.Identities with
+             | [ _; Blade.Types.AIDMirror _ ] ->
+                 info.TriangularLevels |> List.forall not && info.SpeedupFactor = 1L
+             | _ -> false)
+        | _ -> false
+    [ decisionCase "private_mirror_applied" mirrorCertified rule
+          (fun d -> applied d && evidenceHas "private inclusive upper triangle" d) "applied with its layout descriptor"
+      check "private_mirror_disabled_by_its_gate" (fun () ->
+          withGates [ ("BLADE_PRIVATE_MIRROR", "0") ] (fun () ->
+              match decisionsOf mirrorCertified with
+              | Error e -> [ e ]
+              | Ok ds ->
+                  [ if not (ds |> List.exists (fun d -> d.Rule = rule && declinedMentioning "disabled by BLADE_PRIVATE_MIRROR" d)) then
+                        yield "no `disabled by BLADE_PRIVATE_MIRROR` record" ]))
+      // The traversal judgment (step 4), each decline on its own.
+      decisionCase "private_mirror_declines_a_kernel_of_cells" mirrorCells rule
+          (declinedMentioning "one row of each operand") "declined: the kernel takes cells"
+      decisionCase "private_mirror_declines_short_rows" mirrorShortRows rule
+          (declinedMentioning "16 cells of arithmetic") "declined: a pair costs too little"
+      // Codex review of step 4: no fabricated fold, and no mirror where
+      // nothing lies below the diagonal.
+      decisionCase "private_mirror_declines_a_kernel_with_no_fold" mirrorNoFold rule
+          (declinedMentioning "folds no row") "declined: no row work to save"
+      decisionCase "private_mirror_declines_a_single_row" mirrorOneRow rule
+          (declinedMentioning "no pair below its diagonal") "declined: nothing to save"
+      decisionCase "private_mirror_declines_transposed_views" mirrorTransposed rule
+          (declinedMentioning "storage order") "declined: rows of a transposed view"
+      decisionCase "private_mirror_records_its_streams" mirrorCertified rule
+          (fun d -> applied d && evidenceHas "Production  the representatives (i, j) with i <= j" d
+                    && evidenceHas "Conversion  the existing compact-to-dense conversion" d
+                    && evidenceHas "rows of 128 cells" d)
+          "applied with production, conversion and work recorded separately"
+      decisionCase "private_mirror_declines_a_local_binding" mirrorLocal rule
+          (declinedMentioning "whole value of a top-level binding") "declined: not a top-level binding's value"
+      // The lowered program holds the twin, and the interpreter's entry turns
+      // it back into the dense application, every operand its own group.
+      check "private_mirror_twin_in_the_lowered_program" (fun () ->
+          match lower mirrorCertified with
+          | Error e -> [ e ]
+          | Ok p ->
+              [ match valueOf "G" p with
+                | Some e when isTwin e -> ()
+                | _ -> yield "`G` is not the private twin in the lowered program"
+                match valueOf "G" (Blade.OptimizePrivateMirror.denseForInterpreter p) with
+                | Some e when isDenseCertified e -> ()
+                | _ -> yield "the interpreter's program does not hold the dense application for `G`" ])
+      check "private_mirror_gate_off_keeps_the_dense_application" (fun () ->
+          withGates [ ("BLADE_PRIVATE_MIRROR", "0") ] (fun () ->
+              match lower mirrorCertified with
+              | Error e -> [ e ]
+              | Ok p ->
+                  [ match valueOf "G" p with
+                    | Some e when isDenseCertified e -> ()
+                    | _ -> yield "`G` is not the dense application with the gate off" ]))
+      // The certificate does not read the gate: the binding's type is the
+      // declared dense type either way.
+      check "private_mirror_type_does_not_depend_on_the_gate" (fun () ->
+          let typeOfG () =
+              match lower mirrorCertified with
+              | Error e -> "error: " + e
+              | Ok p ->
+                  p.Modules
+                  |> List.tryPick (fun m -> m.Bindings |> List.tryFind (fun b -> b.Name = "G") |> Option.map (fun b -> Blade.IRPrint.ppIRType b.Type))
+                  |> Option.defaultValue "missing"
+          let on = typeOfG ()
+          let off = withGates [ ("BLADE_PRIVATE_MIRROR", "0") ] typeOfG
+          [ if on <> off then yield $"type differs: `{on}` on, `{off}` off"
+            if on <> "Array<Float64 like I, I>" then yield $"type is `{on}`" ])
+      decisionCase "relative_action_antisymmetric_applied" relativeAntisym "relative-action"
+          (fun d -> applied d && evidenceHas "zero polynomial" d) "applied with the diagonal proof"
+      decisionCase "relative_action_antisymmetric_declines_floats" relativeAntisymFloat "relative-action"
+          (declinedMentioning "not proved EXACT") "declined: a float sum of mirrors" ]
+
 let runOptimizeTests () =
     printHeader "Blade-DSL: Optimization Layer Tests"
     let results =
@@ -14322,6 +14452,7 @@ let runOptimizeTests () =
         @ validatorPins ()
         @ Pm07Decompact.cases ()
         @ Pm07Decompact.sourceCases ()
+        @ privateMirrorCases ()
     let passed = results |> List.filter id |> List.length
     let failed = results.Length - passed
     printFooter "Optimization Layer" [$"{passed} passed"; $"{failed} failed"]

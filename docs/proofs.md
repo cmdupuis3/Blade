@@ -69,7 +69,7 @@ Rules of this document:
 | Nested ranges | BladeNestedBorrow | Private cache elimination under checked entry and back-edge invariants |
 | Wrapping arithmetic | BladeWrapMirror | Sign detector soundness across modular arithmetic operations |
 | Shared transform fold | BladeSharedTransform | Single-pass composition, replay and exact integer sign dispatch |
-| A (implemented) and prospective B | BladeStructuralAB | Canonical substitution and private realization of a fixed dense contract |
+| A and B (both implemented in first versions) | BladeStructuralAB | Canonical substitution and private realization of a fixed dense contract |
 
 Import structure is a DAG rooted at BladeDMWF (BladeCore and BladeLowering are
 self-contained); build order per `_CoqProject`.
@@ -2691,6 +2691,19 @@ views", `TypeCheckSupport.operandIdentity`). It discharges version stability
 with the module's never-written proof or a pure deferred class, so one
 version exists for the whole program, and declines every other root. The
 theorem is about the model. No theorem translates the F# recognizer.
+
+Steps 3 to 5 are implemented in first versions (formalism §8.3 "Relative
+views", "Private mirrors"). An odd integer pair law stores the strict
+triangle when `Deduce.exactDiagonalZero` proves the diagonal the zero
+polynomial; the model is `BladeKernelMirror.detect` answering `StrictUpper`
+and `BladeWrapMirror` for the wrapping arithmetic. The private mirror
+(`OptimizePrivateMirror.selectModule`) realizes B: `b_exact` is the read of
+the reconstructed dense layout, `b_forward` the order of the representatives,
+`b_context` the equality of what a later consumer observes. The compiler's
+side conditions (a computed application, a pure total kernel in the closed
+language, rows in storage order, the measured work threshold) are its own
+judgments; no theorem translates them. The comparison script checks the
+decisions against `detect`.
 
 The first slice of the relative transformation is implemented too
 (formalism §8.3 "Relative views", `TypeCheckInferApply.relativeActionIdentities`):

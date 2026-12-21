@@ -9,8 +9,12 @@ so a neutral chain joins its root's class and equal views share (rule
 `structural-identity v1`, formalism §8.3 "Structural views"). The first
 slice of step 2 is built too: two views that differ by a negation form one
 storage group under a proved kernel law (rule `relative-action v1`,
-formalism §8.3 "Relative views"). The private mirror (option B) is still
-not consumed by any typing or planning path.
+formalism §8.3 "Relative views"). **2026-12-21:** steps 3 to 5 are built in
+their first versions: an odd integer pair law infers `AntisymIdx`, and the
+private mirror (option B) is selected for a computed pair space under a
+declared dense layout, with its traversal judged on its own and every
+observation of the dense elaboration kept (rule `private-mirror v1`,
+formalism §8.3 "Private mirrors"; "Built: steps 3 to 5" below).
 
 [StructuralTransform.fs](../../src/StructuralTransform.fs) now owns the
 uniform transformation algebra. The compiler uses it at these existing
@@ -525,9 +529,9 @@ kernels over `(w, -w)`: wherever the compiler packs, `detect true` is
 
 Open after this slice.
 
-* **Antisymmetric results.** A jointly odd kernel needs the diagonal
-  proved the stored zero and an omitted diagonal evaluation proved unable
-  to fail.
+* **Antisymmetric results.** Built with step 3 for integer kernels of two
+  cells whose diagonal is proved the zero polynomial (below). Floats stay
+  dense: a float sum of sign-odd terms has no exact sign law.
 * **Conjugation.** `c, conj(c)` under a Hermitian law is the next relation
   (the stats module already writes it).
 * **Calls.** `f(Q, -Q)` keeps the generic declaration. A relative instance
@@ -577,6 +581,104 @@ The design notes the slice was built from follow.
 * **Proof side.** No new abstract theorem: compose `relative_sound`,
   `derive_exchange` and `triangle_read` with the wrapping model, and add
   comparison rows for the classifier's decision on extracted kernels.
+
+#### Built: steps 3 to 5 (the antisymmetric result, rule `private-mirror v1`)
+
+The owner asked for them on 2026-12-20 ("Build steps 3-5 ... Have codex
+review after each step"). Codex was asked first where the slicing misread
+the plan; three of its answers shaped the build: keep the dense elaboration
+in the typed tree and select the mirror later, prove stream contiguity
+instead of inferring it from a rank, and prove the antisymmetric diagonal in
+a fragment that is sound in wrapping arithmetic.
+
+**Step 3, a representable layout.**
+
+| Part | Where | Rule |
+|---|---|---|
+| Public type when the whole contract matches | `TypeCheckInferApply.relativePairLaw`, `Deduce.exactDiagonalZero` | A jointly sign-odd, exactly commutative closed-language kernel of two cells over a stable `Int32` / `Int64` array beside its negation, whose diagonal `k(x, -x)` is the zero polynomial (integer literals, variables, `+`, `-`, `*`, unary minus; bigint coefficients), infers `AntisymIdx<2, I>`. The pair is an antisymmetric storage group, and the application's own copy of the kernel is marked anticommutative in the two positions, because the lanes read strictness off the kernel they are handed; the claim check reads the clause as declared. |
+| Private layout | `Types.AIDMirror`, `TypeCheckInferApply.privateMirrorCertificate`, `OptimizePrivateMirror.selectModule` | A computed two-operand application under a declared dense layout whose pair law is proved exact carries a certificate on its second operand's identity. The typed tree keeps the dense application. The selection, the FIRST optimizer pass of Lowering, turns the whole value of a top-level binding into `decompact` of its packed twin. No new public layout: the triangle is a temporary. |
+| Descriptor | `blade plan` | `Result`, `Storage`, `Partner`, `Read`, then `Production`, `Conversion`, `Work`, the form "Legible index types and traversal" above proposes. |
+
+**Step 4, traversal judged on its own** (`TypeCheckInferApply.mirrorTraversal`).
+The kernel returns a scalar and takes one row of each operand; the operands
+are matrices read in storage order (a variable, or a chain with the identity
+coordinate map), so each row is one contiguous run; the kernel reads its
+rows only as whole operands of a `prodsum`; the row length is a compile-time
+constant, the kernel folds its rows at least once, a pair costs at least
+`OptimizePrivateMirror.minPairWork` = 128 cells of arithmetic, and the pair
+space has a pair below its diagonal. The triangle is produced in forward
+streams (`BladeStructuralAB.b_forward`). The dense layout comes from the
+existing compact-to-dense conversion, whose mirrored half is a gather: the
+one stream that is not forward, admitted as the language's own conversion
+and paid for by the threshold. The threshold is measured, default build,
+dense time over mirrored time:
+
+| Rows of | 33 | 65 | 97 | 131 | 257 |
+|---|---:|---:|---:|---:|---:|
+| `(Q, Q)`, n = 601 | 0.94 | 1.39 | 1.77 | 2.16 | 2.67 |
+| `(Q, Q)`, n = 2001 | 0.87 | 1.19 | 1.40 | 2.06 | 2.57 |
+| `(Q, -Q)`, n = 601 | 0.84 | 0.95 | 1.17 | 1.35 | |
+| `(Q, -Q)`, n = 2001 | 0.76 | 0.84 | 1.08 | 1.33 | |
+
+Short rows LOSE: the conversion costs more than the kernel work it saves.
+The algebra alone would have admitted them.
+
+**Step 5, observations preserved.**
+
+* The gate `BLADE_PRIVATE_MIRROR` is an optimizer gate. No type, diagnostic
+  or interpreter result depends on it.
+* The interpreter evaluates every pair: the twin keeps its certificate
+  inside its `AIDRelated`, and `OptimizePrivateMirror.denseForInterpreter`,
+  at the interpreter's entry, turns an intact twin back into the dense
+  application (a twin a later pass rewrote further is left as that pass
+  left it: the same value, without the independent comparison). So `blade
+  test interp` compares every pair against the triangle, and `opt-diff` /
+  `opt-diff-licensed` compare the two compiled forms. These are the first differentials in this work that compare packed
+  against dense.
+* A logical `compute` fixes the version (`structural-identity/047`), an
+  uncomputed dense map still borrows (`049`), a failing kernel keeps its
+  failure (`048`), a strict fold over the result sees the dense logical
+  order (`044`).
+* In the reproducible build the two forms are identical bit for bit. In the
+  default build each cell is a licensed fold in either form and the packed
+  triangle may take the packed tile, so cells can differ in their last bits,
+  as they do between the packed and dense spellings of one pair space.
+
+**What the reviews changed.** Codex reviewed each step. Every finding below
+was reproduced and fixed, and each fix closes a class, not a witness.
+
+| Step | Finding | Now |
+|---|---|---|
+| 3 | With the gate on, a certified application bound inside a function body, or in an `if` arm, no longer emitted (the conversion's inline form is refused there) | Selected only at the whole value of a top-level binding; every other position records a decline (`043`) |
+| 3 | A function whose return was mirrored was also planned, at lowering, to write into its caller's row, and the caller had dropped the copy | The selection moved from the emitters' entry to the first optimizer pass, so every plan sees the form that is emitted (`045`) |
+| 4 | A kernel with no `prodsum` was credited with one fold; a one-row pair space was mirrored | No fabricated fold; a literal outer extent below 2 declines |
+| 5 | (found here, with the sanitizer build) A function-local packed array that is converted and returned is not released at the function's exit: the same two nodes written by hand leak the triangle per call on master | Function returns are not selected. The leak itself predates the rule and is open |
+
+Evidence. Corpus `structural-identity/037`-`049` pass in the default lane,
+the interpreter differential, the LLVM differential and both optimizer
+differentials. The optimizer block pins the decisions and the two forms of
+the lowered program. The comparison script checks the compiler's
+antisymmetric decision against `detect` (`StrictUpper` wherever the strict
+triangle is stored) and has six new rows for the mirror (2,101 in all).
+
+Open after steps 3 to 5.
+
+* **The conversion is slow.** `decompact` emits one `std::sort` of the index
+  pair per cell and reads through a row-pointer table. A two-loop mirror fill
+  (copy the stored half, gather or tile the mirrored half) would lower the
+  break-even from about 64 to 128 cells toward a few cells, and the same
+  emission serves every hand-written `decompact`.
+* **Function returns and block-local bindings.** They need the release of a
+  function-local packed array at the function's exit (the leak above) and
+  the conversion's inline form in both emitters.
+* **The gain between 64 and 128 cells** for one array twice (its triangle
+  takes the packed tile) is left unused by the one threshold.
+* **A row length known only at run time** is declined.
+* **Antisymmetric private mirrors** (a negated reconstruction) and
+  **indexed actions** (the shifted and alternating layouts of "Ask what a
+  consumer preserves") are not started: v1 has uniform actions only.
+* **The triangle outlives its use** at top level, like every top-level
+  array; an early release would cut the peak by a third.
 
 ### P2 results
 
@@ -678,8 +780,8 @@ prove safe pool reuse, release or a forward traversal schedule.
 
 Run [check-structural-borrows.fsx](../../proofs/check-structural-borrows.fsx)
 as described in the [proof README](../../proofs/README.md). The script
-asks Rocq to check **1,849 comparisons** using the Release build.
-Another **246 prototype checks** bring the total to **2,095**. These
+asks Rocq to check **1,855 comparisons** using the Release build.
+Another **246 prototype checks** bring the total to **2,101**. These
 include 16 proposed detector decisions on eight extracted `IRBinOp` trees,
 169 pairs of words through length two over swap, parity sign and index
 offset, 49 pairs without signs checked on every cell of a 3-by-3 packed
@@ -700,7 +802,8 @@ F# evaluation. They do not imply Blade implements those optimizations.
 | 48 | Projected static rank-one IR modules against `judgeBorrowsTables` and `borrowPrintingClasses`. Vary indexing versus compute, alias depth, captured roots, and write order. Check closure, borrower and mention membership, print set and whether any hit occurs. |
 | 24 | `IRForRange` with a new local map, an outer map, an optional later use and a write at different positions. Compare the actual judgment to `decide_range`. |
 | 441 | All pairs of 21 rank-three words of length 0–2 over two adjacent swaps and the two payload actions. Compare the shared `relative` query directly to `relative_test`. |
-| 8 | The compiler's `relative-action` decision on the eight detector kernels over one stable array and its negation: where it infers `SymIdx`, `detect true` is `Upper` (the product and the sum of squares must pack) |
+| 8 | The compiler's `relative-action` decision on the eight detector kernels over one stable array and its negation: where it infers `SymIdx`, `detect true` is `Upper`, and where it infers `AntisymIdx`, `StrictUpper` (the product and the sum of squares must pack; the sum must store the strict triangle) |
+| 6 | The compiler's `private-mirror` selection on three row kernels built from `prodsum`, over one stable integer matrix twice and beside its negation, under a declared dense layout: wherever the lowered program holds the private twin, the detector chooses `Upper` for the kernel's scalar analog (the plain fold must be mirrored in both; the declared type is unchanged) |
 | 20 | Arithmetic routes for the four ordered sign pairs under addition, subtraction, multiplication, division and a non-preserving operator. |
 | 3 | Compare simple-class storage actions, scalar mirrors and strictness with the Rocq signatures. |
 | 2 | Real and complex Gram classes. |

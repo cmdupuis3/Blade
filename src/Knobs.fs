@@ -397,6 +397,9 @@ let privateMemo =
 let oneCellRead =
     gateOn "BLADE_ONE_CELL_READ" []
         "One cell of a total map: a read helper over a plain map that cannot fail evaluates the kernel at the read cell instead of the whole map."
+let privateMirror =
+    gateOn "BLADE_PRIVATE_MIRROR" []
+        "Private mirror: a computed pair space under a declared dense layout, its pair law proved exact, is compiled as its triangle and reconstructed."
 let orbitActions =
     gateOn "BLADE_ORBIT_ACTIONS" [ v "strict" "strict builds only (a licensed build keeps the licensed walk)" ]
         "The rank-2 row orbit action: one pass over the canonical cells feeds every weighted row chain."
@@ -699,7 +702,7 @@ let all : Knob list =
       joinProducer; streamGroupFold; streamMaskReplay; sortTerminal; streamFoldFuse
       keyedProjection; transposeElide; callElide; recompute; recFront; recWindow; groupView
       groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; modeProductDest; haloCache
-      foldState; recReplay; recFold; privateMemo; oneCellRead; syrkTile; antisymTile; simplexTile; tileTune
+      foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; syrkTile; antisymTile; simplexTile; tileTune
       orbitFold; domainDiagonal; foldLanes; foldRowSlots; orbitScatter; orbitPull
       orbitActions; joinThreads; march; fpContract; stdlib; printSelection; printForm; printBits
       tileCache; tileCacheVerbose; runRecord; poolRetain; ownedMove; workspaceCensus

@@ -1,0 +1,19 @@
+// TEST: Relative Action Antisymmetric Declines Stay Dense
+// What does NOT store a strict triangle on a deduced law, each with its
+// reason on `blade plan`:
+//  * floats -- a float sum of sign-odd terms cancels to +0 under either sign,
+//    so neither the odd law nor the mirrored sum is exact (F);
+//  * a diagonal that is not proved the zero polynomial -- `abs` is outside
+//    the wrapping-sound fragment, and oddness alone gives a diagonal that is
+//    its own negation, which the minimum integer is too (N);
+//  * a kernel that is neither even nor odd (M: x + y + x*y, the plan's own
+//    example of a commutative kernel with no sign mirror).
+type I = Idx<3>
+let f: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let v: Array<Int64 like I> = [1, 2, 3]
+let F = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> a + b |> compute
+let N = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a + b) * abs(a * b) |> compute
+let M = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> a + b + a * b |> compute
+// EXPECT: F = [[0.0, -1.0, -2.0], [1.0, 0.0, -1.0], [2.0, 1.0, 0.0]]
+// EXPECT: N = [[0, -2, -6], [2, 0, -6], [6, 6, 0]]
+// EXPECT: M = [[-1, -3, -5], [-1, -4, -7], [-1, -5, -9]]

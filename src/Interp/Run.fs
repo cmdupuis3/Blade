@@ -773,6 +773,10 @@ and runProgramCore (reading: DeferReading) (printDeferred: Set<string> option) (
                    (limits: InterpLimits) (memoIn: SessionMemo) (printOnly: Set<string> option)
                    : InterpResult * SessionMemo * Set<string> =
     Blade.Runtime.runOnLargeStack (fun () ->
+        // The private mirror is a compiled-lane form (rule `private-mirror
+        // v1`): this lane evaluates every pair of a certified pair space, as
+        // the declared dense layout elaborates it.
+        let program = Blade.OptimizePrivateMirror.denseForInterpreter program
         // The program's declaration spans (lowering attached them, gap G76):
         // this flow may not be the one that lowered (the interpreter
         // differential runs it in a Task), and the guard locator reads them.

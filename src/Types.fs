@@ -157,12 +157,26 @@ type ArrayIdentity =
     /// same-array form, a sharing partition, the wreath tie -- still sees two
     /// arrays. Minted by TypeCheckInferApply.relativeActionIdentities alone.
     | AIDRelated of anchor: ArrayIdentity * self: ArrayIdentity
+    /// A MIRROR CERTIFICATE on an operand of a COMPUTED application whose
+    /// declared layout is dense (plan-identity-transpose-compute, "What to
+    /// implement in Blade" steps 3 to 5; formalism 8.3 "Private mirrors"; rule
+    /// `private-mirror v1`): the operand IS `self`, its own array AND its own
+    /// group -- the application is the dense elaboration, every pair
+    /// evaluated, and the interpreter evaluates it so -- and the pair space
+    /// over (`anchor`, `self`) is PROVED exactly symmetric with a kernel that
+    /// cannot fail, so the compiled lanes may compute the inclusive triangle
+    /// and reconstruct the dense layout (OptimizePrivateMirror.selectModule,
+    /// the one reader of the anchor; the twin it makes keeps the certificate
+    /// inside its `AIDRelated`, which is how the interpreter's entry turns it
+    /// back). `sameIdentity` and `groupIdentity` read `self`.
+    /// Minted by TypeCheckInferApply.privateMirrorCertificate alone.
+    | AIDMirror of anchor: ArrayIdentity * self: ArrayIdentity
 
 /// Check if two array identities are the same
 let rec sameIdentity a b =
     match a, b with
-    | AIDRelated (_, s), _ -> sameIdentity s b
-    | _, AIDRelated (_, s) -> sameIdentity a s
+    | AIDRelated (_, s), _ | AIDMirror (_, s), _ -> sameIdentity s b
+    | _, AIDRelated (_, s) | _, AIDMirror (_, s) -> sameIdentity a s
     | AIDAlias (r, _), _ -> sameIdentity r b
     | _, AIDAlias (r, _) -> sameIdentity a r
     | AIDMapped (r1, p1, n1, c1), AIDMapped (r2, p2, n2, c2) ->
@@ -177,6 +191,7 @@ let rec sameIdentity a b =
 let rec groupIdentity (a: ArrayIdentity) : ArrayIdentity =
     match a with
     | AIDRelated (anchor, _) -> groupIdentity anchor
+    | AIDMirror (_, self) -> groupIdentity self
     | _ -> a
 
 /// Do two operands form one storage / iteration group? The same array, or a
@@ -192,7 +207,7 @@ let rec identityText (a: ArrayIdentity) : string =
     match a with
     | AIDVariable n | AIDAlias (_, n) | AIDParameter (n, _) -> n
     | AIDLiteral id -> $"<literal #{id}>"
-    | AIDRelated (_, s) -> identityText s
+    | AIDRelated (_, s) | AIDMirror (_, s) -> identityText s
     | AIDMapped (r, perm, neg, conj) ->
         let axes = perm |> List.map string |> String.concat ", "
         let acts = (if neg then ", negated" else "") + (if conj then ", conjugated" else "")

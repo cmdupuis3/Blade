@@ -1920,6 +1920,15 @@ and inferComputeExpr (env: TypeEnv) (e: Expr) : TypeResult<TypedExpr> =
         match tE.Kind with
         | TExprCompute _ -> Ok tE
         | _ ->
+            // THE PRIVATE MIRROR'S CERTIFICATE (rule `private-mirror v1`): a
+            // pair-space application computed under a declared dense layout,
+            // whose pair law is proved exact, says so on its second operand's
+            // identity. The node stays the dense application.
+            let tE =
+                match tE.Kind with
+                | TExprApply info when env.DenseAscription ->
+                    { tE with Kind = TExprApply (Blade.TypeCheckInferApply.privateMirrorCertificate env info e.Span) }
+                | _ -> tE
             let inner = match tE.Type with IRTComputation t -> t | t -> t
             Ok (mkTyped (TExprCompute tE) inner))
 

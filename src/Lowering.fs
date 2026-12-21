@@ -10478,6 +10478,13 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         // semantic normal form every lane consumes; first among the optimizer
         // passes, so the passes below (C04's private transpose partial folds
         // included) see the base. Gate: BLADE_TRANSPOSE_ELIDE.
+        // The private mirror (Blade.OptimizePrivateMirror.selectModule, rule
+        // `private-mirror v1`): a certified pair space computed under a
+        // declared dense layout becomes its triangle and a reconstruction.
+        // FIRST, ahead of every pass and plan below, so each sees the form
+        // the emitters emit; the interpreter turns it back at its own entry
+        // (denseForInterpreter). Gate: BLADE_PRIVATE_MIRROR.
+        let irModule = Blade.OptimizePrivateMirror.selectModule programFuncs irModule
         let irModule = Optimize.normalizeTransposesModule env.Builder programFuncs foreignRefs (irModules.Length < 2) irModule
         // (a single-module program: compute elision's top-level mode reads the
         // print selection's names, which name the program's own bindings)

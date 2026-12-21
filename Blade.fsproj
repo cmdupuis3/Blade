@@ -314,6 +314,7 @@
          never-written closure; runs once per program at the end of Lowering.lowerTypedProgram; the emitters read its table. -->
     <Compile Include="src/OptimizePrivateMemo.fs" />
     <Compile Include="src/IRPrint.fs" />
+    <Compile Include="src/OptimizePrivateMirror.fs" />
     <Compile Include="src/IRValidate.fs" />
     <!-- Exact ordinary scratch lifetime; consumes final planner ownership and
          emits existing typed pool events before either backend. -->

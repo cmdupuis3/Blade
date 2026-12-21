@@ -628,14 +628,66 @@ let relativeActionChecks (tmp: string) =
                 |> Seq.filter (fun node -> node.GetProperty("name").GetString() = "r")
                 |> Seq.exactlyOne
                 |> fun node -> node.GetProperty("type").GetString()
-            let packed = ty.Contains "SymIdx"
-            if not packed && ty <> "Array<Int64 like I, I>" then failwithf "Unexpected type %s of %s" ty source
-            // The slice is not vacuous: the product and the sum of squares pack.
-            if (source = "a * b" || source = "a * a + b * b") && not packed then
+            // What the compiler infers, as the detector's decision: the packed
+            // inclusive triangle, the strict one (step 3: an odd integer law
+            // with the diagonal proved zero), or the dense result.
+            let inferred =
+                if ty.Contains "AntisymIdx" then "StrictUpper"
+                elif ty.Contains "SymIdx" then "Upper"
+                elif ty = "Array<Int64 like I, I>" then "KeepDense"
+                else failwithf "Unexpected type %s of %s" ty source
+            // The rule is not vacuous: the product and the sum of squares pack,
+            // and the sum stores the strict triangle.
+            if (source = "a * b" || source = "a * a + b * b") && inferred <> "Upper" then
                 failwithf "The relative-action rule did not pack %s" source
-            yield sprintf "match detect true %s with Upper => true | _ => negb %s end" (kernelTree source) (boolean packed),
+            if source = "a + b" && inferred <> "StrictUpper" then
+                failwithf "The relative-action rule did not store the strict triangle of %s" source
+            // Wherever the compiler stores a triangle, the detector over the
+            // negated pair chooses the same one.
+            yield sprintf "match detect true %s with Upper => %s | StrictUpper => %s | KeepDense => %s end"
+                      (kernelTree source) (boolean (inferred <> "StrictUpper")) (boolean (inferred <> "Upper"))
+                      (boolean (inferred = "KeepDense")),
                   "true" ]
     certify "relativeDecisions" rows
+
+// The private mirror (rule `private-mirror v1`, plan steps 3 to 5): row
+// kernels built from `prodsum`, under a declared dense layout, over one stable
+// integer matrix twice and beside its negation. Each has a scalar analog (a
+// row fold `prodsum(u, v)` as the product `u * v`: the same exchange and sign
+// structure), and wherever the compiler lowers the private twin the detector
+// chooses the inclusive triangle for that analog: `detect false` for the
+// array twice, `detect true` for the negated pair. The rule is not vacuous:
+// the plain fold is mirrored in both, and the type is the declared dense
+// type in every case.
+let mirrorChecks () =
+    let cases =
+        [ "prodsum(a, b)", "a * b"
+          "prodsum(a, a) + prodsum(b, b)", "a * a + b * b"
+          "prodsum(a, b) + prodsum(a, b)", "a * b + a * b" ]
+    let prelude =
+        "type I = Idx<3>\ntype J = Idx<128>\n" +
+        "let Q: Array<Int64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Int64(i) + 1 + Int64(j % 2) |> compute\n"
+    let rows =
+        [ for kernel, analog in cases do
+            for second, negated in [ "Q", false; "-Q", true ] do
+                let m =
+                    oneModule (prelude + "let G: Array<Int64 like I, I> = method_for(Q, " + second +
+                               ") <@> lambda(a, b) where comm(a, b) -> " + kernel + " |> compute\n")
+                let g = m.Bindings |> List.find (fun b -> b.Name = "G")
+                if Blade.IRPrint.ppIRType g.Type <> "Array<Int64 like I, I>" then
+                    failwithf "The declared dense type of %s changed: %s" kernel (Blade.IRPrint.ppIRType g.Type)
+                // (the twin may sit under the `let` of a lifted operand)
+                let mirrored =
+                    g.Value |> Blade.IR.existsIRExpr (function
+                        | Blade.OptimizePrivateMirror.PrivateTwin _ -> true
+                        | _ -> false)
+                if kernel = "prodsum(a, b)" && not mirrored then
+                    failwithf "The private mirror was not selected for %s over (Q, %s)" kernel second
+                // The analog's tree, read off a kernel of two cells.
+                yield sprintf "match detect %s %s with Upper => true | _ => negb %s end"
+                          (boolean negated) (kernelTree analog) (boolean mirrored),
+                      "true" ]
+    certify "mirrorDecisions" rows
 
 // Compare the existing sign rules with the two character laws. Keep the
 // result's diagonal convention in the comparison, including class changes.
@@ -711,6 +763,7 @@ let main () =
         sourceChecks tmp.FullName
         kernelChecks ()
         relativeActionChecks tmp.FullName
+        mirrorChecks ()
         characterChecks ()
         actionChecks ()
         let file = Path.Combine(tmp.FullName,"BladeCompilerObservations.v")
