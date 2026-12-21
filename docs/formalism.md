@@ -3336,8 +3336,9 @@ to the dense result everywhere else, with the first failed condition on
   kernel's edges, a product that stands above the kernel's sums can be fused
   into an addition of the consumer, and a product computed outside can reach
   the kernel's sum if a build forwards it through a stored cell. One of the
-  packed and dense forms may then fuse where the other does not: a rounding
-  difference at one contraction site, which arithmetic after it can magnify,
+  packed and dense forms may then fuse where the other does not: rounding
+  differences at one or more contraction sites, which arithmetic after them
+  can magnify,
   exactly as between two builds of the dense program itself (reflection only
   negates a stored value). A sum of products
   stays dense until such a kernel can be evaluated with contraction off. The

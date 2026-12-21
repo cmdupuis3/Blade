@@ -2817,8 +2817,10 @@ stand between the two, each found by review.
    proof that no compiler finds another: a build may differ from the kernel
    as written where an intermediate doubling overflows.
 
-Items 1 and 2 are a rounding difference at ONE contraction site: one form
-rounds a product that the other fuses. That is not a bound on the result.
+Items 1 and 2 are rounding differences at one or more contraction sites: at
+each, one form rounds a product that the other fuses (a cell forwarded as a
+product can enter two sums of one kernel). That is not a bound on the
+result.
 Arithmetic after the site can magnify it: with k(a, b) = (a + b)·2¹⁰⁴ and a
 cell that a build forwards as the unrounded product (1 + u)(1 − u), the
 kernel gives −1 where the rounded cell gives 0. The dense program shows the
