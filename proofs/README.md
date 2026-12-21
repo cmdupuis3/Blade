@@ -51,7 +51,7 @@ computed pins.  `count-theorems.ps1` is the mechanical implementation --
 run it with `-Check` to verify the numbers below and the headline in
 `docs/proofs.md`, which quotes the same total.
 
-## Contents (2412 theorems total)
+## Contents (2425 theorems total)
 
 - BladeCore.v (16): Group Law both halves (diagonal swap sound; per-dim
   product swap refuted), counting lemma (no lossless product layout),
@@ -1081,6 +1081,16 @@ run it with `-Check` to verify the numbers below and the headline in
   under equal oriented keys. B realizes a fixed dense reader through a
   private forward triangle under an exact kernel exchange law. The
   substitution preserves downstream materialization observations.
+- BladeFloatMirror.v (13): A deduced pair law over floats without error
+  analysis. For a kernel of two cells whose tree is its own exchange up to
+  the operand order of + and *, and jointly even or odd, the value a packed
+  pair space stores for (i, j) is, up to the sign of a zero, a LEGAL value
+  of the dense cell (j, i) under the floating-point contract (every sum
+  beside a product evaluated as an addition or as one fused operation, each
+  site on its own): exchange, joint_sign, mirrored_cell, symmetric_cell,
+  antisymmetric_cell; and a legal value of an odd kernel's diagonal is a
+  zero (diagonal). An abstract model: its hypotheses are IEEE 754
+  round-to-nearest facts, assumed, not derived from binary64.
 
 ### Comparing structural calls and borrow transfers with the compiler
 
@@ -1234,6 +1244,10 @@ claim.
 NOT counted above, NOT in `_CoqProject`.  `Print Assumptions` lists the
 primitive float type and operations; nothing else.
 
+- floats/BladeFloatMirrorWitness.v (4): on real binary64, why the float
+  pair law is read off the tree and not proved by algebra: absorption,
+  a real-polynomial law whose diagonal overflows, a divisor that cancels to
+  a constant over the reals and not in floats; and the tree law holding.
 - floats/BladeBinary64Witness.v (10): IEEE binary64 does not preserve the
   reduction, checked by kernel evaluation.  binary64_original_inexact
   (a = b = 1, x = (2^53, -2^53): exact answer 2, original fold 1, reduced

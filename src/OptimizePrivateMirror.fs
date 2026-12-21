@@ -53,18 +53,19 @@ open Blade.OptimizeGates
 // the application, the function (i, j) -> R(i, j), is symmetric bit for bit,
 // and evaluating a cell cannot fail or write. The selection reads the node's
 // shape, straight from lowering, and fails closed:
-//   * WHERE. Only the whole value of a TOP-LEVEL BINDING is selected: there
-//     the binding path materializes the twin and the conversion as it does
-//     for the same two nodes written by hand, and the packed triangle lives
-//     as every top-level array does. A certified application anywhere else
-//     stays dense and says so: a block-local binding, an `if` or `match`
-//     arm, a tuple member, a call argument or a kernel's body (a Codex review
-//     found both emitters refuse the conversion's inline form in the first
-//     two), and a function's whole return -- a function-local packed array
-//     that is converted and returned is not released at the function's exit
-//     (measured with the sanitizer build: the same two nodes written by hand
-//     leak the triangle on every call, on master too), so a mirrored return
-//     would leak per call.
+//   * WHERE. The whole value of a TOP-LEVEL BINDING, or the whole RETURN of
+//     a DECLARED function (a name the program declares, nothing captured):
+//     there the binding path or the statement-shaped return arm materializes
+//     the twin and the conversion as it does for the same two nodes written
+//     by hand. A top-level triangle lives as every top-level array does; a
+//     function's is freed before the return (the returned conversion copies
+//     it into its own pool: CodeGenLoopNest.computeScopeEscapes -- until
+//     2026-12-21 that operand was pinned and leaked per call, measured with
+//     the sanitizer build, which is why returns were first left dense). A
+//     certified application anywhere else stays dense and says so: a
+//     block-local binding, an `if` or `match` arm, a tuple member, a call
+//     argument, a kernel's or a lifted lambda's body (a Codex review found
+//     both emitters refuse the conversion's inline form in the first two).
 //   * WHAT. The identities still name the certified pair (the anchor is the
 //     first operand's identity), the kernel resolves to one callable carrying
 //     the `comm` group, and the node's own loop metadata is what the
@@ -101,13 +102,24 @@ let privateMirrorRule = "private-mirror"
 ///     (Q, -Q)  n =  601   1.03   1.42          0.90          0.83          1.84
 ///     (Q, -Q)  n = 2001   0.62   1.01   0.83   0.77   1.08   1.06   1.16   1.49
 ///
-/// One array twice (its triangle takes the packed tile) now breaks even near
-/// 5 to 9 cells and wins from 9 on every size measured, so its threshold is
-/// 16. An array beside its negation (the general packed nest, and a negated
-/// copy of the operand either way) is within the noise of 1 up to 65 cells
-/// and wins at 131: it keeps 128. Each threshold is where its case was
-/// measured to win, never where the algebra first allows it.
-let minPairWork = 16L
+/// That is the C++ lane. The LLVM lane, the same day (its dense pair nest is
+/// two to three times faster than the C++ lane's at short rows, and its
+/// mirrored form is held at short rows by the packed tile kernel, not by the
+/// conversion -- a mirror fill emitted there changed nothing measurable and
+/// was not kept):
+///
+///     rows of       5      9     17     33    131
+///     (Q, Q)   n =  601   0.56   0.73   1.08   1.90
+///     (Q, Q)   n = 2001   0.32   0.42   0.73   1.38   2.30
+///
+/// One array twice (its triangle takes the packed tile) breaks even near 5
+/// to 9 cells in the C++ lane and near 25 in the LLVM lane; the selection is
+/// made before the lanes split, so its threshold is 32, where both win. An
+/// array beside its negation (the general packed nest, and a negated copy of
+/// the operand either way) is within the noise of 1 up to 65 cells and wins
+/// at 131: it keeps 128. Each threshold is where its case was measured to
+/// win in every lane, never where the algebra first allows it.
+let minPairWork = 32L
 
 /// `minPairWork` for a pair space over an array beside its NEGATION.
 let minRelativePairWork = 128L
@@ -218,8 +230,8 @@ let private descriptor (info: ApplyInfo) : string list =
 
 /// Select the private mirror in one module (the FIRST optimizer pass of
 /// Lowering): a certified computed application that is the whole value of a
-/// top-level binding becomes its twin when BLADE_PRIVATE_MIRROR is on and the
-/// node has the certified shape;
+/// top-level binding, or the whole return of a declared function, becomes its
+/// twin when BLADE_PRIVATE_MIRROR is on and the node has the certified shape;
 /// every application carrying a certificate records what happened to it.
 /// `programFuncs` are the program's callables (the kernel slot names one).
 let selectModule (programFuncs: IRCallable list) (modul: IRModule) : IRModule =
@@ -251,7 +263,7 @@ let selectModule (programFuncs: IRCallable list) (modul: IRModule) : IRModule =
             | IRApplyCombinator info when marked info ->
                 record owner info
                     (Blade.Effects.Declined
-                        (if enabled then "the computed application is not the whole value of a top-level binding: only there is the reconstruction materialized by the binding path and its packed triangle owned like any top-level array (in a function body the triangle is not released at the function's exit)"
+                        (if enabled then "the computed application is not the whole value of a top-level binding or of a declared function's return: only there is the reconstruction materialized (by the binding path, or by the return that copies it out and frees the triangle)"
                          else "disabled by BLADE_PRIVATE_MIRROR"))
                     asDeclared
                 false
@@ -275,10 +287,18 @@ let selectModule (programFuncs: IRCallable list) (modul: IRModule) : IRModule =
         | _ ->
             declineInside owner e
             e
-    // No function body is selected (the header's WHERE): every certified
-    // application inside one keeps the dense form.
-    for f in modul.Functions do declineInside f.SourceName f.Body
-    { modul with Bindings = modul.Bindings |> List.map (fun b -> { b with Value = select b.Name b.Value }) }
+    { modul with
+        Bindings = modul.Bindings |> List.map (fun b -> { b with Value = select b.Name b.Value })
+        Functions =
+            modul.Functions |> List.map (fun f ->
+                // A DECLARED function's whole return (a name the program
+                // declares, nothing captured); a lifted lambda's or a nested
+                // function's body is a kernel or a local.
+                if f.Captures.IsEmpty && (declSpanOf f.SourceName).StartLine > 0 then
+                    { f with Body = select f.SourceName f.Body }
+                else
+                    declineInside f.SourceName f.Body
+                    f) }
 
 /// THE DENSE APPLICATION of a private twin that is still intact: the
 /// application with each operand its own group again (the certificate back

@@ -282,7 +282,7 @@ let private relativePairLaw (env: TypeEnv) (cl: StructuralChain) (cr: Structural
                     "one storage and iteration group (AntisymIdx: a swapped read is negated); the operands stay two arrays, each read by position"
                     stable ])
         | _ -> None
-    let notRealOdd = "it is not a kernel of two float cells whose tree is commutative up to the operand order of `+` and `*`, jointly sign-odd and zero on the diagonal (`+ - *`, unary minus, `abs`, `/` by a non-zero literal: the law an antisymmetric result over floats is stored on)"
+    let notRealOdd = "it is not a kernel of two float cells whose tree is commutative up to the operand order of `+` and `*`, jointly sign-odd and zero on the diagonal (`+ - *`, a single unary minus, `abs`, `/` by a non-zero literal and not as an operand of a sum: the law an antisymmetric result over floats is stored on)"
     if not (Blade.Deduce.exactSwapInvariant env.Shared.Subst.Resolve typeOfVar a.VarId b.VarId body) then
         match realAntisymmetric () with
         | Some law -> Ok law

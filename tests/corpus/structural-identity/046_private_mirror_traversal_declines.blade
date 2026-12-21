@@ -5,7 +5,7 @@
 //  * a kernel of two cells (S) -- a skipped pair saves a contiguous read and
 //    the reconstruction's mirrored read is a gather;
 //  * short rows -- below the measured break-even the reconstruction costs
-//    more than the evaluations it saves: 16 cells of arithmetic per pair for
+//    more than the evaluations it saves: 32 cells of arithmetic per pair for
 //    one array twice (R: rows of 8), 128 for an array beside its negation
 //    (RN: rows of 64, which one array twice would be scheduled at);
 //  * transposed views (V) -- their rows are strided through the root, or

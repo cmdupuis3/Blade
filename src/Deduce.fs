@@ -3588,7 +3588,18 @@ type FloatPairLaw =
 ///     `+`, `-`, `*`, unary minus, `abs`, bindings inlined; `/` only by a
 ///     NON-ZERO LITERAL -- a divisor that reads a parameter turns the sign
 ///     of a zero into the sign of an infinity, and one that is a capture can
-///     be zero. Anything else answers None.
+///     be zero. Anything else answers None. Two spellings are left out
+///     because a compiler simplifies them exactly and THEN contracts, a
+///     fused form the model below does not list (Codex review of the model,
+///     2026-12-21): a negation of a negation (`-(-(a * c)) + ..` is fused as
+///     `a * c + ..`), and a quotient that is an operand of a sum (`x / 2.0 +
+///     c` is `fma(x, 0.5, c)`).
+///   * THE MODEL is proofs/BladeFloatMirror.v: under these three judgments
+///     the value stored for a cell is, up to the sign of a zero, a LEGAL
+///     value of the mirrored dense cell -- one the contraction rule of
+///     formalism 2.4 allows there -- at every input; and the diagonal's
+///     legal value is a zero unless an intermediate overflowed, when it is
+///     not a number (which is no Blade value). No error bound is assumed.
 ///   * COMMUTES: node for node, the exchanged tree is the tree with the two
 ///     operands of some `+` and `*` in the other order -- each such node
 ///     computes the same two values, so without contraction the two orders
@@ -3617,14 +3628,21 @@ let floatPairLaw (resolve: IRType -> IRType) (typeOfVar: IRId -> IRType option)
         | TExprLit (LitFloat c) -> litAtWidth (resolve e.Type) c <> 0.0 && float (float32 c) <> 0.0
         | TExprUnaryOp (OpNeg, x) -> nonZeroLiteral x
         | _ -> false
+    let isNeg (e: TypedExpr) = match (strip e).Kind with TExprUnaryOp (OpNeg, _) -> true | _ -> false
+    // An operand of a sum, its (single) negation removed.
+    let unsigned (e: TypedExpr) = match (strip e).Kind with TExprUnaryOp (OpNeg, x) -> strip x | _ -> strip e
+    let isQuotient (e: TypedExpr) = match e.Kind with TExprBinOp (_, OpDiv, _, _) -> true | _ -> false
     let rec inFragment (e: TypedExpr) : bool =
         StackGuard.check "type checking" e.Span
         numOf e = XFloat
         && (match (strip e).Kind with
             | TExprLit (LitFloat _) | TExprVar _ -> true
-            | TExprBinOp (BinOpMode.Elementwise, (OpAdd | OpSub | OpMul), l, r) -> inFragment l && inFragment r
+            | TExprBinOp (BinOpMode.Elementwise, (OpAdd | OpSub), l, r) ->
+                inFragment l && inFragment r && not (isQuotient (unsigned l)) && not (isQuotient (unsigned r))
+            | TExprBinOp (BinOpMode.Elementwise, OpMul, l, r) -> inFragment l && inFragment r
             | TExprBinOp (BinOpMode.Elementwise, OpDiv, l, r) -> inFragment l && nonZeroLiteral r
-            | TExprUnaryOp ((OpNeg | OpMath "abs"), x) -> inFragment x
+            | TExprUnaryOp (OpNeg, x) -> not (isNeg x) && inFragment x
+            | TExprUnaryOp (OpMath "abs", x) -> inFragment x
             | _ -> false)
     // `r` is `l` with the two parameters exchanged, up to the operand order
     // of `+` and `*`.

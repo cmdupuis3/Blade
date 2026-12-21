@@ -3319,8 +3319,21 @@ to the dense result everywhere else, with the first failed condition on
   intermediate that overflows or absorbs in one order does in the other
   (`((a + 1e308) + b) - 1e308` is x + y over the reals and overflows on the
   diagonal), and no divisor reads a parameter or can be zero, where the sign
-  of a zero would become the sign of an infinity. The symmetric (even) law
-  above keeps its exact judgment. Otherwise the result is dense;
+  of a zero would become the sign of an infinity.   The guarantee is not a
+  bound on a rounding error, which would mean nothing where the kernel
+  cancels (next to the diagonal the two orders can differ by more than
+  either value): every off-diagonal cell of the strict triangle's logical
+  array is, up to the sign of a zero, a value the dense elaboration is
+  ALLOWED to compute there under the contraction rule of §2.4, at every
+  input; and on the diagonal the dense elaboration's allowed value is a
+  zero, except where an intermediate overflows -- there it is not a number
+  (`0 * inf`, `inf - inf`), which is no Blade value, and the triangle reads
+  0 (`proofs/BladeFloatMirror.v`: `antisymmetric_cell`, `diagonal`; an
+  abstract model whose IEEE hypotheses are assumed, and which lists the
+  contractions a compiler performs on this fragment -- so the fragment
+  leaves out a negated negation and a quotient as an operand of a sum,
+  which compilers simplify and then fuse). The symmetric (even) law above
+  keeps its exact judgment. Otherwise the result is dense;
 - a kernel in the closed language that the effect summary also finds unable
   to fail, with no `cuda` or `mpi` strategy;
 - no dense ascription at the boundary (which keeps the generic elaboration).
@@ -3371,7 +3384,7 @@ own:
   of each operand; the operands are matrices read in storage order (a
   transposed view declines), so each row is one contiguous run; the kernel
   reads its rows only as whole operands of a `prodsum`; and the row length is
-  a compile-time constant with enough kernel arithmetic per pair: 16 cells
+  a compile-time constant with enough kernel arithmetic per pair: 32 cells
   for one array twice, 128 for an array beside its negation. The triangle is
   produced in forward streams. The dense layout comes from the existing
   compact-to-dense conversion (`decompact`), a mirror fill: the stored half
@@ -3379,11 +3392,12 @@ own:
   half is copied out of the dense upper triangle in tiles -- the one stream
   that is not forward, admitted as the language's own conversion and paid for
   by the work threshold. Each threshold is where its case was measured to
-  win, never where the algebra first allows it (`knob-notes.md` has the
-  tables).
+  win in both compiled lanes, never where the algebra first allows it
+  (`knob-notes.md` has the tables).
 - THE OBSERVATIONS. The application is COMPUTED (an uncomputed dense map has
   no storage and borrows its operands; a triangle would be a snapshot) and is
-  the whole value of a top-level binding. The typed tree keeps the dense
+  the whole value of a top-level binding or the whole return of a declared
+  function (its triangle is freed before the return). The typed tree keeps the dense
   application, and the interpreter evaluates every pair wherever the
   mirrored node is still the one the selection made (a later pass that
   rewrites it further hands the interpreter that pass's form: the same

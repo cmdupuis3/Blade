@@ -670,7 +670,9 @@ triangle is stored) and has six new rows for the mirror (2,101 in all).
 |---|---|---|
 | Floats in the antisymmetric deduction (owner ruling: a deduced antisymmetric result over floats need not reproduce the dense form at the ulp level) | Over `Float32` / `Float64` cells `method_for(f, -f) <@> k` stores the strict triangle when the law can be read off the tree of `k`: its two orders differ only in the operand order of `+` and `*`, it is jointly sign-odd, and its diagonal is an odd term plus its exchange (`+`, `-`, `*`, unary minus, `abs`, `/` by a non-zero literal). `a + b` is the pairwise difference. The packed and dense forms differ in contraction rounding and the sign of a zero only. The even (symmetric) law keeps its exact judgment | `Deduce.floatPairLaw`, `TypeCheckInferApply.relativePairLaw`; corpus `024`, `050`, `039` |
 | Mirror fill | `decompact` of a symmetric pair group copies the stored half of each dense row forward and the mirrored half out of the dense upper triangle in tiles of 32 rows. It replaces one sorted pair and two subscripted reads per cell, for every hand-written `decompact` of a pair group too | `CodeGenExpr.materializeDecompactForm`; corpus `054` |
-| Thresholds from the new measurements | One array twice is scheduled from 16 cells of arithmetic per pair; an array beside its negation keeps 128 | `OptimizePrivateMirror.minPairWork`, `minRelativePairWork`; corpus `046`, `053` |
+| Thresholds from the new measurements | One array twice is scheduled from 32 cells of arithmetic per pair, where both compiled lanes win (the C++ lane alone breaks even between 5 and 9, the LLVM lane near 25); an array beside its negation keeps 128 | `OptimizePrivateMirror.minPairWork`, `minRelativePairWork`; corpus `046`, `053` |
+| Mirrored function returns | The whole return of a declared function with a declared dense return type is selected again; its triangle is a local, freed before the return | `OptimizePrivateMirror.selectModule`; corpus `042`, `045` |
+| A proof standard for float laws | `proofs/BladeFloatMirror.v` (13 results, an abstract IEEE model): for a kernel whose tree is its own exchange and has a joint parity, the stored cell is, up to the sign of a zero, a LEGAL value of the mirrored dense cell under any contraction, and a legal value of an odd kernel's diagonal is a zero. No error analysis and no dynamic range: the fragment moves no association and cancels nothing. `proofs/floats/BladeFloatMirrorWitness.v` shows on binary64 what the excluded moves cost | `docs/proofs.md` |
 | The leak | A returned statement-shaped fresh form (`decompact`, `transpose`, ...) no longer pins its function-local operand: the packed triangle is freed before the return (it leaked 66 KB a call at 128 x 128). Fixed by an Opus agent, checked with the sanitizer build | `CodeGenLoopNest.computeScopeEscapes`; corpus `memfree/135` |
 
 Dense time over mirrored time with the mirror fill (medians of interleaved
@@ -687,6 +689,13 @@ runs, default build, this host):
 One array twice now breaks even between 5 and 9 cells (it was about 45); the
 negated pair is within the noise of 1 up to 65 cells and wins at 131, so its
 threshold did not move.
+
+That table is the C++ lane. In the LLVM lane one array twice gives 0.32,
+0.42, 0.73, 1.38, 2.30 at n = 2001 for rows of 5, 9, 17, 33, 131 (0.56,
+0.73, 1.08, 1.90 at n = 601 for rows of 5, 9, 17, 33): it breaks even near
+25 cells, because its dense pair nest is two to three times faster than the
+C++ lane's at short rows. The selection is made before the lanes split, so
+the threshold is 32.
 
 An outside review of master `7c232bd6` (ChatGPT) reported three defects, all
 reproduced and fixed here:
@@ -708,17 +717,28 @@ Codex reviewed the follow-ups (verdict BLOCK on the first two passes):
 
 Open after steps 3 to 5 and the follow-ups.
 
-* **Function returns and block-local bindings** are still not mirrored. The
-  leak that kept returns out is fixed; what remains is the selection itself
-  (the row-destination interplay of a mirrored return, corpus `045`) and the
-  conversion's inline form in both emitters.
-* **The negated pair's threshold** (128) is far above one array's (16): its
+* **Block-local bindings** are still not mirrored (the conversion's inline
+  form in both emitters). A declared function's whole return is, since the
+  leak that kept returns out was fixed (corpus `042`, `045`; the triangle is
+  freed before the return).
+* **The C++ lane's dense pair nest is slow at short rows**: at n = 2001 and
+  rows of 5 to 17 cells it takes 22 to 25 ms where the LLVM lane's takes 7 to
+  17. That, not the mirror, is why the C++ lane alone breaks even so early.
+* **The negated pair's threshold** (128) is far above one array's (32): its
   triangle takes the general packed nest, not the packed tile, and both forms
   pay for a negated copy of the operand.
 * **The even law over floats** keeps its exact judgment: `a * a + b * b`
   beside a negation stays dense. The ruling that admitted floats was given
-  for the antisymmetric result; whether it extends is the owner's call.
-* **The LLVM lane's `decompact`** is still the per-cell canonical read.
+  for the antisymmetric result. The proof standard the owner asked for now
+  exists and covers the even law too (`proofs/BladeFloatMirror.v`,
+  `symmetric_cell`: a packed cell is a legal value of the dense cell under
+  any contraction, up to the sign of a zero, with no error bound assumed);
+  switching the even law to the tree judgment is one arm of
+  `relativePairLaw` and is the owner's call.
+* **The LLVM lane's `decompact`** keeps its per-cell canonical read: a
+  mirror fill emitted there was correct and changed nothing measurable
+  (clang compiles the read branch-free; that lane's mirrored form is held at
+  short rows by the packed tile kernel), so it was not kept.
 * **A row length known only at run time** is declined.
 * **Antisymmetric private mirrors** (a negated reconstruction) and
   **indexed actions** (the shifted and alternating layouts of "Ask what a

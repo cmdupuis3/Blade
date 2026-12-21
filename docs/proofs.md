@@ -1,7 +1,7 @@
 # Blade Proofs
 
 Prose mirror of the machine-checked proof tower in `/proofs/`:
-**2412 theorems**, Rocq 9.0, stdlib only, verified by both `coqc`
+**2425 theorems**, Rocq 9.0, stdlib only, verified by both `coqc`
 and `coqchk`.
 
 Build: `coq_makefile -f _CoqProject -o Makefile && make`.
@@ -10,15 +10,16 @@ Rules of this document:
 
 - The `.v` files are canonical; this document is the map. Every claim here
   names its Coq artifact. Nothing is `Admitted`; there are no axioms.
-- **Nine files sit outside the tower.** Eight in `proofs/reals/` use Coq's
+- **Ten files sit outside the tower.** Eight in `proofs/reals/` use Coq's
   axiomatic real numbers: `BladeSmoothRank.v` (24 theorems),
   `BladeRealCollision.v` (30), `BladeRealDensity.v` (32),
   `BladeRoundingBound.v` (20), `BladeReduceClassification.v` (6),
   `BladeShiftedRounding.v` (16), `BladeShiftedFeedback.v` (68) and
-  `BladeShiftedVariance.v` (39). One in
-  `proofs/floats/`, `BladeBinary64Witness.v` (10), trusts the kernel's
+  `BladeShiftedVariance.v` (39). Two in
+  `proofs/floats/`, `BladeBinary64Witness.v` (10) and
+  `BladeFloatMirrorWitness.v` (4), trust the kernel's
   primitive binary64 evaluation. Each directory has its own `_CoqProject`;
-  all nine are
+  all ten are
   excluded from the count above and from the "no axioms" claim, and are
   described under their own headings near the end, with the axioms named.
 - Scope caveats are stated where the files state them (rank-2 only,
@@ -70,6 +71,7 @@ Rules of this document:
 | Wrapping arithmetic | BladeWrapMirror | Sign detector soundness across modular arithmetic operations |
 | Shared transform fold | BladeSharedTransform | Single-pass composition, replay and exact integer sign dispatch |
 | A and B (both implemented in first versions) | BladeStructuralAB | Canonical substitution and private realization of a fixed dense contract |
+| Float pair laws | BladeFloatMirror | A packed cell is a legal value of the dense cell under contraction, up to the sign of a zero; no error analysis |
 
 Import structure is a DAG rooted at BladeDMWF (BladeCore and BladeLowering are
 self-contained); build order per `_CoqProject`.
@@ -2698,10 +2700,9 @@ triangle when `Deduce.exactDiagonalZero` proves the diagonal the zero
 polynomial; the model is `BladeKernelMirror.detect` answering `StrictUpper`
 and `BladeWrapMirror` for the wrapping arithmetic. Over float cells the same
 type is stored on a law read off the kernel's tree (`Deduce.floatPairLaw`;
-owner ruling 2026-12-21): no theorem covers it, and the model's exact
-statements are about the integer case -- the float result agrees with the
-dense form up to contraction rounding and the sign of a zero, by the
-argument in formalism §8.3, not by a proof here. The private mirror
+owner ruling 2026-12-21). Its model is `BladeFloatMirror` (next section):
+the packed cell is a legal value of the dense cell. No theorem translates
+the F# judgment. The private mirror
 (`OptimizePrivateMirror.selectModule`) realizes B: `b_exact` is the read of
 the reconstructed dense layout, `b_forward` the order of the representatives,
 `b_context` the equality of what a later consumer observes. The compiler's
@@ -2733,6 +2734,66 @@ through any continuation in BladeMaterialization, including changes of
 retention policy, ordered events, snapshots and checks. The producer
 itself is pure and total. Source traversal, bounded target addresses,
 physical lifetimes and cost remain separate obligations.
+
+## BladeFloatMirror.v (13 theorems) — a float pair law without error analysis
+
+A packed pair space evaluates one cell of each mirrored pair and reads the
+other from it. Over floats the two cells are not one value: a compiled build
+may contract a product and a sum to one fused multiply-add, and the product
+it rounds differs between the two orders. A bound on that difference is no
+guarantee where the kernel cancels: next to the diagonal of an antisymmetric
+pair space the two evaluations can differ by more than either. So the file
+bounds nothing. It states which values are LEGAL.
+
+- `ev x y e v` — v is a value the floating-point contract allows the kernel
+  `e` at (x, y): every sum with a product (or a negated product) for an
+  operand is an addition or one fused operation, each site on its own.
+- `exchange` — if `r` is `l` with the parameters exchanged, up to the order
+  of the two operands of a `+` or a `*`, every legal value of `l` at (x, y)
+  is a legal value of `r` at (y, x): the same bits, under the mirrored
+  contraction.
+- `joint_sign` — negating both parameters keeps an even kernel's legal
+  values and negates an odd kernel's, up to the sign of a zero.
+- `mirrored_cell`, `symmetric_cell`, `antisymmetric_cell` — for a kernel
+  that is its own exchange and has a joint parity, the value stored for
+  (i, j), negated when the kernel is odd, is the same number as a legal value
+  of the dense cell (j, i). The packed array is one of the arrays the dense
+  program may compute, cell for cell, up to the sign of a zero.
+- `diagonal` — a legal value of an odd kernel's diagonal is a zero, OR NOT A
+  NUMBER, when the kernel is an odd term plus its exchange (or has such a
+  factor). A strict triangle reads 0 there. The theorem does not say 0 is
+  legal where the dense value is not a number: at a = 10³⁰⁸ the kernel
+  (a + b)·(a·a + b·b) has the diagonal 0·∞, and the triangle reads 0. A
+  not-a-number is not a Blade value (owner rule), so this is the stated
+  limit of the claim, not a defect of the packing.
+
+The off-diagonal statement holds at every input. It needs no magnitude, no
+dynamic range and no assumption that rounding errors are small or cancel,
+because the fragment moves no association and cancels nothing, and a divisor
+is a literal. `floats/BladeFloatMirrorWitness.v` shows on binary64 what the
+excluded moves cost.
+
+**What is trusted.** (1) The section's hypotheses. (2) That `ev` lists every
+contraction a compiler performs on a kernel of the fragment: a product, or a
+product under ONE negation, fused into the sum it feeds. A Codex review found
+two spellings where compilers simplify first and then fuse a form `ev` lacks:
+a negation of a negation, and a quotient by a power of two feeding a sum
+(`x / 2.0 + c` as `fma(x, 0.5, c)`). `Deduce.floatPairLaw` declines both.
+The list is argued and was checked against gcc and clang on the forms the
+fragment admits; it is not derived from a model of either compiler.
+Evaluating such kernels with contraction off would remove this item; the
+existing switch for that (`where repro`) emits a call per cell and is too
+slow to use here. (3) The F# judgment, which no theorem translates.
+
+**Scope.** An abstract model: `F` is the float values with every not-a-number
+identified, and the section's hypotheses (commutativity of one operation,
+rounding symmetric under negation, the fused operation rounding a·b + c
+once, no operation telling two zeros apart except in a zero's sign) are IEEE
+754 round-to-nearest facts that are assumed, not derived from a
+formalization of binary64. The results are closed under the global context
+because the hypotheses are premises. The compiler's judgment is
+`Deduce.floatPairLaw` (`exchanged`, `parity`, `zeroOnDiagonal`); it is used
+for the antisymmetric result only, and no theorem translates the F#.
 
 ## Outside the tower: `proofs/reals/BladeSmoothRank.v` (24 theorems, conditional)
 
@@ -2984,6 +3045,20 @@ The radius is iterated, not closed-form, and depends on ρ, a property of the
 data. ρ must be CERTIFIED (above): the raw two-pass estimate is not a theorem.
 The mixed admission theorem takes the bound D on M̂₁'s absolute error as an
 input; nothing yet derives D from a seed computation.
+
+## Outside the tower: `proofs/floats/BladeFloatMirrorWitness.v` (4 theorems, primitive floats)
+
+**Not counted above.** On real binary64, why `BladeFloatMirror` reads a law
+off the kernel's tree instead of proving it by algebra.
+
+- `binary64_absorption` — (1 + 10¹⁶) − 10¹⁶ is 0 and 1 + (10¹⁶ − 10¹⁶) is 1.
+- `binary64_diagonal_overflows` — ((a + 10³⁰⁸) + b) − 10³⁰⁸ is a + b over
+  the reals (commutative, odd, zero at b = −a); its diagonal at a = 10³⁰⁸ is
+  ∞ in binary64.
+- `binary64_divisor_cancels` — the divisor ((a + 1) − a) + 1 is 2 over the
+  reals, 1 at a = 10¹⁶ and 2 at a = −2 in binary64.
+- `binary64_tree_law_holds` — a + b on the same pair: the mirrored cell is
+  the exact negation and the diagonal is 0.
 
 ## Outside the tower: `proofs/floats/BladeBinary64Witness.v` (10 theorems, primitive floats)
 

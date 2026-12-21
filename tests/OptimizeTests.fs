@@ -13922,7 +13922,7 @@ let z: Array<Int64 like I> = [1, 2, 3]
 """
 let private mirrorShortRows = mirrorPrelude + """let R: Array<Float64 like I, I> = method_for(P, P) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
 """
-// Rows of 64: above the threshold for one array twice (16), below the one
+// Rows of 64: above the threshold for one array twice (32), below the one
 // for an array beside its negation (128) -- each case is scheduled where it
 // was measured to win.
 let private mirrorMidRows = mirrorPrelude + """let R: Array<Float64 like I, I> = method_for(W, W) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
@@ -13953,6 +13953,10 @@ let private mirrorLocal = mirrorPrelude + """function f(X: Array<Float64 like I,
 }
 let F = f(Q)
 """
+let private mirrorReturn = mirrorPrelude + """function gramd(X: Array<Float64 like I, J>) -> Array<Float64 like I, I> =
+    method_for(X, X) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let F = gramd(Q)
+"""
 let private relativeAntisym = mirrorPrelude + """let A = method_for(z, -z) <@> lambda(a, b) where comm(a, b) -> a + b |> compute
 """
 let private relativeAntisymFloat = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> a + b |> compute
@@ -13972,6 +13976,13 @@ let private relativeAntisymFloatAbs = mirrorPrelude + """let A = method_for(v, -
 // diagonal; the first overflows on it, and the second's divisor is the real
 // constant 2 and the float 1 at a large `a`.
 let private relativeAntisymFloatReassociated = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> ((a + 1e308) + b) - 1e308 |> compute
+"""
+// Two spellings a compiler simplifies exactly and then contracts, a fused
+// form proofs/BladeFloatMirror.v does not list (Codex review of the model).
+let private relativeAntisymFloatDoubleNegation = mirrorPrelude + """let c: Float64 = 2.0
+let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> -(-(a * c)) + -(-(b * c)) |> compute
+"""
+let private relativeAntisymFloatQuotientInSum = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> a * a * a / 2.0 + b * b * b / 2.0 |> compute
 """
 let private relativeAntisymFloatCancellingDivisor = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a + b) / (((a + 1.0) - a) + 1.0) |> compute
 """
@@ -14014,7 +14025,7 @@ let private privateMirrorCases () : bool list =
       decisionCase "private_mirror_declines_short_rows" mirrorShortRows rule
           (declinedMentioning "8 cells of arithmetic") "declined: a pair costs too little"
       decisionCase "private_mirror_applies_to_one_array_at_64_cells" mirrorMidRows rule
-          (fun d -> applied d && evidenceHas "16 cells of arithmetic for one array twice" d) "applied: one array twice above its threshold"
+          (fun d -> applied d && evidenceHas "32 cells of arithmetic for one array twice" d) "applied: one array twice above its threshold"
       decisionCase "private_mirror_declines_a_negated_pair_at_64_cells" mirrorMidRowsNegated rule
           (declinedMentioning "below 128") "declined: beside a negation the threshold is 128"
       decisionCase "private_mirror_reads_two_names_structurally" mirrorNamedNegation rule
@@ -14034,6 +14045,8 @@ let private privateMirrorCases () : bool list =
           "applied with production, conversion and work recorded separately"
       decisionCase "private_mirror_declines_a_local_binding" mirrorLocal rule
           (declinedMentioning "whole value of a top-level binding") "declined: not a top-level binding's value"
+      decisionCase "private_mirror_applies_to_a_declared_function_return" mirrorReturn rule
+          applied "applied: the whole return of a declared function"
       // The lowered program holds the twin, and the interpreter's entry turns
       // it back into the dense application, every operand its own group.
       check "private_mirror_twin_in_the_lowered_program" (fun () ->
@@ -14093,6 +14106,10 @@ let private privateMirrorCases () : bool list =
           (declinedMentioning "not a kernel of two float cells") "declined: a divisor that can be zero"
       decisionCase "relative_action_antisymmetric_declines_a_moved_association" relativeAntisymFloatReassociated "relative-action"
           (declinedMentioning "not a kernel of two float cells") "declined: commutative only by reassociation"
+      decisionCase "relative_action_antisymmetric_declines_a_double_negation" relativeAntisymFloatDoubleNegation "relative-action"
+          (declinedMentioning "not a kernel of two float cells") "declined: a negated negation is fused as its product"
+      decisionCase "relative_action_antisymmetric_declines_a_quotient_in_a_sum" relativeAntisymFloatQuotientInSum "relative-action"
+          (declinedMentioning "not a kernel of two float cells") "declined: a quotient by a power of two is fused as a product"
       decisionCase "relative_action_antisymmetric_declines_a_cancelling_divisor" relativeAntisymFloatCancellingDivisor "relative-action"
           (fun d -> not (applied d)) "declined: a divisor that reads a parameter" ]
 
