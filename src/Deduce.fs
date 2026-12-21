@@ -3575,9 +3575,9 @@ type FloatPairLaw =
 /// reproduce the dense form at the ulp level). The exact judgments above
 /// answer "one machine computation, bit for bit, whatever a compiler
 /// contracts", which no float sum of two mirror terms is. This one allows the
-/// two differences the ruling allows and no other: CONTRACTION ROUNDING (a
-/// sum beside a product may round a different product in each order) and
-/// THE SIGN OF A ZERO (a cancelled sum is +0 under either sign). It proves
+/// one difference of the two the ruling allows: THE SIGN OF A ZERO (a
+/// cancelled sum is +0 under either sign). The other, contraction rounding,
+/// it leaves no room for (NOTHING TO CONTRACT below). It proves
 /// nothing by algebra: no association is moved and nothing is cancelled, so
 /// an intermediate that overflows or absorbs in one order does in the other
 /// (a Codex review of a first version, which compared polynomials over the
@@ -3588,18 +3588,24 @@ type FloatPairLaw =
 ///     `+`, `-`, `*`, unary minus, `abs`, bindings inlined; `/` only by a
 ///     NON-ZERO LITERAL -- a divisor that reads a parameter turns the sign
 ///     of a zero into the sign of an infinity, and one that is a capture can
-///     be zero. Anything else answers None. Two spellings are left out
-///     because a compiler simplifies them exactly and THEN contracts, a
-///     fused form the model below does not list (Codex review of the model,
-///     2026-12-21): a negation of a negation (`-(-(a * c)) + ..` is fused as
-///     `a * c + ..`), and a quotient that is an operand of a sum (`x / 2.0 +
-///     c` is `fma(x, 0.5, c)`).
-///   * THE MODEL is proofs/BladeFloatMirror.v: under these three judgments
-///     the value stored for a cell is, up to the sign of a zero, a LEGAL
-///     value of the mirrored dense cell -- one the contraction rule of
-///     formalism 2.4 allows there -- at every input; and the diagonal's
-///     legal value is a zero unless an intermediate overflowed, when it is
-///     not a number (which is no Blade value). No error bound is assumed.
+///     be zero. Anything else answers None.
+///   * NOTHING TO CONTRACT: no `*` or `/` anywhere BELOW a `+` or `-` (a
+///     product may stand above a sum: `c * (a + b)`, `(a + b) * abs(a *
+///     b)`). A fused multiply-add needs a product feeding a sum, so such a
+///     kernel has ONE value in every build, and no model of what a compiler
+///     contracts is needed. A first cut admitted sums of products and
+///     listed the contractions (a product, or a negated one, fused into its
+///     sum); three Codex passes kept finding spellings a compiler
+///     simplifies exactly and then fuses outside the list (`-(-(a * c)) +
+///     ..`, `x / 2.0 + c`, `(a * c) * 1.0 + ..`, `l - (-(a * c))`, `abs(a *
+///     a) + ..`). `a * a * a + b * b * b` therefore stays dense until such
+///     a kernel can be evaluated with contraction off.
+///   * THE MODEL is proofs/BladeFloatMirror.v (`plain_antisymmetric_cell`,
+///     `plain_diagonal`): under these judgments the value stored for a cell
+///     is, up to the sign of a zero, THE value of the mirrored dense cell,
+///     at every input; and the diagonal is a zero unless an intermediate
+///     overflowed, when it is not a number (which is no Blade value). No
+///     error bound is assumed.
 ///   * COMMUTES: node for node, the exchanged tree is the tree with the two
 ///     operands of some `+` and `*` in the other order -- each such node
 ///     computes the same two values, so without contraction the two orders
@@ -3628,21 +3634,25 @@ let floatPairLaw (resolve: IRType -> IRType) (typeOfVar: IRId -> IRType option)
         | TExprLit (LitFloat c) -> litAtWidth (resolve e.Type) c <> 0.0 && float (float32 c) <> 0.0
         | TExprUnaryOp (OpNeg, x) -> nonZeroLiteral x
         | _ -> false
-    let isNeg (e: TypedExpr) = match (strip e).Kind with TExprUnaryOp (OpNeg, _) -> true | _ -> false
-    // An operand of a sum, its (single) negation removed.
-    let unsigned (e: TypedExpr) = match (strip e).Kind with TExprUnaryOp (OpNeg, x) -> strip x | _ -> strip e
-    let isQuotient (e: TypedExpr) = match e.Kind with TExprBinOp (_, OpDiv, _, _) -> true | _ -> false
+    // No `*` or `/` anywhere in an operand of a sum: nothing to contract.
+    // (The fragment's node kinds are listed; any other node answers false,
+    // and inFragment refuses it as well.)
+    let rec productFree (e: TypedExpr) : bool =
+        match (strip e).Kind with
+        | TExprLit _ | TExprVar _ -> true
+        | TExprBinOp (BinOpMode.Elementwise, (OpAdd | OpSub), l, r) -> productFree l && productFree r
+        | TExprUnaryOp ((OpNeg | OpMath "abs"), x) -> productFree x
+        | _ -> false
     let rec inFragment (e: TypedExpr) : bool =
         StackGuard.check "type checking" e.Span
         numOf e = XFloat
         && (match (strip e).Kind with
             | TExprLit (LitFloat _) | TExprVar _ -> true
             | TExprBinOp (BinOpMode.Elementwise, (OpAdd | OpSub), l, r) ->
-                inFragment l && inFragment r && not (isQuotient (unsigned l)) && not (isQuotient (unsigned r))
+                inFragment l && inFragment r && productFree l && productFree r
             | TExprBinOp (BinOpMode.Elementwise, OpMul, l, r) -> inFragment l && inFragment r
             | TExprBinOp (BinOpMode.Elementwise, OpDiv, l, r) -> inFragment l && nonZeroLiteral r
-            | TExprUnaryOp (OpNeg, x) -> not (isNeg x) && inFragment x
-            | TExprUnaryOp (OpMath "abs", x) -> inFragment x
+            | TExprUnaryOp ((OpNeg | OpMath "abs"), x) -> inFragment x
             | _ -> false)
     // `r` is `l` with the two parameters exchanged, up to the operand order
     // of `+` and `*`.

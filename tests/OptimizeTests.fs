@@ -13977,8 +13977,19 @@ let private relativeAntisymFloatAbs = mirrorPrelude + """let A = method_for(v, -
 // constant 2 and the float 1 at a large `a`.
 let private relativeAntisymFloatReassociated = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> ((a + 1e308) + b) - 1e308 |> compute
 """
-// Two spellings a compiler simplifies exactly and then contracts, a fused
-// form proofs/BladeFloatMirror.v does not list (Codex review of the model).
+// A product or quotient BELOW a sum: a build may fuse it into the sum, also
+// after simplifying the spelling exactly (three Codex passes found a negated
+// negation, a quotient by 2.0, a multiplication by 1.0, a subtracted negated
+// product and `abs` of a square). The float law admits none: a plain kernel
+// has one value in every build (proofs/BladeFloatMirror.v, plain_single).
+let private relativeAntisymFloatTimesOne = mirrorPrelude + """let c: Float64 = 2.0
+let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a * c) * 1.0 + (b * c) * 1.0 |> compute
+"""
+let private relativeAntisymFloatSubtractedNegation = mirrorPrelude + """let c: Float64 = 2.0
+let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a - (-(a * c))) + (b - (-(b * c))) |> compute
+"""
+let private relativeAntisymFloatAbsOfSquare = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (abs(a * a) + abs(b * b)) * (a + b) |> compute
+"""
 let private relativeAntisymFloatDoubleNegation = mirrorPrelude + """let c: Float64 = 2.0
 let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> -(-(a * c)) + -(-(b * c)) |> compute
 """
@@ -14098,8 +14109,14 @@ let private privateMirrorCases () : bool list =
                   |> List.tryPick (fun m -> m.Bindings |> List.tryFind (fun b -> b.Name = "A") |> Option.map (fun b -> Blade.IRPrint.ppIRType b.Type))
                   |> Option.defaultValue "missing"
               [ if not (ty.Contains "AntisymIdx") then yield $"type is `{ty}`" ])
-      decisionCase "relative_action_antisymmetric_float_cubic_scaled" relativeAntisymFloatScaled "relative-action"
-          applied "applied: a cubic times a capture over a literal"
+      decisionCase "relative_action_antisymmetric_declines_a_float_sum_of_products" relativeAntisymFloatScaled "relative-action"
+          (declinedMentioning "not a kernel of two float cells") "declined: a product below a sum can be fused"
+      decisionCase "relative_action_antisymmetric_declines_a_product_times_one" relativeAntisymFloatTimesOne "relative-action"
+          (declinedMentioning "not a kernel of two float cells") "declined: (a * c) * 1.0 below a sum"
+      decisionCase "relative_action_antisymmetric_declines_a_subtracted_negated_product" relativeAntisymFloatSubtractedNegation "relative-action"
+          (declinedMentioning "not a kernel of two float cells") "declined: l - (-(a * c)) below a sum"
+      decisionCase "relative_action_antisymmetric_declines_abs_of_a_square" relativeAntisymFloatAbsOfSquare "relative-action"
+          (declinedMentioning "not a kernel of two float cells") "declined: abs(a * a) below a sum"
       decisionCase "relative_action_antisymmetric_float_abs_factor" relativeAntisymFloatAbs "relative-action"
           applied "applied: an odd sum times an even factor"
       decisionCase "relative_action_antisymmetric_declines_a_capture_divisor" relativeAntisymFloatQuotient "relative-action"
@@ -14107,9 +14124,9 @@ let private privateMirrorCases () : bool list =
       decisionCase "relative_action_antisymmetric_declines_a_moved_association" relativeAntisymFloatReassociated "relative-action"
           (declinedMentioning "not a kernel of two float cells") "declined: commutative only by reassociation"
       decisionCase "relative_action_antisymmetric_declines_a_double_negation" relativeAntisymFloatDoubleNegation "relative-action"
-          (declinedMentioning "not a kernel of two float cells") "declined: a negated negation is fused as its product"
+          (declinedMentioning "not a kernel of two float cells") "declined: a negated negation of a product below a sum"
       decisionCase "relative_action_antisymmetric_declines_a_quotient_in_a_sum" relativeAntisymFloatQuotientInSum "relative-action"
-          (declinedMentioning "not a kernel of two float cells") "declined: a quotient by a power of two is fused as a product"
+          (declinedMentioning "not a kernel of two float cells") "declined: a quotient below a sum"
       decisionCase "relative_action_antisymmetric_declines_a_cancelling_divisor" relativeAntisymFloatCancellingDivisor "relative-action"
           (fun d -> not (applied d)) "declined: a divisor that reads a parameter" ]
 

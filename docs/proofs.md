@@ -1,7 +1,7 @@
 # Blade Proofs
 
 Prose mirror of the machine-checked proof tower in `/proofs/`:
-**2425 theorems**, Rocq 9.0, stdlib only, verified by both `coqc`
+**2432 theorems**, Rocq 9.0, stdlib only, verified by both `coqc`
 and `coqchk`.
 
 Build: `coq_makefile -f _CoqProject -o Makefile && make`.
@@ -2735,7 +2735,7 @@ retention policy, ordered events, snapshots and checks. The producer
 itself is pure and total. Source traversal, bounded target addresses,
 physical lifetimes and cost remain separate obligations.
 
-## BladeFloatMirror.v (13 theorems) — a float pair law without error analysis
+## BladeFloatMirror.v (20 theorems) — a float pair law without error analysis
 
 A packed pair space evaluates one cell of each mirrored pair and reads the
 other from it. Over floats the two cells are not one value: a compiled build
@@ -2773,17 +2773,30 @@ because the fragment moves no association and cancels nothing, and a divisor
 is a literal. `floats/BladeFloatMirrorWitness.v` shows on binary64 what the
 excluded moves cost.
 
-**What is trusted.** (1) The section's hypotheses. (2) That `ev` lists every
-contraction a compiler performs on a kernel of the fragment: a product, or a
-product under ONE negation, fused into the sum it feeds. A Codex review found
-two spellings where compilers simplify first and then fuse a form `ev` lacks:
-a negation of a negation, and a quotient by a power of two feeding a sum
-(`x / 2.0 + c` as `fma(x, 0.5, c)`). `Deduce.floatPairLaw` declines both.
-The list is argued and was checked against gcc and clang on the forms the
-fragment admits; it is not derived from a model of either compiler.
-Evaluating such kernels with contraction off would remove this item; the
-existing switch for that (`where repro`) emits a call per cell and is too
-slow to use here. (3) The F# judgment, which no theorem translates.
+**The plain case, which is the one the compiler uses.** The results above
+are about the contractions `ev` lists (a product, or a product under one
+negation, fused into the sum it feeds). A compiler that simplifies a
+spelling exactly and then fuses the result is outside that list, and three
+Codex passes kept finding such spellings: a negated negation, a quotient by
+a power of two (`x / 2.0 + c` as `fma(x, 0.5, c)`), a multiplication by 1.0,
+a subtracted negated product, `abs` of a square. So `Deduce.floatPairLaw`
+admits only PLAIN kernels -- no product or quotient anywhere below a sum --
+where there is nothing to fuse:
+
+- `plain_single` — a plain kernel has one legal value, `value x y e`, the
+  evaluation as written.
+- `plain_antisymmetric_cell`, `plain_symmetric_cell`, `plain_mirrored_cell`
+  — value(q_j, −q_i) is −value(q_i, −q_j) (resp. equal), up to the sign of a
+  zero: the stored cell IS the mirrored dense cell's value, in every build.
+- `plain_diagonal` — value(x, −x) is a zero, or not a number.
+
+**What is trusted.** (1) The section's hypotheses. (2) That a compiler
+evaluates a product-free sum as written. One exception is known, at the
+overflow boundary only: gcc may rewrite x + x as 2·x and fuse it into a
+following sum, which differs from x + x exactly when x + x overflows. (3)
+The F# judgment, which no theorem translates. Admitting sums of products
+would need those kernels evaluated with contraction off; the existing
+switch for that (`where repro`) emits a call per cell and is too slow here.
 
 **Scope.** An abstract model: `F` is the float values with every not-a-number
 identified, and the section's hypotheses (commutativity of one operation,

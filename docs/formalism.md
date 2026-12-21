@@ -3308,32 +3308,30 @@ to the dense result everywhere else, with the first failed condition on
   over `Float32` / `Float64` cells the law is read off the kernel's TREE
   (`+`, `-`, `*`, unary minus, `abs`, `/` by a non-zero literal): its two
   orders differ only in the order of the operands of `+` and `*`, it is
-  jointly sign-odd (a sum of two odd terms is odd), and its diagonal is an
-  odd term plus its exchange, or has such a factor. A deduced antisymmetric
-  result over floats is not required to reproduce the dense form at the ulp
-  level: the strict triangle may differ from it in contraction rounding (a
-  sum beside a product rounds a different product in each order) and in the
-  sign of a zero (a cancelled diagonal is +0 and reads as the stored 0), and
-  in nothing else. That is why the law is not an identity of real
-  polynomials: no association is moved and nothing is cancelled, so an
-  intermediate that overflows or absorbs in one order does in the other
+  jointly sign-odd (a sum of two odd terms is odd), its diagonal is an odd
+  term plus its exchange, or has such a factor, and NO PRODUCT OR QUOTIENT
+  STANDS BELOW A SUM (`c * (a + b)` and `(a + b) * abs(a * b)` are admitted;
+  `a * a * a + b * b * b` is not). A deduced antisymmetric result over floats
+  is not required to reproduce the dense form at the ulp level, but no bound
+  on a rounding error is a guarantee where a kernel cancels: next to the
+  diagonal two evaluations that differ by an ulp of their terms can differ
+  by more than either result. So the rule admits only what needs no error
+  analysis. No association is moved and nothing is cancelled
   (`((a + 1e308) + b) - 1e308` is x + y over the reals and overflows on the
-  diagonal), and no divisor reads a parameter or can be zero, where the sign
-  of a zero would become the sign of an infinity.   The guarantee is not a
-  bound on a rounding error, which would mean nothing where the kernel
-  cancels (next to the diagonal the two orders can differ by more than
-  either value): every off-diagonal cell of the strict triangle's logical
-  array is, up to the sign of a zero, a value the dense elaboration is
-  ALLOWED to compute there under the contraction rule of §2.4, at every
-  input; and on the diagonal the dense elaboration's allowed value is a
-  zero, except where an intermediate overflows -- there it is not a number
-  (`0 * inf`, `inf - inf`), which is no Blade value, and the triangle reads
-  0 (`proofs/BladeFloatMirror.v`: `antisymmetric_cell`, `diagonal`; an
-  abstract model whose IEEE hypotheses are assumed, and which lists the
-  contractions a compiler performs on this fragment -- so the fragment
-  leaves out a negated negation and a quotient as an operand of a sum,
-  which compilers simplify and then fuse). The symmetric (even) law above
-  keeps its exact judgment. Otherwise the result is dense;
+  diagonal; `(1 + 1e16) - 1e16` is not `1 + (1e16 - 1e16)`); no divisor
+  reads a parameter or can be zero, where the sign of a zero would become
+  the sign of an infinity; and with no product below a sum there is nothing
+  a build can fuse into a multiply-add, so the kernel has ONE value in every
+  build. The strict triangle's logical cell (j, i) is then the dense cell's
+  own value, up to the sign of a zero (a cancelled sum is +0 under either
+  sign), at every input; and its diagonal reads 0 where the dense cell is a
+  zero -- always, except where an intermediate overflows and the dense cell
+  is not a number (`0 * inf`, `inf - inf`), which is no Blade value
+  (`proofs/BladeFloatMirror.v`: `plain_antisymmetric_cell`,
+  `plain_diagonal`; an abstract model whose IEEE hypotheses are assumed). A
+  sum of products stays dense until such a kernel can be evaluated with
+  contraction off. The symmetric (even) law above keeps its exact judgment.
+  Otherwise the result is dense;
 - a kernel in the closed language that the effect summary also finds unable
   to fail, with no `cuda` or `mpi` strategy;
 - no dense ascription at the boundary (which keeps the generic elaboration).

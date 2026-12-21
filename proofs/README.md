@@ -51,7 +51,7 @@ computed pins.  `count-theorems.ps1` is the mechanical implementation --
 run it with `-Check` to verify the numbers below and the headline in
 `docs/proofs.md`, which quotes the same total.
 
-## Contents (2425 theorems total)
+## Contents (2432 theorems total)
 
 - BladeCore.v (16): Group Law both halves (diagonal swap sound; per-dim
   product swap refuted), counting lemma (no lossless product layout),
@@ -1081,7 +1081,7 @@ run it with `-Check` to verify the numbers below and the headline in
   under equal oriented keys. B realizes a fixed dense reader through a
   private forward triangle under an exact kernel exchange law. The
   substitution preserves downstream materialization observations.
-- BladeFloatMirror.v (13): A deduced pair law over floats without error
+- BladeFloatMirror.v (20): A deduced pair law over floats without error
   analysis. For a kernel of two cells whose tree is its own exchange up to
   the operand order of + and *, and jointly even or odd, the value a packed
   pair space stores for (i, j) is, up to the sign of a zero, a LEGAL value
@@ -1089,8 +1089,13 @@ run it with `-Check` to verify the numbers below and the headline in
   beside a product evaluated as an addition or as one fused operation, each
   site on its own): exchange, joint_sign, mirrored_cell, symmetric_cell,
   antisymmetric_cell; and a legal value of an odd kernel's diagonal is a
-  zero (diagonal). An abstract model: its hypotheses are IEEE 754
+  zero or not a number (diagonal). THE PLAIN CASE, which the compiler uses:
+  with no product below a sum there is nothing to fuse, the kernel has one
+  value (plain_single), and that value satisfies the laws outright
+  (plain_mirrored_cell, plain_antisymmetric_cell, plain_symmetric_cell,
+  plain_diagonal). An abstract model: its hypotheses are IEEE 754
   round-to-nearest facts, assumed, not derived from binary64.
+
 
 ### Comparing structural calls and borrow transfers with the compiler
 

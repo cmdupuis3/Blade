@@ -40,13 +40,26 @@
 (* not-a-number is not a Blade value; nothing here says 0 is a legal     *)
 (* value of such a cell.                                                 *)
 (*                                                                       *)
-(* WHAT `ev` MUST COVER. The theorems are about the contractions `ev`    *)
-(* lists: a product, or a product under ONE negation, fused into the sum *)
-(* it feeds. A compiler that simplifies first and fuses the result is    *)
-(* outside it; two such spellings are known (a negated negation, and a   *)
-(* quotient by a power of two feeding a sum), and Deduce.floatPairLaw    *)
-(* declines both. That the list is complete for the fragment is argued   *)
-(* and was checked against gcc and clang, not proved.                    *)
+(* WHAT THE COMPILER USES: THE PLAIN CASE. The theorems above are about  *)
+(* the contractions `ev` lists (a product, or a product under one        *)
+(* negation, fused into the sum it feeds). A compiler that simplifies    *)
+(* first and fuses the result is outside that list, and three review     *)
+(* passes kept finding such spellings (a negated negation, a quotient by *)
+(* a power of two, a multiplication by 1, a subtracted negated product,  *)
+(* `abs` of a square). So Deduce.floatPairLaw admits only PLAIN kernels: *)
+(* no product or quotient anywhere below a sum. A fused multiply-add     *)
+(* needs a product feeding a sum, so a plain kernel has ONE legal value  *)
+(* (plain_single), the same in every build, and no model of a compiler's *)
+(* contractions is involved:                                             *)
+(*                                                                       *)
+(*   plain_antisymmetric_cell  value(q_j, -q_i) is -value(q_i, -q_j), up *)
+(*   plain_symmetric_cell      to the sign of a zero (resp. equal);      *)
+(*   plain_diagonal            value(x, -x) is a zero, or not a number.  *)
+(*                                                                       *)
+(* What remains trusted is that a compiler evaluates a product-free sum  *)
+(* as written. (One known exception at the overflow boundary only: gcc   *)
+(* may rewrite x + x as 2 * x and fuse it into a following sum, which    *)
+(* differs from x + x exactly when x + x overflows.)                     *)
 (*                                                                       *)
 (* THE MODEL. F is the set of float values with every not-a-number       *)
 (* identified. The hypotheses of the section are facts of IEEE 754       *)
@@ -334,5 +347,82 @@ Section FloatModel.
       exists (absf a); split; [ apply ev_abs; assumption | apply zeroish_abs; assumption ].
     - destruct (IHzdiag x) as [a [Ha Za]].
       exists (scale k a); split; [ apply ev_div; assumption | apply zeroish_scale; assumption ].
+  Qed.
+
+  (* ------------------------------------------------------------------ *)
+  (* THE PLAIN CASE: nothing to contract.                               *)
+  (* ------------------------------------------------------------------ *)
+
+  (* The value with nothing fused. *)
+  Fixpoint value (x y : F) (e : expr) : F :=
+    match e with
+    | X => x
+    | Y => y
+    | Cst c => c
+    | Add l r => add (value x y l) (value x y r)
+    | Mul l r => mul (value x y l) (value x y r)
+    | Neg e' => neg (value x y e')
+    | Abs e' => absf (value x y e')
+    | Div e' k => scale k (value x y e')
+    end.
+
+  Lemma ev_value : forall x y e, ev x y e (value x y e).
+  Proof. induction e; cbn; eauto using ev. Qed.
+
+  (* No product or quotient anywhere inside. *)
+  Inductive pfree : expr -> Prop :=
+  | pf_x : pfree X
+  | pf_y : pfree Y
+  | pf_c c : pfree (Cst c)
+  | pf_add l r : pfree l -> pfree r -> pfree (Add l r)
+  | pf_neg e : pfree e -> pfree (Neg e)
+  | pf_abs e : pfree e -> pfree (Abs e).
+
+  (* PLAIN: every operand of a sum is product-free. Products, negations,
+     `abs` and divisions by a literal may stand above sums. *)
+  Inductive plain : expr -> Prop :=
+  | pl_x : plain X
+  | pl_y : plain Y
+  | pl_c c : plain (Cst c)
+  | pl_add l r : pfree l -> pfree r -> plain (Add l r)
+  | pl_mul l r : plain l -> plain r -> plain (Mul l r)
+  | pl_neg e : plain e -> plain (Neg e)
+  | pl_abs e : plain e -> plain (Abs e)
+  | pl_div e k : plain e -> plain (Div e k).
+
+  Lemma pfree_plain : forall e, pfree e -> plain e.
+  Proof. induction 1; constructor; assumption. Qed.
+
+  (* A plain kernel has one legal value: no contraction applies to it. *)
+  Theorem plain_single : forall x y e v, ev x y e v -> plain e -> v = value x y e.
+  Proof.
+    induction 1; intro P; inv P; cbn;
+      repeat match goal with
+             | H : pfree (Mul _ _) |- _ => inv H
+             | H : pfree (Neg (Mul _ _)) |- _ => inv H
+             end;
+      try reflexivity; f_equal; auto using pfree_plain.
+  Qed.
+
+  Theorem plain_mirrored_cell : forall e p, exch e e -> par e p -> plain e -> forall qi qj,
+      same (value qj (neg qi) e) (flip p (value qi (neg qj) e)).
+  Proof.
+    intros e p E P L qi qj.
+    destruct (mirrored_cell e p E P qi qj _ (ev_value qi (neg qj) e)) as [w [Hw Sw]].
+    rewrite <- (plain_single _ _ _ _ Hw L). exact Sw.
+  Qed.
+
+  Corollary plain_symmetric_cell : forall e, exch e e -> par e false -> plain e -> forall qi qj,
+      same (value qj (neg qi) e) (value qi (neg qj) e).
+  Proof. intros e E P L qi qj. exact (plain_mirrored_cell e false E P L qi qj). Qed.
+
+  Corollary plain_antisymmetric_cell : forall e, exch e e -> par e true -> plain e -> forall qi qj,
+      same (value qj (neg qi) e) (neg (value qi (neg qj) e)).
+  Proof. intros e E P L qi qj. exact (plain_mirrored_cell e true E P L qi qj). Qed.
+
+  Theorem plain_diagonal : forall e, zdiag e -> plain e -> forall x, zeroish (value x (neg x) e).
+  Proof.
+    intros e Z L x. destruct (diagonal e Z x) as [v [Hv Zv]].
+    rewrite <- (plain_single _ _ _ _ Hv L). exact Zv.
   Qed.
 End FloatModel.

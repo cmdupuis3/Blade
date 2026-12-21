@@ -276,13 +276,13 @@ let private relativePairLaw (env: TypeEnv) (cl: StructuralChain) (cr: Structural
         | Some { Commutes = true; JointSign = Blade.Deduce.SOdd; DiagonalZero = true } ->
             Some (PairLayout.Antisymmetric,
                   [ views
-                    $"the kernel's two orders differ only in the order of the operands of `+` and `*`, it is jointly sign-odd, k(-{a.Name}, -{b.Name}) = -k({a.Name}, {b.Name}), and its diagonal k(x, -x) is an odd term plus its exchange: the result is antisymmetric up to contraction rounding and the sign of a zero"
-                    "no association is moved and every divisor is a non-zero literal: neither difference can grow"
+                    $"the kernel's two orders differ only in the order of the operands of `+` and `*`, it is jointly sign-odd, k(-{a.Name}, -{b.Name}) = -k({a.Name}, {b.Name}), and its diagonal k(x, -x) is an odd term plus its exchange: the result is antisymmetric up to the sign of a zero"
+                    "no product stands below a sum (nothing a build can fuse), no association is moved and every divisor is a non-zero literal: the stored cell is the mirrored cell's own value"
                     "the kernel cannot fail and writes nothing: the pairs and the diagonal a strict triangle skips are not observable"
                     "one storage and iteration group (AntisymIdx: a swapped read is negated); the operands stay two arrays, each read by position"
                     stable ])
         | _ -> None
-    let notRealOdd = "it is not a kernel of two float cells whose tree is commutative up to the operand order of `+` and `*`, jointly sign-odd and zero on the diagonal (`+ - *`, a single unary minus, `abs`, `/` by a non-zero literal and not as an operand of a sum: the law an antisymmetric result over floats is stored on)"
+    let notRealOdd = "it is not a kernel of two float cells whose tree is commutative up to the operand order of `+` and `*`, jointly sign-odd and zero on the diagonal (`+ - *`, unary minus, `abs`, `/` by a non-zero literal, and no `*` or `/` below a `+` or `-`, so that no build can fuse a product into a sum: the law an antisymmetric result over floats is stored on)"
     if not (Blade.Deduce.exactSwapInvariant env.Shared.Subst.Resolve typeOfVar a.VarId b.VarId body) then
         match realAntisymmetric () with
         | Some law -> Ok law

@@ -668,11 +668,11 @@ triangle is stored) and has six new rows for the mirror (2,101 in all).
 
 | Change | What it does | Where |
 |---|---|---|
-| Floats in the antisymmetric deduction (owner ruling: a deduced antisymmetric result over floats need not reproduce the dense form at the ulp level) | Over `Float32` / `Float64` cells `method_for(f, -f) <@> k` stores the strict triangle when the law can be read off the tree of `k`: its two orders differ only in the operand order of `+` and `*`, it is jointly sign-odd, and its diagonal is an odd term plus its exchange (`+`, `-`, `*`, unary minus, `abs`, `/` by a non-zero literal). `a + b` is the pairwise difference. The packed and dense forms differ in contraction rounding and the sign of a zero only. The even (symmetric) law keeps its exact judgment | `Deduce.floatPairLaw`, `TypeCheckInferApply.relativePairLaw`; corpus `024`, `050`, `039` |
+| Floats in the antisymmetric deduction (owner ruling: a deduced antisymmetric result over floats need not reproduce the dense form at the ulp level) | Over `Float32` / `Float64` cells `method_for(f, -f) <@> k` stores the strict triangle when the law can be read off the tree of `k`: its two orders differ only in the operand order of `+` and `*`, it is jointly sign-odd, its diagonal is an odd term plus its exchange, and no product or quotient stands below a sum (`+`, `-`, `*`, unary minus, `abs`, `/` by a non-zero literal). `a + b` is the pairwise difference; `c * (a + b)` and `(a + b) * abs(a * b)` are admitted, `a * a * a + b * b * b` is not. The stored cell is the mirrored dense cell's own value in every build, up to the sign of a zero. The even (symmetric) law keeps its exact judgment | `Deduce.floatPairLaw`, `TypeCheckInferApply.relativePairLaw`; corpus `024`, `050`, `039` |
 | Mirror fill | `decompact` of a symmetric pair group copies the stored half of each dense row forward and the mirrored half out of the dense upper triangle in tiles of 32 rows. It replaces one sorted pair and two subscripted reads per cell, for every hand-written `decompact` of a pair group too | `CodeGenExpr.materializeDecompactForm`; corpus `054` |
 | Thresholds from the new measurements | One array twice is scheduled from 32 cells of arithmetic per pair, where both compiled lanes win (the C++ lane alone breaks even between 5 and 9, the LLVM lane near 25); an array beside its negation keeps 128 | `OptimizePrivateMirror.minPairWork`, `minRelativePairWork`; corpus `046`, `053` |
 | Mirrored function returns | The whole return of a declared function with a declared dense return type is selected again; its triangle is a local, freed before the return | `OptimizePrivateMirror.selectModule`; corpus `042`, `045` |
-| A proof standard for float laws | `proofs/BladeFloatMirror.v` (13 results, an abstract IEEE model): for a kernel whose tree is its own exchange and has a joint parity, the stored cell is, up to the sign of a zero, a LEGAL value of the mirrored dense cell under any contraction, and a legal value of an odd kernel's diagonal is a zero. No error analysis and no dynamic range: the fragment moves no association and cancels nothing. `proofs/floats/BladeFloatMirrorWitness.v` shows on binary64 what the excluded moves cost | `docs/proofs.md` |
+| A proof standard for float laws | `proofs/BladeFloatMirror.v` (20 results, an abstract IEEE model). The owner asked how to make the numerics robust without assuming that ulp-level differences stay small, and whether a dynamic range could recover an identity such as (1 + 1e16) - 1e16 = 1. Answer: no error bound and no range is used. A rounding-error bound is relative to the terms, so it guarantees nothing where a kernel cancels; and a range is a property of run-time values the types do not carry (a declared bound on a float type would be a language feature; a run-time guard per cell costs what the pair costs). Instead the law is read off the tree, no association is moved, nothing is cancelled, and no product stands below a sum, so the kernel has one value in every build (`plain_single`) and the stored cell is the mirrored cell's value up to the sign of a zero (`plain_antisymmetric_cell`, `plain_diagonal`). The general theorems (`exchange`, `joint_sign`, `mirrored_cell`) also cover fused sums of products under a listed set of contractions; three review passes kept finding compiler simplifications outside the list, which is why the compiler uses the plain case only. `proofs/floats/BladeFloatMirrorWitness.v` shows on binary64 what the excluded moves cost | `docs/proofs.md` |
 | The leak | A returned statement-shaped fresh form (`decompact`, `transpose`, ...) no longer pins its function-local operand: the packed triangle is freed before the return (it leaked 66 KB a call at 128 x 128). Fixed by an Opus agent, checked with the sanitizer build | `CodeGenLoopNest.computeScopeEscapes`; corpus `memfree/135` |
 
 Dense time over mirrored time with the mirror fill (medians of interleaved
@@ -706,7 +706,7 @@ reproduced and fixed here:
 | 2 | `method_for(C, -(-C))` was dense where `method_for(C, C)` was packed, for a named view `C` | A chain over a name was read through to its root while the bare name kept its own identity | The bare name is keyed as a chain over it is (`TypeCheckSupport.loopOperandIdentity`): a neutral view is its root, and a later binding of a view is the first name that holds it. Corpus `052` |
 | 3 | `method_for(Q, N)` with `let N = -Q` under a dense ascription missed the private mirror the inline `-Q` gets | The certificate's two-variable case stopped at the identity comparison | Two names that are not one array are read structurally, as chains are. Corpus `053` |
 
-Codex reviewed the follow-ups (verdict BLOCK on the first two passes):
+Codex reviewed the follow-ups and then the proof model (verdict BLOCK on several passes):
 
 | # | Finding | Fix |
 |---|---|---|
@@ -714,6 +714,8 @@ Codex reviewed the follow-ups (verdict BLOCK on the first two passes):
 | 2 | A divisor `((a + 1.0) - a) + 1.0` passed "reads neither parameter" after cancellation: the real constant 2, the float 1 at a large `a` (packed -1e16, dense -5e15) | A divisor is a non-zero literal, judged on the expression as written |
 | 3 | The mirror fill's `__dcG_n` collided with a user binding of that name | The new names are rows of `CodeGenEmitterNames.familyPatterns` |
 | 4 | (second pass; older than this work) `decompact` of a pair group behind a leading axis of ANOTHER extent, `2 x SymIdx<2, 3>`, took every bound from the first axis: the C++ lane allocated 2 x 2 x 2 and read past it, the interpreter truncated, the LLVM lane was right | Each leading axis keeps its own extent and the group reads its own (`CodeGenExpr.materializeDecompactForm`, `Interp.ArrayOps.decompactArray`). Corpus `symmetry/291`. An antisymmetric group behind a leading axis is already refused (BL3033) |
+| 5 | (proof review) The docs claimed the triangle's 0 is a value the dense form may compute at every input; `diagonal` allows not-a-number: `(a + b) * (a * a + b * b)` at 1e308 has the diagonal 0 x inf | The claim is stated as proved: a zero, or not a number where an intermediate overflows (a NaN is not a Blade value) |
+| 6 | (proof review, three passes) The contraction model listed a product, or a negated product, fused into its sum. Compilers simplify and then fuse outside the list: `-(-(a * c)) + ..`, `x / 2.0 + c`, `(a * c) * 1.0 + ..`, `l - (-(a * c))`, `abs(a * a) + ..` | The compiler admits only kernels with no product or quotient below a sum, which have one value in every build (`plain_single`); no list of contractions is relied on |
 
 Open after steps 3 to 5 and the follow-ups.
 
@@ -727,14 +729,16 @@ Open after steps 3 to 5 and the follow-ups.
 * **The negated pair's threshold** (128) is far above one array's (32): its
   triangle takes the general packed nest, not the packed tile, and both forms
   pay for a negated copy of the operand.
-* **The even law over floats** keeps its exact judgment: `a * a + b * b`
-  beside a negation stays dense. The ruling that admitted floats was given
-  for the antisymmetric result. The proof standard the owner asked for now
-  exists and covers the even law too (`proofs/BladeFloatMirror.v`,
-  `symmetric_cell`: a packed cell is a legal value of the dense cell under
-  any contraction, up to the sign of a zero, with no error bound assumed);
-  switching the even law to the tree judgment is one arm of
-  `relativePairLaw` and is the owner's call.
+* **The even law over floats** keeps its exact judgment, which already
+  admits every plain kernel that is even (products of mirrors) and declines
+  `a * a + b * b` beside a negation for the reason the float law now
+  declines a sum of products: a build may fuse it.
+* **Sums of products over floats** (`a * a * a + b * b * b`, `a * a + b *
+  b`) stay dense. `mirrored_cell` shows the packed value is a legal value
+  of the dense cell under a listed set of contractions, but no list of what
+  compilers fuse survived review. Evaluating such a kernel with contraction
+  off (per expression: `where repro` is a call per cell) would make its
+  value unique and admit it under the plain theorems.
 * **The LLVM lane's `decompact`** keeps its per-cell canonical read: a
   mirror fill emitted there was correct and changed nothing measurable
   (clang compiles the read branch-free; that lane's mirrored form is held at
