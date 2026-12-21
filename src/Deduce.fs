@@ -3589,11 +3589,13 @@ type FloatPairLaw =
 ///     NON-ZERO LITERAL -- a divisor that reads a parameter turns the sign
 ///     of a zero into the sign of an infinity, and one that is a capture can
 ///     be zero. Anything else answers None.
-///   * NOTHING TO CONTRACT: no `*` or `/` anywhere BELOW a `+` or `-` (a
-///     product may stand above a sum: `c * (a + b)`, `(a + b) * abs(a *
-///     b)`). A fused multiply-add needs a product feeding a sum, so such a
-///     kernel has ONE value in every build, and no model of what a compiler
-///     contracts is needed. A first cut admitted sums of products and
+///   * NOTHING TO CONTRACT: below a `+` or `-` stand only the two
+///     parameters, literals, and sums, negations and `abs` of them -- no `*`
+///     or `/`, no capture, no `x + x` (a product may stand above a sum:
+///     `c * (a + b)`, `(a + b) * abs(a * b)`). A fused multiply-add needs a
+///     product feeding a sum, so such a kernel, evaluated on rounded cells,
+///     has ONE value, and no model of what a compiler contracts inside it
+///     is needed. A first cut admitted sums of products and
 ///     listed the contractions (a product, or a negated one, fused into its
 ///     sum); three Codex passes kept finding spellings a compiler
 ///     simplifies exactly and then fuses outside the list (`-(-(a * c)) +
@@ -3634,13 +3636,29 @@ let floatPairLaw (resolve: IRType -> IRType) (typeOfVar: IRId -> IRType option)
         | TExprLit (LitFloat c) -> litAtWidth (resolve e.Type) c <> 0.0 && float (float32 c) <> 0.0
         | TExprUnaryOp (OpNeg, x) -> nonZeroLiteral x
         | _ -> false
-    // No `*` or `/` anywhere in an operand of a sum: nothing to contract.
-    // (The fragment's node kinds are listed; any other node answers false,
-    // and inFragment refuses it as well.)
+    // The same tree, node for node.
+    let rec identical (l: TypedExpr) (r: TypedExpr) : bool =
+        let (l, r) = (strip l, strip r)
+        match l.Kind, r.Kind with
+        | TExprVar (_, idL, _), TExprVar (_, idR, _) -> idL = idR
+        | TExprLit x, TExprLit y -> x = y
+        | TExprBinOp (BinOpMode.Elementwise, oA, lA, rA), TExprBinOp (BinOpMode.Elementwise, oB, lB, rB) ->
+            oA = oB && identical lA lB && identical rA rB
+        | TExprUnaryOp (oA, x), TExprUnaryOp (oB, y) -> oA = oB && identical x y
+        | _ -> false
+    // An operand of a sum holds no `*` or `/` and no CAPTURE: only the two
+    // parameters, literals, and sums, negations and `abs` of them. A capture
+    // can be a product at its own binding (`let c = d * e`), which a build
+    // may fuse into this sum past the binding (Codex review: `fma(d, e, 1)`
+    // where `c + 1` was written). And `x + x` is not written: gcc rewrites
+    // it as `2 * x` and may fuse that. (The fragment's node kinds are
+    // listed; any other node answers false, and inFragment refuses it too.)
     let rec productFree (e: TypedExpr) : bool =
         match (strip e).Kind with
-        | TExprLit _ | TExprVar _ -> true
-        | TExprBinOp (BinOpMode.Elementwise, (OpAdd | OpSub), l, r) -> productFree l && productFree r
+        | TExprLit _ -> true
+        | TExprVar (_, id, _) -> id = pa || id = pb
+        | TExprBinOp (BinOpMode.Elementwise, OpAdd, l, r) -> productFree l && productFree r && not (identical l r)
+        | TExprBinOp (BinOpMode.Elementwise, OpSub, l, r) -> productFree l && productFree r
         | TExprUnaryOp ((OpNeg | OpMath "abs"), x) -> productFree x
         | _ -> false
     let rec inFragment (e: TypedExpr) : bool =

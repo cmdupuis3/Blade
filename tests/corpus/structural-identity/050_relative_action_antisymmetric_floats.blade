@@ -7,8 +7,8 @@
 // jointly sign-odd, its diagonal is an odd term plus its exchange (`+`, `-`,
 // `*`, unary minus, `abs`, `/` by a non-zero literal), and no product stands
 // below a sum, so no build can fuse one into it. `a + b` there is the
-// pairwise difference q_i - q_j. The stored cell is then the mirrored cell's
-// own value in every build, up to the sign of a zero
+// pairwise difference q_i - q_j. Evaluated as written, the stored cell is
+// then the mirrored cell's own value up to the sign of a zero
 // (proofs/BladeFloatMirror.v, `plain_antisymmetric_cell`); the dense twins
 // below (the same applications under a dense ascription, which evaluate
 // every pair) agree cell for cell.

@@ -2776,27 +2776,48 @@ excluded moves cost.
 **The plain case, which is the one the compiler uses.** The results above
 are about the contractions `ev` lists (a product, or a product under one
 negation, fused into the sum it feeds). A compiler that simplifies a
-spelling exactly and then fuses the result is outside that list, and three
-Codex passes kept finding such spellings: a negated negation, a quotient by
-a power of two (`x / 2.0 + c` as `fma(x, 0.5, c)`), a multiplication by 1.0,
-a subtracted negated product, `abs` of a square. So `Deduce.floatPairLaw`
+spelling exactly and then fuses the result is outside that list, and Codex
+passes kept finding such spellings: a negated negation, a quotient by a
+power of two (`x / 2.0 + c` as `fma(x, 0.5, c)`), a multiplication by 1.0, a
+subtracted negated product, `abs` of a square. So `Deduce.floatPairLaw`
 admits only PLAIN kernels -- no product or quotient anywhere below a sum --
-where there is nothing to fuse:
+where the kernel itself holds nothing to fuse:
 
 - `plain_single` — a plain kernel has one legal value, `value x y e`, the
   evaluation as written.
 - `plain_antisymmetric_cell`, `plain_symmetric_cell`, `plain_mirrored_cell`
   — value(q_j, −q_i) is −value(q_i, −q_j) (resp. equal), up to the sign of a
-  zero: the stored cell IS the mirrored dense cell's value, in every build.
+  zero.
 - `plain_diagonal` — value(x, −x) is a zero, or not a number.
 
-**What is trusted.** (1) The section's hypotheses. (2) That a compiler
-evaluates a product-free sum as written. One exception is known, at the
-overflow boundary only: gcc may rewrite x + x as 2·x and fuse it into a
-following sum, which differs from x + x exactly when x + x overflows. (3)
-The F# judgment, which no theorem translates. Admitting sums of products
-would need those kernels evaluated with contraction off; the existing
-switch for that (`where repro`) emits a call per cell and is too slow here.
+**What is proved, and what is not.** Proved, given the section's hypotheses:
+the statements above about a kernel evaluated AS WRITTEN on its two cell
+values. Not proved: that a compiled build evaluates it so. Three things
+stand between the two, each found by review.
+
+1. *A product entering the kernel's sum from outside.* The model's `Cst` and
+   the two cells are rounded values. A capture bound to a product (`let c =
+   d * e`) read below a sum was fused by gcc and clang as `fma(d, e, ..)`,
+   and in one reduced probe the packed nest fused where the dense one did
+   not. The compiler therefore allows no capture below a sum and takes the
+   cells from a STORED array; a build can still forward a product through a
+   stored cell of a small array.
+2. *The kernel's top product leaving it.* `c * (a + b)` can be fused into an
+   addition of the consumer. The mirrored factors are exact negations, so
+   both forms fuse the same real number when both fuse; they differ by one
+   rounding of that product when only one does.
+3. *`x + x`.* gcc may rewrite it as 2·x and fuse it into a following sum,
+   which can differ from x + x only when x + x overflows. The compiler
+   declines a sum of two identical operands.
+
+Items 1 and 2 are one rounding of one product: the ulp-level difference the
+owner's ruling allows, and one the dense program already shows between two
+builds of itself. They are the stated limit of the claim, not something a
+restriction of the kernel's text can remove. Removing them needs a rounding
+boundary in the emitted code (the kernel's operations emitted without
+permission to contract); the existing switch (`where repro`) is a call per
+cell and too slow to use here. Also trusted: the F# judgment, which no
+theorem translates.
 
 **Scope.** An abstract model: `F` is the float values with every not-a-number
 identified, and the section's hypotheses (commutativity of one operation,

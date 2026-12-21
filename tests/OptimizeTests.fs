@@ -13988,6 +13988,13 @@ let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a * c) * 1.0 + (
 let private relativeAntisymFloatSubtractedNegation = mirrorPrelude + """let c: Float64 = 2.0
 let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a - (-(a * c))) + (b - (-(b * c))) |> compute
 """
+// A capture below a sum can be a product at its own binding, which a build
+// fuses into the sum past the binding (Codex: `fma(d, e, 1)` for `c + 1`).
+let private relativeAntisymFloatCaptureInSum = mirrorPrelude + """let c: Float64 = 2.0
+let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a + b) * ((abs(a) + abs(b)) + c) |> compute
+"""
+let private relativeAntisymFloatDoubling = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a + a) + (b + b) |> compute
+"""
 let private relativeAntisymFloatAbsOfSquare = mirrorPrelude + """let A = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (abs(a * a) + abs(b * b)) * (a + b) |> compute
 """
 let private relativeAntisymFloatDoubleNegation = mirrorPrelude + """let c: Float64 = 2.0
@@ -14115,6 +14122,10 @@ let private privateMirrorCases () : bool list =
           (declinedMentioning "not a kernel of two float cells") "declined: (a * c) * 1.0 below a sum"
       decisionCase "relative_action_antisymmetric_declines_a_subtracted_negated_product" relativeAntisymFloatSubtractedNegation "relative-action"
           (declinedMentioning "not a kernel of two float cells") "declined: l - (-(a * c)) below a sum"
+      decisionCase "relative_action_antisymmetric_declines_a_capture_below_a_sum" relativeAntisymFloatCaptureInSum "relative-action"
+          (declinedMentioning "not a kernel of two float cells") "declined: a capture below a sum"
+      decisionCase "relative_action_antisymmetric_declines_x_plus_x" relativeAntisymFloatDoubling "relative-action"
+          (declinedMentioning "not a kernel of two float cells") "declined: x + x"
       decisionCase "relative_action_antisymmetric_declines_abs_of_a_square" relativeAntisymFloatAbsOfSquare "relative-action"
           (declinedMentioning "not a kernel of two float cells") "declined: abs(a * a) below a sum"
       decisionCase "relative_action_antisymmetric_float_abs_factor" relativeAntisymFloatAbs "relative-action"
