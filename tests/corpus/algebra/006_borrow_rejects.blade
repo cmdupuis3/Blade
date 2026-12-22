@@ -1,0 +1,6 @@
+// TEST: A marked map retains its input borrow (rejects)
+// ERROR: BL4005
+let mut xs = [1, 2, 3]
+let p = method_for(xs) <@> lambda(x) -> x - x |> algebra
+xs(0) = 8
+let total = reduce(p, (+))

@@ -2530,7 +2530,7 @@ let internal mapOneArrayApply (builder: IRBuilder) (arr: IRExpr) (la: IRArrayTyp
           SharedIndexTypes = []; SymcomStates = [SCNeither]; TriangularLevels = [false]
           SDimsPerArray = [sdims]; KernelInputRanks = [0]; KernelOutputRank = 0
           KernelTDims = []; SpeedupFactor = 1L; ReynoldsSpeedup = 1L; HasReynolds = false
-          OutputType = outputType; IsCoIteration = false }
+          OutputType = outputType; AlgebraRequest = None; IsCoIteration = false }
     IRApplyCombinator applyInfo
 
 /// HYGIENIC REBINDING THROUGH THE CLOSURE GRAPH (gap G93). Renaming a body's
@@ -3037,7 +3037,7 @@ let private abCoIterationMap (ab: ArrayBinOps) op (l: IRExpr) (r: IRExpr) (loc: 
           ReynoldsSpeedup = 1L
           HasReynolds = false
           OutputType = outputType
-          IsCoIteration = true }
+          AlgebraRequest = None; IsCoIteration = true }
     let combined = IRCompute (IRApplyCombinator applyInfo)
     // Wrap in the hoisted operand bindings (outermost = first operand).
     List.foldBack (fun (id, v) acc -> IRLet (id, v, acc)) prelude combined
@@ -3129,7 +3129,7 @@ let private abOuterProductMap (ab: ArrayBinOps) op (l: IRExpr) (r: IRExpr) (loc:
           ReynoldsSpeedup = 1L
           HasReynolds = false
           OutputType = outputType
-          IsCoIteration = false }
+          AlgebraRequest = None; IsCoIteration = false }
     let combined = IRCompute (IRApplyCombinator applyInfo)
     List.foldBack (fun (id, v) acc -> IRLet (id, v, acc)) prelude combined
 // WALKER: rule -- one-node lift of an instance-array binop/outer/unary/objectfor cell op; default e = "not this rule's node", safe because lowerArrayBinOpsModule applies it bottom-up over every node via mapIRExpr

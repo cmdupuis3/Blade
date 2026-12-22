@@ -3646,6 +3646,49 @@ A `<$>` stage over an UNCOMPUTED guard or choice is accepted only where the laws
 of 10.4 and the stage over the computed value give the same cells: §10.4, "A
 stage over an uncomputed guard or choice" (BL4022).
 
+#### Scoped algebra (experimental)
+
+`p |> algebra` (also `algebra(p)`) requests local polynomial analysis of
+a deferred numeric map. A user binding named `algebra` shadows the builtin.
+Place the marker before materialization or consumption. Scalar answers,
+stored arrays and composed-object applications are outside this first
+surface. For body-local or effectful maps, put the marker at the original
+definition to avoid duplicating a forced binding. The request has no runtime
+value of its own.
+
+```blade
+let v: Array<Int64 like Idx<3>> = [3, 7, 11]
+let p = method_for(v) <@> lambda(x) -> (x + 7) - 7 |> algebra
+let total = reduce(p, (+))
+// EXPECT: total = 21
+```
+
+The marker preserves the inferred axes, units, layout, borrowing and forcing
+rules of the original map. Typechecking and source iteration diagnostics
+precede optimization. One region treats another map's output as an input
+cell. Repeating the marker on the same map is idempotent. Work is bounded
+per kernel. See `BLADE_ALGEBRA` in [the knob notes](reference/knob-notes.md).
+Automatic work may decline on exhaustion. An explicit request reports a
+limit at the source even if automatic optimization is off.
+
+The proof fragment is addition, subtraction, multiplication and negation
+over parameters and numeric literals. Other operations remain opaque.
+Normalization establishes identities. Emission keeps the source when a
+cheaper permitted expression is unavailable. Integers use their existing
+wrapping semantics. Under a full additive reduction over a complete strict
+pair orbit, mirrored odd terms cancel and the diagonal still contributes
+the kernel at zero. A row alone has no such permission. Separable products
+can produce advice but never change the requested traversal.
+
+Only explicit requests can authorize new floating-point identities.
+The first version restricts these to bounded integral-valued inputs,
+a scalar result equal to an existing input, or projection onto even terms
+of a complete antisymmetric pair. Put the marker on the inner map of
+the two additive folds for that projection. Ordinary folds retain their
+existing licenses. Reproducible evaluation vetoes these rewrites.
+`blade plan` reports the decision independently of the backend schedule.
+This gives no promise of global optimality or correctly rounded sums.
+
 ### 10.2 Parallel and product
 
 ```

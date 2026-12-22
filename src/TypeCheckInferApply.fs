@@ -4071,7 +4071,7 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
         KernelTDims = kernelTDims
         SpeedupFactor = speedup; ReynoldsSpeedup = reynoldsSpeedup
         HasReynolds = isReynolds; OutputType = outputType
-        IsCoIteration = isCoIter  // derived: non-empty co-iterated records
+        AlgebraRequest = None; IsCoIteration = isCoIter  // derived: non-empty co-iterated records
         IsComposeApply = false
     }
     return mkTyped (TExprApply info) outputType

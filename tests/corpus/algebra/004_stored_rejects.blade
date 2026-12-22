@@ -1,0 +1,5 @@
+// TEST: Marker cannot release a borrow or resurrect a stored computation (rejects)
+// ERROR: BL3007
+// ERROR-CONTAINS: deferred scalar map
+let a = [1, 2, 3]
+let r = a |> algebra

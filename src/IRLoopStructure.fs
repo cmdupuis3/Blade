@@ -1019,6 +1019,6 @@ let buildComposeStageApplyInfo
           ReynoldsSpeedup = 1L
           HasReynolds = false
           OutputType = outTy
-          IsCoIteration = false })
+          AlgebraRequest = None; IsCoIteration = false })
 
 

@@ -132,7 +132,7 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
           SymcomStates = [SCNeither]; TriangularLevels = [false]; SDimsPerArray = [1]
           KernelInputRanks = [0]; KernelOutputRank = 0; KernelTDims = []
           SpeedupFactor = 1L; ReynoldsSpeedup = 1L; HasReynolds = false
-          OutputType = outputType; IsCoIteration = false }
+          OutputType = outputType; AlgebraRequest = None; IsCoIteration = false }
     // G102 (round 4 wave 4): the MAT-VEC arm, `y = method_for(decompact(S, d))
     // <@> lambda(row) -> prodsum(row, v)` -> the row walk weighted by v(j)
     // (the orbit action's weighted form for a SymIdx pool): no n x n buffer.

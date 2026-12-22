@@ -1,0 +1,5 @@
+// TEST: An explicitly computed copy is a rounding boundary (rejects)
+// ERROR: BL3007
+let xs = [1.0, 2.0]
+let p = method_for(xs) <@> lambda(x) -> x + 1.0 |> compute
+let q = algebra(p)

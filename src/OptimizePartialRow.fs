@@ -213,7 +213,7 @@ let internal fusePartialRowTerminalsWithCensusModule (builder: IRBuilder) (progr
                               SymcomStates = [SCNeither]; TriangularLevels = [false]; SDimsPerArray = [1]
                               KernelInputRanks = [0]; KernelOutputRank = 0; KernelTDims = []
                               SpeedupFactor = 1L; ReynoldsSpeedup = 1L; HasReynolds = false
-                              OutputType = outputType; IsCoIteration = false }
+                              OutputType = outputType; AlgebraRequest = None; IsCoIteration = false }
                         let innerType = mkArrayLike { ElemType = scalar64; IndexTypes = [rAxis]; IsVirtual = false; Identity = None }
                         let terminal = IRReduceCompute (IRApplyCombinator (map rAxis gather innerType), foldExpr, seed)
                         let column = mkCallable builder defaultLambdaOptions [cp] terminal scalar64 [sourceCapture] false [] [] false false 256 false

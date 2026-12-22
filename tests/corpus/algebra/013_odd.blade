@@ -1,0 +1,7 @@
+// TEST: A pure odd strict orbit still accounts for the seed
+type I = Idx<3>
+let v: Array<Int64 like I> = [1, 4, 6]
+let m = method_for(v, v) <@> lambda(a, b) where anticomm(a, b) -> a - b |> compute
+let s = reduce(method_for(range<I>) <@> lambda(i) ->
+    reduce(method_for(range<I>) <@> lambda(j) -> m(i,j) * 3, (+)), (+), 9)
+// EXPECT: s = 9

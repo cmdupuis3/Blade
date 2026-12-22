@@ -1,6 +1,36 @@
 # Scoped algebra over typed index domains
 
-Status: PROPOSED 2026-12-22. Planning only. Baseline `codex/alias-float-correspondence` at `fa9173e4`.
+Status: EXPERIMENTAL 2026-12-22. Initial implementation on
+`codex/alias-float-correspondence`. Baseline `fa9173e4`.
+
+## Implementation checkpoint
+
+The shipped subset is described in [formalism §10.1](../formalism.md#101-core).
+The sections below retain the broader design and rollout criteria.
+
+- [AlgebraRing.fs](../../src/AlgebraRing.fs) and [OrbitWalk.fs](../../src/OrbitWalk.fs)
+  supply the exact algebra and the existing logical walk recognition.
+  [OptimizeAlgebra.fs](../../src/OptimizeAlgebra.fs) checks the scalar
+  candidate, projects a strict rank-two pair at its additive consumer and
+  clones private kernels before backend scheduling.
+- The reusable unit is a local map kernel. A nested map's output stays a
+  parameter. Region facts are local to one lowering. Captured or opaque
+  expressions do not share proofs across distinct callable IDs. Mark an
+  effectful or body-local producer at its definition. A stored value cannot
+  be reopened. The mixed-orbit rewrite requires a stored representative.
+- Floating-point emission is opt-in for the affected map and conservative
+  about integral bounds. Dynamic guards, subnormal error analysis, general
+  polynomial synthesis, cross-module caching and guarantees for transforms
+  such as AD are outside this version. Exact coefficient comparison does
+  not confer a global accuracy guarantee.
+- Factor advice recognizes a two-operand plain Cartesian map and describes
+  a possible full additive consumer. No change of iteration algorithm is
+  licensed. General dependence analysis through opaque calls is deferred.
+- Run `blade test algebra` and `python tests/check-algebra.py` after a
+  Release build. The latter checks deliberate policy-dependent differences,
+  the large cubic witness, range refusals, plan evidence and effort limits.
+  The pre-existing Rocq correspondence suite checks the imported decisions
+  only. It does not prove the new optimizer.
 
 ## Contract
 

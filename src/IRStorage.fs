@@ -1456,7 +1456,7 @@ let storedLeafTraversal (builder: IRBuilder) (leaf: IRExpr) : IRExpr option =
                       SymcomStates = List.replicate sd SCNeither; TriangularLevels = List.replicate sd false
                       SDimsPerArray = [ sd ]; KernelInputRanks = [ 0 ]; KernelOutputRank = 0; KernelTDims = []
                       SpeedupFactor = 1L; ReynoldsSpeedup = 1L; HasReynolds = false
-                      OutputType = ty; IsCoIteration = false })
+                      OutputType = ty; AlgebraRequest = None; IsCoIteration = false })
          | _ -> None)
     | _ -> None
 

@@ -1300,6 +1300,7 @@ and private lowerTypedApply env (texpr: TypedExpr) (info: TypedApplyInfo) : IREx
         ReynoldsSpeedup = info.ReynoldsSpeedup
         HasReynolds = info.HasReynolds
         OutputType = info.OutputType
+        AlgebraRequest = info.AlgebraRequest
         IsCoIteration = info.IsCoIteration
     }
 
@@ -2071,7 +2072,7 @@ and lowerTypedBinOp env mode op l r leftExpr rightExpr resultType (loc: SrcLoc) 
             ReynoldsSpeedup = 1L
             HasReynolds = false
             OutputType = IRTUnit
-            IsCoIteration = false
+            AlgebraRequest = None; IsCoIteration = false
         }
     
     | OpBind -> IRBind (l, r)
@@ -10449,6 +10450,10 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         let foreignRefs =
             if irModules.Length < 2 then Set.empty
             else moduleRefs.Force() |> List.filter (fun (n, _) -> n <> irModule.Name) |> List.map snd |> Set.unionMany
+        // Source diagnostics, borrow judgments, effective seeds and specialization
+        // are final. Algebra works on individual map uses before fusion.
+        let irModule, added = OptimizeAlgebra.run env.Builder programFuncs foreignRefs irModule
+        let programFuncs = added @ programFuncs
         // PM19 terminal selection must run before IRLift/CSE and every
         // schedule side table (the transpose normal form's alias plan
         // included). It reads explicit seeds only, after their resolution

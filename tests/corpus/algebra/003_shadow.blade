@@ -1,0 +1,4 @@
+// TEST: A user function named algebra shadows the intrinsic
+function algebra(a: Int32) -> Int32 = a + 2
+let result = 3 |> algebra
+// EXPECT: result = 5

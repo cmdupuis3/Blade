@@ -431,7 +431,7 @@ let private sfAdmit (ctx: SfContext) (tentative: SfUnit[]) (freeVarsOf: IRExpr -
                   SymcomStates = List.replicate k SCNeither; TriangularLevels = List.replicate k false
                   SDimsPerArray = List.replicate k 1; KernelInputRanks = List.replicate k 0; KernelOutputRank = 0
                   KernelTDims = []; SpeedupFactor = 1L; ReynoldsSpeedup = 1L; HasReynolds = false
-                  OutputType = IRTArrow ([ SIdx ix0 ], f64, None); IsCoIteration = k > 1 }
+                  OutputType = IRTArrow ([ SIdx ix0 ], f64, None); AlgebraRequest = None; IsCoIteration = k > 1 }
         let leg =
             { Build = (fun () ->
                 let leaf = leafF ()

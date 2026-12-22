@@ -1,0 +1,9 @@
+// TEST: Scoped algebra collects and factors scalar terms without changing the domain
+let xs: Array<Int64 like Idx<3>> = [3, 7, 11]
+let p = method_for(xs) <@> lambda(x) -> (x + 7) - 7 |> algebra
+let a = p |> compute
+let b = reduce(p, (+))
+let c = method_for(xs) <@> lambda(x) -> x * 3 + x * 4 |> algebra |> compute
+// EXPECT: a = [3, 7, 11]
+// EXPECT: b = 21
+// EXPECT: c = [21, 49, 77]

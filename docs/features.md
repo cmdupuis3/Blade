@@ -164,6 +164,7 @@ the computation monad.
 
 | Combinator |  | Role |
 |-----------|--|------|
+| `p \|> algebra` | Experimental | Request bounded ring normalization on a deferred numeric map. Affects neither the requested axes nor the forcing point. See formalism §10.1 and `blade plan` for admission. |
 | Apply | `<@>` | Apply kernel to loop / arrays to object-loop |
 | Pipe | `\|>` | Apply the preceding arg as the last argument of the subsequent arg; `f(a) == a \|> f` |
 | Monadic | `>>=`, `pure`, `<$>` | Monadic bind, pure, functor. Computation monad (bind = loop-nest flat_map at the value level). `<$>` is FUSED into the producing kernel before typecheck (see Compose-apply); `>>=` is not |

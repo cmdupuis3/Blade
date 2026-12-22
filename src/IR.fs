@@ -563,6 +563,7 @@ and ObjectForInfo = {
 
 /// Information about combinator application (<@>)
 and ApplyInfo = {
+    AlgebraRequest: (IRId * Blade.Ast.Span) option
     Loop: IRExpr                            // Provenance: IRMethodFor or IRObjectFor
     Kernel: IRExpr
     Arrays: IRExpr list                     // The actual array expressions
