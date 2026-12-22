@@ -1,7 +1,7 @@
 # Blade Proofs
 
 Prose mirror of the machine-checked proof tower in `/proofs/`:
-**2432 theorems**, Rocq 9.0, stdlib only, verified by both `coqc`
+**2444 theorems**, Rocq 9.0, stdlib only, verified by both `coqc`
 and `coqchk`.
 
 Build: `coq_makefile -f _CoqProject -o Makefile && make`.
@@ -71,6 +71,8 @@ Rules of this document:
 | Wrapping arithmetic | BladeWrapMirror | Sign detector soundness across modular arithmetic operations |
 | Shared transform fold | BladeSharedTransform | Single-pass composition, replay and exact integer sign dispatch |
 | A and B (both implemented in first versions) | BladeStructuralAB | Canonical substitution and private realization of a fixed dense contract |
+| Aliases of structural views | BladeViewAlias | A certified copy preserves call partitions and canonical evaluation |
+| Float pair decisions | BladeFloatDecision | Executable strict-triangle decisions imply the four mirror premises |
 | Float pair laws | BladeFloatMirror | A packed cell is a legal value of the dense cell under contraction, up to the sign of a zero; no error analysis |
 
 Import structure is a DAG rooted at BladeDMWF (BladeCore and BladeLowering are
@@ -2842,6 +2844,36 @@ formalization of binary64. The results are closed under the global context
 because the hypotheses are premises. The compiler's judgment is
 `Deduce.floatPairLaw` (`exchanged`, `parity`, `zeroOnDiagonal`); it is used
 for the antisymmetric result only, and no theorem translates the F#.
+
+## BladeViewAlias.v (6 theorems)
+
+A module binding contributes a word of transformations, empty for a plain
+alias. `resolve_guard` requires a certificate at every binding. The
+certificate covers visibility, type, mutability and write analysis. The
+model takes that verdict as input. `resolve_flat` and `resolve_key` show
+that a chain preserves the root and its version and concatenates the words
+in source order. Equal keys stay equal after any further word (`extend_key`).
+Inserting a certified copy leaves all call labels unchanged
+(`alias_partition`). Replacing a resolved operand with its flattened form
+preserves both the pair layout and the canonical cell (`alias_canonical`),
+without requiring a commutative kernel.
+
+## BladeFloatDecision.v (6 theorems)
+
+`inspect` computes the exchange, joint parity and diagonal decisions or
+declines the tree. It preserves the order of subtraction, distinguishes
+captures from literals, and checks for doubling even under negation.
+`strict_sound` proves all four premises needed by
+`plain_antisymmetric_cell` and `plain_diagonal` for every accepted tree.
+The proof works for arbitrary interpretations of literal and capture
+tokens. A quotient carries the frontend's verdict on a nonzero literal.
+
+[The executable comparison](../proofs/check-view-float.fsx) projects typed
+Float32 and Float64 lambdas and compares the Release compiler's full
+`floatPairLaw` answer with `inspect`. It also checks inferred layouts on
+selected applications and generic calls through view aliases. These are
+finite comparisons. Type resolution, projection, the compiler's guards,
+and the backend's treatment of rounding remain outside the universal proof.
 
 ## Outside the tower: `proofs/reals/BladeSmoothRank.v` (24 theorems, conditional)
 

@@ -51,7 +51,7 @@ computed pins.  `count-theorems.ps1` is the mechanical implementation --
 run it with `-Check` to verify the numbers below and the headline in
 `docs/proofs.md`, which quotes the same total.
 
-## Contents (2432 theorems total)
+## Contents (2444 theorems total)
 
 - BladeCore.v (16): Group Law both halves (diagonal swap sound; per-dim
   product swap refuted), counting lemma (no lossless product layout),
@@ -1096,6 +1096,13 @@ run it with `-Check` to verify the numbers below and the headline in
   plain_diagonal). An abstract model: its hypotheses are IEEE 754
   round-to-nearest facts, assumed, not derived from binary64.
 
+- BladeViewAlias.v (6): A certified alias contributes an empty word of
+  structural operations. Flattening arbitrary certified chains preserves
+  the version, layout and canonical reads. Inserting a certified alias
+  preserves every label of the call, even among unknown arguments.
+- BladeFloatDecision.v (6): An executable decision on floating-point
+  kernel trees. Every accepted strict triangle satisfies the exchange,
+  joint parity, diagonal and plainness premises of BladeFloatMirror.
 
 ### Comparing structural calls and borrow transfers with the compiler
 
@@ -1107,6 +1114,12 @@ file. It uses private helpers, so changes to their shapes can require a
 harness update. See [the plan](../docs/plans/plan-identity-transpose-compute.md)
 for the finite test domain and the proof boundary. The generated comparisons
 are outside the theorem count.
+
+Run `dotnet fsi --exec proofs/check-view-float.fsx` with the same optional
+`coqc` argument for the view and float checks. This projects typed lambdas
+from the Release assembly, compares all fields of `Deduce.floatPairLaw`
+(including refusals), and checks selected result layouts and generic calls.
+A mismatch prints the source case and fails the run.
 
 ## Outside the tower: conditional on Coq's Reals axioms
 
