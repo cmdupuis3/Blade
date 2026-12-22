@@ -542,7 +542,7 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   ADJACENT commuting positions (the same array includes a neutral chain over a never-written
   one, `transpose(transpose(Q, [0, 1]), [0, 1])`, and two equal views of it; and `Q` beside
   `-Q` packs when the kernel is in a small closed language (`a * b`, `prodsum(a, b)`) and proved, bit for bit, commutative and jointly sign-even
-  (an odd integer law, `a + b`, stores the strict triangle); under a declared dense layout a proved pair space of long rows is still compiled
+  (an odd law of two cells, `a + b`, stores the strict triangle: exactly over integers; over floats up to the sign of a zero, for kernels with no product below a sum); under a declared dense layout a proved pair space of rows long enough to pay is still compiled
   as its triangle and reconstructed (`BLADE_PRIVATE_MIRROR`; the interpreter evaluates every pair):
   formalism §8.3 "Structural views", "Relative views", "Private mirrors") — two different arrays over the same index space get nothing,
   and a non-adjacent repeat (`method_for(A, B, A)` with `comm(x, z)`) is stored dense in

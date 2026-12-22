@@ -1848,7 +1848,11 @@ let collectDeferredPositionalReads (ctx: CodeGenContext) (root: IRExpr) : IRId l
         // (`__ps += a[__pt] * e[__pt]`), so a deferred operand must be forced
         // first -- same rule as IRIndex, applied to all of them.
         | IRProdSum es -> List.iter (fun a -> note a; walk a) es
-        | IRTuple es | IRArrayLit (es, _) | IRStack es | IRZip es -> List.iter walk es
+        // A literal is an eager array operation: a whole deferred ROW (`[e, a]`)
+        // or struct FIELD (`P { v = e }`) is read by name, cell by cell.
+        | IRArrayLit (es, _) -> List.iter (fun a -> note a; walk a) es
+        | IRStructLit (_, fields) -> List.iter (fun (_, a) -> note a; walk a) fields
+        | IRTuple es | IRStack es | IRZip es -> List.iter walk es
         | IRJoin (es, _) -> List.iter walk es
         | IRComplex (re, im) -> walk re; walk im
         | IRFma (a, b, c) -> walk a; walk b; walk c
@@ -1889,6 +1893,21 @@ let collectDeferredPositionalReads (ctx: CodeGenContext) (root: IRExpr) : IRId l
         | IRObjectFor _ | IRMethodFor _ | IRComposeObj _ | IRComposeMeth _ | IRCompose _
         | IRApplyCombinator _ | IRComposeApply _ | IRFunctorMap _ | IRChoice _ | IRFallback _
         | IRParallel _ | IRFusion _ | IRBind _ -> ()
+        // The matrix forms read their operands by name, with no force of
+        // their own (`gram(fd, fd)`), so a whole deferred operand is noted.
+        | IRGram (a, b, _) | IRMatmul (a, b) | IRSolve (a, b) -> note a; note b; walk a; walk b
+        | IRGramApply (a, b, x) -> note a; note b; note x; walk a; walk b; walk x
+        | IREigh a | IRLu a -> note a; walk a
+        | IRLuSolve (l, p, b, _) -> note l; note p; note b; walk l; walk p; walk b
+        // A range's BOUNDS (`0..e(1)`) live in its index types, which the
+        // generic children do not reach. The keys and the mask of a keyed range
+        // are forced by the map over it (genComputeApplyBinding).
+        | IRRange (ixs, offset) ->
+            for ix in ixs do
+                match ix.Extent with
+                | IRSparseKeys _ | IRCompoundMask _ -> ()
+                | bound -> walk bound
+            Option.iter walk offset
         // every other node: its children (a struct literal's fields, a sort /
         // mask / transpose / linear-algebra operand ...), round K lane k10b
         | other -> childrenOf other |> List.iter walk
@@ -1934,7 +1953,8 @@ let conditionalPartsOf (value: IRExpr) : IRExpr list =
 /// THE BY-NAME OPERAND SLOTS of a statement value (review row T18, borrow
 /// round): the positions collectDeferredPositionalReads notes -- a call
 /// argument, the base of a subscript, of a run-time extent and of `contains`,
-/// a prodsum operand -- each handed to `slot`, which answers a replacement or
+/// a prodsum operand, a row or a field of a literal, a matrix form's operand --
+/// each handed to `slot`, which answers a replacement or
 /// None (then the operand is rewritten in turn); every other node is rebuilt
 /// around its rewritten children, left to right (evaluation order, so a
 /// stateful `slot` sees the operands in written order). Like the collector it
@@ -1960,6 +1980,10 @@ let rewriteByNameOperands (slot: IRExpr -> IRExpr option) (value: IRExpr) : IREx
             let a' = take a
             ValueSome (IRContains (a', rewriteTopDown f v))
         | IRProdSum es -> ValueSome (IRProdSum (List.map take es))
+        | IRArrayLit (es, ty) -> ValueSome (IRArrayLit (List.map take es, ty))
+        | IRStructLit (n, fields) -> ValueSome (IRStructLit (n, fields |> List.map (fun (f, a) -> (f, take a))))
+        | IRGram _ | IRGramApply _ | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ ->
+            ValueSome (rebuildWith e (childrenOf e |> List.map take))
         | _ -> ValueNone
     rewriteTopDown f value
 

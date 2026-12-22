@@ -1,7 +1,11 @@
-// TEST: Structural Identity Second Binding Of A View Keeps Its Own Identity
-// The FIRST binding of a view names it. A second binding of the same view is
-// another stored copy with its own name: beside the first it is a second
-// array (dense, fail closed), while a chain over it still reads the root.
+// TEST: Structural Identity Second Binding Of A View Is The First Name
+// The FIRST binding of a view names it. A second binding of the same view
+// holds the same cells (neither is written, and the root is stable), and its
+// bare name is keyed as a chain over it is: it IS the first name, so the two
+// beside each other are one array (packed), and a chain over it still reads
+// the root. (Until 2026-12-21 the second name kept an identity of its own
+// while a chain over it went to the root, so `f(C2, transpose(transpose(C2,
+// [0, 1]), [0, 1]))` was dense where `f(C2, C2)` was packed.)
 type I = Idx<2>
 let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
 function f(x: T^2, y: T^2) where comm(x, y) =
@@ -10,5 +14,7 @@ let C = transpose(Q, [0, 1])
 let C2 = transpose(Q, [0, 1])
 let P6 = f(C, C2)
 let P7 = f(Q, transpose(C2, [0, 1]))
-// EXPECT: P6 = [[10.0, 14.0], [14.0, 20.0]]
+let P8 = f(C2, transpose(transpose(C2, [0, 1]), [0, 1]))
+// EXPECT: P6 = [[10.0, 14.0], [20.0]]
 // EXPECT: P7 = [[5.0, 11.0], [25.0]]
+// EXPECT: P8 = [[10.0, 14.0], [20.0]]

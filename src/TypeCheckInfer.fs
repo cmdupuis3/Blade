@@ -2164,7 +2164,7 @@ and inferTypedAnnotation (env: TypeEnv) (tyAnno: TypeExpr) (e: Expr) : TypeResul
       | true when not e.Kind.IsExprArrayLit ->
           Error (EnumKeyObserved "a dense array ascribed an opaque `RaggedIdx<_>` type: that form is the type of a row PEELED from a ragged parent, and a dense array has no ragged parent to stand for (formalism 4.4). Pass a row of a ragged array (`R(0)` for `R: Array<T like Idx<n>, RaggedIdx<lens>>`), or keep the dense type.")
       | _ ->
-        let tE = { tE with Type = annoTy }
+        let tE = { tE with Type = annoTy; IdentityBoundary = true }
         // A BOUNDED annotation (`-1.0 : Salinity`, Salinity =
         // Float64<psu, min=0.0>) asserts the bound exactly as a `let`
         // annotation does, so it gets the same guards: the value is bound
@@ -4761,10 +4761,7 @@ and inferApplyObjectFor (env: TypeEnv) (tRight: TypedExpr) (objInfo: TypedObject
             (arrays, recs)
         else (rawExprs, [])
 
-    let identities = flatArrays |> List.map (fun arr ->
-        match arr.Kind with
-        | TExprVar (name, vid, _) -> loopOperandIdentity env name vid
-        | _ -> chainOrFreshIdentity env arr)
+    let identities = flatArrays |> List.map (operandIdentity env)
     // S1 SEAM 3 (docs/plan-kernel-body-materialization.md, M-B): the
     // operand-shape fallback just below degrades anything that is not
     // already an IRTArray to a RANK-0 record, which types the whole apply
@@ -4970,10 +4967,7 @@ and inferApplyComposeObj (env: TypeEnv) (tRight: TypedExpr) (rL: TypedExpr) (tLe
         let info : TypedApplyInfo = {
             Loop = tLeft; Kernel = tRight
             Arrays = arrayExprs
-            Identities = arrayExprs |> List.map (fun arr ->
-                match (resolveTypedExpr env arr).Kind with
-                | TExprVar (name, vid, _) -> loopOperandIdentity env name vid
-                | _ -> chainOrFreshIdentity env arr)
+            Identities = arrayExprs |> List.map (operandIdentity env)
             ArrayTypes = arrayExprs |> List.map (fun a ->
                 match a.Type with
                 | ArrayElem at -> at
@@ -5287,7 +5281,13 @@ and inferLambdaFullHinted env parms whereClause body (seeds: IRType option list)
         let parallelKernel =
             paramEnv.InParallelBody
             || (whereClause |> Option.map (fun w -> not w.Parallel.IsEmpty) |> Option.defaultValue false)
-        inferExpr { paramEnv with InLambdaBody = true; InParallelBody = parallelKernel } body |> Result.bind (fun tBody ->
+        let paramVars =
+            typedParams |> List.choose (fun tp ->
+                match IR.stripUnits tp.Type with
+                | IRTInfer v -> Some v
+                | _ -> None)
+        inferExpr { paramEnv with InLambdaBody = true; InParallelBody = parallelKernel; LambdaParamVars = paramVars :: paramEnv.LambdaParamVars } body |> Result.bind (fun tBody ->
+            settleLambdaRankLinks env
             // A lambda body is a value-forming boundary: reject a wildcard `_`
             // that escaped into it (its only legitimate role is a compound-index
             // coordinate), rather than letting it reach lowering.
@@ -8583,11 +8583,7 @@ and inferMethodForOperands env arrays : TypeResult<TypedExpr> =
     match arrays with
     | [{ Kind = ExprKind.ExprZip zipExprs }] ->
         zipExprs |> List.map (inferExpr env) |> sequenceResults |> Result.bind (fun tZipArrays ->
-            let identities = List.map2 (fun (arr: Expr) (ta: TypedExpr) ->
-                match arr.Kind, ta.Kind with
-                | ExprKind.ExprVar name, TExprVar (tn, vid, _) when tn = name -> loopOperandIdentity env name vid
-                | ExprKind.ExprVar name, _ -> AIDVariable name
-                | _ -> chainOrFreshIdentity env ta) zipExprs tZipArrays
+            let identities = List.map (operandIdentity env) tZipArrays
             // Resolved shape, defaulted element -- see loopOperandArrayType. This
             // is the arm a compound zip operand reaches (`(A - m) * (B - m)`).
             tZipArrays |> List.iter (fun ta -> materializeGenericLoopOperand env ta "method_for")
@@ -8646,10 +8642,7 @@ and inferMethodForOperands env arrays : TypeResult<TypedExpr> =
             let resolved = resolveTypedExpr env single
             match resolved.Kind with
             | TExprZip zipExprs ->
-                let identities = zipExprs |> List.map (fun te ->
-                    match te.Kind with
-                    | TExprVar (name, vid, _) -> loopOperandIdentity env name vid
-                    | _ -> chainOrFreshIdentity env te)
+                let identities = zipExprs |> List.map (operandIdentity env)
                 match zipExprs |> List.map (fun te -> demandNamedLoopOperand env te "method_for") |> sequenceResults with
                 | Error e -> Error e
                 | Ok _ ->
@@ -8706,9 +8699,8 @@ and inferMethodForOperands env arrays : TypeResult<TypedExpr> =
         //
         // Taken only when the splice actually changes the operand list, so the
         // overwhelmingly common no-tuple case keeps the original code path
-        // (identities and the stale-IRTInfer `getArrayType` fallback both read
-        // the SURFACE expr by index, and that indexing is only valid when the
-        // two lists are still aligned).
+        // (the stale-IRTInfer `getArrayType` fallback reads the surface
+        // expression by index and needs the two lists to be aligned).
         let leafArrays = packSpine env tArrays
         if leafArrays.Length <> tArrays.Length then
             // Same zip guard as above, re-asked over the SPINE: a tuple can
@@ -8717,10 +8709,7 @@ and inferMethodForOperands env arrays : TypeResult<TypedExpr> =
                && (leafArrays |> List.exists (fun ta -> (resolveTypedExprDeep env ta).Kind.IsTExprZip)) then
                 Error (NotYetSupportedErr zipInMultiArrayPackMsg)
             else
-            let identities = leafArrays |> List.map (fun ta ->
-                match ta.Kind with
-                | TExprVar (name, vid, _) -> loopOperandIdentity env name vid
-                | _ -> chainOrFreshIdentity env ta)
+            let identities = leafArrays |> List.map (operandIdentity env)
             // No surface expr to fall back on (a node may have come out of a
             // tuple VALUE), so the defaulted-shape thunk stands in -- the same
             // one the let-bound-zip arm above uses for exactly this reason.
@@ -8745,11 +8734,7 @@ and inferMethodForOperands env arrays : TypeResult<TypedExpr> =
             }
             Ok (mkTyped (TExprMethodFor info) loopTy)
         else
-        let identities = List.map2 (fun (arr: Expr) (ta: TypedExpr) ->
-            match arr.Kind, ta.Kind with
-            | ExprKind.ExprVar name, TExprVar (tn, vid, _) when tn = name -> loopOperandIdentity env name vid
-            | ExprKind.ExprVar name, _ -> AIDVariable name
-            | _ -> chainOrFreshIdentity env ta) arrays tArrays
+        let identities = List.map (operandIdentity env) tArrays
         // S1 SEAM 3, method_for orientation (see the object_for site): a
         // caret-shorthand `T^k` operand is an arity-constrained var, so
         // loopOperandArrayType takes its `fallback ()` branch and the loop
@@ -9304,11 +9289,7 @@ and inferForExpr env source kernelOpt : TypeResult<TypedExpr> =
                     Error (BuiltinArgErr $"the `in` clause of `for (...) in <source>` must be a virtual array (range<...>, reverse<...>, or blocked<...>) -- it supplies the shared iteration index; got {ppIRType resolved}. Drop the `in` clause to co-iterate stored arrays (for (A, B) == method_for(A, B)), or use method_for(zip(A, B)) to zip them.")
             sharedRecordsRes |> Result.bind (fun sharedRecords ->
 
-            let identities = List.map2 (fun (arr: Expr) (ta: TypedExpr) ->
-                match arr.Kind, ta.Kind with
-                | ExprKind.ExprVar name, TExprVar (tn, vid, _) when tn = name -> loopOperandIdentity env name vid
-                | ExprKind.ExprVar name, _ -> AIDVariable name
-                | _ -> chainOrFreshIdentity env ta) arrays tArrays
+            let identities = List.map (operandIdentity env) tArrays
             // For co-iteration, all arrays use the shared index space. A
             // generic declaration's unannotated parameter has no caret to
             // read: see materializeGenericLoopOperand.

@@ -2781,8 +2781,10 @@ let packedSym3Worth (p: int64) (n: int64) : bool =
 ///
 /// CONSUMED records (the subscripted-through leading ones) must be plain
 /// rank-1 positions -- or group-outer, whose grid is a dense pool with the
-/// group count in extents[0] -- so the subscript count IS the coordinate
-/// count the data pointer steps through and the extents shift past.
+/// group count in extents[0], or a `sequence` / `replicate` axis, whose value
+/// is one dense pool with the member count in extents[0] -- so the subscript
+/// count IS the coordinate count the data pointer steps through and the
+/// extents shift past.
 ///
 /// RESIDUAL records are plain rank-1 axes or WHOLE compact groups (SymIdx /
 /// AntisymIdx / HermitianIdx, rank >= 2). The packed skeleton allocate<> builds
@@ -2796,11 +2798,13 @@ let packedSym3Worth (p: int64) (n: int64) : bool =
 /// slots after it, is refused at typecheck (TypeCheckSupport.compactCoordWalk);
 /// ragged/dep-idx/compound/sparse/wreath residuals keep their own read paths.
 ///
-/// An IRREPS residual (IrrepsIdx / point-group irreps, rank 1) counts as plain:
-/// those spaces are dense by design (IR.placementClass), one flat axis of the
-/// spec's total dimension, so a row of `Array<T like I, IrrepsIdx<S>>` is the
-/// same `{ A.data[i], A.extents + 1 }` view a plain row is. It used to fall to
-/// the bare `A[i]` (a `T*`), which g++ refused to pass as an `Array<T, 1>`.
+/// An IRREPS axis (IrrepsIdx / point-group irreps, rank 1) counts as plain, READ
+/// or left over: those spaces are dense by design (IR.placementClass), one flat
+/// axis of the spec's total dimension, so a row of `Array<T like I, IrrepsIdx<S>>`
+/// -- and a row `A(i)` of `Array<T like IrrepsIdx<S>, J>` -- is the same
+/// `{ A.data[i], A.extents + 1 }` view a plain row is. It used to fall to the
+/// bare `A[i]` (a `T*`), which g++ refused to pass as an `Array<T, 1>` and which
+/// has no `.extents` for the print block to read (BL9002).
 let internal subviewAxesOk (arrTy: IRArrayType) (consumed: int) : bool =
     let plainAxis (ix: IRIndexType) =
         (ix.IxKind = IxKPlain || ix.IxKind = IxKIrreps || ix.IxKind = IxKPgIrreps)
@@ -2815,8 +2819,8 @@ let internal subviewAxesOk (arrTy: IRArrayType) (consumed: int) : bool =
     && arrTy.IndexTypes |> List.mapi (fun d ix -> (d, ix))
        |> List.forall (fun (d, ix) ->
             if d < consumed then
-                (ix.IxKind = IxKPlain || ix.IxKind = IxKGroupOuter)
-                && ix.Symmetry = SymNone && ix.Rank = 1
+                plainAxis ix
+                || ((ix.IxKind = IxKGroupOuter || ix.IxKind = IxKSeq) && ix.Symmetry = SymNone && ix.Rank = 1)
             else plainAxis ix || compactGroup ix)
 
 /// THE COMPACTION PASS LOOP (Blade.Optimize.planCompactionFusion): the loop

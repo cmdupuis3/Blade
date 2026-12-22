@@ -1919,8 +1919,26 @@ and renderMatchExpr (subst: SubstMap) (names: Map<IRId, string>) scrutinee cases
     // `std::get<i>`. All three typechecked cleanly and died at g++ -- and the
     // interpreter handled all three correctly, so each was also a live twin
     // divergence.
-    let scrut = exprToCppCore subst names scrutinee
+    let scrutText = exprToCppCore subst names scrutinee
     let scrutTy = inferExprType scrutinee
+    // THE SCRUTINEE IS EVALUATED ONCE, before any arm is tried. Its text stands
+    // in every test and binder of the chain (and in none, for `| _ ->`), so
+    // `match tick() with` ran tick zero, one or several times. Only an
+    // expression whose reading twice, or not at all, nobody can tell stays in
+    // place: a literal, or a name no guard may write.
+    // WALKER: whitelist -- names, literals and their members, tuples of them; default false = "bound to a local first", which is always right
+    let rec plainRead (e: IRExpr) =
+        match e with
+        | IRVar _ | IRParam _ | IRLit _ -> true
+        | IRTupleProj (b, _, _) | IRFieldAccess (b, _) -> plainRead b
+        | IRTuple es -> es |> List.forall plainRead
+        | _ -> false
+    let guardWrites = cases |> List.exists (fun c -> match c.Guard with Some g -> exprMayWrite g | None -> false)
+    let bindScrut = not scrutinee.IsIRLit && (guardWrites || not (plainRead scrutinee))
+    let scrut = if bindScrut then avoidUserSpelled "__scrut" else scrutText
+    // A match of STATEMENTS (`| 1 -> { a(1) = 1.0 }`, a call returning nothing):
+    // every operand of the chain is a `void` expression, the abort included.
+    let statement = isUnitValue (IRMatch (scrutinee, cases))
     // The non-exhaustive panic IIFE, typed as the MATCH RESULT rather than a
     // hardcoded double: as a ternary operand it participates in the chain's
     // common type, so a double-typed abort on an Int64-valued match poisoned
@@ -1929,6 +1947,7 @@ and renderMatchExpr (subst: SubstMap) (names: Map<IRId, string>) scrutinee cases
     // {};` value-initializes whatever the type is (the panic never returns;
     // C++ just needs the statement).
     let abortExpr =
+        if statement then $$"""([&]() { blade_rt::panic("BL8002", "Blade: non-exhaustive match", {{declPanicArgs ()}}); }())""" else
         let retTyStr =
             match cases |> List.tryHead with
             | Some c ->
@@ -2063,7 +2082,9 @@ and renderMatchExpr (subst: SubstMap) (names: Map<IRId, string>) scrutinee cases
     let renderArm (case: IRMatchCase) (restStr: string) : string =
         let (tests, allBinds) = patCompile scrut (Some scrutTy) case.Pattern
         let names' = allBinds |> List.fold (fun acc (id, name, _) -> Map.add id name acc) names
-        let bodyStr = exprToCppCore subst names' case.Body
+        let bodyStr =
+            if statement then $"([&]() {{ {renderUnitStmts subst names' case.Body} }}())"
+            else exprToCppCore subst names' case.Body
         // The guard runs AFTER the binders (it may read them) and falls
         // through to the next arm when false -- on the last arm that is the
         // abort. A guard on a variant arm used to be dropped on the floor
@@ -2098,7 +2119,12 @@ and renderMatchExpr (subst: SubstMap) (names: Map<IRId, string>) scrutinee cases
         match cs with
         | [] -> abortExpr
         | case :: rest -> renderArm case (genCase rest)
-    genCase cases
+    if not bindScrut then genCase cases
+    else
+        // `int64_t`, never `auto`, for an Int64 (a folded extent renders `4L`,
+        // a 32-bit `long` on Windows)
+        let declTy = match scrutTy with AnyPrimElem ETInt64 -> "int64_t" | _ -> "auto"
+        $"([&]() {{ {declTy} {scrut} = {scrutText}; return {genCase cases}; }}())"
 
 
 /// The fused fold `reduce(y * y, (+))` of compaction fusion
@@ -2794,7 +2820,8 @@ and renderUnitStmts (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) 
         |> List.filter (fun s -> s <> "")
         |> String.concat " "
     | other ->
-        // Not statically unit: evaluate for side effects, discard the value.
+        // A call or match of no C++ statement form of its own, or a value:
+        // evaluate for side effects, discard the value.
         // Also the safety net for unhandled statement forms -- a visible
         // C++ expression beats a silent drop.
         $"(void)({(exprToCppCore subst names other)});"
@@ -3982,8 +4009,15 @@ and materializeDecompactForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
         // makes that legible. Decompaction is precisely the case where the
         // literal pays: the freed axes re-range over the full [0, n) and the
         // inner ones are short.
-        let nDim = extentDimOfArray arrTy arrName 0
+        // The GROUP's extent is its own first dense axis, which follows the
+        // leading free dims; each leading dim keeps its OWN extent (`leadDim`).
+        // Reading every bound off dense axis 0 was right only for a sole
+        // compact slot or leading dims of the group's extent: `2 x SymIdx<2,
+        // 3>` allocated 2 x 2 x 2 and filled eight cells (Codex review of the
+        // mirror fill, 2026-12-21; the interpreter made the same assumption).
+        let nDim = extentDimOfArray arrTy arrName leadingN
         let nExpr = fst nDim
+        let leadDim (j: int) = extentDimOfArray arrTy arrName j
         (match sym with
          | SymSymmetric when r >= 2 ->
             // ----- General symmetric fission (gather) -----
@@ -4027,10 +4061,56 @@ and materializeDecompactForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
             // the same `n`, so the table is static-constexpr exactly when that
             // one extent is pinned.
             let (extentDecl, ownedExtents) =
-                emitExtentsTable "" extentsName totalRank [ for _ in 1 .. totalRank -> nDim ]
+                emitExtentsTable "" extentsName totalRank
+                    ([ for j in 0 .. leadingN - 1 -> leadDim j ] @ [ for _ in 1 .. r -> nDim ])
             let allocDecl =
                 arrayAlloc { Ind = ""; Elem = elemTypeStr; Rank = totalRank; Name = varName
                              Symm = symmArg; Strict = None; Extents = extentsName }
+            if r = 2 then
+                // ----- Symmetric rank-2: MIRROR FILL -----
+                // Either cut of a pair group gives the dense n x n result, the
+                // same allocation as the general gather below (every axis its
+                // own group), so only the fill differs. The general gather
+                // sorts the pair and reads the packed source through two
+                // subscripts for EVERY cell; here each cell is still written
+                // exactly once, by one of two passes:
+                //   (1) the upper triangle, row by row -- packed row a IS the
+                //       dense cells [a][a..n), a contiguous copy;
+                //   (2) the lower triangle, mirrored out of the dense upper
+                //       one in TILES, so the column-strided reads of a tile
+                //       stay in cache while its rows are written in order.
+                // Values are copied, never recomputed: the same bits as the
+                // gather, cell for cell.
+                let tile = 32
+                let li = String.replicate leadingN "    "
+                let n = $"__dc{varName}_n"
+                let (a, b) = ($"__dc{varName}_a", $"__dc{varName}_b")
+                let (i0, i1, j0, j1, je) = ($"__dc{varName}_i0", $"__dc{varName}_i1", $"__dc{varName}_j0", $"__dc{varName}_j1", $"__dc{varName}_je")
+                let dst = varName + leadSubs
+                let src = arrName + leadSubs
+                let leads =
+                    [ for j in 0 .. leadingN - 1 ->
+                        $$"""{{String.replicate j "    "}}for (size_t {{leadVar j}} = 0; {{leadVar j}} < {{fst (leadDim j)}}; {{leadVar j}}++) {""" ]
+                let fill =
+                    [ $$"""for (size_t {{a}} = 0; {{a}} < {{n}}; {{a}}++)"""
+                      $$"""    for (size_t {{b}} = {{a}}; {{b}} < {{n}}; {{b}}++)"""
+                      $"        {dst}[{a}][{b}] = {src}[{a}][{b} - {a}];"
+                      $$"""for (size_t {{i0}} = 0; {{i0}} < {{n}}; {{i0}} += {{tile}}) {"""
+                      $"    const size_t {i1} = {i0} + {tile} < {n} ? {i0} + {tile} : {n};"
+                      $$"""    for (size_t {{j0}} = 0; {{j0}} <= {{i0}}; {{j0}} += {{tile}}) {"""
+                      $"        const size_t {j1} = {j0} + {tile} < {n} ? {j0} + {tile} : {n};"
+                      $$"""        for (size_t {{a}} = {{i0}}; {{a}} < {{i1}}; {{a}}++) {"""
+                      $"            const size_t {je} = {j1} < {a} ? {j1} : {a};"
+                      $$"""            for (size_t {{b}} = {{j0}}; {{b}} < {{je}}; {{b}}++)"""
+                      $"                {dst}[{a}][{b}] = {dst}[{b}][{a}];"
+                      "        }"
+                      "    }"
+                      "}" ]
+                let closes = [ for j in leadingN - 1 .. -1 .. 0 -> String.replicate j "    " + "}" ]
+                Some (extentDecl @ [ allocDecl; $"const size_t {n} = (size_t)({nExpr});" ]
+                      @ leads @ (fill |> List.map (fun s -> li + s)) @ closes,
+                      [MatPool (varName, elemTypeStr, totalRank, symmArg, None, ownedExtents)])
+            else
             // Emit a left-justified canonical nest for a group. Returns the
             // generated loop-open lines, the storage subscript ("[v0][v1]..")
             // and the names of the per-level LOGICAL vars (prefix sums).
@@ -4063,7 +4143,7 @@ and materializeDecompactForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
             let leadLines =
                 [ for j in 0 .. leadingN - 1 ->
                     let ind = String.replicate j "    "
-                    $$"""{{ind}}for (size_t {{(leadVar j)}} = 0; {{(leadVar j)}} < {{nExpr}}; {{(leadVar j)}}++) {""" ]
+                    $$"""{{ind}}for (size_t {{(leadVar j)}} = 0; {{(leadVar j)}} < {{fst (leadDim j)}}; {{(leadVar j)}}++) {""" ]
             let mutable depth = leadingN
             let (lLines, lSubs, lLogs) = emitGroupNest "L" aLen depth
             depth <- depth + aLen

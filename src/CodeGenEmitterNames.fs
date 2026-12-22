@@ -76,8 +76,8 @@ let familyPatterns : string list = [
     "__af_*"; "__ak_*"; "__apool_*"; "__aw#o_*"; "__aw#p_*"; "__bfh#_@"; "__bl_member_#_#"
     "__cap#_#"; "__cep_T_*"; "__cep_acc_*"; "__cep_had_*"; "__cep_part_*"; "__cfc_#"; "__cpsrc_*"; "__cp#"; "__crc#_*"
     "__crl#"; "__cuda_@"; "__c#"
-    "__dc@_F"; "__dc@_S#"; "__dc@_a"; "__dc@_b"; "__dc@_g#_#"; "__dc@_g#_#_log"; "__dc@_p"; "__dc@_p#"
-    "__dc@_t"; "__dc@_z"; "__dc@_*#"; "__d#"
+    "__dc@_F"; "__dc@_S#"; "__dc@_a"; "__dc@_b"; "__dc@_g#_#"; "__dc@_g#_#_log"; "__dc@_i0"; "__dc@_i1"; "__dc@_j0"; "__dc@_j1"; "__dc@_je"
+    "__dc@_n"; "__dc@_p"; "__dc@_p#"; "__dc@_t"; "__dc@_z"; "__dc@_*#"; "__d#"
     "__epl_acc_*_#"; "__epl_ls_*_#"; "__epl_part_*_#"; "__fb_t*"; "__fb#"; "__fp_@"; "__f#"
     "__gacc#"; "__gk#"; "__gk#__ngroups"; "__gk#__offsets"; "__growj#"; "__g#"; "__hr_@"; "__hrc_@"; "__i#"
     "__jT_*"; "__ja#"; "__jhad_*"; "__jn_*"; "__jn@_#"; "__jpart#_*"; "__jp#_*"; "__jr#_#"; "__jshr#"
@@ -112,6 +112,9 @@ let closedNames : (string * string) list = [ ]
 /// emission.
 let mintedAvoiding : (string * string) list = [
     "__v#", "CodeGenState.localVarName: avoidUserSpelled against the program's spellings"
+    // a match's subject, read once: an inner match shadows the outer one's, which
+    // no arm reads (an arm's binders are locals of their own)
+    "__scrut", "CodeGenExpr (match): avoidUserSpelled against the program's spellings"
     // CodeGenBinding's band pipeline (a product recurrence's threaded bands):
     // the block and band bounds of one binding
     "__band_#_*", "CodeGenBinding (band pipeline): avoidUserSpelled against the program's spellings"

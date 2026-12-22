@@ -487,6 +487,10 @@ type TypeError =
     // counterexample (Deduce.checkSwapLaw): the witness is rendered
     // "f(a, b) = u but f(b, a) = v". Same code as CommContradictsBody (BL4013).
     | CommContradictsWitness of param1: string * param2: string * witness: string
+    // `where comm(p1, p2)` / `anticomm` over parameters that bind values of
+    // unlike rank (a cell and a row): exchanging them is not a call the kernel
+    // takes, so there is no law to hold. Same code (BL4013).
+    | ClaimOverUnlikeRanks of clause: string * param1: string * rank1: int * param2: string * rank2: int
     // `where anticomm(p1, p2)` on a body disproved the same way: a point where
     // f(b, a) is not -f(a, b) (Deduce.checkSwapLaw, negate = true).
     // Same code (BL4013).

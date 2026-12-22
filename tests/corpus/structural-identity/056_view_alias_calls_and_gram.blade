@@ -1,0 +1,19 @@
+// TEST: View Alias Calls And Gram
+type I = Idx<2>
+let Q: Array<Float64 like I,I> = [[1.0,2.0],[3.0,4.0]]
+function f(x: T^2, y: T^2) where comm(x,y) =
+    method_for(x,y) <@> lambda(a,b) where comm(a,b) -> prodsum(a,b) |> compute
+let S = transpose(Q,[0,1])
+let R = transpose(Q,[0,1])
+let T = R
+let U = T
+let V = transpose(U,[0,1])
+let W = V
+let same = f(S,U)
+let root = f(Q,W)
+let other = f(Q,T)
+let gram_root = gram(Q,transpose(T,[0,1]))
+// EXPECT: same = [[10.0, 14.0], [20.0]]
+// EXPECT: root = [[5.0, 11.0], [25.0]]
+// EXPECT: other = [[7.0, 10.0], [15.0, 22.0]]
+// EXPECT: gram_root = [[5.0, 11.0], [25.0]]

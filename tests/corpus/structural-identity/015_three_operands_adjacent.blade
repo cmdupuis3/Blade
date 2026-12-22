@@ -7,5 +7,5 @@ let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
 let k3 = lambda(a, b, c) where comm(a, b, c) -> reduce(a * b * c, (+))
 let T3 = method_for(Q, transpose(transpose(Q, [0, 1]), [0, 1]), Q) <@> k3 |> compute
 let T0 = method_for(Q, Q, Q) <@> k3 |> compute
-// EXPECT: T3 = [3.0, 6.0, 9.0, 12.0, 12.0, 18.0, 24.0, 27.0, 36.0, 48.0, 28.0, 42.0, 56.0, 63.0, 84.0, 112.0]
-// EXPECT: T0 = [3.0, 6.0, 9.0, 12.0, 12.0, 18.0, 24.0, 27.0, 36.0, 48.0, 28.0, 42.0, 56.0, 63.0, 84.0, 112.0]
+// EXPECT: T3 = [9.0, 19.0, 41.0, 91.0]
+// EXPECT: T0 = [9.0, 19.0, 41.0, 91.0]

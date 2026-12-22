@@ -3187,7 +3187,7 @@ let proveFoldAssociative (inlineFn: IRId -> (IRId list * TypedExpr) option) (res
         // of the body is never captured by a copy of itself).
         let fkId = System.Int32.MinValue + 8200
         let cId = System.Int32.MinValue + 8192
-        let at (k: TypedExprKind) (t: IRType) : TypedExpr = { Kind = k; Type = t; Span = body.Span }
+        let at (k: TypedExprKind) (t: IRType) : TypedExpr = mkTypedSpan k t body.Span
         // fk's own parameters are fresh ids, so an argument that reads a or b
         // is never renamed by the substitution of the other parameter.
         let (q0, q1) = (System.Int32.MinValue + 8210, System.Int32.MinValue + 8211)
@@ -3382,6 +3382,39 @@ let exactKernelLanguage (resolve: IRType -> IRType) (parms: IRId list) (body: Ty
         | _ -> false
     StackGuard.abstainWhenTooDeep (fun () -> ok (Set.ofList parms) body) (fun () -> false)
 
+/// Extra syntax for the strict float law only. Check every statement BEFORE
+/// flattening (including unused ones). The final expression still has to be
+/// in the closed language, and floatPairLaw checks the substituted divisor.
+let floatDivisorBlock (resolve: IRType -> IRType) (parms: IRId list) (body: TypedExpr) =
+    let rec unsigned (e: TypedExpr) =
+        StackGuard.check "type checking" e.Span
+        match e.Kind with
+        | TExprUnaryOp (OpNeg, x) -> unsigned x
+        | _ -> e.Kind
+    let local (bound: Set<IRId>) e =
+        match unsigned e with
+        | TExprVar (_, id, _) -> bound.Contains id
+        | _ -> false
+    let rec check bound stmts (result: TypedExpr) =
+        StackGuard.check "type checking" result.Span
+        match stmts with
+        | TStmtLet b :: rest when not b.IsLetMut && b.Destructure = DSPositional
+                                  && b.SubBindings.IsEmpty && b.PostChecks.IsEmpty
+                                  && (match unsigned b.Value with
+                                      | TExprLit (LitFloat _) -> true
+                                      | _ -> local bound b.Value) ->
+            check (Set.add b.VarId bound) rest result
+        | [] ->
+            match result.Kind with
+            | TExprBinOp (BinOpMode.Elementwise, OpDiv, _, d) when local bound d ->
+                exactKernelLanguage resolve (Set.toList bound @ parms) result
+            | _ -> false
+        | _ -> false
+    match body.Kind with
+    | TExprBlock (_ :: _ as stmts, Some result) ->
+        StackGuard.abstainWhenTooDeep (fun () -> check Set.empty stmts result) (fun () -> false)
+    | _ -> false
+
 /// Are `l` and `r` (closed language, bindings inlined) EXACT MIRRORS under
 /// the exchange of `pi` and `pj`: does `l` evaluated at (y, x) give the bits
 /// `r` gives at (x, y)? `l` and `r` are two different sites of the kernel's
@@ -3557,6 +3590,243 @@ let exactDiagonalZero (resolve: IRType -> IRType) (typeOfVar: IRId -> IRType opt
     StackGuard.abstainWhenTooDeep
         (fun () -> match poly (flattenBindings body) with Some p -> p.IsEmpty | None -> false)
         (fun () -> false)
+
+/// What a kernel of two FLOAT cells is under the exchange and the joint
+/// negation of its two parameters (`floatPairLaw`).
+type FloatPairLaw =
+    { /// The body with its parameters exchanged is the body, up to the order
+      /// of the two operands of a `+` or a `*`.
+      Commutes: bool
+      /// Negating both parameters leaves the value (SEven) or negates it
+      /// (SOdd), up to the sign of a zero.
+      JointSign: SignParity
+      /// k(x, -x) is a zero whenever it is a number.
+      DiagonalZero: bool }
+
+/// Resolve a prefix of signed floating literals for the law query only
+/// (BladeLiteralUses.prefix_substitution). The general let reducer limits
+/// duplication by size. Here every binding is a linear chain of signs over
+/// one literal or earlier binder. Each read shares that immutable tree.
+/// Keep the signs for structural comparison. Do not fold them by parity.
+/// The application still checks syntax and effects on the original body.
+let private floatLawBody (body: TypedExpr) =
+    let rec literal locals (e: TypedExpr) =
+        StackGuard.check "type checking" e.Span
+        match e.Kind with
+        | TExprLit (LitFloat _) -> Some e
+        | TExprVar (_, id, _) -> Map.tryFind id locals
+        | TExprUnaryOp (OpNeg, x) ->
+            literal locals x |> Option.map (fun arg -> { e with Kind = TExprUnaryOp (OpNeg, arg) })
+        | _ -> None
+    let rec collect locals (e: TypedExpr) =
+        StackGuard.check "type checking" e.Span
+        match e.Kind with
+        | TExprLet (_, id, v, rest) ->
+            match literal locals v with
+            | Some value -> collect (Map.add id value locals) rest
+            | None -> None
+        | TExprBlock (stmts, Some result) -> block locals stmts result
+        | _ -> Some (locals, e)
+    and block locals stmts (result: TypedExpr) =
+        StackGuard.check "type checking" result.Span
+        match stmts with
+        | [] -> collect locals result
+        | TStmtLet b :: rest when not b.IsLetMut && b.Destructure = DSPositional
+                                  && b.SubBindings.IsEmpty && b.PostChecks.IsEmpty ->
+            match literal locals b.Value with
+            | Some value -> block (Map.add b.VarId value locals) rest result
+            | None -> None
+        | _ -> None
+    match collect Map.empty body with
+    | Some (locals, result) when not locals.IsEmpty ->
+        // Substitute only in the decision fragment. Unsupported nodes stay
+        // opaque to the law. IDs are unique even when a name is shadowed.
+        let rec visit (e: TypedExpr) =
+            StackGuard.check "type checking" e.Span
+            match e.Kind with
+            | TExprVar (_, id, _) -> Map.tryFind id locals |> Option.defaultValue e
+            | TExprBinOp (m, op, l, r) -> { e with Kind = TExprBinOp (m, op, visit l, visit r) }
+            | TExprUnaryOp (op, x) -> { e with Kind = TExprUnaryOp (op, visit x) }
+            | TExprCompute x -> { e with Kind = TExprCompute (visit x) }
+            | TExprPure x -> { e with Kind = TExprPure (visit x) }
+            | TExprBlock ([], Some x) -> { e with Kind = TExprBlock ([], Some (visit x)) }
+            | _ -> e
+        visit (flattenBindings result)
+    | _ -> flattenBindings body
+
+/// THE PAIR LAW OF A KERNEL OF TWO FLOAT CELLS, read off its tree (owner
+/// ruling 2026-12-21: a deduced antisymmetric result over floats need not
+/// reproduce the dense form at the ulp level). The exact judgments above
+/// answer "one machine computation, bit for bit, whatever a compiler
+/// contracts", which no float sum of two mirror terms is. This one allows the
+/// one difference of the two the ruling allows: THE SIGN OF A ZERO (a
+/// cancelled sum is +0 under either sign). The other, contraction rounding,
+/// it leaves no room for (NOTHING TO CONTRACT below). It proves
+/// nothing by algebra: no association is moved and nothing is cancelled, so
+/// an intermediate that overflows or absorbs in one order does in the other
+/// (a Codex review of a first version, which compared polynomials over the
+/// reals, found both: `((a + 1e308) + b) - 1e308` is a real polynomial that
+/// is commutative, odd and zero on the diagonal, and overflows on it; and a
+/// divisor `((a + 1.0) - a) + 1.0` is the real constant 2 and the float 1).
+///   * FRAGMENT: every node computes in floats; float literals, variables,
+///     `+`, `-`, `*`, unary minus, `abs`, bindings inlined; `/` only by a
+///     NON-ZERO LITERAL -- a divisor that reads a parameter turns the sign
+///     of a zero into the sign of an infinity, and one that is a capture can
+///     be zero. Anything else answers None.
+///   * NOTHING TO CONTRACT: below a `+` or `-` stand only the two
+///     parameters, literals, and sums, negations and `abs` of them -- no `*`
+///     or `/`, no capture, no `x + x` (a product may stand above a sum:
+///     `c * (a + b)`, `(a + b) * abs(a * b)`). A fused multiply-add needs a
+///     product feeding a sum, so such a kernel, evaluated as written on
+///     rounded cells, has ONE value, and no model of what a compiler
+///     contracts inside it is needed. (What a build may still fuse at the
+///     kernel's EDGES is not excluded by this: docs/proofs.md,
+///     BladeFloatMirror, "What is proved, and what is not".) A first cut admitted sums of products and
+///     listed the contractions (a product, or a negated one, fused into its
+///     sum); three Codex passes kept finding spellings a compiler
+///     simplifies exactly and then fuses outside the list (`-(-(a * c)) +
+///     ..`, `x / 2.0 + c`, `(a * c) * 1.0 + ..`, `l - (-(a * c))`, `abs(a *
+///     a) + ..`). `a * a * a + b * b * b` therefore stays dense until such
+///     a kernel can be evaluated with contraction off.
+///   * THE MODEL is proofs/BladeFloatMirror.v (`plain_antisymmetric_cell`,
+///     `plain_diagonal`): under these judgments the value stored for a cell
+///     is, up to the sign of a zero, THE value of the mirrored dense cell,
+///     at every input; and the diagonal is a zero unless an intermediate
+///     overflowed, when it is not a number (which is no Blade value). No
+///     error bound is assumed.
+///   * COMMUTES: node for node, the exchanged tree is the tree with the two
+///     operands of some `+` and `*` in the other order -- each such node
+///     computes the same two values, so without contraction the two orders
+///     are the same bits.
+///   * JOINT SIGN: a parameter is odd; a subtree reading neither is even;
+///     `+` / `-` of two terms of one parity keeps it (a cancelled odd sum is
+///     +0 under both signs: the sign of a zero); `*` and `/` multiply the
+///     parities exactly; unary minus keeps it; `abs` is even.
+///   * DIAGONAL: k(x, -x) is a zero, or not a number, when the body is a
+///     sum `l + r` of a jointly ODD term and its exchange (r at (x, -x) is l
+///     at (-x, x), the negation of l at (x, -x)); a product with such a
+///     factor; a sum or difference of two such; such a term negated, under
+///     `abs`, or divided by a literal. Under contraction a diagonal of
+///     products may be a rounding residue instead of 0: the allowed
+///     difference, which nothing here can enlarge (no divisor can be zero).
+let floatPairLaw (resolve: IRType -> IRType) (typeOfVar: IRId -> IRType option)
+                 (pa: IRId) (pb: IRId) (body: TypedExpr) : FloatPairLaw option =
+    let numOf = exactNumOfNode resolve typeOfVar
+    let reads (e: TypedExpr) = usesVar pa e || usesVar pb e
+    let rec strip (e: TypedExpr) =
+        match e.Kind with
+        | TExprCompute x | TExprPure x | TExprBlock ([], Some x) -> strip x
+        | _ -> e
+    let rec nonZeroLiteral (e: TypedExpr) =
+        StackGuard.check "type checking" e.Span
+        match (strip e).Kind with
+        | TExprLit (LitFloat c) -> litAtWidth (resolve e.Type) c <> 0.0 && float (float32 c) <> 0.0
+        | TExprUnaryOp (OpNeg, x) -> nonZeroLiteral x
+        | _ -> false
+    // The same value by its tree: node for node, the two operands of a `+`
+    // or a `*` in either order (a compiler numbers `a + b` and `b + a` as
+    // one value).
+    let rec identical (l: TypedExpr) (r: TypedExpr) : bool =
+        let (l, r) = (strip l, strip r)
+        match l.Kind, r.Kind with
+        | TExprVar (_, idL, _), TExprVar (_, idR, _) -> idL = idR
+        | TExprLit x, TExprLit y -> x = y
+        | TExprBinOp (BinOpMode.Elementwise, oA, lA, rA), TExprBinOp (BinOpMode.Elementwise, oB, lB, rB) ->
+            oA = oB
+            && ((identical lA lB && identical rA rB)
+                || ((oA = OpAdd || oA = OpMul) && identical lA rB && identical rA lB))
+        | TExprUnaryOp (oA, x), TExprUnaryOp (oB, y) -> oA = oB && identical x y
+        | _ -> false
+    // A term with its unary minuses counted off: (negated an odd number of
+    // times?, what is under them).
+    let rec signedCore (neg: bool) (e: TypedExpr) : bool * TypedExpr =
+        match (strip e).Kind with
+        | TExprUnaryOp (OpNeg, x) -> signedCore (not neg) x
+        | _ -> (neg, strip e)
+    // `l + r` or `l - r` that IS x + x once its signs are counted (`a + a`,
+    // `a - (-a)`, `a + -(-a)`, `(a + b) + (b + a)`): gcc rewrites a doubling
+    // as `2 * x` and may fuse that into the sum around it, which differs
+    // from the sum as written only where the doubling overflows. A guard,
+    // not a proof that no compiler finds another doubling: that case is the
+    // stated overflow exception of the claim.
+    let doubles (subtract: bool) (l: TypedExpr) (r: TypedExpr) : bool =
+        let (nl, cl) = signedCore false l
+        let (nr, cr) = signedCore subtract r
+        nl = nr && identical cl cr
+    // An operand of a sum holds no `*` or `/` and no CAPTURE: only the two
+    // parameters, literals, and sums, negations and `abs` of them. A capture
+    // can be a product at its own binding (`let c = d * e`), which a build
+    // may fuse into this sum past the binding (Codex review: `fma(d, e, 1)`
+    // where `c + 1` was written). (The fragment's node kinds are listed; any
+    // other node answers false, and inFragment refuses it too.)
+    let rec productFree (e: TypedExpr) : bool =
+        match (strip e).Kind with
+        | TExprLit _ -> true
+        | TExprVar (_, id, _) -> id = pa || id = pb
+        | TExprBinOp (BinOpMode.Elementwise, ((OpAdd | OpSub) as op), l, r) ->
+            productFree l && productFree r && not (doubles (op = OpSub) l r)
+        | TExprUnaryOp ((OpNeg | OpMath "abs"), x) -> productFree x
+        | _ -> false
+    let rec inFragment (e: TypedExpr) : bool =
+        StackGuard.check "type checking" e.Span
+        numOf e = XFloat
+        && (match (strip e).Kind with
+            | TExprLit (LitFloat _) | TExprVar _ -> true
+            | TExprBinOp (BinOpMode.Elementwise, ((OpAdd | OpSub) as op), l, r) ->
+                inFragment l && inFragment r && productFree l && productFree r && not (doubles (op = OpSub) l r)
+            | TExprBinOp (BinOpMode.Elementwise, OpMul, l, r) -> inFragment l && inFragment r
+            | TExprBinOp (BinOpMode.Elementwise, OpDiv, l, r) -> inFragment l && nonZeroLiteral r
+            | TExprUnaryOp ((OpNeg | OpMath "abs"), x) -> inFragment x
+            | _ -> false)
+    // `r` is `l` with the two parameters exchanged, up to the operand order
+    // of `+` and `*`.
+    let rec exchanged (l: TypedExpr) (r: TypedExpr) : bool =
+        let (l, r) = (strip l, strip r)
+        match l.Kind, r.Kind with
+        | TExprVar (_, idL, _), TExprVar (_, idR, _) ->
+            (idL = pa && idR = pb) || (idL = pb && idR = pa) || (idL = idR && idL <> pa && idL <> pb)
+        | TExprLit x, TExprLit y -> x = y
+        | TExprBinOp (BinOpMode.Elementwise, oA, lA, rA), TExprBinOp (BinOpMode.Elementwise, oB, lB, rB) when oA = oB ->
+            (match oA with
+             | OpAdd | OpMul -> (exchanged lA lB && exchanged rA rB) || (exchanged lA rB && exchanged rA lB)
+             | OpSub | OpDiv -> exchanged lA lB && exchanged rA rB
+             | _ -> false)
+        | TExprUnaryOp (oA, x), TExprUnaryOp (oB, y) when oA = oB -> exchanged x y
+        | _ -> false
+    let rec parity (e: TypedExpr) : SignParity =
+        if not (reads e) then SEven else
+        let e = strip e
+        let product (x: SignParity) (y: SignParity) =
+            match x, y with
+            | SEven, SEven | SOdd, SOdd -> SEven
+            | SOdd, SEven | SEven, SOdd -> SOdd
+            | _ -> SUnknown
+        match e.Kind with
+        | TExprVar (_, id, _) -> if id = pa || id = pb then SOdd else SEven
+        | TExprBinOp (BinOpMode.Elementwise, (OpAdd | OpSub), l, r) ->
+            (match parity l, parity r with
+             | SEven, SEven -> SEven
+             | SOdd, SOdd -> SOdd
+             | _ -> SUnknown)
+        | TExprBinOp (BinOpMode.Elementwise, (OpMul | OpDiv), l, r) -> product (parity l) (parity r)
+        | TExprUnaryOp (OpNeg, x) -> parity x
+        | TExprUnaryOp (OpMath "abs", x) -> (match parity x with SUnknown -> SUnknown | _ -> SEven)
+        | _ -> SUnknown
+    let rec zeroOnDiagonal (e: TypedExpr) : bool =
+        let e = strip e
+        match e.Kind with
+        | TExprBinOp (BinOpMode.Elementwise, OpAdd, l, r) ->
+            (exchanged l r && parity l = SOdd) || (zeroOnDiagonal l && zeroOnDiagonal r)
+        | TExprBinOp (BinOpMode.Elementwise, OpSub, l, r) -> zeroOnDiagonal l && zeroOnDiagonal r
+        | TExprBinOp (BinOpMode.Elementwise, OpMul, l, r) -> zeroOnDiagonal l || zeroOnDiagonal r
+        | TExprBinOp (BinOpMode.Elementwise, OpDiv, l, _) -> zeroOnDiagonal l
+        | TExprUnaryOp ((OpNeg | OpMath "abs"), x) -> zeroOnDiagonal x
+        | _ -> false
+    let law () =
+        let body = floatLawBody body
+        if not (inFragment body) then None
+        else Some { Commutes = exchanged body body; JointSign = parity body; DiagonalZero = zeroOnDiagonal body }
+    StackGuard.abstainWhenTooDeep law (fun () -> None)
 
 /// Which deduction proved a claimed pair: the parity tables (MIRROR-EXACT:
 /// both orders are the same floating-point computation), the ring normal
@@ -4074,8 +4344,8 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
     // The key is the read's semantic operand key (`arrayKey`, the checker's
     // TypeCheckSupport.witnessArrayKey; plan-identity-transpose-compute 2.5):
     // the binder itself, except that the identity-transparent aliases of one
-    // array -- a top-level deferred alias class, a never-written stored alias
-    // -- share their root's key and so its samples. A written alias is no
+    // array, including copies of one certified view, share samples at
+    // the same orientation. A written alias is no
     // such alias (it keeps its own binder, sampled independently).
     let cellPoolInt = [ 23L; -9L; 31L; 4L; -15L; 27L; 6L; -21L ]
     let cellPoolFloat = [ 0.3125; -1.875; 2.6875; 4.0625; -0.5625; 1.4375; 3.8125; -2.9375 ]
@@ -5800,7 +6070,7 @@ let private checkPackLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                 let elemIds = List.init k (fun i -> System.Int32.MinValue + 16 + i)
                 let elems =
                     elemIds |> List.mapi (fun i id ->
-                        { Kind = TExprVar ($"{packName}[{i}]", id, None); Type = elemType; Span = body.Span })
+                        mkTypedSpan (TExprVar ($"{packName}[{i}]", id, None)) elemType body.Span)
                 let budget = ref 64
                 match unrollPackBody packFn fname packId packName body budget
                           (Map.ofList [ (packId, elems) ]) (Map.ofList [ (packName, elems) ]) body with

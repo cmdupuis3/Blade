@@ -1,0 +1,18 @@
+// TEST: Cells Of A Deferred Map In A Literal, The Forms Every Lane Builds
+// The small forms of 009, which the LLVM lane builds too: a rank-2 and a
+// rank-1 map read by position, a nested literal, a fold's seed.
+let a = Int64([1, 5, 3])
+let d = method_for(a, a) <@> lambda(x, y) -> x * y + x
+let e = method_for(a) <@> lambda(x) -> x * x
+let p = [d(0, 1), d(1, 0)]
+let q = [e(0), e(1) + 1]
+let nested = [[e(2), d(0, 0)], [d(2, 2), 4]]
+let seeded = reduce(a, (+), e(1))
+let t = reduce(e, (+))
+// EXPECT: d = [[2, 6, 4], [10, 30, 20], [6, 18, 12]]
+// EXPECT: e = [1, 25, 9]
+// EXPECT: p = [6, 10]
+// EXPECT: q = [1, 26]
+// EXPECT: nested = [[9, 2], [12, 4]]
+// EXPECT: seeded = 34
+// EXPECT: t = 35

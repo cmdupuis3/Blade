@@ -133,7 +133,7 @@ and rangeFedLambdaParamsWithBounds (modul: TypedModule)
                 tryEvalIntIR ix.Extent |> Option.map (fun m -> haloDemand h (0L, m))
             | Some _ -> None
             | None ->
-            if ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1 then
+            if isDenseAxisKind ix.IxKind && ix.Symmetry = SymNone && ix.Rank <= 1 then
                 tryEvalIntIR ix.Extent |> Option.map (fun n -> (0L, n))
             else None
         | TExprDotDot (lo, hi) ->

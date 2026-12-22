@@ -1,0 +1,6 @@
+// TEST: A Match Subject That Fails Fails Under A Wildcard Arm Too (aborts)
+// No arm reads it, so the C++ lane left it out and answered 1.0.
+let mut n: Int64 = 0
+let v = match 1 / n with
+    | _ -> 1.0
+// ABORT: BL8013

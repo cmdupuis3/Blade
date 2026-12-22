@@ -1,0 +1,28 @@
+// TEST: A Named View Is Keyed Like A Chain Over It
+// A chain over a named view reads through the name to its root (`-(-C)` with
+// `let C = -(-v)` is a chain over `v`). The bare name is keyed the same way,
+// so a neutral chain over a name is that name whatever the name holds: a
+// neutral view is its root (C is v), and a later binding of a view an earlier
+// name already holds is that first name (E is D). Before this the bare name
+// kept its own identity, and `method_for(C, -(-C))` was dense where
+// `method_for(C, C)` was packed -- an explicit SymIdx ascription on it was
+// BL3001 (ChatGPT review of 7c232bd6, finding 2).
+type I = Idx<3>
+let v: Array<Int64 like I> = [2, 5, 9]
+let C = -(-v)
+let plain = method_for(C, C) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let twice = method_for(C, -(-C)) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let root = method_for(v, C) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let declared: Array<Int64 like SymIdx<2, I>> = method_for(C, -(-C)) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let D = -v
+let E = -v
+let named = method_for(E, E) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let expanded = method_for(E, -(-E)) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let both = method_for(D, E) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+// EXPECT: plain = [[4, 10, 18], [25, 45], [81]]
+// EXPECT: twice = [[4, 10, 18], [25, 45], [81]]
+// EXPECT: root = [[4, 10, 18], [25, 45], [81]]
+// EXPECT: declared = [[4, 10, 18], [25, 45], [81]]
+// EXPECT: named = [[4, 10, 18], [25, 45], [81]]
+// EXPECT: expanded = [[4, 10, 18], [25, 45], [81]]
+// EXPECT: both = [[4, 10, 18], [25, 45], [81]]

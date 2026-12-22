@@ -1,0 +1,14 @@
+// TEST: Erased Structural Functions Preserve The Operand's Orbit
+type S = SymIdx<2, 3>
+let Q: Array<Int64 like S> = [[2, 5, 9], [3, 7], [11]]
+let C = Q
+let static one = 1
+let T = transpose(C, [0, 1])
+let R = replicate(one, transpose(replicate(2-1, T), [0, 1]))
+let K = lambda(a,b) where comm(a,b) -> a*b
+let inlineT = method_for(C, transpose(C, [0, 1])) <@> K |> compute
+let namedT = method_for(C, T) <@> K |> compute
+let nested = method_for(Q, R) <@> K |> compute
+// EXPECT: inlineT = [4, 10, 18, 6, 14, 22, 25, 45, 15, 35, 55, 81, 27, 63, 99, 9, 21, 33, 49, 77, 121]
+// EXPECT: namedT = [4, 10, 18, 6, 14, 22, 25, 45, 15, 35, 55, 81, 27, 63, 99, 9, 21, 33, 49, 77, 121]
+// EXPECT: nested = [4, 10, 18, 6, 14, 22, 25, 45, 15, 35, 55, 81, 27, 63, 99, 9, 21, 33, 49, 77, 121]

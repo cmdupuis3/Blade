@@ -902,8 +902,10 @@ let rec genBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilde
         match stripUnits binding.Type, stagedArrayType ctx binding.Value with
         | ArrayElem _, _ | _, None -> binding
         | _, Some t -> { binding with Type = t }
+    let (startCode, ctx, binding) = forceStatementStart ctx binding builder
     let (code, ctx') =
         withLoopLength (fun id -> Map.tryFind id ctx.DeferredComputations) binding.Value (fun () -> genBindingDispatch ctx binding builder)
+    let code = if startCode.IsEmpty then code else startCode @ code
     // Gap G42: a binding whose own C++ name gained TupleChildren holds a FLAT
     // tuple (every emitter that registers children for its own name builds
     // `std::make_tuple(<leaves>)` or aliases one). Record its id so an inline
@@ -917,6 +919,96 @@ let rec genBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilde
          cell.Value <- Set.add binding.Id cell.Value
      | _ -> ())
     (code, ctx')
+
+/// THE STATEMENT PRE-PASS OF THE WHOLE-VALUE FORMS. Every emitter of
+/// genBindingDispatch that renders a part of its value through exprToCpp names
+/// the arrays that part reads, so a deferred map read there by position (`[d(0,
+/// 1), d(1, 0)]`, `P { x = g(0) }`, `sort(d(1), k)`, `0..e(1)`, a fold's seed)
+/// must be stored before the statement (formalism 10.2: a positional read forces
+/// the map where the statement executes it). The scalar path
+/// (genScalarExprBinding) always ran that pre-pass; each whole-value arm ran its
+/// own or none, and the map reached the C++ undeclared (BL9002). It runs HERE,
+/// once, for every such form (startReadsOf lists them), before the form's own
+/// emitter:
+///   1. an ARRAY member of a literal that is a computation with no name of its
+///      own is evaluated into a temporary (materializeLiteralMembers);
+///   2. a named `m |> compute` in a by-name slot (`[e |> compute, a]`) is
+///      evaluated into a temporary (hoistNamedComputeSlots);
+///   3. every other deferred map the form reads by name is forced under its own
+///      name (it prints).
+/// A form that orders its own evaluation (a tuple, a call, an `if`, a let chain,
+/// a loop, a fused fold) is not listed and forces its reads where it always did.
+/// Nothing deferred in scope: only a literal's unnamed maps are evaluated.
+and forceStatementStart (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) : string list * CodeGenContext * IRBinding =
+    let name = bindingCppName binding
+    let (memberCode, ctx, value) = materializeLiteralMembers ctx builder name binding.Value
+    if Map.isEmpty ctx.DeferredComputations then (memberCode, ctx, { binding with Value = value }) else
+    match startReadsOf ctx value with
+    | None -> ([], ctx, binding)
+    | Some _ ->
+        let reads (c: CodeGenContext) (v: IRExpr) = startReadsOf c v |> Option.defaultValue []
+        let (hoistCode, ctx, value) =
+            match hoistNamedComputeSlots ctx builder name (forcedAliasClosure ctx (reads ctx value)) value with
+            | Ok None -> ([], ctx, value)
+            | Ok (Some (code, ctxH, value')) -> (code, ctxH, value')
+            | Error why -> (codegenError ctx (indentStr ctx) why, ctx, value)
+        let (forceCode, ctx) = forceDeferredBindingIds ctx builder ($"{name}__def") (reads ctx value)
+        (memberCode @ hoistCode @ forceCode, ctx, { binding with Value = value })
+
+/// The deferred maps the statement `value` reads by name, for the forms whose
+/// reads genBinding forces at the statement's start (forceStatementStart). None:
+/// the form's own emitter forces its reads -- safe because the forms left out
+/// (scalars, tuples, calls, `if`s, let chains, assignments, loops,
+/// computations, fused folds) each run a pre-pass of their own.
+and startReadsOf (ctx: CodeGenContext) (value: IRExpr) : IRId list option =
+    match value with
+    // a fold's kernel captures are its own emitter's (genReduceBinding)
+    | IRReduce (arr, _, init) ->
+        Some (arr :: Option.toList init |> List.collect (collectDeferredPositionalReads ctx) |> List.distinct)
+    | IRArrayLit _ | IRStructLit _ | IRConstraintCheck _ | IRRange _ | IRProdSum _
+    | IRMask _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _
+    | IRGroupKeys _ | IRGroupBy _ | IRUngroupGrid _ | IRUngroup _ | IRUngroupRows _
+    | IRTranspose _ | IRDecompact _ | IRStack _ | IRJoin _ | IRArrayNegate _ | IRArrayConjugate _
+    | IRGram _ | IRGramApply _ | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ ->
+        Some (collectDeferredPositionalReads ctx value)
+    | _ -> None
+
+/// THE ARRAY MEMBERS OF A LITERAL that are computations with no name of their own
+/// to be stored under: `[L <@> k |> compute, a]`, `P { v = L <@> k }`. Each is
+/// evaluated into a temporary the literal reads. A named `e |> compute` is a
+/// by-name slot's (hoistNamedComputeSlots). A BARE deferred name (`[e, a]`, `P {
+/// v = e }`) is an eager use of `e`, forced under its own name
+/// (collectDeferredPositionalReads), except inside a tuple member, which
+/// evaluates a copy as every tuple does.
+and materializeLiteralMembers (ctx: CodeGenContext) (builder: IRBuilder) (name: string) (value: IRExpr) : string list * CodeGenContext * IRExpr =
+    let mutable accCtx = ctx
+    let mutable k = 0
+    let code = System.Collections.Generic.List<string>()
+    let bindTemp (c: IRExpr) (ty: IRType) =
+        let tmp : IRBinding =
+            { Id = builder.FreshId(); Name = $"{name}__row{k}"; Type = ty; Value = IRCompute c; IsConst = true; IsMutable = false }
+        k <- k + 1
+        let (lines, ctx') = genBinding accCtx tmp builder
+        code.AddRange lines
+        accCtx <- ctx'
+        IRVar (tmp.Id, ty)
+    // WALKER: spine -- follows literal nesting (array, struct, tuple); default = the member judgment, safe because any other member renders its own reads by name and startReadsOf forces those
+    let rec go (inTuple: bool) (e: IRExpr) =
+        match e with
+        | IRArrayLit (es, ty) -> IRArrayLit (List.map (go inTuple) es, ty)
+        | IRStructLit (n, fields) -> IRStructLit (n, fields |> List.map (fun (f, x) -> (f, go inTuple x)))
+        | IRTuple es -> IRTuple (List.map (go true) es)
+        | IRVar _ | IRCompute (IRVar _) when not inTuple -> e
+        | leaf ->
+            match explicitComputeTupleMember accCtx leaf with
+            | Some c -> bindTemp c (inferExprType c)
+            | None when bareDeferredTupleMember accCtx leaf -> bindTemp leaf (inferExprType leaf)
+            | None -> leaf
+    match value with
+    | IRArrayLit _ | IRStructLit _ ->
+        let value' = go false value
+        if k = 0 then ([], ctx, value) else (List.ofSeq code, accCtx, value')
+    | _ -> ([], ctx, value)
 
 // WALKER: evaluator -- emits a binding by its value's form; default = recordUnhandledIRNode + codegenError (a coded refusal), safe because an unlisted form is never emitted as something it is not
 and genBindingDispatch (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) : string list * CodeGenContext =
@@ -1079,13 +1171,11 @@ and genBindingDispatch (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
         genReduceComputeDispatch ctx binding builder ind name compExpr kernelExpr seedExpr
     | IRProdSum _ ->
         // Scalar result; the expression renderer emits the fused-loop IIFE.
-        // That IIFE subscripts every operand BY NAME, so a still-deferred
-        // producer must be materialized first (this arm bypasses
-        // genScalarExprBinding, which is where the pre-pass normally runs).
-        let (forceCode, ctx) = forceDeferredPositionalReads ctx builder ($"{name}__def") binding.Value
+        // That IIFE subscripts every operand BY NAME; a still-deferred one was
+        // materialized at the statement's start (forceStatementStart).
         let code = genScalarBinding ctx name binding.Value binding.Type
         let ctx' = addVarName binding.Id name ctx
-        (forceCode @ code, ctx')
+        (code, ctx')
     | IRArrayLit (elements, arrType) ->
         let code = genArrayLiteral ctx name binding.Name elements arrType
         let ctx' = addVarName binding.Id name ctx
@@ -2557,6 +2647,8 @@ and private genComputeApplyBinding (ctx: CodeGenContext) (binding: IRBinding) (b
                     | IRCompoundMask (IRVar (mid, _)) -> Some mid
                     | _ -> None)
             | _ -> [])
+        // ... and a deferred map a range BOUND reads (`method_for(0..e(1))`)
+        |> List.append (info'.Arrays |> List.collect (function IRRange _ as r -> collectDeferredPositionalReads ctx r | _ -> []))
         |> List.distinct
         |> List.filter (fun id -> Map.containsKey id ctx.DeferredComputations)
         |> forceDeferredBindingIds ctx builder ($"{name}__src")
@@ -3106,6 +3198,10 @@ and private genComputeSequenceBinding (ctx: CodeGenContext) (binding: IRBinding)
     // Result is array indexed by Idx<N> containing the child results
     // IMPORTANT: each child generates against the original ctx, not accumulated,
     // to prevent one child's output from contaminating another's array resolution.
+    // A deferred map the members read by POSITION (`sequence(d(0), d(1))`, a
+    // replicate of `e(1)`) is forced once, before the first member: each child
+    // forced its own, under the one name (a redeclaration, BL9002).
+    let (forceCode, ctx) = forceDeferredPositionalReads ctx builder ($"{name}__def") (IRSequence elems)
     let n = elems.Length
     let childNames = elems |> List.mapi (fun i _ -> $"{name}_{i}")
     // The type each child BINDING is emitted with. Shared with the copy nest
@@ -3235,7 +3331,7 @@ and private genComputeSequenceBinding (ctx: CodeGenContext) (binding: IRBinding)
                 opens @ body @ closes)
             |> List.concat
     let ctx' = { ctx with VarNames = Map.add binding.Id name mergedVarNames }
-    (allCode @ childTypeErrCode @ extentsDeclLines @ [allocDecl] @ assignLines, ctx')
+    (forceCode @ allCode @ childTypeErrCode @ extentsDeclLines @ [allocDecl] @ assignLines, ctx')
 
 
 

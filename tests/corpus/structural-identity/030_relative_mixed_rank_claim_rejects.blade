@@ -1,0 +1,10 @@
+// TEST: Relative Action Mixed Rank Claim (rejects)
+// ERROR: BL4013 @ 9:25
+// ERROR-CONTAINS: here a binds a row and b binds one cell
+// This kernel folds a ROW of its first operand against a CELL of its second:
+// the two positions are different index spaces, not one pair space, so there is
+// no exchange for the claim, or for the relative rule, to speak of.
+type I = Idx<3>
+type J = Idx<2>
+let Q: Array<Float64 like I, J> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+let A1 = method_for(Q, -Q) <@> lambda(a: Float64^1, b) where comm(a, b) -> reduce(a * b, (+)) |> compute

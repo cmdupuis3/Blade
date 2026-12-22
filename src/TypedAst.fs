@@ -118,6 +118,10 @@ and TypedStmt =
     | TStmtForIn of varName: string * varId: IRId * lo: TypedExpr * hi: TypedExpr * body: TypedStmt list
 
 and TypedExpr = {
+    /// A retyping can keep the very same variable or structural chain
+    /// for lowering without preserving the operand's sharing evidence.
+    /// Checked identities return their operand intact, including this flag.
+    IdentityBoundary: bool
     Kind: TypedExprKind
     Type: IRType
     Span: Span
@@ -611,11 +615,11 @@ let (|TNegIntLit|_|) (kind: TypedExprKind) : int64 voption =
 
 /// Create a typed expression with a given kind and type
 let mkTyped kind ty : TypedExpr =
-    { Kind = kind; Type = ty; Span = noSpan }
+    { IdentityBoundary = false; Kind = kind; Type = ty; Span = noSpan }
 
 /// Create a typed expression with span
 let mkTypedSpan kind ty span : TypedExpr = 
-    { Kind = kind; Type = ty; Span = span }
+    { IdentityBoundary = false; Kind = kind; Type = ty; Span = span }
 
 /// Create a typed literal
 let mkLit lit ty = mkTyped (TExprLit lit) ty
@@ -667,7 +671,7 @@ let keptSpineSpan : Span =
 
 /// Mark a fold's spine variable as KEPT (the child of the fused terminal).
 let markKeptSpine (spine: TypedExpr) : TypedExpr =
-    { Kind = TExprCompute spine; Type = spine.Type; Span = keptSpineSpan }
+    mkTypedSpan (TExprCompute spine) spine.Type keptSpineSpan
 
 /// Create a typed variable reference
 let mkVar name varId identity ty = 

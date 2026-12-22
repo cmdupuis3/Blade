@@ -1,0 +1,42 @@
+// TEST: Relative Action Antisymmetric Float Result
+// Owner ruling 2026-12-21: a deduced antisymmetric result over floats need
+// not reproduce the dense form at the ulp level. A kernel of two float cells
+// stores the strict triangle over a stable array beside its negation (rule
+// `relative-action v1`) when the law can be read off its tree: its two
+// orders differ only in the order of the operands of `+` and `*`, it is
+// jointly sign-odd, its diagonal is an odd term plus its exchange (`+`, `-`,
+// `*`, unary minus, `abs`, `/` by a non-zero literal), and no product stands
+// below a sum, so no build can fuse one into it. `a + b` there is the
+// pairwise difference q_i - q_j. Evaluated as written, the stored cell is
+// then the mirrored cell's own value up to the sign of a zero
+// (proofs/BladeFloatMirror.v, `plain_antisymmetric_cell`); the dense twins
+// below (the same applications under a dense ascription, which evaluate
+// every pair) agree cell for cell.
+type I = Idx<4>
+let f: Array<Float64 like I> = [1.0, 2.5, 3.0, -4.0]
+let g: Array<Float32 like I> = [1.0, 2.5, 3.0, -4.0]
+let h: Float64 = 0.5
+let F = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> a + b |> compute
+let FD: Array<Float64 like I, I> = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> a + b |> compute
+let H = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> (a + b) * h / 0.5 |> compute
+let G = method_for(g, -g) <@> lambda(a, b) where comm(a, b) -> 0.25 * (a + b) |> compute
+let W = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> (a + b) * abs(a * b) |> compute
+let WD: Array<Float64 like I, I> = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> (a + b) * abs(a * b) |> compute
+// A swapped read is negated, the diagonal reads the stored zero, and a fold
+// over every logical cell of an antisymmetric array is zero.
+let f12 = F(1, 2)
+let f21 = F(2, 1)
+let f11 = F(1, 1)
+let total = reduce(F, (+), axes = 2)
+let row1 = reduce(decompact(W, 0), (+))
+// EXPECT: F = [[-1.5, -2.0, 5.0], [-0.5, 6.5], [7.0], []]
+// EXPECT: FD = [[0.0, -1.5, -2.0, 5.0], [1.5, 0.0, -0.5, 6.5], [2.0, 0.5, 0.0, 7.0], [-5.0, -6.5, -7.0, 0.0]]
+// EXPECT: H = [[-1.5, -2.0, 5.0], [-0.5, 6.5], [7.0], []]
+// EXPECT: G = [[-0.375, -0.5, 1.25], [-0.125, 1.625], [1.75], []]
+// EXPECT: f12 = -0.5
+// EXPECT: f21 = 0.5
+// EXPECT: f11 = 0.0
+// EXPECT: total = 0.0
+// EXPECT: row1 = [10.25, 65.0, 93.75, -169.0]
+// EXPECT: W = [[-3.75, -6.0, 20.0], [-3.75, 65.0], [84.0], []]
+// EXPECT: WD = [[0.0, -3.75, -6.0, 20.0], [3.75, 0.0, -3.75, 65.0], [6.0, 3.75, 0.0, 84.0], [-20.0, -65.0, -84.0, 0.0]]

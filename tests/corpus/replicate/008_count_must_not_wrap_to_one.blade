@@ -1,0 +1,4 @@
+// TEST: A Large Literal Replication Count Cannot Become A Singleton (rejects)
+let v = Int64([2,3])
+let bad = replicate(4294967297, v)
+// ERROR: BL3007 @ 2:21

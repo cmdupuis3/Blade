@@ -1,0 +1,21 @@
+// TEST: Singleton Replication Preserves A Deferred Root And A Signed View But Respects Writes
+type I = Idx<2>
+let v: Array<Int64 like I> = [2,5]
+let K = lambda(a,b) where comm(a,b) -> a*b
+let g = method_for(v) <@> lambda(a) -> 2*a
+let G = replicate(1, g)
+let deferred = method_for(g,G) <@> K |> compute
+let N = -v
+let A = replicate(1,N)
+let signed = method_for(v,A) <@> lambda(a,b) where comm(a,b) -> a+b |> compute
+let inlineR = method_for(v, replicate(1,v)) <@> K |> compute
+let w: Array<Int64 like I> = [2,5]
+let B = replicate(1,w)
+let before = method_for(w,B) <@> K |> compute
+B(0) = 7
+let after = method_for(w,B) <@> K |> compute
+// EXPECT: deferred = [[16, 40], [100]]
+// EXPECT: signed = [[-3], []]
+// EXPECT: inlineR = [[4, 10], [25]]
+// EXPECT: before = [[4, 10], [10, 25]]
+// EXPECT: after = [[14, 10], [35, 25]]

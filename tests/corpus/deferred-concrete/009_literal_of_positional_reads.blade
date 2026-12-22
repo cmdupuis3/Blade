@@ -1,0 +1,36 @@
+// TEST: An Array Literal Over Cells Of A Deferred Map Forces The Map
+// `[d(0, 1), d(1, 0)]` reads the uncomputed map `d` by position, which forces
+// it at this statement (formalism 10.2): `d` is evaluated under its own name
+// and prints. The literal's emitter rendered `d` by name with nothing forcing
+// it, so the C++ named an undeclared `d` (BL9002) in every form below, while
+// `let p = d(0, 1)` alone worked.
+let a = Int64([1, 5, 3])
+let d = method_for(a, a) <@> lambda(x, y) -> x * y + x
+let e = method_for(a) <@> lambda(x) -> x * x
+let h = method_for(a) <@> lambda(x) -> x + 10
+let g = h
+struct P { v: Int64, w: Int64 }
+
+let p = [d(0, 1), d(1, 0)]
+let nested = [[e(0), d(0, 0)], [d(1, 1), e(1)]]
+let arith = [d(2, 2) * 2 + e(2), 7, reduce(d(1), (+))]
+let branch = [if e(0) > 0 then 1 else 2, 3]
+let of_tuples = [(e(0), 1), (e(1), 2)]
+let through_alias = [g(0), g(2)]
+let fields = P { v = d(0, 1), w = e(2) }
+let packed: Array<Int64 like SymIdx<2, 2>> = [[e(0), e(1)], [e(2)]]
+let as_index = [a(e(0)), 2]
+let t = reduce(e, (+))
+// EXPECT: d = [[2, 6, 4], [10, 30, 20], [6, 18, 12]]
+// EXPECT: e = [1, 25, 9]
+// EXPECT: g = [11, 15, 13]
+// EXPECT: h = [11, 15, 13]
+// EXPECT: p = [6, 10]
+// EXPECT: nested = [[1, 2], [30, 25]]
+// EXPECT: arith = [33, 7, 60]
+// EXPECT: branch = [1, 3]
+// EXPECT: through_alias = [11, 13]
+// EXPECT: fields = P { v = 6, w = 9 }
+// EXPECT: packed = [[1, 25], [9]]
+// EXPECT: as_index = [5, 2]
+// EXPECT: t = 35

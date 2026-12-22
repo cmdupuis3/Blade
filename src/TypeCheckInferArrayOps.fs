@@ -1490,7 +1490,7 @@ and inferReplicate ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) count
         // checkModule pre-pass.
         let n =
             match tC.Kind with
-            | TExprLit (LitInt v) -> Some (int v)
+            | TExprLit (LitInt v) -> Some v
             | _ ->
                 let staticEnv : StaticEval.StaticEnv =
                     { Values = env.StaticValues
@@ -1503,25 +1503,30 @@ and inferReplicate ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) count
                       Segments = Map.empty; Widths = Map.empty
                       Structs = Map.empty }
                 match StaticEval.evalExpr staticEnv StaticEval.maxSteps count with
-                | Ok (StaticEval.SVInt v) -> Some (int v)
+                | Ok (StaticEval.SVInt v) -> Some v
                 | _ -> None
         // Normalize the resolved count to a literal in the typed tree, so the
         // lowering unroll (List.replicate n) sees a concrete factor regardless
         // of how the count was written at the source level.
-        let litCount k = mkTyped (TExprLit (LitInt (int64 k))) tC.Type
+        let litCount k = mkTyped (TExprLit (LitInt k)) tC.Type
         match n with
         | None ->
             Error (StaticValueErr "replicate count must be a compile-time integer (a literal, `let static`, or static-function call)")
-        | Some 1 ->
+        // Test the full static integer before lowering to List.replicate.
+        // Narrowing first would turn 2^32 + 1 into a false identity.
+        | Some k when k > int64 System.Int32.MaxValue ->
+            if count.Span.StartLine > 0 then setCurrentExprSpan count.Span
+            Error (BuiltinArgErr $"replicate count exceeds the supported maximum of {System.Int32.MaxValue}, got {k}")
+        | Some 1L ->
             // replicate(1, c) == c
             Ok tB
-        | Some n when n >= 2 ->
+        | Some n when n >= 2L ->
             let resolved = env.Shared.Subst.Resolve(tB.Type)
             // Create anonymous Idx<N> for the replicate dimension
             let seqIdx = {
                 Id = env.Shared.Builder.FreshId()
                 Rank = 1
-                Extent = IRLit (IRLitInt (int64 n))
+                Extent = IRLit (IRLitInt n)
                 Symmetry = SymNone
                 Tag = Some "__seq"; IxKind = IxKSeq
                 Kind = SDimension

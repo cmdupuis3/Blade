@@ -73,3 +73,10 @@ BladeNestedBorrow.v
 BladeWrapMirror.v
 BladeSharedTransform.v
 BladeStructuralAB.v
+BladeFloatMirror.v
+BladeViewAlias.v
+BladeFloatDecision.v
+BladeErasedViews.v
+BladeLiteralDivisor.v
+BladeTypedProvenance.v
+BladeLiteralUses.v

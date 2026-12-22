@@ -1,0 +1,29 @@
+// TEST: Plain Alias Of A Structural View
+// A copy adds an empty word. Incoming and outgoing operations still
+// compose through it, including when the source is a second name.
+type I = Idx<3>
+let v: Array<Int64 like I> = [2, 5, 9]
+let C = -(-v)
+let B = C
+let packed: Array<Int64 like SymIdx<2,I>> = method_for(v, B) <@> lambda(a,b) where comm(a,b) -> a*b |> compute
+let own = method_for(B, -(-B)) <@> lambda(a,b) where comm(a,b) -> a*b |> compute
+let N = -v
+let N2 = -v
+let D = N2
+let E = D
+let neg = method_for(N, E) <@> lambda(a,b) where comm(a,b) -> a*b |> compute
+let anti = method_for(v, E) <@> lambda(a,b) where comm(a,b) -> a+b |> compute
+let reversed = anti(2,0)
+let fixed = anti(1,1)
+let dense: Array<Int64 like I,I> = method_for(v, B) <@> lambda(a,b) where comm(a,b) -> a*b |> compute
+let g = method_for(v) <@> lambda(a) -> 2*a
+let H = -(-g)
+let K = H
+let deferred = method_for(g,K) <@> lambda(a,b) where comm(a,b) -> a*b |> compute
+// EXPECT: packed = [[4, 10, 18], [25, 45], [81]]
+// EXPECT: own = [[4, 10, 18], [25, 45], [81]]
+// EXPECT: neg = [[4, 10, 18], [25, 45], [81]]
+// EXPECT: reversed = 7
+// EXPECT: fixed = 0
+// EXPECT: dense = [[4, 10, 18], [10, 25, 45], [18, 45, 81]]
+// EXPECT: deferred = [[16, 40, 72], [100, 180], [324]]

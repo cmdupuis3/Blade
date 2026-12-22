@@ -207,6 +207,20 @@ let private sameCellRealization (proof: Blade.SameCellReturn.Certificate) (lets:
         Ok (dn, temps, exprToCpp (Map.add leaf oldName names) k.Body)
     | _ -> Error "the return kernel does not resolve to its certified one-parameter callable"
 
+/// Does a struct type hold array storage in a field, at any depth? Returned by
+/// value, its array fields still point into the pools they were built over.
+let private structHoldsArray (ty: IRType) : bool =
+    let rec go (seen: Set<string>) (t: IRType) =
+        match IR.stripUnits t with
+        | ArrayElem _ -> true
+        | IRTTuple ts -> ts |> List.exists (go seen)
+        | IRTNamed n when not (seen.Contains n) ->
+            (match IR.tryLookupStructFieldsByName n with
+             | Some fields -> fields |> List.exists (snd >> go (seen.Add n))
+             | None -> false)
+        | _ -> false
+    go Set.empty ty
+
 let rec private genFuncBodyScoped
         (ctx: CodeGenContext) (builder: IRBuilder) (names: Map<IRId, string>) (indent: string)
         (sameCell: SameCellCandidate option)
@@ -482,6 +496,16 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
                  noteGroupedBinding id varName gkName
                  currentGrouped <- Map.add varName gkName currentGrouped
              | _ -> ())
+            code
+        | IRCompute (IRVar (gid, _)) when Map.containsKey gid stmtDeferred ->
+            // `let c = g |> compute` over a MODULE map another use keeps under
+            // its own name: a copy of the computation bound to c, as at module
+            // level (`auto c = g` named a map this body never declares).
+            let bodyCtx = { ctx with VarNames = currentNames; Indent = bodyIndent; GroupedArrays = currentGrouped; TupleChildren = currentTupleChildren
+                                     DeferredComputations = stmtDeferred; DeferredAliasOf = currentAliasOf }
+            let tempBinding = { Id = id; Name = varName; Type = inferExprType value; Value = value; IsConst = true; IsMutable = false }
+            let (code, _) = genBinding bodyCtx tempBinding builder
+            currentNames <- Map.add id varName currentNames
             code
         | IRCompute (IRComposeApply _) ->
             // The IRComposeApply half of the arm above. `(o1 >>@ o2) <@> A` as a
@@ -975,7 +999,7 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
         // forwarding it was a g++ rejection ("cannot bind non-const lvalue
         // reference of type 'int64_t&' to a value of type 'long'"), e.g.
         // `reduce(x, lambda(a, b) -> a + b + Float64(n))` with `n = extents(x)`.
-        | IRIf _ when isUnitValue value ->
+        | IRIf _ | IRMatch _ | IRApp _ when isUnitValue value ->
             currentNames <- Map.add id varName currentNames
             [ indent + renderUnitStmts emptySubst currentNames value ]
         | _ when (match inferExprType value with AnyPrimElem ETInt64 -> true | _ -> false) ->
@@ -1123,7 +1147,9 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
                     match ix.Extent with
                     | IRSparseKeys (SkRuntime (IRVar (kid, _))) when Map.containsKey kid currentDeferred && not (acc.Contains kid) -> acc.Add kid
                     | IRCompoundMask (IRVar (mid, _)) when Map.containsKey mid currentDeferred && not (acc.Contains mid) -> acc.Add mid
-                    | _ -> ()
+                    | IRSparseKeys _ | IRCompoundMask _ -> ()
+                    // a run-time BOUND (`method_for(0..e(1))`) reads the map by position
+                    | bound -> collectDeferredPositionalReads probe bound |> List.iter (fun id -> if not (acc.Contains id) then acc.Add id)
             let rec scan (e: IRExpr) =
                 match e with
                 | IRObjectFor _ | IRMethodFor _ | IRComposeObj _ | IRComposeMeth _ | IRCompose _ -> ()
@@ -1201,13 +1227,21 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
              | Some (_ :: _ as ids) when not (callableLetEscapes id) -> ids
              | _ -> [])
         | _ -> []
+    // The owner of what a statement's pre-pass evaluates (setAllocOwner): the let
+    // itself, whose value may hold that storage -- except an array literal over
+    // cells that hold none: it copies them, so the frame frees the holders even
+    // when the literal escapes.
+    let preludeOwner (id: IRId) (value: IRExpr) : IRId option =
+        match value with
+        | IRArrayLit (_, at) when Optimize.holdsNoStorage at.ElemType -> None
+        | _ -> Some id
     let rec emitBodyLet (id: IRId, value: IRExpr) : string list =
         if not (List.isEmpty (namedComputeSlotsOfStmt value)) then emitBodyComputeLet (id, value) else
         let formed = closureFormationForces id value
         if not formed.IsEmpty then formedClosures.Add id |> ignore
         let ids = (moduleDeferredReadsOf value @ formed) |> List.distinct
         if List.isEmpty ids then emitBodyLetCore ctx currentDeferred (id, value) else
-        setAllocOwner (Some id)
+        setAllocOwner (preludeOwner id value)
         let forceCtx = { ctx with VarNames = currentNames; Indent = bodyIndent; GroupedArrays = currentGrouped; TupleChildren = currentTupleChildren
                                   DeferredComputations = currentDeferred; DeferredAliasOf = currentAliasOf }
         let (preCode, ctxF) = forceDeferredBindingIds forceCtx builder $"__v{id}__def" ids
@@ -1247,14 +1281,17 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
     //    its map may fail and the slot sits in a branch of the statement:
     //    decision 6), and the statement renders as any other.
     and emitBodyComputeLet (id: IRId, value: IRExpr) : string list =
-        setAllocOwner (Some id)
+        setAllocOwner (preludeOwner id value)
         let varName = localVarName id
         let probe = stmtProbeCtx ()
         let (operands, positional, captured, structural) = moduleDeferredReadParts value
         let ids = (operands @ positional @ captured @ structural) |> List.distinct
         let excluded = forcedAliasClosure probe ids
         match scalarElemOf (inferExprType value), value with
-        | None, _ ->
+        // (a whole-value form copies its operands' cells into fresh storage, so
+        // no temporary outlives it; a struct's field, alone or in a tuple, keeps
+        // the temporary, whose owner is this let, so it escapes with the value)
+        | None, _ when (startReadsOf probe value).IsNone && (match value with IRTuple _ -> false | _ -> true) ->
             currentNames <- Map.add id varName currentNames
             codegenError probe indent
                 "an `m |> compute` of a module map inside an array-valued (or unit-valued) statement of a function body is not built (review row T18): bind `let c = m |> compute` in a statement of its own first and read `c`"
@@ -1268,7 +1305,7 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
             let (code, _) = genBinding ctxF tempBinding builder
             currentNames <- Map.add id varName currentNames
             preCode @ code
-        | Some _, _ ->
+        | _ ->
             match hoistNamedComputeSlots probe builder varName excluded value with
             | Error why ->
                 currentNames <- Map.add id varName currentNames
@@ -1542,7 +1579,14 @@ or return a scalar and materialize at the call site"
             let bodyCtx = { ctx with VarNames = currentNames; Indent = ctx.Indent + 1
                                      GroupedArrays = currentGrouped
                                      DeferredComputations = currentDeferred
+                                     DeferredAliasOf = currentAliasOf
                                      TupleChildren = currentTupleChildren }
+            // The deferred maps the value reads by name are forced as the
+            // statement pre-pass of a `let` of it would, ahead of the mark
+            // below: their holders are this frame's, freed at the return.
+            let (retForce, bodyCtx) =
+                forceDeferredBindingIds bodyCtx builder "__retdef" (startReadsOf bodyCtx r |> Option.defaultValue [])
+            let stmts = stmts @ retForce
             let tempBinding = {
                 Id = builder.FreshId(); Name = retVarName; Type = inferExprType r
                 Value = forceDeferringForm r; IsConst = false; IsMutable = true
@@ -1761,7 +1805,9 @@ or return a scalar and materialize at the call site"
                         $"{indent}std::copy_n(pool_base({viewName}.data), {retVarName}_n, pool_base({retVarName}.data));" ]
                 stmts @ matCode @ popAllocScopeFrees indent
                 @ [$"{indent}return {retVarName};"]
-            | ArrayElem _ | IRTTuple _ ->
+            // ... and a struct with an array field, which may be storage of this
+            // frame the returned call was handed (`mk(e, k)`)
+            | ty when (match ty with ArrayElem _ | IRTTuple _ -> true | _ -> structHoldsArray ty) ->
                 for n in registeredAllocNames () do
                     if containsIdentToken retStr n then suppressAllocName n
                 stmts @ popAllocScopeFrees indent @ [$"{indent}return {retStr};"]
@@ -1929,6 +1975,27 @@ and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: 
             // and the escape analysis lets the pool leave with the value
             let arrTy = mkArrayArrow ixs (IRTScalar ETInt64) None
             (lets @ [ (tmp, retExpr) ], IRVar (tmp, arrTy))
+        // A returned literal with a STRUCT in it that reads a deferred map (`P {
+        // v = e }`, `[P { v = e |> compute }]`): the field keeps the storage the
+        // map is evaluated into, so the literal is bound to a let that owns it
+        // and escapes (the literal copies an array's cells, never a struct's).
+        | IRStructLit _ | IRArrayLit _ | IRTuple _
+            when not (Map.isEmpty ctx.DeferredComputations)
+                 && existsIRExpr (function IRStructLit _ -> true | _ -> false) retExpr
+                 && existsIRExpr (function IRVar (id, _) -> Map.containsKey id ctx.DeferredComputations | _ -> false) retExpr ->
+            let tmp = builder.FreshId()
+            (lets @ [ (tmp, retExpr) ], IRVar (tmp, inferExprType retExpr))
+        | _ -> (lets, retExpr)
+    // A body that returns nothing ends in a STATEMENT -- a write, a loop, an `if`
+    // or `match` of writes, a call of another such function -- and a statement is
+    // a let of the chain: the return arm of a void body emits no text, so a write
+    // left there was dropped (`function wr(a: mut T^1, i) = { a(i) = 1.0 }`
+    // compiled to an empty function), and an `if` of writes was `return`ed.
+    let (lets, retExpr) =
+        match retExpr with
+        | IRLit IRLitUnit -> (lets, retExpr)
+        | IRCompute e when isUnitValue e -> (lets @ [ (builder.FreshId(), e) ], IRLit IRLitUnit)
+        | _ when isUnitValue retExpr -> (lets @ [ (builder.FreshId(), retExpr) ], IRLit IRLitUnit)
         | _ -> (lets, retExpr)
     let escapes =
         computeScopeEscapes ctx (FuncScope (if isUnitExpr retExpr then None else Some retExpr)) lets
@@ -3455,6 +3522,33 @@ let private genModuleBinding
     let code = code @ eagerFill
     if not (Set.contains binding.Id hoistIds) then (code, ctx')
     else
+        // A demanded DEFERRED map whose value opens with lets (`let A =
+        // method_for(v, -v) <@> k`: the lift pass binds the inline `-v` to a
+        // let of A's own value). Those lets are emitted here, at the binding,
+        // as main() locals, and the deferred form that names them is forced
+        // privately inside the namespace-scope body that reads the map -- a
+        // kernel nested in a kernel, lifted to a free function, spelled a
+        // main() local (BL9002 at g++; ChatGPT review of 7c232bd6, finding
+        // 1: a packed `reduce(A, (+), axes = 2)` is such a nest). Their
+        // declarations move to namespace scope with the map's own; each is
+        // still assigned at this program point, as before.
+        // WALKER: spine -- the lets a module binding's value OPENS with are
+        // exactly the names its emission declares in main() ahead of the
+        // deferred form; any other node declares none here.
+        let rec openingLets (e: IRExpr) : IRId list =
+            match e with
+            | IRLet (id, _, body) -> id :: openingLets body
+            | _ -> []
+        let code =
+            if not (Map.containsKey binding.Id emittedCtx.DeferredComputations) then code
+            else
+                (code, openingLets binding.Value |> List.choose (fun id -> Map.tryFind id emittedCtx.VarNames))
+                ||> List.fold (fun lines letName ->
+                    match tryHoistModuleBindingDecl letName lines with
+                    | Some (decl, rewritten) ->
+                        (moduleGlobalDeclsCell ()).AppendDistinct decl
+                        rewritten
+                    | None -> lines)
         let name = bindingCppName binding
         match tryHoistModuleBindingDecl name code with
         | Some (decl, rewritten) ->

@@ -1261,8 +1261,12 @@ let decompactArray (src: BladeArray) (outType: IRType) : BladeArray =
         let outIdxTys = outArr.IndexTypes
         let outElem = outArr.ElemType
         let totalRank = outIdxTys |> List.sumBy (fun ix -> max 1 ix.Rank)
+        // A fission changes the grouping, never an axis: the result has the
+        // operand's logical extents, axis for axis. (Every axis used to take
+        // the operand's FIRST extent, right only when the leading free dims
+        // share the group's: `2 x SymIdx<2, 3>` came out 2 x 2 x 2.)
         let n = if src.Extents.Length >= 1 then src.Extents[0] else 0L
-        let extents = Array.create totalRank n
+        let extents = if src.Extents.Length = totalRank then Array.copy src.Extents else Array.create totalRank n
         let (osym, ostrict) = buildSymmVecWithStrict outType
         let out =
             if hasRealSymmetry osym then

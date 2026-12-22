@@ -1,0 +1,5 @@
+// TEST: An Evaluated Replication Count Cannot Become A Singleton By Narrowing (rejects)
+let static big: Int64 = 4294967296
+let v = Int64([2,3])
+let bad = replicate(big + 1, v)
+// ERROR: BL3007 @ 3:21

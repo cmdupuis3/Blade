@@ -185,17 +185,19 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
     // adaptLiteralArgs one root on which to learn a non-literal argument.
     // No relation for ^ (its exponent is independent), shaped parameters,
     // signature variables, or literal-only partners.
-    let openValueParam (te: TypedExpr) =
+    let openLambdaValue (te: TypedExpr) =
         match env.Shared.Subst.Resolve te.Type |> IR.stripUnits with
         | IRTInfer v when not (env.Shared.Subst.IsPolymorphicId v)
                           && (env.Shared.Subst.GetLiteralDefault v).IsNone
                           && (env.Shared.Subst.GetElemCast v).IsNone
                           && not (env.Shared.Subst.IsIndexDefault v)
                           && (env.Shared.Subst.GetArityConstraint v).IsNone
-                          && (env.Shared.Subst.GetRankLowerBound v).IsNone
-                          && (env.Shared.LetLambdaParamVars |> Seq.exists (fun p ->
-                              (env.Shared.Subst.Resolve (IRTInfer p) |> IR.stripUnits) = IRTInfer v)) -> Some v
+                          && (env.Shared.Subst.GetRankLowerBound v).IsNone -> Some v
         | _ -> None
+    let openValueParam (te: TypedExpr) =
+        openLambdaValue te |> Option.filter (fun v ->
+            env.Shared.LetLambdaParamVars |> Seq.exists (fun p ->
+                (env.Shared.Subst.Resolve (IRTInfer p) |> IR.stripUnits) = IRTInfer v))
     let fixedNumber (te: TypedExpr) =
         // (a partner with a UNIT says nothing here: fixing the parameter would fix
         // it dimensionless, and `log(x / scale)` then read as a log of 1 / meters)
@@ -205,6 +207,21 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
             | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) as t -> Some t
             | _ -> None
     if mode = Elementwise && (match op with OpAdd | OpSub | OpMul | OpDiv | OpMod -> true | _ -> false) then
+        // Two open PARAMETERS of one lambda have ONE RANK, as the two
+        // variables of a declaration do (below): an inline kernel's
+        // `reduce(a * b, (+))` made only `a` the row, and `b` was then bound to
+        // a cell. The rank alone: their units and element types may differ
+        // (`mass * speed`), so the link is settled when the body is typed
+        // (TypeCheckSupport.settleLambdaRankLinks), not by unifying here. A
+        // captured value (an outer kernel's cell) or a local scalar (a row's
+        // mean, whose variable is the row's ELEMENT) broadcasts: no link.
+        (if env.InLambdaBody then
+            match openLambdaValue tL, openLambdaValue tR with
+            | Some l, Some r when l <> r ->
+                let isOf (v: int) (p: int) = (env.Shared.Subst.Resolve (IRTInfer p) |> IR.stripUnits) = IRTInfer v
+                if env.LambdaParamVars |> List.exists (fun ps -> List.exists (isOf l) ps && List.exists (isOf r) ps) then
+                    env.Shared.LambdaRankLinks.Add(struct (l, r))
+            | _ -> ())
         match openValueParam tL, openValueParam tR with
         | Some l, Some r when l <> r -> unify env.Shared.Subst (IRTInfer l) (IRTInfer r) |> ignore
         | Some l, _ -> fixedNumber tR |> Option.iter (fun t -> unify env.Shared.Subst (IRTInfer l) t |> ignore)

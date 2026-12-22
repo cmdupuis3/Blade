@@ -222,7 +222,7 @@ Full semantics in [features/sql.md](features/sql.md). All implemented and tested
 |---------|--------|-----------------|
 | Symmetric output deduction: `comm` kernel + the SAME array in the commuting positions → `SymIdx` storage and triangular iteration (joint over the compound S-space; distinct groups multiply) | Core | formalism §8.4, §11.2 (the H ∩ Stab law, machine-checked); `corpus/symmetry`, `corpus/arity` |
 | `anticomm` → `AntisymIdx` (strict, sign-tracked, no stored diagonal) | Core | `corpus/symmetry`, `corpus/index-types` |
-| `comm` claims checked: a body refuted by a sign law or a concrete counterexample is refused (§2.4 arithmetic, captured scalars sampled; `anticomm` also needs f(a, a) = 0 on the diagonal) | Core | BL4013; formalism §5.2 |
+| `comm` claims checked: a body refuted by a sign law or a concrete counterexample is refused (§2.4 arithmetic, captured scalars sampled; `anticomm` also needs f(a, a) = 0 on the diagonal), as is one over a row and a cell | Core | BL4013; formalism §5.2 |
 | A `comm` / `anticomm` claim the checker cannot settle (UNEVALUATED: neither proved nor evaluated) is accepted with the warning BL4023 (only a claim that provably contradicts the code is refused); writes are followed in order (a read after a write sees it, both orders from one state, scratch arrays included) and `match` on literals, guards and tuples of scalars is evaluated and proved by cases; literal-directed samples | Core | BL4023; formalism §4; `symmetry/240`-`259` |
 | The claim checker reads folds over index ranges, halo windows and whole outer products, rows of an open element type, sorts, folds with a user kernel, functions that call a parameter, and `match` on sum types; conditions are split by value (a difference, a magnitude, a threshold), and quotients compared over one denominator | Core | G496-G499; formalism §4; `symmetry/270`-`283` |
 | A fold kernel's `comm` / `anticomm` claim gets a verdict (BL4013, or the warning BL4023); a `comm` licence reassociates a fold only for a kernel proved associative (ring normal form, or by cases for a maximum / minimum), else the serial chain in every lane, recorded by `blade plan` | Core | G444; formalism §2.4 *Fold association*; `symmetry/260`-`263` |
@@ -471,7 +471,9 @@ a PARTIAL reduce over compact symmetric/antisymmetric/Hermitian storage
 `reduce(S, (+), axes = r)` over a SymIdx/AntisymIdx group of rank r is the
 full-domain sum over the logical (mirrored) cells (it is rewritten into the
 logical walk `reduce(method_for(range<I>) <@> lambda(i) -> .. f(S(i, j, ..)) ..,
-(+))`, which programs also write directly). Under the reorder licence (every
+(+))`, which programs also write directly). The loops range over `S`'s own index
+type, so the axis needs no declared name: `1..n`, `Idx<n>` and array literals of
+static length take the same fold. Under the reorder licence (every
 level a builtin `+`; not `BLADE_FP_REPRO=1`) both back ends fold that walk in
 ONE pass over the packed pool: one accumulator per orbit class (weights 1/2 at
 rank 2, 1/3/6 at rank 3, `r!/prod(m!)` in general; a strict group's mirrors

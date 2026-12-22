@@ -1796,15 +1796,16 @@ let internal slotIsIntEnumIdx (env: TypeEnv) (ix: IRIndexType) : bool =
     | None -> false
 
 /// The static extent a POSITION subscript into this slot must stay below:
-/// only a plain, dense, one-coordinate slot has one (a compact group's
-/// coordinates, a compound/sparse/tree/ragged slot and an EnumIdx key space
-/// all count something else).
+/// only a dense, one-coordinate slot has one (isDenseAxisKind: an irreps or
+/// sequence axis included; a compact group's coordinates, a
+/// compound/sparse/tree/ragged slot and an EnumIdx key space all count
+/// something else).
 let internal subscriptStaticExtent (env: TypeEnv) (ix: IRIndexType) : int64 option =
     // A `__`-tagged (compiler-kind) slot's extent may be a placeholder that
     // folds later (an anonymous `0..n` range reads 0 while typed), so only a
     // user-visible slot is range-checked.
-    let synthetic = match ix.Tag with Some t -> isKindSentinelTag t | None -> false
-    if ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1 && not (slotIsEnumIdx env ix)
+    let synthetic = ix.IxKind = IxKPlain && (match ix.Tag with Some t -> isKindSentinelTag t | None -> false)
+    if isDenseAxisKind ix.IxKind && ix.Symmetry = SymNone && ix.Rank <= 1 && not (slotIsEnumIdx env ix)
        && not synthetic
     then Blade.IRPrint.tryEvalIntIR ix.Extent
     else None
@@ -1878,8 +1879,8 @@ let internal subscriptClassOrRangeError (env: TypeEnv) (synthetic: bool) (ix: IR
         | None when synthetic -> None
         | None ->
             match subscriptLiteralValue tArg with
-            | Some v when v < 0L && ix.IxKind = IxKPlain
-                          && not (match ix.Tag with Some t -> isKindSentinelTag t | None -> false) ->
+            | Some v when v < 0L && isDenseAxisKind ix.IxKind
+                          && not (ix.IxKind = IxKPlain && (match ix.Tag with Some t -> isKindSentinelTag t | None -> false)) ->
                 Some (SubscriptOutOfRange (v, None, ppIndexType ix))
             | Some v ->
                 (match subscriptStaticExtent env ix |> Option.orElse (compactCoordExtent ix) with
@@ -5873,7 +5874,11 @@ let aliasRootOf (env: TypeEnv) (name: string) (vid: IRId) : (string * IRId) opti
 /// found two (the sharing one here, the stored-alias one beside
 /// witnessArrayKey), and the later would have shadowed the earlier for every
 /// inference site typed after it.
-let loopOperandIdentity (env: TypeEnv) (name: string) (vid: IRId) : ArrayIdentity =
+///
+/// This is the identity of the NAME. `loopOperandIdentity` below, which every
+/// former calls, first reads a named structural view through to the array it
+/// holds.
+let private nameOperandIdentity (env: TypeEnv) (name: string) (vid: IRId) : ArrayIdentity =
     if env.DenseAscription then AIDAlias (AIDLiteral (env.Shared.Builder.FreshId()), name) else
     match env.Shared.SharingParamIdentities.TryGetValue vid with
     | true, shared when (match Map.tryFind name env.Variables with
@@ -5978,6 +5983,7 @@ and internal structuralChainOf (env: TypeEnv) (te: TypedExpr) : StructuralChain 
 
 and private structuralViewOf (env: TypeEnv) (allowBare: bool) (te: TypedExpr) : StructuralChain option =
     let rec peel (acc: Blade.StructuralTransform.TnfOp list) (e: TypedExpr) =
+        if e.IdentityBoundary then (acc, e) else
         match e.Kind with
         | TExprTranspose (inner, d1, d2) -> peel (Blade.StructuralTransform.TnfSwap (d1, d2) :: acc) inner
         | TExprArrayNegate inner -> peel (Blade.StructuralTransform.TnfNeg :: acc) inner
@@ -5985,7 +5991,7 @@ and private structuralViewOf (env: TypeEnv) (allowBare: bool) (te: TypedExpr) : 
         | _ -> (acc, e)
     match peel [] te with
     | [], _ when not allowBare -> None
-    | ops, ({ Kind = TExprVar (name, vid, _) } as b) ->
+    | ops, ({ Kind = TExprVar (name, vid, _); IdentityBoundary = false } as b) ->
         (match IR.stripUnits (env.Shared.Subst.Resolve b.Type) with
          | ArrayElem at when not at.IsVirtual && not at.IndexTypes.IsEmpty ->
              let rank = at.IndexTypes |> List.sumBy (fun ix -> max 1 ix.Rank)
@@ -6004,7 +6010,8 @@ and private structuralViewOf (env: TypeEnv) (allowBare: bool) (te: TypedExpr) : 
                  | true, (rootName, rootVid, qual, viewOps)
                      when not env.InCallableBody && qual = env.ModuleQualifier
                           && not (name.Contains ".") && resolves name vid && resolves rootName rootVid ->
-                     (rootName, rootVid, viewOps @ ops, Some $"`{name}` = {structuralChainText rootName viewOps}")
+                     let combined = if ops.IsEmpty then viewOps else viewOps @ ops
+                     (rootName, rootVid, combined, Some $"`{name}` = {structuralChainText rootName viewOps}")
                  | _ -> (name, vid, ops, None)
              let ops = if realElem then ops |> List.filter (fun o -> o <> Blade.StructuralTransform.TnfConj) else ops
              let inRange = ops |> List.forall (function
@@ -6064,6 +6071,59 @@ let internal structuralRootStability (env: TypeEnv) (name: string) (vid: IRId) :
              r)
     | _ ->
         Error $"`{name}` is not a module array v1 proves stable (a pure deferred map, or a stored array -- an array literal, a `|> compute`, a declared function's call result -- that nothing in the program writes)"
+
+/// THE identity of a loop former's VARIABLE operand. A bare variable that is
+/// a NAMED STRUCTURAL VIEW (StructuralViewBinders: `let C = -(-v)`, `let E =
+/// -v`) is keyed exactly as a chain written over it is (structuralChainIdentity
+/// reads `-(-C)` through `C` to `v`), so a neutral chain over a name is that
+/// name whatever the name holds: a neutral view is its ROOT, and a later
+/// binding of a view an earlier name already holds is that FIRST name
+/// (`let D = -v; let E = -v`: `E` is `D`). Before this the bare name kept its
+/// own identity while the chain went to the root, and `method_for(C, -(-C))`
+/// was dense where `method_for(C, C)` was packed (ChatGPT review of 7c232bd6,
+/// finding 2). The view's own first name, a name that is no view, and a root
+/// not proved stable here keep the name's identity (nameOperandIdentity), as
+/// do a dense ascription's re-check and a callable body, where no chain is
+/// read through either. Records nothing: the chain rule records chains.
+let loopOperandIdentity (env: TypeEnv) (name: string) (vid: IRId) : ArrayIdentity =
+    let own () = nameOperandIdentity env name vid
+    let resolves (n: string) (v: IRId) =
+        match Map.tryFind n env.Variables with
+        | Some vi -> vi.VarId = v
+        | None -> false
+    if env.DenseAscription || env.InCallableBody || name.Contains "." then own () else
+    match env.Shared.StructuralViewBinders.TryGetValue vid with
+    | true, (rootName, rootVid, qual, viewOps) when qual = env.ModuleQualifier && resolves name vid && resolves rootName rootVid ->
+        let arrayType =
+            Map.tryFind name env.Variables
+            |> Option.bind (fun vi ->
+                match IR.stripUnits (env.Shared.Subst.Resolve vi.Type) with
+                | ArrayElem at when not at.IsVirtual && not at.IndexTypes.IsEmpty -> Some at
+                | _ -> None)
+        (match arrayType, structuralRootStability env rootName rootVid with
+         | Some at, Ok _ ->
+             let rank = at.IndexTypes |> List.sumBy (fun ix -> max 1 ix.Rank)
+             let realElem =
+                 match IR.stripUnits (env.Shared.Subst.Resolve at.ElemType) with
+                 | IRTScalar (ETComplex64 | ETComplex128) -> false
+                 | IRTScalar _ -> true
+                 | _ -> false
+             let ops = if realElem then viewOps |> List.filter (fun o -> o <> Blade.StructuralTransform.TnfConj) else viewOps
+             let p, a = Blade.StructuralTransform.summarize rank ops
+             let classId =
+                 match aliasRootOf env rootName rootVid with
+                 | Some (_, classVid) -> classVid
+                 | None -> rootVid
+             if p = Array.init rank id && not a.Negated && not a.Conjugated then
+                 AIDAlias (nameOperandIdentity env rootName rootVid, name)
+             else
+                 match env.Shared.StructuralViewNames.TryGetValue (structuralViewKey classId p a) with
+                 | true, (_, viewVid) when viewVid = vid -> own ()
+                 | true, (viewName, viewVid) when resolves viewName viewVid ->
+                     AIDAlias (nameOperandIdentity env viewName viewVid, name)
+                 | _ -> AIDAlias (AIDMapped (nameOperandIdentity env rootName rootVid, List.ofArray p, a.Negated, a.Conjugated), name)
+         | _ -> own ())
+    | _ -> own ()
 
 /// THE identity of a CHAIN operand (structuralChainOf), or None when the
 /// operand is no chain or its root is not proved stable (the caller then
@@ -6125,13 +6185,23 @@ let internal structuralChainIdentity (env: TypeEnv) (te: TypedExpr) : ArrayIdent
 /// proof holds over the new name itself -- the binding is a stored copy of
 /// the view, equal to it for as long as neither is written. The first view
 /// with a given summary over a root names that view (StructuralViewNames); a
-/// later binding of the same view keeps its own identity. A NEUTRAL chain
+/// later binding joins that first name, including a plain alias of the view.
+/// A plain alias adds no operations (BladeViewAlias.resolve_key). A NEUTRAL chain
 /// names nothing (its summary is the root's own). Records the verdict as
 /// `[structural-identity v1]`.
 let recordStructuralViewMember (env: TypeEnv) (mutability: BindingMut) (hasAscription: bool)
-                               (nameSpan: Blade.Ast.Span) (varId: IRId) (name: string) (tValue: TypedExpr) : unit =
+                               (surfaceVar: string option) (nameSpan: Blade.Ast.Span) (varId: IRId)
+                               (name: string) (tValue: TypedExpr) : unit =
     if not env.InCallableBody && not env.DenseAscription then
-        match structuralChainOf env tValue with
+        // An empty word is meaningful here only over an already certified
+        // view. Ordinary aliases and expressions simplified to variables
+        // must still go through their original admission rules.
+        let candidate =
+            match tValue.Kind, surfaceVar with
+            | TExprVar (src, vid, _), Some surf when src = surf && env.Shared.StructuralViewBinders.ContainsKey vid ->
+                structuralOperandOf env tValue |> Option.filter (fun c -> c.Through.IsSome)
+            | _ -> structuralChainOf env tValue
+        match candidate with
         | None -> ()
         | Some chain ->
             let record (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
@@ -6174,21 +6244,15 @@ let recordStructuralViewMember (env: TypeEnv) (mutability: BindingMut) (hasAscri
 /// the sharing partition of a call.
 let internal operandIdentityOpt (env: TypeEnv) (te: TypedExpr) : ArrayIdentity option =
     match te.Kind with
-    | TExprVar (name, vid, _) -> Some (loopOperandIdentity env name vid)
+    | TExprVar (name, vid, _) when not te.IdentityBoundary -> Some (loopOperandIdentity env name vid)
     | _ -> structuralChainIdentity env te
 
-/// The identity of a non-variable operand: its chain identity, or a FRESH
-/// literal identity (equal to nothing else), as every former minted before.
-let internal chainOrFreshIdentity (env: TypeEnv) (te: TypedExpr) : ArrayIdentity =
-    match structuralChainIdentity env te with
+/// Unknown occurrences never share, even when the typed node is reused by
+/// tuple expansion. Calls leave the same slot unknown to their classifier.
+let internal operandIdentity env te =
+    match operandIdentityOpt env te with
     | Some id -> id
     | None -> AIDLiteral (env.Shared.Builder.FreshId())
-
-/// The identity of any operand expression (operandIdentityOpt, else fresh).
-let internal operandIdentity (env: TypeEnv) (te: TypedExpr) : ArrayIdentity =
-    match te.Kind with
-    | TExprVar (name, vid, _) -> loopOperandIdentity env name vid
-    | _ -> chainOrFreshIdentity env te
 
 // ---------------------------------------------------------------------------
 // SHARING-PARTITION INSTANCES (docs/plans/plan-identity-transpose-compute.md
@@ -6264,7 +6328,7 @@ let internal noteSharingRelevance (env: TypeEnv) (srcEnv: TypeEnv) (funcVarId: I
         | None -> false
     let paramOf (e: TypedExpr) =
         match e.Kind with
-        | TExprVar (_, vid, _) -> Map.tryFind vid byVar
+        | TExprVar (_, vid, _) when not e.IdentityBoundary -> Map.tryFind vid byVar
         | _ -> None
     let relevant = System.Collections.Generic.HashSet<int>()
     let noteGroup (ps: int list) =
@@ -9699,8 +9763,35 @@ let internal settleArrowApps (env: TypeEnv) (all: bool) : (Span * TypeError) lis
         | _ -> (i, s))
     |> List.map snd
 
-/// R10: settle the OPEN-ARGUMENT LINKS (SharedTables.OpenArgLinks) whose argument
-/// is decided now (`final`: every one left). A NON-number -- a Bool, a String,
+/// Settle the RANK LINKS of a typed lambda body (SharedTables.LambdaRankLinks):
+/// two open parameters that met in elementwise arithmetic have one rank, so when a
+/// fold made one of them an array, the other is an array over the same axes,
+/// with its own element type and unit. The declaration's rule (formalism 4: two
+/// generic variables mixed by arithmetic are one variable), read on rank only:
+/// without it `lambda(a, b) -> reduce(a * b, (+))` over two matrices bound a row
+/// to `a` and a cell to `b`. To a fixed point, since `(a * b) * c` links `a` to
+/// both; a link neither side of which is decided stays for the enclosing lambda.
+let internal settleLambdaRankLinks (env: TypeEnv) : unit =
+    let links = env.Shared.LambdaRankLinks
+    let resolved v = env.Shared.Subst.Resolve (IRTInfer v) |> IR.stripUnits
+    let shapeLike (arr: IRArrayType) (openVar: int) =
+        let like = mkArrayLike { arr with ElemType = env.Shared.Builder.FreshInferType() }
+        unify env.Shared.Subst (IRTInfer openVar) like |> ignore
+    let mutable progressed = links.Count > 0
+    while progressed do
+        progressed <- false
+        let pending = List.ofSeq links
+        links.Clear()
+        for struct (l, r) in pending do
+            match resolved l, resolved r with
+            | ArrayElem arr, IRTInfer v
+            | IRTInfer v, ArrayElem arr when not (env.Shared.Subst.IsPolymorphicId v) ->
+                shapeLike arr v
+                progressed <- true
+            | IRTInfer a, IRTInfer b when a <> b -> links.Add(struct (l, r))
+            | _ -> ()
+
+/// R10: settle the OPEN-ARGUMENT LINKS (SharedTables.OpenArgLinks) whose argument/// is decided now (`final`: every one left). A NON-number -- a Bool, a String,
 /// an index value, a struct or sum value -- decides the parameter, as the same
 /// argument written with its type would have at the call; a parameter that
 /// cannot take it (decided a number since) is refused at the argument. A
@@ -11179,7 +11270,7 @@ let recordDeferredAliasMember (env: TypeEnv) (isPlainLet: bool) (hasAscription: 
 ///     because identity is decided here and the write may come later in the
 ///     source) holds for the root, the alias's source and the alias.
 /// Every candidate alias (a plain top-level `let B = A` of an array binding of
-/// this module that is not a deferred class member) records its verdict in
+/// this module outside the deferred and structural classes) records its verdict in
 /// Types.StoredAliasIdentity, which Lowering reports as `[alias-identity v1]`.
 let recordStoredAliasMember (env: TypeEnv) (mutability: BindingMut) (hasAscription: bool)
                             (surfaceVar: string option) (varId: IRId) (name: string)
@@ -11228,6 +11319,9 @@ let recordStoredAliasMember (env: TypeEnv) (mutability: BindingMut) (hasAscripti
              | Error _ -> ())
             record rootName rootVid verdict
         | true, _ -> ()
+        // The structural rule already recorded this copy. A non-neutral
+        // view has its own cells, so never put its base in StoredAliasRoots.
+        | _ when env.Shared.StructuralViewBinders.ContainsKey varId -> ()
         | _ ->
             // An array binding of this module that is no stored root (a
             // deferred-form-free view, a provider value, a tuple element, a
@@ -11248,15 +11342,27 @@ let recordStoredAliasMember (env: TypeEnv) (mutability: BindingMut) (hasAscripti
 /// THE comm/anticomm witness's key for a CAPTURED ARRAY read (formalism 4,
 /// the sampler; plan-identity-transpose-compute 2.5): reads are sampled by
 /// semantic operand key, so the identity-transparent aliases of one array
-/// (aliasRootOf) share samples -- a law true only because two names hold the
+/// (ordinary aliases and equal named views) share samples. A law true only because two names hold the
 /// same cells is a law about one array. Every other binder keys by itself
 /// (sampled independently, as before), and captured SCALARS are not routed
 /// through here at all.
 let witnessArrayKey (env: TypeEnv) : string -> IRId -> IRId =
     fun name vid ->
-        match aliasRootOf env name vid with
-        | Some (_, rootVid) -> rootVid
-        | None -> vid
+        // Use the first binder of this orientation, not the underlying
+        // storage root. A negative or transposed view is a different sample.
+        if env.Shared.StructuralViewBinders.ContainsKey vid && not env.InCallableBody then
+            let rec representative = function
+                | AIDAlias (parent, _) -> representative parent
+                | AIDVariable n when n <> name ->
+                    Map.tryFind n env.Variables |> Option.map _.VarId |> Option.defaultValue vid
+                | _ -> vid
+            // Dense ascription separates the loop operands for layout only.
+            // It must not invalidate a law about captured values.
+            representative (loopOperandIdentity { env with DenseAscription = false } name vid)
+        else
+            match aliasRootOf env name vid with
+            | Some (_, rootVid) -> rootVid
+            | None -> vid
 
 /// Rejection message shared by the two orientations of the same unimplemented
 /// shape: a `zip(...)` sitting beside other arrays in ONE operand pack

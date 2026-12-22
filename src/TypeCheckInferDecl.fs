@@ -300,16 +300,19 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
         (match binding.Pattern.Kind with
          | PatternKind.PatVar _ ->
              env.Shared.ModuleLetBinders.Add varId |> ignore
-             let surfaceVar = match binding.Value.Kind with ExprKind.ExprVar s -> Some s | _ -> None
+             let surfaceVar =
+                 match tValue.Kind with
+                 | TExprVar (n, _, _) when not tValue.IdentityBoundary -> Some n
+                 | _ -> None
              recordDeferredAliasMember env (binding.Mutability = BindLet) binding.Type.IsSome
                                        surfaceVar varId name tValue
-             // ... and top-level STORED alias classes (plan 2.1, second
-             // step): a never-written `let B = A` over a stored array.
+             // A plain alias of a certified view inherits its orientation.
+             // Decide this first so the stored rule cannot report a spurious
+             // refusal for a copy the structural rule already admitted.
+             recordStructuralViewMember env binding.Mutability binding.Type.IsSome
+                                        surfaceVar binding.Pattern.Span varId name tValue
              recordStoredAliasMember env binding.Mutability binding.Type.IsSome
                                      surfaceVar varId name tValue
-             // ... and NAMED STRUCTURAL VIEWS (formalism 8.3): a never-written
-             // `let C = transpose(M, ..)` over a stable root names that view.
-             recordStructuralViewMember env binding.Mutability binding.Type.IsSome binding.Pattern.Span varId name tValue
          | _ -> ())
 
         // A module-level let-bound lambda is a callee like a declared

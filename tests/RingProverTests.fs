@@ -93,7 +93,7 @@ let rec private eval (env: int64[]) (p: P) : int64 =
 
 let private i64 = IRTScalar ETInt64
 let private ids = [| 1_900_000_001; 1_900_000_002; 1_900_000_003 |]
-let private ex (k: TypedExprKind) : TypedExpr = { Kind = k; Type = i64; Span = noSpan }
+let private ex (k: TypedExprKind) : TypedExpr = { Kind = k; Type = i64; Span = noSpan; IdentityBoundary = false }
 
 /// The typed body of a polynomial (variable k is binder ids[k]).
 let rec private typed (p: P) : TypedExpr =
@@ -218,7 +218,7 @@ let runRingProverTests () : BlockResult =
         match w with
         | WP p -> typed p
         | WIf (a, b, op, t, f) ->
-            let c = { Kind = TExprBinOp (Elementwise, cmpOp op, typed (V a), typed (V b)); Type = IRTScalar ETBool; Span = noSpan }
+            let c = { Kind = TExprBinOp (Elementwise, cmpOp op, typed (V a), typed (V b)); Type = IRTScalar ETBool; Span = noSpan; IdentityBoundary = false }
             ex (TExprIf (c, wTyped t, wTyped f))
     let mutable caseProofs = 0
     let mutable caseUnsound = []
@@ -268,8 +268,8 @@ let runRingProverTests () : BlockResult =
     let rec rTyped (r: Rd) : TypedExpr =
         match r with
         | RP p -> typed p
-        | RT (a, b) -> ex (TExprIndex ({ Kind = TExprVar ("T", tId, None); Type = arrT; Span = noSpan }, [ typed (V a); typed (V b) ], None))
-        | RA (a, b) -> ex (TExprIndex ({ Kind = TExprVar ("A", aId, None); Type = arrA; Span = noSpan }, [ typed (V a); typed (V b) ], None))
+        | RT (a, b) -> ex (TExprIndex ({ Kind = TExprVar ("T", tId, None); Type = arrT; Span = noSpan; IdentityBoundary = false }, [ typed (V a); typed (V b) ], None))
+        | RA (a, b) -> ex (TExprIndex ({ Kind = TExprVar ("A", aId, None); Type = arrA; Span = noSpan; IdentityBoundary = false }, [ typed (V a); typed (V b) ], None))
         | RAdd (x, y) -> ex (TExprBinOp (Elementwise, OpAdd, rTyped x, rTyped y))
         | RMul (x, y) -> ex (TExprBinOp (Elementwise, OpMul, rTyped x, rTyped y))
     let rec rSwap (r: Rd) : Rd =
@@ -346,7 +346,7 @@ let runRingProverTests () : BlockResult =
     // every law the case split or the rational form proves is checked at a grid
     // of points (equal, opposite, both zeros) wherever both sides are finite.
     let f64 = IRTScalar ETFloat64
-    let fx (k: TypedExprKind) : TypedExpr = { Kind = k; Type = f64; Span = noSpan }
+    let fx (k: TypedExprKind) : TypedExpr = { Kind = k; Type = f64; Span = noSpan; IdentityBoundary = false }
     let fv (k: int) = fx (TExprVar ($"x{k}", ids[k], None))
     let flit (c: float) = fx (TExprLit (LitFloat c))
     let fbin (op: BinOp) (a: TypedExpr) (b: TypedExpr) = fx (TExprBinOp (Elementwise, op, a, b))
@@ -393,7 +393,7 @@ let runRingProverTests () : BlockResult =
             | _ -> fbin OpDiv (fgen (depth - 1) div) (fgen (depth - 1) div)
     let fcond () : TypedExpr =
         let op = cmpOp (rng.Next 6)
-        let pair a b = { Kind = TExprBinOp (Elementwise, op, a, b); Type = IRTScalar ETBool; Span = noSpan }
+        let pair a b = { Kind = TExprBinOp (Elementwise, op, a, b); Type = IRTScalar ETBool; Span = noSpan; IdentityBoundary = false }
         let c = flit (float (rng.Next 5 - 2) * 0.5)
         match rng.Next 7 with
         | 0 -> pair (fv 0) (fv 1)
@@ -479,7 +479,7 @@ let runRingProverTests () : BlockResult =
     // near Int32.MaxValue / MinValue.
     let i32t = IRTScalar ETInt32
     let rec typed32 (p: P) : TypedExpr =
-        let e32 (k: TypedExprKind) : TypedExpr = { Kind = k; Type = i32t; Span = noSpan }
+        let e32 (k: TypedExprKind) : TypedExpr = { Kind = k; Type = i32t; Span = noSpan; IdentityBoundary = false }
         match p with
         | V k -> e32 (TExprVar ($"x{k}", ids[k], None))
         | C c -> e32 (TExprLit (LitInt c))
@@ -525,15 +525,15 @@ let runRingProverTests () : BlockResult =
     // A body mixing Int32 and Int64 (a widening cast inside) abstains.
     let mixed =
         ex (TExprBinOp (Elementwise, OpMul,
-                        ex (TExprUnaryOp (OpCast "Int64", { Kind = TExprVar ("x0", ids[0], None); Type = i32t; Span = noSpan })),
-                        ex (TExprUnaryOp (OpCast "Int64", { Kind = TExprVar ("x1", ids[1], None); Type = i32t; Span = noSpan }))))
+                        ex (TExprUnaryOp (OpCast "Int64", { Kind = TExprVar ("x0", ids[0], None); Type = i32t; Span = noSpan; IdentityBoundary = false })),
+                        ex (TExprUnaryOp (OpCast "Int64", { Kind = TExprVar ("x1", ids[1], None); Type = i32t; Span = noSpan; IdentityBoundary = false }))))
     record (Deduce.ringPairLaws noInline [ (ids[0], ids[1]) ] mixed |> List.head = Some Deduce.PInv)
         "ring normal form: a product of two widened Int32 values is commutative (each cast an atom)" ""
     // ... and no ring law crosses the cast: Int64(x - y) is not -Int64(y - x)
     // where the Int32 difference wraps to its minimum.
     let widened =
-        ex (TExprUnaryOp (OpCast "Int64", { Kind = TExprBinOp (Elementwise, OpSub, { Kind = TExprVar ("x0", ids[0], None); Type = i32t; Span = noSpan },
-                                                                 { Kind = TExprVar ("x1", ids[1], None); Type = i32t; Span = noSpan }); Type = i32t; Span = noSpan }))
+        ex (TExprUnaryOp (OpCast "Int64", { Kind = TExprBinOp (Elementwise, OpSub, { Kind = TExprVar ("x0", ids[0], None); Type = i32t; Span = noSpan; IdentityBoundary = false },
+                                                                 { Kind = TExprVar ("x1", ids[1], None); Type = i32t; Span = noSpan; IdentityBoundary = false }); Type = i32t; Span = noSpan; IdentityBoundary = false }))
     record ((Deduce.ringPairLaws noInline [ (ids[0], ids[1]) ] widened |> List.head).IsNone)
         "ring normal form: a widened Int32 difference is not proved anticommutative" ""
     // THE OUTSIDE REVIEW'S SIX (lane s batch 4), through the whole checker.
@@ -734,8 +734,8 @@ let runRingProverTests () : BlockResult =
         "residue E2: a true anticomm claim on two AntisymIdx parameters is PROVED, its diagonal evaluated on antisymmetric samples" ""
     // Int32 antisymmetric bodies at the wrap boundary, straight to the evaluator
     // (true under 32-bit wrapping; a 64-bit step anywhere would refute the first).
-    let v32 (k: int) : TypedExpr = { Kind = TExprVar ($"x{k}", ids[k], None); Type = i32t; Span = noSpan }
-    let e32 (k: TypedExprKind) : TypedExpr = { Kind = k; Type = i32t; Span = noSpan }
+    let v32 (k: int) : TypedExpr = { Kind = TExprVar ($"x{k}", ids[k], None); Type = i32t; Span = noSpan; IdentityBoundary = false }
+    let e32 (k: TypedExprKind) : TypedExpr = { Kind = k; Type = i32t; Span = noSpan; IdentityBoundary = false }
     let lit32 (c: int64) = e32 (TExprLit (LitInt c))
     let diff32 = e32 (TExprBinOp (Elementwise, OpSub, v32 0, v32 1))
     let boundary =

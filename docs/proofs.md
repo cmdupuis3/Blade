@@ -1,7 +1,7 @@
 # Blade Proofs
 
 Prose mirror of the machine-checked proof tower in `/proofs/`:
-**2412 theorems**, Rocq 9.0, stdlib only, verified by both `coqc`
+**2468 theorems**, Rocq 9.0, stdlib only, verified by both `coqc`
 and `coqchk`.
 
 Build: `coq_makefile -f _CoqProject -o Makefile && make`.
@@ -10,15 +10,16 @@ Rules of this document:
 
 - The `.v` files are canonical; this document is the map. Every claim here
   names its Coq artifact. Nothing is `Admitted`; there are no axioms.
-- **Nine files sit outside the tower.** Eight in `proofs/reals/` use Coq's
+- **Ten files sit outside the tower.** Eight in `proofs/reals/` use Coq's
   axiomatic real numbers: `BladeSmoothRank.v` (24 theorems),
   `BladeRealCollision.v` (30), `BladeRealDensity.v` (32),
   `BladeRoundingBound.v` (20), `BladeReduceClassification.v` (6),
   `BladeShiftedRounding.v` (16), `BladeShiftedFeedback.v` (68) and
-  `BladeShiftedVariance.v` (39). One in
-  `proofs/floats/`, `BladeBinary64Witness.v` (10), trusts the kernel's
+  `BladeShiftedVariance.v` (39). Two in
+  `proofs/floats/`, `BladeBinary64Witness.v` (10) and
+  `BladeFloatMirrorWitness.v` (4), trust the kernel's
   primitive binary64 evaluation. Each directory has its own `_CoqProject`;
-  all nine are
+  all ten are
   excluded from the count above and from the "no axioms" claim, and are
   described under their own headings near the end, with the axioms named.
 - Scope caveats are stated where the files state them (rank-2 only,
@@ -70,6 +71,13 @@ Rules of this document:
 | Wrapping arithmetic | BladeWrapMirror | Sign detector soundness across modular arithmetic operations |
 | Shared transform fold | BladeSharedTransform | Single-pass composition, replay and exact integer sign dispatch |
 | A and B (both implemented in first versions) | BladeStructuralAB | Canonical substitution and private realization of a fixed dense contract |
+| Aliases of structural views | BladeViewAlias | A certified copy preserves call partitions and canonical evaluation |
+| Float pair decisions | BladeFloatDecision | Executable strict-triangle decisions imply the four mirror premises |
+| Erased views | BladeErasedViews | Checked identity steps preserve sharing and canonical evaluation |
+| Local divisors | BladeLiteralDivisor | Looking up a signed literal agrees with substitution |
+| Typed provenance | BladeTypedProvenance | Tuples and calls preserve both known and unknown origins |
+| Repeated literal reads | BladeLiteralUses | Looking up a prefix of bindings preserves the entire kernel decision |
+| Float pair laws | BladeFloatMirror | A packed cell is a legal value of the dense cell under contraction, up to the sign of a zero; no error analysis |
 
 Import structure is a DAG rooted at BladeDMWF (BladeCore and BladeLowering are
 self-contained); build order per `_CoqProject`.
@@ -2696,7 +2704,11 @@ Steps 3 to 5 are implemented in first versions (formalism §8.3 "Relative
 views", "Private mirrors"). An odd integer pair law stores the strict
 triangle when `Deduce.exactDiagonalZero` proves the diagonal the zero
 polynomial; the model is `BladeKernelMirror.detect` answering `StrictUpper`
-and `BladeWrapMirror` for the wrapping arithmetic. The private mirror
+and `BladeWrapMirror` for the wrapping arithmetic. Over float cells the same
+type is stored on a law read off the kernel's tree (`Deduce.floatPairLaw`;
+owner ruling 2026-12-21). Its model is `BladeFloatMirror` (next section):
+the packed cell is a legal value of the dense cell. No theorem translates
+the F# judgment. The private mirror
 (`OptimizePrivateMirror.selectModule`) realizes B: `b_exact` is the read of
 the reconstructed dense layout, `b_forward` the order of the representatives,
 `b_context` the equality of what a later consumer observes. The compiler's
@@ -2728,6 +2740,182 @@ through any continuation in BladeMaterialization, including changes of
 retention policy, ordered events, snapshots and checks. The producer
 itself is pure and total. Source traversal, bounded target addresses,
 physical lifetimes and cost remain separate obligations.
+
+## BladeFloatMirror.v (20 theorems) — a float pair law without error analysis
+
+A packed pair space evaluates one cell of each mirrored pair and reads the
+other from it. Over floats the two cells are not one value: a compiled build
+may contract a product and a sum to one fused multiply-add, and the product
+it rounds differs between the two orders. A bound on that difference is no
+guarantee where the kernel cancels: next to the diagonal of an antisymmetric
+pair space the two evaluations can differ by more than either. So the file
+bounds nothing. It states which values are LEGAL.
+
+- `ev x y e v` — v is a value the floating-point contract allows the kernel
+  `e` at (x, y): every sum with a product (or a negated product) for an
+  operand is an addition or one fused operation, each site on its own.
+- `exchange` — if `r` is `l` with the parameters exchanged, up to the order
+  of the two operands of a `+` or a `*`, every legal value of `l` at (x, y)
+  is a legal value of `r` at (y, x): the same bits, under the mirrored
+  contraction.
+- `joint_sign` — negating both parameters keeps an even kernel's legal
+  values and negates an odd kernel's, up to the sign of a zero.
+- `mirrored_cell`, `symmetric_cell`, `antisymmetric_cell` — for a kernel
+  that is its own exchange and has a joint parity, the value stored for
+  (i, j), negated when the kernel is odd, is the same number as a legal value
+  of the dense cell (j, i). Off the diagonal, and for the contractions `ev`
+  lists, each cell of the packed array is a value the dense program may
+  compute there, up to the sign of a zero.
+- `diagonal` — a legal value of an odd kernel's diagonal is a zero, OR NOT A
+  NUMBER, when the kernel is an odd term plus its exchange (or has such a
+  factor). A strict triangle reads 0 there. The theorem does not say 0 is
+  legal where the dense value is not a number: at a = 10³⁰⁸ the kernel
+  (a + b)·(a·a + b·b) has the diagonal 0·∞, and the triangle reads 0. A
+  not-a-number is not a Blade value (owner rule), so this is the stated
+  limit of the claim, not a defect of the packing.
+
+The off-diagonal statement holds at every input. It needs no magnitude, no
+dynamic range and no assumption that rounding errors are small or cancel,
+because the fragment moves no association and cancels nothing, and a divisor
+is a literal. `floats/BladeFloatMirrorWitness.v` shows on binary64 what the
+excluded moves cost.
+
+**The plain case, which is the one the compiler uses.** The results above
+are about the contractions `ev` lists (a product, or a product under one
+negation, fused into the sum it feeds). A compiler that simplifies a
+spelling exactly and then fuses the result is outside that list, and Codex
+passes kept finding such spellings: a negated negation, a quotient by a
+power of two (`x / 2.0 + c` as `fma(x, 0.5, c)`), a multiplication by 1.0, a
+subtracted negated product, `abs` of a square. So `Deduce.floatPairLaw`
+admits only PLAIN kernels -- no product or quotient anywhere below a sum --
+where the kernel itself holds nothing to fuse:
+
+- `plain_single` — a plain kernel has one legal value, `value x y e`, the
+  evaluation as written.
+- `plain_antisymmetric_cell`, `plain_symmetric_cell`, `plain_mirrored_cell`
+  — value(q_j, −q_i) is −value(q_i, −q_j) (resp. equal), up to the sign of a
+  zero.
+- `plain_diagonal` — value(x, −x) is a zero, or not a number.
+
+**What is proved, and what is not.** Proved, given the section's hypotheses:
+the statements above about a kernel evaluated AS WRITTEN on its two cell
+values. Not proved: that a compiled build evaluates it so. Three things
+stand between the two, each found by review.
+
+1. *A product entering the kernel's sum from outside.* The model's `Cst` and
+   the two cells are rounded values. A capture bound to a product (`let c =
+   d * e`) read below a sum was fused by gcc and clang as `fma(d, e, ..)`,
+   and in one reduced probe the packed nest fused where the dense one did
+   not. The compiler therefore allows no capture below a sum and takes the
+   cells from a STORED array; a build can still forward a product through a
+   stored cell of a small array.
+2. *The kernel's top product leaving it.* `c * (a + b)` can be fused into an
+   addition of the consumer. The mirrored factors are exact negations, so
+   both forms fuse the same real number when both fuse; they differ by one
+   rounding of that product when only one does.
+3. *`x + x`, inside the kernel.* gcc may rewrite a doubling as 2·x and fuse
+   it into a following sum, which can differ from the sum as written only
+   where the doubling overflows (`((a + b) + (b + a)) - (a + b)` at a =
+   10³⁰⁸, b = 0: ∞ as written, 10³⁰⁸ from gcc). The compiler declines the
+   doublings it recognizes -- two operands that are one term up to counted
+   signs and the operand order of `+` (`a + a`, `a - (-a)`, `a + -(-a)`,
+   `(a + b) + (b + a)`), at every sum of the kernel. That is a guard, not a
+   proof that no compiler finds another: a build may differ from the kernel
+   as written where an intermediate doubling overflows.
+
+Items 1 and 2 are rounding differences at one or more contraction sites: at
+each, one form rounds a product that the other fuses (a cell forwarded as a
+product can enter two sums of one kernel). That is not a bound on the
+result.
+Arithmetic after the site can magnify it: with k(a, b) = (a + b)·2¹⁰⁴ and a
+cell that a build forwards as the unrounded product (1 + u)(1 − u), the
+kernel gives −1 where the rounded cell gives 0. The dense program shows the
+same two results between two builds of itself, and reflection only negates
+a stored value, so the packing adds nothing to this; no case was found where
+it does, and no theorem here says it cannot. This is the stated limit of the
+claim, not something a restriction of the kernel's text can remove. Removing them needs a rounding
+boundary in the emitted code (the kernel's operations emitted without
+permission to contract); the existing switch (`where repro`) is a call per
+cell and too slow to use here. Also trusted: the F# judgment, which no
+theorem translates.
+
+**Scope.** An abstract model: `F` is the float values with every not-a-number
+identified, and the section's hypotheses (commutativity of one operation,
+rounding symmetric under negation, the fused operation rounding a·b + c
+once, no operation telling two zeros apart except in a zero's sign) are IEEE
+754 round-to-nearest facts that are assumed, not derived from a
+formalization of binary64. The results are closed under the global context
+because the hypotheses are premises. The compiler's judgment is
+`Deduce.floatPairLaw` (`exchanged`, `parity`, `zeroOnDiagonal`); it is used
+for the antisymmetric result only, and no theorem translates the F#.
+
+## BladeViewAlias.v (6 theorems)
+
+A module binding contributes a word of transformations, empty for a plain
+alias. `resolve_guard` requires a certificate at every binding. The
+certificate covers visibility, type, mutability and write analysis. The
+model takes that verdict as input. `resolve_flat` and `resolve_key` show
+that a chain preserves the root and its version and concatenates the words
+in source order. Equal keys stay equal after any further word (`extend_key`).
+Inserting a certified copy leaves all call labels unchanged
+(`alias_partition`). Replacing a resolved operand with its flattened form
+preserves both the pair layout and the canonical cell (`alias_canonical`),
+without requiring a commutative kernel.
+
+## BladeFloatDecision.v (6 theorems)
+
+`inspect` computes the exchange, joint parity and diagonal decisions or
+declines the tree. It preserves the order of subtraction, distinguishes
+captures from literals, and checks for doubling even under negation.
+`strict_sound` proves all four premises needed by
+`plain_antisymmetric_cell` and `plain_diagonal` for every accepted tree.
+The proof works for arbitrary interpretations of literal and capture
+tokens. A quotient carries the frontend's verdict on a nonzero literal.
+
+[The executable comparison](../proofs/check-view-float.fsx) projects typed
+Float32 and Float64 lambdas and compares the Release compiler's full
+`floatPairLaw` answer with `inspect`. It also checks inferred layouts on
+selected applications and generic calls through view aliases. These are
+finite comparisons. Type resolution, projection, the compiler's guards,
+and the backend's treatment of rounding remain outside the universal proof.
+
+## BladeErasedViews.v (7 theorems)
+
+The checker classifies each step after checking the operand, axes and
+static counts. A symmetric exchange and singleton replication return
+the original operand. Antisymmetric and Hermitian exchanges retain their
+payload actions. Removing pass-through steps preserves the projected
+word even in the presence of an unsupported step. For a named copy the
+existing stability conditions still apply. The resulting identity preserves
+call labels, the chosen layout and canonical evaluation at every coordinate.
+
+## BladeLiteralDivisor.v (5 theorems)
+
+A local environment indexed by binder ID remembers the literal token,
+the number of unary negations and the supplied nonzero test. Resolving a
+local divisor agrees with substitution into the divisor expression, even
+under shadowing. Unknown and zero divisors are refused. For an accepted
+quotient the inlined tree satisfies the four floating-point mirror premises.
+This models the divisor decision after checking, independently of the
+application's effect and syntax guards.
+
+## BladeTypedProvenance.v (7 theorems)
+
+Incremental checking agrees with projecting a whole structural word.
+A boundary loses the source identity. Subsequent structural steps cannot
+recover it. Flattening a tuple into any surrounding argument list preserves
+the partition. At any two distinct positions the loop's sharing test equals
+equality of the call's class labels, including two unknown occurrences.
+Reading a new named binding starts a new word with its own identity.
+
+## BladeLiteralUses.v (5 theorems)
+
+For a prefix of signed literals and aliases, resolving each name once gives
+the same projected kernel tree as substitution in reverse binding order.
+This covers arbitrary numbers of reads in numerators and denominators,
+retains every unary sign and implies equality of all decision fields.
+The proof transfers the existing mirror premises for accepted kernels.
+The frontend still checks block eligibility, effects and literal widths.
 
 ## Outside the tower: `proofs/reals/BladeSmoothRank.v` (24 theorems, conditional)
 
@@ -2979,6 +3167,20 @@ The radius is iterated, not closed-form, and depends on ρ, a property of the
 data. ρ must be CERTIFIED (above): the raw two-pass estimate is not a theorem.
 The mixed admission theorem takes the bound D on M̂₁'s absolute error as an
 input; nothing yet derives D from a seed computation.
+
+## Outside the tower: `proofs/floats/BladeFloatMirrorWitness.v` (4 theorems, primitive floats)
+
+**Not counted above.** On real binary64, why `BladeFloatMirror` reads a law
+off the kernel's tree instead of proving it by algebra.
+
+- `binary64_absorption` — (1 + 10¹⁶) − 10¹⁶ is 0 and 1 + (10¹⁶ − 10¹⁶) is 1.
+- `binary64_diagonal_overflows` — ((a + 10³⁰⁸) + b) − 10³⁰⁸ is a + b over
+  the reals (commutative, odd, zero at b = −a); its diagonal at a = 10³⁰⁸ is
+  ∞ in binary64.
+- `binary64_divisor_cancels` — the divisor ((a + 1) − a) + 1 is 2 over the
+  reals, 1 at a = 10¹⁶ and 2 at a = −2 in binary64.
+- `binary64_tree_law_holds` — a + b on the same pair: the mirrored cell is
+  the exact negation and the diagonal is 0.
 
 ## Outside the tower: `proofs/floats/BladeBinary64Witness.v` (10 theorems, primitive floats)
 

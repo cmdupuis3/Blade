@@ -1,11 +1,11 @@
 // TEST: Private Mirror Other Contexts Evaluate Every Pair
-// The mirror is selected only where the binding path materializes the
-// reconstruction and owns its packed triangle: the whole value of a
-// top-level binding (B). A certified application bound inside a function
-// body (F), returned by a function (F2, T's first), in the arm of an `if`
-// (P) or as a tuple member (T's second) keeps the dense form in the compiled
-// lanes too, with the reason on `blade plan` -- a Codex review found both
-// emitters refuse the conversion's inline form in an arm or a local binding.
+// The mirror is selected only where the emitters materialize the
+// reconstruction: the whole value of a top-level binding (B), or a declared
+// function's whole return (g: F2 and T's first). A certified application
+// bound inside a function body (F), in the arm of an `if` (P) or as a tuple
+// member (T's second) keeps the dense form in the compiled lanes too, with
+// the reason on `blade plan` -- a Codex review found both emitters refuse the
+// conversion's inline form in an arm or a local binding.
 type I = Idx<2>
 type J = Idx<128>
 let Q: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute

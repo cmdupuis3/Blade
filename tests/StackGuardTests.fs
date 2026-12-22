@@ -276,19 +276,23 @@ let runStackGuardTests () : BlockResult =
             (fun d -> $"refused: {d.Code} {d.Message}")
     record (abstained = "success with the abstention")
         "trip ledger: a listed abstention (abstainWhenTooDeep) does not refuse the compile unit" abstained
+    // Only the LLVM lane runs on the small stack, over a program several times too deep for it: the front end
+    // and the C++ lane have the full one, so no phase sits at its limit (how much stack a level costs changes
+    // once the JIT has optimized the walkers).
     let llvmFallback =
         StackGuard.compileUnit
             (fun () ->
-                match onStack (2 * 1024 * 1024) (fun () ->
-                        match fst (Lowering.lowerCaptured (rightNest 300)) with
-                        | Error e -> Error e
-                        | Ok ir ->
-                            match EmitLlvm.tryEmitProgramNamed "deep" ir with
-                            | Ok _ -> Error "the LLVM lane emitted (no abstention to test)"
-                            | Error _ -> (CodeGen.genSelfContainedProgramFromIR ir "deep" |> ignore; Ok "C++ emitted after the LLVM lane declined")) with
-                | Ok (Ok s) -> s
-                | Ok (Error e) -> e
-                | Error ex -> describe (Error ex : Result<unit, exn>))
+                Runtime.runOnLargeStack (fun () ->
+                    match fst (Lowering.lowerCaptured (rightNest 3000)) with
+                    | Error e -> e
+                    | Ok ir ->
+                        match onSmallStack (fun () -> EmitLlvm.tryEmitProgramNamed "deep" ir) with
+                        | Ok (Error reason) when reason.StartsWith StackGuard.Code ->
+                            CodeGen.genSelfContainedProgramFromIR ir "deep" |> ignore
+                            "C++ emitted after the LLVM lane declined"
+                        | Ok (Error reason) -> $"the LLVM lane declined for another reason: {reason}"
+                        | Ok (Ok _) -> "the LLVM lane emitted (no abstention to test)"
+                        | Error ex -> describe (Error ex : Result<unit, exn>)))
             (fun d -> $"refused: {d.Code} {d.Message}")
     record (llvmFallback = "C++ emitted after the LLVM lane declined")
         "trip ledger: the LLVM lane declining a too-deep program (a listed abstention) leaves the C++ lane's success standing" llvmFallback

@@ -1,0 +1,44 @@
+// TEST: A Function Body's Literal Over A Module's Deferred Map
+// A callable body reads a module map privately (formalism 10.2): no map here
+// prints. A returned array literal copies its cells; a returned struct keeps
+// the storage its field was evaluated into, which leaves with the value.
+let a = Int64([1, 5, 3])
+let d = method_for(a, a) <@> lambda(x, y) -> x * y + x
+let e = method_for(a) <@> lambda(x) -> x * x
+struct S { v: Array<Int64 like Idx<3>>, w: Int64 }
+
+function cells(k: Int64) = [d(0, 1), e(1) * k]
+function rows(k: Int64) = [e |> compute, d(k)]
+function rows_named(k: Int64) = { let p = [e, a]
+    p }
+function boxed(k: Int64) -> S = S { v = e, w = k }
+function boxed_copy(k: Int64) -> S = S { v = e |> compute, w = k }
+function hand_on(s: S) -> S = s
+function handed(k: Int64) -> S = hand_on(S { v = e, w = k })
+function paired(k: Int64) = (S { v = e |> compute, w = k }, k)
+function local_copy(k: Int64) = { let c = e |> compute
+    c(1) + k }
+let kernel = lambda(k: Int64) -> { let r = [d(0, k), e(k)]
+    r(0) + r(1) }
+
+let q1 = cells(2)
+let q2 = rows(1)
+let q3 = rows_named(0)
+let q4 = boxed(3)
+let q5 = boxed_copy(4)
+let q6 = handed(5)
+let q7 = paired(6)
+let q8 = local_copy(7)
+let q9 = method_for(0..3) <@> kernel |> compute
+let q10 = method_for(range<Idx<3>>) <@> lambda(i) -> { let c = e |> compute
+    c(i) } |> compute
+// EXPECT: q1 = [6, 50]
+// EXPECT: q2 = [[1, 25, 9], [10, 30, 20]]
+// EXPECT: q3 = [[1, 25, 9], [1, 5, 3]]
+// EXPECT: q4 = S { v = [1, 25, 9], w = 3 }
+// EXPECT: q5 = S { v = [1, 25, 9], w = 4 }
+// EXPECT: q6 = S { v = [1, 25, 9], w = 5 }
+// EXPECT: q7 = (S { v = [1, 25, 9], w = 6 }, 6)
+// EXPECT: q8 = 32
+// EXPECT: q9 = [3, 31, 13]
+// EXPECT: q10 = [1, 25, 9]

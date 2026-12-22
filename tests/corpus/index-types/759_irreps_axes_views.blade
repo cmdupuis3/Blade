@@ -1,0 +1,28 @@
+// TEST: Partial Reads Through IrrepsIdx Axes Are Views With Their Shape
+// An irreps axis is dense (one flat axis of the spec's total dimension), so
+// `r(i, j)` over a rank-4 array is the rank-2 view a plain array gives. The
+// subview rule accepted an irreps axis only as a LEFTOVER axis, so a read
+// THROUGH one fell to the raw row pointer, which has no extents (BL9002).
+let static sA = [(0, 0, 2)]
+let static sB = [(1, 1, 1)]
+let A: Array<Float64 like IrrepsIdx<sA>, IrrepsIdx<sB>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let r = method_for(A, A) <@> lambda(x, y) -> x * y + x |> compute
+function at(j: Int64) = r(1, j)
+
+let row = A(1)
+let rank3 = r(1)
+let rank2 = r(1, 2)
+let rank1 = r(1, 2, 0)
+let sum1 = reduce(r(1, 2, 1), (+))
+let again = rank3(2)
+let returned = at(0)
+let in_tuple = (r(0, 1), 1.0)
+// r = A[i, j] * A[k, l] + A[i, j]: with A[1, 2] = 6, 6 * A + 6
+// EXPECT: row = [4.0, 5.0, 6.0]
+// EXPECT: rank3 = [8.0, 12.0, 16.0, 20.0, 24.0, 28.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 12.0, 18.0, 24.0, 30.0, 36.0, 42.0]
+// EXPECT: rank2 = [[12.0, 18.0, 24.0], [30.0, 36.0, 42.0]]
+// EXPECT: rank1 = [12.0, 18.0, 24.0]
+// EXPECT: sum1 = 108.0
+// EXPECT: again = [[12.0, 18.0, 24.0], [30.0, 36.0, 42.0]]
+// EXPECT: returned = [[8.0, 12.0, 16.0], [20.0, 24.0, 28.0]]
+// EXPECT: in_tuple = ([[4.0, 6.0, 8.0], [10.0, 12.0, 14.0]], 1.0)

@@ -332,6 +332,18 @@ let ixKindSentinel (k: IxKind) : string option =
     | IxKErrorPgIrrepsBadSpec -> Some "__error_pgirreps_bad_spec"
     | IxKErrorTreeBadShape -> Some "__error_tree_bad_shape"
 
+/// A kind whose slot is ONE DENSE COORDINATE, 0 .. extent - 1, whatever the
+/// kind says about the axis: an ordinary index type, the irreps spaces (dense by
+/// design, one flat axis of the spec's total dimension) and a `sequence` /
+/// `replicate` axis (one dense pool). A subscript into such a slot is judged by
+/// formalism 3.10 like any other: a literal at compile time, a computed one
+/// proven or checked. Their `__` tags are parameters of the kind, not the name
+/// of a compiler buffer.
+let isDenseAxisKind (k: IxKind) : bool =
+    match k with
+    | IxKPlain | IxKIrreps | IxKPgIrreps | IxKSeq -> true
+    | _ -> false
+
 // IrrepsIdx tag encoding: the spec payload rides IN the Tag string. Tag
 // equality is already index-space identity everywhere, so no side registry
 // or new IRIndexTypeG field is needed. Format: "__irreps:<name>:<payload>",

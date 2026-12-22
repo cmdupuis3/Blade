@@ -824,7 +824,21 @@ let private anonPlainSlot (ix: IRIndexType) =
 /// Every record of the array a plain dense one-coordinate slot: its
 /// `extents` tuple then lines up with its subscripts.
 let private allPlainRecords (at: IRArrayType) =
-    at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1)
+    at.IndexTypes |> List.forall (fun ix -> isDenseAxisKind ix.IxKind && ix.Symmetry = SymNone && ix.Rank <= 1)
+
+/// AN IRREPS OR SEQUENCE AXIS IS JUDGED AS AN ANONYMOUS PLAIN ONE. Its `__` tag
+/// carries the axis's parameters (a spec, a kind), and read as a compiler
+/// buffer's name it stood every rule below down: `A(0, 4)` over an axis of 3
+/// read the cell beyond, a write went there, and a view crashed, where the
+/// interpreter fails BL8006. As an anonymous slot its proofs are positional (an
+/// in-range literal, a range parameter whose static bounds fit) and no tag is
+/// trusted, so an index of another spec is checked too.
+let private asGuardedSlots (at: IRArrayType) : IRArrayType =
+    let special (ix: IRIndexType) =
+        ix.IxKind <> IxKPlain && isDenseAxisKind ix.IxKind && ix.Symmetry = SymNone && ix.Rank <= 1
+    if List.exists special at.IndexTypes then
+        { at with IndexTypes = at.IndexTypes |> List.map (fun ix -> if special ix then { ix with Tag = None; IxKind = IxKPlain } else ix) }
+    else at
 
 /// The VARIABLE a view chain `a(i)(j)..` starts from, with that variable's
 /// rank and the number of its slots the chain consumed: a slot k of the view
@@ -955,7 +969,8 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
     // Compiler copy coordinates remain trusted; every user slice coordinate
     // below goes through exactly the ordinary subscript judgment.
     let owned k a = recOwned |> Option.exists (fun count -> k < count || isMintedCoordinate a)
-    match arr.Type with
+    let judged = match arr.Type with ArrayElem at -> mkArrayLike (asGuardedSlots at) | t -> t
+    match judged with
     | ArrayElem at when not synthetic && idxs.Length <= at.IndexTypes.Length
                         && not (idxs |> List.exists (_.Kind.IsTExprTuple)) ->
         let rank = at.IndexTypes.Length

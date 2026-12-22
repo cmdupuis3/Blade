@@ -1,0 +1,52 @@
+// TEST: Full Fold Of A Compact Map Over An Unnamed Axis
+// The full fold over a compact group is nested folds over the group's own
+// index type. An unnamed axis (an anonymous range, `Idx<n>`, a literal) has
+// an index type like any other, only no declared name: the fold used to look
+// up the compiler's tag as a name, and the C++ read an undeclared `__range0`
+// (BL9002). Pair, triple, integer, seeded, deferred and antisymmetric
+// groups, 32-bit cells, a static bound, and one inside a function body.
+let a = Float64(1..38)
+let s = method_for(a, a) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let t = reduce(s, (+), axes = 2)
+let b = Float64(1..5)
+let c = method_for(b, b, b) <@> lambda(x, y, z) where comm(x, y, z) -> x * y * z |> compute
+let cube = reduce(c, (+), axes = 3)
+let k = 1..5
+let m = method_for(k, k) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let whole = reduce(m, (+), axes = 2)
+let seeded = reduce(m, (+), 10, axes = 2)
+let d = method_for(k, k) <@> lambda(x, y) where comm(x, y) -> x + y
+let lazy_total = reduce(d, (+), axes = 2)
+let q = method_for(k, k) <@> lambda(x, y) where anticomm(x, y) -> x - y |> compute
+let odd = reduce(q, (+), axes = 2)
+function f(n: Int64) -> Int64 = {
+    let r = 1..5
+    let p = method_for(r, r) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+    n + reduce(p, (+), axes = 2)
+}
+let inner = f(1)
+let static N = 4
+let e = 0..N
+let h = method_for(e, e) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let static_bound = reduce(h, (+), axes = 2)
+let nested_seed = reduce(m, (+), reduce(h, (+), axes = 2), axes = 2)
+let u: Array<Float64 like SymIdx<2, 3>> = [[1.0, 2.0, 3.0], [4.0, 5.0], [6.0]]
+let annotated = reduce(u, (+), axes = 2)
+let w = [1.0, 2.0, 3.0]
+let g = method_for(w, w) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let narrow = reduce(g, (+), axes = 2)
+let j = [1, 2, 3]
+let z = method_for(j, j) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let narrow_int = reduce(z, (+), 1, axes = 2)
+// EXPECT: t = 494209.0
+// EXPECT: cube = 1000.0
+// EXPECT: whole = 100
+// EXPECT: seeded = 110
+// EXPECT: lazy_total = 80
+// EXPECT: odd = 0
+// EXPECT: inner = 101
+// EXPECT: static_bound = 36
+// EXPECT: nested_seed = 136
+// EXPECT: annotated = 31.0
+// EXPECT: narrow = 36.0
+// EXPECT: narrow_int = 37

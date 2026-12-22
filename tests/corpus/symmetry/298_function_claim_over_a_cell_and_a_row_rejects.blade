@@ -1,0 +1,9 @@
+// TEST: Function Claim Over A Cell And A Row (rejects)
+// ERROR: BL4013 @ 8:23
+// ERROR-CONTAINS: `where anticomm(s, r)` says s and r can be exchanged, but here s binds one cell and r binds a row
+// The named twin of symmetry/297, with `anticomm`; the message names the
+// function's own parameters.
+type I = Idx<2>
+let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+function k(s: Float64, r: Float64^1) where anticomm(s, r) = reduce(s - r, (+))
+let g = method_for(Q, Q) <@> k |> compute

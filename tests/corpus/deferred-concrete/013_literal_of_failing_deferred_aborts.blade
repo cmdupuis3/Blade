@@ -1,0 +1,7 @@
+// TEST: A Failing Deferred Map Fails At The Literal That Reads It (aborts)
+// The literal is the first forcing use of `bad`, so its failure is the
+// literal's statement's (formalism 10.2).
+let z = Int64([1, 0])
+let bad = method_for(z) <@> lambda(v) -> 6 / v
+let p = [bad(0), 7]
+// ABORT: BL8013

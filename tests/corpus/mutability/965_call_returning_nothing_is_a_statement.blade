@@ -1,0 +1,69 @@
+// TEST: A Call Of A Function That Returns Nothing Is A Statement
+// Mid-body it was emitted as `auto x = <void>` (BL9002); so was it as an arm.
+type I = Idx<3>
+function put(a: mut Array<Float64 like I>, i: Nat<I>) = { a(i) = 1.0 }
+function mid(a: mut Array<Float64 like I>) -> Float64 = {
+    put(a, 1)
+    put(a, 2)
+    reduce(a, (+))
+}
+function tail(a: mut Array<Float64 like I>) = {
+    let t = a * 2.0 |> compute
+    a(0) = t(1)
+    put(a, 1)
+}
+function arm(a: mut Array<Float64 like I>, i: Int64) = {
+    if i > 1 then { a(0) = 3.0 } else { put(a, 1) }
+}
+function marm(a: mut Array<Float64 like I>, i: Int64) = {
+    match i with
+    | 1 -> put(a, 1)
+    | _ -> { a(0) = 3.0 }
+}
+function inner(a: mut Array<Float64 like I>) = {
+    function h(k: Nat<I>) = { a(k) = 4.0 }
+    h(2)
+    ()
+}
+let x: Array<Float64 like I> = [7.0, 8.0, 9.0]
+let mut m1 = x |> compute
+let r1 = mid(m1)
+let mut m2 = x |> compute
+tail(m2)
+let r2 = m2 |> compute
+let mut m3 = x |> compute
+arm(m3, 1)
+let r3 = m3 |> compute
+let mut m4 = x |> compute
+marm(m4, 1)
+marm(m4, 2)
+let r4 = m4 |> compute
+let mut m5 = x |> compute
+inner(m5)
+let r5 = m5 |> compute
+let mut m6 = x |> compute
+if x(0) > 1.0 then put(m6, 1) else { m6(0) = 1.0 }
+let r6 = m6 |> compute
+
+// from a kernel: an ordered side effect
+let mut total: Float64 = 0.0
+function add(v: Float64) = { total = total + v }
+let copied = method_for(x) <@> lambda(v) -> {
+    add(v)
+    v
+} |> compute
+let r7 = total
+// ... whose value is a literal row (its own renderer)
+let pairs = method_for(x) <@> lambda(v) -> {
+    add(v)
+    [v, v]
+} |> compute
+let r8 = total
+// EXPECT: r1 = 9.0
+// EXPECT: r2 = [16.0, 1.0, 9.0]
+// EXPECT: r3 = [7.0, 1.0, 9.0]
+// EXPECT: r4 = [3.0, 1.0, 9.0]
+// EXPECT: r5 = [7.0, 8.0, 4.0]
+// EXPECT: r6 = [7.0, 1.0, 9.0]
+// EXPECT: r7 = 24.0
+// EXPECT: r8 = 48.0

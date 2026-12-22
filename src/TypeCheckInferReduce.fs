@@ -984,9 +984,14 @@ and inferReduceCore ({ InferEntries.InferExpr = inferExpr; InferEntries.InferRed
     // fold's multiset of terms in a row-then-total association (the dense
     // full fold is one flat left fold), so the two spellings agree up to
     // association: exactly for integers, to rounding for floats. The nested
-    // spelling needs a NAMED array and a NAMED index (`range<I>`); any other
-    // operand, and every other kernel (whose flat dense fold is not a
-    // regrouping of a nested one: `(-)`), takes the decompact form itself.
+    // spelling needs a NAMED array, whose index type the loops range over. What
+    // counts is that type's identity, not whether a declaration named it: an
+    // unnamed plain axis of static extent (`1..n`, `Idx<n>`, a literal) is
+    // bound under a private name FOR THE REWRITE ONLY, its record as the array
+    // carries it (never `range<tag>` over the compiler's own tag `__anon`,
+    // which no declaration answers: BL9002). Any other operand, and every other
+    // kernel (whose flat dense fold is not a regrouping of a nested one:
+    // `(-)`), takes the decompact form itself.
     let compactFull =
         match axisCountOpt, tArrCache.Force() with
         | Some n, Ok t when n >= 2 ->
@@ -1004,13 +1009,22 @@ and inferReduceCore ({ InferEntries.InferExpr = inferExpr; InferEntries.InferRed
         let viaDecompact () =
             let dense = List.fold (fun (e: Expr) d -> mk (ExprDecompact (e, d))) array [ 0 .. n - 2 ]
             inferReduceCore ie env dense kernel init axes
-        match array.Kind, ix.Tag, kernel.Kind with
-        | ExprKind.ExprVar _, Some tag, ExprKind.ExprSection OpAdd ->
+        // The name the loops range over, and the scope it is bound in.
+        let axis =
+            match ix.Tag, ix.Extent with
+            | Some tag, _ when (lookupTypeDef tag env).IsSome -> Some (tag, env)
+            | (None | Some "__anon"), IRLit (IRLitInt extent) when ix.IxKind = IxKPlain && ix.Dependencies.IsEmpty ->
+                let name = "__fold_axis"
+                let axisType = TDIIndexType (name, { ix with Rank = 1; Symmetry = SymNone }, TyIdx (mk (ExprLit (LitInt extent))))
+                Some (name, { env with TypeDefs = Map.add name axisType env.TypeDefs })
+            | _ -> None
+        match array.Kind, axis, kernel.Kind with
+        | ExprKind.ExprVar _, Some (axisName, env), ExprKind.ExprSection OpAdd ->
             let vars = [ for t in 1 .. n -> $"__orbit_i{t}_{span.StartLine}_{span.StartCol}" ]
             let read = mk (ExprApp (array, vars |> List.map (fun v -> mk (ExprVar v))))
             let nested =
                 List.foldBack (fun (t: int, v: string) (body: Expr) ->
-                    let loop = mk (ExprMethodFor [ mk (ExprRange [ TyNamed (tag, []) ]) ])
+                    let loop = mk (ExprMethodFor [ mk (ExprRange [ TyNamed (axisName, []) ]) ])
                     let lam = mk (ExprLambda ([ { Name = v; Type = None; Default = None; NameSpan = noSpan } ], None, body))
                     let mapped = mk (ExprBinOp (Elementwise, OpApply, loop, lam))
                     mk (ExprReduce (mapped, kernel, (if t = 1 then init else None), None)))

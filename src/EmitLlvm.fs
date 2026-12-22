@@ -1811,7 +1811,9 @@ let private collectPositionalReadsLl (isDeferred: IRId -> bool) (isWrapper: IREx
         | IRIf (cnd, t, el) -> walk cnd; walk t; walk el
         | IRApp (f, args, _) -> walk f; List.iter (fun a -> note a; walk a) args
         | IRProdSum es -> List.iter (fun a -> note a; walk a) es
-        | IRTuple es | IRArrayLit (es, _) | IRStack es | IRZip es -> List.iter walk es
+        | IRArrayLit (es, _) -> List.iter (fun a -> note a; walk a) es
+        | IRStructLit (_, fields) -> List.iter (fun (_, a) -> note a; walk a) fields
+        | IRTuple es | IRStack es | IRZip es -> List.iter walk es
         | IRJoin (es, _) -> List.iter walk es
         | IRComplex (re, im) -> walk re; walk im
         | IRFma (a, b, d) -> walk a; walk b; walk d
@@ -1837,6 +1839,17 @@ let private collectPositionalReadsLl (isDeferred: IRId -> bool) (isWrapper: IREx
         | IRObjectFor _ | IRMethodFor _ | IRComposeObj _ | IRComposeMeth _ | IRCompose _
         | IRApplyCombinator _ | IRComposeApply _ | IRFunctorMap _ | IRChoice _ | IRFallback _
         | IRParallel _ | IRFusion _ | IRBind _ -> ()
+        // the matrix forms' whole operands, and a range's bounds, as in the twin
+        | IRGram (a, b, _) | IRMatmul (a, b) | IRSolve (a, b) -> note a; note b; walk a; walk b
+        | IRGramApply (a, b, x) -> note a; note b; note x; walk a; walk b; walk x
+        | IREigh a | IRLu a -> note a; walk a
+        | IRLuSolve (l, p, b, _) -> note l; note p; note b; walk l; walk p; walk b
+        | IRRange (ixs, offset) ->
+            for ix in ixs do
+                match ix.Extent with
+                | IRSparseKeys _ | IRCompoundMask _ -> ()
+                | bound -> walk bound
+            Option.iter walk offset
         // every other node: its children (a struct literal's fields, a sort /
         // mask / transpose / linear-algebra operand ...), round K lane k10b
         | other -> childrenOf other |> List.iter walk

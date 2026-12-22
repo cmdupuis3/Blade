@@ -1,0 +1,11 @@
+// TEST: A Literal Position Past An Irreps Axis Is Refused (rejects)
+// An irreps axis is one dense coordinate, 0 .. total dimension - 1, so formalism
+// 3.10's literal rule holds there as on a plain axis. The axis's `__irreps` tag
+// was read as a compiler buffer's name: A(0, 4) returned the cell of the next row.
+// ERROR: BL4003 @ 10:14
+let static SA = [(0, 0, 2)]
+let static SB = [(1, 1, 1)]
+type U = IrrepsIdx<SA>
+type V = IrrepsIdx<SB>
+let A: Array<Float64 like U, V> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let g = A(0, 4)

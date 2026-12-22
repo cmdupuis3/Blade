@@ -2565,23 +2565,32 @@ let isUnitExpr (expr: IRExpr) : bool =
     | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ -> true
     | _ -> false
 
+/// A call of a function that returns nothing (`function wr(a: mut T^1, i) = {
+/// a(i) = 1.0 }`): a statement, never a C++ value (`auto x = wr(a, i)` does not
+/// compile).
+let isUnitCall (expr: IRExpr) : bool =
+    match expr with
+    | IRApp (_, _, (IRTUnit | IRTScalar ETUnit)) -> true
+    | _ -> false
+
 /// isUnitExpr through a let CHAIN: `let t = [..]; out = t` is a statement
 /// (gap G227: the lift pass binds an array literal assigned inside a kernel
 /// block this way; rendered as a value it became `auto x = void`, BL9002).
 // WALKER: spine -- follows a let chain to its tail; default isUnitExpr expr = the tail's own unit verdict, so no node is skipped
 let rec isUnitValue (expr: IRExpr) : bool =
-    // An `if` whose arms are statements and one of them a let chain is a
-    // statement too: rendered as a value, that arm is a `void` operand.
-    // WALKER: spine -- the arms of nested ifs to their tails; default isUnitExpr = the tail's own verdict
+    // An `if` or `match` whose arms are all statements is a statement too:
+    // rendered as a value, such an arm is a `void` operand.
+    // WALKER: spine -- the arms of nested ifs and matches to their tails; default isUnitExpr / isUnitCall = the tail's own verdict
     let rec statementArm (e: IRExpr) =
         match e with
         | IRIf (_, a, b) -> statementArm a && statementArm b
         | IRLet (_, _, body) -> statementArm body
-        | _ -> isUnitExpr e
+        | IRMatch (_, cases) -> not cases.IsEmpty && cases |> List.forall (fun c -> statementArm c.Body)
+        | _ -> isUnitExpr e || isUnitCall e
     match expr with
     | IRLet (_, _, body) -> isUnitValue body
-    | IRIf (_, a, b) when a.IsIRLet || b.IsIRLet || a.IsIRIf || b.IsIRIf -> statementArm expr
-    | _ -> isUnitExpr expr
+    | IRIf _ | IRMatch _ -> statementArm expr
+    | _ -> isUnitExpr expr || isUnitCall expr
 
 let emptyContext () = {
     VarNames = Map.empty

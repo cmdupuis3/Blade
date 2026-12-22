@@ -1,0 +1,12 @@
+// TEST: Partial Reads Through PgIrrepsIdx Axes Are Views With Their Shape
+// The point-group twin of 759: the same dense axis, the same view.
+let static PS = [("A", 1), ("E", 1)]
+let static PB = [("E", 1)]
+let A: Array<Float64 like PgIrrepsIdx<C4, PS>, PgIrrepsIdx<C4, PB>> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+let r = method_for(A, A) <@> lambda(x, y) -> x * y + x |> compute
+let row = A(2)
+let rank2 = r(2, 1)
+let rank1 = r(2, 1, 0)
+// EXPECT: row = [5.0, 6.0]
+// EXPECT: rank2 = [[12.0, 18.0], [24.0, 30.0], [36.0, 42.0]]
+// EXPECT: rank1 = [12.0, 18.0]

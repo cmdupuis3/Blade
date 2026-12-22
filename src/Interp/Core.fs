@@ -925,7 +925,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         evalExpr st env tuple   // decons is a no-op; projection does the work
 
     | IRStructLit (typeName, fields) ->
-        let fs = fields |> List.map (fun (n, e) -> (n, evalExpr st env e)) |> Array.ofList
+        let fs = fields |> List.map (fun (n, e) -> (n, forceLiteralMember st env (evalExpr st env e))) |> Array.ofList
         VStruct (typeName, fs)
 
     | IRFieldAccess (obj, field) ->
@@ -1232,9 +1232,17 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         evalArrayNode st env expr
 
     // ---- M2 dense array literal: materialize eagerly via ArrayOps (no nest, no
-    //      backend needed). Elements evaluate left-to-right, then pack/nest.
+    //      backend needed). Elements evaluate left-to-right, then pack/nest. A
+    //      ROW that is a deferred map (`[e, a]`) is forced (forceLiteralMember).
     | IRArrayLit (elements, arrType) ->
-        let elemVals = elements |> List.map (evalExpr st env)
+        // A stored row's cells are COPIED, as the generated code copies them: a
+        // later write to the literal never reaches the row it was built from.
+        let elemVals =
+            elements |> List.map (fun e ->
+                match e, forceLiteralMember st env (evalExpr st env e) with
+                | IRArrayLit _, v -> v
+                | _, VArray row -> VArray (copyBladeArray row)
+                | _, v -> v)
         VArray (ArrayOps.arrayLitFromValues arrType elemVals)
 
     // ---- M2 virtual-array sources (range / reverse / blocked): no standalone
@@ -1422,6 +1430,18 @@ and private forceTupleMember (st: InterpState) (v: Value) : Value =
          | r -> forceTupleMember st r)
     | VTuple vs when vs |> Array.exists (fun x -> x.IsVDeferred || x.IsVTuple) ->
         VTuple (vs |> Array.map (forceTupleMember st))
+    | v -> v
+
+/// One member of an array or struct LITERAL. A literal is an eager array
+/// operation, so a whole deferred map in it (`[e, a]`, `P { v = e }`) is forced
+/// under its own name (formalism 10.2), as CodeGen's
+/// collectDeferredPositionalReads notes it; a tuple member evaluates its copies.
+/// A function value (a suspended `f >> g`) is a value already.
+and private forceLiteralMember (st: InterpState) (env: Env) (v: Value) : Value =
+    match v with
+    | VDeferred (IRCompose _, _) -> v
+    | VDeferred _ -> forceValue st env v
+    | VTuple _ -> forceTupleMember st v
     | v -> v
 
 /// Reading A (BLADE_INTERP_READING=binding): the value a binding holds, with

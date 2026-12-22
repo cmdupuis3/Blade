@@ -1,0 +1,28 @@
+// TEST: Private Mirror Over A Named Negation And Rows Of Thirty-Two
+// Two names that are different views of one root are read structurally, as
+// the inline chain is: with `let N = -Q`, Q beside N is Q beside -Q, and the
+// declared dense layout is compiled as its triangle and reconstructed (GN;
+// ChatGPT review of 7c232bd6, finding 3 -- only the inline spelling HN was).
+// And the reconstruction is a mirror fill (the stored half of each row
+// copied forward, the mirrored half copied out of the upper triangle), so
+// one array twice is scheduled from 32 cells of arithmetic per pair (S;
+// measured 2026-12-21 in both compiled lanes). U and SU are the dense references: other arrays
+// holding the same cells, whose pair spaces are evaluated in full.
+type I = Idx<3>
+type J = Idx<128>
+type L = Idx<32>
+let Q: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
+let N = -Q
+let Q2: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> -(Float64(i) + 1.0 + Float64(j % 2)) |> compute
+let GN: Array<Float64 like I, I> = method_for(Q, N) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let HN: Array<Float64 like I, I> = method_for(Q, -Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let U: Array<Float64 like I, I> = method_for(Q, Q2) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let P: Array<Float64 like I, L> = method_for(range<I>, range<L>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
+let P2: Array<Float64 like I, L> = method_for(range<I>, range<L>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
+let S: Array<Float64 like I, I> = method_for(P, P) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let SU: Array<Float64 like I, I> = method_for(P, P2) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+// EXPECT: GN = [[-320.0, -512.0, -704.0], [-512.0, -832.0, -1152.0], [-704.0, -1152.0, -1600.0]]
+// EXPECT: HN = [[-320.0, -512.0, -704.0], [-512.0, -832.0, -1152.0], [-704.0, -1152.0, -1600.0]]
+// EXPECT: U = [[-320.0, -512.0, -704.0], [-512.0, -832.0, -1152.0], [-704.0, -1152.0, -1600.0]]
+// EXPECT: S = [[80.0, 128.0, 176.0], [128.0, 208.0, 288.0], [176.0, 288.0, 400.0]]
+// EXPECT: SU = [[80.0, 128.0, 176.0], [128.0, 208.0, 288.0], [176.0, 288.0, 400.0]]

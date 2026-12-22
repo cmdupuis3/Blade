@@ -386,6 +386,11 @@ type TypeEnv = {
     /// NOT set for named-function declaration bodies: their unannotated params
     /// are dimensionless by contract, so decl-time strictness is correct there.
     InLambdaBody: bool
+    /// The type variables of the unannotated parameters of each enclosing
+    /// lambda, innermost first: two parameters of ONE lambda that meet in
+    /// arithmetic share a rank (SharedTables.LambdaRankLinks); a captured
+    /// value or a local scalar beside a row does not.
+    LambdaParamVars: int list list
     /// True while ANY callable body is being type-inferred -- a lambda body, a
     /// named-function declaration body, or an impl-method body. Those three are
     /// exactly the `enterCallableBody` sites, and exactly the bodies Lowering
@@ -895,6 +900,11 @@ and SharedTables() =
     /// inferred and consumed by the lambda judgment that types it.
     member val LetLambdaParamVars : System.Collections.Generic.HashSet<int> = System.Collections.Generic.HashSet<int>() with get
     member val PendingLetLambda : bool ref = ref false with get
+    /// Two open parameters of one lambda that met in elementwise arithmetic: they
+    /// have one RANK (never one element type or unit). Settled when a lambda's
+    /// body is typed (TypeCheckSupport.settleLambdaRankLinks): once a fold makes
+    /// one of them an array, the other is an array over the same axes.
+    member val LambdaRankLinks : ResizeArray<struct (int * int)> = ResizeArray<struct (int * int)>() with get
     /// G275: the fresh variables of a generic declaration's VALUE use
     /// (TypeCheckSupport.instantiateGenericValueUse): they belong to that one
     /// use, so a FIXED numeric argument of a call through it decides them
@@ -1004,7 +1014,8 @@ and SharedTables() =
     /// binder id of a module-level plain `let C = <chain over a stable root>`
     /// that nothing in the program writes -> (root name, root binder id,
     /// module qualifier, the chain's operations over the ROOT, innermost
-    /// first). A chain written over `C` is a chain over the root. Populated by
+    /// first). A plain alias of a certified view inherits the same entry
+    /// after its own write check. Chains compose over the root. Populated by
     /// checkDecl only. Shared by reference.
     member val StructuralViewBinders : System.Collections.Generic.Dictionary<IRId, string * IRId * string option * Blade.StructuralTransform.TnfOp list> = System.Collections.Generic.Dictionary<IRId, string * IRId * string option * Blade.StructuralTransform.TnfOp list>() with get
     /// THE NAME OF A VIEW: (root binder id, summary) -> the FIRST named view
@@ -1080,6 +1091,7 @@ let emptyEnv () = {
     VariantTags = Map.empty
     OuterScope = Map.empty
     InLambdaBody = false
+    LambdaParamVars = []
     InCallableBody = false
     InParallelBody = false
     MutArrayParams = Set.empty
@@ -1659,6 +1671,9 @@ complex half)." where_
     | ChainOpBadKernel rightDesc -> $"<@> kernel must be a lambda, operator section, named function, reynolds(...), or zero, but got {rightDesc}"
     | ChainOpUndecidable (leftDesc, rightDesc) -> $"cannot infer the roles of the <@> operands: the left side is {leftDesc} and the right side is {rightDesc}, so the arrays/kernel roles are ambiguous. A former is implicit only when one side is decisive: a kernel (lambda, operator section, named function, reynolds(...), zero) or a former. Write it explicitly: method_for(arrays) <@> kernel, or object_for(kernel) <@> (arrays)."
     | CommContradictsBody (p1, p2) -> $"`where comm({p1}, {p2})` contradicts the kernel body, which is provably ANTIcommutative under that swap (f({p2}, {p1}) = -f({p1}, {p2})): triangular storage would silently corrupt half the output. Remove the comm clause, or wrap the kernel in reynolds(...) if a signed iteration license over the permutation sum is what you intend."
+    | ClaimOverUnlikeRanks (clause, p1, r1, p2, r2) ->
+        let binds r = if r = 0 then "one cell" elif r = 1 then "a row" else $"a rank-{r} array"
+        $"`where {clause}({p1}, {p2})` says {p1} and {p2} can be exchanged, but here {p1} binds {binds r1} and {p2} binds {binds r2}, so the exchanged call does not exist. Give them one type (annotate both, e.g. `{p1}: T^{max r1 r2}, {p2}: T^{max r1 r2}`) or drop the clause."
     | CommContradictsWitness (p1, p2, w) -> $"`where comm({p1}, {p2})` contradicts the kernel body, which is provably NOT commutative under that swap: {w}. Triangular storage would compute one of the two and answer the other's reads with it. Remove the comm clause (dense storage computes both triangles), or wrap the kernel in reynolds(...) if symmetrizing it is what you intend."
     | AnticommContradictsWitness (p1, p2, w) -> $"`where anticomm({p1}, {p2})` contradicts the kernel body, which is provably NOT anticommutative under that swap: {w}. Strict-triangular storage would answer the mirrored reads with the negation of a value the body does not produce. Remove the anticomm clause (dense storage computes both triangles), or wrap the kernel in reynolds(..., Antisymmetric) if antisymmetrizing it is what you intend."
     | AnticommDiagonalNonzero (p1, p2, w) -> $"`where anticomm({p1}, {p2})` contradicts the kernel body on the DIAGONAL: {w}. Strict-triangular storage has no diagonal cell and answers every ({p1} = {p2}) read with 0, so the clause asserts a zero diagonal -- the sign law alone does not force one (f(a, a) = -f(a, a) also holds at Int64.MinValue under wrapping arithmetic), and a body can obey the law off the diagonal and differ on it. Remove the anticomm clause (dense storage computes the diagonal), or make the body vanish where {p1} = {p2}."
@@ -1967,7 +1982,7 @@ let diagnosticOfCompileError (e: CompileError) : Blade.Diagnostics.Diagnostic =
             // BL3007's generic "invalid builtin argument" bucket: it's an
             // annotation contradicting its own body -- drop the clause, or
             // wrap in `reynolds` for the signed iteration license.
-            | CommContradictsBody _ | AntisymmContradictsBody _ | CommContradictsWitness _
+            | CommContradictsBody _ | AntisymmContradictsBody _ | CommContradictsWitness _ | ClaimOverUnlikeRanks _
             | AnticommContradictsWitness _ | AnticommDiagonalNonzero _
             | CommContradictsConjBody _ | AntisymmContradictsConjBody _ -> "BL4013"
             // Own code, not BL4013's: nothing is disproved -- the claim is

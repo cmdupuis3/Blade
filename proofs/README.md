@@ -51,7 +51,7 @@ computed pins.  `count-theorems.ps1` is the mechanical implementation --
 run it with `-Check` to verify the numbers below and the headline in
 `docs/proofs.md`, which quotes the same total.
 
-## Contents (2412 theorems total)
+## Contents (2468 theorems total)
 
 - BladeCore.v (16): Group Law both halves (diagonal swap sound; per-dim
   product swap refuted), counting lemma (no lossless product layout),
@@ -1081,6 +1081,37 @@ run it with `-Check` to verify the numbers below and the headline in
   under equal oriented keys. B realizes a fixed dense reader through a
   private forward triangle under an exact kernel exchange law. The
   substitution preserves downstream materialization observations.
+- BladeFloatMirror.v (20): A deduced pair law over floats without error
+  analysis. For a kernel of two cells whose tree is its own exchange up to
+  the operand order of + and *, and jointly even or odd, the value a packed
+  pair space stores for (i, j) is, up to the sign of a zero, a LEGAL value
+  of the dense cell (j, i) under the floating-point contract (every sum
+  beside a product evaluated as an addition or as one fused operation, each
+  site on its own): exchange, joint_sign, mirrored_cell, symmetric_cell,
+  antisymmetric_cell; and a legal value of an odd kernel's diagonal is a
+  zero or not a number (diagonal). THE PLAIN CASE, which the compiler uses:
+  with no product below a sum there is nothing to fuse, the kernel has one
+  value (plain_single), and that value satisfies the laws outright
+  (plain_mirrored_cell, plain_antisymmetric_cell, plain_symmetric_cell,
+  plain_diagonal). An abstract model: its hypotheses are IEEE 754
+  round-to-nearest facts, assumed, not derived from binary64.
+
+- BladeViewAlias.v (6): A certified alias contributes an empty word of
+  structural operations. Flattening arbitrary certified chains preserves
+  the version, layout and canonical reads. Inserting a certified alias
+  preserves every label of the call, even among unknown arguments.
+- BladeFloatDecision.v (6): An executable decision on floating-point
+  kernel trees. Every accepted strict triangle satisfies the exchange,
+  joint parity, diagonal and plainness premises of BladeFloatMirror.
+- BladeErasedViews.v (7): Checked identity steps preserve the residual
+  word, alias guards, sharing partition and canonical evaluation.
+- BladeLiteralDivisor.v (5): Resolving local signed literals agrees with
+  substitution and transfers the floating-point mirror premises.
+- BladeTypedProvenance.v (7): Incremental checking and source projection
+  agree through tuple flattening. Pairwise sharing agrees with the call
+  partition for known and unknown operands alike.
+- BladeLiteralUses.v (5): A prefix of local signed literals can be resolved
+  once. The decision for all reads agrees with full substitution.
 
 ### Comparing structural calls and borrow transfers with the compiler
 
@@ -1092,6 +1123,15 @@ file. It uses private helpers, so changes to their shapes can require a
 harness update. See [the plan](../docs/plans/plan-identity-transpose-compute.md)
 for the finite test domain and the proof boundary. The generated comparisons
 are outside the theorem count.
+
+Run `dotnet fsi --exec proofs/check-view-float.fsx` with the same optional
+`coqc` argument for the view and float checks. This projects typed lambdas
+from the Release assembly, compares all fields of `Deduce.floatPairLaw`
+(including refusals), and checks selected result layouts and generic calls.
+It compares four-argument call partitions from `blade plan` with the
+identity classes of both direct and tuple-expanded applications. Signed
+literal cases exercise repeated reads in the numerator and divisor.
+A mismatch prints the source case and fails the run.
 
 ## Outside the tower: conditional on Coq's Reals axioms
 
@@ -1234,6 +1274,10 @@ claim.
 NOT counted above, NOT in `_CoqProject`.  `Print Assumptions` lists the
 primitive float type and operations; nothing else.
 
+- floats/BladeFloatMirrorWitness.v (4): on real binary64, why the float
+  pair law is read off the tree and not proved by algebra: absorption,
+  a real-polynomial law whose diagonal overflows, a divisor that cancels to
+  a constant over the reals and not in floats; and the tree law holding.
 - floats/BladeBinary64Witness.v (10): IEEE binary64 does not preserve the
   reduction, checked by kernel evaluation.  binary64_original_inexact
   (a = b = 1, x = (2^53, -2^53): exact answer 2, original fold 1, reduced

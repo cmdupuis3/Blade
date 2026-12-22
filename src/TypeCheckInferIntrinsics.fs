@@ -507,7 +507,7 @@ and inferLeavesCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg
                  let leafAxis =
                      { ix with Id = env.Shared.Builder.FreshId()
                                Tag = None; IxKind = IxKPlain }
-                 Ok { tArr with Type = mkArrayLike { at with IndexTypes = [ leafAxis ] } }
+                 Ok { tArr with IdentityBoundary = true; Type = mkArrayLike { at with IndexTypes = [ leafAxis ] } }
              // A tree slot BESIDE other slots is the hybrid form. The pool
              // is not a bare leaf sequence there, so the retype has no
              // meaning yet -- same residual-view boundary the hybrid READ
