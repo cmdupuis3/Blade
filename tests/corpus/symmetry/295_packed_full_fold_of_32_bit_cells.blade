@@ -1,0 +1,25 @@
+// TEST: Packed Full Fold Of 32-Bit Cells
+// The one-pass fold over a packed pool needs each inner fold to start at
+// zero. A Float32 zero has its own literal and an Int32 zero is a cast of
+// one; neither was recognized, so 32-bit pools kept the cell-by-cell walk.
+// Ranks 2 and 3, a seed, Int32 wrapping, and an even kernel over a strict
+// triangle.
+let v = Float32(1..12)
+let g = method_for(v, v) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let pair32 = reduce(g, (+), axes = 2)
+let w = Float32(1..8)
+let c = method_for(w, w, w) <@> lambda(x, y, z) where comm(x, y, z) -> x * y * z |> compute
+let cube32 = reduce(c, (+), axes = 3)
+let k = Int32(1..8)
+let d = method_for(k, k, k) <@> lambda(x, y, z) where comm(x, y, z) -> x * y * z |> compute
+let seeded_int = reduce(d, (+), 5, axes = 3)
+let big = k * 20000
+let h = method_for(big, big) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let wrapped = reduce(h, (+), axes = 2)
+let q = method_for(w, w) <@> lambda(a, b) where anticomm(a, b) -> a - b |> compute
+let squares = reduce(method_for(0..7) <@> lambda(i) -> reduce(method_for(0..7) <@> lambda(j) -> q(i, j) * q(i, j), (+)), (+))
+// EXPECT: pair32 = 4356.0
+// EXPECT: cube32 = 21952.0
+// EXPECT: seeded_int = 21957
+// EXPECT: wrapped = 67387392
+// EXPECT: squares = 392.0

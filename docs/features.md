@@ -471,7 +471,9 @@ a PARTIAL reduce over compact symmetric/antisymmetric/Hermitian storage
 `reduce(S, (+), axes = r)` over a SymIdx/AntisymIdx group of rank r is the
 full-domain sum over the logical (mirrored) cells (it is rewritten into the
 logical walk `reduce(method_for(range<I>) <@> lambda(i) -> .. f(S(i, j, ..)) ..,
-(+))`, which programs also write directly). Under the reorder licence (every
+(+))`, which programs also write directly). The loops range over `S`'s own index
+type, so the axis needs no declared name: `1..n`, `Idx<n>` and array literals of
+static length take the same fold. Under the reorder licence (every
 level a builtin `+`; not `BLADE_FP_REPRO=1`) both back ends fold that walk in
 ONE pass over the packed pool: one accumulator per orbit class (weights 1/2 at
 rank 2, 1/3/6 at rank 3, `r!/prod(m!)` in general; a strict group's mirrors

@@ -8032,6 +8032,13 @@ let private planCases () =
       planCase "plan_orbit_fold_axes_spelling_applied" (planOrbitSrc "reduce(g, (+), axes = 2)") "fold-form"
           (fun d -> applied d && evidenceMentioning "orbit-class fold (rank 2" d)
           "`reduce(g, (+), axes = 2)` is the same orbit-class fold")
+      // The loops range over the pool's own index type, declared or not: an
+      // anonymous range, an `Idx<n>` annotation and an array literal.
+      for (what, operand) in [ ("range", "let v = Float64(1..8)"); ("annotation", "let v: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]"); ("literal_float32", "let v = [1.0, 2.0, 3.0]"); ("literal_int32", "let v = [1, 2, 3]") ] do
+          orbitPass (fun () ->
+          planCase $"plan_orbit_fold_axes_spelling_unnamed_{what}" ($"{operand}\nlet g = method_for(v, v) <@> lambda(a, b) where comm(a, b) -> a * b |> compute\nlet ss = reduce(g, (+), axes = 2)\n") "fold-form"
+              (fun d -> applied d && evidenceMentioning "orbit-class fold (rank 2" d)
+              "an unnamed axis takes the same orbit-class fold")
       planCase "plan_orbit_fold_sym3_applied" planOrbitSym3Src "fold-form"
           (fun d -> applied d && evidenceMentioning "fold form: orbit-class fold (rank 3, 3 classes)" d && evidenceMentioning "weights 1/3/6" d)
           "orbit-class fold, rank 3, weights 1/3/6"

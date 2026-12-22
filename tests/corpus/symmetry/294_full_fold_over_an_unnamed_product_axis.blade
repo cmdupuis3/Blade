@@ -1,0 +1,8 @@
+// TEST: Full Fold Of A Compact Map Over An Unnamed Product Axis
+// A pair group over the cells of an unnamed matrix: its index is a product
+// frame, which no declaration names. The fold takes the decompact form; the
+// C++ used to read an undeclared `__range0` (BL9002).
+let w: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let g = method_for(w, w) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let total = reduce(g, (+), axes = 2)
+// EXPECT: total = 100.0

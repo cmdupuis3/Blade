@@ -195,8 +195,12 @@ let private irChildren (e: IRExpr) : IRExpr list * (IRExpr list -> IRExpr) =
 /// plan then declines for the strict reason itself (the repro build / the
 /// repro kernel), as it did over the base `+0.0`; dropping it is exact. A
 /// source `-0.0` / `-zero` is a negation node, not a literal, and declines.
+/// A 32-bit zero has its own spelling: a Float32 literal, and an Int32 cast
+/// of the integer literal.
 let private isZeroSeed (acc: ElemType) (e: IRExpr) : bool =
     match e with
+    | IRLit (IRLitFloat32 v) -> acc = ETFloat32 && v = 0.0f
+    | IRUnaryOp (IRCast (ETInt32, _), IRLit (IRLitInt 0L)) -> acc = ETInt32
     | IRLit (IRLitFloat v) -> (acc = ETFloat64 || acc = ETFloat32) && v = 0.0
     | IRLit (IRLitInt 0L) -> acc = ETInt64 || acc = ETInt32
     | _ -> false
