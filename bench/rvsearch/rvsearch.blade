@@ -1,0 +1,417 @@
+import csv as csvd
+import math as m
+
+// Radial-velocity planet search with stellar activity modelled jointly.
+// README.md has the method; PROVENANCE.md says where each step comes from ([Pn]).
+
+let static n_epochs: Int64 = 200          // SIZE: rows of the data file
+let static n_blocks: Int64 = 64           // SIZE: frequency blocks
+let static n_lanes: Int64 = 64            // frequencies scanned together
+let static n_pop: Int64 = 64              // candidate noise models kept
+let static n_gen: Int64 = 150             // rounds of improving them
+type Epoch = Idx<n_epochs>
+type Block = Idx<n_blocks>
+type Lane = Idx<n_lanes>
+type Ser = Idx<3>                         // RV, log R'HK, BIS
+type St = Idx<4>                          // (G, G'/w) of the rotation term, then of its harmonic
+type Base = Idx<4>                        // RV offset, RV slope, log R'HK offset, BIS offset
+type Par = EnumIdx<["prot", "q", "f", "vc", "vr", "lc", "bc", "br", "jrv", "jhk", "jbis"]>
+type Theta = Array<Float64 like Par>
+type Vec3 = Array<Float64 like Ser>
+type Vec4 = Array<Float64 like St>
+type Mat3 = Array<Float64 like Ser, Ser>
+type Mat4 = Array<Float64 like St, St>
+type Gain = Array<Float64 like St, Ser>
+type Series = Array<Float64 like Epoch, Ser>
+
+let two_pi: Float64 = 6.283185307179586
+let one: Float64 = 1.0
+let none: Float64 = 0.0
+let f_lo: Float64 = 0.005                 // cycles per day
+let df: Float64 = 0.00001
+
+let star = csvd.load("data/star200.csv")
+let tab = star.vars.data |> csvd.read
+
+// ---------------------------------------------------------------- the data
+let t = (range<Epoch> <@> lambda(n) -> tab(n, "t")) |> compute
+let t_mean = reduce(t, (+)) / Float64(n_epochs)
+let span = t((n_epochs - 1 : Epoch)) - t(0)
+let raw: Series = (range<Epoch, Ser> <@> lambda(n, s) ->
+    if s == 0 then tab(n, "rv") else if s == 1 then tab(n, "hk") else tab(n, "bis")) |> compute
+// centred: the offsets are fitted anyway, and chi2 is a difference of numbers this size
+let centre: Vec3 = (range<Ser> <@> lambda(s) -> reduce(range<Epoch> <@> lambda(n) -> raw(n, s), (+)) / Float64(n_epochs)) |> compute
+let y: Series = (range<Epoch, Ser> <@> lambda(n, s) -> raw(n, s) - centre(s)) |> compute
+let sd: Vec3 = (range<Ser> <@> lambda(s) -> sqrt(reduce(range<Epoch> <@> lambda(n) -> y(n, s) * y(n, s), (+)) / Float64(n_epochs))) |> compute
+let err2: Series = (range<Epoch, Ser> <@> lambda(n, s) -> {
+    let e = if s == 0 then tab(n, "s_rv") else if s == 1 then tab(n, "s_hk") else tab(n, "s_bis")
+    e * e
+}) |> compute
+
+/// Column b of the nuisance model: an RV offset and slope, one offset per activity series.
+function base(b: Int64) -> Series = (range<Epoch, Ser> <@> lambda(n, s) ->
+    if s == 0 then (if b == 0 then one else if b == 1 then (t(n) - t_mean) / span else none)
+    else if Int64(s) + 1 == b then one else none) |> compute
+
+// ------------------------------------------------- the star as a linear system
+/// How each series sees the latent activity G and its derivative [P1]. The harmonic's
+/// derivative counts double: G' is in units of the rotation rate.
+function mixing(th: Theta) -> Array<Float64 like Ser, St> = {
+    [[th("vc"), th("vr"), th("vc"), 2.0 * th("vr")],
+     [th("lc"), none, th("lc"), none],
+     [th("bc"), th("br"), th("bc"), 2.0 * th("br")]]
+}
+
+/// Transition of the state over a gap dt: two damped oscillators [P2, P3].
+function transition(dt: Float64, th: Theta) -> Mat4 = {
+    let q = th("q")
+    let root = sqrt(1.0 - 1.0 / (4.0 * q * q))
+    let w = two_pi / th("prot")
+    let e1 = exp(-w * dt / (2.0 * q))
+    let e2 = e1 * e1
+    let c1 = e1 * cos(w * root * dt)
+    let c2 = e2 * cos(2.0 * w * root * dt)
+    let s1 = e1 * sin(w * root * dt) / root
+    let s2 = e2 * sin(2.0 * w * root * dt) / root
+    let h1 = s1 / (2.0 * q)
+    let h2 = s2 / (2.0 * q)
+    [[c1 + h1, s1, none, none],
+     [-s1, c1 - h1, none, none],
+     [none, none, c2 + h2, s2],
+     [none, none, -s2, c2 - h2]]
+}
+
+/// Stationary variance of state i.
+function prior(i: Int64, th: Theta) -> Float64 = if i < 2 then one else th("f")
+
+/// Innovation precision S^-1 of the three series at one epoch, S = H P H' + R.
+function precision(p: Mat4, h: Array<Float64 like Ser, St>, r: Vec3) -> Mat3 = {
+    let ph = (range<Ser, St> <@> lambda(a, j) -> prodsum(p(j), h(a))) |> compute
+    let sm = (range<Ser, Ser> <@> lambda(a, b) -> prodsum(h(a), ph(b)) + (if a == b then r(a) else none)) |> compute
+    let c00 = sm(1, 1) * sm(2, 2) - sm(1, 2) * sm(1, 2)
+    let c01 = sm(0, 2) * sm(1, 2) - sm(0, 1) * sm(2, 2)
+    let c02 = sm(0, 1) * sm(1, 2) - sm(0, 2) * sm(1, 1)
+    let c11 = sm(0, 0) * sm(2, 2) - sm(0, 2) * sm(0, 2)
+    let c12 = sm(0, 1) * sm(0, 2) - sm(0, 0) * sm(1, 2)
+    let c22 = sm(0, 0) * sm(1, 1) - sm(0, 1) * sm(0, 1)
+    let d = 1.0 / (sm(0, 0) * c00 + sm(0, 1) * c01 + sm(0, 2) * c02)
+    [[c00 * d, c01 * d, c02 * d], [c01 * d, c11 * d, c12 * d], [c02 * d, c12 * d, c22 * d]]
+}
+
+/// Kalman gain K = P H' S^-1.
+function gain(p: Mat4, h: Array<Float64 like Ser, St>, si: Mat3) -> Gain = {
+    let ph = (range<St, Ser> <@> lambda(i, a) -> prodsum(p(i), h(a))) |> compute
+    (range<St, Ser> <@> lambda(i, a) -> prodsum(ph(i), si(a))) |> compute
+}
+
+/// Predicted variance of the next epoch: P <- A (P - K H P - P0) A' + P0.
+function advance(p: Mat4, k: Gain, h: Array<Float64 like Ser, St>, a: Mat4, th: Theta) -> Mat4 = {
+    let ph = (range<St, Ser> <@> lambda(i, s) -> prodsum(p(i), h(s))) |> compute
+    let post = (range<St, St> <@> lambda(i, j) -> p(i, j) - prodsum(k(i), ph(j))
+                - (if i == j then prior(Int64(i), th) else none)) |> compute
+    let ap = (range<St, St> <@> lambda(i, j) -> prodsum(a(i), post(j))) |> compute
+    (range<St, St> <@> lambda(i, j) -> prodsum(ap(i), a(j))
+        + (if i == j then prior(Int64(i), th) else none)) |> compute
+}
+
+// ------------------------------------------------------------- fitting the noise model
+let bases: Array<Float64 like Base, Epoch, Ser> = (range<Base> <@> lambda(b) -> base(Int64(b))) |> compute
+
+function noise_of(th: Theta) -> Series = (range<Epoch, Ser> <@> lambda(n, s) -> {
+    let j = if s == 0 then th("jrv") else if s == 1 then th("jhk") else th("jbis")
+    err2(n, s) + j * j
+}) |> compute
+
+// step(n) carries the state from epoch n to n + 1; the last one carries it nowhere.
+function steps_of(th: Theta) -> Array<Float64 like Epoch, St, St> = (range<Epoch> <@> lambda(n) ->
+    transition(if n < n_epochs - 1 then t(n + 1) - t(n) else 1.0e6 * span, th)) |> compute
+
+/// The determinant of a symmetric 3 x 3 matrix.
+function det3(a: Mat3) -> Float64 =
+    a(0, 0) * (a(1, 1) * a(2, 2) - a(1, 2) * a(1, 2)) - a(0, 1) * (a(0, 1) * a(2, 2) - a(1, 2) * a(0, 2))
+    + a(0, 2) * (a(0, 1) * a(1, 2) - a(1, 1) * a(0, 2))
+
+/// Log likelihood of a noise model, the nuisance terms fitted out [P4, P5]. O(epochs).
+type Side = Idx<5>                        // the data, then the four nuisance columns
+function loglik(th: Theta) -> Float64 = {
+    let h = mixing(th)
+    let r = noise_of(th)
+    let stp = steps_of(th)
+    let rec p: Array<Float64 like Epoch, St, St> =
+        match p with
+        | zero -> zero
+        | zero :: s -> zero :: ((range<St, St> <@> lambda(i, j) -> if i == j then prior(Int64(i), th) else none) |> compute)
+        | prefix :: n -> prefix :: {
+            let pp = prefix(n - 1)
+            advance(pp, gain(pp, h, precision(pp, h, r(n - 1))), h, stp(n - 1), th)
+        }
+    let si: Array<Float64 like Epoch, Ser, Ser> = (range<Epoch> <@> lambda(n) -> precision(p(n), h, r(n))) |> compute
+    let k: Array<Float64 like Epoch, St, Ser> = (range<Epoch> <@> lambda(n) -> gain(p(n), h, si(n))) |> compute
+    let side = lambda(c: Int64, n: Int64, s: Int64) -> if c == 0 then y(n, s) else bases(c - 1, n, s)
+    let rec x: Array<Float64 like Epoch, Side, St> =
+        match x with
+        | zero -> zero
+        | zero :: s -> zero :: ((range<Side, St> <@> lambda(c, i) -> none) |> compute)
+        | prefix :: n -> prefix :: ((range<Side> <@> lambda(c) -> {
+            let px = prefix(n - 1, c)
+            let e = (range<Ser> <@> lambda(s) -> side(Int64(c), Int64(n) - 1, Int64(s)) - prodsum(h(s), px)) |> compute
+            let post = (range<St> <@> lambda(i) -> px(i) + prodsum(k(n - 1, i), e)) |> compute
+            (range<St> <@> lambda(i) -> prodsum(stp(n - 1, i), post)) |> compute
+        }) |> compute)
+    let e: Array<Float64 like Side, Epoch, Ser> = (range<Side, Epoch, Ser> <@> lambda(c, n, s) ->
+        side(Int64(c), Int64(n), Int64(s)) - prodsum(h(s), x(n, c))) |> compute
+    let g: Array<Float64 like Side, Side> = (range<Side, Side> <@> lambda(a, b) -> reduce(range<Epoch> <@> lambda(n) ->
+        reduce(range<Ser> <@> lambda(s) -> e(a, n, s) * prodsum(si(n, s), e(b, n)), (+)), (+))) |> compute
+    // eliminate the nuisance columns one at a time; what is left at (0, 0) is chi^2
+    let rec schur: Array<Float64 like Idx<5>, Side, Side> =
+        match schur with
+        | zero -> zero
+        | zero :: s -> zero :: g
+        | prefix :: c -> prefix :: {
+            let a = prefix(c - 1)
+            let piv = Int64(c)
+            (range<Side, Side> <@> lambda(i, j) -> if i == piv || j == piv then none else a(i, j) - a(i, piv) * a(piv, j) / a(piv, piv)) |> compute
+        }
+    let logdet = reduce(range<Epoch> <@> lambda(n) -> log(det3(si(n))), (+))
+    0.5 * (logdet - schur(4, 0, 0) - 3.0 * Float64(n_epochs) * log(two_pi))
+}
+
+/// The suite's shared generator (bench/README.md): u in [0, 1), exact in Int64.
+function lcg(k: Int64) -> Float64 = {
+    let h1 = ((k + 10000019) * 1103515245 + 12345) % 2147483648
+    let h2 = (h1 * (h1 / 4096 + 1)) % 2147483648
+    let h3 = (h2 * 1103515245 + 12345) % 2147483648
+    let h4 = (h3 * h3 / 65536) % 2147483648
+    let h5 = (h4 * 1103515245 + 12345) % 2147483648
+    Float64(h5) / 2147483648.0
+}
+
+function between(lo: Float64, hi: Float64, u: Float64) -> Float64 = lo * exp(u * log(hi / lo))
+
+/// A point of the unit cube as a noise model. Scales come from the scatter of each series.
+type Coord = Idx<11>
+type Point = Array<Float64 like Coord>
+function decode(u: Point) -> Theta = {
+    let sgn = lambda(v: Float64) -> 8.0 * (v - 0.5)
+    // in the order of Par
+    [between(10.0, 50.0, u(0)), between(1.0, 20.0, u(1)), between(0.05, 2.0, u(2)),
+     sgn(u(3)) * sd(0), sgn(u(4)) * sd(0), sgn(u(5)) * sd(1), sgn(u(6)) * sd(2), sgn(u(7)) * sd(2),
+     u(8) * sd(0), u(9) * sd(1), u(10) * sd(2)]
+}
+
+function min(a: Float64, b: Float64) -> Float64 = if a < b then a else b
+function clip(u: Point) -> Point = (u <@> lambda(v) -> if v < 0.0 then 0.0 else if v > 1.0 then 1.0 else v) |> compute
+
+/// Differential evolution, current-to-best/1/bin [P8]: each candidate moves toward the best
+/// one and along the difference of two others, and keeps the move if the likelihood rises.
+/// Row g is generation g: eleven coordinates, then the log likelihood.
+type Pop = Idx<n_pop>
+type Cell = Idx<12>
+type Member = Array<Float64 like Cell>
+function scored(u: Point) -> Member = {
+    let l = loglik(decode(u))
+    (range<Cell> <@> lambda(i) -> if i < 11 then u(Int64(i)) else l) |> compute
+}
+/// The member with the highest likelihood, the first of equals.
+function best_of(pop: Array<Float64 like Pop, Cell>) -> Int64 =
+    reduce(range<Pop> <@> lambda(m) -> Int64(m), lambda(a, b) -> if pop(b, 11) > pop(a, 11) then b else a, 0)
+
+let rec evo: Array<Float64 like Idx<n_gen>, Pop, Cell> =
+    match evo with
+    | zero -> zero
+    | zero :: s -> zero :: ((range<Pop> <@> lambda(m) where omp(m: 1) ->
+        scored((range<Coord> <@> lambda(i) -> lcg(Int64(m) * 11 + Int64(i))) |> compute)) |> compute)
+    | prefix :: g -> prefix :: {
+        let now = prefix(g - 1)
+        let best = best_of(now)
+        (range<Pop> <@> lambda(m) where omp(m: 1) -> {
+            let key = 1000000 * Int64(g) + 100 * Int64(m)
+            let a = Int64(floor(lcg(key + 50) * Float64(n_pop)))
+            let b = Int64(floor(lcg(key + 51) * Float64(n_pop)))
+            let forced = Int64(floor(lcg(key + 52) * 11.0))
+            let trial: Point = (range<Coord> <@> lambda(i) -> {
+                let c = Int64(i)
+                let v = now(m, c) + 0.6 * (now(best, c) - now(m, c)) + 0.6 * (now(a, c) - now(b, c))
+                let kept = lcg(key + c) < 0.9 || c == forced
+                // a move that leaves the cube is reflected back in
+                if kept then min(abs(v), 2.0 - v) else now(m, c)
+            }) |> compute
+            let t_new = scored(clip(trial))
+            (range<Cell> <@> lambda(i) -> if t_new(11) > now(m, 11) then t_new(i) else now(m, i)) |> compute
+        }) |> compute
+    }
+let final = evo((n_gen - 1 : Idx<n_gen>))
+let winner = best_of(final)
+let lnl = final(winner, 11)
+let found: Point = (range<Coord> <@> lambda(i) -> final(winner, Int64(i))) |> compute
+let theta = decode(found)
+
+// ----------------------------------------------- the fitted star, epoch by epoch [P2 - P4]
+let h_mix = mixing(theta)
+let noise = noise_of(theta)
+let step = steps_of(theta)
+
+let rec pvar: Array<Float64 like Epoch, St, St> =
+    match pvar with
+    | zero -> zero
+    | zero :: s -> zero :: ((range<St, St> <@> lambda(i, j) -> if i == j then prior(Int64(i), theta) else none) |> compute)
+    | prefix :: n -> prefix :: {
+        let p = prefix(n - 1)
+        let k = gain(p, h_mix, precision(p, h_mix, noise(n - 1)))
+        advance(p, k, h_mix, step(n - 1), theta)
+    }
+let sinv: Array<Float64 like Epoch, Ser, Ser> = (range<Epoch> <@> lambda(n) -> precision(pvar(n), h_mix, noise(n))) |> compute
+let kal: Array<Float64 like Epoch, St, Ser> = (range<Epoch> <@> lambda(n) -> gain(pvar(n), h_mix, sinv(n))) |> compute
+
+/// K^-1 v for the joint covariance of all three series: whiten forwards, then the adjoint
+/// of the same pass backwards [P4]. O(epochs).
+function solve(v: Series) -> Series = {
+    // the state as predicted for epoch n; the first prediction is zero
+    let rec x: Array<Float64 like Epoch, St> =
+        match x with
+        | zero -> zero
+        | zero :: s -> zero :: ((range<St> <@> lambda(i) -> none) |> compute)
+        | prefix :: n -> prefix :: {
+            let p = prefix(n - 1)
+            let e = (range<Ser> <@> lambda(s) -> v(n - 1, s) - prodsum(h_mix(s), p)) |> compute
+            let post = (range<St> <@> lambda(i) -> p(i) + prodsum(kal(n - 1, i), e)) |> compute
+            (range<St> <@> lambda(i) -> prodsum(step(n - 1, i), post)) |> compute
+        }
+    let se = (range<Epoch> <@> lambda(n) -> {
+        let e = (range<Ser> <@> lambda(s) -> v(n, s) - prodsum(h_mix(s), x(n))) |> compute
+        (range<Ser> <@> lambda(s) -> prodsum(sinv(n, s), e)) |> compute
+    }) |> compute
+    // row r is the adjoint entering epoch N-1-r from the right, already carried over its gap
+    let rec adj: Array<Float64 like Epoch, St> =
+        match adj with
+        | zero -> zero
+        | zero :: s -> zero :: ((range<St> <@> lambda(i) -> none) |> compute)
+        | prefix :: r -> prefix :: {
+            let k = n_epochs - Int64(r)
+            let p = prefix(r - 1)
+            let z = (range<Ser> <@> lambda(s) -> se(k, s) + reduce(range<St> <@> lambda(i) -> kal(k, i, s) * p(i), (+))) |> compute
+            let before = (range<St> <@> lambda(i) -> p(i) - reduce(range<Ser> <@> lambda(s) -> h_mix(s, i) * z(s), (+))) |> compute
+            (range<St> <@> lambda(i) -> reduce(range<St> <@> lambda(j) -> step(k - 1, j, i) * before(j), (+))) |> compute
+        }
+    (range<Epoch, Ser> <@> lambda(n, s) ->
+        se(n, s) + reduce(range<St> <@> lambda(i) -> kal(n, i, s) * adj(n_epochs - 1 - Int64(n), i), (+))) |> compute
+}
+
+let kb: Array<Float64 like Base, Epoch, Ser> = (range<Base> <@> lambda(b) -> solve(base(Int64(b)))) |> compute
+let ky = solve(y)
+
+// ----------------------------------------------------- the nuisance terms, fitted out [P5]
+let gram_b: Array<Float64 like Base, Base> = (range<Base, Base> <@> lambda(a, b) -> reduce(base(Int64(a)) * kb(b), (+), axes = 2)) |> compute
+let by: Array<Float64 like Base> = (range<Base> <@> lambda(b) -> reduce(kb(b) * y, (+), axes = 2)) |> compute
+let lu_b = m.lu(gram_b)
+let beta: Array<Float64 like Base> = m.lu_solve(lu_b, by)
+let unit0: Array<Float64 like Base> = [1.0, 0.0, 0.0, 0.0]
+let unit1: Array<Float64 like Base> = [0.0, 1.0, 0.0, 0.0]
+let unit2: Array<Float64 like Base> = [0.0, 0.0, 1.0, 0.0]
+let unit3: Array<Float64 like Base> = [0.0, 0.0, 0.0, 1.0]
+let g_inv: Array<Float64 like Base, Base> = stack(m.lu_solve(lu_b, unit0), m.lu_solve(lu_b, unit1),
+                                                  m.lu_solve(lu_b, unit2), m.lu_solve(lu_b, unit3))
+let chi2 = reduce(y * ky, (+), axes = 2) - prodsum(by, beta)
+
+// ------------------------------------ the scan's coefficients: activity series absorbed [P6]
+// A planet moves only the RVs, so the scan needs only the RV block of K^-1. Closing the
+// Kalman loop gives that block four-term generators: state x <- F x + u e, and
+// e' K^-1 e = sum over epochs of e (delta e + 2 alpha . x).
+let f_loop: Array<Float64 like Epoch, St, St> = (range<Epoch> <@> lambda(n) -> {
+    let imkh = (range<St, St> <@> lambda(i, j) -> (if i == j then one else none)
+                - reduce(range<Ser> <@> lambda(s) -> kal(n, i, s) * h_mix(s, j), (+))) |> compute
+    (range<St, St> <@> lambda(i, j) -> reduce(range<St> <@> lambda(l) -> step(n, i, l) * imkh(l, j), (+))) |> compute
+}) |> compute
+let u_in: Array<Float64 like Epoch, St> = (range<Epoch, St> <@> lambda(n, i) ->
+    reduce(range<St> <@> lambda(l) -> step(n, i, l) * kal(n, l, 0), (+))) |> compute
+let w_out: Array<Float64 like Epoch, St> = (range<Epoch, St> <@> lambda(n, i) ->
+    reduce(range<Ser> <@> lambda(s) -> h_mix(s, i) * sinv(n, s, 0), (+))) |> compute
+
+// row r: what the epochs after N-1-r still learn from the state that leaves it
+let rec info: Array<Float64 like Epoch, St, St> =
+    match info with
+    | zero -> zero
+    | zero :: s -> zero :: ((range<St, St> <@> lambda(i, j) -> none) |> compute)
+    | prefix :: r -> prefix :: {
+        let k = n_epochs - Int64(r)
+        let p = prefix(r - 1)
+        let pf = (range<St, St> <@> lambda(i, j) -> reduce(range<St> <@> lambda(l) -> p(i, l) * f_loop(k, l, j), (+))) |> compute
+        let sh = (range<Ser, St> <@> lambda(a, j) -> reduce(range<Ser> <@> lambda(b) -> sinv(k, a, b) * h_mix(b, j), (+))) |> compute
+        (range<St, St> <@> lambda(i, j) ->
+            reduce(range<Ser> <@> lambda(a) -> h_mix(a, i) * sh(a, j), (+))
+            + reduce(range<St> <@> lambda(l) -> f_loop(k, l, i) * pf(l, j), (+))) |> compute
+    }
+let info_u: Array<Float64 like Epoch, St> = (range<Epoch, St> <@> lambda(n, i) ->
+    reduce(range<St> <@> lambda(l) -> info(n_epochs - 1 - Int64(n), i, l) * u_in(n, l), (+))) |> compute
+let delta: Array<Float64 like Epoch> = (range<Epoch> <@> lambda(n) -> sinv(n, 0, 0) + prodsum(u_in(n), info_u(n))) |> compute
+let alpha2: Array<Float64 like Epoch, St> = (range<Epoch, St> <@> lambda(n, i) ->
+    2.0 * (reduce(range<St> <@> lambda(l) -> f_loop(n, l, i) * info_u(n, l), (+)) - w_out(n, i))) |> compute
+
+// the data with the nuisance terms fitted out, and those terms, as the RVs see them
+let z_rv: Array<Float64 like Epoch> = (range<Epoch> <@> lambda(n) ->
+    ky(n, 0) - reduce(range<Base> <@> lambda(b) -> beta(b) * kb(b, n, 0), (+))) |> compute
+
+// ------------------------------------------------------------------------- the scan [P7]
+// exp(i w t) for every frequency is a product of two short tables, one entry per block
+// and one per lane, so no sine or cosine is evaluated inside the scan.
+let fine: Array<Complex128 like Epoch, Lane> = (range<Epoch, Lane> <@> lambda(n, k) -> {
+    let a = two_pi * df * Float64(k) * (t(n) - t_mean)
+    complex(cos(a), sin(a))
+}) |> compute
+
+/// |c|^2
+function abs2(c: Complex128) -> Float64 = real(c) * real(c) + imag(c) * imag(c)
+
+/// For each frequency of one block: the likelihood gain of a sinusoid (Delisle et al. z0) [P5],
+/// then its cosine and sine amplitudes.
+type Out = Idx<3>
+function scan(b: Int64) -> Array<Float64 like Lane, Out> = {
+    let f0 = f_lo + df * Float64(b * n_lanes)
+    let rec st: Array<Complex128 like Epoch, Idx<11>, Lane> =
+        match st with
+        | zero -> zero
+        | prefix :: n -> prefix :: {
+            let p = prefix(n - 1)
+            let a0 = two_pi * f0 * (t(n) - t_mean)
+            let e = (complex(cos(a0), sin(a0)) * fine(n)) |> compute
+            let g = (delta(n) * e + alpha2(n, 0) * p(0) + alpha2(n, 1) * p(1) + alpha2(n, 2) * p(2) + alpha2(n, 3) * p(3)) |> compute
+            stack(f_loop(n, 0, 0) * p(0) + f_loop(n, 0, 1) * p(1) + f_loop(n, 0, 2) * p(2) + f_loop(n, 0, 3) * p(3) + u_in(n, 0) * e,
+                  f_loop(n, 1, 0) * p(0) + f_loop(n, 1, 1) * p(1) + f_loop(n, 1, 2) * p(2) + f_loop(n, 1, 3) * p(3) + u_in(n, 1) * e,
+                  f_loop(n, 2, 0) * p(0) + f_loop(n, 2, 1) * p(1) + f_loop(n, 2, 2) * p(2) + f_loop(n, 2, 3) * p(3) + u_in(n, 2) * e,
+                  f_loop(n, 3, 0) * p(0) + f_loop(n, 3, 1) * p(1) + f_loop(n, 3, 2) * p(2) + f_loop(n, 3, 3) * p(3) + u_in(n, 3) * e,
+                  p(4) + conj(e) * g,
+                  p(5) + e * g,
+                  p(6) + kb(0, n, 0) * e,
+                  p(7) + kb(1, n, 0) * e,
+                  p(8) + kb(2, n, 0) * e,
+                  p(9) + kb(3, n, 0) * e,
+                  p(10) + z_rv(n) * e)
+        }
+    let last = st((n_epochs - 1 : Epoch))
+    (range<Lane> <@> lambda(k) -> {
+        let v = (range<Base> <@> lambda(i) -> last(6 + Int64(i), k)) |> compute
+        let gv = (range<Base> <@> lambda(i) -> reduce(range<Base> <@> lambda(j) -> g_inv(i, j) * v(j), (+))) |> compute
+        let a = real(last(4, k)) - real(reduce(range<Base> <@> lambda(i) -> conj(v(i)) * gv(i), (+)))
+        let c = last(5, k) - reduce(range<Base> <@> lambda(i) -> v(i) * gv(i), (+))
+        let s = last(10, k)
+        let amp = 2.0 * (a * s - c * conj(s)) / (a * a - abs2(c))
+        [0.5 * real(conj(amp) * s), real(amp), imag(amp)]
+    }) |> compute
+}
+
+let found_at: Array<Float64 like Block, Lane, Out> = (range<Block> <@> lambda(b) where omp(b: 1) -> scan(Int64(b))) |> compute
+let power: Array<Float64 like Block, Lane> = (range<Block, Lane> <@> lambda(b, k) -> found_at(b, k, 0)) |> compute
+let z_sum = reduce(power, (+), axes = 2)
+let peak = reduce(range<Idx<n_blocks * n_lanes>> <@> lambda(i) -> Int64(i),
+    lambda(a, b) -> if power(b / n_lanes, b % n_lanes) > power(a / n_lanes, a % n_lanes) then b else a, 0)
+let z_max = power(peak / n_lanes, peak % n_lanes)
+let period = 1.0 / (f_lo + df * Float64(peak))
+let k_planet = sqrt(found_at(peak / n_lanes, peak % n_lanes, 1)^2 + found_at(peak / n_lanes, peak % n_lanes, 2)^2)
+
+// ------------------------------------------------------------ is the peak by chance? [P9]
+// The Davies bound for z0, with the epochs weighted by the diagonal of the RV block.
+let wt = reduce(delta, (+))
+let tw = prodsum(delta, t) / wt
+let t_eff = sqrt(2.0 * two_pi * reduce(range<Epoch> <@> lambda(n) -> delta(n) * (t(n) - tw)^2, (+)) / wt)
+let band = df * Float64(n_blocks * n_lanes) * t_eff
+let log10_fap = (log(1.0 + band * sqrt(z_max)) - z_max) / log(10.0)
