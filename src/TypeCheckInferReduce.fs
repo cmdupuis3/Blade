@@ -987,6 +987,8 @@ and inferReduceCore ({ InferEntries.InferExpr = inferExpr; InferEntries.InferRed
     // spelling needs a NAMED array and a NAMED index (`range<I>`); any other
     // operand, and every other kernel (whose flat dense fold is not a
     // regrouping of a nested one: `(-)`), takes the decompact form itself.
+    // A tag that no declaration made (an anonymous range's `__anon`) names no
+    // index: `range<__anon>` has no extent, and reached g++ undeclared (BL9002).
     let compactFull =
         match axisCountOpt, tArrCache.Force() with
         | Some n, Ok t when n >= 2 ->
@@ -1005,7 +1007,7 @@ and inferReduceCore ({ InferEntries.InferExpr = inferExpr; InferEntries.InferRed
             let dense = List.fold (fun (e: Expr) d -> mk (ExprDecompact (e, d))) array [ 0 .. n - 2 ]
             inferReduceCore ie env dense kernel init axes
         match array.Kind, ix.Tag, kernel.Kind with
-        | ExprKind.ExprVar _, Some tag, ExprKind.ExprSection OpAdd ->
+        | ExprKind.ExprVar _, Some tag, ExprKind.ExprSection OpAdd when (lookupTypeDef tag env).IsSome ->
             let vars = [ for t in 1 .. n -> $"__orbit_i{t}_{span.StartLine}_{span.StartCol}" ]
             let read = mk (ExprApp (array, vars |> List.map (fun v -> mk (ExprVar v))))
             let nested =
