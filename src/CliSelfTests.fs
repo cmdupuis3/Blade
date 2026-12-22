@@ -296,6 +296,8 @@ and [<NoEquality; NoComparison>] internal TestInvocation =
     /// A differential lane over one corpus directory.
     | LaneCategory of lane: string * cat: string
     | LlvmBackendCategory of string
+    /// Print the blocks the change since this git reference calls for.
+    | Affected of string
     /// A corpus category (display name, tests).
     | Category of string * (string * string) list
     | UnknownCategory of string
@@ -7074,16 +7076,21 @@ let internal runCorpusWiringTestsWith (resolveTest: string list -> TestInvocatio
 /// Run the full suite, appending the CLI smoke block and the strict-pin block
 /// (which live in this file -- see runAllTestsFullWith's doc comment for why they're passed in).
 /// `resolveTest` is the `blade test` resolver the CLI smoke and corpus-wiring blocks read.
-let internal runFullSuiteWith (resolveTest: string list -> TestInvocation) opts =
-    runAllTestsFullWith
-        [runCliSmokeTestsWith resolveTest; runStrictPinTests; runValidationCodeTests; runSurfacingTests; runSurfaceTests
-         runIdeServeTests; runIdeEvalTests; runIdeCellsTests; runIdeReferencesTests
-         (fun () -> Blade.Tests.KnobsTests.runKnobsSyncTests suiteClearedKnobs suitePinnedKnobs)
-         Blade.Tests.IRTraversalTests.runIrTraversalFastTests
-         Blade.Tests.IRWalkerCensus.runIrWalkerCensusFastTests
-         Blade.Tests.EmitterNameTests.runEmitterNameSyncTests
-         Blade.Tests.RingProverTests.runRingProverTests
-         runCorpusWiringTestsWith resolveTest] opts
+/// `lastBlocks`: blocks that read the key table itself, which is declared below
+/// and whose `--llvm-backend` row runs this suite (without them).
+let internal runFullSuiteWith (lastBlocks: (unit -> TH.BlockResult) list) (resolveTest: string list -> TestInvocation) (opts: FullSuiteOptions) =
+    // The CLI block is one of the slow ones the integration run leaves out.
+    let cli = if opts.Integration then [] else [ runCliSmokeTestsWith resolveTest ]
+    let others =
+        [ runStrictPinTests; runValidationCodeTests; runSurfacingTests; runSurfaceTests
+          runIdeServeTests; runIdeEvalTests; runIdeCellsTests; runIdeReferencesTests
+          (fun () -> Blade.Tests.KnobsTests.runKnobsSyncTests suiteClearedKnobs suitePinnedKnobs)
+          Blade.Tests.IRTraversalTests.runIrTraversalFastTests
+          Blade.Tests.IRWalkerCensus.runIrWalkerCensusFastTests
+          Blade.Tests.EmitterNameTests.runEmitterNameSyncTests
+          Blade.Tests.RingProverTests.runRingProverTests
+          runCorpusWiringTestsWith resolveTest ]
+    runAllTestsFullWith (cli @ others @ lastBlocks) opts
 
 // --- The `blade test` key map as data (K18) ---
 //
@@ -7426,7 +7433,7 @@ let internal testKeyTable : TestKeyRow list =
                   printfn "Corpus back end: LLVM (clang: %s)" clang
                   printfn "A program the lane refuses is SKIPPED, never handed to the C++ emitter, so the totals below are this lane's own.\n"
                   setCorpusBackend LlvmBackend
-                  try runFullSuiteWith resolve defaultFullSuiteOptions
+                  try runFullSuiteWith [] resolve defaultFullSuiteOptions
                   finally setCorpusBackend CppBackend) }
       // Deliberately NOT a member of isSuiteFlag. Spelling it like one is a
       // reasonable guess given --omp/--cuda/--mpi, so say why it isn't
@@ -7466,6 +7473,9 @@ let internal testKeyTable : TestKeyRow list =
       // Also in the default suite (RunAll.fs yields `providerDesugar`),
       // unlike the store-backed provider lanes.
       { Keys = [ "provider-desugar"; "providerdesugar" ]; Run = Exits Blade.Tests.ProviderDesugarTests.runProviderDesugarTests }
+      // The example programs, run from their own directories and held to their
+      // pins (also `blade test --examples`). Needs g++ and a checkout.
+      { Keys = [ "examples" ]; Run = Blocks [ Blade.Tests.ExamplesTests.runExamplesTests ] }
       // Mixed-parallelism tests: order-table parse + gate-off degradation
       // run always; mpi+omp differentials need mpiexec and skip without it.
       { Keys = [ "hybrid" ]; Run = Exits Blade.Tests.HybridTests.runHybridTests } ]
@@ -7474,14 +7484,69 @@ let internal testKeyTable : TestKeyRow list =
 let internal testKeyRow (key: string) : TestKeyRow option =
     testKeyTable |> List.tryFind (fun row -> List.contains key row.Keys)
 
+/// TIER WIRING: the table behind `blade test integration` and `blade test
+/// affected` (tests/TestMap.fs) still describes the harness: every key of
+/// `testKeyTable` has exactly one row, every row names a key, no corpus
+/// directory is spelled like the two verbs, and -- in a checkout -- every
+/// source prefix matches a file. Part of the default suite.
+let internal runTierWiringTests () : TH.BlockResult =
+    let blockName = "Tier Wiring"
+    TH.printHeader "Tier Wiring (every test key has a place in the integration run's table)"
+    let results = ResizeArray<string * bool>()
+    let check (name: string) (problems: string list) =
+        TH.resultLine (if problems.IsEmpty then TH.Pass else TH.Fail) name (String.concat "; " problems)
+        results.Add((name, problems.IsEmpty))
+    let rows = Blade.Tests.TestMap.rows
+    // borrow-oracle / borrow-gen take arguments and are arms of the resolver,
+    // not rows of the key table.
+    let keys = (testKeyTable |> List.map (fun row -> List.head row.Keys)) @ [ "borrow-oracle"; "borrow-gen" ]
+    let named = rows |> List.map _.Key
+    check "every test key has a row" [ for k in keys do if not (List.contains k named) then yield $"'{k}' has no row in tests/TestMap.fs" ]
+    check "every row names a test key" [ for k in named do if not (List.contains k keys) then yield $"'{k}' is no `blade test` key" ]
+    check "no key has two rows" [ for (k, n) in List.countBy id named do if n > 1 then yield $"'{k}' has {n} rows" ]
+    check "no corpus directory is spelled like a verb"
+        [ for d in Blade.Tests.Corpus.singleFileCategories () @ Blade.Tests.Corpus.multiFileCategories () do
+            if d = "integration" || d = "affected" then yield $"tests/corpus/{d} is hidden by `blade test {d}`" ]
+    match Blade.Tests.TestMap.repoRoot () with
+    | None -> printfn "  (source prefixes not checked: not inside a checkout)"
+    | Some root ->
+        let exists (prefix: string) =
+            let full = System.IO.Path.Combine(root, prefix)
+            System.IO.File.Exists full || System.IO.Directory.Exists full
+            || (match Blade.Nullness.directoryOf full with
+                | Some dir when System.IO.Directory.Exists dir ->
+                    not (Seq.isEmpty (System.IO.Directory.EnumerateFiles(dir, Blade.Nullness.fileName full + "*")))
+                | _ -> false)
+        check "every source prefix matches a file"
+            [ for row in rows do
+                for s in Blade.Tests.TestMap.sourcesOf row do
+                    if not (exists s) then yield $"{row.Key}: '{s}'" ]
+    let failed = results |> Seq.filter (snd >> not) |> Seq.map fst |> List.ofSeq
+    let passed = results.Count - failed.Length
+    TH.printFooter blockName [ $"{passed} passed"; $"{failed.Length} failed" ]
+    { Block = blockName; Passed = passed; Failed = failed.Length; Skipped = 0; FailedNames = failed }
+
+/// The end of an integration run: is it green, and what is left to run.
+let private integrationReport (suiteCode: int) : int =
+    let missing =
+        [ if not Blade.Build.capabilities.Value.HasGpp then yield "g++"
+          if (Blade.Build.resolveClang ()).IsNone then yield "clang" ]
+    printfn ""
+    Blade.Tests.TestMap.printAffected "master"
+    match missing with
+    | [] -> suiteCode
+    | tools ->
+        printfn "INTEGRATION NOT GREEN: %s not found, so whole parts of the run were skipped." (String.concat " and " tools)
+        1
+
 /// Resolve the words after `test` without running anything.
 let internal resolveTestInvocation (rest: string list) : TestInvocation =
-    // `--omp` / `--cuda` / `--timing` / `--mpi` / `--interp` / `--diff-oracle`
+    // `--omp` / `--cuda` / `--timing` / `--mpi` / `--interp` / `--diff-oracle` / `--examples`
     // opt the corresponding blocks into the full suite, in any combination;
     // each also has a standalone row in the table.
     let isSuiteFlag f =
         f = "--omp" || f = "--cuda" || f = "--timing" || f = "--mpi"
-        || f = "--interp" || f = "--diff-oracle"
+        || f = "--interp" || f = "--diff-oracle" || f = "--examples"
     match rest with
     | [] -> FullSuite defaultFullSuiteOptions
     | flags when flags |> List.forall isSuiteFlag ->
@@ -7490,7 +7555,13 @@ let internal resolveTestInvocation (rest: string list) : TestInvocation =
                     IncludeTiming = List.contains "--timing" flags
                     IncludeMpi = List.contains "--mpi" flags
                     IncludeInterpDiff = List.contains "--interp" flags
-                    IncludeDiffOracle = List.contains "--diff-oracle" flags }
+                    IncludeDiffOracle = List.contains "--diff-oracle" flags
+                    IncludeExamples = List.contains "--examples" flags
+                    Integration = false }
+    | [ "integration" ] -> FullSuite { defaultFullSuiteOptions with Integration = true }
+    | [ "affected" ] -> Affected "master"
+    | [ "affected"; reference ] -> Affected reference
+    | [ "tier-wiring" ] -> Key { Keys = [ "tier-wiring" ]; Run = Blocks [ runTierWiringTests ] }
     | [ "--ir-only" ] -> IrOnly
     | [ "--gen" ] -> GenOnly
     // Every single-word key. No arm above can take one (none is empty, a
@@ -7520,7 +7591,7 @@ let internal resolveTestInvocation (rest: string list) : TestInvocation =
     | _ -> Unrecognized
 
 /// Run the full suite (Cli.fs's `--full` and `blade test`'s suite forms).
-let internal runFullSuite opts = runFullSuiteWith resolveTestInvocation opts
+let internal runFullSuite opts = runFullSuiteWith [ runTierWiringTests ] resolveTestInvocation opts
 
 /// Dispatch the `test` subcommand. `rest` is everything after "test".
 ///
@@ -7530,6 +7601,13 @@ let internal runFullSuite opts = runFullSuiteWith resolveTestInvocation opts
 /// is refused outright: it selects which bindings a program prints, and the
 /// corpus pins read the bindings it would drop.
 let rec internal dispatchTest (rest: string list) : int =
+    match rest with
+    // An emission worker of `test opt-diff` (tests/OptDiff.fs): the parent's
+    // suite environment, quietly, and no timing report -- its stdout is a pipe
+    // the parent reads replies from.
+    | "--opt-diff-worker" :: args ->
+        withSuiteEnvironment true (fun () -> Blade.Tests.OptDiff.runOptDiffWorker args)
+    | _ ->
     // Cli.fs strips `--print <names>` from argv (it is a mode for every verb)
     // and pins BLADE_PRINT before dispatch, so the flag is recognised from the
     // process command line rather than from `rest`.
@@ -7565,7 +7643,11 @@ let rec internal dispatchTest (rest: string list) : int =
 /// resolve to (`resolveTestInvocation`).
 and internal dispatchTestClean (rest: string list) : int =
     match resolveTestInvocation rest with
+    | FullSuite opts when opts.Integration -> integrationReport (runFullSuite opts)
     | FullSuite opts -> runFullSuite opts
+    | Affected reference ->
+        Blade.Tests.TestMap.printAffected reference
+        0
     | IrOnly -> runAllTests ()
     | GenOnly -> runAllTestsGenOnly ()
     | Key row ->

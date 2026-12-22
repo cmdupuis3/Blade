@@ -269,8 +269,9 @@ let private interpJobs () : int =
 /// moment (each carries an IRProgram) are bounded by the window, and a category's
 /// environment (BLADE_PRINT_BITS) is never read by a later category's work.
 /// Each item runs on its own thread (LongRunning): the work blocks on g++ and on
-/// the pipeline lock, which would starve the shared pool.
-let private runAhead (items: 'A[]) (work: 'A -> 'B) : int -> 'B =
+/// the pipeline lock, which would starve the shared pool. The LLVM differential
+/// (tests/LlvmTests.fs) runs its cases through it too.
+let runAhead (items: 'A[]) (work: 'A -> 'B) : int -> 'B =
     let jobs = interpJobs ()
     let tasks : Task<'B>[] = Array.zeroCreate items.Length
     let mutable started = 0
@@ -296,7 +297,7 @@ type private MultiFileSide =
     /// The toolchain is missing: the build was not attempted (BuildFailure.isSkip), with its sentence.
     | MfSkipped of string
 
-let runInterpDiffTests (categories: string list) : BlockResult =
+let runInterpDiffTestsOver (slice: Slice) (categories: string list) : BlockResult =
     printHeader "Interpreter Differential (M0)"
     let blockName = "Interp Diff"
     use _fpPin = pinFpContractOff ()
@@ -543,7 +544,9 @@ let runInterpDiffTests (categories: string list) : BlockResult =
             // Every test in a reject-only category is a compile-reject probe,
             // even without the "(rejects)" name marker (see rejectOnlyCategories).
             let catRejectOnly = rejectOnlyCategories.Contains cat
-            let tests = categoryTests cat |> Array.ofList
+            let tests =
+                let ts = sliceTests slice cat
+                (if catRejectOnly then asRejectProbes ts else ts) |> Array.ofList
             // ONE locked, large-stack pipeline pass -> IRProgram + compiled run,
             // prepared up to interpJobs () tests ahead of the one being judged.
             let compiledSide =
@@ -757,3 +760,13 @@ let runInterpDiffTests (categories: string list) : BlockResult =
           Failed = failed
           Skipped = skipped + unsupported
           FailedNames = failedNames }
+
+/// The gate over whole directories (`blade test interp`).
+let runInterpDiffTests (categories: string list) : BlockResult =
+    runInterpDiffTestsOver EveryFile categories
+
+/// The gate over the smoke sample (`blade test integration`): the single-file
+/// directories of the slice.
+let runInterpDiffSample () : BlockResult =
+    let multi = Set.ofList (multiFileCategories ())
+    runInterpDiffTestsOver SmokeFiles (currentSlice () |> List.filter (multi.Contains >> not))

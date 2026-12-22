@@ -15,7 +15,7 @@ let compilerVersion = Blade.RunRecord.bladeVersion
 /// multiword ones also accept the unhyphenated spelling). Listed for `--help`.
 let internal usageTestBlockKeys =
     [ "access"; "alloc"; "attrs"; "cell-epilogue"; "cli"; "closure-capture"; "corpus-wiring"; "csv"; "cuda"; "diagnostics"; "display-frames"
-      "docs"; "doctor"; "emitter-names"
+      "docs"; "doctor"; "emitter-names"; "examples"
       "flatpath"; "gr-render"; "hybrid"; "icechunk"; "ide-cells"; "ide-eval"; "ide-references"
       "ide-serve"; "instance-guards"; "knobs"; "lapack"; "lietables"; "linalg"; "llvm"; "llvm-bench"; "module-resolve"; "mpi"
       "multifile"; "netcdf"; "normalize"; "omp-coverage"; "omp-pragma"; "omp-reduce"; "optimize"; "orbit-scatter"; "owned-move"; "pch"; "print-form"
@@ -95,7 +95,11 @@ let printUsage () =
     printfn "to the working directory, so never run two suites from one directory):"
     printfn "  test                              Run the default full suite. Missing toolchain pieces"
     printfn "                                    SKIP rather than fail: read the ', N skipped' total"
-    printfn "  test --omp --cuda --mpi --timing --interp --diff-oracle"
+    printfn "  test integration                  The routine check: the default suite without its slow"
+    printfn "                                    blocks, plus a corpus sample of interp / opt-diff / llvm;"
+    printfn "                                    ends with the blocks your change still calls for"
+    printfn "  test affected [<ref>]             Print those blocks for the change since <ref> (master)"
+    printfn "  test --omp --cuda --mpi --timing --interp --diff-oracle --examples"
     printfn "                                    ... opting the named blocks into the full suite (any"
     printfn "                                    combination)"
     printfn "  test --ir-only                    IR-only tests (fast, no C++ compilation)"

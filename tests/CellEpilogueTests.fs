@@ -276,7 +276,6 @@ let runCellEpilogueTests () : BlockResult =
     let skip (n: string) (detail: string) =
         skipped <- skipped + 1
         resultLine Skip n detail
-    use _exeCache = pinEnv "BLADE_EXE_CACHE" "0"
     use _blas = pinEnv "BLADE_BLAS" "0"
     use _lanes = pinEnv "BLADE_FOLD_LANES" null
     use _tune = pinEnv "BLADE_TILE_TUNE" null

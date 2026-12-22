@@ -120,7 +120,7 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
     let native (label: string) (cpp: string) (judge: int -> string -> bool) =
         if not Blade.Build.capabilities.Value.HasGpp then
             skipped <- skipped + 1
-            printfn "  SKIP: %s -- g++ not found" label
+            SkipLines.skipf "  SKIP: %s -- g++ not found" label
         else
             // Refused C++ is evidence only, never a native fixture.
             check (label + ": runnable source admitted") (not (cpp.Contains "#error")) "refusal directive"
@@ -131,7 +131,7 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
                 File.WriteAllText(Path.Combine(directory,label + ".compile-error.txt"),Blade.Build.BuildFailure.text e)
                 if Blade.Build.BuildFailure.isSkip e then
                     skipped <- skipped + 1
-                    printfn "  SKIP: %s -- %s" label (Blade.Build.BuildFailure.text e)
+                    SkipLines.skipf "  SKIP: %s -- %s" label (Blade.Build.BuildFailure.text e)
                 else check (label + ": compile") false (Blade.Build.BuildFailure.text e)
             | Ok exe ->
                 File.WriteAllText(Path.Combine(directory,label + ".executable.txt"),exe)
@@ -509,8 +509,8 @@ let runZarrTests () =
     /// unconditionally, which silently DELETED the differential assertions that
     /// depend on the baseline -- the block stayed green with nothing tested.
     let baselineFailed (what: string) (e: string) =
-        if not zCaps.HasGpp then printfn "  SKIP %s: g++ not found (%s)" what e
-        elif Blade.Tests.Runner.isSkipNote e then printfn "  SKIP %s: %s" what e
+        if not zCaps.HasGpp then SkipLines.skipf "  SKIP %s: g++ not found (%s)" what e
+        elif Blade.Tests.Runner.isSkipNote e then SkipLines.skipf "  SKIP %s: %s" what e
         else check ($"{what}: baseline builds and runs") false e
 
     // Fixture stores live under tests/fixtures/zarr_stores/ (not the repo root).
@@ -884,7 +884,7 @@ let runZarrTests () =
          p.WaitForExit()
          (p.ExitCode, out + err.Result)
      if not Blade.Build.capabilities.Value.HasGpp then
-         printfn "  SKIP: streamed read with a hole (untaken / taken use) -- g++ not found"
+         SkipLines.skipf "  SKIP: streamed read with a hole (untaken / taken use) -- g++ not found"
      else
          let untaken = Path.Combine(scratch, "hole_untaken.blade")
          let taken = Path.Combine(scratch, "hole_taken.blade")
@@ -1156,7 +1156,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                       | Ok (code, runOut) -> check ($"e2e v{version}: runs (exit 0)") false ($"exit {code}: {runOut}")
                       | Error e -> check ($"e2e v{version}: runs (exit 0)") false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP zarr read e2e v%d (compile skipped): %s" version (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP zarr read e2e v%d (compile skipped): %s" version (Blade.Build.BuildFailure.text e)
                      else check ($"e2e v{version}: compiles") false (Blade.Build.BuildFailure.text e))
             | Error e -> check ($"e2e v{version}: lowers") false e
         with ex -> check ($"e2e v{version}") false ex.Message
@@ -1213,7 +1213,7 @@ let back = ungroup(g)
                       | Ok (code, out) -> check "inherited segmentation: runs" false ($"exit {code}: {out}")
                       | Error e -> check "inherited segmentation: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP inherited segmentation (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP inherited segmentation (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                      else check "inherited segmentation: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e -> check "inherited segmentation: lowers" false e
         with ex -> check "inherited segmentation" false ex.Message
@@ -1303,7 +1303,7 @@ let back = ungroup(gs)
                       | Ok (code, out) -> check "file level: runs" false ($"exit {code}: {out}")
                       | Error e -> check "file level: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP file level (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP file level (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                      else check "file level: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e -> check "file level: lowers" false e
         with ex -> check "file level" false ex.Message
@@ -1381,7 +1381,7 @@ let counts = method_for(g) <@> lambda(r) -> extents(r) |> compute
                       | Ok (code, out) -> check "per-segment stream: runs" false ($"exit {code}: {out}")
                       | Error e -> check "per-segment stream: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP per-segment stream (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP per-segment stream (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                      else check "per-segment stream: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e -> check "per-segment stream: lowers" false e
         with ex -> check "per-segment stream" false ex.Message
@@ -1459,7 +1459,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                              | Ok (code, out) -> check $"streamed key grouping ({label}): runs" false ($"exit {code}: {out}")
                              | Error e -> check $"streamed key grouping ({label}): runs" false (Blade.Build.BuildFailure.text e))
                         | Error e ->
-                            if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP streamed key grouping (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                            if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP streamed key grouping (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                             else check $"streamed key grouping ({label}): compiles" false (Blade.Build.BuildFailure.text e)
                 with ex -> check $"streamed key grouping ({label})" false ex.Message
             finally
@@ -1521,7 +1521,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
          let name = "stream-group-aggregate state form (G188): ASan census clean, values, bytes at exit <= the pool form"
          let unavailable (e: string) = Blade.Tests.Runner.isSkipNote e
          match census true, census false with
-         | Error e, _ | _, Error e when unavailable e -> printfn "  SKIP %s: %s" name e
+         | Error e, _ | _, Error e when unavailable e -> SkipLines.skipf "  SKIP %s: %s" name e
          | Error e, _ | _, Error e -> check name false e
          | Ok (onOut, onBytes), Ok (offOut, offBytes) ->
              let valuesOk = expected |> List.forall (fun l -> onOut.Contains l && offOut.Contains l)
@@ -1605,7 +1605,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                  let cppFile = Path.Combine(e2eDir, "zarr_sga_importer_name_hygiene.cpp")
                  File.WriteAllText(cppFile, cppCode)
                  match compileCpp cppFile e2eDir with
-                 | Error e when Blade.Build.BuildFailure.isSkip e -> printfn "  SKIP %s: %s" name (Blade.Build.BuildFailure.text e)
+                 | Error e when Blade.Build.BuildFailure.isSkip e -> SkipLines.skipf "  SKIP %s: %s" name (Blade.Build.BuildFailure.text e)
                  | Error e -> check name false ("compile: " + Blade.Build.BuildFailure.text e)
                  | Ok exe ->
                      match runExecutable exe with
@@ -1647,7 +1647,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                  let cppFile = Path.Combine(e2eDir, "zarr_sga_qualified_print.cpp")
                  File.WriteAllText(cppFile, cppCode)
                  match compileCpp cppFile e2eDir with
-                 | Error e when Blade.Build.BuildFailure.isSkip e -> printfn "  SKIP %s: %s" name (Blade.Build.BuildFailure.text e)
+                 | Error e when Blade.Build.BuildFailure.isSkip e -> SkipLines.skipf "  SKIP %s: %s" name (Blade.Build.BuildFailure.text e)
                  | Error e -> check name false ("compile: " + Blade.Build.BuildFailure.text e)
                  | Ok exe ->
                      match runExecutable exe with
@@ -1733,7 +1733,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                               check $"stream-group-aggregate ({label}): compiles, runs, q = 20.0" (out.Contains "q = 20.0") out
                           | Ok (code, out) -> check $"stream-group-aggregate ({label}): runs" false ($"exit {code}: {out}")
                           | Error e -> check $"stream-group-aggregate ({label}): runs" false (Blade.Build.BuildFailure.text e))
-                     | Error e when Blade.Build.BuildFailure.isSkip e -> printfn "  SKIP stream-group-aggregate (%s): %s" label (Blade.Build.BuildFailure.text e)
+                     | Error e when Blade.Build.BuildFailure.isSkip e -> SkipLines.skipf "  SKIP stream-group-aggregate (%s): %s" label (Blade.Build.BuildFailure.text e)
                      | Error e -> check $"stream-group-aggregate ({label}): compiles (g++ accepts the emitted names)" false (Blade.Build.BuildFailure.text e)
              finally for (k, v) in saved do Environment.SetEnvironmentVariable(k, v))
         // the resident twin prints the same values
@@ -1751,7 +1751,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                           for line in expected do check $"resident key grouping twin: {line}" (runOut.Contains line) runOut
                       | Ok (code, out) -> check "resident key grouping twin: runs" false ($"exit {code}: {out}")
                       | Error e -> check "resident key grouping twin: runs" false (Blade.Build.BuildFailure.text e))
-                 | Error e -> if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP resident twin: %s" (Blade.Build.BuildFailure.text e) else check "resident key grouping twin: compiles" false (Blade.Build.BuildFailure.text e)
+                 | Error e -> if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP resident twin: %s" (Blade.Build.BuildFailure.text e) else check "resident key grouping twin: compiles" false (Blade.Build.BuildFailure.text e)
               with ex -> check "resident key grouping twin" false ex.Message)
          | Error e -> check "resident key grouping twin: lowers" false e)
         // Codex review of ST08 (a), round 1 (wave 5): (1) the scatter reads a
@@ -1787,7 +1787,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                              | Ok (code, out) -> Some (sprintf "exit %d\n%s" code out)
                              | Error e -> check $"{label}: runs" false (Blade.Build.BuildFailure.text e); None)
                         | Error e ->
-                            if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP %s: %s" label (Blade.Build.BuildFailure.text e)
+                            if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP %s: %s" label (Blade.Build.BuildFailure.text e)
                             else check $"{label}: compiles" false (Blade.Build.BuildFailure.text e)
                             None
                 with ex -> check label false ex.Message; None
@@ -1947,7 +1947,7 @@ let total = run_sums(0)
                       | Ok (code, out) -> check "per-segment stream in a function body: runs" false ($"exit {code}: {out}")
                       | Error e -> check "per-segment stream in a function body: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP per-segment stream in a function body (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP per-segment stream in a function body (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                      else check "per-segment stream in a function body: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e -> check "per-segment stream in a function body: lowers" false e
         with ex -> check "per-segment stream in a function body" false ex.Message
@@ -2021,7 +2021,7 @@ let totals = method_for(range<K>) <@> lambda(k) -> {
                       | Ok (code, out) -> check "per-segment stream, grouped outside a kernel: runs" false ($"exit {code}: {out}")
                       | Error e -> check "per-segment stream, grouped outside a kernel: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP per-segment stream grouped outside a kernel (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP per-segment stream grouped outside a kernel (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                      else check "per-segment stream, grouped outside a kernel: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e -> check "per-segment stream, grouped outside a kernel: lowers" false e
         with ex -> check "per-segment stream, grouped outside a kernel" false ex.Message
@@ -2082,7 +2082,7 @@ let totals = method_for(range<K>) <@> lambda(k) -> t + Float64(k) |> compute
                       | Ok (code, out) -> check "streamed fold at top level, used in a kernel: runs" false ($"exit {code}: {out}")
                       | Error e -> check "streamed fold at top level, used in a kernel: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP streamed fold at top level (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP streamed fold at top level (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                      else check "streamed fold at top level, used in a kernel: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e -> check "streamed fold at top level, used in a kernel: lowers" false e
         with ex -> check "streamed fold at top level, used in a kernel" false ex.Message
@@ -2140,7 +2140,7 @@ let sizes = extents(seg)
                       | Ok (code, out) -> check "streamed fold: runs" false ($"exit {code}: {out}")
                       | Error e -> check "streamed fold: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP streamed fold (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP streamed fold (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                      else check "streamed fold: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e ->
                 Blade.Effects.Decisions.drain () |> ignore
@@ -2254,7 +2254,7 @@ let sizes = extents(seg)
                         match Blade.EmitLlvm.tryEmitProgramNamed label ir with
                         | Error why -> check "rank1 scalar stream: LLVM refuses provider I/O explicitly" (why.Contains "provider read") why
                         | Ok _ -> check "rank1 scalar stream: LLVM refuses provider I/O explicitly" false "unexpected success"
-                    if not zCaps.HasGpp then printfn "  SKIP %s: g++ not found" label
+                    if not zCaps.HasGpp then SkipLines.skipf "  SKIP %s: g++ not found" label
                     else
                         match run (label + "_read") readCpp, run (label + "_stream") streamCpp with
                         | Ok (0, expected), Ok (0, actual) ->
@@ -2303,7 +2303,7 @@ let sizes = extents(seg)
                 | Some (_, streamCpp), Some (_, readCpp) ->
                     check ($"{label}: failure witness uses the block route") (streamCpp.Contains marker) ""
                     if shortTail then File.WriteAllBytes(Path.Combine(store, "A", "2"), [| 0uy |])
-                    if not zCaps.HasGpp then printfn "  SKIP %s: g++ not found" label
+                    if not zCaps.HasGpp then SkipLines.skipf "  SKIP %s: g++ not found" label
                     else
                         for mode, cpp in [ "stream", streamCpp; "read", readCpp ] do
                             match run (label + "_" + mode) cpp with
@@ -2426,7 +2426,7 @@ let sizes = extents(seg)
                     match emitPair label store with
                     | None -> ()
                     | Some (cpp, baseline, spec) ->
-                        if not zCaps.HasGpp then printfn "  SKIP %s: g++ not found" label
+                        if not zCaps.HasGpp then SkipLines.skipf "  SKIP %s: g++ not found" label
                         else
                             match run (label + "_reference") baseline, run label cpp with
                             | Ok (0, reference), Ok (0, actual) ->
@@ -2455,7 +2455,7 @@ let sizes = extents(seg)
                     | None -> ()
                     | Some (cpp, baseline, _) ->
                         if failure = "later_short" then File.WriteAllBytes(Path.Combine(store, "A", "2"), [| 0uy |])
-                        if not zCaps.HasGpp then printfn "  SKIP %s: g++ not found" label
+                        if not zCaps.HasGpp then SkipLines.skipf "  SKIP %s: g++ not found" label
                         else
                             for lane, text in [ "direct", cpp; "reference", baseline ] do
                                 match run (label + "_" + lane) text with
@@ -2535,7 +2535,7 @@ let (p, q) = {
                       | Ok (code, out) -> check "streamed siblings: runs" false ($"exit {code}: {out}")
                       | Error e -> check "streamed siblings: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP streamed siblings (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP streamed siblings (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                      else check "streamed siblings: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e ->
                 Blade.Effects.Decisions.drain () |> ignore
@@ -2592,7 +2592,7 @@ let d2 = method_for(halo<CX, [-2, 0, 2]>) <@> lambda(w) -> A(w(2)) * A(w(-2)) - 
                       | Ok (code, out) -> check "stencil over segments: runs" false ($"exit {code}: {out}")
                       | Error e -> check "stencil over segments: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP stencil over segments (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP stencil over segments (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                      else check "stencil over segments: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e ->
                 Blade.Effects.Decisions.drain () |> ignore
@@ -2656,7 +2656,7 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
                       | Ok (code, out) -> check "elementwise stream: runs" false ($"exit {code}: {out}")
                       | Error e -> check "elementwise stream: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP elementwise stream (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP elementwise stream (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                      else check "elementwise stream: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e ->
                 Blade.Effects.Decisions.drain () |> ignore
@@ -2727,7 +2727,7 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
                                  && cpp.Contains "d = { allocate<typename promote<"
                                  && not (cpp.Contains "#error") && not (cpp.Contains "BLADE_CODEGEN_ERROR")
                                  && not (cpp.Contains "A_flat = new")) ""
-                            if not zCaps.HasGpp then printfn "  SKIP %s: g++ not found" label
+                            if not zCaps.HasGpp then SkipLines.skipf "  SKIP %s: g++ not found" label
                             else
                                 match run label cpp with
                                 | Ok (0, output) ->
@@ -3030,7 +3030,7 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
                             match run ("zarr_cursor_" + label) cpp with
                             | Ok (0, output) -> check ($"uniform cursor: {label} independent values/clipped empty runs") (output.Contains expected) output
                             | other -> check ($"uniform cursor: {label} runs") false (sprintf "%A" other)
-                        else printfn "  SKIP uniform cursor %s: g++ not found" label
+                        else SkipLines.skipf "  SKIP uniform cursor %s: g++ not found" label
                 // Metadata-only fixtures contain no payload. Large N cannot
                 // build a compiler boundary list or emitted boundary initializer.
                 let mutable smallCppBytes = 0
@@ -3198,7 +3198,7 @@ let dev = reduce(back - T, (+), axes = 2)
                       | Ok (code, out) -> check "rank-2 stream: runs" false ($"exit {code}: {out}")
                       | Error e -> check "rank-2 stream: runs" false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP rank-2 stream (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP rank-2 stream (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                      else check "rank-2 stream: compiles" false (Blade.Build.BuildFailure.text e))
             | Error e ->
                 Blade.Effects.Decisions.drain () |> ignore
@@ -3294,7 +3294,7 @@ let tsum = reduce(ts, (+))
                   | Ok (code, runOut) -> check "reserved dims: runs (exit 0)" false ($"exit {code}: {runOut}")
                   | Error e -> check "reserved dims: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP zarr reserved-dim e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP zarr reserved-dim e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                  else check "reserved dims: compiles" false (Blade.Build.BuildFailure.text e))
         | Error e ->
             // Names the Blade-side half of the invariant: mangling happens at
@@ -3362,7 +3362,7 @@ let w = z.write("%s", A)
                   | Ok (code, runOut) -> check "write e2e: runs (exit 0)" false ($"exit {code}: {runOut}")
                   | Error e -> check "write e2e: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP zarr write e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP zarr write e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                  else check "write e2e: compiles" false (Blade.Build.BuildFailure.text e))
         | Error e -> check "write e2e: lowers" false e
      with ex -> check "write e2e" false ex.Message)
@@ -3426,7 +3426,7 @@ let w = z.write("%s", A)
              check "sink-stream f64: chunk bytes identical on / off (20001 cells, 3 blocks; BLADE_FP_CONTRACT=off)"
                  (a.IsSome && a = b && a.Value.Length = 20001 * 8) (sprintf "%A vs %A bytes" (a |> Option.map Array.length) (b |> Option.map Array.length))
              check "sink-stream f64: .zarray identical on / off" (bytesOf (stOn + "/y/.zarray") = bytesOf (stOff + "/y/.zarray")) ""
-         | (_, Ok (_, None)), _ | _, (_, Ok (_, None)) -> printfn "  SKIP sink-stream f64: toolchain unavailable"
+         | (_, Ok (_, None)), _ | _, (_, Ok (_, None)) -> SkipLines.skipf "  SKIP sink-stream f64: toolchain unavailable"
          | (_, on), (_, off) -> check "sink-stream f64: both arms run (exit 0)" false (sprintf "on %A / off %A" on off))
         // (2) Int64: no validation pass, identical bytes.
         let intSrc (st: string) =
@@ -3438,7 +3438,7 @@ let w = z.write("%s", A)
              check "sink-stream i64: streamed with no validation pass" (cppOn.Contains "provider-sink-stream v1" && not (cppOn.Contains "missing_tally")) ""
              let a, b = bytesOf (stOn + "/y/0"), bytesOf (stOff + "/y/0")
              check "sink-stream i64: chunk bytes identical on / off" (a.IsSome && a = b && a.Value.Length = 9001 * 8) ""
-         | (_, Ok (_, None)), _ | _, (_, Ok (_, None)) -> printfn "  SKIP sink-stream i64: toolchain unavailable"
+         | (_, Ok (_, None)), _ | _, (_, Ok (_, None)) -> SkipLines.skipf "  SKIP sink-stream i64: toolchain unavailable"
          | (_, on), (_, off) -> check "sink-stream i64: both arms run (exit 0)" false (sprintf "on %A / off %A" on off))
         // (2b) Float32: 4-byte cells (sizeof(float) blocks, dtype <f4, the
         // (double) widening in both scans): identical bytes.
@@ -3452,7 +3452,7 @@ let w = z.write("%s", A)
              let a, b = bytesOf (stOn + "/y/0"), bytesOf (stOff + "/y/0")
              check "sink-stream f32: chunk bytes identical on / off (12001 cells x 4 bytes, 2 blocks)" (a.IsSome && a = b && a.Value.Length = 12001 * 4) ""
              check "sink-stream f32: .zarray says <f4" ((bytesOf (stOn + "/y/.zarray") |> Option.map System.Text.Encoding.ASCII.GetString |> Option.defaultValue "").Contains "<f4") ""
-         | (_, Ok (_, None)), _ | _, (_, Ok (_, None)) -> printfn "  SKIP sink-stream f32: toolchain unavailable"
+         | (_, Ok (_, None)), _ | _, (_, Ok (_, None)) -> SkipLines.skipf "  SKIP sink-stream f32: toolchain unavailable"
          | (_, on), (_, off) -> check "sink-stream f32: both arms run (exit 0)" false (sprintf "on %A / off %A" on off))
         // (3) G104: the DEFERRED spelling; the off arm forces y (it used to
         // reach the writer undeclared: a g++ error), the on arm streams it.
@@ -3466,7 +3466,7 @@ let w = z.write("%s", A)
              let a, b = bytesOf (stOn + "/y/0"), bytesOf (stOff + "/y/0")
              check "sink-stream deferred source (G104): the off arm compiles, forces y and writes the same bytes"
                  (a.IsSome && a = b && a.Value.Length = 20001 * 8) ""
-         | (_, Ok (_, None)), _ | _, (_, Ok (_, None)) -> printfn "  SKIP sink-stream deferred: toolchain unavailable"
+         | (_, Ok (_, None)), _ | _, (_, Ok (_, None)) -> SkipLines.skipf "  SKIP sink-stream deferred: toolchain unavailable"
          | (_, on), (_, off) -> check "sink-stream deferred source (G104): both arms run (exit 0)" false (sprintf "on %A / off %A" on off))
         // (4) BL8015: the same refusal sentence (count, first flat cell), and
         // NOTHING of the store exists, in both arms (`always`: the division
@@ -3483,7 +3483,7 @@ let w = z.write("%s", A)
                  (cOn <> 0 && cOff <> 0 && lOn.IsSome && lOff.IsSome && lOn.Value.Replace("ss_nan_on", "ss_nan") = lOff.Value.Replace("ss_nan_off", "ss_nan") && lOn.Value.Contains "2 cell(s) are NaN or infinite (first at flat cell 1)")
                  (sprintf "on %A / off %A" lOn lOff)
              check "sink-stream BL8015: no store directory in either arm" (not (Directory.Exists stOn) && not (Directory.Exists stOff)) ""
-         | (_, Ok (_, None)), _ | _, (_, Ok (_, None)) -> printfn "  SKIP sink-stream BL8015: toolchain unavailable"
+         | (_, Ok (_, None)), _ | _, (_, Ok (_, None)) -> SkipLines.skipf "  SKIP sink-stream BL8015: toolchain unavailable"
          | (_, on), (_, off) -> check "sink-stream BL8015: both arms build" false (sprintf "on %A / off %A" on off))
         // (5) A failing chunk write: a DIRECTORY where the chunk file goes.
         // Both arms: the metadata files, today's message, exit 1.
@@ -3497,7 +3497,7 @@ let w = z.write("%s", A)
                  (cOn = 1 && cOff = 1 && outOn.Contains "cannot write chunk" && outOff.Contains "cannot write chunk"
                   && File.Exists (stOn + "/y/.zarray") && File.Exists (stOff + "/y/.zarray"))
                  (sprintf "on %d / off %d" cOn cOff)
-         | (_, Ok (_, None)), _ | _, (_, Ok (_, None)) -> printfn "  SKIP sink-stream write failure: toolchain unavailable"
+         | (_, Ok (_, None)), _ | _, (_, Ok (_, None)) -> SkipLines.skipf "  SKIP sink-stream write failure: toolchain unavailable"
          | (_, on), (_, off) -> check "sink-stream write failure: both arms build" false (sprintf "on %A / off %A" on off))
         // (6) A panic BETWEEN the producer and the write (BL8013): the moved
         // producer is total and write-free, so both arms print the same
@@ -3513,7 +3513,7 @@ let w = z.write("%s", A)
              check "sink-stream intervening panic: both arms fail BL8013 and publish no store"
                  (cOn <> 0 && cOff <> 0 && outOn.Contains "BL8013" && outOff.Contains "BL8013"
                   && not (Directory.Exists stOn) && not (Directory.Exists stOff)) (sprintf "on %d / off %d" cOn cOff)
-         | (_, Ok (_, None)), _ | _, (_, Ok (_, None)) -> printfn "  SKIP sink-stream panic: toolchain unavailable"
+         | (_, Ok (_, None)), _ | _, (_, Ok (_, None)) -> SkipLines.skipf "  SKIP sink-stream panic: toolchain unavailable"
          | (_, on), (_, off) -> check "sink-stream intervening panic: both arms build" false (sprintf "on %A / off %A" on off))
      with ex -> check "sink-stream block: no unexpected exception" false ex.Message)
 
@@ -3569,7 +3569,7 @@ let w = z.write("%s", A)
              for n in expectOk do check $"{label}: prints `{n}`" (outOn.Contains n) outOn
              for n in onNeedles do check $"{label}: on-arm record holds {n}" (rrOn.Contains n) rrOn
              for n in offNeedles do check $"{label}: off-arm record holds {n}" (rrOff.Contains n) rrOff
-         | Ok (_, None), _ | _, Ok (_, None) -> printfn "  SKIP %s: toolchain unavailable" label
+         | Ok (_, None), _ | _, Ok (_, None) -> SkipLines.skipf "  SKIP %s: toolchain unavailable" label
          | on, off -> check $"{label}: both arms build and run" false (sprintf "on %A / off %A" on off)
      try
         // (1) the D03 control: N = 10, C = 4, radius 1 -- 7 fetches per window, 3 cached.
@@ -3630,7 +3630,7 @@ let w = z.write("%s", A)
                  (count rrOn "\"fetches\":3," = 1 && rrOn.Contains "\"d+d2\"" && count rrOff "\"fetches\":7," = 1 && rrOff.Contains "\"d+d2\"") (rrOn + " / " + rrOff)
              check "two FIRs unfused (BLADE_SIBLING_MAPS=0): two sites, 3 fetches each cached (6 of 3 distinct chunks), 7 each per window (14)"
                  (count rrU "\"fetches\":3," = 2 && count rrUOff "\"fetches\":7," = 2) (rrU + " / " + rrUOff)
-         | Ok (_, None), _, _, _ | _, Ok (_, None), _, _ | _, _, Ok (_, None), _ | _, _, _, Ok (_, None) -> printfn "  SKIP halo-cache two FIRs: toolchain unavailable"
+         | Ok (_, None), _, _, _ | _, Ok (_, None), _, _ | _, _, Ok (_, None), _ | _, _, _, Ok (_, None) -> SkipLines.skipf "  SKIP halo-cache two FIRs: toolchain unavailable"
          | a, b, c, d -> check "halo-cache two FIRs: every arm runs" false (sprintf "%A / %A / %A / %A" a b c d))
         // (6) G106's failure order: the fused loop reads the same window
         // sequence, so a NaN at index 0 beside a short later chunk still fails
@@ -3641,7 +3641,7 @@ let w = z.write("%s", A)
             | Ok (cppF, Some (cF, outF, _)), Ok (_, Some (cU, outU, _)) ->
                 check $"two FIRs, {lbl}: fused, same exit and output as unfused ({needle})"
                     (cppF.Contains "ONE run loop for d, d2" && cF = cU && cF <> 0 && strip outF = strip outU && outF.Contains needle) (sprintf "fused %d %s / unfused %d %s" cF outF cU outU)
-            | Ok (_, None), _ | _, Ok (_, None) -> printfn "  SKIP two FIRs %s: toolchain unavailable" lbl
+            | Ok (_, None), _ | _, Ok (_, None) -> SkipLines.skipf "  SKIP two FIRs %s: toolchain unavailable" lbl
             | a, b -> check $"two FIRs, {lbl}: both arms build" false (sprintf "%A / %A" a b)
         // (7) the plan's admission and its declines (blade plan records),
         // read through the decision log of a lowering
@@ -3735,7 +3735,7 @@ let w = z.write("%s", A)
          | Ok (cppD, Some (0, outD, _)), Ok (cppN, Some (0, outN, _)) ->
              check "G106 (wave 7 flip): the default build emits ONE run loop, =nostream two; same output"
                  (cppD.Contains "ONE run loop for d, d2" && not (cppN.Contains "ONE run loop for d, d2") && strip outD = strip outN) (outD + " / " + outN)
-         | Ok (_, None), _ | _, Ok (_, None) -> printfn "  SKIP two FIRs default / nostream: toolchain unavailable"
+         | Ok (_, None), _ | _, Ok (_, None) -> SkipLines.skipf "  SKIP two FIRs default / nostream: toolchain unavailable"
          | a, b -> check "two FIRs default / nostream: both arms run" false (sprintf "%A / %A" a b))
         // (8) E6 / ST03 (round 4 wave 4; the elementwise route, DEFAULT ON since round 4 wave 6 --
         // BLADE_HALO_CACHE=elementwise reads as the default; `stencil` is the old default): a zip of two DIFFERENTLY chunked
@@ -3768,7 +3768,7 @@ let w = z.write("%s", A)
                  (cppOn.Contains "p__hc1_buf" && rrOn.Contains "\"variable\":\"B\",\"form\":\"halo-chunk-cache\",\"fetches\":3,"
                   && rrOn.Contains "\"variable\":\"A\",\"form\":\"halo-chunk-cache\",\"fetches\":4,"
                   && not (rrOff.Contains "\"provider_io\"")) (rrOn + " / " + rrOff)
-         | Ok (_, None), _ | _, Ok (_, None) -> printfn "  SKIP E6 zip of two chunkings: toolchain unavailable"
+         | Ok (_, None), _ | _, Ok (_, None) -> SkipLines.skipf "  SKIP E6 zip of two chunkings: toolchain unavailable"
          | on, off -> check "E6 zip of two chunkings: both arms run" false (sprintf "on %A / off %A" on off))
         // a large run over tiny chunks (Codex review E6-1): A one chunk of 13,
         // B chunks of 1 -- 13 slots for B, whose tables live on the heap
@@ -3779,7 +3779,7 @@ let w = z.write("%s", A)
              check "E6 zip, one long run over 13 one-cell chunks (opt-in arm): same output as the default, 13 slots on the heap, 13 fetches"
                  (strip outOn = strip outOff && outOn.Contains "p = [0.0, 4.0, 12.0" && cppOn.Contains "std::vector<size_t> p__hc1_ord(13UL, SIZE_MAX);"
                   && rrOn.Contains "\"variable\":\"B\",\"form\":\"halo-chunk-cache\",\"fetches\":13," && not (rrOff.Contains "\"provider_io\"")) (rrOn + " / " + rrOff)
-         | Ok (_, None), _ | _, Ok (_, None) -> printfn "  SKIP E6 zip tiny B chunks: toolchain unavailable"
+         | Ok (_, None), _ | _, Ok (_, None) -> SkipLines.skipf "  SKIP E6 zip tiny B chunks: toolchain unavailable"
          | on, off -> check "E6 zip, tiny B chunks: both arms run" false (sprintf "on %A / off %A" on off))
         // a SHORT B chunk 1 (cells 6-11): its first window is A's run [4, 8),
         // which also needs B chunk 0 -- both arms fail at the same run with
@@ -3790,7 +3790,7 @@ let w = z.write("%s", A)
          | Ok (_, Some (cOn, outOn, _)), Ok (_, Some (cOff, outOff, _)) ->
              check "E6 zip, a short chunk of B: same exit and message cached / per window"
                  (cOn = cOff && cOn <> 0 && strip outOn = strip outOff && outOn.Contains "is short") (sprintf "on %d %s / off %d %s" cOn outOn cOff outOff)
-         | Ok (_, None), _ | _, Ok (_, None) -> printfn "  SKIP E6 zip short B: toolchain unavailable"
+         | Ok (_, None), _ | _, Ok (_, None) -> SkipLines.skipf "  SKIP E6 zip short B: toolchain unavailable"
          | on, off -> check "E6 zip, a short chunk of B: both arms build" false (sprintf "on %A / off %A" on off))
         // ---- lane G (round 4 wave 4) ----------------------------------------
         // the `.read` twin of a streamed program: the same values by contract
@@ -3806,7 +3806,7 @@ let w = z.write("%s", A)
                 for n in needles do check $"{label}: the streamed C++ holds `{n}`" (cppS.Contains n) ""
                 check $"{label}: no streamed value reaches C++ by name" (not (cppS.Contains "A.data") && not (cppS.Contains "B.data") && not (cppS.Contains "BLADE_CODEGEN_ERROR")) ""
                 for e in expect do check $"{label}: prints `{e}`" (outS.Contains e) outS
-            | Ok (_, None), _ | _, Ok (_, None) -> printfn "  SKIP %s: toolchain unavailable" label
+            | Ok (_, None), _ | _, Ok (_, None) -> SkipLines.skipf "  SKIP %s: toolchain unavailable" label
             | s, r -> check $"{label}: both arms build and run" false (sprintf "stream %A / read %A" s r)
         // G1 (G135 item 2): a FOLD over a map of streamed variables used to
         // render `A.data` for an undeclared A (BL9002): the map now goes
@@ -3836,7 +3836,7 @@ let w = z.write("%s", A)
                withEnv [ ("BLADE_STREAM_FOLD_FUSE", "0") ] (fun () -> runArm "D4 short A off" "1" (oneShortZ + "let t = reduce(method_for(A) <@> lambda(a) -> a * a, (+))\n")) with
          | Ok (_, Some (c1, o1, _)), Ok (_, Some (c2, o2, _)) ->
              check "D4: a short chunk fails the same way fused / staged" (c1 = c2 && c1 <> 0 && strip o1 = strip o2 && o1.Contains "is short") (sprintf "%d %s / %d %s" c1 o1 c2 o2)
-         | Ok (_, None), _ | _, Ok (_, None) -> printfn "  SKIP D4 short A: toolchain unavailable"
+         | Ok (_, None), _ | _, Ok (_, None) -> SkipLines.skipf "  SKIP D4 short A: toolchain unavailable"
          | x, y -> check "D4 short A: both build" false (sprintf "%A / %A" x y))
         // wave 6 lane b (the class review of the resource-ordering class): a
         // padded chunk far wider than the variable (N = 13, chunk 1000) -- the
@@ -3864,7 +3864,7 @@ let w = z.write("%s", A)
                  (cpp.Contains "fused per block (stream-fold-fuse v1)" && cppS.Contains "fused per block (stream-fold-fuse v1)"
                   && rr.Contains "\"site\":\"t\",\"variable\":\"A\",\"form\":\"per-window\",\"fetches\":4,"
                   && not (rrS.Contains "\"provider_io\"") && out.Contains "t = 819.0" && strip out = strip outS) (rr + " / " + rrS + " / " + out)
-         | Ok (_, None), _ | _, Ok (_, None) -> printfn "  SKIP D4 under elementwise cache: toolchain unavailable"
+         | Ok (_, None), _ | _, Ok (_, None) -> SkipLines.skipf "  SKIP D4 under elementwise cache: toolchain unavailable"
          | a, b -> check "D4 under elementwise cache: both arms run" false (sprintf "%A / %A" a b))
         twin "G1 compute-elision spelling under --print t" [ ("BLADE_PRINT", "t") ] (foldSrc "let t = reduce(p, (+))\n")
             [ "elementwise over segments" ] [ "t = 1456.0" ]
@@ -3901,7 +3901,7 @@ let w = z.write("%s", A)
         let oneShort = "import zarr as z\n" + $"let sa = z.load(\"{zaShort}\")\n" + "let A = sa.vars.A |> z.stream\n"
         (match runArm "G3 short A" "1" (oneShort + maskBody) with
          | Ok (_, Some (c, out, _)) -> check "G3 streamed mask over a short chunk: fails loudly with the provider's message" (c <> 0 && out.Contains "is short") (sprintf "%d %s" c out)
-         | Ok (_, None) -> printfn "  SKIP G3 short A: toolchain unavailable"
+         | Ok (_, None) -> SkipLines.skipf "  SKIP G3 short A: toolchain unavailable"
          | Error e -> check "G3 short A: builds" false e)
         // D1 (round 4 wave 5, G142 item 1): stream-mask-replay v1 -- a mask over
         // a stream read only by its compound is never stored: its sweep counts,
@@ -3915,11 +3915,11 @@ let w = z.write("%s", A)
          | Ok (cppOn, Some (cOn, outOn, _)), Ok (cppOff, Some (cOff, outOff, _)) ->
              check "D1: no Bool mask is allocated with the replay; the knob off stores it" (not (cppOn.Contains "Array<bool, 1> keep") && cppOff.Contains "Array<bool, 1> keep") ""
              check "D1: same exit and output replayed / stored" (cOn = cOff && strip outOn = strip outOff) (sprintf "on %d %s / off %d %s" cOn outOn cOff outOff)
-         | Ok (_, None), _ | _, Ok (_, None) -> printfn "  SKIP D1 replay on/off: toolchain unavailable"
+         | Ok (_, None), _ | _, Ok (_, None) -> SkipLines.skipf "  SKIP D1 replay on/off: toolchain unavailable"
          | a, b -> check "D1 replay on/off: both arms build" false (sprintf "on %A / off %A" a b))
         (match withEnv [ ("BLADE_PRINT", "t,n") ] (fun () -> runArm "D1 short A" "1" (oneShort + maskBody)) with
          | Ok (_, Some (c, out, _)) -> check "D1 replayed mask over a short chunk: fails in the count sweep with the provider's message" (c <> 0 && out.Contains "is short") (sprintf "%d %s" c out)
-         | Ok (_, None) -> printfn "  SKIP D1 short A: toolchain unavailable"
+         | Ok (_, None) -> SkipLines.skipf "  SKIP D1 short A: toolchain unavailable"
          | Error e -> check "D1 short A: builds" false e)
         (let recs (pins: (string * (string | null)) list) (src: string) =
             withEnv pins (fun () ->
@@ -4009,7 +4009,7 @@ let w = z.write("%s", A)
                 check $"{label}: same exit and output projected / resident" (cOn = cOff && strip outOn = strip outOff) (sprintf "on %d %s / off %d %s" cOn outOn cOff outOff)
                 check $"{label}: the projected read keeps no destination array" (cppOn.Contains "keyed-cell projection (PM44)" && cppOn.Contains "A__cell5" && not (cppOn.Contains "A_flat")) ""
                 check2 cOn outOn cppOn outOff
-            | Ok (_, None), _ | _, Ok (_, None) -> printfn "  SKIP %s: toolchain unavailable" label
+            | Ok (_, None), _ | _, Ok (_, None) -> SkipLines.skipf "  SKIP %s: toolchain unavailable" label
             | a, b -> check $"{label}: both arms build and run" false (sprintf "on %A / off %A" a b)
         pmPair "PM44 keyed cells" za (fun c out _ _ -> check "PM44 keyed cells: prints `v = 19.0`" (c = 0 && out.Contains "v = 19.0") out)
         let zaNan = mkStore2 "zip_a13_nan" (wv2 "A" [| for j in 0 .. 12 -> (if j = 9 then nan else float (j + 1)) |] 4L)
@@ -4288,7 +4288,7 @@ let w = z.write("%s", C)
                       | Ok (code, runOut) -> check ($"packed {kind}: runs (exit 0)") false ($"exit {code}: {runOut}")
                       | Error e -> check ($"packed {kind}: runs (exit 0)") false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP packed %s e2e (compile skipped): %s" kind (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP packed %s e2e (compile skipped): %s" kind (Blade.Build.BuildFailure.text e)
                      else check ($"packed {kind}: compiles") false (Blade.Build.BuildFailure.text e))
             | Error e -> check ($"packed {kind}: lowers") false e
         with ex -> check ($"packed {kind} e2e") false ex.Message
@@ -4400,7 +4400,7 @@ let w = z.write("%s", C)
                       | Ok (code, runOut) -> check ($"kernel-write {label}: runs (exit 0)") false ($"exit {code}: {runOut}")
                       | Error e -> check ($"kernel-write {label}: runs (exit 0)") false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP kernel-write %s e2e (compile skipped): %s" label (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP kernel-write %s e2e (compile skipped): %s" label (Blade.Build.BuildFailure.text e)
                      else check ($"kernel-write {label}: compiles") false (Blade.Build.BuildFailure.text e))
             | Error e -> check ($"kernel-write {label}: lowers") false e
         with ex -> check ($"kernel-write {label} e2e") false ex.Message
@@ -4458,7 +4458,7 @@ let w = z.write("%s", D)
                   | Ok (code, out) -> check "packed mixed: runs (exit 0)" false ($"exit {code}: {out}")
                   | Error e -> check "packed mixed: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP packed mixed e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP packed mixed e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                  else check "packed mixed: compiles" false (Blade.Build.BuildFailure.text e))
         | Error e -> check "packed mixed: lowers" false e
      with ex -> check "packed mixed e2e" false ex.Message)
@@ -4725,7 +4725,7 @@ let w = z.write("%s", W)
                 File.WriteAllText(cppFile, cppCode)
                 (match compileCpp cppFile e2eDir with
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP %s e2e (compile skipped): %s" label (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP %s e2e (compile skipped): %s" label (Blade.Build.BuildFailure.text e)
                      else check ($"{label}: write compiles") false (Blade.Build.BuildFailure.text e)
                  | Ok exePath ->
                  match runExecutable exePath with
@@ -4790,7 +4790,7 @@ let W = s.vars.W |> z.read
                                  outStore probeLines
                      match compiledStdout ($"{label}_read") readSrc with
                      | Error e ->
-                         if Blade.Tests.Runner.isSkipNote e then printfn "  SKIP %s read e2e: %s" label e
+                         if Blade.Tests.Runner.isSkipNote e then SkipLines.skipf "  SKIP %s read e2e: %s" label e
                          else check ($"{label}: read compiles and runs") false e
                      | Ok readOut ->
                          check ($"{label}: read compiles and runs") true ""
@@ -4864,7 +4864,7 @@ let w = z.write("%s", C)
                 File.WriteAllText(cppFile, cpp)
                 (match compileCpp cppFile e2eDir with
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP orbit depth-1 %s e2e: %s" kindStr (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP orbit depth-1 %s e2e: %s" kindStr (Blade.Build.BuildFailure.text e)
                      else check ($"orbit depth-1 {kindStr}: compiles") false (Blade.Build.BuildFailure.text e)
                  | Ok exePath ->
                      match runExecutable exePath with
@@ -5165,7 +5165,7 @@ let w = z.write("%s", C)
                       | Ok (code, out) -> check ($"sb e2e {name}: runs (exit 0)") false ($"exit {code}: {out}")
                       | Error e -> check ($"sb e2e {name}: runs (exit 0)") false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP sb e2e %s (compile skipped): %s" name (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP sb e2e %s (compile skipped): %s" name (Blade.Build.BuildFailure.text e)
                      else check ($"sb e2e {name}: compiles") false (Blade.Build.BuildFailure.text e))
             | Error e -> check ($"sb e2e {name}: lowers") false e
         with ex -> check ($"sb e2e {name}") false ex.Message
@@ -5241,7 +5241,7 @@ let w = z.write("%s", W)
                       | Ok (code, out) -> check ($"window {label}: runs (exit 0)") false ($"exit {code}: {out}")
                       | Error e -> check ($"window {label}: runs (exit 0)") false (Blade.Build.BuildFailure.text e))
                  | Error e ->
-                     if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP window %s e2e (compile skipped): %s" label (Blade.Build.BuildFailure.text e)
+                     if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP window %s e2e (compile skipped): %s" label (Blade.Build.BuildFailure.text e)
                      else check ($"window {label}: compiles") false (Blade.Build.BuildFailure.text e))
             | Error e -> check ($"window {label}: lowers") false e
         with ex -> check ($"window {label} e2e") false ex.Message)
@@ -5324,11 +5324,11 @@ let w = z.write("%s", C)
      // Environment first: g++ + a linkable MS-MPI + mpiexec. With these ruled
      // out up front, a failing serial reference below is a real failure.
      if not zCaps.HasGpp then
-         printfn "  SKIP zarr mpi differential: g++ not found"
+         SkipLines.skipf "  SKIP zarr mpi differential: g++ not found"
      elif not Blade.Build.hasMpiLink.Value then
-         printfn "  SKIP zarr mpi differential: g++ cannot link MS-MPI (-lmsmpi)"
+         SkipLines.skipf "  SKIP zarr mpi differential: g++ cannot link MS-MPI (-lmsmpi)"
      elif Blade.Build.mpiexecPath.Value.IsNone then
-         printfn "  SKIP zarr mpi differential: mpiexec not found"
+         SkipLines.skipf "  SKIP zarr mpi differential: mpiexec not found"
      else
      try
         try
@@ -5406,7 +5406,7 @@ let w = z.write("%s", C)
                               | Ok (code, out) -> check ($"zarr mpi -n {ranks}: runs (exit 0)") false ($"exit {code}: {(out.Substring(0, min 200 out.Length))}")
                               | Error e -> check ($"zarr mpi -n {ranks}: runs (exit 0)") false (Blade.Build.BuildFailure.text e))
                      | Error e ->
-                         if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP zarr mpi e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                         if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP zarr mpi e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                          else check "zarr mpi: compiles" false (Blade.Build.BuildFailure.text e))
         finally
             CodeGen.setMpiEmitMode false
@@ -5633,7 +5633,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                  // SKIP and deleted the differential.
                  | Error e when e.Contains "-lnetcdf" || e.Contains "netcdf.h"
                                 || e.Contains "cannot load its native library" ->
-                     printfn "  SKIP nc stream differential: libnetcdf not available for g++ (%s)" e
+                     SkipLines.skipf "  SKIP nc stream differential: libnetcdf not available for g++ (%s)" e
                  | Error e -> baselineFailed "nc stream differential (.read baseline)" e
                  | Ok (refOut, _) ->
                      (match compileRun ($"strm_{label}_stream") (mkSrc "stream") with
@@ -5656,7 +5656,7 @@ let m2 = method_for(A, A) <@> lambda(x: Array<Float32 like xdim>, y: Array<Float
           // codegen, a bad copy, ...) -- not something to swallow as a SKIP.
           with ex -> check "nc stream differential" false ex.Message)
      else
-         printfn "  SKIP nc stream differential: sample.nc not found")
+         SkipLines.skipf "  SKIP nc stream differential: sample.nc not found")
 
     // ---------------------------------------------------------------
     // The provider boundary rule (BL8015) and the masked read, BOTH lanes.
@@ -5712,7 +5712,7 @@ let m2 = method_for(A, A) <@> lambda(x: Array<Float32 like xdim>, y: Array<Float
         (match run "zarr_boundary_stream" "let A = zb.vars.S |> z.stream\nlet s = method_for(A) <@> lambda(x: Array<Float64 like sc>) -> reduce(x, (+)) |> compute" with
          | Ok r ->
              (match r.Compiled with
-              | None -> printfn "  SKIP zarr stream refusal: toolchain unavailable"
+              | None -> SkipLines.skipf "  SKIP zarr stream refusal: toolchain unavailable"
               | Some (Ok (code, out)) ->
                   check "zarr: a streamed fiber holding +Inf refuses per fiber (BL8015, site coordinates)"
                       (code <> 0 && out.Contains "error[BL8015]: provider read of 'S'" && out.Contains "first at [1, 1]") out
@@ -5721,7 +5721,7 @@ let m2 = method_for(A, A) <@> lambda(x: Array<Float32 like xdim>, y: Array<Float
         (match run "zarr_boundary_write" ("let a = [1.0, 2.0]\nlet bad = method_for(a) <@> lambda(x) -> x / (x - x) |> compute\nlet _ = z.write(\"" + store + "_out\", bad)") with
          | Ok r ->
              (match r.Compiled with
-              | None -> printfn "  SKIP zarr write refusal: toolchain unavailable"
+              | None -> SkipLines.skipf "  SKIP zarr write refusal: toolchain unavailable"
               | Some (Ok (code, out)) ->
                   check "zarr: a write of infinite cells is refused (BL8015)"
                       (code <> 0 && out.Contains "error[BL8015]: provider write of 'bad'" && out.Contains "2 cell(s) are NaN or infinite") out
@@ -5744,7 +5744,7 @@ let m2 = method_for(A, A) <@> lambda(x: Array<Float32 like xdim>, y: Array<Float
              check "zarr: a packed write reads the pool in place (provider-sink v1)"
                  (r.Cpp.Contains "_flat = nested_array_utilities::pool_base(bad.data);" && not (r.Cpp.Contains "delete[] bad_wr")) ""
              (match r.Compiled with
-              | None -> printfn "  SKIP zarr packed write refusal: toolchain unavailable"
+              | None -> SkipLines.skipf "  SKIP zarr packed write refusal: toolchain unavailable"
               | Some (Ok (code, out)) ->
                   check "zarr: a packed write of infinite cells is refused (BL8015: count and first flat cell) and leaves an existing destination untouched"
                       (code <> 0 && out.Contains "error[BL8015]: provider write of 'bad'" && out.Contains "3 cell(s) are NaN or infinite (first at flat cell 1)"
@@ -5767,5 +5767,5 @@ let m2 = method_for(A, A) <@> lambda(x: Array<Float32 like xdim>, y: Array<Float
     // ---------------------------------------------------------------
     // Summary
     // ---------------------------------------------------------------
-    printFooter "Zarr Provider" [$"{passed} passed"; $"{failed} failed"]
+    printStandaloneFooter "Zarr Provider" passed failed (SkipLines.take ())
     if failed > 0 then 1 else 0

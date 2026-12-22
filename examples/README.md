@@ -52,4 +52,5 @@ from COD). Cells introduced as failing on purpose are the refusals; the
 implementations the pins above cite; `data/` is the committed zarr store for `09`.
 `tools/check_pins.ps1 <file.blade>` verifies one example's `// EXPECT:` pins in place (it runs
 the program from its own directory and applies the harness's comparison rule), since
-the examples are not part of `blade test`; `physics/tools/validate_examples.ps1` sweeps the physics corpus.
+the examples are not part of a plain `blade test`; `blade test examples` runs all of them, this folder and
+`physics/`, with the harness's own checker (`blade test --examples` adds them to the full suite).

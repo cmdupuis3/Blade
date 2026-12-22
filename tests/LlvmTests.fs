@@ -3414,10 +3414,16 @@ let private clearArtifacts (dir: string) (stems: string list) =
 /// observe state the other left on a shared tree.
 /// `lower` produces a FRESH lowering on every call (each lane consumes its
 /// own, see below).
-let private runCaseWith (dir: string) (name: string) (abortPins: string list) (lower: unit -> Result<Blade.IR.IRProgram, 'e>) : CaseOutcome =
+///
+/// Cases run several at a time (`runLlvmDifferentialTestsFor`). The compiler
+/// half -- both lowerings, both emissions, the drained refusal channels -- is
+/// ONE pass under the harness's pipeline lock, in one flow on one large stack;
+/// the native compiles and the runs are outside it. `ordinal` (the case's
+/// place in its folder) keeps two like-named tests' artifacts apart.
+let private runCaseWith (dir: string) (ordinal: int) (name: string) (abortPins: string list) (lower: unit -> Result<Blade.IR.IRProgram, 'e>) : CaseOutcome =
     let stem = Build.sanitizeFileName name
-    let cppStem = "llvmdiff_cpp_" + stem
-    let llStem = "llvmdiff_ll_" + stem
+    let cppStem = $"llvmdiff_cpp_{ordinal:D4}_{stem}"
+    let llStem = $"llvmdiff_ll_{ordinal:D4}_{stem}"
     try
         // A `(rejects)` probe has no program to run. An `(aborts)` probe
         // DOES: both lanes must abort the same way (below), which is the only
@@ -3441,28 +3447,33 @@ let private runCaseWith (dir: string) (name: string) (abortPins: string list) (l
         // run` do, and hands warnings back instead of printing them. `lower`
         // refused every stdlib-importing test, which this block then counted
         // as a front-end skip rather than as lane coverage.
-        match lower () with
-        | Error _ -> SkippedCase "the front end refuses this program"
-        | Ok ir0 ->
-        match IRValidate.validateIR ir0 with
-        | Error _ -> SkippedCase "IR validation refuses this program"
-        | Ok ir0 ->
-        match EmitLlvm.tryEmitProgramNamed stem ir0 with
-        | Error reason -> SkippedCase ("llvm lane refused: " + reason)
-        | Ok ll ->
-            clearArtifacts dir [ cppStem; llStem ]
+        /// The two emissions (llvm, C++), or why the case is skipped.
+        let emitBoth () : Result<string * string, string> =
+            let lowered () =
+                match lower () with
+                | Error _ -> Error "the front end refuses this program"
+                | Ok ir ->
+                    match IRValidate.validateIR ir with
+                    | Error _ -> Error "IR validation refuses this program"
+                    | Ok ir -> Ok ir
+            match lowered () with
+            | Error why -> Error why
+            | Ok ir0 ->
+            match EmitLlvm.tryEmitProgramNamed stem ir0 with
+            | Error reason -> Error ("llvm lane refused: " + reason)
+            | Ok ll ->
             // ---- C++ oracle -------------------------------------------------
             // A SECOND lowering, not a reuse of ir0: the two back ends install
             // their own analysis contexts over the IR they consume, and the
             // oracle has to be exactly what `blade test basic` would have
             // compiled -- not an IRProgram another emitter has already walked.
-            match lower () with
-            | Error _ -> SkippedCase "the front end refuses this program"
+            // Its NAME too: the program prints it on the timing line, and with
+            // the corpus runner's spelling the text is the default suite's, so
+            // the two share one entry of the executable cache.
+            match lowered () with
+            | Error why -> Error why
             | Ok ir1 ->
-            match IRValidate.validateIR ir1 with
-            | Error _ -> SkippedCase "IR validation refuses this program"
-            | Ok ir1 ->
-            let (cppCode, _warnings) = CodeGen.genSelfContainedProgramFromIR ir1 stem
+            let (cppCode, _warnings) = CodeGen.genSelfContainedProgramFromIR ir1 name
             // BOTH refusal channels are drained unconditionally -- they are
             // process-wide cells, and leaving one loaded would attribute this
             // file's refusal to the next file in the sweep.
@@ -3470,14 +3481,18 @@ let private runCaseWith (dir: string) (name: string) (abortPins: string list) (l
             let refusals = CodeGen.takeCodegenRefusalDiagnostics cppCode
             let cudaSide = CodeGen.getCudaFileContent ()
             if not unhandled.IsEmpty then
-                SkippedCase "the C++ oracle has no arm for this program"
+                Error "the C++ oracle has no arm for this program"
             elif not refusals.IsEmpty then
-                SkippedCase "the C++ oracle refuses this program"
+                Error "the C++ oracle refuses this program"
             elif cudaSide.IsSome then
-                SkippedCase "the C++ oracle emits a device kernel (no serial oracle)"
+                Error "the C++ oracle emits a device kernel (no serial oracle)"
             elif Build.inferBackendReq cppCode <> Build.CpuOnly then
-                SkippedCase "the C++ oracle needs a non-CPU backend"
-            else
+                Error "the C++ oracle needs a non-CPU backend"
+            else Ok (ll, cppCode)
+        match Blade.Runtime.runOnLargeStack (fun () -> Blade.Tests.Runner.underPipelineLock emitBoth) with
+        | Error why -> SkippedCase why
+        | Ok (ll, cppCode) ->
+            clearArtifacts dir [ cppStem; llStem ]
             let cppFile = Path.Combine(dir, cppStem + ".cpp")
             File.WriteAllText(cppFile, cppCode)
             match Build.compileCpp cppFile dir with
@@ -3532,13 +3547,13 @@ let private runCaseWith (dir: string) (name: string) (abortPins: string list) (l
                         ($"""stdout differs -- {(String.concat " | " diffs)} (kept {cppFile} and {llFile})""")
     with ex -> FailedCase ($"harness exception: {ex.Message}")
 
-let private runCase (dir: string) (name: string) (source: string) : CaseOutcome =
-    runCaseWith dir name (Blade.Tests.Expect.parseAbortExpectations source) (fun () -> fst (Lowering.lowerCaptured source))
+let private runCase (dir: string) (ordinal: int) (name: string) (source: string) : CaseOutcome =
+    runCaseWith dir ordinal name (Blade.Tests.Expect.parseAbortExpectations source) (fun () -> fst (Lowering.lowerCaptured source))
 
 /// runCase over a MULTI-FILE test: the member files lowered as one program
 /// (the corpus runner and `test interp` lower it the same way).
-let private runMultiCase (dir: string) (name: string) (files: (string * string) list) : CaseOutcome =
-    runCaseWith dir name (files |> List.collect (snd >> Blade.Tests.Expect.parseAbortExpectations)) (fun () ->
+let private runMultiCase (dir: string) (ordinal: int) (name: string) (files: (string * string) list) : CaseOutcome =
+    runCaseWith dir ordinal name (files |> List.collect (snd >> Blade.Tests.Expect.parseAbortExpectations)) (fun () ->
         // lowered on its own large-stack thread: install its plan tables in THIS
         // flow, where both emitters run (as a single-file lowering leaves them)
         let (lowered, plans) = Blade.Runtime.runOnLargeStack (fun () -> (fst (Lowering.lowerMultiSourceCaptured files), Blade.OptimizePlans.plans ()))
@@ -3546,7 +3561,7 @@ let private runMultiCase (dir: string) (name: string) (files: (string * string) 
         lowered)
 
 /// The differential sweep over a category list.
-let runLlvmDifferentialTestsFor (categories: string list) : BlockResult =
+let runLlvmDifferentialTestsOver (slice: Blade.Tests.Corpus.Slice) (categories: string list) : BlockResult =
     printHeader "LLVM Differential (llvm lane vs C++ lane)"
     let block = "LLVM Differential"
     let skipBlock reason =
@@ -3580,10 +3595,10 @@ let runLlvmDifferentialTestsFor (categories: string list) : BlockResult =
             try
                 if multiFileDiffCategories.Contains cat then
                     Ok (Blade.Tests.Corpus.multiFileCategory cat
-                        |> List.map (fun (name, files) -> (name, fun () -> runMultiCase dir name files)))
+                        |> List.mapi (fun i (name, files) -> (name, fun () -> runMultiCase dir i name files)))
                 else
-                    Ok (Blade.Tests.Corpus.category cat
-                        |> List.map (fun (name, source) -> (name, fun () -> runCase dir name source)))
+                    Ok (Blade.Tests.Corpus.sliceTests slice cat
+                        |> List.mapi (fun i (name, source) -> (name, fun () -> runCase dir i name source)))
             with ex -> Error ex.Message
         match tests with
         | Error msg ->
@@ -3593,8 +3608,12 @@ let runLlvmDifferentialTestsFor (categories: string list) : BlockResult =
             failedNames <- failedNames @ [ $"category {cat}" ]
         | Ok tests ->
             printSubHeader ($"{cat} ({tests.Length} files)")
-            for (name, run) in tests do
-                match run () with
+            // Up to BLADE_INTERP_JOBS cases in flight; judged in corpus order.
+            let cases = Array.ofList tests
+            let outcomeOf = Blade.Tests.InterpDiff.runAhead cases (fun (_, run) -> run ())
+            for i in 0 .. cases.Length - 1 do
+                let name = fst cases[i]
+                match outcomeOf i with
                 | Matched note ->
                     passed <- passed + 1
                     resultLine Pass name note
@@ -3629,6 +3648,14 @@ let runLlvmDifferentialTestsFor (categories: string list) : BlockResult =
     printFooter block
         [ $"{passed} passed"; $"{failed} failed"; $"{skipped} skipped" ]
     { Block = block; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = failedNames }
+
+/// The differential over whole directories.
+let runLlvmDifferentialTestsFor (categories: string list) : BlockResult =
+    runLlvmDifferentialTestsOver Blade.Tests.Corpus.EveryFile categories
+
+/// The differential over the smoke sample (`blade test integration`).
+let runLlvmDifferentialSample () : BlockResult =
+    runLlvmDifferentialTestsOver Blade.Tests.Corpus.SmokeFiles (Blade.Tests.Corpus.singleFileCategories ())
 
 /// The default sweep (`blade test llvm`).
 let runLlvmDifferentialTests () : BlockResult =
@@ -4919,6 +4946,7 @@ let runLlvmTests () : int =
           runLlvmGoldenTests ()
           runLlvmFactTests ()
           runLlvmCallOrderRunTests ()
+          runLlvmBlockForceTwins ()
           runLlvmTilesRawBitTests ()
           runSimplexAgreementTests ()
           runLlvmSimplexGate ()

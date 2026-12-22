@@ -878,6 +878,8 @@
     <Compile Include="tests/RingProverTests.fs" />
     <!-- `blade test private-memo-plan`: the private memo v1's record per corpus witness (tests/corpus/private-memo). -->
     <Compile Include="tests/PrivateMemoTests.fs" />
+    <Compile Include="tests/ExamplesTests.fs" />
+    <Compile Include="tests/TestMap.fs" />
     <Compile Include="tests/RunAll.fs" />
     <!-- The CLI, three layers in dependency order: CliCommands.fs (compile/run/
          check/emit + the REPL loop), CliSelfTests.fs (the `blade test` blocks

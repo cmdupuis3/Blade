@@ -455,7 +455,7 @@ let _ = c.write("%s", V)
                | Ok (code, runOut) -> check "e2e: runs (exit 0)" false ($"exit {code}: {runOut}")
                | Error e -> check "e2e: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
           | Error e ->
-              if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP csv read e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+              if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP csv read e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
               else check "e2e: compiles" false (Blade.Build.BuildFailure.text e))
      | Error e -> check "e2e: lowers" false e)
 
@@ -526,7 +526,7 @@ let total = reduce(rowsums, (+))
                | Ok (code, runOut) -> check "write e2e: runs (exit 0)" false ($"exit {code}: {runOut}")
                | Error e -> check "write e2e: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
           | Error e ->
-              if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP csv write e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+              if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP csv write e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
               else check "write e2e: compiles" false (Blade.Build.BuildFailure.text e))
      | Error e -> check "write e2e: lowers" false e)
 
@@ -560,7 +560,7 @@ again
                    check "write e2e: references to a write's unit result compile and run" false ($"exit {code}: {runOut}")
                | Error e -> check "write e2e: references to a write's unit result compile and run" false (Blade.Build.BuildFailure.text e))
           | Error e ->
-              if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP csv write unit-result e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+              if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP csv write unit-result e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
               else check "write e2e: references to a write's unit result compile" false (Blade.Build.BuildFailure.text e))
      | Error e -> check "write e2e: references to a write's unit result lower" false e)
 
@@ -642,7 +642,7 @@ let _ = c.write("%s", final)
                | Ok (code, runOut) -> check "kw-name: runs (exit 0)" false ($"exit {code}: {runOut}")
                | Error e -> check "kw-name: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
           | Error e ->
-              if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP kw-name e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+              if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP kw-name e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
               else check "kw-name: reserved-word bindings compile (g++)" false (Blade.Build.BuildFailure.text e))
      | Error e -> check "kw-name: lowers" false e)
 
@@ -851,7 +851,7 @@ let static B = b.vars.data |> c.read
                | Ok (code, runOut) -> check "agree: compiled reader runs (exit 0)" false ($"exit {code}: {runOut}")
                | Error e -> check "agree: compiled reader runs (exit 0)" false (Blade.Build.BuildFailure.text e))
           | Error e ->
-              if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP csv agreement e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+              if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP csv agreement e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
               else check "agree: compiles" false (Blade.Build.BuildFailure.text e))
      | Error e -> check "agree: lowers" false e)
 
@@ -950,7 +950,7 @@ let _ = c.write("%s", bad)
 """                                                                                        (fixFile "ms_wr_out.csv")) with
      | Ok r ->
          (match r.Compiled with
-          | None -> printfn "  SKIP csv write refusal: toolchain unavailable"
+          | None -> SkipLines.skipf "  SKIP csv write refusal: toolchain unavailable"
           | Some (Ok (code, out)) ->
               check "csv: a write of NaN cells is refused (BL8015)"
                   (code <> 0 && out.Contains "error[BL8015]: provider write of 'bad'" && out.Contains "3 cell(s) are NaN or infinite") out
@@ -959,5 +959,5 @@ let _ = c.write("%s", bad)
 
     (try Directory.Delete(tmp, true) with _ -> ())
 
-    printfn "\n=== CSV Provider Tests: %d passed, %d failed ===" passed failed
+    printStandaloneFooter "CSV Provider" passed failed (SkipLines.take ())
     if failed = 0 then 0 else 1

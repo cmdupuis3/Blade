@@ -94,8 +94,8 @@ let runIcechunkTests () =
     /// assertions that ride on the baseline -- the block would stay green
     /// with nothing tested (the trap ZarrTests documents at its own top).
     let baselineFailed (what: string) (e: string) =
-        if not icCaps.HasGpp then printfn "  SKIP %s: g++ not found (%s)" what e
-        elif Blade.Tests.Runner.isSkipNote e then printfn "  SKIP %s: %s" what e
+        if not icCaps.HasGpp then SkipLines.skipf "  SKIP %s: g++ not found (%s)" what e
+        elif Blade.Tests.Runner.isSkipNote e then SkipLines.skipf "  SKIP %s: %s" what e
         else check ($"{what}: baseline builds and runs") false e
 
     // Fixture repos live under tests/fixtures/icechunk_repos/ (see the README
@@ -1430,7 +1430,7 @@ let total = reduce(A, (+), axes = 2)
                 // output on a toolchain-less machine: no PASS, no FAIL, no
                 // SKIP, nothing to notice was missing. Same failure mode the
                 // file's header warns about for baselines, one level down.
-                printfn "  SKIP e2e: a repo missing at run time fails loudly: '%s' was not built" exeName
+                SkipLines.skipf "  SKIP e2e: a repo missing at run time fails loudly: '%s' was not built" exeName
          finally
             try Directory.Delete(missingDir, true) with _ -> ())
      with ex -> check "e2e: icechunk read" false ex.Message)
@@ -2148,9 +2148,9 @@ let total = reduce(A, (+), axes = 2)
     let nbStoreOpt = findUpFrom hereDir (Path.Combine("examples", "data", "station_temps.icechunk"))
     (match nbPathOpt, nbStoreOpt with
      | None, _ ->
-         printfn "  SKIP notebook: examples/station_temps.bladenb not found above the working directory"
+         SkipLines.skipf "  SKIP notebook: examples/station_temps.bladenb not found above the working directory"
      | _, None ->
-         printfn "  SKIP notebook: the committed store examples/data/station_temps.icechunk is not present"
+         SkipLines.skipf "  SKIP notebook: the committed store examples/data/station_temps.icechunk is not present"
      | Some nbPath, Some nbStore ->
          try
             // The store this block reads is a different repo path from every
@@ -2843,7 +2843,7 @@ let a: Array<Float64 like A> = b
         findUpFrom hereDir (Path.Combine("tests", "fixtures", "icechunk_repos", "golden_py"))
     (match goldenOpt with
      | None ->
-         printfn "  SKIP golden: tests/fixtures/icechunk_repos/golden_py is not present"
+         SkipLines.skipf "  SKIP golden: tests/fixtures/icechunk_repos/golden_py is not present"
      | Some golden ->
      try
         // The generator's constants, transcribed from make_golden_py.py. They
@@ -2919,7 +2919,7 @@ let a: Array<Float64 like A> = b
                 "a bare path returned a checkout"
         | Error e ->
             check "golden: the reference repo LOADS as a repo handle" false e
-            printfn "  SKIP golden (b): the remaining %s assertions need a decoded payload" "read-through"
+            SkipLines.skipf "  SKIP golden (b): the remaining %s assertions need a decoded payload" "read-through"
         | Ok (LoadedRepo h) ->
             check "golden: the reference repo LOADS as a repo handle" true ""
             check "golden: the header names the REFERENCE writer, not ours"
@@ -3662,7 +3662,7 @@ let total = reduce(w, (+))
     // so the same value writes the same bytes in any directory.
     (match findUpFrom hereDir (Path.Combine("examples", "data", "station_temps.icechunk")) with
      | None ->
-         printfn "  SKIP regen: the committed store examples/data/station_temps.icechunk is not present"
+         SkipLines.skipf "  SKIP regen: the committed store examples/data/station_temps.icechunk is not present"
      | Some committed ->
          let scratch = Path.Combine(Path.GetTempPath(), "blade_ic_regen_" + Guid.NewGuid().ToString("N"))
          try
@@ -3998,5 +3998,5 @@ let total = reduce(F, (+), axes = 2)
     // ---------------------------------------------------------------
     // Summary
     // ---------------------------------------------------------------
-    printFooter "Icechunk Provider" [$"{passed} passed"; $"{failed} failed"]
+    printStandaloneFooter "Icechunk Provider" passed failed (SkipLines.take ())
     if failed > 0 then 1 else 0

@@ -155,6 +155,19 @@ module Timings =
             with ex ->
                 eprintfn "test: could not write the timings file %s: %s" path ex.Message
 
+/// The skips of a block that reports each one as a printed line instead of a
+/// case of its own (the provider blocks, whose cases are inline code): `skipf`
+/// prints the line and counts it, `take` reads the count and starts the next
+/// block's at zero. A skip printed and not counted made a run without its
+/// toolchain read as a full pass.
+module SkipLines =
+    let private count = ref 0
+    let skipf (format: Printf.StringFormat<'a, unit>) : 'a =
+        Printf.kprintf (fun line ->
+            System.Threading.Interlocked.Increment count |> ignore
+            printfn "%s" line) format
+    let take () : int = System.Threading.Interlocked.Exchange(count, 0)
+
 /// Major section header: blank line, full rule, indented title (+ version if
 /// set), full rule, blank line. This is the canonical block header.
 let printHeader (title: string) =
@@ -226,6 +239,13 @@ let printFooter (label: string) (parts: string list) =
     let rule = String.replicate ruleWidth "-"
     printfn "%s" rule
     printfn "%s: %s" label (String.concat ", " parts)
+
+/// The summary of a block that is a whole `blade test <key>` of its own: the
+/// footer, then the TOTAL line every other run ends with.
+let printStandaloneFooter (blockName: string) (passed: int) (failed: int) (skipped: int) =
+    printFooter blockName [ $"{passed} passed"; $"{failed} failed"; $"{skipped} skipped" ]
+    let skipNote = if skipped > 0 then $", {skipped} skipped" else ""
+    printfn "  TOTAL: %d passed, %d failed%s" passed failed skipNote
 
 // ============================================================================
 // Per-test result lines

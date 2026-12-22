@@ -136,6 +136,10 @@ type FullSuiteOptions = {
     IncludeMpi        : bool
     IncludeInterpDiff : bool
     IncludeDiffOracle : bool
+    IncludeExamples   : bool
+    /// `blade test integration`: without the slow blocks TestMap lists as Left,
+    /// with a corpus sample of the three differentials.
+    Integration       : bool
 }
 
 let defaultFullSuiteOptions =
@@ -144,7 +148,9 @@ let defaultFullSuiteOptions =
       IncludeTiming = false
       IncludeMpi = false
       IncludeInterpDiff = false
-      IncludeDiffOracle = false }
+      IncludeDiffOracle = false
+      IncludeExamples = false
+      Integration = false }
 
 /// Includes both the single-file test corpus (`allTests`) and the multi-file
 /// module/import corpus (`multiFileTests`). External-dependency tests
@@ -158,6 +164,10 @@ let defaultFullSuiteOptions =
 /// referenced here directly. Cli.fs passes it in.
 let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResult) list) (opts: FullSuiteOptions) =
     let outputDir = "./generated_cpp_tests"
+    /// A slow block of the default suite: the integration run leaves it out
+    /// (TestMap names it and says when to run it).
+    let slow (run: unit -> Blade.Tests.TestHarness.BlockResult) =
+        if opts.Integration then None else Some (run ())
     let r1 = runTestCategoryFull "All" allTests outputDir
     let r2 = runMultiFileTestsFull "Multi-File Modules" multiFileTests outputDir
     // Phase B: F# unit tests for the exprAttrs computation. Runs after
@@ -439,12 +449,12 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
     // repro-pinned differentials cannot see, by raw bits NEW vs
     // BLADE_CELL_EPILOGUE=0, plus the LLVM lane's parity. Needs g++ (and
     // clang for the LLVM half), Skipped without. (Also `blade test cell-epilogue`.)
-    let cellEpilogue = Blade.Tests.CellEpilogueTests.runCellEpilogueTests ()
+    let cellEpilogue = slow Blade.Tests.CellEpilogueTests.runCellEpilogueTests
     // Gap G92, the owned move: a reassigned array frees its previous pool --
     // plan record, C++ text, values, ASan outstanding blocks vs the trip
     // count. Needs g++ (ASan arms the memcheck toolchain), Skipped without.
     // (Also `blade test owned-move`.)
-    let ownedMove = Blade.Tests.OwnedMoveTests.runOwnedMoveTests ()
+    let ownedMove = slow Blade.Tests.OwnedMoveTests.runOwnedMoveTests
     // The precompiled prelude (Build.fs, BLADE_PCH): built at a block's second
     // sighting, used after, and a compile that fails with it re-run without
     // it. Against a private store. Needs g++, Skipped without. (Also
@@ -453,12 +463,12 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
     // Wave 3 (E-G5): the threaded `let rec` step, threads-on vs threads-off
     // by raw bits at fixed team sizes. Needs g++, Skipped without. (Also
     // `blade test rec-step`.)
-    let recStep = Blade.Tests.RecStepTests.runRecStepTests ()
+    let recStep = slow Blade.Tests.RecStepTests.runRecStepTests
     // Round-2 ordered orbit scatter: both lanes executed against walk-forced
     // twins under REPRO + contract=off, at every scatter_g and with the knob
     // off. Needs g++ (and clang for the LLVM half), Skipped without. (Also
     // `blade test orbit-scatter`.)
-    let orbitScatter = Blade.Tests.OrbitScatterTests.runOrbitScatterTests ()
+    let orbitScatter = slow Blade.Tests.OrbitScatterTests.runOrbitScatterTests
     // The RNG mirror's Philox4x32-10 generator against Random123's published
     // known-answer vectors, plus the `_at` address identities on the
     // generator alone (also `blade test rand-mirror`). No toolchain.
@@ -576,6 +586,25 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
         else
             printfn "Diff vs pinned oracle: not run (opt-in; enable with 'blade test --diff-oracle' or run 'blade test diff-oracle'; needs a pinned ./oracle/Blade.exe, else it skips)."
             None
+    // The example programs, run where they sit and held to their pins. Opt-in:
+    // some are long.
+    let examples =
+        if opts.IncludeExamples then Some (Blade.Tests.ExamplesTests.runExamplesTests ())
+        else
+            printfn "Examples: not run (opt-in; enable with 'blade test --examples' or run 'blade test examples')."
+            None
+    // The integration run's sample of each differential, and the LLVM lane's
+    // in-process pins.
+    let samples =
+        if not opts.Integration then []
+        else
+            [ Blade.Tests.InterpDiff.runInterpDiffSample
+              Blade.Tests.OptDiff.runOptDiffSample
+              Blade.Tests.LlvmTests.runLlvmCompareRuleTests
+              Blade.Tests.LlvmTests.runLlvmGoldenTests
+              Blade.Tests.LlvmTests.runLlvmFactTests
+              Blade.Tests.LlvmTests.runLlvmDifferentialSample ]
+            |> List.map (fun run -> run ())
     // Caller-supplied blocks (see doc comment): currently the CLI smoke test.
     let extras = extraBlocks |> List.map (fun run -> run ())
 
@@ -584,7 +613,7 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
         [ yield r1; yield r2; yield attrs; yield subst
           yield normalize; yield unify; yield validateArrow; yield displayFrames; yield grRender
           yield shape; yield oracles; yield orbRank; yield treeRank; yield wigner; yield symPower; yield polyOracle; yield lieTables; yield permSpec; yield permOracle; yield structIdxSpec; yield structIdxOracle; yield pointSpec; yield pgOracle; yield cartBridge; yield spans; yield diagCore; yield diagCorpus; yield certSuggest; yield repDiff; yield repCheck; yield repReject; yield alloc; yield orbWreath
-          yield ompPragma; yield linalgEmit; yield linalgProbe; yield syrkTile; yield foldLanes; yield rowTile; yield blasTier; yield doctorBlock; yield setupBlock; yield factoryFlat; yield closureCapture; yield gatherElision; yield instanceGuards; yield lapackEmit; yield shapeSpec; yield flatPath; yield optimizeLayer; yield cellEpilogue; yield ownedMove; yield pchBlock; yield recStep; yield orbitScatter; yield randMirror; yield accessLayer; yield moduleResolve; yield providerDesugar; yield runRecord; yield printForm
+          yield ompPragma; yield linalgEmit; yield linalgProbe; yield syrkTile; yield foldLanes; yield rowTile; yield blasTier; yield doctorBlock; yield setupBlock; yield factoryFlat; yield closureCapture; yield gatherElision; yield instanceGuards; yield lapackEmit; yield shapeSpec; yield flatPath; yield optimizeLayer; yield! Option.toList cellEpilogue; yield! Option.toList ownedMove; yield pchBlock; yield! Option.toList recStep; yield! Option.toList orbitScatter; yield randMirror; yield accessLayer; yield moduleResolve; yield providerDesugar; yield runRecord; yield printForm
           match omp with Some b -> yield b | None -> ()
           match ompReduce with Some b -> yield b | None -> ()
           yield bufType
@@ -596,6 +625,8 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
           match timing with Some b -> yield b | None -> ()
           match interpDiff with Some b -> yield b | None -> ()
           match diffOracle with Some b -> yield b | None -> ()
+          match examples with Some b -> yield b | None -> ()
+          yield! samples
           yield! extras ]
     Blade.Tests.TestHarness.printGrandTotal blocks
     let anyFailed = blocks |> List.sumBy (_.Failed)

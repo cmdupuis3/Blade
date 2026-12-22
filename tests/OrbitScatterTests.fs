@@ -199,7 +199,6 @@ let runOrbitScatterTests () : BlockResult =
               yield $"a{k}"
               yield $"e{k}"
           yield! [ "zn2"; "zn3"; "zz2"; "zz3"; "zs2"; "zs3" ] ]
-    use _exeCache = pinEnv "BLADE_EXE_CACHE" "0"
     use _blas = pinEnv "BLADE_BLAS" "0"
     use _repro = pinEnv "BLADE_FP_REPRO" "1"
     use _contract = pinEnv "BLADE_FP_CONTRACT" "off"

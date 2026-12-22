@@ -205,20 +205,34 @@ let categoryTests (dirName: string) : (string * string) list =
 /// of the corpus's ~4750 at stride 15.
 let smokeStride = 15
 
+/// One directory's part of the sample, names as written.
+let private smokeTests (dir: string) : (string * string) list =
+    let numberOf (f: string) =
+        let m = System.Text.RegularExpressions.Regex.Match(Blade.Nullness.fileName f, @"^(\d+)_")
+        if m.Success then Some (int (m.Groups[1].Value)) else None
+    bladeFiles (Path.Combine(corpusRoot.Value, dir))
+    |> Array.mapi (fun i f -> (i, f))
+    |> Array.filter (fun (i, f) -> i = 0 || (match numberOf f with Some n -> n % smokeStride = 0 | None -> false))
+    |> Array.map (fun (_, f) -> let (name, _, source) = parseBladeFile f in (name, source))
+    |> Array.toList
+
 /// The sample, per directory in discovery order: (directory, tests), each
 /// directory's tests classified as its consumers classify them
 /// (categoryTests: a reject-only directory comes back marked "(rejects)").
 let smokeSample () : (string * (string * string) list) list =
     singleFileCategories ()
     |> List.map (fun dir ->
-        let files = bladeFiles (Path.Combine(corpusRoot.Value, dir))
-        let numberOf (f: string) =
-            let m = System.Text.RegularExpressions.Regex.Match(Blade.Nullness.fileName f, @"^(\d+)_")
-            if m.Success then Some (int (m.Groups[1].Value)) else None
-        let tests =
-            files
-            |> Array.mapi (fun i f -> (i, f))
-            |> Array.filter (fun (i, f) -> i = 0 || (match numberOf f with Some n -> n % smokeStride = 0 | None -> false))
-            |> Array.map (fun (_, f) -> let (name, _, source) = parseBladeFile f in (name, source))
-            |> Array.toList
+        let tests = smokeTests dir
         (dir, if rejectOnlyCategories.Contains dir then asRejectProbes tests else tests))
+
+/// Which tests of a single-file directory a differential walks: all of them,
+/// or the smoke sample's (`blade test integration`).
+type Slice =
+    | EveryFile
+    | SmokeFiles
+
+/// A directory's tests under a slice, names as written (`category`).
+let sliceTests (slice: Slice) (dirName: string) : (string * string) list =
+    match slice with
+    | EveryFile -> category dirName
+    | SmokeFiles -> smokeTests dirName

@@ -55,9 +55,10 @@
 #              gate OFF against ON. The optimizer runs before the split into the
 #              two evaluators, so a pass that changes a value makes BOTH lanes
 #              print the same wrong answer and `interp` stays green; this is the
-#              only reference that can see it. Cheap -- it emits everything
-#              in-process and compiles only the pairs whose C++ differs (a few
-#              dozen) -- so it rides the pull-request opt-ins too.
+#              only reference that can see it. NOT cheap: it emits every
+#              program about eighteen times (gates on, gates off, each mirror
+#              arm) in worker processes, then compiles the pairs whose C++
+#              differs (about 1500).
 #              `lanes: differentials` selects interp and opt-diff together.
 #   docs       `blade test docs`: every `blade` code block in CLAUDE.md and
 #              docs/ checked through the corpus front end, and compiled + run
@@ -397,12 +398,14 @@ jobs:
               verbs       = 'test interp'
               nightlyOnly = $true
             }
-            # The optimizer differential: gates OFF vs ON. Emission-only for
-            # the programs the optimizer leaves alone, so most of its cost is
-            # the lane's fixed setup; cheap enough for the pull-request opt-ins.
+            # The optimizer differential: gates OFF vs ON. Most of its cost is
+            # the emission of the whole corpus under every arm, split over
+            # BLADE_OPT_DIFF_JOBS worker processes (below). It was one process
+            # and a 45-minute limit until 2026-12-22, and the four nightlies
+            # before that were all cancelled at the limit: no verdict at all.
             'opt-diff' = @{
               title       = 'Optimizer differential (gates off vs on)'
-              timeout     = 45
+              timeout     = 120
               verbs       = 'test opt-diff'
               nightlyOnly = $false
             }
@@ -517,6 +520,9 @@ jobs:
       # identity, link flags and source text, so a stale entry can only miss,
       # never lie.
       BLADE_EXE_CACHE: ${{ github.workspace }}\.blade-exe-cache
+      # Every processor of the runner emits for `test opt-diff`: nothing else
+      # shares the machine (the default leaves half of a developer's free).
+      BLADE_OPT_DIFF_JOBS: 4
       # -------------------------------------------------------------------
       # FFT-MISCOMPILE HOOK (placeholder -- deliberately NOT implemented).
       # A g++ flag or per-function attribute from the FFT-miscompile

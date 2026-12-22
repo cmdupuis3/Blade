@@ -110,6 +110,7 @@ blade run prog.blade          # compile and run (--verbose, --mpi N, --memcheck,
                               #                  --print-form test|display -- default display, see below)
 blade plan prog.blade         # optimization decisions + the input manifest (--json)
 blade doctor                  # native-toolchain health (g++/OpenMP, BLAS, NetCDF, MPI, CUDA)
+blade test integration        # the routine check (below); ends with the blocks your change still calls for
 blade test                    # full default suite
 blade test docs               # every `blade` code block in CLAUDE.md + docs/ (tests/DocTests.fs)
 blade test smoke              # a fixed ~370-program corpus sample, every directory (the CI push lane)
@@ -135,10 +136,20 @@ environment (cl.exe + nvcc) with ucrt64 layered on top.
 
 ## Testing
 
-- `blade test` runs the default suite. OMP/CUDA/MPI/timing/interp/diff-oracle are **excluded by
-  default** — opt in with `blade test --omp --cuda --mpi --timing --interp --diff-oracle`. The
+- **`blade test integration` is the routine check.** It runs the whole corpus and every default
+  block except the slow ones (`cell-epilogue`, `orbit-scatter`, `rec-step`, `owned-move`, `cli`),
+  plus a fixed corpus sample (the smoke sample) of `interp`, `opt-diff` and `llvm`. It ends by
+  naming the blocks it did not run in full that the change since `master` calls for
+  (`blade test affected [<ref>]` prints that list alone): run those. The table behind it is
+  `tests/TestMap.fs`; a new test key needs a row there (the "Tier Wiring" block fails without
+  one). The list is advice, not proof: the full suite and the full differentials stay the ground
+  truth, once per round and nightly.
+- `blade test` runs the default suite. OMP/CUDA/MPI/timing/interp/diff-oracle/examples are
+  **excluded by default** — opt in with
+  `blade test --omp --cuda --mpi --timing --interp --diff-oracle --examples`. The
   NetCDF/Zarr/CSV/hybrid provider blocks are reachable **only standalone**
-  (`blade test netcdf|zarr|csv|hybrid`).
+  (`blade test netcdf|zarr|csv|hybrid`). `blade test examples` runs `examples/` and
+  `examples/physics/` where they sit, held to their pins.
 - **Read the totals, not the exit code.** Missing toolchain pieces make tests **skip, not fail**,
   and skips do not affect the exit code: check the TOTAL line and its `, N skipped` suffix before
   trusting a green run.
@@ -155,7 +166,8 @@ environment (cl.exe + nvcc) with ucrt64 layered on top.
   - `test opt-diff` emits every program with all optimizer gates OFF and ON and runs the pairs
     whose C++ differs, under the reproducible build. Run it after touching any pass; a new
     pass's gate goes in `optimizerGates`. `test opt-diff-licensed` does the same under the
-    default FP policy with a 1e-9 token rule.
+    default FP policy with a 1e-9 token rule. Both emit in worker processes
+    (`BLADE_OPT_DIFF_JOBS`); the verdicts do not depend on how many.
   - `test llvm` compares the LLVM lane with the C++ lane.
   - `blade test --interp` is NOT `test interp`: it is the whole default suite with the
     differential appended.

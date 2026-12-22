@@ -17,9 +17,12 @@
 // the same flags prints the same thing -- so for the programs the optimizer
 // does not touch there is nothing to run. The lane EMITS each program twice
 // in-process (no toolchain), compares the text, and compiles + runs only the
-// pairs whose C++ differs. Its cost is proportional to how much the
-// optimizer actually rewrites, not to the corpus. Both compiles go through
-// the exe cache, so a rerun over unchanged programs is nearly free.
+// pairs whose C++ differs. Both compiles go through the exe cache. What is
+// left is the emission itself -- each program once with the gates on, once
+// off and once per knob-off mirror, about eighteen times in all -- which was
+// 93 % of the lane's 75 minutes while one process did it. The gates are
+// process environment, so it is split over worker PROCESSES (below,
+// BLADE_OPT_DIFF_JOBS); the verdicts are unchanged and stay in this one.
 // (The alternative -- feeding the interpreter pre-optimization IR -- would
 // retire the interpreter's role as the codegen twin and cannot see
 // codegen-only plans such as pool reuse at all.)
@@ -116,6 +119,258 @@ let private compileAndRun (dir: string) (stem: string) (cpp: string) : Result<in
             | Ok (code, out) -> Ok (code, Blade.Tests.InterpDiff.normalize out)
             | Error e -> Error (Blade.Build.BuildFailure.text e)
 
+/// Everything the emission phase learns about ONE program: the emission with
+/// every gate at its default, with every gate off, and of each knob-off mirror
+/// (`Optimize.optimizerGateMirrors`) whose outcome is not the default's text.
+/// A program refused with the gates at their defaults has no mirror rows.
+type private Variants =
+    { On: Emission
+      Off: Emission
+      Mirrors: (string * string * Emission) list }
+
+/// Emit one program every way the lane compares. Reads and sets the gates, so
+/// one call at a time per PROCESS.
+let private emitVariants (name: string) (program: Program) : Variants =
+    let on = withEnv gatesDefault (fun () -> emit name program)
+    let off = withEnv (gatesOff Optimize.optimizerGates) (fun () -> emit name program)
+    let mirrors =
+        match on with
+        | Refused _ -> []
+        | Emitted a ->
+            [ for (gate, value) in Optimize.optimizerGateMirrors do
+                match withEnv (gatesDefault @ [ (gate, Some value) ]) (fun () -> emit name program) with
+                // A mirror that leaves the C++ unchanged adds nothing to run.
+                | Emitted m when m = a -> ()
+                | outcome -> yield (gate, value, outcome) ]
+    { On = on; Off = off; Mirrors = mirrors }
+
+/// The programs of a run, in corpus order. The parent and its workers build
+/// this list from the same arguments, so an index names one program in both.
+let private programsOf (slice: Slice) (categories: string list) (includeMultiFile: bool) : (string * string * Program)[] =
+    [| for cat in categories do
+        for (name, src) in sliceTests slice cat do
+            yield (cat, name, Single src)
+       if includeMultiFile then
+        for (name, files) in multiFileCategory "multifile" do
+            yield ("multifile", name, Multi files) |]
+
+/// The floating-point policy of an arm: the whole block runs under it.
+let private fpPinsOf (licensed: bool) : (string * string option) list =
+    if licensed then [ ("BLADE_FP_CONTRACT", None); ("BLADE_FP_REPRO", None) ]
+    else [ ("BLADE_FP_CONTRACT", Some "off"); ("BLADE_FP_REPRO", Some "1") ]
+
+// ---------------------------------------------------------------------------
+// THE EMISSION WORKERS. The gates are process environment, so emitting cannot
+// be spread over threads; it is spread over PROCESSES: copies of this binary
+// (`blade test --opt-diff-worker ...`, not a verb anyone types) that emit the
+// programs whose index the parent writes to their stdin, one at a time, and
+// leave each result in a file. Every verdict, every g++ compile and every
+// printed line stays in the parent, in corpus order, so a run reads the same
+// whatever the number of workers.
+//
+// Fail closed: a worker that dies fails the program it was emitting, by name,
+// and is replaced; a worker that cannot start stops its lane; a program no
+// worker answered for is a FAIL, never a silent gap. A worker ends when its
+// stdin closes, so none outlives a killed parent by more than one program.
+// ---------------------------------------------------------------------------
+
+let private replyMark = "@@opt-diff "
+let private noAnswer = "no emission worker answered for this program"
+
+let private resultPath (dir: string) (index: int) = Path.Combine(dir, $"{index}.emission")
+
+let private writeResult (path: string) (name: string) (v: Variants) : unit =
+    use w = new BinaryWriter(File.Create path)
+    let emission (e: Emission) =
+        match e with
+        | Emitted text -> w.Write true; w.Write text
+        | Refused why -> w.Write false; w.Write why
+    w.Write name
+    emission v.On
+    emission v.Off
+    w.Write v.Mirrors.Length
+    for (gate, value, e) in v.Mirrors do
+        w.Write gate
+        w.Write value
+        emission e
+
+let private readResult (path: string) : string * Variants =
+    use r = new BinaryReader(File.OpenRead path)
+    let emission () = if r.ReadBoolean() then Emitted (r.ReadString()) else Refused (r.ReadString())
+    let name = r.ReadString()
+    let on = emission ()
+    let off = emission ()
+    let count = r.ReadInt32()
+    let mirrors =
+        [ for _ in 1 .. count do
+            let gate = r.ReadString()
+            let value = r.ReadString()
+            yield (gate, value, emission ()) ]
+    name, { On = on; Off = off; Mirrors = mirrors }
+
+/// The worker's side: `--opt-diff-worker <arm> <slice> <multi> <dir> <category>...`.
+let runOptDiffWorker (args: string list) : int =
+    match args with
+    | arm :: slice :: multi :: dir :: categories ->
+        let reply (text: string) =
+            Console.Out.WriteLine(replyMark + text)
+            Console.Out.Flush()
+        withEnv (fpPinsOf (arm = "licensed")) (fun () ->
+            let programs = programsOf (if slice = "smoke" then SmokeFiles else EveryFile) categories (multi = "multi")
+            reply $"ready {programs.Length}"
+            let mutable go = true
+            while go do
+                match Console.In.ReadLine() with
+                | null | "" -> go <- false
+                | line ->
+                    let index = int line
+                    let (_, name, program) = programs[index]
+                    writeResult (resultPath dir index) name (emitVariants name program)
+                    reply $"done {index}"
+            0)
+    | _ ->
+        eprintfn "test --opt-diff-worker: internal to `blade test opt-diff`"
+        2
+
+/// Memory a worker is given room for when the default count is chosen, and
+/// what is left to the rest of the machine (MiB). Measured 2026-12-22: 55 to
+/// 100 MB private and at most 173 MB of working set, the heaviest folders
+/// (ml-e2e, spectra) included.
+let private workerMiB = 256L
+let private reserveMiB = 1024L
+
+/// How many processes emit. BLADE_OPT_DIFF_JOBS: `1` = this process alone, one
+/// program at a time (the order before 2026-12-22; the A/B arm); `n` = that
+/// many workers; unset or malformed = one per two logical processors, fewer
+/// when the memory free at the start would not hold them. Never more than one
+/// per eight programs: a worker costs about a second to start.
+let private emissionJobs (programs: int) : int =
+    let dflt () =
+        GC.Collect()
+        let info = GC.GetGCMemoryInfo()
+        let freeMiB = (info.TotalAvailableMemoryBytes - info.MemoryLoadBytes) / 1048576L
+        let byMemory = int (max 1L ((freeMiB - reserveMiB) / workerMiB))
+        min (max 1 (Environment.ProcessorCount / 2)) byMemory
+    let asked =
+        match Blade.Knobs.raw Blade.Knobs.optDiffJobs with
+        | null | "" -> dflt ()
+        | s ->
+            match Int32.TryParse s with
+            | true, v when v >= 1 -> v
+            | _ -> dflt ()
+    min asked (max 1 ((programs + 7) / 8))
+
+let private startWorker (licensed: bool) (slice: Slice) (categories: string list) (includeMultiFile: bool) (dir: string) : System.Diagnostics.Process =
+    let exe =
+        match Environment.ProcessPath with
+        | null -> Blade.Failure.unreachable "opt-diff" "the test process has no executable path"
+        | p -> p
+    let psi = System.Diagnostics.ProcessStartInfo(exe)
+    // `dotnet Blade.dll test ...`: the host is not the program.
+    if (Blade.Nullness.fileStem exe).Equals("dotnet", StringComparison.OrdinalIgnoreCase) then
+        psi.ArgumentList.Add(typeof<Variants>.Assembly.Location)
+    for a in [ "test"; "--opt-diff-worker"; (if licensed then "licensed" else "repro"); (if slice = SmokeFiles then "smoke" else "every"); (if includeMultiFile then "multi" else "single"); dir ] @ categories do
+        psi.ArgumentList.Add a
+    psi.RedirectStandardInput <- true
+    psi.RedirectStandardOutput <- true
+    psi.UseShellExecute <- false
+    psi.CreateNoWindow <- true
+    Blade.Nullness.startProcess psi
+
+/// Phase 1 over `jobs` workers: per program, its variants, or why there are none.
+let private emitInWorkers (licensed: bool) (slice: Slice) (categories: string list) (includeMultiFile: bool)
+                          (programs: (string * string * Program)[]) (jobs: int) (outDir: string)
+                          : Result<Variants, string>[] =
+    let dir = Path.GetFullPath(Path.Combine(outDir, $"emissions_{Environment.ProcessId}"))
+    Directory.CreateDirectory dir |> ignore
+    let results : Result<Variants, string>[] =
+        Array.create programs.Length (Error noAnswer)
+    let gate = obj ()
+    let next = ref 0
+    let startFailure : string option ref = ref None
+    let remaining = programs |> Array.countBy (fun (cat, _, _) -> cat) |> dict |> System.Collections.Generic.Dictionary
+    /// The next program's index, or none left.
+    let claim () : int option =
+        lock gate (fun () ->
+            if next.Value >= programs.Length then None
+            else
+                next.Value <- next.Value + 1
+                Some (next.Value - 1))
+    let finish (index: int) (r: Result<Variants, string>) =
+        lock gate (fun () ->
+            results[index] <- r
+            let (cat, _, _) = programs[index]
+            remaining[cat] <- remaining[cat] - 1
+            if remaining[cat] = 0 then printfn "  (%s emitted)" cat)
+    /// The worker's next reply; anything else it prints is passed on. None =
+    /// its output ended: it exited.
+    let rec readReply (w: System.Diagnostics.Process) : string option =
+        match w.StandardOutput.ReadLine() with
+        | null -> None
+        | line when line.StartsWith(replyMark, StringComparison.Ordinal) -> Some (line.Substring replyMark.Length)
+        | line ->
+            printfn "%s" line
+            readReply w
+    /// Drive one worker until the programs run out (true) or it dies (false).
+    let drive (w: System.Diagnostics.Process) : bool =
+        let mutable alive = true
+        let mutable more = true
+        while alive && more do
+            match claim () with
+            | None -> more <- false
+            | Some index ->
+                let (_, name, _) = programs[index]
+                let answer =
+                    try
+                        w.StandardInput.WriteLine index
+                        w.StandardInput.Flush()
+                        readReply w
+                    with :? IOException -> None
+                if answer = Some $"done {index}" then
+                    let path = resultPath dir index
+                    let (emittedName, variants) = readResult path
+                    File.Delete path
+                    finish index (if emittedName = name then Ok variants
+                                  else Error $"the emission worker answered for another program ('{emittedName}')")
+                else
+                    alive <- false
+                    let how =
+                        match answer with
+                        | Some other -> $"answered '{other}'"
+                        | None -> if w.WaitForExit 10000 then $"exited with code {w.ExitCode}" else "closed its output"
+                    finish index (Error $"the emission worker {how} on this program")
+        alive
+    let lane () =
+        let mutable go = true
+        while go do
+            use w = startWorker licensed slice categories includeMultiFile dir
+            match readReply w with
+            | Some ready when ready = $"ready {programs.Length}" ->
+                if drive w then go <- false
+            | other ->
+                go <- false
+                let why =
+                    match other with
+                    | Some text -> $"an emission worker listed other programs than this process ({text}, expected {programs.Length})"
+                    | None -> "an emission worker exited before it was ready"
+                lock gate (fun () -> startFailure.Value <- Some why)
+            (try w.StandardInput.Close() with :? IOException -> ())
+            if not (w.WaitForExit 10000) then (try w.Kill() with _ -> ())
+    let threads =
+        [ for _ in 1 .. jobs do
+            let t = System.Threading.Thread(lane)
+            t.Start()
+            yield t ]
+    for t in threads do t.Join()
+    (try Directory.Delete(dir, true) with _ -> ())
+    match startFailure.Value with
+    | None -> results
+    | Some why ->
+        printfn "  WARNING: %s" why
+        results |> Array.map (function
+            | Error e when e = noAnswer -> Error why
+            | r -> r)
+
 /// `Ref` names the reference side: "OFF" (every gate off) or a KNOB-OFF
 /// MIRROR (`Optimize.optimizerGateMirrors`: the defaults with one gate at
 /// the value that keeps its pass's previous version, e.g.
@@ -135,7 +390,7 @@ type private Pending = { Name: string; Stem: string; Program: Program; On: strin
 /// spelling and signed zero exact). The exit code must still match exactly. A
 /// disagreement is a FINDING of the arm (a licensed association change whose
 /// value moves past the rule, or a bug), not a tolerance to widen.
-let runOptDiffTestsWith (licensed: bool) (categories: string list) (includeMultiFile: bool) : BlockResult =
+let runOptDiffTestsOver (slice: Slice) (licensed: bool) (categories: string list) (includeMultiFile: bool) : BlockResult =
     printHeader (if licensed then "Optimizer Differential, licensed FP (all gates OFF vs ON, 1e-9 token rule)" else "Optimizer Differential (all gates OFF vs ON)")
     let blockName = if licensed then "Opt Diff Licensed" else "Opt Diff"
     let outDir = Path.Combine("generated_cpp_tests", (if licensed then "opt_diff_licensed" else "opt_diff"))
@@ -155,56 +410,58 @@ let runOptDiffTestsWith (licensed: bool) (categories: string list) (includeMulti
     // The whole block runs with contraction off (see the header) and with
     // the gates at their defaults on the ON side, whatever the shell carries.
     // The licensed arm runs the DEFAULT policy instead: both FP knobs unset.
-    let fpPins =
-        if licensed then [ ("BLADE_FP_CONTRACT", None); ("BLADE_FP_REPRO", None) ]
-        else [ ("BLADE_FP_CONTRACT", Some "off"); ("BLADE_FP_REPRO", Some "1") ]
-    withEnv fpPins (fun () ->
-        let programs =
-            [ for cat in categories do
-                for (name, src) in category cat do
-                    yield (cat, name, Single src)
-              if includeMultiFile then
-                for (name, files) in multiFileCategory "multifile" do
-                    yield ("multifile", name, Multi files) ]
-        // PHASE 1, sequential (the gates are process environment): emit
-        // every program both ways; keep only the pairs whose C++ differs.
+    withEnv (fpPinsOf licensed) (fun () ->
+        let programs = programsOf slice categories includeMultiFile
+        // PHASE 1: emit every program every way (in this process, or in worker
+        // processes: the gates are process environment), then judge the
+        // emissions here in corpus order, keeping only the pairs whose C++
+        // differs.
+        let jobs = emissionJobs programs.Length
+        let emitted =
+            if jobs <= 1 then None
+            else
+                printfn "emitting in %d worker processes (BLADE_OPT_DIFF_JOBS)" jobs
+                Some (emitInWorkers licensed slice categories includeMultiFile programs jobs outDir)
         let pending = ResizeArray<Pending>()
         let mutable lastCat = ""
         let mutable ordinal = 0
         for (cat, name, program) in programs do
-            if cat <> lastCat then
+            if emitted.IsNone && cat <> lastCat then
                 if lastCat <> "" then printfn "  (%s emitted)" lastCat
                 lastCat <- cat
             ordinal <- ordinal + 1
-            let on = withEnv gatesDefault (fun () -> emit name program)
-            let off = withEnv (gatesOff Optimize.optimizerGates) (fun () -> emit name program)
-            match on, off with
-            | Refused _, Refused _ ->
-                // a reject probe (or a program both lanes refuse alike):
-                // nothing to compare, and the main suite owns the verdict
-                skipped.Value <- skipped.Value + 1
-            | Emitted a, Emitted b when a = b ->
-                inert.Value <- inert.Value + 1
-                passed.Value <- passed.Value + 1
-            | Emitted a, Emitted b ->
-                pending.Add { Name = name; Stem = $"{ordinal:D4}_{sanitizeFileName name}"; Program = program; On = a; Off = b; Ref = "OFF"; Culprits = None }
-            | Refused e, Emitted _ ->
-                fail name $"refused with the optimizer ON only: {firstLine e}"
-            | Emitted _, Refused e ->
-                fail name $"refused with the optimizer OFF only: {firstLine e}"
-            // The knob-off MIRRORS: each against the default emission. A
-            // mirror that leaves the C++ unchanged adds nothing to run.
-            match on with
-            | Emitted a ->
-                for (gate, value) in Optimize.optimizerGateMirrors do
-                    let label = $"{gate}={value}"
-                    match withEnv (gatesDefault @ [ (gate, Some value) ]) (fun () -> emit name program) with
-                    | Emitted m when m = a -> ()
-                    | Emitted m ->
-                        let stem = $"{ordinal:D4}_{sanitizeFileName name}_" + sanitizeFileName value
-                        pending.Add { Name = name; Stem = stem; Program = program; On = a; Off = m; Ref = label; Culprits = Some [ label ] }
-                    | Refused e -> fail name $"refused under the mirror {label} only: {firstLine e}"
-            | Refused _ -> ()
+            let variants =
+                match emitted with
+                | None -> Ok (emitVariants name program)
+                | Some results -> results[ordinal - 1]
+            match variants with
+            | Error why -> fail name why
+            | Ok { On = on; Off = off; Mirrors = mirrors } ->
+                match on, off with
+                | Refused _, Refused _ ->
+                    // a reject probe (or a program both lanes refuse alike):
+                    // nothing to compare, and the main suite owns the verdict
+                    skipped.Value <- skipped.Value + 1
+                | Emitted a, Emitted b when a = b ->
+                    inert.Value <- inert.Value + 1
+                    passed.Value <- passed.Value + 1
+                | Emitted a, Emitted b ->
+                    pending.Add { Name = name; Stem = $"{ordinal:D4}_{sanitizeFileName name}"; Program = program; On = a; Off = b; Ref = "OFF"; Culprits = None }
+                | Refused e, Emitted _ ->
+                    fail name $"refused with the optimizer ON only: {firstLine e}"
+                | Emitted _, Refused e ->
+                    fail name $"refused with the optimizer OFF only: {firstLine e}"
+                // The knob-off MIRRORS: each against the default emission.
+                match on with
+                | Emitted a ->
+                    for (gate, value, outcome) in mirrors do
+                        let label = $"{gate}={value}"
+                        match outcome with
+                        | Emitted m ->
+                            let stem = $"{ordinal:D4}_{sanitizeFileName name}_" + sanitizeFileName value
+                            pending.Add { Name = name; Stem = stem; Program = program; On = a; Off = m; Ref = label; Culprits = Some [ label ] }
+                        | Refused e -> fail name $"refused under the mirror {label} only: {firstLine e}"
+                | Refused _ -> ()
         if lastCat <> "" then printfn "  (%s emitted)" lastCat
         printfn "emitted %d programs in %.1fs: %d with identical C++ (optimizer inert), %d to compile and run both ways"
             programs.Length sw.Elapsed.TotalSeconds inert.Value pending.Count
@@ -313,6 +570,14 @@ let runOptDiffTestsWith (licensed: bool) (categories: string list) (includeMulti
         [ $"{passed.Value} passed ({inert.Value} optimizer-inert)"; $"{failed.Value} failed"; $"{skipped.Value} skipped"
           $"{sw.Elapsed.TotalSeconds:F0}s" ]
     { Block = blockName; Passed = passed.Value; Failed = failed.Value; Skipped = skipped.Value; FailedNames = failedNames.Value }
+
+/// Either arm over whole directories.
+let runOptDiffTestsWith (licensed: bool) (categories: string list) (includeMultiFile: bool) : BlockResult =
+    runOptDiffTestsOver EveryFile licensed categories includeMultiFile
+
+/// The reproducible-build arm over the smoke sample (`blade test integration`).
+let runOptDiffSample () : BlockResult =
+    runOptDiffTestsOver SmokeFiles false (singleFileCategories ()) false
 
 /// The reproducible-build arm (`blade test opt-diff`): byte identity.
 let runOptDiffTests (categories: string list) (includeMultiFile: bool) : BlockResult =

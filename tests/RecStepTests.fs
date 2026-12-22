@@ -214,7 +214,6 @@ let runRecStepTests () : BlockResult =
     let pass (n: string) (detail: string) =
         passed <- passed + 1
         resultLine Pass n detail
-    use _exeCache = pinEnv "BLADE_EXE_CACHE" "0"
     use _blas = pinEnv "BLADE_BLAS" "0"
     use _lanes = pinEnv "BLADE_FOLD_LANES" null
     use _tune = pinEnv "BLADE_TILE_TUNE" null
