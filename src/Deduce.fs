@@ -4259,8 +4259,8 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
     // The key is the read's semantic operand key (`arrayKey`, the checker's
     // TypeCheckSupport.witnessArrayKey; plan-identity-transpose-compute 2.5):
     // the binder itself, except that the identity-transparent aliases of one
-    // array -- a top-level deferred alias class, a never-written stored alias
-    // -- share their root's key and so its samples. A written alias is no
+    // array, including copies of one certified view, share samples at
+    // the same orientation. A written alias is no
     // such alias (it keeps its own binder, sampled independently).
     let cellPoolInt = [ 23L; -9L; 31L; 4L; -15L; 27L; 6L; -21L ]
     let cellPoolFloat = [ 0.3125; -1.875; 2.6875; 4.0625; -0.5625; 1.4375; 3.8125; -2.9375 ]

@@ -6008,7 +6008,8 @@ and private structuralViewOf (env: TypeEnv) (allowBare: bool) (te: TypedExpr) : 
                  | true, (rootName, rootVid, qual, viewOps)
                      when not env.InCallableBody && qual = env.ModuleQualifier
                           && not (name.Contains ".") && resolves name vid && resolves rootName rootVid ->
-                     (rootName, rootVid, viewOps @ ops, Some $"`{name}` = {structuralChainText rootName viewOps}")
+                     let combined = if ops.IsEmpty then viewOps else viewOps @ ops
+                     (rootName, rootVid, combined, Some $"`{name}` = {structuralChainText rootName viewOps}")
                  | _ -> (name, vid, ops, None)
              let ops = if realElem then ops |> List.filter (fun o -> o <> Blade.StructuralTransform.TnfConj) else ops
              let inRange = ops |> List.forall (function
@@ -6182,13 +6183,23 @@ let internal structuralChainIdentity (env: TypeEnv) (te: TypedExpr) : ArrayIdent
 /// proof holds over the new name itself -- the binding is a stored copy of
 /// the view, equal to it for as long as neither is written. The first view
 /// with a given summary over a root names that view (StructuralViewNames); a
-/// later binding of the same view keeps its own identity. A NEUTRAL chain
+/// later binding joins that first name, including a plain alias of the view.
+/// A plain alias adds no operations (BladeViewAlias.resolve_key). A NEUTRAL chain
 /// names nothing (its summary is the root's own). Records the verdict as
 /// `[structural-identity v1]`.
 let recordStructuralViewMember (env: TypeEnv) (mutability: BindingMut) (hasAscription: bool)
-                               (nameSpan: Blade.Ast.Span) (varId: IRId) (name: string) (tValue: TypedExpr) : unit =
+                               (surfaceVar: string option) (nameSpan: Blade.Ast.Span) (varId: IRId)
+                               (name: string) (tValue: TypedExpr) : unit =
     if not env.InCallableBody && not env.DenseAscription then
-        match structuralChainOf env tValue with
+        // An empty word is meaningful here only over an already certified
+        // view. Ordinary aliases and expressions simplified to variables
+        // must still go through their original admission rules.
+        let candidate =
+            match tValue.Kind, surfaceVar with
+            | TExprVar (src, vid, _), Some surf when src = surf && env.Shared.StructuralViewBinders.ContainsKey vid ->
+                structuralOperandOf env tValue |> Option.filter (fun c -> c.Through.IsSome)
+            | _ -> structuralChainOf env tValue
+        match candidate with
         | None -> ()
         | Some chain ->
             let record (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
@@ -11236,7 +11247,7 @@ let recordDeferredAliasMember (env: TypeEnv) (isPlainLet: bool) (hasAscription: 
 ///     because identity is decided here and the write may come later in the
 ///     source) holds for the root, the alias's source and the alias.
 /// Every candidate alias (a plain top-level `let B = A` of an array binding of
-/// this module that is not a deferred class member) records its verdict in
+/// this module outside the deferred and structural classes) records its verdict in
 /// Types.StoredAliasIdentity, which Lowering reports as `[alias-identity v1]`.
 let recordStoredAliasMember (env: TypeEnv) (mutability: BindingMut) (hasAscription: bool)
                             (surfaceVar: string option) (varId: IRId) (name: string)
@@ -11285,6 +11296,9 @@ let recordStoredAliasMember (env: TypeEnv) (mutability: BindingMut) (hasAscripti
              | Error _ -> ())
             record rootName rootVid verdict
         | true, _ -> ()
+        // The structural rule already recorded this copy. A non-neutral
+        // view has its own cells, so never put its base in StoredAliasRoots.
+        | _ when env.Shared.StructuralViewBinders.ContainsKey varId -> ()
         | _ ->
             // An array binding of this module that is no stored root (a
             // deferred-form-free view, a provider value, a tuple element, a
@@ -11305,15 +11319,27 @@ let recordStoredAliasMember (env: TypeEnv) (mutability: BindingMut) (hasAscripti
 /// THE comm/anticomm witness's key for a CAPTURED ARRAY read (formalism 4,
 /// the sampler; plan-identity-transpose-compute 2.5): reads are sampled by
 /// semantic operand key, so the identity-transparent aliases of one array
-/// (aliasRootOf) share samples -- a law true only because two names hold the
+/// (ordinary aliases and equal named views) share samples. A law true only because two names hold the
 /// same cells is a law about one array. Every other binder keys by itself
 /// (sampled independently, as before), and captured SCALARS are not routed
 /// through here at all.
 let witnessArrayKey (env: TypeEnv) : string -> IRId -> IRId =
     fun name vid ->
-        match aliasRootOf env name vid with
-        | Some (_, rootVid) -> rootVid
-        | None -> vid
+        // Use the first binder of this orientation, not the underlying
+        // storage root. A negative or transposed view is a different sample.
+        if env.Shared.StructuralViewBinders.ContainsKey vid && not env.InCallableBody then
+            let rec representative = function
+                | AIDAlias (parent, _) -> representative parent
+                | AIDVariable n when n <> name ->
+                    Map.tryFind n env.Variables |> Option.map _.VarId |> Option.defaultValue vid
+                | _ -> vid
+            // Dense ascription separates the loop operands for layout only.
+            // It must not invalidate a law about captured values.
+            representative (loopOperandIdentity { env with DenseAscription = false } name vid)
+        else
+            match aliasRootOf env name vid with
+            | Some (_, rootVid) -> rootVid
+            | None -> vid
 
 /// Rejection message shared by the two orientations of the same unimplemented
 /// shape: a `zip(...)` sitting beside other arrays in ONE operand pack

@@ -2339,7 +2339,8 @@ coordinates from one cell, an `AntisymIdx` group negates by the permutation's
 sign and reads 0 on a repeated coordinate), so a claim the TYPE guarantees
 is never refuted. Cells are keyed by the read's SEMANTIC OPERAND KEY and
 canonical coordinate: the identity-transparent aliases of one array (§8.3 -- a
-top-level pure deferred alias class, a never-written stored alias `let v = w`)
+top-level pure deferred alias class, a never-written stored alias `let v = w`,
+or names for the same certified structural view)
 are ONE key and share samples, so a claim true because the two names hold the
 same cells is a law about one array and is accepted (`v(i) * w(j)` under
 `comm(i, j)`, `symmetry/157`). Distinct or unproved keys are sampled
@@ -3206,6 +3207,16 @@ negated, and conjugated, an odd number of times -- never its spelling:
   `let E = -v`: `E` is `D`, and `method_for(E, -(-E))`, `method_for(E, E)` and
   `method_for(D, E)` are one pair space), and a name bound to a neutral chain
   is its root (`let C = -(-v)`: `C` is `v`).
+- A plain module-level `let B = C` naming a certified structural view adds
+  no operation. It inherits the root, permutation and payload action of
+  `C` after its own write check. This composes through any number of
+  qualifying aliases. For example, after `let C = transpose(Q, [0, 1])`
+  and `let B = C`, the call `f(B, C)` shares, `f(Q, B)` keeps two classes
+  for a general matrix, and `f(Q, transpose(B, [0, 1]))` shares again.
+  A mutable declaration, explicit type on the copy, or possible write
+  prevents this inference. The same orientation determines the samples
+  for captured cells in a kernel law (§4), even under a dense result
+  ascription. The ascription controls the output layout.
 
 The summary uses what the index type certifies: an antisymmetric group's
 transpose is its negation and a Hermitian group's its conjugation, so two of
@@ -3224,7 +3235,7 @@ copies of a double transpose are still made and the packed result reads two
 equal operands by position. `blade plan` records each judged chain,
 `[structural-identity v1] <chain>: applied [...]` or `declined -- <first failed
 condition>`, and each module-level binding of a chain under its own name.
-Corpus `structural-identity/001`-`021`, `052`.
+Corpus `structural-identity/001`-`021`, `052`, `055`-`060`.
 
 ```blade
 type I = Idx<2>

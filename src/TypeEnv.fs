@@ -1004,7 +1004,8 @@ and SharedTables() =
     /// binder id of a module-level plain `let C = <chain over a stable root>`
     /// that nothing in the program writes -> (root name, root binder id,
     /// module qualifier, the chain's operations over the ROOT, innermost
-    /// first). A chain written over `C` is a chain over the root. Populated by
+    /// first). A plain alias of a certified view inherits the same entry
+    /// after its own write check. Chains compose over the root. Populated by
     /// checkDecl only. Shared by reference.
     member val StructuralViewBinders : System.Collections.Generic.Dictionary<IRId, string * IRId * string option * Blade.StructuralTransform.TnfOp list> = System.Collections.Generic.Dictionary<IRId, string * IRId * string option * Blade.StructuralTransform.TnfOp list>() with get
     /// THE NAME OF A VIEW: (root binder id, summary) -> the FIRST named view

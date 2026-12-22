@@ -100,7 +100,9 @@ let floats () =
     // These additionally pass through the real layout decision with comm
     // and a stable stored root, including both accepted and refused trees.
     let layouts = ["a+b"; "(a+b)*h"; "(a+b)*abs(a*b)"; "(a+b)/2.0"; "a*a+b*b"
-                   "a*a*a+b*b*b"; "(a+b)+(b+a)"; "a*b"; "a+b+h"]
+                   "a*a*a+b*b*b"; "(a+b)+(b+a)"; "a*b"; "a+b+h"
+                   "((a+1.0)+b)-1.0"; "(a+b)/h"; "-(-(a*h)) + -(-(b*h))"
+                   "(a*h)*1.0 + (b*h)*1.0"; "(a-(-(a*h))) + (b-(-(b*h)))"]
     for width in [32;64] do
         let prefix = sprintf "type I = Idx<3>\nlet x: Array<Float%d like I> = [1.0, 2.0, 4.0]\nlet h: Float%d = 0.5\n" width width
         let typedKernels = kernels |> List.filter (fun k -> width = 64 || not (k.Contains "1.0e-50"))
@@ -158,6 +160,21 @@ function f(x: T^2, y: T^2) where comm(x,y) =
             for i,(l,r,suffix) in List.indexed tests do
                 let term = sprintf "shares %s [%s] %s" word links suffix
                 check "aliasCall" (sprintf "%s depth %d f(%s,%s)" view depth l r) term (bit (shape bs["p"+string i] = "upper"))
+    // Alternate copies with actual swaps and a negation, then compare with
+    // another spelling of the same view and with the untransformed root.
+    let mixedSource = """let v0 = transpose(Q,[0,1])
+let v1 = v0
+let v2 = -v1
+let v3 = v2
+let v4 = transpose(v3,[0,1])
+let v5 = v4
+let p = f(-Q,v5)
+let q = f(Q,v5)
+"""
+    let mixed = bindings (header + mixedSource)
+    let mixedLinks = "[V.Link 1 true [Swap 0 1];V.Link 2 true [];V.Link 3 true [Neg];V.Link 4 true [];V.Link 5 true [Swap 0 1];V.Link 6 true []]"
+    for name,word in ["p","[Neg]";"q","[]"] do
+        check "aliasMixed" name (sprintf "compareViews %s [] %s []" word mixedLinks) (bit (shape mixed[name] = "upper"))
     for decl,tail in ["let mut B = C",""; "let B: Array<Float64 like I,I> = C",""; "let B = C","B(0,0) = 7.0\n"] do
         let bs = bindings (header + "let C = -(-Q)\n" + decl + "\nlet p = f(Q,B)\n" + tail)
         check "aliasGuard" decl "shares [Neg;Neg] [V.Link 1 false []] []" (bit (shape bs["p"] = "upper"))
@@ -175,12 +192,13 @@ Import ListNotations.
 Module D := BladeFloatDecision.
 Module V := BladeViewAlias.
 Module S := BladeStructuralAB.
-Definition shares word links suffix :=
-  let x := S.Input (Base (VariableRoot 0)) 0 word in
-  match V.resolve x links with
-  | Some y => S.same 2 x (V.extend y suffix)
+Definition compareViews expected word links suffix :=
+  let base := S.Input (Base (VariableRoot 0)) 0 in
+  match V.resolve (base word) links with
+  | Some y => S.same 2 (base expected) (V.extend y suffix)
   | None => false
-  end."""
+  end.
+Definition shares word := compareViews word word."""
         for i,(group,source,term,result) in Seq.indexed rows do
             proof.Add(sprintf "Example %s%d : %s = %s. Proof. vm_compute. reflexivity. Qed." group i term result)
         let file = Path.Combine(tmp.FullName,"ObservedViews.v")

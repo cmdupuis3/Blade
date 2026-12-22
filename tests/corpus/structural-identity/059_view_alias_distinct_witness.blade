@@ -1,0 +1,8 @@
+// TEST: View Alias Comm Witness Keeps Its Root Distinct (rejects)
+// b aliases -v. Sampling b as v would make the false sum appear symmetric.
+let v = Float64([1.0, 5.0, 2.0])
+let n = -v
+let b = n
+let idx = Int64([0, 1, 2])
+let r = method_for(idx, idx) <@> lambda(i, j) where comm(i, j) -> v(i) + b(j) |> compute
+// ERROR: BL4013 @ 6:25
