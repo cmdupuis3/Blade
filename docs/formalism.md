@@ -1556,7 +1556,22 @@ arithmetic section and `prodsum` over an array of R values
 names a written value, as a literal of type `R` does); a lambda value or a
 named function used as the kernel of a map over R values (it meets written
 values); a numeric parameter slot, at the top of an argument or as a component
-of a tuple argument. The written value of a String label is TEXT, so a use
+of a tuple argument. A parameter annotated as an integer that names no index
+type (`n: Int64`, `n: Nat<_>`) is such a slot in a kernel too, whatever hands
+it the value -- a range, an array of R values, a `zip`, a `>>@` stage, a mask
+predicate, a sort key: `method_for(range<R>) <@> lambda(n: Int64) -> n * 2`
+doubles the written values. A parameter declared an ARRAY of such integers
+(`Array<Int64 like ..>`, `Array<Nat<_> like ..>`) is handed the array's written
+values, `Int64(xs)`; the call is refused, BL4003, for a `mut` parameter, a
+callee with a `comm` / `anticomm` clause, or an array that is not dense. A
+`Nat<_>` value is therefore a plain integer: where it subscripts an axis over R
+or is named R it is a written value, looked up (BL8006 if it is none of R's).
+Beside a value of R in one place (two branches of an `if`, two cells of a
+literal, a variable and what is assigned to it) it is refused, BL4003, and so
+are the two pairings that have no single value to observe: a fold kernel whose
+elements are declared such integers, over values of R, and a function that
+takes or answers such an integer where one over R is expected, or the reverse.
+The written value of a String label is TEXT, so a use
 that wants a number refuses the label, as it refuses any String: a numeric
 cast (`Int64(p)`, `Float64(range<P>)`) is BL3019; an integer parameter or
 annotation, a comparison with a number, a negation and `prodsum` are BL3001;

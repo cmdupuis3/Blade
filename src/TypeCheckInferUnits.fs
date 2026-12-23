@@ -44,6 +44,22 @@ let rec intEnumValueType (env: TypeEnv) (t: IRType) : bool =
     | IntTaggedIndex tag -> (intEnumKeysOfTag env tag).IsSome
     | _ -> false
 
+/// Is `t` a value of an integer EnumIdx whose keys are not its positions (one
+/// where the value held and the value meant differ), with the type's keys?
+and keyedEnumType (env: TypeEnv) (t: IRType) : (string * int64 list) option =
+    match IR.stripUnits (env.Shared.Subst.Resolve t) with
+    | IntTaggedIndex tag ->
+        intEnumKeysOfTag env tag |> Option.filter (keysArePositions >> not) |> Option.map (fun ks -> (tag, ks))
+    | _ -> None
+
+/// Does an operand hand its kernel such values: its element, or a coordinate
+/// of the range it is?
+and feedsEnumKeys (env: TypeEnv) (at: IRArrayType) : bool =
+    let cells =
+        if at.IsVirtual then at.IndexTypes |> List.collect (iterationComponentTypes env)
+        else [ at.ElemType ]
+    cells |> List.exists (fun t -> (keyedEnumType env t).IsSome)
+
 /// A typed value of an integer EnumIdx, OBSERVED: `Int64(t)`, the key (zonk
 /// reads it off the position). Anything else -- and a literal, whose R type
 /// comes from its context -- is returned as it is.

@@ -286,6 +286,19 @@ let private userIndexValue (t: IRType) =
 let subscriptGuardCtx =
     new System.Threading.ThreadLocal<SubscriptGuardCtx option>(fun () -> None)
 
+/// The integer an UNTAGGED integer slot or value holds: `Int64`, `Int32`, or
+/// `Nat<_>`, which carries no more of a promise than they do (formalism 3.10).
+let untaggedInt (t: IRType) : ElemType option =
+    match IR.stripUnits t with
+    | IRTScalar ((ETInt64 | ETInt32) as et)
+    | IRTIdxTagged (IRTScalar ((ETInt64 | ETInt32) as et), IRefAny) -> Some et
+    | _ -> None
+
+/// Is every key its own position (`EnumIdx<[0, 1, 2]>`)? Then a value of the
+/// type and the integer it stands for are one number.
+let keysArePositions (keys: int64 list) : bool =
+    keys |> List.indexed |> List.forall (fun (i, k) -> int64 i = k)
+
 // ---------------------------------------------------------------------------
 // LABEL ORDINALS (formalism 3.10: an EnumIdx value is a WRITTEN VALUE).
 //
@@ -744,10 +757,8 @@ let private enumKeyOrdinal (ix: IRIndexType) (a: TypedExpr) : TypedExpr option =
     // A value OF the integer EnumIdx type is a key whose representation is
     // already its POSITION (intEnumEdges: literals, data cells and casts
     // convert on the way in), so only a PLAIN integer is a key to look up.
-    let isIntValue =
-        match IR.stripUnits a.Type with
-        | IRTScalar (ETInt64 | ETInt32) -> true
-        | _ -> false
+    // (`Nat<_>` declines to name the type, so its value is a plain integer too.)
+    let isIntValue = (untaggedInt a.Type).IsSome
     let keyLabels (ctx: SubscriptGuardCtx) (tag: string) : (TypedExpr -> TypedExpr) list option =
         if isStringKey then
             ctx.EnumLabels tag
@@ -925,6 +936,232 @@ let private posToKey (keys: int64 list) (p: TypedExpr) : TypedExpr =
           Identity = None }
     let table = mk (TExprArrayLit (keys |> List.map (fun k -> mk (TExprLit (Blade.Ast.LitInt k)) intTy), tableTy)) (mkArrayLike tableTy)
     mk (TExprIndex (table, [ p ], None)) intTy
+
+/// WHERE A VALUE OF R MEETS AN UNTAGGED INTEGER SLOT (formalism 3.10: every
+/// observation of a value of an integer EnumIdx yields its written value). The
+/// value is represented as its position, the slot promises an integer, and the
+/// type rules let the pair through at a call and at a kernel (the tag is
+/// dropped), so the representation has to change there: `n: Int64`, `n: Nat<_>`,
+/// an array or a tuple of either, a function taking or answering one.
+///
+/// The EnumIdx of such a value. None when its keys are its positions: the two
+/// readings are then one, and nothing has to change.
+let private keyedType (t: IRType) : string option =
+    match intEnumKeysOfType t with
+    | Some (tag, keys) when not (keysArePositions keys) -> Some tag
+    | _ -> None
+
+let private isWildcardInt (t: IRType) =
+    match IR.stripUnits t with
+    | IRTIdxTagged (_, IRefAny) -> (untaggedInt t).IsSome
+    | _ -> false
+
+/// The EnumIdx whose values an untagged integer of slot type `p` would read
+/// out of a value of type `a` as positions, at any depth.
+let rec private keysHiddenBy (p: IRType) (a: IRType) : string option =
+    match IR.stripUnits p, IR.stripUnits a with
+    | ArrayElem pa, ArrayElem aa -> keysHiddenBy pa.ElemType aa.ElemType
+    | IRTTuple ps, IRTTuple ts when ps.Length = ts.Length ->
+        List.zip ps ts |> List.tryPick (fun (p, t) -> keysHiddenBy p t)
+    // A function slot: the caller of the slot and the function handed to it
+    // must agree on what the integer is, whichever of them names R.
+    | FuncElem (ps, pr), FuncElem (ts, tr) when ps.Length = ts.Length ->
+        List.zip (pr :: ps) (tr :: ts)
+        |> List.tryPick (fun (p, t) -> keysHiddenBy p t |> Option.orElseWith (fun () -> keysHiddenBy t p))
+    | _ when (untaggedInt p).IsSome -> keyedType a
+    | _ -> None
+
+let private refuseKeys (span: Blade.Ast.Span) (msg: string) : unit =
+    match subscriptGuardCtx.Value with
+    | Some ctx -> ctx.EnumKeyErrors.Add((span, msg))
+    | None -> ()
+
+/// `Nat<_>` values and values of R in ONE place (two branches, two cells, a
+/// variable and what is assigned to it): the wildcard lets the types through,
+/// but one is a written value and the other a position.
+let private refuseMixedKeys (span: Blade.Ast.Span) (parts: IRType list) : unit =
+    if parts |> List.exists isWildcardInt then
+        parts |> List.tryPick keyedType |> Option.iter (fun tag ->
+            refuseKeys span $"a value of the EnumIdx type '{tag}' and a `Nat<_>` value meet here: the first is a KEY, represented as its position, the second a plain integer. Write both as integers, `Int64(c)`, or both as '{tag}'")
+
+/// The cells an operand hands a kernel, one type per parameter it fills: the
+/// coordinates of a range, else the element (a row's own element, for a kernel
+/// that takes rows).
+let private coordinateTypes (ixs: IRIndexType list) : IRType list =
+    rangeComponentTags ixs |> List.map (function Some tag -> ordinalType tag | None -> IRTScalar ETInt64)
+let rec private operandCells (t: IRType) : IRType list =
+    match IR.stripUnits t with
+    | IRTComputation inner -> operandCells inner
+    | ArrayElem at when at.IsVirtual -> coordinateTypes at.IndexTypes
+    | ArrayElem at -> [ at.ElemType ]
+    | _ -> [ t ]
+
+/// A KERNEL (or a mask predicate, a sort key, a stage) fed the cells `fed`, one
+/// per parameter. A parameter that is an untagged integer and is fed values of
+/// R takes the value as R and binds the parameter to what it stands for:
+///     lambda(n: Int64) -> body   ==>   lambda(__ek: Nat<R>) -> { let n = Int64(__ek); body }
+/// so the body, typed over an integer, computes on written values in every lane
+/// (the read is posToKey's, by the cast's own edge). Any other pairing the
+/// type rules let through -- a row or a tuple of untagged integers, a callable
+/// that is no lambda here, a kernel that calls itself -- is refused.
+let rec private observeKernel (subst: Subst) (fed: IRType list) (permuted: bool) (k: TypedExpr) : TypedExpr =
+    match subscriptGuardCtx.Value with
+    | None -> k
+    | Some ctx ->
+    let cell (t: IRType) =
+        match IR.stripUnits (subst.Resolve t) with
+        | ArrayElem at -> at.ElemType
+        | r -> r
+    let cells = fed |> List.map cell
+    let clash (p: IRType) (t: IRType) =
+        keysHiddenBy (cell p) t
+        |> Option.orElseWith (fun () -> if isWildcardInt t then keyedType (cell p) else None)
+    // Under `reynolds` a parameter meets every operand.
+    let pairs (ps: IRType list) = if permuted then List.allPairs ps cells else List.zip ps cells
+    let refuse (tag: string) =
+        refuseKeys k.Span $"this kernel takes an integer that names no index type, and it is handed values of the EnumIdx type '{tag}': each is a KEY, represented as its position. Take the value as it is and spell the key where it is used, `lambda(c) -> f(Int64(c))`, or hand over the keys, `Int64(xs)`"
+    match k.Kind with
+    | TExprReynolds (inner, anti) ->
+        let inner' = observeKernel subst fed true inner
+        if obj.ReferenceEquals (inner', inner) then k else { k with Kind = TExprReynolds (inner', anti) }
+    | TExprLambda li when li.Params.Length = cells.Length ->
+        let ptys = li.Params |> List.map (fun p -> subst.Resolve p.Type)
+        (match pairs ptys |> List.tryPick (fun (p, t) -> clash p t) with
+         | None -> k
+         | Some tag ->
+             // The parameters read as keys, each with its integer width; an
+             // Int32 one only when every key fits it (nothing converts a value
+             // to another number).
+             let reads =
+                 List.map2 (fun p t ->
+                     match untaggedInt p, intEnumKeysOfType t with
+                     | Some ETInt32, Some (_, keys)
+                         when keys |> List.exists (fun v -> v < int64 System.Int32.MinValue || v > int64 System.Int32.MaxValue) -> None
+                     | Some et, Some (tag, _) when (keyedType t).IsSome -> Some (et, tag)
+                     | _ -> None) ptys cells
+             let oneType = not permuted || (cells |> List.map keyedType |> List.distinct).Length = 1
+             let allRead =
+                 List.zip3 ptys cells reads |> List.forall (fun (p, t, r) -> r.IsSome || (clash p t).IsNone)
+             if li.SelfBinding.IsSome || not oneType || not allRead then
+                 refuse tag
+                 k
+             else
+             let parts =
+                 List.zip li.Params reads |> List.map (fun (p, read) ->
+                     match read with
+                     | None -> (p, None)
+                     | Some (et, tag) ->
+                         let vid = ctx.FreshId ()
+                         let held = { p with Name = $"__ek{vid}_{p.Name}"; VarId = vid; Type = ordinalType tag; Default = None }
+                         let v = mkTypedSpan (TExprVar (held.Name, vid, None)) held.Type li.Body.Span
+                         let width = if et = ETInt32 then "Int32" else "Int64"
+                         let key = mkTypedSpan (TExprUnaryOp (Blade.Ast.OpCast width, v)) (IRTScalar et) li.Body.Span
+                         // The proof a range gives is the position's: the
+                         // parameter now holds a key.
+                         if ctx.RangeFedParams.Remove p.VarId then ctx.RangeFedParams.Add vid |> ignore
+                         ctx.RangeFedBounds.Remove p.VarId |> ignore
+                         (held, Some (p, key)))
+             let body =
+                 List.foldBack (fun (_, bound) (body: TypedExpr) ->
+                     match bound with
+                     | Some ((p: TypedParam), key) -> mkTypedSpan (TExprLet (p.Name, p.VarId, key, body)) body.Type body.Span
+                     | None -> body) parts li.Body
+             // `omp(n: 1)` names its parameter, and Lowering finds it by name.
+             let renamed (n: string) =
+                 parts
+                 |> List.tryPick (fun (held, bound) ->
+                     match bound with
+                     | Some (p, _) when p.Name = n -> Some held.Name
+                     | _ -> None)
+                 |> Option.defaultValue n
+             let parallel =
+                 li.Parallel |> List.map (function
+                     | Blade.Ast.Omp o -> Blade.Ast.Omp { o with Vars = o.Vars |> List.map (fun (n, dims) -> (renamed n, dims)) }
+                     | s -> s)
+             let ty =
+                 match k.Type with
+                 | FuncElem (ps, ret) when ps.Length = parts.Length ->
+                     mkFuncArrow (List.map2 (fun t (held: TypedParam, bound) -> if Option.isSome bound then held.Type else t) ps parts) ret
+                 | t -> t
+             { k with Kind = TExprLambda { li with Params = parts |> List.map fst; Body = body; Parallel = parallel }; Type = ty })
+    | TExprLambda _ -> k
+    | _ ->
+        match IR.stripUnits (subst.Resolve k.Type) with
+        | FuncElem (ps, _) when ps.Length = cells.Length ->
+            pairs ps |> List.tryPick (fun (p, t) -> clash p t) |> Option.iter refuse
+            k
+        | _ -> k
+
+/// observeKernel through a composition's stages, each fed what the one before
+/// it answers. Answers the cells the last stage makes.
+let rec private observeStages (subst: Subst) (fed: IRType list) (e: TypedExpr) : TypedExpr * IRType list =
+    match e.Kind with
+    | TExprCompose (op, l, r) ->
+        let l', mid = observeStages subst fed l
+        let r', out = observeStages subst mid r
+        let same = obj.ReferenceEquals (l', l) && obj.ReferenceEquals (r', r)
+        (if same then e else { e with Kind = TExprCompose (op, l', r') }), out
+    | TExprObjectFor o ->
+        let k = observeKernel subst fed false o.Kernel
+        let out =
+            match IR.stripUnits (subst.Resolve k.Type) with
+            | FuncElem (_, ret) -> [ ret ]
+            | _ -> []
+        (if obj.ReferenceEquals (k, o.Kernel) then e else { e with Kind = TExprObjectFor { o with Kernel = k } }), out
+    | _ -> e, []
+
+/// observeKernel at an apply: every kernel its operands reach.
+let private observeApply (subst: Subst) (info: TypedApplyInfo) : TypedApplyInfo =
+    let fed =
+        info.ArrayTypes |> List.collect (fun at ->
+            if at.IsVirtual then coordinateTypes at.IndexTypes else [ at.ElemType ])
+    if info.IsComposeApply then
+        let loop, _ = observeStages subst fed info.Loop
+        if obj.ReferenceEquals (loop, info.Loop) then info else { info with Loop = loop }
+    else
+        let kernel = observeKernel subst fed false info.Kernel
+        // THE RESULT'S SIDE. The output's element type is chosen while the
+        // kernel's own may still be open (buildApplyBodyUnits falls back to the
+        // operand's): cells that hold integers typed R, or the reverse, would be
+        // read as the other.
+        (match kernel.Kind, IR.stripUnits (subst.Resolve info.OutputType) with
+         | TExprLambda li, ArrayElem out ->
+             let ret =
+                 match IR.stripUnits (subst.Resolve li.ReturnType) with
+                 | ArrayElem at -> at.ElemType
+                 | r -> r
+             let haloOrInteger (t: IRType) =
+                 match IR.stripUnits t with
+                 | IntTaggedIndex tag -> tag.StartsWith haloWinTagPrefix
+                 | _ -> (untaggedInt t).IsSome
+             let tag =
+                 if (untaggedInt ret).IsSome then keyedType out.ElemType
+                 elif haloOrInteger out.ElemType then keyedType ret
+                 else None
+             tag |> Option.iter (fun tag ->
+                 refuseKeys kernel.Span $"this kernel's value and the element type its map was given disagree on whether it is a key of the EnumIdx type '{tag}' or a plain integer: spell the result as an integer, `Int64(..)`")
+         | _ -> ())
+        if obj.ReferenceEquals (kernel, info.Kernel) then info else { info with Kernel = kernel }
+
+/// A fold kernel's parameters: the cell (and, with no seed, the accumulator,
+/// which starts as one) is a value of R. Refused rather than bound: the fold's
+/// answer has the accumulator's type, so the keys are folded as an array.
+let private refuseFoldOverKeys (subst: Subst) (a: TypedExpr) (kernel: TypedExpr) (init: TypedExpr option) : unit =
+    let rec leaves (t: IRType) =
+        match IR.stripUnits t with
+        | IRTTuple ts -> ts |> List.collect leaves
+        | _ -> [ t ]
+    let kernels = match kernel.Kind with TExprTuple ks -> ks | _ -> [ kernel ]
+    let operands = leaves (subst.Resolve a.Type)
+    if kernels.Length = operands.Length then
+        List.iter2 (fun (k: TypedExpr) (t: IRType) ->
+            match IR.stripUnits (subst.Resolve k.Type), IR.stripUnits t with
+            | FuncElem ([ acc; cell ], _), ArrayElem at ->
+                keysHiddenBy cell at.ElemType
+                |> Option.orElseWith (fun () -> if init.IsNone then keysHiddenBy acc at.ElemType else None)
+                |> Option.iter (fun tag ->
+                    refuseKeys k.Span $"a fold whose kernel takes an integer that names no index type, over values of the EnumIdx type '{tag}': each is a KEY, represented as its position. Fold the keys, `reduce(Int64(xs), ..)`")
+            | _ -> ()) kernels operands
 
 /// An ANONYMOUS slot: no tag, or the `__anon` tag a stored anonymous range
 /// (`let v = 10..13`) carries (TypeCheckInfer, Lowering) -- user storage,
@@ -1989,7 +2226,7 @@ let private intEnumEdges (e: TypedExpr) : TypedExpr =
              let numeric (t: IRType) =
                  match IR.stripUnits t with
                  | IRTScalar (ETInt64 | ETInt32 | ETFloat64 | ETFloat32) -> true
-                 | _ -> false
+                 | _ -> isWildcardInt t
              let rec observeInto (p: IRType) (a: TypedExpr) : TypedExpr =
                  match IR.stripUnits p, a.Kind with
                  | pt, _ when numeric pt && isR a -> observe a
@@ -2010,9 +2247,37 @@ let private intEnumEdges (e: TypedExpr) : TypedExpr =
                      a
                  | _ -> a
              let args' = args |> List.mapi (fun i a -> match List.tryItem i ps with Some p -> observeInto p a | None -> a)
+             // What is left is no single value to observe: an array of R (one
+             // whose type was open at the call; prepareCallArgs hands over the
+             // others' keys), or a function that reads the integer the other way.
+             for (p, a) in List.zip (List.truncate args'.Length ps) (List.truncate ps.Length args') do
+                 keysHiddenBy p a.Type |> Option.iter (fun tag ->
+                     report a.Span $"this argument holds values of the EnumIdx type '{tag}' where the parameter takes integers that name no index type: each value is a KEY, represented as its position. Hand over the keys, `Int64(xs)` for an array, `lambda(n) -> f(..)` over an Int64 for a function")
              if List.forall2 (fun (x: TypedExpr) y -> obj.ReferenceEquals (x, y)) args args' then e
              else { e with Kind = TExprApp (f, args') }
          | _ -> e)
+    // The places the wildcard's rule (`Nat<_>` meets any index type) lets one
+    // value be either: refused, since neither reading fits both.
+    | TExprIf (_, t, f) ->
+        refuseMixedKeys e.Span [ t.Type; f.Type ]
+        e
+    | TExprMatch (_, cases) ->
+        refuseMixedKeys e.Span (cases |> List.map (fun (c: TypedMatchCase) -> c.Body.Type))
+        e
+    | TExprArrayLit (es, _) ->
+        refuseMixedKeys e.Span (es |> List.map (fun (x: TypedExpr) -> x.Type))
+        e
+    | TExprAssign (l, r) ->
+        refuseMixedKeys e.Span [ l.Type; r.Type ]
+        e
+    | TExprContains (a, v) ->
+        refuseMixedKeys e.Span (v.Type :: operandCells a.Type)
+        e
+    | TExprBind (a, { Type = FuncElem (p :: _, _) }) ->
+        let source = match a.Type with IRTComputation t -> t | t -> t
+        keysHiddenBy p source |> Option.iter (fun tag ->
+            report e.Span $"this continuation takes integers that name no index type, and it is handed values of the EnumIdx type '{tag}': each is a KEY, represented as its position. Hand over the keys, `Int64(xs)`")
+        e
     | _ -> e
 
 /// The range operands of an apply with a coordinate over a string EnumIdx, by
@@ -2098,12 +2363,15 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
         | TExprBind (a, b) -> TExprBind (z a, z b)
         | TExprParallel (a, b) -> TExprParallel (z a, z b)
         | TExprFusion (a, b) -> TExprFusion (z a, z b)
-        | TExprFunctorMap (f, c) -> TExprFunctorMap (z f, z c)
+        | TExprFunctorMap (f, c) ->
+            let f = observeKernel subst (operandCells (subst.Resolve c.Type)) false f
+            TExprFunctorMap (z f, z c)
         | TExprChoice (a, b) -> TExprChoice (z a, z b)
         | TExprFallback (a, b) -> TExprFallback (z a, z b)
         | TExprCompose (op, a, b) -> TExprCompose (op, z a, z b)
         | TExprGuard (c, b) -> TExprGuard (z c, z b)
         | TExprMask (a, p) ->
+            let p = observeKernel subst (operandCells (subst.Resolve a.Type)) false p
             noteDataPredicateParams subst p
             TExprMask (z a, z p)
         | TExprCompound (d, m) -> TExprCompound (z d, z m)
@@ -2125,9 +2393,12 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
         | TExprSegmentsGrid _ -> expr.Kind
         | TExprUngroupGrid (g, srcs, b) -> TExprUngroupGrid (z g, srcs, b)
         | TExprSort (a, k) ->
+            let k = observeKernel subst (operandCells (subst.Resolve a.Type)) false k
             noteDataPredicateParams subst k
             TExprSort (z a, z k)
-        | TExprReduce (a, k, i) -> TExprReduce (z a, z k, Option.map z i)
+        | TExprReduce (a, k, i) ->
+            refuseFoldOverKeys subst a k i
+            TExprReduce (z a, z k, Option.map z i)
         | TExprProdSum args -> TExprProdSum (List.map z args)
         | TExprTranspose (a, d1, d2) -> TExprTranspose (z a, d1, d2)
         | TExprDecompact (a, d) -> TExprDecompact (z a, d)
@@ -2315,6 +2586,7 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
         | TExprObjectFor info ->
             TExprObjectFor { info with Kernel = z info.Kernel }
         | TExprApply info ->
+            let info = observeApply subst info
             noteDataKernelParams subst info
             // G190 (a), the KERNEL boundary (Codex design review of C3): a
             // kernel parameter whose leading slot is an opaque RaggedIdx<_>
@@ -2432,7 +2704,9 @@ and zonkStmt (subst: Subst) (stmt: TypedStmt) : TypedStmt =
     | TStmtAssign (l, r) ->
         lvalueTarget.Value <- true
         let l' = zonkExpr subst l
-        TStmtAssign (l', zonkExpr subst r)
+        let r' = zonkExpr subst r
+        refuseMixedKeys l'.Span [ l'.Type; r'.Type ]
+        TStmtAssign (l', r')
     | TStmtExpr e -> TStmtExpr (zonkExpr subst e)
     | TStmtForIn (name, vid, lo, hi, body) ->
         let lo' = zonkExpr subst lo

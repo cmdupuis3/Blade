@@ -4984,11 +4984,33 @@ and inferApplyComposeObj (env: TypeEnv) (tRight: TypedExpr) (rL: TypedExpr) (tLe
         |> List.fold
             (fun acc stage -> acc |> Result.bind (fun operand -> inferApply env stage operand))
             (Ok tRight)
+    // A stage held by name (`let s = object_for(k)`, `object_for(k)` of a named
+    // lambda) whose kernel takes an integer that names no index type is carried
+    // spelled out where the program has an integer EnumIdx: zonk binds such a
+    // parameter to the written value at each apply (Zonk.observeStages), and it
+    // rewrites what it can see. Any other chain is carried as written.
+    let rec spelledOut (e: TypedExpr) : TypedExpr =
+        let e = resolveTypedExpr env e
+        match e.Kind with
+        | TExprCompose (OpComposeObj, l, r) -> { e with Kind = TExprCompose (OpComposeObj, spelledOut l, spelledOut r) }
+        | TExprObjectFor o -> { e with Kind = TExprObjectFor { o with Kernel = resolveTypedExprDeep env o.Kernel } }
+        | _ -> e
+    let takesPlainInteger (stage: TypedExpr) =
+        match (resolveTypedExpr env stage).Kind with
+        | TExprObjectFor o ->
+            (match IR.stripUnits (env.Shared.Subst.Resolve o.Kernel.Type) with
+             | FuncElem (ps, _) -> ps |> List.exists (fun p -> (untaggedInt (env.Shared.Subst.Resolve p)).IsSome)
+             | _ -> false)
+        | _ -> false
+    let hasIntegerKeys =
+        env.TypeDefs |> Map.exists (fun name _ ->
+            intEnumKeysOfTag env name |> Option.exists (keysArePositions >> not))
+    let chain = if hasIntegerKeys && stagesOf rL |> List.exists takesPlainInteger then spelledOut rL else tLeft
     chained
     |> Result.bind (fun finalApplied ->
         let outputType = finalApplied.Type
         let info : TypedApplyInfo = {
-            Loop = tLeft; Kernel = tRight
+            Loop = chain; Kernel = tRight
             Arrays = arrayExprs
             Identities = arrayExprs |> List.map (operandIdentity env)
             ArrayTypes = arrayExprs |> List.map (fun a ->
@@ -5985,7 +6007,14 @@ and checkExprDefault (env: TypeEnv) (expr: Expr) (expected: IRType) : TypeResult
             (match staticExtentClash env.Shared.Subst expected tE.Type with
              | Some (d, e, a) ->
                  Error (ExtentAscribeMismatch ("this value, against its declared type", d + 1, e, a))
-             | None -> Ok tE)
+             | None ->
+             // A `Nat<_>` value named an integer EnumIdx `R` (`let r: Nat<R> = n`)
+             // is a plain integer, so a KEY: looked up, as at a call
+             // (coerceIndexArgs). unify let the wildcard meet any tag.
+             match keyedEnumType env expected, IR.stripUnits (env.Shared.Subst.Resolve tE.Type) with
+             | Some (tag, keys), IRTIdxTagged (_, IRefAny) when (untaggedInt tE.Type).IsSome ->
+                 Ok (enumKeyToPosition env tag keys tE)
+             | _ -> Ok tE)
         | Error e ->
             // AN INDEX VALUE INTO AN INTEGER ANNOTATION (G289): an index value
             // is an integer carrying its index type as a unit, and an

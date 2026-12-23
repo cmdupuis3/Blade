@@ -3657,9 +3657,15 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         | IRTInfer vid when env.Shared.Subst.IsPolymorphicId vid -> resolved
         // The kernel's value is a halo window read (`lambda(w) -> w(1)`) that
         // was typed while its window was open and is not settled yet
-        // (dischargeArrowApp): over labels its cells are the neighbour's
-        // label, not the window the fallback below would answer.
+        // (dischargeArrowApp): over an EnumIdx its cells are the neighbour's
+        // value, not the window the fallback below would answer.
         | IRTInfer vid when (openLabelWindowRead env vid).IsSome -> (openLabelWindowRead env vid).Value
+        // A `Nat<_>` result over values of an integer EnumIdx is the plain
+        // integer the parameter was bound to, the written value (formalism
+        // 3.10, Zonk.observeKernel): the fallback below would type it as the
+        // operand's EnumIdx, whose values are held as positions.
+        | IRTIdxTagged (inner, IRefAny) when arrayTypes |> List.exists (feedsEnumKeys env) ->
+            env.Shared.Subst.Resolve inner
         | _ ->
             // Fall back to common element type of input arrays when the
             // return type is unresolved (IRTInfer) or has no
