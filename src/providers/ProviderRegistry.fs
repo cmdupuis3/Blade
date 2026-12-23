@@ -271,7 +271,10 @@ type ProviderSpec = {
     /// cppVarName, arrType (the prologue: metadata probe, chunk scratch
     /// buffer, fill value). Rows args: path, varName, cppVarName, destination
     /// pointer expression, lo and hi C++ expressions (the run [lo, hi) in
-    /// the variable's own ordinals), arrType. None: rank-1 streams refuse.
+    /// the variable's own ordinals), arrType. No Open: rank-1 streams refuse.
+    /// Rows also serve the bands of an elementwise consumer of a rank-2
+    /// variable, under GenStreamOpen's prologue; a provider with GenStreamOpen
+    /// and no Rows streams fibers only (the elementwise consumer is BL7001).
     GenStreamRowsOpen: (string -> string -> string -> IRArrayType -> string list) option
     GenStreamRows: (string -> string -> string -> string -> string -> string -> IRArrayType -> string list) option
     /// The natural block of a streamed variable along its LEADING axis --

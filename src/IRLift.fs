@@ -185,6 +185,22 @@ let isGroupTableForm (e: IRExpr) : bool =
     | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssignAt _
     | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ -> false
 
+/// Is `e` a `<$>` STAGE OVER AN ARRAY, bare or under `|> compute` (gap G339)?
+/// `f <$> c` over an array-valued computation c is an array of c's shape, but
+/// `typeOf` answers the stage's own return type, a scalar, so the question is
+/// asked of the computation the stages stand on. A stage over a scalar, and
+/// the per-cell envelope the back ends build around a Reynolds sum
+/// (IR.composeFunctorWrappers), answer false.
+let isArrayStage (e: IRExpr) : bool =
+    // WALKER: spine -- the computation under a stack of stages, through compute / guard / choice / fallback; default = the node's own type, safe because every other form's typeOf is the type of its cells
+    let rec overArray (c: IRExpr) =
+        match c with
+        | IRCompute x | IRFunctorMap (_, x) | IRGuard (_, x) | IRChoice (x, _) | IRFallback (_, x) -> overArray x
+        | x -> (match stripUnits (typeOf x) with ArrayElem _ -> true | _ -> false)
+    match e with
+    | IRFunctorMap (_, c) | IRCompute (IRFunctorMap (_, c)) -> overArray c
+    | _ -> false
+
 /// `isStatementShaped` through an explicit `|> compute`. The user's own force
 /// is the SAME routing problem, not a different one: `sequence(a, b) |> compute`
 /// as a body let arrives as `IRCompute(IRSequence ...)`, which matches neither
@@ -198,6 +214,26 @@ let isStatementShapedValue (e: IRExpr) : bool =
     match e with
     | IRCompute inner -> isStatementShaped inner
     | _ -> isStatementShaped e
+
+/// Is `e` an ARRAY-valued guard (gap G331)? It is its body's cells or zeros of
+/// its body's shape, so no C++ expression renders it: `(p ? A : 0.0)` has no
+/// type. It has to be computed into a name.
+let isArrayGuard (e: IRExpr) : bool =
+    match e with
+    | IRGuard _ -> (match stripUnits (typeOf e) with ArrayElem _ -> true | _ -> false)
+    | _ -> false
+
+/// The array-valued guard, choice, fallback or sequence written in place at
+/// `e`, bare or under `|> compute`: the operand a by-name slot has to bind.
+let arrayWrapperInPlace (e: IRExpr) : IRExpr option =
+    // WALKER: spine -- peels IRCompute wrappers; default = the node itself, safe because it is then judged by its own form and type
+    let rec strip (x: IRExpr) =
+        match x with
+        | IRCompute i -> strip i
+        | i -> i
+    let w = strip e
+    if isDeferringForm w && (match stripUnits (typeOf w) with ArrayElem _ -> true | _ -> false) then Some w
+    else None
 
 /// The inline forms a loop form's `Arrays` slot AUTO-MATERIALIZES on the
 /// codegen side. They are the blessed positions `liftExpr`'s header comment
@@ -1298,6 +1334,8 @@ let private refuseFoldRebindingItsOperand (lc: LiftContext) (operands: IRExpr li
 /// operation traverses the bound name, the callables keep reading `arr` itself.
 /// Static rank-one scalar snapshots are marked as owned copies (G417). Other
 /// snapshots remain aliases in C++/the interpreter and copies in LLVM (L20).
+/// (A `compound(dense, mask)` traverses its DENSE operand too, after the mask:
+/// `liftInlineFormsModuleWith` snapshots that name against the mask, G410.)
 /// These agree only in the absence of an element write to the
 /// traversed storage during the traversal: a callable that may also write
 /// ELEMENTS of the name is refused (BL6002), the one shape no lane-safe `let`
@@ -1790,6 +1828,16 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
                 let id = builder.FreshId()
                 let ty = mkArrayLike { ElemType = IRTScalar ETInt64; IndexTypes = ixs; IsVirtual = false; Identity = None }
                 (binds @ [(id, ty, r)], IRVar (id, ty))
+            // An ARRAY guard or choice in the argument slot (`tot(guard(p, a))`,
+            // gap G331) is a value there (laziness never crosses a call): bound
+            // COMPUTED, as writing `let t = guard(p, a) |> compute` first does.
+            // Its body is still evaluated only where the guard says so. An
+            // argument inside an `if` arm keeps its let inside the arm.
+            | (binds, inner) when (arrayWrapperInPlace inner).IsSome ->
+                let w = (arrayWrapperInPlace inner).Value
+                let id = builder.FreshId()
+                let ty = typeOf w
+                (binds @ [(id, ty, IRCompute w)], IRVar (id, ty))
             | res -> res
         let liftArg =
             match fn' with
@@ -2273,17 +2321,47 @@ let liftInlineFormsModuleWith (callbacks: IRId -> IRExpr list option) (programFu
     // lets and the constructor emits it through the computed arm. A DENSE
     // operand computed in place (`compound(W * S, m)`) gets the same hoisting
     // for the constructor's own computed-dense arm.
+    //
+    // REBOUND NAMES (G410). The constructor names the dense operand first,
+    // evaluates the mask, then gathers from the dense operand. A mask whose
+    // predicate, or a function it calls, rebinds a name either traversal reads
+    // (`compound(arr, mask(arr, lambda(v) -> v + sw(0) > 1))`, sw assigning
+    // arr) reads the array the name held before the mask ran (formalism 2.4:
+    // a mask predicate, a name read where it is written), and the C++ lane
+    // reads both operands by NAME: each such name is bound ahead of its
+    // operand (`snapshotTraversedNames`). A mask written as a BLOCK whose own
+    // statements rebind the dense operand's name is the shape formalism 2.4
+    // refuses (BL6002). Neither applies unless a whole assignment reaches the
+    // name, so every other compound keeps its operands as they were.
+    let refuseBlockMaskRebinding (dense: IRId) (mask: IRExpr) : unit =
+        if lc.WholeRebound dense then
+            let assignsDense =
+                lc.Reaches (fun n -> match n with IRAssign (IRVar (id, _), _) -> id = dense | _ -> false) true
+            match fst (peelLetChain mask) |> List.map (fun (_, _, v) -> v) |> List.filter assignsDense with
+            | [] -> ()
+            | writers -> refuseRebindingBesideRead lc dense writers
     let liftedCompoundInits =
         modul.CompoundInits
-        |> Map.map (fun _ (dense, mask) ->
-            let dense' =
-                match dense with
-                | IRVar _ | IRParam _ -> dense
-                | computed -> liftExpr lc computed
-            match mask with
-            | IRVar _ -> (dense', mask)
-            | IRMask ((IRVar _ | IRParam _), _) -> (dense', mask)
-            | computed -> (dense', liftExpr lc computed))
+        |> Map.map (fun id (dense, mask) ->
+            atDeclaration (Map.tryFind id names |> Option.toList) (fun () ->
+                let dense' =
+                    match dense with
+                    | IRVar (x, _) ->
+                        refuseBlockMaskRebinding x mask
+                        (match snapshotTraversedNames lc [ mask ] [ dense ] with
+                         | (snaps, [ held ]) -> wrapLets snaps held
+                         | _ -> dense)
+                    | IRParam _ -> dense
+                    | computed -> liftExpr lc computed
+                let mask' =
+                    match mask with
+                    | IRVar _ -> mask
+                    | IRMask ((IRVar _ | IRParam _) as src, pred) ->
+                        (match snapshotTraversedNames lc [ pred ] [ src ] with
+                         | ((_ :: _) as snaps, [ held ]) -> wrapLets snaps (IRMask (held, pred))
+                         | _ -> mask)
+                    | computed -> liftExpr lc computed
+                (dense', mask')))
     { modul with
         Bindings = liftedBindings
         Functions = liftedFunctions
@@ -2636,17 +2714,36 @@ let tupleNeedsMemberOrderOf (dv: DeferredView) (value: IRExpr) : bool =
     memberNeedsOrderOf dv value
     || (tupleLeavesOf value |> List.filter (memberMayFailOf dv) |> List.length) >= 2
 
+/// An `if` arm that is an ARRAY GUARD written in place (gap G331): computed
+/// (`guard(p, m) |> compute`), or bare over an array that is not a computation
+/// (`guard(p, a)`, a stored: evaluated where it stands). A bare guard of a map
+/// is an uncomputed arm, as a bare map is, and is not this shape.
+let arrayGuardArmOf (dv: DeferredView) (e: IRExpr) : IRExpr option =
+    // WALKER: spine -- strips nested guards to the leaf body; default = the leaf's own judgment (a deferred name, map or wrapper is a computation), safe because a leaf judged a computation leaves the arm as it was
+    let rec leafIsComputation (x: IRExpr) =
+        match x with
+        | IRGuard (_, inner) -> leafIsComputation inner
+        | IRParallel _ | IRFusion _ -> true
+        | x -> isDeferringForm x || bareDeferredMemberOf dv x
+    match stripComputes e with
+    | IRGuard (_, body) as g when isArrayTyped (dv.TypeOfExpr g) ->
+        (match e with
+         | IRCompute _ -> Some g
+         | _ when not (leafIsComputation body) -> Some g
+         | _ -> None)
+    | _ -> None
+
 /// THE member-ordered `if` judgment (gap G59): an arm, through nested `if`s,
 /// is a non-deferred tuple holding such a member, or is itself an explicit
-/// compute. The C++ emitter routes exactly these through its ordered path,
+/// compute or an array guard (arrayGuardArmOf). The C++ emitter routes exactly these through its ordered path,
 /// and Lowering.refuseDeferredWritesAndUnorderedIfs audits exactly these.
 let ifNeedsOrderedArms (dv: DeferredView) (value: IRExpr) : bool =
-    // WALKER: spine -- follows nested `if` arms and tuple arms; default explicitComputeMemberOf = the leaf judgment; other arm shapes are audited by Lowering's ifRuleBadRead, which refuses an arm forcing a deferred read
+    // WALKER: spine -- follows nested `if` arms and tuple arms; default explicitComputeMemberOf / arrayGuardArmOf = the leaf judgment; other arm shapes are audited by Lowering's ifRuleBadRead, which refuses an arm forcing a deferred read
     let rec armNeeds (e: IRExpr) =
         match e with
         | IRIf (_, t, f) -> armNeeds t || armNeeds f
         | IRTuple es -> not (isWhollyDeferredTupleOf dv es) && es |> List.exists (memberNeedsOrderOf dv)
-        | e -> (explicitComputeMemberOf dv e).IsSome
+        | e -> (explicitComputeMemberOf dv e).IsSome || (arrayGuardArmOf dv e).IsSome
     match value with
     | IRIf (_, t, f) -> armNeeds t || armNeeds f
     | _ -> false
@@ -2664,6 +2761,11 @@ let isNonExpressionNode (e: IRExpr) : bool =
     | IRMethodFor _ | IRObjectFor _ -> true              // exprToCppCore: "loop object used as value"
     | IRReduceCompute _ -> true                          // exprToCppCore: "reduce over a deferred computation ..."
     | IRCompute (IRApplyCombinator _) -> true            // genApplyCombinatorExpr: unconditional refusal
+    // exprToCppCore: "functor_map in expression position". Only the computed
+    // spelling: a bare IRFunctorMap is also a Reynolds sum's envelope.
+    | IRCompute (IRFunctorMap _) -> true
+    // renderGuardExpr: `(p ? A : 0.0)` over an array A has no C++ type (G331)
+    | IRGuard _ -> isArrayGuard e
     | _ -> false
 
 /// Does the kernel body render as a single C++ expression? False when a

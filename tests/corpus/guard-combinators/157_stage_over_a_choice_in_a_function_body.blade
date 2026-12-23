@@ -1,0 +1,48 @@
+// TEST: Stage Over A Choice In A Function Body
+// G339: a `<$>` stage over a choice or a guard bound in a function body is
+// evaluated at its binding, or at the return, like any map a body binds. The
+// C++ body emitter had no arm for a stage (BL7004 "functor_map in expression
+// position"); at top level the same stage compiled. Returned with and without
+// `|> compute`, bound then folded and read, composed, and over a guard.
+type I = Idx<3>
+let a: Array<Float64 like I> = [1.5, 0.0, -2.0]
+let b: Array<Float64 like I> = [9.0, 4.0, 3.0]
+let yes: Bool = true
+let no: Bool = false
+function dbl(z: Float64) -> Float64 = z * 2.0
+function neg(z: Float64) -> Float64 = -z
+let both = dbl >> neg
+function staged(x: Array<Float64 like I>, y: Array<Float64 like I>) -> Array<Float64 like I> = {
+    let local = x <|> y
+    (lambda(z: Float64) -> z * 2.0) <$> local |> compute
+}
+function bare(x: Array<Float64 like I>, y: Array<Float64 like I>) -> Array<Float64 like I> = {
+    let local = x <|> y
+    dbl <$> local
+}
+function folded(x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 = {
+    let c = x <|> y
+    let d = dbl <$> c
+    reduce(d, (+)) + d(0)
+}
+function composed(x: Array<Float64 like I>, y: Array<Float64 like I>) -> Array<Float64 like I> = {
+    let c = x <|> y
+    let d = both <$> c
+    d
+}
+function guarded(p: Bool, x: Array<Float64 like I>) -> Array<Float64 like I> = {
+    let g = guard(p, x)
+    dbl <$> g |> compute
+}
+let r_staged = staged(a, b)
+let r_bare = bare(a, b)
+let r_folded = folded(a, b)
+let r_composed = composed(a, b)
+let r_on = guarded(yes, a)
+let r_off = guarded(no, a)
+// EXPECT: r_staged = [3.0, 8.0, -4.0]
+// EXPECT: r_bare = [3.0, 8.0, -4.0]
+// EXPECT: r_folded = 10.0
+// EXPECT: r_composed = [-3.0, -8.0, 4.0]
+// EXPECT: r_on = [3.0, 0.0, -4.0]
+// EXPECT: r_off = [0.0, 0.0, 0.0]

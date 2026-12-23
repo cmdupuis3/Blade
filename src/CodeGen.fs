@@ -222,6 +222,16 @@ let private structHoldsArray (ty: IRType) : bool =
         | _ -> false
     go Set.empty ty
 
+/// The compositions a module binds (`let both = f >> g`), known to every
+/// function body as well: a `<$>` stage that names one is applied as its stages
+/// in order (expandStage; gap G339), and a function is emitted from the
+/// module's own context, before main's fold has recorded them.
+let private withModuleStageCompositions (modul: IRModule) (ctx: CodeGenContext) : CodeGenContext =
+    (ctx, modul.Bindings) ||> List.fold (fun c b ->
+        match b.Value with
+        | IRCompose _ -> { c with StageCompositions = Map.add b.Id b.Value c.StageCompositions }
+        | _ -> c)
+
 let rec private genFuncBodyScoped
         (ctx: CodeGenContext) (builder: IRBuilder) (names: Map<IRId, string>) (indent: string)
         (sameCell: SameCellCandidate option)
@@ -884,7 +894,9 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
                 let valStr = exprToCpp currentNames value
                 currentNames <- Map.add id varName currentNames
                 [$"{indent}auto {varName} = {valStr};"]
-        | v when isStatementShapedValue v ->
+        // (a `<$>` stage over an array, gap G339, is one more: S2 computes it at
+        // its binding, and genBinding gives it the staged array's type)
+        | v when isStatementShapedValue v || Blade.IRLift.isArrayStage v ->
             // UNIFIED statement-shaped routing. Every arm above this point
             // names ONE form and does the same three things: build a temp
             // IRBinding, call genBinding, thread the returned ctx. This arm is
@@ -1953,6 +1965,12 @@ and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: 
             lv @ [(id, v')]))
     let (retLets, retExpr) = hoistLoopApps retExpr0
     let lets = lets @ retLets
+    // A composition bound in this body (`let both = f >> g`) is what a stage
+    // naming it applies (expandStage), as a module-level one is.
+    let ctx =
+        match lets |> List.choose (fun (id, v) -> match v with IRCompose _ -> Some (id, v) | _ -> None) with
+        | [] -> ctx
+        | comps -> { ctx with StageCompositions = comps |> List.fold (fun m (id, v) -> Map.add id v m) ctx.StageCompositions }
     // Second hoist: FreshPool calls buried in ARGUMENT position (g(f(x))),
     // whose temporaries the scope tracker could otherwise never register.
     // Runs before computeScopeEscapes so the minted lets are in its domain.
@@ -1976,6 +1994,14 @@ and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: 
             // and the escape analysis lets the pool leave with the value
             let arrTy = mkArrayArrow ixs (IRTScalar ETInt64) None
             (lets @ [ (tmp, retExpr) ], IRVar (tmp, arrTy))
+        // A returned `<$>` STAGE over an array (`function s(a, b) = { let c = a
+        // <|> b; f <$> c |> compute }`, gap G339) is a statement as well, and its
+        // node types as the stage's scalar result: bound to a let, whose arm
+        // stores it, and returned under the array's type.
+        | IRFunctorMap _ | IRCompute (IRFunctorMap _) when (stagedArrayType ctx retExpr).IsSome ->
+            let tmp = builder.FreshId()
+            let value = match retExpr with IRCompute _ -> retExpr | e -> IRCompute e
+            (lets @ [ (tmp, value) ], IRVar (tmp, (stagedArrayType ctx retExpr).Value))
         // A returned literal with a STRUCT in it that reads a deferred map (`P {
         // v = e }`, `[P { v = e |> compute }]`): the field keeps the storage the
         // map is evaluated into, so the literal is bound to a let that owns it
@@ -3836,6 +3862,11 @@ let private memberHoistBracket (ctx: CodeGenContext) (modul: IRModule) (binding:
 /// callers. Nothing a moved function reads can come later: its captures and
 /// callees are named by the binding's own expression, which already follows
 /// them. A file-scope function is never moved -- it is forward-declared.
+/// A binding NAMES what its whole payload names (`bindingPayload`): the value
+/// of a `compound(dense, mask)`, a `sparse(..)` or a random fill is a
+/// placeholder, its operands sit in the module's side tables, and the
+/// predicate lambda of `compound(arr, mask(arr, lambda(v) -> v > lim(0)))` is
+/// named only there (G410: BL9002, "'__lambda_22' was not declared").
 let private emissionOrderedItems (modul: IRModule) (mainLocalFuncIds: Set<IRId>) : (IRId * Choice<IRBinding, IRFuncDef>) list =
     // TRANSITIVELY, because derivation composes: shape monomorphization
     // specializes the copies HM monomorphization produced, so a
@@ -3875,7 +3906,7 @@ let private emissionOrderedItems (modul: IRModule) (mainLocalFuncIds: Set<IRId>)
         let fromBindings =
             modul.Bindings |> List.fold (fun (acc: Map<IRId, IRId>) b ->
                 let k = orderKey b.Id
-                mainLocalRefs b.Value |> Set.fold (fun a fid ->
+                Blade.Optimize.bindingPayload modul b |> List.map mainLocalRefs |> Set.unionMany |> Set.fold (fun a fid ->
                     match Map.tryFind fid a with
                     | Some cur when k < cur -> Map.add fid k a
                     | _ -> a) acc) init
@@ -3986,6 +4017,7 @@ let private genModuleCore (wholeProgram: bool) (spool: Blade.OptimizePrivateSpoo
         modul.Bindings |> List.fold (fun c b -> addVarName b.Id b.Name c) ctx0
     let ctx0 =
         modul.Functions |> List.fold (fun c f -> addVarName f.Id f.Name c) ctx0
+    let ctx0 = withModuleStageCompositions modul ctx0
 
     // Build a combined list of items in emission order (see
     // `emissionOrderedItems`: IRId order, with synthesized copies keyed on
@@ -4122,6 +4154,7 @@ let private genModuleSplitCore (wholeProgram: bool) (spool: Blade.OptimizePrivat
         modul.Bindings |> List.fold (fun c b -> addVarName b.Id b.Name c) ctx0
     let ctx0 =
         modul.Functions |> List.fold (fun c f -> addVarName f.Id f.Name c) ctx0
+    let ctx0 = withModuleStageCompositions modul ctx0
     // Transitive main-locality -- same rule as genModule; see
     // computeMainLocalFuncIds.
     installDeferredCaptureValues modul

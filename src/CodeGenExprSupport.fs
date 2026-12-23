@@ -1420,13 +1420,18 @@ let private bindsFreshCallArray (body: IRExpr) : bool =
             (match ty with ArrayElem at -> isFreeableDenseArrayType at || isFreeableSparseArrayType at | _ -> false) && freshReturnOf f = FreshPool
         | _ -> false)
 
+/// Is a kernel with this body CALLED from its nest rather than inlined into it
+/// (the two body rules of routeKernelBodyThroughCall)?
+let kernelBodyNeedsCall (body: IRExpr) : bool =
+    not (kernelBodyIsExpressionShaped body) || bindsFreshCallArray body
+
 let routeKernelBodyThroughCall (info: ApplyInfo) (cg: LoopNestCodeGen) : LoopNestCodeGen =
     let namesDeferredModuleValue =
         match resolveKernel info.Kernel with
         | Some rk -> rk.Callable.Captures |> List.exists (fun c -> isDeferredCaptureMarker c.Id)
         | None -> false
     if cg.HasReynolds || cg.IsAntisymmetric then cg
-    elif kernelBodyIsExpressionShaped cg.KernelExpr && not namesDeferredModuleValue && not (bindsFreshCallArray cg.KernelExpr) then cg
+    elif not namesDeferredModuleValue && not (kernelBodyNeedsCall cg.KernelExpr) then cg
     else
         match resolveKernel info.Kernel with
         | Some rk when not (List.isEmpty rk.Callable.Params)

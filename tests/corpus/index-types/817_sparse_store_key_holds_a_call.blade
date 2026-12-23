@@ -1,0 +1,17 @@
+// TEST: A Sparse Store Whose Key Holds A Call
+// ----------------------------------------------------------------------------
+// G410: `S((4, one(1))) = 9.0` was reported as BL9002 (no `operator[]`) and
+// has run since the tabulated stores render through the keyed access. The key
+// is looked up at run time; the other keys keep their values.
+// a = 9.0 * 100.0 + 2.0.
+// ----------------------------------------------------------------------------
+let static K = [(4, 1), (0, 3), (2, 1)]
+let v1: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let mut S = sparse(v1, K)
+function one(q: Int64) -> Int64 = q
+S((4, one(1))) = 9.0
+let a = S((4, 1)) * 100.0 + S((0, 3))
+let b = S((2, 1))
+// EXPECT: v1 = [1.0, 2.0, 3.0]
+// EXPECT: a = 902.0
+// EXPECT: b = 3.0

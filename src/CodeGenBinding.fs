@@ -761,7 +761,7 @@ let extentAgreementGuard (ind: string) (what: string) (lhsLabel: string) (lhs: s
 /// scalar folds and the loop read `.data` of a scalar (BL9002). A binding the
 /// type checker typed keeps its type; a scalar-typed one whose value is such a
 /// stage takes the array type. None when the value is no stage over an array.
-let private stagedArrayType (ctx: CodeGenContext) (value: IRExpr) : IRType option =
+let internal stagedArrayType (ctx: CodeGenContext) (value: IRExpr) : IRType option =
     // WALKER: evaluator -- the array type of a staged value through compute / stage / choice / guard; default = the node's own inferExprType when an array, else None, safe because stagedArrayType then keeps the binding's checked type
     let rec arrayOf (e: IRExpr) : IRType option =
         match e with
@@ -1668,6 +1668,16 @@ and genScalarExprBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
     // the condition.
     | IRIf _ when ifNeedsMemberOrder ctx binding.Value ->
         genMemberOrderedIfBinding ctx binding builder
+    // A SCALAR `if` at main's top level with an array guard inside an arm
+    // (`if p then tot(guard(q, a)) else 0.0`, gap G331): the lift bound the
+    // guard to a let INSIDE the arm (an untaken arm evaluates nothing), and a
+    // C++ conditional expression has no room for the array it is computed into,
+    // so each arm is emitted in its own branch, as an array-valued arm is.
+    // (In a function body the return arm of genFuncBodyScoped does this.)
+    | IRIf (_, t, f) when (currentAllocScope ()).IsNone
+                          && (match stripUnits binding.Type with IRTScalar _ -> true | _ -> false)
+                          && (existsIRExpr IRLift.isArrayGuard t || existsIRExpr IRLift.isArrayGuard f) ->
+        genMemberOrderedIfBinding ctx binding builder
     // A call whose argument is an explicit compute of an unforced array,
     // `f(m1 |> compute, 2.0)` (gap G57): the arguments are evaluated left to
     // right into temporaries before the call.
@@ -1997,6 +2007,8 @@ and genMemberOrderedIfBinding (ctx: CodeGenContext) (binding: IRBinding) (builde
         // (BL6002, every lane); this is the emitter's own backstop.
         let inFrame = (currentAllocScope ()).IsSome
         let arm (k: int) (e: IRExpr) =
+            // an array guard is computed in its branch (gap G331)
+            let e = match IRLift.arrayGuardArmOf (deferredViewOf ctxC) e with Some g -> IRCompute g | None -> e
             let tmp : IRBinding =
                 { Id = builder.FreshId(); Name = $"{name}__arm{k}"; Type = binding.Type; Value = e
                   IsConst = true; IsMutable = false }
@@ -3091,11 +3103,31 @@ and private genComputeGuardBinding (ctx: CodeGenContext) (binding: IRBinding) (b
                 if composeFirst then
                     functorWrapperRetType (List.last functorWrappers) |> Option.defaultValue c.RetType
                 else c.RetType
+            // A kernel whose body is not one C++ expression is CALLED from the
+            // nest (kernelBodyNeedsCall), and the guarded wrapper is a callable
+            // of this use site with no emitted definition: the call named it
+            // undeclared (`__v1073741824`, gap G423). The wrapper calls the
+            // lifted kernel instead, in its taken arm. A stage composed first
+            // is itself such a wrapper, so it keeps the old form.
+            // (a kernel that names a deferred module value is called for the same
+            // reason: its lifted body evaluates the map privately, so the
+            // wrapper drops that capture marker)
+            let isCalled (c: IRCallable) =
+                not composeFirst && not rdesc.HasReynolds && not c.Params.IsEmpty
+                && (kernelBodyNeedsCall c.Body || c.Captures |> List.exists (fun cap -> isDeferredCaptureMarker cap.Id))
+            let bodyOf (c: IRCallable) : IRExpr =
+                let args = c.Params |> List.map (fun p -> IRVar (p.VarId, p.Type))
+                IRApp (IRVar (c.Id, mkFuncArrow (c.Params |> List.map _.Type) c.RetType), args, c.RetType)
             let buildGuarded (c: IRCallable) : IRExpr =
                 let zeroVal = zeroForReturnType (zeroType c)
                 let synthetic =
-                    { c with Id = builder.FreshId()
-                             Body = IRIf (cond, c.Body, zeroVal) }
+                    if isCalled c then
+                        { c with Id = builder.FreshId()
+                                 Captures = c.Captures |> List.filter (fun cap -> not (isDeferredCaptureMarker cap.Id))
+                                 Body = IRIf (cond, bodyOf c, zeroVal) }
+                    else
+                        { c with Id = builder.FreshId()
+                                 Body = IRIf (cond, c.Body, zeroVal) }
                 registerSyntheticCallable synthetic
             // `mapKernelInner` peels any `IRReynolds` wrapper,
             // applies `buildGuarded` to the inner callable, and
@@ -8002,10 +8034,14 @@ and genReduceComputeBindingUnheld (ctx: CodeGenContext) (binding: IRBinding) (bu
     // interpreter's twin (Interp/Loops.resolveFusedArraySource) forces the
     // operand without registering it, so it does not join the auto-print list
     // and a later consumer still sees it deferred. The operand is restored to
-    // the deferred map after the fold for the same reason. A REDUCTION JOIN
-    // (tuple kernel + tuple seed) is left alone: its legs SHARE a named
-    // deferred operand by design (genReduceJoinCore's join-share leaf), and an
-    // id that is itself a leaf is never forced (it must stay an unforced apply).
+    // the deferred map after the fold for the same reason. An operand that is a
+    // named GUARD, CHOICE or FALLBACK of a map (`let h = guard(p, ok)`, gap
+    // G423) is the same class: it was not listed, so the nest read `h`
+    // undeclared. A REDUCTION JOIN (tuple kernel + tuple seed) keeps its MAP
+    // operands: its legs SHARE a named deferred map by design
+    // (genReduceJoinCore's join-share leaf); a guard, choice or fallback is no
+    // share leaf, so a leg's own and a share's are materialized here too. An id
+    // that is itself a leaf is never forced (it must stay an unforced apply).
     let isJoin =
         match kernelExpr, joinSeedsOf seedExpr with
         | IRTuple ks, Some ss -> ks.Length = ss.Length && ks.Length >= 2
@@ -8467,10 +8503,11 @@ and private genReduceStreamedLeafFold (ctx: CodeGenContext) (binding: IRBinding)
     let (foldCode, c2) = genReduceBinding c1 binding builder (IRVar (tmpId, leafTy)) kernelExpr (Some seedExpr)
     (prelude @ [ $"{indentStr ctx}// reduce over a map of a streamed variable: the map is materialized through its segment route (the stored `|> compute` contract), then folded (G135 item 2)" ] @ matCode @ foldCode, c2)
 
-/// The leaf operands of genReduceComputeBindingUnheld that are still-deferred maps, off the leaf walk's own
-/// spine (the DEFERRED OPERANDS comment is at the call).
+/// The leaf operands of genReduceComputeBindingUnheld that are still-deferred maps, guards, choices or
+/// fallbacks, off the leaf walk's own spine (the DEFERRED OPERANDS comment is at the call). In a reduction
+/// join a deferred MAP operand is a share the joint nest evaluates, so only the wrapper operands are listed:
+/// a leg's, and a share's own.
 and private collectReduceDeferredOperandIds (ctx: CodeGenContext) (compExpr: IRExpr) (isJoin: bool) : IRId list =
-    if isJoin then [] else
     // WALKER: spine -- follows a deferred-alias chain; default = the node, safe because leaves treats it as a leaf
     let rec resolve e =
         match e with
@@ -8484,15 +8521,24 @@ and private collectReduceDeferredOperandIds (ctx: CodeGenContext) (compExpr: IRE
         match resolve e with
         | IRFusion (l, r) -> leaves l @ leaves r
         | other -> [ other ]
+    let operandsOf (info: ApplyInfo) : IRId list =
+        info.Arrays |> List.collect (function
+            | IRVar (id, _) ->
+                (match Map.tryFind id ctx.DeferredComputations with
+                 | Some (IRGuard _ | IRChoice _ | IRFallback _) -> [ id ]
+                 | Some (IRApplyCombinator share) when isJoin ->
+                     share.Arrays |> List.choose (function
+                         | IRVar (sid, _) ->
+                             (match Map.tryFind sid ctx.DeferredComputations with
+                              | Some (IRGuard _ | IRChoice _ | IRFallback _) -> Some sid
+                              | _ -> None)
+                         | _ -> None)
+                 | Some (IRApplyCombinator _ | IRComposeApply _ | IRFunctorMap _) when not isJoin -> [ id ]
+                 | _ -> [])
+            | _ -> [])
     leaves compExpr
     |> List.collect (function
-        | IRApplyCombinator info ->
-            info.Arrays |> List.choose (function
-                | IRVar (id, _) ->
-                    (match Map.tryFind id ctx.DeferredComputations with
-                     | Some (IRApplyCombinator _ | IRComposeApply _ | IRFunctorMap _) -> Some id
-                     | _ -> None)
-                | _ -> None)
+        | IRApplyCombinator info -> operandsOf info
         | _ -> [])
     |> List.distinct
     |> List.filter (fun id ->

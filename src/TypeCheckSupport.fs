@@ -4746,6 +4746,121 @@ let rec internal stripUnitsDeep (subst: Subst) (ty: IRType) : IRType =
     | IRTDist (order, elem, axes) -> IRTDist (order, go elem, axes)
     | t -> t
 
+/// The elements of one array literal, agreed on ONE type: literal widths
+/// adapted, then every element unified with the first.
+let internal agreeElements (env: TypeEnv) (tElems: TypedExpr list) : TypeResult<TypedExpr list> =
+    // ROUND 6: literal-only elements take the width of a non-literal
+    // element of their class, else join to the widest default
+    // (adaptLiteralPeers); the class join below is unchanged.
+    adaptLiteralPeersChecked env tElems |> Result.bind (fun tElems ->
+    // Numeric LITERALS adopt the literal's joined element type (they
+    // have no committed type of their own: `[1, 2.5, 3]` is Float64,
+    // exactly as `let x: Float64 = 1` is). A non-literal VALUE never
+    // widens implicitly -- it meets the unification below as it is.
+    let tElems =
+        let isNumLit (e: TypedExpr) =
+            match e.Kind with
+            | TExprLit (LitInt _ | LitFloat _) -> true
+            | TExprUnaryOp (OpNeg, { Kind = TExprLit (LitInt _ | LitFloat _) }) -> true
+            | _ -> false
+        let prims =
+            tElems |> List.map (fun e ->
+                match env.Shared.Subst.Resolve e.Type with
+                | IRTScalar et -> Some et
+                | _ -> None)
+        if tElems.Length >= 2 && prims |> List.forall Option.isSome && tElems |> List.exists isNumLit then
+            let joined =
+                prims |> List.map Option.get
+                |> List.reduce (fun a b -> match IR.promoteElemType a b with Some p -> p | None -> a)
+            let rec retype (e: TypedExpr) =
+                match e.Kind with
+                | TExprUnaryOp (OpNeg, inner) -> { e with Kind = TExprUnaryOp (OpNeg, retype inner); Type = IRTScalar joined }
+                | _ -> { e with Type = IRTScalar joined }
+            tElems |> List.map (fun e ->
+                if isNumLit e && (match env.Shared.Subst.Resolve e.Type with IRTScalar et -> et <> joined | _ -> false)
+                   && (match joined with ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 | ETInt32 | ETInt64 -> true | _ -> false)
+                then retype e
+                else e)
+        else tElems
+    // ONE ELEMENT TYPE. The literal's type is read off its FIRST element
+    // (inferArrayLitType), so every other element must agree with it:
+    // unified (numeric literals still widen together -- `[1, 2.5]` is
+    // Float64 -- through the literal-variable rules) with units judged
+    // on their own, like every other seam. Before this the rest were
+    // never looked at: `[a_m, b_s]` took meters, `[1.5, true]` printed
+    // [1.5, 1], two differently tagged rows stacked, and mixed Int/Float
+    // or mixed rank died in g++.
+    let unitsOf (t: IRType) =
+        match env.Shared.Subst.Resolve t with
+        | ArrayElem at -> IR.getUnits (env.Shared.Subst.Resolve at.ElemType)
+        | r -> IR.getUnits r
+    let disagreement =
+        match tElems with
+        | first :: rest ->
+            rest |> List.tryPick (fun e ->
+                // Two nested SUB-LITERALS (rows written in brackets)
+                // are the literal's own shape, which the ragged /
+                // compact-simplex inference owns: `[[1, 2, 3], [4, 5],
+                // [6]]` has rows of different types on purpose.
+                let bothSubLiterals = first.Kind.IsTExprArrayLit && e.Kind.IsTExprArrayLit
+                if bothSubLiterals then None else
+                match unitsOf first.Type, unitsOf e.Type with
+                | Some a, Some b when not (unitCompatible a b) || not (unitSameScale a b) ->
+                    Some (e, UnitMismatch ("the elements of an array literal", ppUnitSig a, ppUnitSig b))
+                | _ ->
+                    match unify env.Shared.Subst (stripUnitsDeep env.Shared.Subst first.Type) (stripUnitsDeep env.Shared.Subst e.Type) with
+                    | Ok () -> None
+                    | Error _ ->
+                        Some (e, TypeMismatch (env.Shared.Subst.Resolve first.Type, env.Shared.Subst.Resolve e.Type)))
+        | [] -> None
+    match disagreement with
+    | Some (e, err) ->
+        if e.Span.StartLine > 0 then setCurrentExprSpan e.Span
+        Error err
+    | None -> Ok tElems)
+
+/// THE CELLS OF A RAGGED LITERAL ARE ONE LIST (gap G572). Its rows' types are
+/// never compared with each other (inferArrayLit: two bracketed rows are the
+/// literal's own shape) and its element type is its first row's, so
+/// `[[1], [x, y]]` over Int64 names would store them through an Int32. When a
+/// cell is anything but a plain number, the cells are judged as the elements of
+/// the rank-1 literal `[1, x, y]`: the same width adaptation, the same
+/// refusals. A literal of plain numbers, and a triangular nest (a compact
+/// literal), keep the reading they have.
+let internal agreeRaggedRows (env: TypeEnv) (rows: TypedExpr list) : TypeResult<TypedExpr list> =
+    let cellsOf (row: TypedExpr) = match row.Kind with TExprArrayLit (cells, _) -> Some cells | _ -> None
+    let isPlain (c: TypedExpr) =
+        match c.Kind with
+        | TExprLit (LitInt _ | LitFloat _ | LitBool _) -> true
+        | TExprUnaryOp (OpNeg, { Kind = TExprLit (LitInt _ | LitFloat _) }) -> true
+        | _ -> false
+    let isArray (c: TypedExpr) =
+        match IR.stripUnits (env.Shared.Subst.Resolve c.Type) with
+        | ArrayElem _ -> true
+        | _ -> false
+    let perRow = rows |> List.choose cellsOf
+    let cells = List.concat perRow
+    // inferArrayLitType's own judgment of a two-level literal, by the row
+    // lengths alone: they differ, and are not the simplex n, n-1, ..., 1.
+    let isRagged =
+        let lens = perRow |> List.map List.length
+        not rows.IsEmpty && (cellsOf rows.Head).IsSome
+        && (List.distinct lens).Length > 1
+        && lens <> [ rows.Length .. -1 .. 1 ]
+    if not isRagged || List.forall isPlain cells || List.exists isArray cells then Ok rows
+    else
+        agreeElements env cells |> Result.map (fun agreed ->
+            let elemType = agreed.Head.Type
+            rows
+            |> List.mapFold (fun (rest: TypedExpr list) row ->
+                match row.Kind with
+                | TExprArrayLit (own, rowTy) ->
+                    let (mine, rest) = List.splitAt own.Length rest
+                    let rowTy = { rowTy with ElemType = elemType }
+                    ({ row with Kind = TExprArrayLit (mine, rowTy); Type = mkArrayLike rowTy }, rest)
+                | _ -> (row, rest)) agreed
+            |> fst)
+
 /// A numeric LITERAL argument (optionally negated). A literal synthesizes its
 /// natural type (`3` is Int64) but, like at every other checking seam, adapts
 /// to the scalar it is written against -- `f(3)` into an `Int32` or a

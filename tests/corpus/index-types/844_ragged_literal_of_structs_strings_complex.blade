@@ -1,0 +1,20 @@
+// TEST: A ragged literal of structs, strings, complex and sum-type values
+// Gap G572, the other cells that are not plain numbers: each met the same
+// refusal (BL7004) in the C++ lane.
+struct P { x: Float64, n: Int64 }
+type Reading = Seen : Int32 | Missing
+let ps = [[P { x = 1.0, n = 2 }], [P { x = 3.0, n = 4 }, P { x = 5.0, n = 6 }]]
+// EXPECT: ps = [[P { x = 1.0, n = 2 }], [P { x = 3.0, n = 4 }, P { x = 5.0, n = 6 }]]
+let field = ps(1, 1).n
+// EXPECT: field = 6
+let names = [["a"], ["b", "c"]]
+let name = names(1, 0)
+// EXPECT: name = "b"
+let zs = [[complex(1.0, 2.0)], [complex(3.0, -4.0), complex(5.0, 0.0)]]
+let z = zs(1, 0)
+// EXPECT: z = (3.0,-4.0)
+let readings = [[Missing], [Seen(7), Missing]]
+let seen = match readings(1, 0) with
+    | Seen(k) -> k
+    | Missing -> 0
+// EXPECT: seen = 7

@@ -75,9 +75,12 @@ let netcdfSpec : Blade.ProviderRegistry.ProviderSpec = {
     GenWriteVar = Blade.NetcdfProvider.CppNetcdf.genWriteVar
     GenStreamOpen = Some Blade.NetcdfProvider.CppNetcdf.genStreamOpen
     GenStreamFiber = Some Blade.NetcdfProvider.CppNetcdf.genStreamFiber
+    // Rank 2 and up only (gap G406): the elementwise run loop reads bands of
+    // rows under GenStreamOpen's prologue. A RANK-1 stream has no opener here,
+    // so its binding is refused (BL7001) before any reader is asked for (G585).
     GenStreamRowsOpen = None
-    GenStreamRows = None
-    StreamRowsBlock = None
+    GenStreamRows = Some Blade.NetcdfProvider.CppNetcdf.genStreamRows
+    StreamRowsBlock = Some Blade.NetcdfProvider.CppNetcdf.streamRowsBlock
     GenStreamWindow = None
     Includes = Blade.NetcdfProvider.CppNetcdf.genIncludes
     VarDimNames = fun path varName ->

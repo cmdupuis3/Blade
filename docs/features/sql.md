@@ -698,7 +698,8 @@ let tiles = group_by(T, segments(T))          // each tile one window read; with
   cells its reach demands. The traversal order is
   the store's own. A fiber kernel over a streamed rank-2 variable keeps the older
   fiber path; a key grouping over a streamed variable keeps its refusal. Zarr
-  today; the hooks exist for the other providers.
+  today; NetCDF streams a rank-2 variable's elementwise consumers (bands of rows,
+  at most 4096 rows and 2^20 cells each) and its fiber kernels, nothing of rank 1.
 - `ungroup(G)` restores the axis from a `group_by(_, segments(A))` result;
   `ungroup(G, A)` names the axis when G derives from one (a map over it keeps
   neither the outer id nor the grouping registration). `ungroup([r1, .., rF], A)`
@@ -725,8 +726,8 @@ let b = ungroup(h, CI)
 ```
 
 Not yet: the scatter `ungroup` of a key grouping (G90 v2); streaming
-of rank >= 3 variables, of a rank-2 stencil, and of netcdf/icechunk stores (zarr
-today); a stencil streaming MORE than one source; a two-dimensional mosaic of
+of rank >= 3 variables, of a rank-2 stencil, of rank-1 netcdf variables and of
+icechunk stores; a stencil streaming MORE than one source; a two-dimensional mosaic of
 stores; string-label indexing of the `files` outer axis; static `segments` for
 provider axes; chunk edges for netcdf and icechunk (zarr only). Tests:
 `tests/corpus/segments/`, and `blade test zarr` sections 10c (inherited edge),

@@ -1,0 +1,20 @@
+// TEST: A ragged literal of tuples in a body, a block, an argument and a return
+// Gap G572: its cells live on the heap, owned by the scope that holds the
+// literal, so a returned one outlives the call.
+function local(k: Int64) -> Int64 = {
+    let r = [[(k, 1.0)], [(k + 1, 2.0), (k + 2, 3.0)]]
+    r(1, 1)[0]
+}
+function pick(r: Array<(Int64, Float64) like Idx<2>, RaggedIdx<_>>) -> Int64 = r(1, 0)[0]
+function make(k: Int64) -> Array<(Int64, Float64) like Idx<2>, RaggedIdx<_>> =
+    [[(k, 1.0)], [(k + 1, 2.0), (k + 2, 3.0)]]
+let in_body = local(5)
+// EXPECT: in_body = 7
+let in_block = { let q = [[(1, "u")], [(2, "v"), (3, "w")]]; q(1, 0)[1] }
+// EXPECT: in_block = "v"
+let in_argument = pick([[(Int64(1), Float64(2.0))], [(Int64(3), Float64(4.0)), (Int64(5), Float64(6.0))]])
+// EXPECT: in_argument = 3
+let made = make(10)
+let again = make(20)
+let returned = made(1, 1)[0] + again(0, 0)[0]
+// EXPECT: returned = 32

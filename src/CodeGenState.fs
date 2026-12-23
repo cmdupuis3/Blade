@@ -2921,6 +2921,16 @@ let private valueSpellingReserved (functionValued: bool) (s: string) : bool =
     || reservedIn "namespaceNames" s
     || emitterScopeNames.Contains s || emitterReservedPrefix s
 
+/// Would a module BINDING spelled `s` meet one? Besides the value rule, for a
+/// binding a callable may read (`namespaceScope`): the C library functions of
+/// the global namespace. A binding is a local of main(), where it may shadow
+/// them, until a file-scope function reads it; then its declaration stands at
+/// namespace scope and redeclares the function (`double time;`, and on glibc
+/// `double gamma;`: BL9002).
+let private bindingSpellingReserved (functionValued: bool) (namespaceScope: bool) (s: string) : bool =
+    valueSpellingReserved functionValued s
+    || (namespaceScope && (reservedIn "globalFunctions" s || Set.contains s cppLibraryGlobals))
+
 /// Would a user FUNCTION spelled `s` meet one? Besides the value rule: the
 /// global functions ordinary lookup finds beside it (and `main`), and -- when
 /// an argument may have a class type (`adl`) -- every named namespace's
@@ -3013,7 +3023,7 @@ let rangeHolderName (i: int) (s: string) : string =
 ///   lifted lambda beside a user function of that name, a qualified `Lib.f`
 ///   beside `Lib__f`): the user-written one (Name = SourceName) keeps it.
 ///   BINDINGS: the generated-suffix rule (`generatedSuffixAtRisk`); a reserved
-///   VALUE spelling; then, per emitted spelling shared by several bindings
+///   spelling (`bindingSpellingReserved`); then, per emitted spelling shared by several bindings
 ///   (`Lib.a` and `Lib__a`; a keyword `auto` emitted `auto_` beside a user
 ///   `auto_`), the binding whose raw spelling IS the emitted one keeps it and
 ///   the others move.
@@ -3103,11 +3113,34 @@ let installCppNameTable (modul: IRModule) : IRModule =
             if callableSpellingReserved adl s || emitterName s || bindingSpellings.Contains s || keptOfGroup.Contains f.Id || besideGenerated then
                 callableNames[f.Id] <- fresh s
     // BINDINGS.
+    // The bindings a callable names, in its body, the extents its types carry or
+    // its captures, and what those bindings' own values name (a deferred map is
+    // evaluated in the body that reads it): a superset of the bindings
+    // CodeGen.computeModuleCaptureHoistIds declares at namespace scope, which is
+    // decided only after this table is installed.
+    let readByCallable =
+        let namesOf (e: IRExpr) =
+            e :: Blade.Optimize.embeddedExtentExprs e |> List.map collectVarRefsIR |> Set.unionMany
+        let byId = modul.Bindings |> List.map (fun b -> b.Id, b) |> Map.ofList
+        let rec close (seen: Set<IRId>) (frontier: Set<IRId>) =
+            let next = Set.difference (frontier |> Set.filter byId.ContainsKey) seen
+            if next.IsEmpty then seen
+            else
+                close (Set.union seen next)
+                    (next |> Seq.collect (fun id -> Blade.Optimize.bindingPayload modul byId[id]) |> Seq.map namesOf |> Set.unionMany)
+        lazy (
+            modul.Functions
+            |> List.map (fun f -> Set.union (namesOf f.Body) (f.Captures |> List.map _.Id |> Set.ofList))
+            |> Set.unionMany
+            |> close Set.empty)
+    let mayStandAtNamespaceScope (b: IRBinding) =
+        let s = baseCppName b.Name
+        (reservedIn "globalFunctions" s || Set.contains s cppLibraryGlobals) && (readByCallable.Force ()).Contains b.Id
     let renames = System.Collections.Generic.Dictionary<string, string>(System.StringComparer.Ordinal)
     for raw in generatedSuffixAtRisk bindingRaws do renames[raw] <- fresh (baseCppName raw)
     for b in modul.Bindings do
         if not (b.Name.StartsWith "_(") && not (renames.ContainsKey b.Name)
-           && (valueSpellingReserved (functionValued b.Type) (baseCppName b.Name) || emitterName (baseCppName b.Name)) then
+           && (bindingSpellingReserved (functionValued b.Type) (mayStandAtNamespaceScope b) (baseCppName b.Name) || emitterName (baseCppName b.Name)) then
             renames[b.Name] <- fresh (baseCppName b.Name)
     let emitted (raw: string) = match renames.TryGetValue raw with | true, t -> t | _ -> baseCppName raw
     for (spelling, raws) in bindingRaws |> List.groupBy emitted do

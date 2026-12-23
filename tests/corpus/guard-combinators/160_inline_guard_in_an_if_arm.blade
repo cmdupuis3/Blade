@@ -1,0 +1,34 @@
+// TEST: Inline Guard In An If Arm
+// G331: an array guard written as an arm of a top-level `if`, or inside a call
+// in such an arm, is computed inside that arm's own branch; the C++ lane
+// rendered `(p ? a : 0.0)`. The untaken arms of `idle` and `idle_call` divide by
+// zero: they evaluate nothing. A scalar `if` a function returns does the same.
+type I = Idx<3>
+let cf: Array<Float64 like I> = [1.5, 0.0, -2.0]
+let cf2: Array<Float64 like I> = [9.0, 4.0, 3.0]
+let ci: Array<Int64 like I> = [4, 5, 6]
+let nil: Int64 = 0
+let yes: Bool = true
+let no: Bool = false
+function tot(v: T^1) -> T^0 = reduce(v, (+))
+function pick(p: Bool, q: Bool, x: Array<Float64 like I>) -> Float64 = if p then tot(guard(q, x)) else x(0)
+let taken = if yes then guard(yes, cf) |> compute else cf2
+let zeros = if yes then guard(no, cf) |> compute else cf2
+let other = if no then guard(yes, cf) |> compute else cf2
+let mapped = if yes then guard(yes, method_for(cf2) <@> lambda(v) -> v * 2.0) |> compute else cf
+let idle = if no then guard(yes, method_for(ci) <@> lambda(n: Int64) -> n / nil) |> compute else ci
+let in_call = if yes then tot(guard(yes, cf2)) else 0.0
+let idle_call = if no then tot(guard(yes, method_for(ci) <@> lambda(n: Int64) -> n / nil)) else 7
+let pick_on = pick(yes, yes, cf2)
+let pick_zero = pick(yes, no, cf2)
+let pick_else = pick(no, yes, cf2)
+// EXPECT: taken = [1.5, 0.0, -2.0]
+// EXPECT: zeros = [0.0, 0.0, 0.0]
+// EXPECT: other = [9.0, 4.0, 3.0]
+// EXPECT: mapped = [18.0, 8.0, 6.0]
+// EXPECT: idle = [4, 5, 6]
+// EXPECT: in_call = 16.0
+// EXPECT: idle_call = 7
+// EXPECT: pick_on = 16.0
+// EXPECT: pick_zero = 0.0
+// EXPECT: pick_else = 9.0

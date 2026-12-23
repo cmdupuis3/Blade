@@ -2071,8 +2071,11 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, Bui
         match buildLlvmShim clang dir with
         | Error e -> Error e
         | Ok (shimObj, shimIdentity) ->
+            // clang links as C here: outside Windows `pow`, `exp`, ... of the
+            // shim and of the lowered intrinsics live in libm, not in libc.
+            let mathLib = if Platforms.os = Platforms.Windows then "" else " -lm"
             let args =
-                $"{(llvmOptFlags ())}{llvmOrderedReductionsFlag} -Wno-override-module -o \"{exeFull}\" \"{llFull}\" \"{shimObj}\"{tilesArg}"
+                $"{(llvmOptFlags ())}{llvmOrderedReductionsFlag} -Wno-override-module -o \"{exeFull}\" \"{llFull}\" \"{shimObj}\"{tilesArg}{mathLib}"
             // Windows-only for the same reason as the g++ arm; a key that
             // cannot be built (unreadable .ll) just skips the cache, never
             // the compile.

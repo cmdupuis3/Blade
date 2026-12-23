@@ -5910,6 +5910,13 @@ let computeCopyInPlaceMuts (modul: IRModule) : Map<IRId, int> =
     let valueOf (id: IRId) =
         allValues.Force () |> List.tryPick (fun (i, v) -> if i = id then Some v else None)
     let subs = lazy (exprs |> List.collect allSubExprsWithExtents)
+    // A `compound`'s operands sit in a side table `exprs` does not hold. Its
+    // gather reads a named operand cell by cell; the one alias there is a
+    // SNAPSHOT (`let s = arr`, IRLift.snapshotTraversedNames), which a copy
+    // into arr's own pool while the predicate runs would show through (G410).
+    let compoundSnapshots =
+        lazy (modul.CompoundInits |> Map.toList |> List.collect (fun (_, (dense, mask)) -> letValuesIn dense @ letValuesIn mask)
+              |> List.choose (fun (_, v) -> match v with IRVar (src, _) -> Some src | _ -> None) |> Set.ofList)
     // (a) array-typed, dense, statically shaped, and owning a pool of its own.
     let candidates =
         modul.Bindings
@@ -5955,6 +5962,7 @@ let computeCopyInPlaceMuts (modul: IRModule) : Map<IRId, int> =
     |> List.choose (fun (mid, (at, dims)) ->
         // (b) sole ownership: no alias-shaped occurrence anywhere in the module.
         if exprs |> List.collect (fun e -> e :: Blade.Optimize.embeddedExtentExprs e) |> List.exists (occursOutsideBlessedPositions mid) then None
+        elif (compoundSnapshots.Force ()).Contains mid then None
         elif not (assignsOk mid at dims) then None
         else Some (mid, dims |> List.fold (*) 1))
     |> Map.ofList
@@ -6797,6 +6805,24 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
                 Option.toList owner
                 @ (allSubExprsWithExtents root |> List.choose (fun e -> match e with IRVar (id, _) -> Some id | _ -> None))
             else [])
+    // A `<$>` STAGE OVER AN ARRAY (gap G339) is an array, though its node types
+    // as the stage's scalar result, so it is neither a scalar let nor a scalar
+    // return below. Over a let of this scope that is stored it is an ordinary
+    // map with a pool and an extents table of its own (genComputeBinding's
+    // concrete-array arm), which stops propagation; over a choice, a guard or
+    // a deferred name the result may borrow an operand's extents, so what it
+    // reads is pinned.
+    let isStage (v: IRExpr) = Blade.IRLift.isArrayStage v
+    let stageOwnsPool (v: IRExpr) =
+        match v with
+        | IRFunctorMap (_, IRVar (src, _)) | IRCompute (IRFunctorMap (_, IRVar (src, _))) when isStage v ->
+            scopeLets |> List.exists (fun (id, value) ->
+                id = src
+                && (match value with
+                    | IRCompute (IRVar _) -> false
+                    | IRCompute _ | IRArrayLit _ -> true
+                    | _ -> false))
+        | _ -> false
     // Function-scope return seed. A scalar/unit return provably cannot carry
     // array storage, so it contributes nothing -- without that narrowing
     // `return reduce(B, +)` would pin every `|> compute` temporary in the helper
@@ -6824,6 +6850,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
             | IRCompute (IRApplyCombinator _ as map) when isFreshPoolForm map -> []
             | IRArrayLit _ -> []
             | e when copiedSparseChoice e || returnsFreshChoice e -> []
+            | e when isStage e -> if stageOwnsPool e then [] else collectVarRefsIR e |> Set.toList
             // `return f(x, y, z)` where f is a FreshPool callee: the returned
             // wrapper is a fresh pool with its own extents, so it can alias
             // none of the argument bindings -- and the fallthrough return arm
@@ -6879,6 +6906,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
     // (measured: the demean / normalize shape leaked its input-sized pool
     // per invocation).
     let scalarValued (value: IRExpr) =
+        if isStage value then false else
         match inferExprType value with
         | IRTScalar _ | IRTUnit -> true
         | _ -> false
@@ -6897,7 +6925,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
     let rec propagate (acc: Set<IRId>) =
         let acc' =
             scopeLets |> List.fold (fun s (id, value) ->
-                let ownsPool = isFreshPoolForm value || copiedMoveSource id value
+                let ownsPool = isFreshPoolForm value || copiedMoveSource id value || stageOwnsPool value
                 if Set.contains id s && not (ownsPool && not (contentsCarry value)) && not (scalarValued value)
                 then Set.union s (collectVarRefsIR value)
                 else s) acc
@@ -7464,6 +7492,79 @@ let releaseInlinePools (ind: string) (names: Map<IRId, string>) (pools: IRExpr l
             $"{ind}// lifetime region `{call}` (an inlined call or an early release) closes here; its pool `{n}` is released at that return boundary" :: lines
         | _ -> Blade.Failure.internalError "C++ generator (pool release)" "IRReleasePools: an owned pool must be a binding reference")
 
+/// The length of each row of a two-level (ragged / DepIdx) literal: a bracketed
+/// row's own cell count, a computed row's (`[[1], xs]`) static extent. None for a
+/// row whose length only the run knows, or that is not a plain rank-1 array.
+let private raggedLiteralRowLengths (rows: IRExpr list) : int option list =
+    rows |> List.map (fun row ->
+        match row with
+        | IRArrayLit (cells, _) -> Some cells.Length
+        | _ ->
+            match stripUnits (inferExprType row) with
+            | ArrayElem { IndexTypes = [ ix ] } when ix.IxKind = IxKPlain && ix.Rank = 1 && ix.Symmetry = SymNone ->
+                tryEvalIntIR ix.Extent |> Option.map int
+            | _ -> None)
+
+/// A RAGGED OR DEPIDX LITERAL OF COMPUTED CELLS (gap G572): tuples, structs,
+/// sum-type values, Strings, complex values, names, calls, arithmetic, and rows
+/// that are themselves computed. One statement a cell, in source order, exactly
+/// as the rectangular path below stores such a cell: the store converts a
+/// `make_tuple` of literals to the declared element, which a braced initializer
+/// would refuse as narrowing. The cells live in one heap pool under a row table
+/// -- the layout a ragged map's result has -- owned by the enclosing scope, so a
+/// literal that is returned outlives the frame. The tables stay static.
+///
+/// Error: the literal has a shape the wrapper cannot hold (a third bracket
+/// level, a row of unknown length).
+let private genRaggedCells (ctx: CodeGenContext) (varName: string) (sourceName: string) (rows: IRExpr list) (arrType: IRArrayType) : Result<string list, string> =
+    let ind = indentStr ctx
+    let elemType = elemTypeToCpp arrType.ElemType
+    let lengths = raggedLiteralRowLengths rows
+    let nested =
+        arrType.IndexTypes.Length <> 2
+        || rows |> List.exists (fun row ->
+            match row with
+            | IRArrayLit (cells, _) ->
+                cells |> List.exists (fun c -> match stripUnits (inferExprType c) with ArrayElem _ -> true | _ -> false)
+            | _ -> false)
+    if nested then Error "it nests deeper than its two levels of rows and cells"
+    elif lengths |> List.exists Option.isNone then
+        Error "one of its rows is a computed array whose length is not static -- write the row's cells in brackets, or give the row a static Idx<n> extent"
+    else
+        let lens = lengths |> List.map Option.get
+        let offsets = lens |> List.scan (+) 0
+        let n = lens.Length
+        let table (xs: int list) = xs |> List.map string |> String.concat ", "
+        let pool = $"{varName}__pool"
+        let decls =
+            [ $"{ind}static constexpr const size_t {varName}_extents[1] = {{{n}}};"
+              $"{ind}static constexpr const size_t {varName}_lens[{n}] = {{{table lens}}};"
+              $"{ind}static constexpr const size_t {varName}_offsets[{n + 1}] = {{{table offsets}}};"
+              $"{ind}{elemType}* {pool} = new {elemType}[{max 1 (List.last offsets)}];"
+              $"{ind}{elemType}** {varName}__rows = new {elemType}*[{max 1 n}];"
+              $$"""{{ind}}for (size_t __ri = 0; __ri < {{n}}; __ri++) {"""
+              $"{ind}    {varName}__rows[__ri] = {pool} + {varName}_offsets[__ri];"
+              $"{ind}}}"
+              $"{ind}Ragged<{elemType}> {varName} = {{ {varName}__rows, {varName}_extents, {varName}_lens, {varName}_offsets }};" ]
+        let stores =
+            List.zip3 rows lens (List.take n offsets)
+            |> List.mapi (fun i (row, len, offset) ->
+                match row with
+                | IRArrayLit (cells, _) ->
+                    cells |> List.mapi (fun j cell -> $"{ind}{pool}[{offset + j}] = {exprToCpp ctx.VarNames cell};")
+                | _ ->
+                    // A computed row is COPIED, guarded like the rectangular
+                    // path's: its cells are the literal's own.
+                    let src = $"__cpsrc_{i}"
+                    [ $"{ind}{{"
+                      $"{ind}    const auto& {src} = ({exprToCpp ctx.VarNames row});"
+                      $"{ind}    if ({src}.extents[0] != {len}) {{ std::cerr << \"Blade runtime: array literal row [{i}] of '{sourceName}' has extent \" << {src}.extents[0] << \" in dim 0, but the declared type expects {len}\" << std::endl; blade_rt::panic(\"BL8006\", \"array literal extent mismatch\", {declPanicArgs ()}); }}"
+                      $"{ind}    for (size_t __cp0 = 0; __cp0 < {len}; __cp0++) {pool}[{offset} + __cp0] = {src}[__cp0];"
+                      $"{ind}}}" ])
+            |> List.concat
+        registerShapedAlloc varName "deallocate_ragged_storage" $"{varName}.data, {pool}"
+        Ok (decls @ stores)
+
 /// Generate code to allocate and initialize an array from literal values
 /// `sourceName` is the binding's BLADE name, for the runtime guard's message
 /// (the C++ spelling `varName` can be a rename, `a_extents_` / `M__x`).
@@ -7474,11 +7575,10 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
     
     // Ragged literal path (RaggedIdx-tagged inner index): emits offsets table,
     // flat backing buffer, and row-pointer table from the literal's structure.
-    // Storage is all STACK-allocated in the enclosing function's scope, which
-    // works only while the literal doesn't outlive its declaration scope
-    // (construct-print-exit in main()); returning it or storing it longer-lived
-    // needs upgrading to `new T[total]` / `new T*[n]` heap allocation -- local
-    // to this case, doesn't affect the type system.
+    // A literal of plain numbers is STACK-allocated in the enclosing function's
+    // scope, which works only while it doesn't outlive that scope
+    // (construct-print-exit in main()); returning one dangles (gap G595). Any
+    // other literal is genRaggedCells', on the heap.
     //
     // DepIdx-annotated literal path (DepIdx-inner-tagged index): the lens table
     // comes from evaluating the inner record's Extent formula (e.g. `Idx<3-i>`)
@@ -7510,7 +7610,8 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
                 else
                     let lens = lenResults |> List.map Option.get
                     // Verify literal row counts match the formula-computed lens.
-                    let actualRowLengths = computeRaggedRowLengths elements
+                    // (a computed row of unknown length counts as -1: a mismatch)
+                    let actualRowLengths = raggedLiteralRowLengths elements |> List.map (Option.defaultValue -1)
                     let mismatch =
                         actualRowLengths.Length <> lens.Length ||
                         List.zip actualRowLengths lens |> List.exists (fun (a, b) -> a <> b)
@@ -7522,7 +7623,9 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
                         let total = lens |> List.sum
                         let allValues = extractLiteralValues (IRArrayLit (elements, arrType))
                         if allValues.Length <> total then
-                            [refusalErrorLine ind ($"Blade codegen: DepIdx literal value count ({allValues.Length}) does not match sum of formula-computed lens ({total}) for binding '{varName}'")]
+                            match genRaggedCells ctx varName sourceName elements arrType with
+                            | Ok lines -> lines
+                            | Error why -> [refusalErrorLine ind ($"Blade codegen: the DepIdx literal of '{sourceName}' cannot be stored: {why}")]
                         else
                             // Layout is identical to ragged from here on.
                             let nRows = lens.Length
@@ -7558,9 +7661,11 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
         let total = rowLengths |> List.sum
         // Flat list of all element values, in row-major order
         let allValues = extractLiteralValues (IRArrayLit (elements, arrType))
-        if allValues.Length <> total then
-            // Sanity check: number of leaf values must match sum of row lengths.
-            [refusalErrorLine ind ($"Blade codegen: ragged literal value count ({allValues.Length}) does not match sum of row lengths ({total}) for binding '{varName}'")]
+        if allValues.Length <> total || n <> elements.Length then
+            // A cell that is not a plain number, or a row that is not bracketed.
+            match genRaggedCells ctx varName sourceName elements arrType with
+            | Ok lines -> lines
+            | Error why -> [refusalErrorLine ind ($"Blade codegen: the ragged literal of '{sourceName}' cannot be stored: {why}")]
         else
             let lensList = rowLengths |> List.map string |> String.concat ", "
             let offsets =

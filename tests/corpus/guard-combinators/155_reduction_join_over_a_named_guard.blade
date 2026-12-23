@@ -1,0 +1,17 @@
+// TEST: Reduction Join Over A Named Guard
+// G423, the join form: a named guard of an uncomputed map is the operand of
+// both legs of one reduction join, and of a named map both legs read. A join
+// shares a deferred MAP operand between its legs, but a guard is no share, so
+// it is evaluated into a private temporary before the joint traversal.
+type I = Idx<3>
+let on: Int64 = 1
+let a1: Array<Int64 like I> = [1, 2, 3]
+let ok = method_for(a1) <@> lambda(v) -> v * 2
+let h = guard(on > 0, ok)
+let (sum_h, sq_h) = reduce((method_for(h) <@> lambda(v) -> v) <&!> (method_for(h) <@> lambda(v) -> v * v), (+))
+let e = method_for(h) <@> lambda(v) -> v + 1
+let (sum_e, sq_e) = reduce((method_for(e) <@> lambda(v) -> v) <&!> (method_for(e) <@> lambda(v) -> v * v), (+))
+// EXPECT: sum_h = 12
+// EXPECT: sq_h = 56
+// EXPECT: sum_e = 15
+// EXPECT: sq_e = 83

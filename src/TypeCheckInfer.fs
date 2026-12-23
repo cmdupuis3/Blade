@@ -1599,78 +1599,12 @@ and inferIfExpr (env: TypeEnv) (cond: Expr) (thenBr: Expr) (elseBr: Expr) : Type
 
 // ---- Array literal ----
 and inferArrayLit (env: TypeEnv) (elems: Expr list) : TypeResult<TypedExpr> =
-    elems |> List.map (inferExpr env) |> sequenceResults |> Result.bind (fun tElems ->
-        // ROUND 6: literal-only elements take the width of a non-literal
-        // element of their class, else join to the widest default
-        // (adaptLiteralPeers); the class join below is unchanged.
-        adaptLiteralPeersChecked env tElems |> Result.bind (fun tElems ->
-        // Numeric LITERALS adopt the literal's joined element type (they
-        // have no committed type of their own: `[1, 2.5, 3]` is Float64,
-        // exactly as `let x: Float64 = 1` is). A non-literal VALUE never
-        // widens implicitly -- it meets the unification below as it is.
-        let tElems =
-            let isNumLit (e: TypedExpr) =
-                match e.Kind with
-                | TExprLit (LitInt _ | LitFloat _) -> true
-                | TExprUnaryOp (OpNeg, { Kind = TExprLit (LitInt _ | LitFloat _) }) -> true
-                | _ -> false
-            let prims =
-                tElems |> List.map (fun e ->
-                    match env.Shared.Subst.Resolve e.Type with
-                    | IRTScalar et -> Some et
-                    | _ -> None)
-            if tElems.Length >= 2 && prims |> List.forall Option.isSome && tElems |> List.exists isNumLit then
-                let joined =
-                    prims |> List.map Option.get
-                    |> List.reduce (fun a b -> match IR.promoteElemType a b with Some p -> p | None -> a)
-                let rec retype (e: TypedExpr) =
-                    match e.Kind with
-                    | TExprUnaryOp (OpNeg, inner) -> { e with Kind = TExprUnaryOp (OpNeg, retype inner); Type = IRTScalar joined }
-                    | _ -> { e with Type = IRTScalar joined }
-                tElems |> List.map (fun e ->
-                    if isNumLit e && (match env.Shared.Subst.Resolve e.Type with IRTScalar et -> et <> joined | _ -> false)
-                       && (match joined with ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 | ETInt32 | ETInt64 -> true | _ -> false)
-                    then retype e
-                    else e)
-            else tElems
-        // ONE ELEMENT TYPE. The literal's type is read off its FIRST element
-        // (inferArrayLitType), so every other element must agree with it:
-        // unified (numeric literals still widen together -- `[1, 2.5]` is
-        // Float64 -- through the literal-variable rules) with units judged
-        // on their own, like every other seam. Before this the rest were
-        // never looked at: `[a_m, b_s]` took meters, `[1.5, true]` printed
-        // [1.5, 1], two differently tagged rows stacked, and mixed Int/Float
-        // or mixed rank died in g++.
-        let unitsOf (t: IRType) =
-            match env.Shared.Subst.Resolve t with
-            | ArrayElem at -> IR.getUnits (env.Shared.Subst.Resolve at.ElemType)
-            | r -> IR.getUnits r
-        let disagreement =
-            match tElems with
-            | first :: rest ->
-                rest |> List.tryPick (fun e ->
-                    // Two nested SUB-LITERALS (rows written in brackets)
-                    // are the literal's own shape, which the ragged /
-                    // compact-simplex inference owns: `[[1, 2, 3], [4, 5],
-                    // [6]]` has rows of different types on purpose.
-                    let bothSubLiterals = first.Kind.IsTExprArrayLit && e.Kind.IsTExprArrayLit
-                    if bothSubLiterals then None else
-                    match unitsOf first.Type, unitsOf e.Type with
-                    | Some a, Some b when not (unitCompatible a b) || not (unitSameScale a b) ->
-                        Some (e, UnitMismatch ("the elements of an array literal", ppUnitSig a, ppUnitSig b))
-                    | _ ->
-                        match unify env.Shared.Subst (stripUnitsDeep env.Shared.Subst first.Type) (stripUnitsDeep env.Shared.Subst e.Type) with
-                        | Ok () -> None
-                        | Error _ ->
-                            Some (e, TypeMismatch (env.Shared.Subst.Resolve first.Type, env.Shared.Subst.Resolve e.Type)))
-            | [] -> None
-        match disagreement with
-        | Some (e, err) ->
-            if e.Span.StartLine > 0 then setCurrentExprSpan e.Span
-            Error err
-        | None ->
+    elems |> List.map (inferExpr env) |> sequenceResults
+    |> Result.bind (agreeRaggedRows env)
+    |> Result.bind (agreeElements env)
+    |> Result.map (fun tElems ->
         let arrTy = inferArrayLitType env.Shared.Builder tElems
-        Ok (mkTyped (TExprArrayLit (tElems, arrTy)) (mkArrayLike arrTy))))
+        mkTyped (TExprArrayLit (tElems, arrTy)) (mkArrayLike arrTy))
 
 // ---- Virtual arrays ----
 // Iteration-tagging: when the source index type carries a user-named tag

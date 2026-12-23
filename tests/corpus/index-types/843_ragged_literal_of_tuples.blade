@@ -1,0 +1,16 @@
+// TEST: A ragged literal of tuples is stored, read and printed
+// Gap G572: it type-checked and the interpreter printed it; the C++ lane refused
+// it (BL7004, "ragged literal value count (0) does not match sum of row lengths
+// (3)"), because it flattened a ragged literal's cells as plain numbers only.
+let rg = [[(1, 2.0)], [(3, 4.0), (5, 6.0)]]
+// EXPECT: rg = [[(1, 2.0)], [(3, 4.0), (5, 6.0)]]
+let curried = rg(1)(0)
+// EXPECT: curried = (3, 4.0)
+let second = rg(1, 0)[1]
+// EXPECT: second = 4.0
+let from_row = { let row = rg(1); row(1)[0] }
+// EXPECT: from_row = 5
+let nested = [[((1, 2.5), "a", true)], [((3, 4.5), "b", false), ((5, 6.5), "c", true)]]
+// EXPECT: nested = [[((1, 2.5), a, true)], [((3, 4.5), b, false), ((5, 6.5), c, true)]]
+let inner = nested(1, 1)[0][1]
+// EXPECT: inner = 6.5

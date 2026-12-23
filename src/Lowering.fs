@@ -506,6 +506,8 @@ let rec forceBareCombinatorLetsExcept (skip: Set<IRId>) (expr: IRExpr) : IRExpr 
             | IRApplyCombinator _ | IRComposeApply _ when Set.contains id skip -> value
             | IRApplyCombinator _ | IRComposeApply _ -> IRCompute value
             | v when isArrayWrapperValue v && not (Set.contains id skip) -> IRCompute v
+            // a stage over an array is a map (G339): evaluated at its binding
+            | IRFunctorMap _ when IRLift.isArrayStage value -> IRCompute value
             | _ -> forceBareCombinatorLetsExcept skip value
         let body' = forceBareCombinatorLetsExcept skip body
         if obj.ReferenceEquals(value', value) && obj.ReferenceEquals(body', body) then expr
@@ -592,6 +594,7 @@ let rec forceReturnCombinator (expr: IRExpr) : IRExpr =
     StackGuard.check "IR traversal" Blade.Ast.noSpan
     match expr with
     | IRApplyCombinator _ | IRComposeApply _ -> IRCompute expr
+    | IRFunctorMap _ when IRLift.isArrayStage expr -> IRCompute expr
     | IRLet (id, value, body) -> IRLet (id, value, forceReturnCombinator body)
     | IRIf (c, t, e) -> IRIf (c, forceReturnCombinator t, forceReturnCombinator e)
     | IRMatch (scrut, cases) ->
@@ -7934,7 +7937,7 @@ let private ifRuleJudge (ctx: IfRuleCtx) (span: Blade.Ast.Span) (topLevel: bool)
     | IRIf (_, t, f) when IRLift.ifNeedsOrderedArms ctx.View e ->
         if frame then
             refuseLowering span
-                "an `if` value that selects between computed arrays (a `|> compute`, or a deferred map held in a tuple) inside a function body, a lambda or a loop body: the compiled lanes have no owner for the taken arm's storage after the branch. Compute each array before the `if` (`let a = m |> compute`) and select between the names, or bind the `if` at the top level."
+                "an `if` value that selects between computed arrays (a `|> compute`, an array `guard`, or a deferred map held in a tuple) inside a function body, a lambda or a loop body: the compiled lanes have no owner for the taken arm's storage after the branch. Compute each array before the `if` (`let a = m |> compute`) and select between the names, or bind the `if` at the top level."
         else
             match ifRuleBadRead ctx t |> Option.orElse (ifRuleBadRead ctx f) with
             | Some id ->
