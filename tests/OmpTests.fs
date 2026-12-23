@@ -2581,7 +2581,9 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                      match lower src with
                      | Error e -> Error ($"lower failed: {e}")
                      | Ok ir ->
-                         let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir name
+                         // (the heads are compared as text, and each form
+                         // leaves a different lambda uncalled)
+                         let (cpp, _) = withUncalled (fun () -> CodeGen.genSelfContainedProgramFromIR ir name)
                          let srcAbs = Path.GetFullPath(Path.Combine(outputDir, sanitizeFileName (name + tag) + ".cpp"))
                          File.WriteAllText(srcAbs, cpp)
                          let exeAbs = Blade.Nullness.changeExtension srcAbs (if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out")
@@ -4418,7 +4420,12 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
              use _o = pinEnv "BLADE_ORBIT_SCATTER" scatter
              use _g = pinEnv "BLADE_TILE_TUNE" null
              use _t = pinEnv "BLADE_OMP_THREADS" threads
-             compileProgramModeWith false (rawBitTransform "\n    double s1 = " pokes rawScalars) outputDir (name + "_" + tag) src
+             // The reference walk is compiled without inlining: which of two NaN
+             // operands survives an addition is g++'s choice (payloads are
+             // outside the contract, formalism 2.4), and it swaps them in an
+             // inlined walk. Uninlined, the payload is the first one met.
+             let asWritten cpp = if tag = "walk" then "#pragma GCC optimize (\"no-inline\")\n" + cpp else cpp
+             compileProgramModeWith false (rawBitTransform "\n    double s1 = " pokes rawScalars >> Result.map asWritten) outputDir (name + "_" + tag) src
          let routeOf (cpp: string) (s: string) =
              let scattered = System.Text.RegularExpressions.Regex.IsMatch(cpp, $@"\b{s} = blade_scatter::scatter[23]<")
              let slotted = cpp.Contains $"__rslot_{s}[__i0] = "

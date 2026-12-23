@@ -3722,14 +3722,14 @@ let private cliSmokeNames (ctx: CliSmokeContext) : unit =
                 + "let s = reduce(method_for(range<Band>) <@> lambda(i, j) -> phi(i, j) * x((i : Nx)), (+))\n")
             let (code, out, err) = spawn dir [ "emit"; "c.blade" ]
             // A function's body follows its definition line: a file-scope
-            // `double gen(...) {`, or -- for one that reads a module binding,
+            // `static double gen(...) {`, or -- for one that reads a module binding,
             // like `phi` reading `w` -- a main-local `... phi = [&](...) -> double {`.
             let cppLine (fn: string) =
                 let lines = out.Split('\n')
                 lines
                 |> Array.tryFindIndex (fun l ->
                     let t = l.Trim()
-                    t.EndsWith "{" && (t.StartsWith $"double {fn}(" || t.Contains $" {fn} = [&]("))
+                    t.EndsWith "{" && (t.StartsWith $"static double {fn}(" || t.Contains $" {fn} = [&]("))
                 |> Option.map (fun i -> lines[i + 1 .. min (lines.Length - 1) (i + 4)] |> String.concat "\n")
                 |> Option.defaultValue ""
             let phiCpp, genCpp = cppLine "phi", cppLine "gen"
