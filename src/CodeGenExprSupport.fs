@@ -2841,6 +2841,55 @@ let foldVecLabel (kind: FoldVecKind) (k: int) : string =
         match kind with VecSum -> "sum" | VecDot -> "dot" | VecSq -> "self-dot" | VecDot3 -> "dot3"
     $"simd K-lanes({k}) {word}"
 
+// ---- The short form of the same fold (BLADE_SHORT_FOLDS; ledger G678) --------
+
+/// The length from which the lane tree stops being the ascending chain: two
+/// 32-byte vectors, 8 cells of double and 16 of float, whatever K. Below it
+/// `blade_fold::<kind><T, K>` returns the bits of `+0 + e(0) + e(1) + ..`; the
+/// argument is at `chain` in blade_fold_lanes.hpp.
+let shortFoldLimit (elemStr: string) : int64 = if elemStr = "float" then 16L else 8L
+
+/// May a dot-class fold over `nExpr` cells (the call's own count text) be
+/// emitted as the inline chain? `Ok n` with the literal count, else the first
+/// failed condition.
+let shortFoldAdmission (elemStr: string) (nExpr: string) : Result<int64, string> =
+    let digits = if nExpr.StartsWith "(size_t)" then nExpr.Substring 8 else nExpr
+    let (known, n) = System.Int64.TryParse digits
+    let limit = shortFoldLimit elemStr
+    Blade.OptimizeGates.admission {
+        do! Blade.OptimizeGates.require (Blade.OptimizeGates.shortFoldsEnabled ()) "disabled by BLADE_SHORT_FOLDS"
+        do! Blade.OptimizeGates.require (foldVecElem elemStr) "the element type has no lane routine"
+        do! Blade.OptimizeGates.require known "the length is known only at run time"
+        do! Blade.OptimizeGates.require (n >= 1L) "the fold has no cell"
+        do! Blade.OptimizeGates.require (n < limit) $"{n} cells: from {limit} cells of {elemStr} the lane tree adds in another order than the ascending chain"
+        return n
+    }
+
+/// The C++ of the inline chain: `blade_fold::chain<T, n>::<kind>(p0, p1, ..)`.
+let shortFoldCall (elemStr: string) (n: int64) (kind: FoldVecKind) (ptrs: string list) : string =
+    let args = String.concat ", " ptrs
+    $"blade_fold::chain<{elemStr}, {n}>::{(foldVecKindName kind)}({args})"
+
+/// `blade plan`'s line for one dot-class fold (rule `short-fold`).
+let recordShortFold (subject: string) (verdict: Result<int64, string>) (where: string) : unit =
+    match verdict with
+    | Ok n ->
+        recordCodegenDecision "short-fold" subject Blade.Effects.Applied
+            [ $"{n} cells: the inline ascending chain, the same bits as the lane routine at this length"; where ]
+    | Error why ->
+        recordCodegenDecision "short-fold" subject (Blade.Effects.Declined why) [ "the fold calls the K-lane routine"; where ]
+
+/// The expression of a dot-class fold over `nExpr` cells from `ptrs`, with its
+/// census label: the inline chain where the length admits it, else the K-lane
+/// routine. Records the `short-fold` decision; the caller records `fold-form`
+/// and marks `foldLanesUsedCell` (both forms live in blade_fold_lanes.hpp).
+let foldVecExpr (subject: string) (where: string) (elemStr: string) (k: int) (kind: FoldVecKind) (ptrs: string list) (nExpr: string) : string * string =
+    let verdict = shortFoldAdmission elemStr nExpr
+    recordShortFold subject verdict where
+    match verdict with
+    | Ok n -> (shortFoldCall elemStr n kind ptrs, $"inline chain({n}) {(foldVecKindName kind)}")
+    | Error _ -> (foldVecCall elemStr k kind ptrs nExpr, foldVecLabel kind k)
+
 /// Is `lvl` a plain rectangular sweep a fold may take a lane / simd / vector
 /// form over -- no bound dependencies, no strict offset, not a fused joint
 /// level, not a tabulated (compound / sparse) axis, no Reynolds body, no MPI

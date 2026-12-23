@@ -688,7 +688,7 @@ let private cliVerbsUsageLaterCases : CliCase list =
           Args = [ "plan"; "cov.blade" ]
           Expect =
             [ ExitIs 0; OutHas "[symmetric-storage v1] r"; OutHas "[triangular-iteration v1] r"
-              OutLacks "0 optimization decision(s)" ] }
+              OutLacks "-- 0 optimization decision(s)" ] }
       { cliCase with
           Name = "cli: `plan --json` carries them in the unchanged decision schema"
           Args = [ "plan"; "cov.blade"; "--json" ]
@@ -860,6 +860,22 @@ let private cliVerbsPoolCases (poolEnv: string -> (string | null) -> (string * (
             [ ExitIs 0
               OutHas "\"build\":{\"pool_retain\":{\"arm\":\"pair\",\"setting\":\"16:48\""
               OutHas "\"max_block\":16777216,\"budget\":50331648,\"budget_scope\":\"per-thread\",\"runtime\":\"cpp-blade_pool\"" ] }
+      { cliCase with
+          Name = "cli: `plan` build line names the small-block cache of BLADE_POOL_RETAIN=small (gap G677)"
+          Args = [ "plan"; "cov.blade" ]
+          Env = poolEnv emptyToolchain "small"
+          Expect =
+            [ ExitIs 0
+              LineStarts ("build: ", "build: pool retention: BLADE_POOL_RETAIN=small (env BLADE_POOL_RETAIN) -> 32 MB / 64 MB per thread (the default limits); small-block cache on (opt-in): ") ]
+          Detail = LineErr "build: " }
+      { cliCase with
+          Name = "cli: `plan --json` carries small_block beside the limits of 1+small"
+          Args = [ "plan"; "cov.blade"; "--json" ]
+          Env = poolEnv emptyToolchain "1+small"
+          Expect =
+            [ ExitIs 0
+              OutHas "\"arm\":\"retain\",\"setting\":\"1+small\""
+              OutHas "\"small_block\":512," ] }
       { cliCase with
           Name = "cli: `plan` reads a malformed retention pair (max > budget) as the default, with a warning"
           Args = [ "plan"; "cov.blade" ]

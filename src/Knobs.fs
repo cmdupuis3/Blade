@@ -400,6 +400,9 @@ let oneCellRead =
 let privateMirror =
     gateOn "BLADE_PRIVATE_MIRROR" []
         "Private mirror: a computed pair space under a declared dense layout, its pair law proved exact, is compiled as its triangle and reconstructed."
+let shortFolds =
+    gateOn "BLADE_SHORT_FOLDS" []
+        "Short folds: a dot-class fold of a known length below two vectors is an inline chain, not a call of the lane routine."
 let orbitActions =
     gateOn "BLADE_ORBIT_ACTIONS" [ v "strict" "strict builds only (a licensed build keeps the licensed walk)" ]
         "The rank-2 row orbit action: one pass over the canonical cells feeds every weighted row chain."
@@ -516,9 +519,10 @@ let poolRetain =
           v "0 / off / false" "the pre-wave-6 limits, 4 MB / 8 MB"
           v "1 / on / true" "the probe arm, 64 MB / 96 MB"
           v "<maxMB>:<budgetMB>" "an explicit pair, 0 < max <= budget <= 1048576"
+          v "small / <policy>+small" "the default limits, or that policy's, and the small-block cache: freed blocks of at most 512 B are kept too"
           v "<other>" "the default, with a warning" ]
         (ClearedAndPinned "default") Persisted true
-        "The runtime allocator's pool-retention policy: the largest retained block and the retained-bytes budget."
+        "The runtime allocator's pool-retention policy: the largest retained block, the retained-bytes budget, and the opt-in small-block cache."
 let ownedMove =
     armOn "BLADE_OWNED_MOVE" []
         "The owned move: a whole-array reassignment of an owning binding frees its previous pool and takes the new one."
@@ -713,7 +717,7 @@ let all : Knob list =
       keyedProjection; transposeElide; callElide; recompute; recFront; recWindow; groupView
       groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; modeProductDest; haloCache
       foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; syrkTile; antisymTile; simplexTile; tileTune
-      orbitFold; domainDiagonal; foldLanes; foldRowSlots; orbitScatter; orbitPull
+      orbitFold; domainDiagonal; foldLanes; shortFolds; foldRowSlots; orbitScatter; orbitPull
       orbitActions; joinThreads; march; fpContract; stdlib; printSelection; printForm; printBits
       tileCache; tileCacheVerbose; runRecord; poolRetain; ownedMove; workspaceCensus
       privateSpool; llvm; llvmClang; exeCache; pch; toolchainFile; perfCounters

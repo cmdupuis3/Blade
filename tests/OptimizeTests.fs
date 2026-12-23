@@ -7360,6 +7360,18 @@ let private planFoldLanesThreadedSrc =
     + "let chain = reduce(method_for(a) <@> lambda(v) -> (v + 1.0) * v, lambda(p, q) where omp -> p + q, 0.0)\n"
     + "let comm_kernel = reduce(method_for(zip(a, b)) <@> lambda(x, y) -> x * y, myAdd, 0.0)\n"
 
+/// Folds of a known short length (rule `short-fold`, ledger G678): 7 cells of
+/// Float64 are admitted, 8 are not; Float32's limit is 16.
+let private planShortFoldSrc =
+    "type S7 = Idx<7>\ntype S8 = Idx<8>\n"
+    + "let a = method_for(range<S7>) <@> lambda(i) -> Float64(Int64(i) % 5 - 2) |> compute\n"
+    + "let b = method_for(range<S8>) <@> lambda(i) -> Float64(Int64(i) % 5 - 2) |> compute\n"
+    + "let f = method_for(range<S8>) <@> lambda(i) -> Float32(Int64(i) % 5 - 2) |> compute\n"
+    + "let short7 = prodsum(a, a)\n"
+    + "let long8 = prodsum(b, b)\n"
+    + "let short8f = prodsum(f, f)\n"
+    + "let short_reduce = reduce(method_for(zip(a, a)) <@> lambda(x, y) -> x * y, (+))\n"
+
 // --- THE ROW ORBIT ACTION (round 3, D-P2 / gap G73) ------------------------
 // `prelude` follows the declarations, `between` sits between the weight `v` and the action
 // `u`, whose cell term is `body` and whose fold is `kernSeed`. `bump` writes
@@ -8062,6 +8074,29 @@ let private planCases () =
           planCase "plan_fold_lanes_threads_off_dot" planFoldLanesThreadedSrc "fold-form"
               (fun d -> applied d && d.Subject = "dot_ab" && evidenceMentioning "fold form: simd K-lanes(8) dot" d)
               "BLADE_OMP_THREADS=1: the serial vector tree over the whole sweep")))
+      // The short form of the same folds (G678): the inline ascending chain.
+      pinBlas "0" (fun () ->
+       withGate "BLADE_FOLD_LANES" null (fun () ->
+        withGate "BLADE_SHORT_FOLDS" null (fun () ->
+          [ planCase "plan_short_fold_prodsum_applied" planShortFoldSrc "short-fold"
+                (fun d -> applied d && d.Subject = "short7" && evidenceMentioning "7 cells: the inline ascending chain" d)
+                "prodsum over 7 Float64 cells: the inline chain"
+            planCase "plan_short_fold_float32_limit" planShortFoldSrc "short-fold"
+                (fun d -> applied d && d.Subject = "short8f" && evidenceMentioning "8 cells: the inline ascending chain" d)
+                "prodsum over 8 Float32 cells: the inline chain"
+            planCase "plan_short_fold_reduce_applied" planShortFoldSrc "short-fold"
+                (fun d -> applied d && d.Subject = "short_reduce" && evidenceMentioning "7 cells: the inline ascending chain" d)
+                "reduce over zip(a, a) <@> x * y, 7 cells: the inline chain"
+            planCase "plan_short_fold_declined_length" planShortFoldSrc "short-fold"
+                (fun d -> d.Subject = "long8" && declinedMentioning "8 cells: from 8 cells of double" d)
+                "prodsum over 8 Float64 cells keeps the lane routine" ]
+          |> List.forall id)))
+      pinBlas "0" (fun () ->
+       withGate "BLADE_FOLD_LANES" null (fun () ->
+        withGate "BLADE_SHORT_FOLDS" "0" (fun () ->
+          planCase "plan_short_fold_declined_knob" planShortFoldSrc "short-fold"
+              (fun d -> d.Subject = "short7" && declinedMentioning "disabled by BLADE_SHORT_FOLDS" d)
+              "BLADE_SHORT_FOLDS=0 keeps the lane routine")))
       // The orbit-class fold (src/OrbitFold.fs; bench M4): the logical sum
       // over a compact pool, regrouped by orbit class under the licence.
       // (the rank-2 orbit pass itself: compact row classes, which would

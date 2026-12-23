@@ -4759,6 +4759,61 @@ int main(void) {
 }
 """
 
+/// BLADE_POOL_RETAIN=small (gap G677) through the real shim source: freed
+/// payloads of at most 512 bytes are kept, eight a rounded size; the block that
+/// comes back is the one released, 64-byte aligned, and never one still live.
+let private shimSmallDriver = """
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+void *blade_alloc_cells(long long n, long long cellBytes);
+void blade_free(void *p);
+void blade_pool_small_stats(long long *out);
+static int pass = 0, total = 0;
+static void check(const char *name, int ok) {
+    total++;
+    if (ok) { pass++; printf("  [PASS]: %s\n", name); } else printf("  [FAIL]: %s\n", name);
+}
+static long long st(int k) { long long s[4]; blade_pool_small_stats(s); return s[k]; }
+static void after_shim_flush(void) {
+    printf("  [atexit]: small_left=%lld\n", st(1) - st(0) - st(2));
+    fflush(stdout);
+}
+int main(void) {
+    double *m[20], *a, *b, *c;
+    long long r0, t0;
+    int k, l, i, distinct = 1, values = 1, aligned = 1;
+    atexit(after_shim_flush);              /* before the shim's: runs AFTER it */
+    check("small_on", st(3) == 1);
+    a = (double *)blade_alloc_cells(9, 8);
+    r0 = st(0);
+    blade_free(a);
+    b = (double *)blade_alloc_cells(9, 8);
+    check("small_9_cells_reused", b == a && st(0) == r0 + 1);
+    c = (double *)blade_alloc_cells(17, 8);        /* 136 -> 192 bytes: another size */
+    check("small_other_size_is_a_miss", c != b && st(0) == r0 + 1);
+    blade_free(b);
+    blade_free(c);
+    for (k = 0; k < 20; k++) {
+        m[k] = (double *)blade_alloc_cells(16, 8);
+        if (((uintptr_t)m[k] & 63) != 0) aligned = 0;
+        for (i = 0; i < 16; i++) m[k][i] = 100.0 * k + i;
+        for (l = 0; l < k; l++) if (m[l] == m[k]) distinct = 0;
+    }
+    for (k = 0; k < 20; k++) for (i = 0; i < 16; i++) if (m[k][i] != 100.0 * k + i) values = 0;
+    check("small_live_blocks_distinct_aligned", distinct && values && aligned);
+    t0 = st(1);
+    for (k = 0; k < 20; k++) blade_free(m[k]);
+    check("small_keeps_at_most_eight_a_size", st(1) - t0 <= 8);
+    t0 = st(1);
+    a = (double *)blade_alloc_cells(65, 8);
+    blade_free(a);
+    check("small_65_cells_not_kept", st(1) == t0);
+    printf("SHIM SMALL TESTS: %d/%d passed\n", pass, total);
+    return pass == total ? 0 : 1;
+}
+"""
+
 let runLlvmRuntimeShimTests () : BlockResult =
     printHeader "LLVM Runtime Shim (object identity, retained-block cache)"
     let block = "LLVM Runtime Shim"
@@ -4901,6 +4956,24 @@ let runLlvmRuntimeShimTests () : BlockResult =
                 let evictLine = if keptExpected then "evicted_at_exit=1" else "evicted_at_exit=0"
                 let ok = code = 0 && out.Contains "SHIM RETAIN TESTS:" && not (out.Contains "[FAIL]") && out.Contains evictLine
                 record name ok ($"exit {code}; wanted {evictLine}")
+    // (c) The small-block cache (gap G677): its own define and object, and the
+    // allocator under it. Everything kept is freed by the exit flush.
+    (match buildWith (Some "default"), buildWith (Some "small") with
+     | (_, Ok (o0, i0)), (ds, Ok (os, is')) ->
+         record "pool_retain_small_shim_define_and_identity" (ds = " -DBLADE_POOL_SMALL=1" && os <> o0 && is' <> i0) $"'{ds}'"
+     | _ -> record "pool_retain_small_shim_define_and_identity" false "a shim build under BLADE_POOL_RETAIN=small failed")
+    (let smallDriver = Path.Combine(dir, "shim_small_driver.c")
+     File.WriteAllText(smallDriver, shimSmallDriver)
+     let exe = Path.Combine(dir, $"shim_small{Platforms.exeExtension}")
+     match Build.runProc clang ($"-O2 -DBLADE_POOL_CACHE_STATS=1 -DBLADE_POOL_SMALL=1 -o \"{exe}\" \"{smallDriver}\" \"{shimSrc}\"{Build.clangLibmArg}") 120000 with
+     | Error e -> record "shim_pool_small" false ($"driver compile failed: {e}")
+     | Ok () ->
+         match runExeCapture exe with
+         | Error e -> record "shim_pool_small" false e
+         | Ok (code, out, _) ->
+             printf "%s" out
+             let ok = code = 0 && out.Contains "SHIM SMALL TESTS:" && not (out.Contains "[FAIL]") && out.Contains "small_left=0"
+             record "shim_pool_small" ok ($"exit {code}"))
     printFooter block [ $"{passed} passed"; $"{failed} failed"; "0 skipped" ]
     { Block = block; Passed = passed; Failed = failed; Skipped = 0; FailedNames = failedNames }
 

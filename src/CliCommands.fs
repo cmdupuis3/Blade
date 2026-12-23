@@ -1122,6 +1122,10 @@ let internal llvmLaneDecision (d: Blade.Effects.Decision) : Blade.Effects.Decisi
                              $"C++ lane {cppForm}" ] @ List.tail (if d.Evidence.IsEmpty then [ "" ] else d.Evidence) }
     | "microkernel" | "tile-cache" when d.Outcome = Blade.Effects.Applied ->
         declined $"C++-lane {d.Rule}: the LLVM lane emits its own loop nest" []
+    // The short form replaces a call of the C++ lane's fold routine. This lane
+    // has no such routine (EmitLlvm.emitProdSum, emitReduce).
+    | "short-fold" ->
+        declined "C++-lane short-fold: the LLVM lane calls no fold routine, every fold is a loop in place, with a constant trip count when the length is known" []
     // The compound REPRESENTATION (rule `compound`, bench gap G9) holds for
     // both lanes as recorded: the LLVM lane emits exactly the compounds the
     // C++ lane compacts (a rank-1 mask over one dense axis, no trailing dims
@@ -1330,11 +1334,12 @@ let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
                         match retention.Malformed with
                         | Some v -> Blade.Effects.Decisions.jsonString v
                         | None -> "null"
+                    let smallJs = if retention.Small then $"\"small_block\":{Blade.Toolchain.poolSmallBlockBytes}," else ""
                     let poolRuntime =
                         match poolLane with
                         | Blade.Toolchain.PoolLaneLlvm -> "llvm-shim"
                         | Blade.Toolchain.PoolLaneCpp -> "cpp-blade_pool"
-                    $",\"build\":{{\"pool_retain\":{{\"arm\":\"{retention.Arm}\",\"setting\":{Blade.Effects.Decisions.jsonString retention.Setting},\"source\":{Blade.Effects.Decisions.jsonString retention.Source},\"max_block\":{retention.MaxBlockBytes},\"budget\":{retention.BudgetBytes},\"budget_scope\":\"{Blade.Toolchain.poolBudgetScope poolLane}\",\"runtime\":\"{poolRuntime}\",\"malformed\":{malformed}}},\"print_form\":{Blade.Effects.Decisions.jsonString (Blade.PrintForm.describe ())}}}"
+                    $",\"build\":{{\"pool_retain\":{{\"arm\":\"{retention.Arm}\",\"setting\":{Blade.Effects.Decisions.jsonString retention.Setting},\"source\":{Blade.Effects.Decisions.jsonString retention.Source},\"max_block\":{retention.MaxBlockBytes},\"budget\":{retention.BudgetBytes},\"budget_scope\":\"{Blade.Toolchain.poolBudgetScope poolLane}\",\"runtime\":\"{poolRuntime}\",{smallJs}\"malformed\":{malformed}}},\"print_form\":{Blade.Effects.Decisions.jsonString (Blade.PrintForm.describe ())}}}"
                 // `{"file":..,"decisions":[..]}` -> add the manifest as a sibling.
                 let claimsJs =
                     let cjs = Blade.Effects.Decisions.renderJson filePath claims

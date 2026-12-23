@@ -922,8 +922,8 @@ let private ompThreadsKnobCases : (string * string * string list * string list) 
       // form: this arm's lines may be space-joined into a kernel-body IIFE).
       ("knob_map_licensed_fold_simd_and_census",
        arr + "let s = reduce(method_for(A) <@> lambda(a) where omp(a: 1) -> a * a, (+))\n",
-       // A self-dot body: the vector form since M9; the census line stays.
-       [ "/* [omp] requested but emitted serial: BLADE_OMP_THREADS=1"; "blade_fold::sq<double, 8>(" ],
+       // A self-dot body over seven cells: the inline chain (G678); the census line stays.
+       [ "/* [omp] requested but emitted serial: BLADE_OMP_THREADS=1"; "blade_fold::chain<double, 7>::sq(" ],
        [ "#pragma omp parallel"; "omp_get_"; "outer level chunked" ])
       // `axes = 2` for the reason spelled out at `reduce_over_computation_chunked`:
       // without it this is a partial fold that never had a chunk plan to drop,
@@ -1499,7 +1499,13 @@ let private rowSlotCases : (string * (string * string) list * string * (Blade.Ef
        [ "const double __rv = __rrow[0];" ], [ "blade_fold::sum<"; "BLADE_OMP_SIMD_REDUCTION" ])
       ("row_view_licensed_singleton_rows_seeded", [],
        rowViewSrcRC 521 1 "reduce(u(i), (+), 0.25)" rowSlotOmpOuter,
-       rowViewLicensed, "fold-form applied: a seeded one-cell row is seed + sum(row, 1)",
+       (fun d -> d.Rule = "fold-form" && d.Outcome = Blade.Effects.Applied
+                 && d.Evidence |> List.exists (fun e -> e.StartsWith "fold form: threaded(Path B chunks, blade_fold::chain<double, 1> per row: licensed row-view folds")),
+       "fold-form applied: a seeded one-cell row is seed + sum(row, 1), the inline chain (G678)",
+       [ "const double __rv = (0.25) + blade_fold::chain<double, 1>::sum(__rrow);" ], [ "blade_fold::sum<" ])
+      ("row_view_licensed_singleton_rows_seeded_short_folds_off", [ ("BLADE_SHORT_FOLDS", "0") ],
+       rowViewSrcRC 521 1 "reduce(u(i), (+), 0.25)" rowSlotOmpOuter,
+       rowViewLicensed, "BLADE_SHORT_FOLDS=0: the same row through the lane routine",
        [ "const double __rv = (0.25) + blade_fold::sum<double, 8>(__rrow, (size_t)1);" ], [])
       ("row_view_licensed_lanes_knob_k4", [ ("BLADE_FOLD_LANES", "4") ],
        rowViewSrc 521 "reduce(u(i), (+))" rowSlotOmpOuter,

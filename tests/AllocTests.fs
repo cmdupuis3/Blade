@@ -18,16 +18,19 @@ open Blade.Tests.TestHarness
 /// the binary must find the header to have read (BLADE_POOL_TEST_MAX /
 /// _BUDGET). `default` passes nothing; `32:64` is a block cap BELOW the 48 MB
 /// recur trajectory, so that release keeps today's path (freed at once).
+/// `small` (gap G677) keeps the default limits and compiles the small-block
+/// cache in; that binary runs the small-block checks only.
 let private poolPolicies () : (string * string * string) list =
     let build (label: string) (suffix: string) (setting: string option) =
         let p = Toolchain.parsePoolRetention setting "test"
         let defs = Toolchain.poolRetentionDefines p |> List.map (fun (n, b) -> $" -D{n}={b}") |> String.concat ""
-        let expect = if p.IsDefault then "" else $" -DBLADE_POOL_TEST_MAX={p.MaxBlockBytes} -DBLADE_POOL_TEST_BUDGET={p.BudgetBytes}"
+        let expect = if p.IsDefault || p.Arm = "small" then "" else $" -DBLADE_POOL_TEST_MAX={p.MaxBlockBytes} -DBLADE_POOL_TEST_BUDGET={p.BudgetBytes}"
         (label, suffix, defs + expect)
     [ build "default" "" None
       build "BLADE_POOL_RETAIN=0" "_off" (Some "0")
       build "BLADE_POOL_RETAIN=1" "_retain1" (Some "1")
-      build "BLADE_POOL_RETAIN=32:64" "_retain32_64" (Some "32:64") ]
+      build "BLADE_POOL_RETAIN=32:64" "_retain32_64" (Some "32:64")
+      build "BLADE_POOL_RETAIN=small" "_small" (Some "small") ]
 
 /// Run the standalone C++ allocation-layout test suite (cpp/alloc_layout_tests.cpp).
 ///

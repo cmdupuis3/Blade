@@ -193,7 +193,10 @@ let runOwnedMoveTests () : BlockResult =
           "123_join_tables_and_arm_arrays_freed.blade", "memfree/123 (G515, G518, G519)", "total = 2500.0", "total = 156.0"
           "125_returned_nested_recursion_handed_out.blade", "memfree/125 (G523)", "total = 1346125.28549576", "total = 10629.2695808411"
           "127_keyed_arrays_have_one_owner.blade", "memfree/127 (G527)", "total = 1143877", "total = 96520"
-          "129_keyed_maps_outlive_their_source.blade", "memfree/129 (G527)", "total = 48860", "total = 4526" ] do
+          "129_keyed_maps_outlive_their_source.blade", "memfree/129 (G527)", "total = 48860", "total = 4526"
+          // (the printed totals have more digits: the pins stop before the last ones)
+          "281_step_kernel_captures_freed.blade", "memfree/281 (G675)", "total = 4561.5686035", "total = 384.156860351"
+          "283_step_block_call_arguments_freed.blade", "memfree/283 (G676)", "total = 54407.407226", "total = 5368.740722" ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail gaps "corpus file not found"
          | Some src ->
@@ -217,7 +220,9 @@ let runOwnedMoveTests () : BlockResult =
           "121_kernel_rows_that_are_views_stay.blade", "memfree/121 (G518): rows that may be views are not freed", [ "again = 143.0" ]
           "124_borrowed_sides_and_static_tables_stay.blade", "memfree/124 (G515, G518, G519): borrowed arrays, views and static tables are not freed", [ "handed = 30.0"; "kept = 64.0"; "viewed = 12.0"; "statics = 35.0"; "rows = 45.0"; "twice = 6.0" ]
           "126_returned_recursion_copy_controls.blade", "memfree/126 (G523): a copy a view or a keeper still needs stays a copy", [ "result = 105.0"; "after = 103.0"; "saved_sum = 9.0" ]
-          "128_keyed_arrays_moved_or_chosen.blade", "memfree/128 (G527): moved, chosen and tupled keyed arrays are not freed early", [ "m = 369"; "even = 393"; "odd = 405" ] ] do
+          "128_keyed_arrays_moved_or_chosen.blade", "memfree/128 (G527): moved, chosen and tupled keyed arrays are not freed early", [ "m = 369"; "even = 393"; "odd = 405" ]
+          "282_step_kernel_capture_controls.blade", "memfree/282 (G675): what a step's kernel read and something later names stays alive", [ "f2 = 5.9375"; "again = 14.453125"; "sum_kept = 9.84375" ]
+          "284_step_block_call_argument_controls.blade", "memfree/284 (G676): a call argument handed on, kept or ordered is safe", [ "h = 75.9375"; "k = 8.0625"; "o = 11.958984375"; "sum_saved = 4.0625" ] ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail what "corpus file not found"
          | Some src ->

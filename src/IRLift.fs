@@ -2468,6 +2468,16 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
             let ty = typeOf forced
             wrapLets (peeled @ [ (id, ty, forced) ]) (withAssignParts expr (target, IRVar (id, ty)))
         else withAssignParts expr (target, v')
+    // A CELL's store (a scalar recursion's step, `x(n) = ..`) whose value folds a
+    // map, written in the value or bound by a let of its block: neither has an
+    // expression rendering, so the lets go ahead of the store, where they are
+    // statements. A value that holds none keeps its form.
+    | IRAssign (target, v) when (match typeOf v with ArrayElem _ -> false | _ -> true) ->
+        let v' = liftExpr lc v
+        if foldSeedNeedsBinding v' && not (lc.MayWrite target) then
+            let (tailLets, tail) = liftFoldSeed builder v'
+            wrapLets tailLets (withAssignParts expr (target, tail))
+        else withAssignParts expr (target, v')
     | IRAssignAt (t, v, loc) -> IRAssignAt (t, liftExpr lc v, loc)
     | IRBeginPoolScope _ -> expr
     | IRReleasePools (scope, pools, call) -> IRReleasePools (scope, pools, call)

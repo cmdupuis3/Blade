@@ -1818,6 +1818,7 @@ let private clangStamp (clang: string) : string = clangStampIn (toolSearchDirs (
 /// emitted text instead. They are part of `flags`, so they enter the shim
 /// object's identity hash and, through it, `llvmExeCacheKey`. The default
 /// adds nothing (the default shim object and its key are unchanged in shape).
+/// Its `small` arm (gap G677) adds `-DBLADE_POOL_SMALL=1` the same way.
 let internal llvmShimDefines () : string =
     let retention = Blade.Toolchain.poolRetention ()
     Blade.Toolchain.warnPoolRetention retention

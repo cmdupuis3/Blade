@@ -10218,8 +10218,14 @@ and private genReduceLanesRowView (ctx: CodeGenContext) (ind: string) (name: str
         |> withCaptureNames EnclosingNamesWin cg.Captures
     let uStr = exprToCpp nameMap rv.Base
     let ixStr = exprToCpp nameMap rv.Subscript
+    // The row's helper call folds the cells after the head (unseeded) or all of
+    // them (seeded); a short count is the inline chain, same bits (G678).
+    let helperCells = if rv.Seed.IsSome then rv.Cells else rv.Cells - 1L
+    let short = shortFoldAdmission elemStr (string helperCells)
     let sumOf (p: string) (cnt: int64) =
-        foldVecCall elemStr k VecSum [ p ] ("(size_t)" + string cnt)
+        match short with
+        | Ok n -> shortFoldCall elemStr n VecSum [ p ]
+        | Error _ -> foldVecCall elemStr k VecSum [ p ] ("(size_t)" + string cnt)
     let rowValue =
         match rv.Seed with
         | Some s ->
@@ -10239,10 +10245,16 @@ and private genReduceLanesRowView (ctx: CodeGenContext) (ind: string) (name: str
     (foldLanesUsedCell ()).Value <- true
     // An unseeded one-cell row is its cell: no helper call.
     let noHelper = rv.Seed.IsNone && rv.Cells = 1L
-    let label = if noHelper then "one-cell rows, no helper call" else $"blade_fold::sum<{elemStr}, {k}> per row"
-    let treeWord = if noHelper then "its one cell, no lane tree" else "one vector lane tree"
+    if not noHelper then recordShortFold name short "each row of a threaded row-view fold (Path B)"
+    let label =
+        match short with
+        | _ when noHelper -> "one-cell rows, no helper call"
+        | Ok n -> $"blade_fold::chain<{elemStr}, {n}> per row"
+        | Error _ -> $"blade_fold::sum<{elemStr}, {k}> per row"
+    let treeWord = if noHelper then "its one cell, no lane tree" elif Result.isOk short then "one inline ascending chain from +0 (the lane tree's own order at this length)" else "one vector lane tree"
     let rowPhrase =
         if noHelper then "each row's fold is its one cell"
+        elif Result.isOk short then $"each row's fold one inline blade_fold::chain<{elemStr}, {helperCells}> over its contiguous cells"
         else $"each row's fold one blade_fold::sum<{elemStr}, {k}> call over its contiguous cells"
     recordOmpConstruct name "omp parallel num_threads(T) + fixed-order combine"
         $"comm-licensed parallel fold: outer level chunked per thread (Path B), licensed row-view folds: {label}, no omp simd on the row loop"
@@ -10480,17 +10492,25 @@ and private genReduceLanesDomain (ind: string) (name: string) (elemStr: string) 
 // does; the call's own chains start at +0.
 and private genReduceLanesDotVector (ind: string) (name: string) (wname: string) (elemStr: string) (chunkNote: string list) (aliasDecls: string list) (srcAliases: Map<string, string>) (boundStr: string) (kind: FoldVecKind) (ops: string list) : string list option =
     let k = foldVecLanes kind
-    let label = foldVecLabel kind k
     let streamsWord = if foldVecStreams kind = 1 then "1 operand stream" else $"{(foldVecStreams kind)} operand streams"
     let ptrs = ops |> List.map (fun nm -> Map.tryFind nm srcAliases |> Option.defaultValue $"{nm}.data")
-    let call = foldVecCall elemStr k kind ptrs "__rhi"
+    let where = "reduce over a deferred computation (one level)"
+    // A short literal length: the inline chain, same bits (G678).
+    let short = shortFoldAdmission elemStr boundStr
+    recordShortFold name short where
+    let (call, label, shape, boundDecl) =
+        match short with
+        | Ok n -> (shortFoldCall elemStr n kind ptrs, $"inline chain({n}) {(foldVecKindName kind)}", "ascending from +0, the lane tree's own order at this length", [])
+        | Error _ ->
+            (foldVecCall elemStr k kind ptrs "__rhi", foldVecLabel kind k, "explicit vector lane tree, licensed reorder",
+             [ $"{ind}    const size_t __rhi = {boundStr};" ])
     (foldLanesUsedCell ()).Value <- true
-    recordFoldForm name label "reduce over a deferred computation (one level)"
+    recordFoldForm name label where
     Some (
         chunkNote @
-        [ $"""{ind}/* reduce over computation: {label} (explicit vector lane tree, licensed reorder, {streamsWord}) */"""
-          $"{ind}{{"
-          $"{ind}    const size_t __rhi = {boundStr};" ]
+        [ $"""{ind}/* reduce over computation: {label} ({shape}, {streamsWord}) */"""
+          $"{ind}{{" ]
+        @ boundDecl
         @ (aliasDecls |> List.map (fun s -> ind + "    " + s))
         @ [ $"{ind}    {name} = {wname}({name}, {call});"
             $"{ind}}}" ])

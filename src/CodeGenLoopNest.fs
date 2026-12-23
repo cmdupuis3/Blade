@@ -3600,6 +3600,38 @@ let tryGenFlatEpilogueNest (ep: FlatEpilogue) (outName: string) (outPool: string
         (foldLanesUsedCell ()).Value <- true
         if allParallel then
             recordOmpConstruct outName simdPragma "cell epilogue: the flat producer's blocks (omp simd), each fed into the fold's lane state"
+        // G678: a sweep too short for one whole lane block (n < 2W, and a block
+        // is K * W cells with K >= 4) is one produce loop, then the inline
+        // chain over the stored cells: `finish(lane_init(), p, n)` is the
+        // one-shot fold's bits, which at this length are the chain's. Every
+        // licensed leg must be short in its own element type too.
+        let short =
+            let legCells =
+                ep.Legs |> List.choose (fun fl -> fl.LaneK |> Option.map (fun _ -> shortFoldAdmission fl.ElemCpp (string cells)))
+            shortFoldAdmission ep.ElemCpp (string cells) :: legCells
+            |> List.tryFind Result.isError
+            |> Option.defaultValue (Ok cells)
+        recordShortFold outName short "the cell epilogue: the fold fed behind this producer's stores"
+        match short with
+        | Ok n ->
+            let legChains =
+                ep.Legs |> List.collect (fun fl ->
+                    match fl.LaneK with
+                    | Some _ -> [ i1 + $"{fl.PartName} = {shortFoldCall fl.ElemCpp n VecSum [ legPool fl ]};" ]
+                    | None ->
+                        let step = fl.ChainStep (legPool fl + "[__ek]")
+                        [ i1 + $"for (size_t __ek = 0; __ek < __fp_cells; __ek++) {step}" ])
+            Some (
+                [ ind indent + $"{ep.ElemCpp} {ep.PartName};   // cell epilogue: the fold's partial, an inline chain over the cells stored below" ]
+                @ legPreludes
+                @ head
+                @ pragmaMarker
+                @ legNote i1
+                @ produceLoop i1 "0" "__fp_cells"
+                @ [ i1 + $"{ep.PartName} = {shortFoldCall ep.ElemCpp n (if ep.Square then VecSq else VecSum) [ outPool ]};" ]
+                @ legChains
+                @ [ ind indent + "}" ])
+        | Error _ ->
         Some (
             [ ind indent + $"{ep.ElemCpp} {ep.PartName};   // cell epilogue: the fold's lane-tree partial, fed behind the stores below" ]
             @ legPreludes
@@ -5232,6 +5264,7 @@ let genIncludesExternal () : string list =
     // text. The default writes nothing: its emission is unchanged.
     let retention = Blade.Toolchain.poolRetention ()
     Blade.Toolchain.warnPoolRetention retention
+    let smallNote = if retention.Small then ", small blocks kept" else ""
     // BLADE_WORKSPACE_CENSUS (PM06): blade_pool's per-worker census counters
     (if workspaceCensusEnabled () then
          [ "// BLADE_WORKSPACE_CENSUS=1: the per-worker workspace census (nested_array_utilities.hpp blade_ws; run record `workspace`)"
@@ -5241,7 +5274,7 @@ let genIncludesExternal () : string list =
     (match Blade.Toolchain.poolRetentionDefines retention with
      | [] -> []
      | defines ->
-         [ $"// BLADE_POOL_RETAIN={retention.Setting}: the opt-in pool-retention arm ({retention.MaxBlockMB} MB blocks / {retention.BudgetMB} MB per thread; nested_array_utilities.hpp blade_pool)" ]
+         [ $"// BLADE_POOL_RETAIN={retention.Setting}: the opt-in pool-retention arm ({retention.MaxBlockMB} MB blocks / {retention.BudgetMB} MB per thread{smallNote}; nested_array_utilities.hpp blade_pool)" ]
          @ (defines |> List.map (fun (name, bytes) -> $"#define {name} {bytes}")))
     @
     ["#include <cstdint>"
@@ -6634,6 +6667,12 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
     //         statement runs the kernel to the end, and neither the cells it
     //         wrote nor an index table (a ragged or masked result's, which may
     //         be an input's) names a capture;
+    //       - of a statement a scope let RUNS as part of itself (gap G675,
+    //         `stmtSlots`): a statement of a counted loop's body (a `let rec`'s
+    //         step, seed or copy nest) or a let of a block nested as a value,
+    //         judged by the same whitelist, or a scalar value a store writes to
+    //         its cell (by `slotsOf`). The loop is itself a statement of the
+    //         scope: every trip has ended before the scope's frees;
     //       - of the RETURN: found by the GENERIC walk `slotsOf` below
     //         (every child of a scalar node; a fold's kernel legs and
     //         directly consumed map kernel; a joined fold's fusion leaves),
@@ -6784,9 +6823,28 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
         // allocation names its text mentions), so it gets no slot: slotsOf
         // admits a tuple only as a joined fold.
         | _ -> slotsOf root
+    // THE STATEMENTS A SCOPE LET RUNS (gap G675). A `let rec` in a function is
+    // ONE let of its scope, the time loop, so a step whose value is a map
+    // (`prefix :: method_for(range<I>) <@> lambda(i) -> prefix(n - 1, i) + w(i)
+    // |> compute`) had its kernel seen by the capture seeds and by no slot:
+    // `w` and the trajectory were pinned, one pool each a call. A loop body and
+    // a nested block are statements like the scope's own (genForRangeBinding,
+    // genLetChainBinding: one binding each, run to its end where it stands), so
+    // each is classified by the rule a scope let has. What runs under a
+    // condition or is only built (an `if` / `match` arm, a deferred map, a
+    // closure, a call argument) is no statement here and stays seeded.
+    // WALKER: whitelist -- the kernel slots of the statements a scope let runs (loop bodies, nested blocks, scalar stores); default = letSlots' own whitelist, safe because an occurrence neither names stays seeded (no free: a leak, never a dangle)
+    let rec stmtSlots (value: IRExpr) : IRExpr list =
+        StackGuard.check "kernel slots of a loop body" Blade.Ast.noSpan
+        match value with
+        | IRForRange (_, _, _, body) -> stmtSlots body
+        | IRLet (_, stmt, rest) -> stmtSlots stmt @ stmtSlots rest
+        | IRAssign (_, stored) -> slotsOf stored
+        | _ -> letSlots value
     // THE OWNED-CELL WRITE PROOF (the seventh Codex look of W4B-C; its index
     // effects closed by the eighth), for an immediately invoked lambda of the
-    // return ONLY: `(lambda(i) -> { y(i) = y(i) + 1.0; y(i) })(k)` writes, so
+    // return, or of a scalar store (stmtSlots), ONLY:
+    // `(lambda(i) -> { y(i) = y(i) + 1.0; y(i) })(k)` writes, so
     // the four gates' no-write condition fails, yet nothing escapes -- the call
     // is synchronous, its result is pool-free, and the write lands in a CELL of
     // the scope's own array. A closed proof, every condition positive:
@@ -6844,7 +6902,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
         (subs |> List.sumBy (fun e -> match e with IRVar (i, _) when i = id -> 1 | _ -> 0))
         - objectForDuplicates id
     let provedSync : Set<IRId> =
-        ((scopeLets |> List.collect (fun (_, v) -> letSlots v))
+        ((scopeLets |> List.collect (fun (_, v) -> stmtSlots v))
          @ (retRoots |> List.collect returnSlots))
         |> List.choose (fun k ->
             match k with
@@ -7108,6 +7166,11 @@ let literalsLeavingScope (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IR
         if acc'.Count = acc.Count then acc else grow acc'
     grow (Set.unionMany (seeds @ returned))
 
+/// Where an argument of a call with a writing argument runs (hoistFreshPoolCallArgs).
+type private OrderedArg =
+    | InPlace
+    | BoundAs of IRExpr
+
 /// Hoist FreshPool-returning calls out of ARGUMENT position into fresh lets.
 /// `g(f(x))` evaluates f's fresh array as a C++ temporary no let ever names,
 /// so the scope tracker cannot register it and its pool leaks every call
@@ -7119,8 +7182,24 @@ let literalsLeavingScope (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IR
 /// of one pool (ownsReturnedRagged) -- anything else stays inline (and
 /// keeps leaking rather than risking a wrong free). Only IRApp trees are
 /// walked: a lambda in argument position must keep its body expression-shaped.
-/// C++ argument evaluation order is unspecified, so serializing sibling
-/// arguments through lets changes nothing observable.
+///
+/// ORDER (gap G682). A let runs before the whole statement, so a hoisted
+/// argument runs before every sibling left in place: `mix(bump(c), inner(c))`
+/// with `inner(c)` hoisted alone read `c` before `bump` wrote it, where source
+/// order (formalism 2.4) reads the written cells. When an argument of the call
+/// may write, each sibling that is not a plain name or a literal is bound too,
+/// in source order (`bindInOrder`); one that has no let form keeps the call as
+/// it was written, whose arguments the expression emitter orders
+/// (writeOrderedBinds), and the call's temporaries then leak.
+///
+/// TWO MORE STATEMENTS HOLD SUCH CALLS (gap G676). A BLOCK as the value of a
+/// loop-body let (`prefix :: { let pp = prefix(n - 1); step(pp, outer(pp,
+/// inner(pp)), s) }`; a function body's blocks are flattened before this runs)
+/// is a chain genLetChainBinding emits as statements, so each call moves to a
+/// let of its own right before the let of the block that needs it, never out of
+/// the block, whose names it may read. A SCALAR STORE (`x(n) = total(f(..))`, a
+/// scalar recursion's step) hoists as a call let does. Both are new places to
+/// order, by the same rule.
 let hoistFreshPoolCallArgs (builder: IRBuilder) (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
     let hoistable (arg: IRExpr) =
         match arg with
@@ -7134,9 +7213,42 @@ let hoistFreshPoolCallArgs (builder: IRBuilder) (e: IRExpr) : (IRId * IRExpr) li
                      && not (hasRealSymmetry (buildSymmVec (inferExprType arg))))
              | _ -> false)
         | _ -> false
+    let isScalarValue (v: IRExpr) =
+        match stripUnits (inferExprType v) with
+        | IRTScalar ETUnit -> false
+        | IRTScalar _ -> true
+        | _ -> false
+    // argument `k` of a call some argument of which may write: it stays, takes a
+    // let of its own at its place in the order, or (None) has no let form here
+    let bindInOrder (args: IRExpr list) (k: int) (a: IRExpr) : OrderedArg option =
+        match a with
+        | IRLit _ | IRParam _ -> Some InPlace
+        | IRVar _ -> Some (if nameReadBeforeLaterWrite args k then BoundAs a else InPlace)
+        | IRApplyCombinator _ | IRComposeApply _ -> Some (BoundAs (IRCompute a))
+        | IRApp _ | IRCompute _ -> Some (BoundAs a)
+        | IRBinOp _ | IRUnaryOp _ | IRIndex _ | IRReduce _ when isScalarValue a -> Some (BoundAs a)
+        // it reads no storage: any place is its place
+        | _ when not (exprMayWrite a) && (collectVarRefsIR a).IsEmpty -> Some InPlace
+        | _ -> None
     // WALKER: whitelist -- hoists FreshPool dense, ragged or owning sparse calls out of call ARGUMENT position only (a lambda or if-arm must not be hoisted); default ([], e) = "not hoisted", safe because the call stays inline and its pool leaks rather than risk a wrong free; a generic descent would hoist out of lazy if arms
     let rec go (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
         match e with
+        | IRApp (f, args, ty) when args.Length >= 2 && args |> List.exists exprMayWrite ->
+            let processed = args |> List.map go
+            if not (processed |> List.exists (fun (ls, a) -> not ls.IsEmpty || hoistable a)) then ([], e)
+            else
+                let bound = processed |> List.mapi (fun k (_, a) -> bindInOrder args k a)
+                if bound |> List.exists _.IsNone then ([], e)
+                else
+                    let (lets, finalArgs) =
+                        List.zip processed (List.choose id bound)
+                        |> List.fold (fun (ls, acc) ((inner, a), b) ->
+                            match b with
+                            | InPlace -> (ls @ inner, acc @ [a])
+                            | BoundAs v ->
+                                let tmp = builder.FreshId()
+                                (ls @ inner @ [(tmp, v)], acc @ [IRVar (tmp, inferExprType a)])) ([], [])
+                    (lets, IRApp (f, finalArgs, ty))
         | IRApp (f, args, ty) ->
             let processed = args |> List.map go
             let innerLets = processed |> List.collect fst
@@ -7148,7 +7260,33 @@ let hoistFreshPoolCallArgs (builder: IRBuilder) (e: IRExpr) : (IRId * IRExpr) li
                     else (ls, acc @ [a])) ([], [])
             (innerLets @ extraLets, IRApp (f, finalArgs, ty))
         | _ -> ([], e)
-    go e
+    let store (e: IRExpr) =
+        match e with
+        | IRAssign (target, (IRApp _ as value)) when isScalarValue value && not (exprMayWrite target) ->
+            let (hoisted, value') = go value
+            (hoisted, IRAssign (target, value'))
+        | _ -> ([], e)
+    let blockStatement (v: IRExpr) =
+        match v with
+        | IRApp _ -> go v
+        | _ -> store v
+    let wrap (hoisted: (IRId * IRExpr) list) (rest: IRExpr) =
+        List.foldBack (fun (id, v) acc -> IRLet (id, v, acc)) hoisted rest
+    // WALKER: spine -- the let chain of a block, nested blocks included; default = "one statement of the chain", safe because blockStatement leaves any form but a call or a scalar store as it is (its calls stay inline: a leak, never a wrong free)
+    let rec block (e: IRExpr) : IRExpr =
+        StackGuard.check "fresh call arguments of a block" Blade.Ast.noSpan
+        match e with
+        | IRLet (id, (IRLet _ as inner), rest) -> IRLet (id, block inner, block rest)
+        | IRLet (id, v, rest) ->
+            let (hoisted, v') = blockStatement v
+            wrap hoisted (IRLet (id, v', block rest))
+        | tail ->
+            let (hoisted, tail') = blockStatement tail
+            wrap hoisted tail'
+    match e with
+    | IRLet _ -> ([], block e)
+    | IRAssign _ -> store e
+    | _ -> go e
 
 let internal trackedAllocName (t: TrackedAlloc) : string =
     match t with

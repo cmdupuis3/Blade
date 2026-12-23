@@ -34,6 +34,9 @@ folds over a map that is never stored, and several folds in one pass (`<&!>`). `
 as well, and still vectorizes in a build without them. The LLVM back end marks the same folds as
 reorderable and leaves the splitting to LLVM; it has no threads.
 
+A fold of a few cells whose length is known when compiling (fewer than 8 `Float64`, 16 `Float32`) is written
+out in place, first to last: at that length it is the same sum, bit for bit. `blade plan` says `[short-fold]`.
+
 Separately, `a * b + c` may be rounded once instead of twice.
 
 ## Asking for reproducible results

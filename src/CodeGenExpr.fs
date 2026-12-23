@@ -1252,16 +1252,17 @@ and private renderProdSumFold (args: IRExpr list) (opStrs: string list) : string
         | Some (kind, ops) ->
             let k = foldVecLanes kind
             (foldLanesUsedCell ()).Value <- true
-            recordFoldForm "" (foldVecLabel kind k) "prodsum"
             // A compound operand expression is bound once (evaluated exactly
             // once, as every arm here does); a plain name is used as is.
             let vecNames = if needAlias then ops |> List.mapi (fun i _ -> $"__pa{i}") else ops
             let vecAliases =
                 if not needAlias then []
                 else List.map2 (fun n s -> $"auto&& {n} = {s};") vecNames ops
-            let call =
-                foldVecCall elemStr k kind (vecNames |> List.map (fun o -> $"{o}.data"))
+            // (a short literal length: the inline chain, same bits; G678)
+            let (call, label) =
+                foldVecExpr "" "prodsum" elemStr k kind (vecNames |> List.map (fun o -> $"{o}.data"))
                     (prodSumBound headTy (List.head vecNames))
+            recordFoldForm "" label "prodsum"
             if needAlias then $$"""[&]() { {{(String.concat " " vecAliases)}} return {{call}}; }()"""
             else call
         | None ->
