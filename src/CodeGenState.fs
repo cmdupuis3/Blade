@@ -403,11 +403,16 @@ type internal EmissionNames =
       /// emitter mints for a body local (`localVarName`) or a renamed parameter is
       /// lengthened (gap G252); see `installCppNameTable`.
       UserSpellingCensus: Set<string> ref
-      /// The C++ aliases that name TEXT: the string EnumIdx types of the program
+      /// The types that name TEXT, by `TypeOrigins.cppName` spelling: the string EnumIdx types of the program
       /// (`installTextIndexAliases`). A value that holds such a type's ORDINAL
       /// carries the same tag over an Int64, and must not be declared under the
       /// alias (`irTypeToCpp`).
-      TextIndexAliases: Set<string> ref }
+      TextIndexAliases: Set<string> ref
+      /// Per-program tables of the types and of the sum-type constructors emitted
+      /// under another spelling (`TypeOrigins.cppName` form -> emitted form); see
+      /// `typeCppName`, `ctorCppName`.
+      TypeRenames: Map<string, string> ref
+      CtorRenames: Map<string, string> ref }
 
 /// Which declaration is being emitted: diagnostics and `blade plan` attribution.
 type internal EmissionDecl =
@@ -902,7 +907,9 @@ let internal newCppEmission () : CppEmission =
     { Names =
           { UserNameRenames = ref Map.empty
             UserSpellingCensus = ref Set.empty
-            TextIndexAliases = ref Set.empty }
+            TextIndexAliases = ref Set.empty
+            TypeRenames = ref Map.empty
+            CtorRenames = ref Map.empty }
       Decl =
           { CurrentDecl = ref ""
             CurrentDeclId = ref -1
@@ -2851,28 +2858,23 @@ let cppLibraryGlobals = Set.ofList [
     "timezone"; "times"; "tzname"; "unlink"; "wait"; "write"
 ]
 
-/// Emitted spelling for an INDEX TYPE's C++ alias. `using <name> = int64_t;`
-/// declares a name in the global namespace, so it must dodge both C++ keywords
-/// and the library globals above -- unlike an ordinary binding, which lands in
-/// a function body and may legally shadow `time`.
-///
-/// Every emission of an index type name goes through here: the `using` itself
-/// (CodeGen.genTypeDefs) and every reference to it (irTypeToCpp's IRefNamed
-/// arm). A name that collides gains a `_` suffix, the same convention
-/// `sanitizeCppName` uses; a name that does not is emitted verbatim, so the
-/// generated C++ for the overwhelming majority of index types is byte-identical
-/// to what it was before this guard existed.
-let indexTypeCppName (name: string) : string =
-    // A non-main module's index type is `Geo.Cell` (D11): `Geo__Cell`.
-    let name = Blade.Types.TypeOrigins.cppName name
-    if Set.contains name cppReservedWords || Set.contains name cppLibraryGlobals
-    then name + "_"
-    // an index type spelled like an emitter name (lane x4): the emitter's local
-    // of that spelling hides the global alias inside its scope. Under `u_` no
-    // emitter name begins. (No program census reaches here: a binding-word
-    // family member counts only with an internal `__` word.)
-    elif Blade.CodeGenEmitterNames.isEmitterName (fun w -> w.StartsWith "__") name then "u_" + name
-    else name
+/// The C++ name of a TYPE (a struct, a sum type, an alias, an index type's
+/// `using`) by its identity. A type is declared at namespace scope, so its name
+/// must miss the C++ keywords, the macros and everything the translation unit's
+/// headers declare (`struct time`, `using time = int64_t;`):
+/// `installCppNameTable` moves those and this reads its table. Every emission of
+/// a type name, the definition and each reference, goes through here.
+let typeCppName (identity: string) : string =
+    let s = Blade.Types.TypeOrigins.cppName identity
+    match Map.tryFind s (emission ()).Names.TypeRenames.Value with Some t -> t | None -> s
+
+/// The C++ name of a sum type's CONSTRUCTOR: an enumerator, or a constructor
+/// function / constant and its `<ctor>_T` payload struct, all at namespace scope.
+/// An `IRParam` spelled like no constructor (an intrinsic, a name the emitter
+/// minted) keeps its spelling.
+let ctorCppName (identity: string) : string =
+    let s = Blade.Types.TypeOrigins.cppName identity
+    match Map.tryFind s (emission ()).Names.CtorRenames.Value with Some t -> t | None -> s
 
 let addVarName id name ctx =
     { ctx with VarNames = Map.add id (sanitizeCppName name) ctx.VarNames }
@@ -2930,7 +2932,7 @@ let private reservedIn (section: string) (s: string) : bool =
 let private emitterScopeNames = Set.ofList [ "cout"; "endl"; "pow" ]
 let private emitterReservedPrefix (s: string) = Blade.CodeGenEmitterNames.emitterReservedPrefix s
 
-/// Would a VALUE (a binding, a parameter, a capture) spelled `s` meet a
+/// Would a LOCAL VALUE (a parameter, a capture) spelled `s` meet a
 /// declaration or a macro of the emitted TU? An object-like macro expands at
 /// every use; a function-like one only before `(`, i.e. for a function-typed
 /// value that is called.
@@ -2952,7 +2954,8 @@ let private bindingSpellingReserved (functionValued: bool) (namespaceScope: bool
     valueSpellingReserved functionValued s
     || (namespaceScope && (reservedIn "globalFunctions" s || Set.contains s cppLibraryGlobals))
 
-/// Would a user FUNCTION spelled `s` meet one? Besides the value rule: the
+/// Would a name declared at NAMESPACE scope -- a user function, a type, a
+/// constructor -- spelled `s` meet one? Besides the value rule: the
 /// global functions ordinary lookup finds beside it (and `main`), and -- when
 /// an argument may have a class type (`adl`) -- every named namespace's
 /// functions, which argument-dependent lookup brings in: `apply(add, t)` over a
@@ -2961,6 +2964,17 @@ let private callableSpellingReserved (adl: bool) (s: string) : bool =
     valueSpellingReserved true s
     || reservedIn "globalFunctions" s || Set.contains s cppLibraryGlobals || s = "main"
     || (adl && reservedIn "namespaceFunctions" s)
+
+/// The C++ name of a struct FIELD. Member scope hides every namespace-scope
+/// name, so only a keyword or a macro moves (`new`, `EOF`), by one `_`. The rule
+/// sees one field at a time and a struct may declare `new_` beside `new`: a field
+/// that is a reserved word plus underscores moves too, which keeps the map
+/// injective.
+let fieldCppName (field: string) : string =
+    let taken (s: string) =
+        Set.contains s cppReservedWords || reservedIn "objectMacros" s || reservedIn "functionMacros" s
+    let rec lengthen (s: string) = if taken s then lengthen (s + "_") else s
+    if taken field || taken (field.TrimEnd '_') then lengthen (field + "_") else field
 
 /// `s`, lengthened with `_` past every spelling of the census.
 let private lengthenPast (census: Set<string>) (s: string) : string =
@@ -3043,6 +3057,10 @@ let rangeHolderName (i: int) (s: string) : string =
 ///   callable's with a different id (a generated arrow instance / HM clone /
 ///   lifted lambda beside a user function of that name, a qualified `Lib.f`
 ///   beside `Lib__f`): the user-written one (Name = SourceName) keeps it.
+///   TYPES and CONSTRUCTORS: named first, at namespace scope; a keyword, a
+///   reserved spelling or an emitter name moves (`typeCppName`, `ctorCppName`).
+///   Callables, bindings, parameters and captures then move off a type's name
+///   (`let lat` beside `type lat`).
 ///   BINDINGS: the generated-suffix rule (`generatedSuffixAtRisk`); a reserved
 ///   spelling (`bindingSpellingReserved`); then, per emitted spelling shared by several bindings
 ///   (`Lib.a` and `Lib__a`; a keyword `auto` emitted `auto_` beside a user
@@ -3063,8 +3081,20 @@ let installCppNameTable (modul: IRModule) : IRModule =
         | _ -> false
     let bindingRaws =
         modul.Bindings |> List.map _.Name |> List.filter (fun n -> not (n.StartsWith "_(")) |> List.distinct
+    let typeNames, ctorNames =
+        let spelled = List.map Blade.Types.TypeOrigins.cppName >> List.distinct
+        modul.Types
+        |> List.map (function
+            | IRTDStruct (n, _) | IRTDAlias (n, _) | IRTDIndexType (n, _) | IRTDEnumIdx (n, _, _) -> n
+            | IRTDVariant (n, _) -> n)
+        |> spelled,
+        modul.Types
+        |> List.collect (function IRTDVariant (_, vs) -> List.map fst vs | _ -> [])
+        |> spelled
     let mutable census =
         seq {
+            yield! typeNames
+            yield! ctorNames
             for n in bindingRaws do yield n; yield baseCppName n
             for f in modul.Functions do
                 yield f.Name; yield baseCppName f.Name
@@ -3106,6 +3136,18 @@ let installCppNameTable (modul: IRModule) : IRModule =
         let r = settle s
         census <- census.Add r
         r
+    // TYPES and CONSTRUCTORS.
+    let movedAtNamespaceScope (names: string list) =
+        names
+        |> List.choose (fun n -> if reservedAny n then Some (n, fresh n) else None)
+        |> Map.ofList
+    let typeRenames = movedAtNamespaceScope typeNames
+    let ctorRenames = movedAtNamespaceScope ctorNames
+    (emission ()).Names.TypeRenames.Value <- typeRenames
+    (emission ()).Names.CtorRenames.Value <- ctorRenames
+    let typeSpellings =
+        let final (moved: Map<string, string>) = List.map (fun n -> moved |> Map.tryFind n |> Option.defaultValue n)
+        Set.ofList (final typeRenames typeNames @ final ctorRenames ctorNames)
     // CALLABLES.
     let bindingSpellings = bindingRaws |> List.map baseCppName |> Set.ofList
     let keptOfGroup =
@@ -3131,7 +3173,7 @@ let installCppNameTable (modul: IRModule) : IRModule =
             // F5: `function a_extents(k: Int64)` beside `let a = [1.0, 2.0]`, BL9002)
             let besideGenerated =
                 bindingSpellings |> Set.exists (fun b -> b <> s && s.StartsWith (b + "_") && generatedNameSuffix (s.Substring b.Length))
-            if callableSpellingReserved adl s || emitterName s || bindingSpellings.Contains s || keptOfGroup.Contains f.Id || besideGenerated then
+            if callableSpellingReserved adl s || emitterName s || typeSpellings.Contains s || bindingSpellings.Contains s || keptOfGroup.Contains f.Id || besideGenerated then
                 callableNames[f.Id] <- fresh s
     // BINDINGS.
     // The bindings a callable names, in its body, the extents its types carry or
@@ -3160,9 +3202,10 @@ let installCppNameTable (modul: IRModule) : IRModule =
     let renames = System.Collections.Generic.Dictionary<string, string>(System.StringComparer.Ordinal)
     for raw in generatedSuffixAtRisk bindingRaws do renames[raw] <- fresh (baseCppName raw)
     for b in modul.Bindings do
+        let s = baseCppName b.Name
         if not (b.Name.StartsWith "_(") && not (renames.ContainsKey b.Name)
-           && (bindingSpellingReserved (functionValued b.Type) (mayStandAtNamespaceScope b) (baseCppName b.Name) || emitterName (baseCppName b.Name)) then
-            renames[b.Name] <- fresh (baseCppName b.Name)
+           && (bindingSpellingReserved (functionValued b.Type) (mayStandAtNamespaceScope b) s || emitterName s || typeSpellings.Contains s) then
+            renames[b.Name] <- fresh s
     let emitted (raw: string) = match renames.TryGetValue raw with | true, t -> t | _ -> baseCppName raw
     for (spelling, raws) in bindingRaws |> List.groupBy emitted do
         if raws.Length > 1 then
@@ -3186,14 +3229,14 @@ let installCppNameTable (modul: IRModule) : IRModule =
                 | true, t -> Some t
                 | _ ->
                     let t =
-                        if valueSpellingReserved functionValuedName name || emitterName name then fresh name
+                        if valueSpellingReserved functionValuedName name || emitterName name || typeSpellings.Contains name then fresh name
                         else
                             // a keyword: its `_` spelling, unless the program spells that too
                             let b = baseCppName name
                             if rawSpellings.Contains b || reservedAny b then fresh b else b
                     valueMoves[name] <- t
                     Some t
-            if Set.contains name cppReservedWords || valueSpellingReserved functionValuedName name || emitterName name then
+            if Set.contains name cppReservedWords || valueSpellingReserved functionValuedName name || emitterName name || typeSpellings.Contains name then
                 (moved ()).Value
             else name
     let mutable anyChanged = false
@@ -3255,7 +3298,7 @@ let installTextIndexAliases (modules: IRModule list) : unit =
         modules
         |> List.collect (_.Types)
         |> List.choose (function
-            | IRTDEnumIdx (name, _, values) when EnumValue.underlyingElemType values = ETString -> Some (indexTypeCppName name)
+            | IRTDEnumIdx (name, _, values) when EnumValue.underlyingElemType values = ETString -> Some (Blade.Types.TypeOrigins.cppName name)
             | _ -> None)
         |> Set.ofList
 
@@ -3389,7 +3432,7 @@ let rec elemTypeToCpp (ty: IRType) : string =
     | IRTIdxTagged _ -> irTypeToCpp ty
     | AnyPrimElem et -> primTypeToCpp et
     | NamedElem "String" -> "std::string"
-    | NamedElem name -> name
+    | NamedElem name -> typeCppName name
     | InferElem id ->
         let cell = exprWarningsCell ()
         cell.Value <- cell.Value @
@@ -3455,11 +3498,11 @@ and irTypeToCpp = function
         // type name. User aliases (no "__") render their emitted typedef.
         | IRefNamed name when name.StartsWith("__") -> irTypeToCpp inner
         | IRefNamed name ->
-            let alias = indexTypeCppName name
             (match inner with
-             | IRTScalar (ETInt64 | ETInt32) when Set.contains alias (emission ()).Names.TextIndexAliases.Value ->
+             | IRTScalar (ETInt64 | ETInt32)
+                 when Set.contains (Blade.Types.TypeOrigins.cppName name) (emission ()).Names.TextIndexAliases.Value ->
                  irTypeToCpp inner
-             | _ -> alias)
+             | _ -> typeCppName name)
         | IRefAnon _ -> irTypeToCpp inner
         // The `Base<_>` wildcard names no index type, so there is no `using`
         // alias to render -- erase to the inner type, same as IRefAnon.
@@ -3474,7 +3517,7 @@ and irTypeToCpp = function
     | IRTNamed "String" -> "std::string"  // Blade String -> C++ std::string
     // Named types (structs, etc.) use their name directly -- a non-main
     // module's IDENTITY `A.P` through the one sanitizer (D11), `A__P`.
-    | IRTNamed name -> Blade.Types.TypeOrigins.cppName name
+    | IRTNamed name -> typeCppName name
     | IRTInfer n ->
         let cell = exprWarningsCell ()
         cell.Value <- cell.Value @ [$"unresolved type variable _{n} reached codegen"]

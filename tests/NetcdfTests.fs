@@ -164,7 +164,7 @@ let runNetcdfTests () =
     // "redeclared as different kind of entity". The Blade-visible index type
     // is still named `time` (asserted above); only the emitted C++ spelling
     // moves, and only for names that actually collide.
-    let mockTypeDefLines = genTypeDefs modul
+    let mockTypeDefLines = genTypeDefs (Blade.CodeGenState.installCppNameTable modul)
     let mockUsings = mockTypeDefLines |> List.filter (fun l -> l.StartsWith "using")
     check "dim `time` emits a mangled C++ alias, never a bare `using time =`"
         (List.contains "using time_ = int64_t;" mockUsings

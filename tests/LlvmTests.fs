@@ -1247,6 +1247,55 @@ let a, b, c, d = object_for(<&!>) <@> (prodsum(s, ct), prodsum(s, st), prodsum(c
     soleReadPool "an assigning program's unprinted sole fold read is consumed in place, a printed one stored"
         "let mut u: Array<Float64 like Idx<2>> = [0.0, 0.0]\nu(0) = 1.0\nlet dkeys: Array<Int64 like Idx<6>> = [0, -1, 0, 1, -1, 1]\nlet dgk = group_keys(dkeys)\nlet dsizes = extents(dgk)\nlet dtotal = reduce(dsizes, (+))\n"
         "dtotal"
+    // Gap G328: the same rule in a program with NO assignment anywhere. A
+    // deferred map consumed at its only read used to be left a producer there,
+    // and its print ran the kernel of every cell a second time. Counted on the
+    // kernel's own multiply (`v * 2.0`): one emitted site, under a pool where
+    // the map (or an alias of it) prints and with one pool fewer where not.
+    let kernelSites (ll: string) =
+        (instructionsOnly ll).Split('\n')
+        |> Array.filter (fun l -> l.Contains " fmul " && l.Contains ", 0x4000000000000000")
+        |> Array.length
+    let storedOnce name (pins: (string * string option) list) (source: string) (wantPools: int) =
+        match emitUnder pins "facts" source with
+        | Error e -> fail name e
+        | Ok ll ->
+            let sites = kernelSites ll
+            let n = pools (instructionsOnly ll)
+            if sites = 1 && n = wantPools then pass name ($"one kernel site, {n} pools")
+            else fail name ($"expected 1 kernel site and {wantPools} pools, found {sites} and {n}")
+    let g328Vectors = "let x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\nlet y: Array<Float64 like Idx<3>> = [1.0, 1.0, 1.0]\nlet g = method_for(x) <@> lambda(v) -> v * 2.0\n"
+    let g328Prodsum = g328Vectors + "let s = prodsum(g, y)\n"
+    storedOnce "G328: a printed map read once by prodsum is stored, its kernel emitted once" [] g328Prodsum 3
+    storedOnce "G328: the same map unprinted is fused into prodsum, no pool" [ ("BLADE_PRINT", Some "s") ] g328Prodsum 2
+    let g328Partial = g328Vectors + "let a = g(0)\n"
+    storedOnce "G328: a printed map read once by position is stored" [] g328Partial 3
+    storedOnce "G328: the same map unprinted computes the one cell read" [ ("BLADE_PRINT", Some "a") ] g328Partial 2
+    let g328Transpose =
+        "let A: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]\nlet w = method_for(A) <@> lambda(v) -> v * 2.0\nlet t = transpose(w, [0, 1])\n"
+    storedOnce "G328: a printed map read once by transpose is stored" [] g328Transpose 3
+    storedOnce "G328: the same map unprinted is fused into the transpose" [ ("BLADE_PRINT", Some "t") ] g328Transpose 2
+    // forcing the alias prints the map: the selection is asked of the class
+    let g328Alias = g328Vectors + "let g2 = g\nlet s = prodsum(g2, y)\n"
+    storedOnce "G328: a map consumed through its alias is stored where only the map is selected" [ ("BLADE_PRINT", Some "g") ] g328Alias 3
+    storedOnce "G328: a map consumed through its alias is fused where neither prints" [ ("BLADE_PRINT", Some "s") ] g328Alias 2
+    // a map only a function reads never prints: no pool is owed (the private
+    // memo is off, so the read is the plain private one)
+    storedOnce "G328: a map only a function reads is fused there, no pool" [ ("BLADE_PRIVATE_MEMO", Some "0") ]
+        (g328Vectors + "function f(k: Float64) -> Float64 = k + prodsum(g, y)\nlet s = f(1.0)\n") 2
+    // A CHAIN: forcing the outer map forces its input under its own name, so
+    // the input prints too. It is stored first and the outer map's producer is
+    // rebuilt over the pool; it used to run once inside the outer map and once
+    // at its own print.
+    let g328Chain = g328Vectors + "let q = method_for(g) <@> lambda(v) -> v + 1.0\nlet s = prodsum(q, y)\n"
+    storedOnce "G328: the input of a printed map is stored before it" [] g328Chain 4
+    storedOnce "G328: a chain that does not print is fused whole" [ ("BLADE_PRINT", Some "s") ] g328Chain 2
+    storedOnce "G328: only the printed input of a fused map is stored" [ ("BLADE_PRINT", Some "g,s") ] g328Chain 3
+    storedOnce "G328: the input of a computed named map is stored, the map reads the pool" []
+        (g328Vectors + "let h = method_for(g) <@> lambda(v) -> v + 1.0\nlet b = h |> compute\n") 4
+    // the outer map is rebuilt during its own force, and its alias with it
+    storedOnce "G328: an alias of a map rebuilt over its stored input shares the pool" []
+        ("let x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\nlet d = method_for(x) <@> lambda(v) -> v + 1.0\nlet q = method_for(d) <@> lambda(v) -> v * 2.0\nlet q2 = q\nlet s = prodsum(q, x)\n") 3
 
     printSubHeader "the whole switch"
     // FACTS=off must return the lane to the shape that passed its differential
@@ -2491,18 +2540,30 @@ let one = contains(evens, Int64(44))
         | Some (_, src) ->
             // The two ZERO-TRIP witnesses (memfree/064, 067) take their empty
             // range from a run-time bound since design-finding note 4 (a written
-            // `0..0` is BL3039), and the lane refuses a run-time extent before it
-            // reaches the rebinding. Either refusal keeps the program out of the
-            // lane, which is what these pins hold; the day the lane takes run-time
-            // extents the refusal by name is the only one left, and an emission
-            // still fails here.
-            let zeroTrip = pin = "g204_zero_trip_rebinding_refused" || pin = "g204_rebinding_after_stored_read_refused"
+            // `0..0` is BL3039); the lane builds a fold over one since gap G536,
+            // so the refusal by name is the only one left.
             match emitUnder [ ("BLADE_CALL_ELIDE", Some "0") ] "facts" src with
             | Error e when e.Contains "rebound inside" -> pass pin "refused by name; the C++ lane takes it"
-            | Error e when zeroTrip && e.Contains "a loop level with a runtime extent" ->
-                pass pin "refused before the rebinding is reached (the zero-trip loop has a run-time extent); the C++ lane takes it"
             | Error e -> fail pin ("refused for another reason: " + e)
             | Ok _ -> fail pin "emitted: the rebinding inside the loop would be read after it"
+    // G536: an unseeded fold over a run-time length is emitted with its BL8003
+    // test; one over literal extents, and a seeded one, carry no test; a map
+    // over a run-time range outside a fold is still refused by name.
+    let g536Prefix = "let n = Int64(floor(3.5))\n"
+    let bl8003 = "error[BL8003]: reduce: empty array"
+    for (pin, src, tested) in
+        [ ("g536_unseeded_run_time_range", g536Prefix + "let r = reduce(method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0, (+))\n", true)
+          ("g536_unseeded_rank_2", g536Prefix + "let r = reduce(method_for(0..n, 0..n) <@> lambda(i, j) -> Float64(i) * Float64(j), (+), axes = 2)\n", true)
+          ("g536_seeded_run_time_range", g536Prefix + "let r = reduce(method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0, (+), 0.0)\n", false)
+          ("g536_unseeded_literal_range", "let r = reduce(method_for(0..3) <@> lambda(i) -> Float64(i) * 2.0, (+))\n", false) ] do
+        match emitUnder [] "facts" src with
+        | Error e -> fail pin ("declined: " + e)
+        | Ok ll when ll.Contains bl8003 = tested -> pass pin (if tested then "emitted with the BL8003 test" else "emitted with no test")
+        | Ok _ -> fail pin (if tested then "emitted without the BL8003 test" else "emitted a BL8003 test nothing asks for")
+    (match emitUnder [] "facts" (g536Prefix + "let m = method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0 |> compute\nlet a = m(0)\n") with
+     | Error e when e.Contains "a loop level with a runtime extent" -> pass "g536_map_outside_a_fold_refused" "refused by name; the C++ lane takes it"
+     | Error e -> fail "g536_map_outside_a_fold_refused" ("refused for another reason: " + e)
+     | Ok _ -> fail "g536_map_outside_a_fold_refused" "emitted: no consumer but the fold takes a run-time axis")
     // G205 (round 4 wave 7): a let-bound lambda spliced at each KERNEL use
     // stays INLINE -- the kernels never call the binding (its std::function
     // value, kept for other uses, is never invoked in the C++ lane), no
@@ -2569,8 +2630,8 @@ let runLlvmCallOrderRunTests () : BlockResult =
         + "let good2 = method_for(a) <@> lambda(v) -> v + 7\n"
         + "function h(k: Int64, p: Array<Int64 like Row>, q: Array<Int64 like Row>) -> Int64 = k + p(0) + q(0)\n"
         + "let r = 1 + h(a((a(0) : Row)), good2, good |> compute)\n"
-    // the program must emit natively, run to completion and print `want`
-    let printsValue name (source: string) (want: string) =
+    // the program must emit natively and build; `judge` reads (exit code, stdout, stderr)
+    let runsNative name (source: string) (judge: int -> string -> string -> Result<string, string>) =
         match Build.resolveClang () with
         | None -> skipped <- skipped + 1; resultLine Skip name "no clang (BLADE_LLVM_CLANG)"
         | Some _ ->
@@ -2589,16 +2650,40 @@ let runLlvmCallOrderRunTests () : BlockResult =
                 match runExeCapture exe with
                 | Error e -> fail name e
                 | Ok (code, out, err) ->
-                    let lines = out.Replace("\r\n", "\n").Split('\n') |> Array.map _.Trim()
-                    let printed = (stripTiming out).Replace("\n", "; ")
-                    if code <> 0 then fail name ($"exit {code}: {(err.Trim())}")
-                    elif lines |> Array.contains want then pass name want
-                    else fail name ($"printed [{printed}], wanted {want}")
+                    match judge code out err with
+                    | Ok detail -> pass name detail
+                    | Error why -> fail name why
+    // ... run to completion and print the line `want`
+    let printsValue name (source: string) (want: string) =
+        runsNative name source (fun code out err ->
+            let lines = out.Replace("\r\n", "\n").Split('\n') |> Array.map _.Trim()
+            let printed = (stripTiming out).Replace("\n", "; ")
+            if code <> 0 then Error ($"exit {code}: {(err.Trim())}")
+            elif lines |> Array.contains want then Ok want
+            else Error ($"printed [{printed}], wanted {want}"))
+    // ... or fail with the error `want`
+    let abortsWith name (source: string) (want: string) =
+        runsNative name source (fun code out err ->
+            if code <> 0 && err.Contains want then Ok want
+            else Error ($"exit {code}, stderr [{(err.Trim())}], stdout [{(stripTiming out)}]; wanted {want}"))
     printsValue "write_order_bump_then_read_out_of_line" (writeOrder false "f(bump(cnt), cnt(0))") "r = 11"
     printsValue "write_order_bump_then_read_inlined" (writeOrder true "f(bump(cnt), cnt(0))") "r = 111"
     printsValue "write_order_read_then_bump_nested_out_of_line" (writeOrder false "1 + f(cnt(0), bump(cnt))") "r = 2"
     printsValue "write_order_read_then_bump_nested_inlined" (writeOrder true "1 + f(cnt(0), bump(cnt))") "r = 102"
     printsValue "g57_nested_mixed_call_runs_native" nestedMixed "r = 9"
+    // G536: a fold of a deferred map over a FILTERED array. The C++ lane refuses
+    // it (BL7004, gap G695), so no corpus test can hold it and the differential
+    // skips it: these runs are its only check. xs keeps 200, 300, 400.
+    let filteredFold (threshold: string) (fold: string) =
+        "let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]\n"
+        + "let w = compound(xs, mask(xs, lambda(x) -> x > " + threshold + "))\n"
+        + "let a = " + fold + "\n"
+    let unseeded = "reduce(method_for(w) <@> lambda(v) -> v / 100.0, (+))"
+    let seeded = "reduce(method_for(w) <@> lambda(v) -> v * 2.0, (+), 1.0)"
+    printsValue "g536_filtered_unseeded_fold" (filteredFold "150.0" unseeded) "a = 9.0"
+    printsValue "g536_filtered_seeded_fold" (filteredFold "150.0" seeded) "a = 1801.0"
+    printsValue "g536_filtered_empty_seeded_fold_is_its_seed" (filteredFold "900.0" seeded) "a = 1.0"
+    abortsWith "g536_filtered_empty_unseeded_fold_fails" (filteredFold "900.0" unseeded) "error[BL8003]"
     printFooter block [ $"{passed} passed"; $"{failed} failed"; $"{skipped} skipped" ]
     { Block = block; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = failedNames }
 

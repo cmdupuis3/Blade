@@ -1,0 +1,15 @@
+// TEST: An imported static extent is the value of the module it is imported from
+// MODULE: Main
+// Gap G615: `n` is Lib's 2 and `k` is Lib's 3. Other binds both names to 0,
+// under its own qualifier only, and refuses nothing here.
+module Main
+import Other
+from Lib import n, k
+let a: Array<Float64 like Idx<n>> = [1.0, 2.0]
+let b: Array<Float64 like Idx<k>> = [1.0, 2.0, 3.0]
+let sa = reduce(a, (+))
+let sb = reduce(b, (+))
+let other_n = Other.n
+// EXPECT: sa = 3.0
+// EXPECT: sb = 6.0
+// EXPECT: other_n = 0

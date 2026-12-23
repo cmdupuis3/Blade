@@ -492,8 +492,8 @@ type TypeEnv = {
     /// Member alias name -> owning groupId, for annotation scanning.
     MutualMembers: Map<string, string>
     /// The program's modules, for the never-written proof's "no other module
-    /// names it" condition (set by TypeCheck.checkProgram; empty = unknown,
-    /// which refuses).
+    /// names it" condition and for judging the code an import names (set by
+    /// TypeCheck.checkProgram; empty = unknown, which refuses).
     ProgramModules: ModuleDecl list
     /// The accumulator the function declaration being checked collects its
     /// generic casts into (None outside a declaration body). A scoped field

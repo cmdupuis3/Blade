@@ -11932,7 +11932,8 @@ let recordDeferredAliasMember (env: TypeEnv) (isPlainLet: bool) (hasAscription: 
 ///     a bare unqualified variable naming a registered member of THIS module,
 ///     when the module's never-written proof (env.Shared.StoredAliasNeverWritten,
 ///     TypeCheck.storedAliasWriteProof: a syntactic, module-wide, fail-closed
-///     closure over the SURFACE declarations, computed before any is checked,
+///     closure over the SURFACE declarations, an imported name's included,
+///     computed before any is checked,
 ///     because identity is decided here and the write may come later in the
 ///     source) holds for the root, the alias's source and the alias.
 /// Every candidate alias (a plain top-level `let B = A` of an array binding of

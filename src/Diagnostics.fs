@@ -431,8 +431,9 @@ module Codes =
             "BL3035", "array read with tuple brackets"
             "BL3036", "tuple or pack read with array parentheses"
             // BL3039: design-finding note 4 (ruled 2026-12-19) -- a dimension
-            // with no content written in the source is refused; one empty at
-            // run time stays legal.
+            // with no content written in the source is refused (an extent that
+            // folds to 0 at compile time included, G615); one empty at run
+            // time stays legal.
             "BL3039", "dimension with no content"
             // BL3040: G537, the owner's ruling of 2026-12-20 -- the
             // constraints of a static struct admit no cell of its box.

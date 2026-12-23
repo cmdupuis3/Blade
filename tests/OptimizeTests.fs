@@ -2620,10 +2620,10 @@ let private partialRowsLlvmMalformedPeel () =
                     resultLine Pass name why; yield true
                 | other -> resultLine Fail name ($"changed={changed}, emission={other}"); yield false ]))
 
-// (The zero-row and zero-column cases are gone: the plan admits only a stored
-// source of static extent, and a static extent of zero is a dimension with no
-// content, BL3039, design-finding note 4 -- the admitted empty path is no
-// longer reachable from source, gap G535.)
+// (The zero-row and zero-column cases are gone: they WROTE a static extent of
+// zero, which is BL3039, design-finding note 4. The admitted empty path is still
+// reachable by a provider's empty dimension, so it needs a witness again -- gap
+// G535.)
 let private partialRowsInterpreterCases () =
     let cases =
         [ "sum", partialRowsSrc, "[24.0, 87.0]", true
@@ -2999,8 +2999,9 @@ let private transposeRowsSeedFailureSrc =
     + transposeRowsSrc.Replace("7.0)", "transpose_seed_failure())")
 
 // (The R0 / C0 / negative-zero empty-axis cases are gone for the reason the
-// partial-row ones are: the plan needs a static-extent source, and a static
-// zero extent is BL3039 -- gap G535.)
+// partial-row ones are: they wrote a static zero extent, BL3039. The empty path
+// is still reachable by a provider's empty dimension, and has no witness -- gap
+// G535.)
 let private transposeRowsInterpreterCases () =
     let cases =
         [ ("ordered", transposeRowsSrc, "[714.0, 725.0, 736.0]", true);
@@ -6698,11 +6699,11 @@ let private gramAdvisorySrc =
 // generate (what `blade plan` runs), not lowering alone.
 
 /// The decision record over lower + code generation, text discarded.
-let private planDecisionsOf (src: string) : Result<Blade.Effects.Decision list, string> =
+let private planDecisionsOver (lowerIt: unit -> Result<IRProgram, string>) : Result<Blade.Effects.Decision list, string> =
     Blade.Effects.Decisions.start ()
     let r =
         try
-            match lower src with
+            match lowerIt () with
             | Error e -> Error ($"lower: {e}")
             | Ok ir ->
                 CodeGen.genSelfContainedProgramFromIR ir "plan_case" |> ignore
@@ -6710,6 +6711,12 @@ let private planDecisionsOf (src: string) : Result<Blade.Effects.Decision list, 
         with ex -> Error ($"codegen raised: {ex.Message}")
     Blade.Effects.Decisions.drain () |> ignore
     r
+
+let private planDecisionsOf (src: string) = planDecisionsOver (fun () -> lower src)
+
+/// The same record for a multi-file program (main module last).
+let private planDecisionsOfMulti (sources: (string * string) list) =
+    planDecisionsOver (fun () -> fst (Blade.Lowering.lowerMultiSourceCaptured sources))
 
 /// Some `rule` decision satisfies `want` in the lower + generate record.
 let private planCase (name: string) (src: string) (rule: string)
@@ -6800,6 +6807,21 @@ let private storedAliasImportedSources =
 let private storedAliasForeignCallSources =
     [ ("Lib", "module Lib\n\nlet mut X: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\nfunction get() -> Array<Float64 like Idx<3>> = X\nfunction poke() -> Float64 = {\n    X(0) = 9.0\n    0.0\n}\n")
       ("Main", "module Main\nimport Lib\n\nlet A = Lib.get()\nlet B = A\nlet z = Lib.poke()\nlet snapshot = B(0)\n") ]
+
+/// The kernel of a comm product over a never-written alias calls another
+/// module (G610, tests/corpus/multifile/392, 394): judged by that module's
+/// source, so `B` is `A` when the callee writes nothing and a copy when it may.
+let private storedAliasImportedKernelSources (callee: string) (use_: string) =
+    [ ("Lib", "module Lib\n\n" + callee)
+      ("Main", "module Main\nimport Lib\n\nlet mut A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\nlet B = A\n" + use_) ]
+let private storedAliasImportedKernelReads =
+    storedAliasImportedKernelSources
+        "function twice(x: Float64) -> Float64 = x * 2.0\n"
+        "let r = method_for(A, B) <@> lambda(a, b) where comm(a, b) -> Lib.twice(a * b) |> compute\n"
+let private storedAliasImportedCallWrites =
+    storedAliasImportedKernelSources
+        "function bump(a: mut Array<Float64 like Idx<3>>) -> Float64 = {\n    a(0) = 9.0\n    a(0)\n}\n"
+        "let z = Lib.bump(A)\n"
 
 /// IRMono's co-iteration identities (plan 2.7): a variable operand keys by its
 /// id; every NON-variable operand mints its own identity (it used to share the
@@ -7632,6 +7654,26 @@ let private planCases () =
            resultLine (if ok then Pass else Fail) "plan_alias_identity_declined_imported_module"
                (if ok then "a module another module imports: its aliases keep their own identity (fail closed)"
                 else "wanted a decline naming the importer; the record: " + (mine |> List.map Blade.Effects.Decisions.render |> String.concat " | "))
+           ok)
+      (match planDecisionsOfMulti storedAliasImportedKernelReads with
+       | Error e -> resultLine Fail "plan_alias_identity_applied_imported_callee" e; false
+       | Ok ds ->
+           let of_ rule = ds |> List.filter (fun d -> d.Rule = rule)
+           let ok =
+               of_ "alias-identity" |> List.exists (fun d -> applied d && d.Subject = "B" && evidenceMentioning "the read-only alias plan admits the same alias" d)
+               && of_ "symmetric-storage" |> List.exists (fun d -> applied d && evidenceMentioning "identity-transparent aliases: B = A" d)
+           resultLine (if ok then Pass else Fail) "plan_alias_identity_applied_imported_callee"
+               (if ok then "a kernel calling a write-free import keeps the alias's identity, and the storage plan agrees"
+                else "the record: " + (of_ "alias-identity" @ of_ "symmetric-storage" |> List.map Blade.Effects.Decisions.render |> String.concat " | "))
+           ok)
+      (match decisionsOfMulti storedAliasImportedCallWrites with
+       | Error e -> resultLine Fail "plan_alias_identity_declined_imported_write" e; false
+       | Ok ds ->
+           let mine = ds |> List.filter (fun d -> d.Rule = "alias-identity")
+           let ok = mine |> List.exists (fun d -> d.Subject = "B" && (declinedMentioning "may write through another module's code (`Lib.bump` holds an assignment") d)
+           resultLine (if ok then Pass else Fail) "plan_alias_identity_declined_imported_write"
+               (if ok then "an import that writes its `mut` parameter: the alias keeps its own identity"
+                else "the record: " + (mine |> List.map Blade.Effects.Decisions.render |> String.concat " | "))
            ok)
       (match decisionsOfMulti storedAliasForeignCallSources with
        | Error e -> resultLine Fail "plan_alias_declined_foreign_call_root" e; false
@@ -9030,8 +9072,8 @@ let private selectedTupleFailures =
     + "    let z = Int64(floor(b - b))\n    a + Float64(1 / z)\n}\n"
     + selectedTupleSrc.Replace("lambda(v) -> v > 0.0", "late_selected_predicate").Replace("reduce(y, (+), 7.0)", "reduce(y, early_selected_fold, 7.0)")
 
-// (The empty-INPUT case is gone: the joined route needs one plain dense
-// literal-extent axis, and a literal extent of zero is BL3039 -- gap G535.
+// (The empty-INPUT case is gone: it wrote a literal extent of zero, BL3039. The
+// joined route still meets a provider's empty dimension, with no witness -- gap G535.
 // The empty SELECTION case, a mask that keeps nothing, stays.)
 let private selectedTupleInterpreterCases () =
     let cases =

@@ -4272,7 +4272,7 @@ let genModuleSplit (modul: IRModule) (builder: IRBuilder) : string list * string
 
 /// Generate a complete C++ program with main() from an IR module
 let genStructDef (name: string) (fields: (string * IRType) list) : string list =
-    let name = Blade.Types.TypeOrigins.cppName name
+    let name = typeCppName name
     let fieldLines = fields |> List.map (fun (fname, fty) ->
         // Array-typed fields render as Array<T,N> / Ragged<T> wrappers so
         // the field carries its shape with it. Other types use the
@@ -4281,7 +4281,7 @@ let genStructDef (name: string) (fields: (string * IRType) list) : string list =
             match fty with
             | ArrayElem arr -> cppArrayTypeStr arr
             | _ -> irTypeToCpp fty
-        $"    {cppTy} {fname};")
+        $"    {cppTy} {(fieldCppName fname)};")
     [$$"""struct {{name}} {"""]
     @ fieldLines
     @ ["};"
@@ -4295,8 +4295,8 @@ let genTypeDefs (modul: IRModule) : string list =
             // The type and every constructor through the one sanitizer (D11):
             // module A's `Red` is the global C++ name `A__Red` (plain enum
             // members and constructor functions are unscoped).
-            let name = Blade.Types.TypeOrigins.cppName name
-            let variants = variants |> List.map (fun (v, d) -> (Blade.Types.TypeOrigins.cppName v, d))
+            let name = typeCppName name
+            let variants = variants |> List.map (fun (v, d) -> (ctorCppName v, d))
             let hasData = variants |> List.exists (fun (_, d) -> d.IsSome)
             if hasData then
                 // Tagged union using std::variant. Wrapper structs use a _T
@@ -4324,7 +4324,7 @@ let genTypeDefs (modul: IRModule) : string list =
                 [$"""enum {name} {{ {(variants |> List.map fst |> String.concat ", ")} }};"""
                  ""]
         | IRTDAlias (name, ty) ->
-            [$"using {(Blade.Types.TypeOrigins.cppName name)} = {(irTypeToCpp ty)};"; ""]
+            [$"using {(typeCppName name)} = {(irTypeToCpp ty)};"; ""]
         | IRTDIndexType (name, _) ->
             // Emit a typedef for the index type so foreign-key element types
             // (IRTIdxTagged (_, IRefNamed name)) can render as the alias
@@ -4333,18 +4333,18 @@ let genTypeDefs (modul: IRModule) : string list =
             // and leaves a hook for future strong typing.
             //
             // The alias lands in the GLOBAL namespace, so the name goes
-            // through indexTypeCppName: a provider derives an index type per
+            // through typeCppName: a provider derives an index type per
             // store dimension, and `time` (the geoscience default) would
             // otherwise redeclare <ctime>'s `time`. irTypeToCpp's IRefNamed
             // arm applies the same function, so references still resolve.
-            [$"using {(indexTypeCppName name)} = int64_t;"; ""]
+            [$"using {(typeCppName name)} = int64_t;"; ""]
         | IRTDEnumIdx (name, _, values) ->
             // EnumIdx alias: render as the underlying runtime type. All-int
             // values -> int64_t; all-string values -> std::string. The chosen
             // C++ type must match what the Case 2 reverse-lookup dispatch
             // and any keys array stored under this type expect.
             let underlying = EnumValue.underlyingElemType values
-            [$"using {(indexTypeCppName name)} = {(primTypeToCpp underlying)};"; ""]
+            [$"using {(typeCppName name)} = {(primTypeToCpp underlying)};"; ""]
     )
 
 // Every printer below takes the binding's SOURCE name and splits it in two:
@@ -4760,7 +4760,7 @@ let rec genPrintAggregate (ap: AggregatePrint) (expr: string) (ind: string) : st
         @ (fields |> List.mapi (fun i (f, p) ->
             let sep = if i > 0 then ", " else ""
             [ $"{ind}cout << \"{sep}{f} = \";" ]
-            @ genPrintAggregate p $"{expr}.{f}" ind) |> List.concat)
+            @ genPrintAggregate p $"{expr}.{(fieldCppName f)}" ind) |> List.concat)
         @ [ $"{ind}cout << \" }}\";" ]
     | APUnits (p, suffix) -> genPrintAggregate p expr ind @ [ $"{ind}cout << \"{suffix}\";" ]
     | APVariant (_, ctors, false) ->

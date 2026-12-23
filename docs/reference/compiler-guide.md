@@ -152,7 +152,9 @@ the one place that decides what null means. `src/Nullness.fs` has the common cas
 ## Names in generated C++
 
 All names come from one table per program, `CodeGenState.installCppNameTable`. A user's name that C++ or
-the runtime reserves is changed. The reserved list is generated: after adding a runtime header or a
+the runtime reserves is changed. Types, sum-type constructors and struct fields are spelled only through
+`typeCppName`, `ctorCppName` and `fieldCppName`. The reserved list is generated, one file per system
+(MinGW, Linux), and both are read everywhere: after adding a runtime header or a
 `#define`, run `bash -o igncr tools/cpp-reserved-names/generate.sh`. Names the generator invents for
 locals go through `localVarName` or `avoidUserSpelled`.
 

@@ -2325,9 +2325,8 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
         // must have > 1 member and > 1 thread must have done rows. A small rn
         // (3 rows, gate lowered) pins the clamp T = min(T, rn). Every run's
         // checksum line must equal the T = 1 run's. (The rn = 0 case, the
-        // empty guard, is gone: the row slots need a static row count, and a
-        // static count of zero is a dimension with no content, BL3039,
-        // design-finding note 4.)
+        // empty guard, is gone: it wrote a static row count of zero, BL3039,
+        // design-finding note 4. The guard is still reachable -- gap G535.)
         // -------------------------------------------------------------------
         // (name, source, BLADE_TILE_TUNE, BLADE_FOLD_ROW_SLOTS, max team size
         // the clamp allows, expected `s` line or ""). The two rowSlotSym2 walks

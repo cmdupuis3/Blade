@@ -27,7 +27,7 @@ let isInlineForm (e: IRExpr) : bool =
     // Every other node: classified, not defaulted (P3-12) -- a new IRExpr
     // variant must be placed here or above, never fall through a wildcard.
     | IRLit _ | IRVar _ | IRParam _ | IRBinOp _ | IRUnaryOp _ | IRArrayLit _ | IRIndex _
-    | IRSlice _ | IRCurry _ | IRAppAt _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _
+    | IRCurry _ | IRAppAt _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _
     | IRTupleCons _ | IRTupleDecons _ | IRFieldAccess _ | IRStructLit _ | IRIf _ | IRMatch _
     | IRLet _ | IRMethodFor _ | IRObjectFor _ | IRApplyCombinator _ | IRComposeApply _
     | IRBind _ | IRParallel _ | IRFusion _ | IRChoice _ | IRFallback _ | IRArrayProduct _
@@ -35,7 +35,7 @@ let isInlineForm (e: IRExpr) : bool =
     | IRReynolds _ | IRGuard _ | IRSequence _ | IRReplicate _ | IRContains _ | IRDisplayEmit _
     | IRDisplayJson _ | IRDisplayNum _ | IRDisplayStr _ | IRReduce _ | IRProdSum _ | IRZip _
     | IRAlign _ | IRStack _ | IRGram _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _
-    | IRSubset _ | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth
+    | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth
     | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _
     | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent
     | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ -> false
@@ -88,7 +88,7 @@ let isStatementShaped (e: IRExpr) : bool =
     | IRChoice _ | IRFallback _ | IRGuard _ | IRSequence _ -> true
     // Every other node: classified, not defaulted (P3-12) -- a new IRExpr
     // variant must be placed here or above, never fall through a wildcard.
-    | IRLit _ | IRVar _ | IRParam _ | IRBinOp _ | IRUnaryOp _ | IRIndex _ | IRSlice _
+    | IRLit _ | IRVar _ | IRParam _ | IRBinOp _ | IRUnaryOp _ | IRIndex _
     | IRCurry _ | IRAppAt _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _ | IRTupleCons _
     | IRTupleDecons _ | IRFieldAccess _ | IRStructLit _ | IRIf _ | IRMatch _ | IRLet _
     | IRMethodFor _ | IRObjectFor _ | IRApplyCombinator _ | IRComposeApply _ | IRBind _
@@ -96,7 +96,7 @@ let isStatementShaped (e: IRExpr) : bool =
     | IRCompose _ | IRFunctorMap _ | IRPure _ | IRCompute _ | IRReynolds _ | IRReplicate _
     | IRContains _ | IRDisplayEmit _ | IRDisplayJson _ | IRDisplayNum _ | IRDisplayStr _
     | IRReduce _ | IRReduceCompute _ | IRProdSum _ | IRZip _ | IRAlign _ | IRReverse _
-    | IRShift _ | IRDiag _ | IRSubset _ | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _
+    | IRShift _ | IRDiag _ | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _
     | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRRank _ | IRPolyIndex _ | IRPolyTail _ | IRExtent _
     | IRRaggedLookup _ | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _
     | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
@@ -133,7 +133,7 @@ let isDeferringForm (e: IRExpr) : bool =
     // Every other node: classified, not defaulted (P3-12) -- a new IRExpr
     // variant must be placed here or above, never fall through a wildcard.
     | IRLit _ | IRVar _ | IRParam _ | IRBinOp _ | IRUnaryOp _ | IRArrayLit _ | IRIndex _
-    | IRSlice _ | IRCurry _ | IRAppAt _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _
+    | IRCurry _ | IRAppAt _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _
     | IRTupleCons _ | IRTupleDecons _ | IRFieldAccess _ | IRStructLit _ | IRIf _ | IRMatch _
     | IRLet _ | IRMethodFor _ | IRObjectFor _ | IRApplyCombinator _ | IRComposeApply _
     | IRBind _ | IRParallel _ | IRFusion _ | IRArrayProduct _ | IRComposeObj _ | IRComposeMeth _
@@ -144,7 +144,7 @@ let isDeferringForm (e: IRExpr) : bool =
     | IRUngroup _ | IRGroupSizes _ | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _
     | IRZip _ | IRAlign _ | IRStack _ | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _
     | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _
-    | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _
+    | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _
     | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _
     | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _
     | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssignAt _
@@ -168,7 +168,7 @@ let isGroupTableForm (e: IRExpr) : bool =
     // Every other node: classified, not defaulted (P3-12) -- a new IRExpr
     // variant must be placed here or above, never fall through a wildcard.
     | IRLit _ | IRVar _ | IRParam _ | IRBinOp _ | IRUnaryOp _ | IRArrayLit _ | IRIndex _
-    | IRSlice _ | IRCurry _ | IRAppAt _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _
+    | IRCurry _ | IRAppAt _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _
     | IRTupleCons _ | IRTupleDecons _ | IRFieldAccess _ | IRStructLit _ | IRIf _ | IRMatch _
     | IRLet _ | IRMethodFor _ | IRObjectFor _ | IRApplyCombinator _ | IRComposeApply _
     | IRBind _ | IRParallel _ | IRFusion _ | IRChoice _ | IRFallback _ | IRArrayProduct _
@@ -179,7 +179,7 @@ let isGroupTableForm (e: IRExpr) : bool =
     | IRGroupSizes _ | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _ | IRZip _
     | IRAlign _ | IRStack _ | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _
     | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _
-    | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _
+    | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _
     | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _
     | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _
     | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssignAt _
@@ -247,7 +247,7 @@ let isArraysSlotAutoMaterialized (e: IRExpr) : bool =
     // Every other node: classified, not defaulted (P3-12) -- a new IRExpr
     // variant must be placed here or above, never fall through a wildcard.
     | IRLit _ | IRVar _ | IRParam _ | IRBinOp _ | IRUnaryOp _ | IRArrayLit _ | IRIndex _
-    | IRSlice _ | IRCurry _ | IRAppAt _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _
+    | IRCurry _ | IRAppAt _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _
     | IRTupleCons _ | IRTupleDecons _ | IRFieldAccess _ | IRStructLit _ | IRIf _ | IRMatch _
     | IRLet _ | IRMethodFor _ | IRObjectFor _ | IRApplyCombinator _ | IRComposeApply _
     | IRBind _ | IRParallel _ | IRFusion _ | IRChoice _ | IRFallback _ | IRArrayProduct _
@@ -258,7 +258,7 @@ let isArraysSlotAutoMaterialized (e: IRExpr) : bool =
     | IRUngroup _ | IRGroupSizes _ | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _
     | IRZip _ | IRAlign _ | IRStack _ | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _
     | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _
-    | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _
+    | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _
     | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _
     | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _
     | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssignAt _
@@ -340,7 +340,7 @@ let internal isNestedLoopComputeArg (e: IRExpr) : bool =
     // a dead branch that reads as if it guarded something.
     // Every other node: classified, not defaulted (P3-12) -- a new IRExpr
     // variant must be placed here or above, never fall through a wildcard.
-    | IRLit _ | IRVar _ | IRParam _ | IRBinOp _ | IRUnaryOp _ | IRArrayLit _ | IRSlice _
+    | IRLit _ | IRVar _ | IRParam _ | IRBinOp _ | IRUnaryOp _ | IRArrayLit _
     | IRCurry _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _ | IRTupleCons _
     | IRTupleDecons _ | IRFieldAccess _ | IRStructLit _ | IRIf _ | IRMatch _ | IRLet _
     | IRMethodFor _ | IRObjectFor _ | IRApplyCombinator _ | IRComposeApply _ | IRBind _
@@ -352,7 +352,7 @@ let internal isNestedLoopComputeArg (e: IRExpr) : bool =
     | IRUngroupGrid _ | IRUngroupRows _ | IRUngroup _ | IRGroupSizes _ | IRSort _ | IRReduce _
     | IRReduceCompute _ | IRProdSum _ | IRZip _ | IRAlign _ | IRStack _ | IRTranspose _
     | IRDecompact _ | IREigh _ | IRLu _ | IRArrayNegate _ | IRArrayConjugate _ | IRReverse _
-    | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _ | IRRange _ | IRVirtualReverse _
+    | IRShift _ | IRDiag _ | IRJoin _ | IRRange _ | IRVirtualReverse _
     | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _
     | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _
     | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
@@ -396,7 +396,7 @@ let internal isArrayValuedSelect (e: IRExpr) : bool =
     // Every other node: classified, not defaulted (P3-12) -- a new IRExpr
     // variant must be placed here or above, never fall through a wildcard.
     | IRLit _ | IRVar _ | IRParam _ | IRBinOp _ | IRUnaryOp _ | IRArrayLit _ | IRIndex _
-    | IRSlice _ | IRCurry _ | IRAppAt _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _
+    | IRCurry _ | IRAppAt _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _
     | IRTupleCons _ | IRTupleDecons _ | IRFieldAccess _ | IRStructLit _ | IRMatch _ | IRLet _
     | IRMethodFor _ | IRObjectFor _ | IRApplyCombinator _ | IRComposeApply _ | IRBind _
     | IRParallel _ | IRFusion _ | IRChoice _ | IRFallback _ | IRArrayProduct _ | IRComposeObj _
@@ -408,7 +408,7 @@ let internal isArrayValuedSelect (e: IRExpr) : bool =
     | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _ | IRZip _ | IRAlign _ | IRStack _
     | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _ | IRMatmul _ | IREigh _
     | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _ | IRReverse _
-    | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _ | IRRange _ | IRVirtualReverse _
+    | IRShift _ | IRDiag _ | IRJoin _ | IRRange _ | IRVirtualReverse _
     | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _
     | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _
     | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
@@ -436,7 +436,7 @@ let internal isNestedLoopFormArg (e: IRExpr) : bool =
     // Every other node: classified, not defaulted (P3-12) -- a new IRExpr
     // variant must be placed here or above, never fall through a wildcard.
     | IRLit _ | IRVar _ | IRParam _ | IRBinOp _ | IRUnaryOp _ | IRArrayLit _ | IRIndex _
-    | IRSlice _ | IRCurry _ | IRAppAt _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _
+    | IRCurry _ | IRAppAt _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _
     | IRTupleCons _ | IRTupleDecons _ | IRFieldAccess _ | IRStructLit _ | IRIf _ | IRMatch _
     | IRLet _ | IRMethodFor _ | IRObjectFor _ | IRBind _ | IRParallel _ | IRFusion _
     | IRChoice _ | IRFallback _ | IRArrayProduct _ | IRComposeObj _ | IRComposeMeth _
@@ -448,7 +448,7 @@ let internal isNestedLoopFormArg (e: IRExpr) : bool =
     | IRReduceCompute _ | IRProdSum _ | IRZip _ | IRAlign _ | IRStack _ | IRTranspose _
     | IRDecompact _ | IRGram _ | IRGramApply _ | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _
     | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _
-    | IRJoin _ | IRSubset _ | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _
+    | IRJoin _ | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _
     | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _
     | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent
     | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ -> false
@@ -487,7 +487,7 @@ let internal isArrayFieldAccess (e: IRExpr) : bool =
     // Every other node: classified, not defaulted (P3-12) -- a new IRExpr
     // variant must be placed here or above, never fall through a wildcard.
     | IRLit _ | IRVar _ | IRParam _ | IRBinOp _ | IRUnaryOp _ | IRArrayLit _ | IRIndex _
-    | IRSlice _ | IRCurry _ | IRAppAt _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _
+    | IRCurry _ | IRAppAt _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _
     | IRTupleCons _ | IRTupleDecons _ | IRStructLit _ | IRIf _ | IRMatch _ | IRLet _
     | IRMethodFor _ | IRObjectFor _ | IRApplyCombinator _ | IRComposeApply _ | IRBind _
     | IRParallel _ | IRFusion _ | IRChoice _ | IRFallback _ | IRArrayProduct _ | IRComposeObj _
@@ -499,7 +499,7 @@ let internal isArrayFieldAccess (e: IRExpr) : bool =
     | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _ | IRZip _ | IRAlign _ | IRStack _
     | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _ | IRMatmul _ | IREigh _
     | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _ | IRReverse _
-    | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _ | IRRange _ | IRVirtualReverse _
+    | IRShift _ | IRDiag _ | IRJoin _ | IRRange _ | IRVirtualReverse _
     | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _
     | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _
     | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
@@ -823,7 +823,7 @@ let nodeExtentExprs (n: IRExpr) : IRExpr list =
     | IRUngroupGrid (_, srcs, _) -> srcs |> List.map _.Extent
     // Every other node: classified, not defaulted -- it carries no type and no
     // index record (its expressions are children the generic walk visits).
-    | IRLit _ | IRBinOp _ | IRUnaryOp _ | IRIndex _ | IRSlice _ | IRCurry _ | IRTuple _ | IRComplex _
+    | IRLit _ | IRBinOp _ | IRUnaryOp _ | IRIndex _ | IRCurry _ | IRTuple _ | IRComplex _
     | IRNonEmptySeed _
     | IRFma _ | IRRandAt _ | IRTupleProj _ | IRTupleCons _ | IRTupleDecons _ | IRFieldAccess _
     | IRStructLit _ | IRIf _ | IRMatch _ | IRLet _ | IRBeginPoolScope _ | IRReleasePools _
@@ -835,7 +835,7 @@ let nodeExtentExprs (n: IRExpr) : IRExpr list =
     | IRSegmentsGrid _ | IRGroupSizes _ | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _
     | IRZip _ | IRAlign _ | IRStack _ | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _
     | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _
-    | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _ | IRHaloUnhash _ | IRArity _ | IRNth
+    | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _ | IRHaloUnhash _ | IRArity _ | IRNth
     | IRRank _ | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _
     | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _
     | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ -> []
@@ -1873,18 +1873,6 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let idxs' = idxs |> List.map (liftExpr lc)
         let (binds, arrFinal) = liftChild builder arr'
         wrapLets binds (IRIndex (arrFinal, idxs', identity))
-    | IRSlice (arr, dim, s, e) ->
-        let arr' = liftExpr lc arr
-        let s' = liftExpr lc s
-        let e' = liftExpr lc e
-        let (binds, arrFinal) = liftChild builder arr'
-        wrapLets binds (IRSlice (arrFinal, dim, s', e'))
-    | IRSubset (arr, dim, s, l) ->
-        let arr' = liftExpr lc arr
-        let s' = liftExpr lc s
-        let l' = liftExpr lc l
-        let (binds, arrFinal) = liftChild builder arr'
-        wrapLets binds (IRSubset (arrFinal, dim, s', l'))
     | IRCurry (arr, idx, r) ->
         let arr' = liftExpr lc arr
         let idx' = liftExpr lc idx

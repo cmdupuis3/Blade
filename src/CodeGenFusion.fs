@@ -1861,9 +1861,7 @@ let collectDeferredPositionalReads (ctx: CodeGenContext) (root: IRExpr) : IRId l
         | IRTupleProj (x, _, _) -> walk x
         | IRTupleCons (h, t) -> walk h; walk t
         | IRTupleDecons t -> walk t
-        | IRSlice (a, _, s, e2) -> walk a; walk s; walk e2
         | IRCurry (a, i, _) -> walk a; walk i
-        | IRSubset (a, _, s, l) -> walk a; walk s; walk l
         | IRPolyIndex (p, i) -> walk p; walk i
         | IRPolyTail (p, _) -> walk p
         | IRPure x | IRCompute x -> walk x

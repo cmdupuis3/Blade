@@ -173,7 +173,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenFusion.fs | `collectFusionLeaves` | 4 | 3 | spine -- splits an IRFusion tree into leaves; default [expr] = "one leaf", safe because genFusionTree falls back to genParallelTree unless every leaf is an IRApplyCombinator |
 | src/CodeGenFusion.fs | `buildPairTree` | 10 | 2 | exhaustive (no default arm) |
 | src/CodeGenFusion.fs | `isDeferredWrapperOperand/go` | 8 | 3 | spine -- follows deferred aliases to a named choice / fallback / guard; default false = "not a named wrapper": a non-IRVar operand is folded where it stands and a name bound to anything else is a map the fold resolves or a stored array |
-| src/CodeGenFusion.fs | `collectDeferredPositionalReads/walk` | 93 | 2 | generic descent |
+| src/CodeGenFusion.fs | `collectDeferredPositionalReads/walk` | 91 | 2 | generic descent |
 | src/CodeGenFusion.fs | `visitStatementSpine` | 17 | 2 | generic descent |
 | src/CodeGenFusion.fs | `rewriteByNameOperands/f` | 21 | 2 | generic descent |
 | src/CodeGenFusion.fs | `forcedAliasClosure/go` | 11 | 3 | spine -- closes forced ids over DeferredAliasOf and deferred IRVar aliases; default acc = "end of the alias chain", safe because the closure only grows the excluded set namedComputeSlotOf consults |
@@ -218,7 +218,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/EarlyPoolRelease.fs | `exprReads` | 23 | 2 | generic descent |
 | src/EarlyPoolRelease.fs | `scheduleModule/spine` | 4 | 3 | spine -- follows the body's IRLet chain to its tail; default ([], tail) = "end of chain", safe because rewrite admits only `(pool, compute map) :: obs, compute map` and leaves anything else unscheduled |
 | src/EarlyPoolRelease.fs | `scheduleModule/directCallsOnly` | 5 | 2 | generic descent |
-| src/EmitLlvm.fs | `collectPositionalReadsLl/walk` | 61 | 2 | generic descent |
+| src/EmitLlvm.fs | `collectPositionalReadsLl/walk` | 59 | 2 | generic descent |
 | src/EmitLlvm.fs | `visitUnconditional/go` | 22 | 3 | whitelist -- descends only through positions every evaluation of the statement reaches; default () = "a conditional or opaque position, not visited", safe because each caller keeps its fail-closed answer for an unvisited node (emitCall's G57 decline, bindNamed's block-alias decline) |
 | src/EmitLlvm.fs | `setSpine/go` | 6 | 3 | spine -- follows a statement's IRLet value/body chain and IRSequence members; default () = "end of the spine", safe because spineStatement / callArgsNeedOrder then treat an off-spine node as no positional statement: its call takes the ordinary path, and the G57 hazard is refused in a conditional position (emitCall) |
 | src/EmitLlvm.fs | `setSpine/isWrapper` | 8 | finding | K10b-F7 |
@@ -234,28 +234,30 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/EmitLlvm.fs | `forceComputeOperandsAtTop` | 22 | 3 | rule -- only a `\|> compute` value forces its deferred array operands here; the default does nothing, safe because every other value is read where it stands (the lane's behaviour before this rule) and the function descends into nothing itself |
 | src/EmitLlvm.fs | `forceComputeOperandsAtTop/resolve` | 9 | finding | K10b-F14 |
 | src/EmitLlvm.fs | `bindLetInValue` | 22 | 2 | generic descent |
-| src/EmitLlvm.fs | `bindNamed` | 233 | finding | K10b-F8 |
+| src/EmitLlvm.fs | `bindNamed` | 236 | finding | K10b-F8 |
 | src/EmitLlvm.fs | `bindNamed/deferredFormOf` | 7 | 3 | whitelist -- admits the forms whose binding builds a producer and evaluates nothing; default false = "binding evaluates", safe because bindNamed then classifies with BuildingDeferred off, the general eager path that forces captures |
 | src/EmitLlvm.fs | `tryBindFlatEpilogueProducer` | 122 | 2 | exhaustive (no default arm) |
 | src/EmitLlvm.fs | `classifyValue` | 34 | 2 | exhaustive (no default arm) |
 | src/EmitLlvm.fs | `emitArr` | 487 | 3 | evaluator -- emits the array value of each listed IR node; final default refuses "the IR node <case> in array position -- no arm in the llvm lane"; inner defaults are per-arm refusals |
 | src/EmitLlvm.fs | `emitArr/resolve` | 7 | 3 | spine -- follows a name through the module's binding values; default expr = "not a name to follow", safe because stage / the composition match then refuse anything but IRObjectFor / IRComposeObj |
 | src/EmitLlvm.fs | `emitArrayLit/flatten` | 5 | 3 | spine -- flattens nested IRArrayLit rows into cells; default [ other ] = "one cell", safe because emitArrayLit refuses a cell count that differs from the shape and emitExpr refuses an array-valued cell |
-| src/EmitLlvm.fs | `consumeArrOperand` | 48 | 2 | exhaustive (no default arm) |
+| src/EmitLlvm.fs | `consumeArrOperand` | 47 | 2 | exhaustive (no default arm) |
 | src/EmitLlvm.fs | `consumePrereqs` | 8 | 3 | spine -- tests the operand head for a block-local deferred let name; default () = "no local let at the head", safe because consumeArrOperand / materializeExpr then emit the operand through emitArr's general path |
 | src/EmitLlvm.fs | `tupleNeedsMemberOrderLl/mayFail` | 16 | 3 | whitelist -- admits literals, params, stored names, total arithmetic, casts, projections, tuples, ifs as unable to fail; default true = "may fail", safe because tupleNeedsMemberOrderLl then member-orders the tuple |
 | src/EmitLlvm.fs | `consumeArrOperandAllTotal` | 6 | 2 | exhaustive (no default arm) |
 | src/EmitLlvm.fs | `consumeArrOperandAnyOrderTotal` | 31 | 2 | exhaustive (no default arm) |
 | src/EmitLlvm.fs | `mustReadSlots` | 28 | 3 | whitelist -- collects the module maps a body reads in every execution; default Set.empty = "conditional or unknown, nothing is must-execute there", safe because a read it misses keeps the flagged lazy read (the fill is only ever hoisted for a read in this set) |
-| src/EmitLlvm.fs | `materializeExpr` | 181 | 3 | evaluator -- forces a value to a pool, with the hoist / slot-upgrade rules for a module name; defaults (non-IRVar) = "no slot to upgrade, no prior producer", the general materialize (emitArr) path that is correct for every other node |
+| src/EmitLlvm.fs | `materializeExpr` | 189 | 3 | evaluator -- forces a value to a pool, with the hoist / slot-upgrade rules for a module name; defaults (non-IRVar) = "no slot to upgrade, no prior producer", the general materialize (emitArr) path that is correct for every other node |
+| src/EmitLlvm.fs | `recordProducerDeps` | 22 | 2 | generic descent |
 | src/EmitLlvm.fs | `forceCopyInputs` | 64 | finding | K10b-F10 |
 | src/EmitLlvm.fs | `forceCopyInputs/root` | 8 | 3 | spine -- follows a top-level alias chain sharing the same producer slot; default x = "chain root", safe because forceCopyInputs then marks that root's children (the map's inputs), the conservative force |
 | src/EmitLlvm.fs | `forceCopyInputs/membersOf` | 5 | finding | K10b-F10 |
 | src/EmitLlvm.fs | `forcePrivatePrereqs` | 19 | finding | K10b-F11 |
 | src/EmitLlvm.fs | `markNamedInWith/walk` | 91 | 2 | generic descent |
-| src/EmitLlvm.fs | `applyToArr` | 582 | finding | K10b-F11 |
-| src/EmitLlvm.fs | `emitReduceCore` | 253 | 3 | evaluator -- emits a fold; defaults: the compaction plan not taken -> the general fold, an inline operand consumed by emitArr, accTy from the operand, the rank-1 nest; every other operand shape is refused by name |
-| src/EmitLlvm.fs | `tryOrbitFold` | 33 | 3 | spine -- takes the orbit-class fold only on OrbitFold.recognise's plan; defaults None = "logical walk" (decline), and the print mark () for a non-name source matches consumeArrOperand, which also marks only a head module name |
+| src/EmitLlvm.fs | `applyRuntimeRanges` | 106 | 3 | evaluator -- reads the operands of one map; default refuses "beside an operand that is not a stored array's name" |
+| src/EmitLlvm.fs | `applyToArr` | 587 | finding | K10b-F11 |
+| src/EmitLlvm.fs | `emitReduceCore` | 242 | 3 | evaluator -- emits a fold; defaults: the compaction plan not taken -> the general fold, an inline operand consumed by emitArr, accTy from the operand, the rank-1 nest; every other operand shape is refused by name |
+| src/EmitLlvm.fs | `tryOrbitFold` | 41 | 2 | exhaustive (no default arm) |
 | src/EmitLlvm.fs | `forcePrivateOperandInputs/resolve` | 4 | 3 | spine -- follows a still-deferred module name to its value; default e = "not a deferred name", safe because leaves then treat it as one leaf, the same resolution as the C++ collectReduceDeferredCaptureIds.resolve |
 | src/EmitLlvm.fs | `forcePrivateOperandInputs/leaves#1` | 4 | 3 | spine -- flattens the IRFusion tree after resolve; default [ other ] = "one leaf", safe because operandIds / leafKernels then consider only IRApplyCombinator leaves, as the C++ twin does |
 | src/EmitLlvm.fs | `forcePrivateOperandInputs/onSpine` | 6 | 3 | spine -- is an id on the fold's IRVar/IRFusion leaf-walk spine; default false = "off the spine", safe because forcePrivateOperandInputs then treats the id as a private operand / forces its capture (the forcing outcome) |
@@ -267,7 +269,6 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/EmitLlvm.fs | `forcePrivateOperandInputs/leaves#2` | 5 | 3 | spine -- flattens the IRFusion tree through private module maps; default [ other ] = "one leaf", safe because leafKernels then take only IRApplyCombinator leaves' kernels |
 | src/EmitLlvm.fs | `emitReduceComputeCoreInner/resolveLeaf` | 8 | 3 | spine -- follows a deferred alias to an apply reading a pooled private operand; default None = "no rebuild", safe because operandIds chose exactly those IRVar inputs of resolved apply leaves, so an unlisted leaf reads its own producer |
 | src/EmitLlvm.fs | `emitReduceComputeCoreInner/rebuild` | 4 | 3 | spine -- rebuilds the IRFusion tree with each leaf re-resolved; default defaultArg (resolveLeaf ..) e = "the leaf unchanged unless it reads a private pool" |
-| src/EmitLlvm.fs | `emitReduceComputeBody` | 200 | 3 | evaluator -- emits a fused fold; defaults are plan declines (None -> lex order, None -> no share, [] -> per-leg read), per-arm refusals, and the general fused nest; deferredApplyOf None skips the G244 refusal for a non-apply share (see N1) |
 | src/EmitLlvm.fs | `emitReduceComputeBody/leaves` | 5 | 3 | spine -- flattens the IRFusion tree; default [ other ] = "one leg", safe because emitReduceComputeBody then emits each leg through emitArr and refuses mismatched legs |
 | src/EmitLlvm.fs | `emitTupleParts` | 264 | 2 | exhaustive (no default arm) |
 | src/EmitLlvm.fs | `emitTupleParts/leavesOf` | 13 | finding | K10b-F10 |
@@ -290,7 +291,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/IR.fs | `typeOf` | 27 | 2 | exhaustive (no default arm) |
 | src/IR.fs | `typeOfReconstruct` | 625 | 2 | exhaustive (no default arm) |
 | src/IR.fs | `typeOfReconstruct/leaves` | 4 | 3 | evaluator -- counts a fused-fold terminal's IRFusion leaves (the flat k-tuple of accumulators); default 1 = "one leaf", correct because a non-join comp is a fusion tree or one leaf (a kept spine name is one leaf only, TypeCheckInferReduce.tryInferReduceComputeLeaves) |
-| src/IR.fs | `exprTypeIfKnown` | 215 | 3 | whitelist -- answers only node-carried types and fixed functions of known children; default None = "type not carried", safe because IRMono HM sites then use the callee's declared vars, OptimizeHoist.valueType falls back to typeOf, Lowering.identityOf keeps the base, IRMono.adapt does not narrow |
+| src/IR.fs | `exprTypeIfKnown` | 214 | 3 | whitelist -- answers only node-carried types and fixed functions of known children; default None = "type not carried", safe because IRMono HM sites then use the callee's declared vars, OptimizeHoist.valueType falls back to typeOf, Lowering.identityOf keeps the base, IRMono.adapt does not narrow |
 | src/IRDeferredTupleProj.fs | `membersOfWith` | 7 | 3 | spine -- follows nested structural projections `t[i][j]`; default delegates to IRLift.deferredTupleMembersOf (None = left as written), which follows a binder's value through aliases, tuples and projections |
 | src/IRDeferredTupleProj.fs | `namedTupleBase` | 15 | 3 | spine -- follows a projection's base through projections and projection-valued names to the named tuple it denotes; default None = "the base is as written", safe because the projection is then left exactly as before |
 | src/IRDeferredTupleProj.fs | `rewriteWith/f` | 23 | 2 | generic descent |
@@ -454,7 +455,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/Lowering.fs | `borrowValueSuccs` | 42 | 2 | exhaustive (no default arm) |
 | src/Lowering.fs | `borrowStoreIn` | 22 | 2 | generic descent |
 | src/Lowering.fs | `borrowWalk` | 124 | 2 | generic descent |
-| src/Lowering.fs | `borrowWalkTarget` | 9 | 2 | exhaustive (no default arm) |
+| src/Lowering.fs | `borrowWalkTarget` | 8 | 2 | exhaustive (no default arm) |
 | src/Lowering.fs | `borrowWalkDeferredValue` | 7 | 3 | evaluator -- an uncomputed value runs only its block-initializer lets at binding; default s = "evaluates nothing here", safe because writing maps were forced at their let (G45 forceEffectfulModuleLets, S2) and reads are charged at uses |
 | src/Lowering.fs | `borrowUnprovedDetachedSites/freshish` | 6 | 3 | whitelist -- the value-carrying operands of the identity wrappers and of a choice / fallback; default false = "not proved fresh", safe because the site is then published and the memo's storage gate declines |
 | src/Lowering.fs | `ifRuleBadRead/badRead` | 16 | 3 | whitelist -- the first deferred binder an if arm forces; default = ifRuleReadsOf over the whole subtree (collectVarRefsIR + captures), the broadest answer, so the if rule refuses (BL6002) |

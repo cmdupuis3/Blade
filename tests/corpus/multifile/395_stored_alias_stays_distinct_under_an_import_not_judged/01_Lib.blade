@@ -1,0 +1,9 @@
+// TEST: Stored alias stays distinct under an import that may write
+// MODULE: Lib
+module Lib
+let mut seen: Array<Float64 like Idx<1>> = [0.0]
+function note(x: Float64) -> Float64 = {
+    seen(0) = x
+    x + 1.0
+}
+function through(f: (Float64) -> Float64, x: Float64) -> Float64 = f(x)

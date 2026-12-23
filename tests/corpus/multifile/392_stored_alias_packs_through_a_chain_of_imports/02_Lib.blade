@@ -1,0 +1,6 @@
+// TEST: Stored alias packs through a chain of imports
+// MODULE: Lib
+module Lib
+from Base import total
+function dot(a: T^1, b: T^1) = total(a * b)
+let shift: Float64 = 0.5

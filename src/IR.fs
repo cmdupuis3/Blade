@@ -105,7 +105,6 @@ type IRExpr =
     | IRUnaryOp of IRUnaryOp * IRExpr
     | IRArrayLit of IRExpr list * IRArrayTypeG<IRExpr>
     | IRIndex of array: IRExpr * index: IRExpr list * identity: ArrayIdentity option
-    | IRSlice of array: IRExpr * dim: int * start: IRExpr * stop: IRExpr
     | IRCurry of array: IRExpr * index: IRExpr * resultRank: int
     /// A call. `loc` is the source position of the call (R11: the
     /// post-monomorphization argument judgment, Lowering.refuseArgumentConversions,
@@ -264,7 +263,6 @@ type IRExpr =
     | IRShift of array: IRExpr * dim: int * offset: IRExpr * boundary: BoundaryMode
     | IRDiag of array: IRExpr
     | IRJoin of arrays: IRExpr list * dim: int
-    | IRSubset of array: IRExpr * dim: int * start: IRExpr * length: IRExpr
     | IRRange of IRIndexTypeG<IRExpr> list * offset: IRExpr option
     | IRVirtualReverse of IRIndexTypeG<IRExpr>
     // halo<CompoundIdx<m>> window read w(o): the COORDINATE of the present
@@ -302,8 +300,8 @@ type IRExpr =
     /// `IRReduceCompute` (each leg's seed of a join) whose computation is not
     /// proved to have a cell. It evaluates to `seed`; the fold it seeds panics
     /// BL8003 when it folds no cell (the interpreter counts the cells it
-    /// folds; the C++ lane tests the nest's extents after the fold; the LLVM
-    /// lane declines it). A seed that is not a literal, so a plan that needs
+    /// folds; the C++ lane tests the nest's extents after the fold, the LLVM
+    /// lane before it). A seed that is not a literal, so a plan that needs
     /// a literal or total seed declines the fold.
     | IRNonEmptySeed of seed: IRExpr
     /// A FRESH array of the carried (dense, statically shaped) array type
@@ -351,8 +349,9 @@ type IRExpr =
     // materialized compound_index_t<k-j> over that window. Cost is O(window),
     // not O(n). `parent` is the parent compound array; `prefixLen` is j --
     // pinned coordinate VALUES live at the indexing site (IRIndex), not here.
-    // Codegen for the residual construction is not yet implemented; the
-    // partial-index path emits an explicit error rather than miscompiling.
+    // The indexing site builds the residual through the runtime's window /
+    // gather helpers (CodeGenExpr's compound read); a form those helpers do
+    // not cover is a coded refusal there.
     | IRCompoundProject of parent: IRExpr * prefixLen: int
     // Sparse extent marker (formalism 3.5): where this appears as an Extent,
     // the index type is a SparseIdx -- an explicit valid-tuple enumeration
@@ -1533,19 +1532,8 @@ and matchesIndexPattern (p: IRIndexType) (a: IRIndexType) : bool =
 // is currently a no-op on producer output; its value is a canonical form for
 // decidable type equivalence, future-proofing for any mixed-slot producer,
 // and making the section 5.2 identity an algorithm rather than an external
-// proof obligation.
-//
-// `NormalizeMode` is a parameter so the canonical direction is a single
-// choice-point. `ToFlat` is the eventual B-flat direction; currently stubbed.
-
-/// Direction of canonical-form normalization.
-///   - `ToNested`: split mixed-slot arrows at slot-kind boundaries into
-///     nested uniform-kind arrows. Currently the committed canonical form.
-///   - `ToFlat`: merge nested uniform-kind arrows into a single mixed-slot
-///     arrow. Not yet implemented -- reserved for future B-flat migration.
-type NormalizeMode =
-    | ToNested
-    | ToFlat
+// proof obligation. The canonical form is the NESTED one; there is no
+// normalizer in the other direction.
 
 /// Kind discriminator for arrow slots, used for grouping consecutive
 /// slots of the same kind during normalization. The integer values are
@@ -1582,23 +1570,16 @@ let private groupConsecutiveByKind (slots: IRArrowSlot list) : IRArrowSlot list 
             | _ -> loop [x] (List.rev current :: acc) xs
     loop [] [] slots
 
-/// Normalize an IRType to the canonical form selected by `mode`; walks every
-/// IRType subterm, splitting mixed-slot `IRTArrow`s at slot-kind boundaries
-/// (ToNested) into a chain of nested uniform-kind arrows.
+/// Normalize an IRType to the canonical nested form; walks every IRType
+/// subterm, splitting mixed-slot `IRTArrow`s at slot-kind boundaries into a
+/// chain of nested uniform-kind arrows.
 ///
-/// Identity propagation (ToNested split): the outermost split sub-arrow
+/// Identity propagation: the outermost split sub-arrow
 /// inherits the original identity, inner sub-arrows get `None` -- identity
 /// tracks a stored-array handle from program start, and inner sub-arrows are
 /// either function residuals (no identity) or function-returned arrays
 /// (identity unknown at type level).
-///
-/// `ToFlat` is not yet implemented and raises.
-let rec normalize (mode: NormalizeMode) (ty: IRType) : IRType =
-    match mode with
-    | ToNested -> normalizeToNested ty
-    | ToFlat -> Blade.Failure.unreachable "IR types" "normalize ToFlat (reserved for the B-flat migration; no caller asks for it)"
-
-and normalizeToNested (ty: IRType) : IRType =
+let rec normalizeToNested (ty: IRType) : IRType =
     match ty with
     | IRTArrow (slots, result, idOpt) ->
         // Recurse first: normalize result, and any IRType inside SVal slots.
@@ -1661,20 +1642,19 @@ and normalizeToNested (ty: IRType) : IRType =
 
 /// Structural equivalence on IRTypes, modulo the canonical (B-nested)
 /// normalization: `true` iff `t1` and `t2` normalize to the same form under
-/// `normalize ToNested`.
+/// `normalizeToNested`.
 ///
 /// Bridges section 5.3 mixed-slot identity (flat mixed-slot arrows and their
 /// split nested forms, e.g. `IRTArrow ([SIdx I, SVal A], R, _)` ==
 /// `IRTArrow ([SIdx I], IRTArrow ([SVal A], R, _), _)`), but NOT section 5.2
 /// array identity: `Array<T like I, J>` and `Array<Array<T like J> like I>`
-/// are NOT equivalent here (ToNested only splits at slot-kind boundaries;
-/// uniform-kind multi-slot is already canonical). That collapse becomes
-/// available once `ToFlat` is implemented (B-flat migration).
+/// are NOT equivalent here (the normalizer only splits at slot-kind
+/// boundaries; uniform-kind multi-slot is already canonical).
 ///
 /// Does NOT alpha-rename IRTInfer ids -- those are globally unique
 /// unification handles, not bound variables.
 let irTypeEquiv (t1: IRType) (t2: IRType) : bool =
-    normalize ToNested t1 = normalize ToNested t2
+    normalizeToNested t1 = normalizeToNested t2
 
 /// Tuple elem type. Arrays of tuples. Useful for structured records that
 /// don't have a named type definition.
@@ -2719,8 +2699,6 @@ let (|ExprShape|) (expr: IRExpr) : IRExpr list * (IRExpr list -> IRExpr) =
             match weights with
             | Some (_, n) -> IRRandAt (kind, List.take args.Length cs, Some (List.last cs, n))
             | None -> IRRandAt (kind, cs, None))
-    | IRSlice (arr, d, s, e) -> [arr; s; e], (function [arr'; s'; e'] -> IRSlice (arr', d, s', e') | _ -> badChildren "IRSlice")
-    | IRSubset (arr, d, s, len) -> [arr; s; len], (function [arr'; s'; len'] -> IRSubset (arr', d, s', len') | _ -> badChildren "IRSubset")
     | IRForRange (vid, lo, hi, body) -> [lo; hi; body], (function [lo'; hi'; b'] -> IRForRange (vid, lo', hi', b') | _ -> badChildren "IRForRange")
     | IRShift (arr, d, off, bnd) ->
         (match bnd with
@@ -3048,7 +3026,7 @@ let irNodeMayAbort (e: IRExpr) : bool =
     | IRAssignAt _ | IRForRange _ | IRBreakIf _ | IRReplayRow _ | IRBeginPoolScope _ | IRReleasePools _ -> false
     | IRArrayLit _ | IRArrayNegate _ | IRArrayConjugate _ | IRContains _ -> false
     // -- may abort (checked reads, folds, factorizations, refusals) ---------
-    | IRIndex _ | IRSlice _ | IRCurry _ | IRSubset _ | IRPolyIndex _ | IRPolyTail _
+    | IRIndex _ | IRCurry _ | IRPolyIndex _ | IRPolyTail _
     | IRHaloUnhash _ -> true
     | IRMatch _ | IRGuard _ | IRConstraintCheck _ -> true
     | IRReduce _ | IRReduceCompute _ | IRProdSum _ -> true
@@ -3122,8 +3100,8 @@ let sparseMapOwnsIndex (info: ApplyInfo) : bool =
 ///   * IRParallel / IRFusion / IRFunctorMap / IRZip -- deferred forms whose
 ///     forcing shape depends on whether the leaf is a computation or a concrete
 ///     array; not worth proving.
-///   * every view/projection form (IRVar, IRIndex, IRSlice, IRCurry, IRSubset,
-///     IRShift, IRReverse, IRDiag, IRAlign, IRTuple, IRTupleProj, IRFieldAccess,
+///   * every view/projection form (IRVar, IRIndex, IRCurry, IRShift,
+///     IRReverse, IRDiag, IRAlign, IRTuple, IRTupleProj, IRFieldAccess,
 ///     IRIf, IRMatch, IRApp on a callee `appFresh` rejects).
 /// Exhaustive on purpose: "not fresh" is the safe answer for escape
 /// propagation (a wrong fresh frees too early; a wrong not-fresh only leaks),
@@ -3164,7 +3142,7 @@ let rec isFreshPoolFormWith (appFresh: IRExpr -> bool) (e: IRExpr) : bool =
     | IRChoice _ | IRFallback _ | IRGuard _ | IRComposeMeth _ -> false
     | IRSequence _ | IRReplicate _ -> false
     | IRParallel _ | IRFusion _ | IRFunctorMap _ | IRZip _ -> false
-    | IRVar _ | IRIndex _ | IRSlice _ | IRCurry _ | IRSubset _ | IRShift _ | IRReverse _
+    | IRVar _ | IRIndex _ | IRCurry _ | IRShift _ | IRReverse _
     | IRDiag _ | IRAlign _ | IRTuple _ | IRTupleProj _ | IRFieldAccess _ | IRIf _ | IRMatch _ -> false
     | IRLit _ | IRParam _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IROpaqueExtent | IRArity _ | IRRange _
     | IRVirtualReverse _ | IRBinOp _ | IRUnaryOp _ | IRComplex _ | IRFma _ | IRRandAt _
@@ -4280,7 +4258,7 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
     //    no wildcard so a NEW variant demands a typing decision here.
     | IRMethodFor _ | IRObjectFor _ | IRReynolds _ | IRArrayProduct _
     | IRComposeObj _ | IRCompose _
-    | IRSlice _ | IRCurry _ | IRSubset _ | IRShift _ | IRReverse _ | IRDiag _
+    | IRCurry _ | IRShift _ | IRReverse _ | IRDiag _
     | IRZip _ | IRAlign _ | IRStack [] | IRJoin ([], _)
     | IRTupleCons _ | IRTupleDecons _ | IRPolyIndex _ | IRPolyTail _ | IRReplicate _
     | IRVirtualReverse _ ->
@@ -4387,10 +4365,9 @@ let rec exprTypeIfKnown (expr: IRExpr) : IRType option =
     // discipline and keeps `typeOf` on its reconstructing path: it re-derives
     // the very head type this guard just accepted.
     //
-    // The sibling view forms -- IRSlice, IRCurry, IRSubset -- must NOT be
-    // routed here: `typeOf` leaves them deliberately untyped (IRTUnit), which
-    // is precisely the wrong-but-concrete answer this function exists to
-    // refuse.
+    // The sibling view form IRCurry must NOT be routed here: `typeOf` leaves
+    // it deliberately untyped (IRTUnit), which is precisely the
+    // wrong-but-concrete answer this function exists to refuse.
     | IRIndex (arr, _, _) ->
         (match exprTypeIfKnown arr with
          | Some (ArrayElem _) -> Some (typeOf expr)

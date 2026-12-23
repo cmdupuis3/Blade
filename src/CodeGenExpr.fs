@@ -477,7 +477,7 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         bindInlineGathers subst names (exprMayRetain expr) children (fun cs -> exprToCppCore subst names (rebuild cs))
     | IRVar (id, _) ->
         renderVarExpr subst names expr id
-    | IRParam (name, _, _) -> Blade.Types.TypeOrigins.cppName name
+    | IRParam (name, _, _) -> ctorCppName name
     | IRHaloUnhash (w, off) ->
         // halo window read over a masked domain: coordinate of the present
         // cell at (center + off). The window param is a pointer into the
@@ -542,7 +542,7 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
     | IRTupleProj (e, i, isFlat) ->
         renderTupleProjExpr subst names e i isFlat
     | IRFieldAccess (obj, field) ->
-        $"{(exprToCppCore subst names obj)}.{field}"
+        $"{(exprToCppCore subst names obj)}.{(fieldCppName field)}"
     | IRStructLit (typeName, fields) ->
         // Positional: C++17 has no designated initializers. Every struct
         // literal's fields are in DECLARATION order (the checker and the static
@@ -553,7 +553,7 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
              Blade.Failure.internalError "C++ generator" $"a literal of struct '{typeName}' whose fields are not in declaration order"
          | _ -> ())
         let fieldInits = fields |> List.map (fun (_, e) -> exprToCppCore subst names e) |> String.concat ", "
-        $$"""{{(Blade.Types.TypeOrigins.cppName typeName)}} { {{fieldInits}} }"""
+        $$"""{{(typeCppName typeName)}} { {{fieldInits}} }"""
     // PM44 (keyed-cell projection): a literal keyed read of a projected
     // `.read` renders as the cell its sweep retained.
     | IndexOfNamed (aid, _, [ IRLit (IRLitInt k) ], _) when (Blade.Optimize.KeyedProjectionTable.tryCell aid k).IsSome ->
@@ -671,8 +671,6 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         exprError "stack(...) must be bound to a let before it is used in an expression"
     | IRJoin _ ->
         exprError "join(...) must be bound to a let before it is used in an expression"
-    | IRSlice _ ->
-        exprError "slice not yet implemented in codegen"
     | IRCurry (arr, idx, _) ->
         $"{(exprToCppCore subst names arr)}[{(exprToCppCore subst names idx)}]"
     | IRTupleCons (head, tail) ->
@@ -1373,7 +1371,7 @@ and private renderAssignExpr(subst: SubstMap) (names: Map<IRId, string>) (target
         match target with
         | LVVar id -> Map.tryFind id names |> Option.defaultValue ((localVarName id))
         | LVIndex (arr, idxs) -> renderDenseStoreTarget subst names arr idxs
-        | LVField (obj, f) -> $"{(exprToCppCore subst names obj)}.{f}"
+        | LVField (obj, f) -> $"{(exprToCppCore subst names obj)}.{(fieldCppName f)}"
         | LVOther _ -> exprError "invalid assignment target"
     // Copy-in-place: a sole-owner mut keeps ONE pool for the whole program. The
     // wrapper is NOT repointed at the RHS; the RHS's elements are copied
@@ -2031,7 +2029,7 @@ and renderMatchExpr (subst: SubstMap) (names: Map<IRId, string>) scrutinee cases
     let slotsOf (access: string) (ty: IRType option) (n: int) : (string * IRType option) list =
         match ty |> Option.bind IR.tryLookupStructFields with
         | Some flds when flds.Length = n ->
-            flds |> List.map (fun (fn, t) -> ($"{access}.{fn}", Some t))
+            flds |> List.map (fun (fn, t) -> ($"{access}.{(fieldCppName fn)}", Some t))
         | _ ->
             match ty with
             | Some (IRTTuple ts) when ts.Length = n ->
@@ -2072,7 +2070,7 @@ and renderMatchExpr (subst: SubstMap) (names: Map<IRId, string>) scrutinee cases
                     declared
                     |> Option.bind (List.tryFind (fun (n, _) -> n = fname))
                     |> Option.map snd
-                patCompile $"{access}.{fname}" fty fpat)
+                patCompile $"{access}.{(fieldCppName fname)}" fty fpat)
             |> mergeParts
         | IRPatTuple pats -> patCompileSlots (slotsOf access ty pats.Length) pat
         | IRPatCons _ ->
@@ -2092,7 +2090,7 @@ and renderMatchExpr (subst: SubstMap) (names: Map<IRId, string>) scrutinee cases
                 // pre-rewrite catch-all did.
                 ([ exprError "cons pattern (head :: tail) in a match needs a tuple scrutinee with at least two slots; destructure a parameter pack with a let binding instead" ], [])
         | IRPatVariant (ctorIdent, _, innerOpt, isEnum) ->
-            let ctorName = Blade.Types.TypeOrigins.cppName ctorIdent
+            let ctorName = ctorCppName ctorIdent
             let test =
                 if isEnum then $"{access} == {ctorName}"
                 else $"std::holds_alternative<{ctorName}_T>({access})"
@@ -2994,7 +2992,7 @@ and genApplyCombinatorExpr (_subst: SubstMap) (names: Map<IRId, string>) (info: 
         info.Arrays |> List.mapi (fun i arr ->
             match arr with
             | IRVar (id, _) -> Map.tryFind id names |> Option.defaultValue ($"arr{i}")
-            | IRParam (name, _, _) -> Blade.Types.TypeOrigins.cppName name
+            | IRParam (name, _, _) -> ctorCppName name
             | _ -> $"arr{i}")
     
     // Kernel resolution is unified via `resolveCallable`; the wrapper carries

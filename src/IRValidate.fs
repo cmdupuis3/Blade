@@ -18,7 +18,7 @@ type IRValidationError = {
 /// default, not a traversal); recursion into children is the canonical
 /// ExprShape fold, so no variant's subtree can be silently skipped. (A bare
 /// `| _ -> []` catchall would stop RECURSION at whichever variants it didn't
-/// enumerate -- IRSlice, IRShift, IRMask, IRZip, ... -- hiding any unresolved
+/// enumerate -- IRShift, IRMask, IRZip, ... -- hiding any unresolved
 /// types below them from the validator.)
 let collectTypesInExpr (expr: IRExpr) : IRType list =
     let rec go (e: IRExpr) : IRType list =
@@ -465,7 +465,7 @@ let validateModule (externalIds: Set<IRId>) (modul: IRModule) : IRValidationErro
     // Scope threads through every binder via BinderShape (IRLet's body,
     // IRForRange's body, a match case's guard and body) and recursion is the
     // ExprShape fold, so no variant's subtree is skipped -- the old hand list
-    // stopped at IRGram, IRMatmul, IRSolve, IRSlice, IRShift, IRMask, IRZip,
+    // stopped at IRGram, IRMatmul, IRSolve, IRShift, IRMask, IRZip,
     // IRStack, IRJoin, IRGroupBy, IRCurry, IRReverse, IRContains, ... and
     // never looked below them.
     let rec checkScope (scope: Set<IRId>) (ctx: string) (expr: IRExpr) =

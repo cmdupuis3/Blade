@@ -5,8 +5,8 @@ over no cells fails in both spellings"). The table under "Fourth ruling" is buil
 - BL3039 ("dimension with no content") refuses, in `check`, a static range with lo >= hi
   (`TypeCheckInfer.inferDotDotRange`), and in a pre-pass over the program as parsed
   (`TypeCheck.emptyDimensionErrors`) an index type of static extent zero (`Idx<0>`, a compact index
-  type over a base of extent 0; literal or `let static` arithmetic) and an empty literal `[]` written
-  as a value. BOUNDARY: an empty row inside a literal (a strict triangle's last row, a ragged empty
+  type over a base of extent 0; any extent that folds to 0, G615, built 2026-12-22 and not tested)
+  and an empty literal `[]` written as a value. BOUNDARY: an empty row inside a literal (a strict triangle's last row, a ragged empty
   row) and an extent the compiler deduces are not refused. A static-struct domain whose conjuncts
   admit no solution was left warning (BL4010) by this build; the owner ruled on 2026-12-20 (G537)
   that it is an error, and it is now BL3040 at the struct's declaration (formalism 3.5).
@@ -14,7 +14,7 @@ over no cells fails in both spellings"). The table under "Fourth ruling" is buil
   extent of at least one) carries its seed in the new IR node `IRNonEmptySeed` (one per unseeded leg
   of a join; `(*)` seeds are marked unseeded now too). The interpreter counts the cells it folds;
   the C++ lane tests the nest's extents after the fold (`CodeGenBinding.reduceNonEmptyGuard`); the
-  LLVM lane declines it. Both fail BL8003 over no cells. A seeded fold over no cells is its seed.
+  LLVM lane tests them before it (gap G536). All fail BL8003 over no cells. A seeded fold over no cells is its seed.
 - Partial folds (`axes = k`) fold each kept cell's run under the same rule; each leg of a `<&!>` tree
   or reduction join is its own fold; `prodsum` is the seeded sum from zero (0 over no cells).
 - The gate of "Recommendation": a fold whose extent is a literal of at least one carries no guard and

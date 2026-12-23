@@ -757,8 +757,8 @@ type TypeError =
     /// BL3036: a tuple or a pack read with `()` (its components are read with `[]`).
     | TupleParenErr of string
     /// BL3039: a dimension with no content written in the source (`0..0`, a
-    /// reversed static range, `Idx<0>`, an empty literal `[]`;
-    /// design-finding note 4).
+    /// reversed static range, an index extent that folds to 0, an empty
+    /// literal `[]`; design-finding note 4, G615).
     | EmptyDimensionErr of string
     /// BL3040: the constraints of a static struct admit no cell of its box
     /// (G537, the owner's ruling of 2026-12-20).
@@ -1479,12 +1479,11 @@ let stripTagAnnotation (ty: IRType) : IRType =
     | other -> other
 
 /// Unify two types under the current substitution; mutates `subst` to bind
-/// inference variables. Both sides pass through `normalize ToNested` first
+/// inference variables. Both sides pass through `normalizeToNested` first
 /// (sec. 5.3 mixed-slot identity): concrete-equal pairs short-circuit via
 /// `=`, flat-mixed-slot types unify against their split-nested equivalent,
 /// genuine mismatches (slot kind, index identity, rank) still reject. NOT
-/// bridged: sec. 5.2 uniform-kind array identity needs a `ToFlat`
-/// normalization mode, not yet built.
+/// bridged: sec. 5.2 uniform-kind array identity (irTypeEquiv says the same).
 
 /// A BLOCK-SPEC tag, generalized over the family's two members: the O(3)
 /// irreps tag `__irreps:<name>:<l,p,m|...>` and the point-group tag
@@ -1690,8 +1689,8 @@ let private loosenHeldExtents (subst: Subst) (id: int) (held: IRArrayType) (met:
 let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
     let orig1 = t1
     let orig2 = t2
-    let t1 = subst.Resolve t1 |> normalize ToNested
-    let t2 = subst.Resolve t2 |> normalize ToNested
+    let t1 = subst.Resolve t1 |> normalizeToNested
+    let t2 = subst.Resolve t2 |> normalizeToNested
     // sec. 5.3 fast path: post-normalization, structural equality holds
     // iff the surface forms are equivalent under the mixed-slot identity --
     // catches concrete-on-both-sides cases without entering recursion.

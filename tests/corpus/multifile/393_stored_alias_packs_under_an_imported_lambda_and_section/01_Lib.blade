@@ -1,0 +1,5 @@
+// TEST: Stored alias packs under an imported lambda and section
+// MODULE: Lib
+module Lib
+let m = lambda(x, y) where comm(x, y) -> x * y
+let op = (+)

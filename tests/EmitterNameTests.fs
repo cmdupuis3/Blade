@@ -302,7 +302,7 @@ let private programHits (ir: IRProgram) : (string * bool) list =
         for t in m.Types do
             match t with
             | IRTDIndexType (name, _) | IRTDEnumIdx (name, _, _) when EN.isEmitterName (fun w -> w.StartsWith "__") name ->
-                yield $"index type {name}", CodeGenState.indexTypeCppName name <> name
+                yield $"index type {name}", CodeGenState.typeCppName name <> name
             | _ -> () ]
 
 /// (root-relative path, full path, source) of every single-file corpus program

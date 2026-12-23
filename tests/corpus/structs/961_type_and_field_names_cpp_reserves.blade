@@ -1,0 +1,20 @@
+// TEST: Struct types and fields named like C++ keywords, macros and library functions
+// ============================================================================
+// Gap G696. A struct type is declared at file scope (`struct time` hid behind
+// <ctime>'s function, `struct class` did not parse), and a field meets keywords
+// and macros (`new`, EOF). `new_` beside `new` stays a second field.
+// ============================================================================
+struct time { read: Float64 }
+struct class { new: Float64, new_: Float64, EOF: Float64 }
+let mut c = class { new = 1.0, new_ = 2.0, EOF = 4.0 }
+c.new = 8.0
+let clock = time { read = 16.0 }
+let sum = c.new + c.new_ + c.EOF + clock.read
+let m = match c with
+    | class { new: a, EOF: e } -> a - e
+let ts = [time { read = 1.0 }, time { read = 2.0 }]
+let rs = method_for(ts) <@> lambda(p) -> p.read * 2.0 |> compute
+// EXPECT: c = class { new = 8.0, new_ = 2.0, EOF = 4.0 }
+// EXPECT: sum = 30.0
+// EXPECT: m = 4.0
+// EXPECT: rs = [2.0, 4.0]

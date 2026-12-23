@@ -179,7 +179,7 @@ let private containsStatic (e: Expr) : bool =
 
 /// Every name a pattern binds -- ALL pattern kinds (StaticEval's
 /// collectPatternBindings omits PatCons, which is a real binder here).
-let rec private patternBinders (pat: Pattern) : Set<string> =
+let rec internal patternBinders (pat: Pattern) : Set<string> =
     match pat.Kind with
     | PatternKind.PatWildcard | PatternKind.PatLit _ -> Set.empty
     | PatternKind.PatVar n -> Set.singleton n

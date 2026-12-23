@@ -2,7 +2,7 @@
 // childrenOf/rebuildWith round-trips, mapIRExpr identity/rewrite behavior,
 // and collectVarRefsIR completeness — including the positions the old
 // hand-maintained walkers silently skipped via `| _ ->` catchalls
-// (IRSlice, IRZip, IRShift's BndPad, IRRange's offset, match guards).
+// (IRZip, IRShift's BndPad, IRRange's offset, match guards).
 module Blade.Tests.Shape
 
 open Blade
@@ -36,12 +36,10 @@ let private battery : (string * IRExpr) list = [
     "index", IRIndex (vX, [vY; lit 0], None)
     "tuple", IRTuple [vX; vY; vZ]
     "struct lit", IRStructLit ("P", [("a", vX); ("b", vY)])
-    "slice", IRSlice (vX, 0, vY, vZ)
     "curry", IRCurry (vX, vY, 1)
     "zip", IRZip [vX; vY]
     "stack", IRStack [vX; vY]
     "join", IRJoin ([vX; vY], 0)
-    "subset", IRSubset (vX, 0, vY, vZ)
     "shift pad", IRShift (vX, 0, vY, BndPad vZ)
     "shift shrink", IRShift (vX, 0, vY, BndShrink)
     "align pad", IRAlign ([vX; vY], { Offsets = [(0, 1)]; Boundary = BndPad vZ })
@@ -87,7 +85,6 @@ let runShapeTests () : BlockResult =
 
     // 4. collectVarRefsIR completeness on previously-skipped variants.
     let sees ids e = collectVarRefsIR e = Set.ofList ids
-    check "collect: slice" (sees [101; 102; 103] (IRSlice (vX, 0, vY, vZ))) ""
     check "collect: curry" (sees [101; 102] (IRCurry (vX, vY, 1))) ""
     check "collect: zip" (sees [101; 102] (IRZip [vX; vY])) ""
     check "collect: shift pad" (sees [101; 102; 103] (IRShift (vX, 0, vY, BndPad vZ))) ""
@@ -134,16 +131,16 @@ let runShapeTests () : BlockResult =
     // exprTypeIfKnown answers only where the node's type is a fixed function
     // of operand types that are THEMSELVES known (the HM call-site argument
     // rule): a scalar binop over two known scalars, yes; anything that would
-    // need typeOf's free reconstruction (an array operand, a slice), no.
+    // need typeOf's free reconstruction (an array operand, a curried view), no.
     check "exprTypeIfKnown: carried" (exprTypeIfKnown vX = Some f64) ""
     check "exprTypeIfKnown: scalar binop over known scalars"
         (exprTypeIfKnown (IRBinOp (IRElementwise, IRAdd, vX, vY, SrcLoc.Nowhere)) = Some f64) ""
     check "exprTypeIfKnown: array operand is not reconstructed"
         (exprTypeIfKnown (IRBinOp (IRElementwise, IRAdd, vA, vX, SrcLoc.Nowhere)) = None) ""
-    check "exprTypeIfKnown: slice is not reconstructed"
-        (exprTypeIfKnown (IRSlice (vA, 0, lit 0, lit 1)) = None) ""
+    check "exprTypeIfKnown: curried view is not reconstructed"
+        (exprTypeIfKnown (IRCurry (vA, lit 0, 1)) = None) ""
     check "exprTypeIfKnown: unknown operand declines"
-        (exprTypeIfKnown (IRBinOp (IRElementwise, IRAdd, vX, IRSlice (vA, 0, lit 0, lit 1), SrcLoc.Nowhere)) = None) ""
+        (exprTypeIfKnown (IRBinOp (IRElementwise, IRAdd, vX, IRCurry (vA, lit 0, 1), SrcLoc.Nowhere)) = None) ""
 
     printFooter "ExprShape" [$"{passed} passed"; $"{failed} failure(s)"]
     { Block = "ExprShape"; Passed = passed; Failed = failed; Skipped = 0; FailedNames = failedNames }

@@ -102,9 +102,16 @@ ruled 2026-12-19). A dimension with no content WRITTEN IN THE SOURCE is
 refused where it is written, BL3039: a range whose static bounds satisfy
 lo >= hi (`0..0`, `3..1`; a bound is static when it is a literal or folds over
 `let static` names), an index type whose extent is statically zero (`Idx<0>`,
-`SymIdx<r, 0>`, `AntisymIdx<r, 0>`, `HermitianIdx<0>`, the extent a literal or
-arithmetic over literals and `let static` integer names; `range<I>` over such
-an `I` is refused at `I`), and an empty array literal `[]` written as a value.
+`SymIdx<r, 0>`, `AntisymIdx<r, 0>`, `HermitianIdx<0>`; `range<I>` over such an
+`I` is refused at `I`), and an empty array literal `[]` written as a value. An
+extent is statically zero when it folds to 0 at compile time. It is written
+over literals and names with `+ - * / ^`, and a `let static` it names counts
+whatever its initializer is: `4 % 4`, a static function call, an `if` whose
+condition is static (the arm taken decides), another module's static (`from Lib
+import n`, or `Lib.n` in the initializer), read in the module that defines it.
+A length that does not fold is not judged: a run-time or generic one, whatever
+it turns out to be, one read from a provider's store, a 0 reached only by
+integer overflow.
 The boundary is the SOURCE: an empty ROW of a literal is content of the
 enclosing array (the last row of a strict triangle, `[[1, 2], [3], []]`, a
 ragged literal's empty row), an extent the compiler deduces is not judged (a
@@ -3240,13 +3247,23 @@ two kinds of alias class (`docs/plans/plan-identity-transpose-compute.md` §2.1)
   the alias's source, or any binding or function whose declaration names a
   member (a view, alias, tuple, map or call result derived from one may share
   its storage) -- holds an assignment of any kind (a write to local storage
-  counts), names another module's code or a qualified name, or names a
-  definition that may write (one that does any of that, transitively; every
-  expression counts, a lambda parameter's default included, `symmetry/160`);
-  when the root may share what it names -- a call, or a `|> compute` of anything
-  but a map -- its whole reach (the arguments, the callee and everything they
-  name) must be never written too (`symmetry/155`: `id1(X)` hands back `X`'s
-  cells, with or without `|> compute`); and when another
+  counts) or a call through a parameter, or names a definition that may write
+  (one that does any of that, transitively; every expression counts, a lambda
+  parameter's default included, `symmetry/160`). A name of another module
+  counts as its declaration there does, and what that names in turn, through
+  further imports too: `stats.mean` writes nothing, so a kernel that calls it
+  keeps the alias (`symmetry/371`, `372`, `multifile/392`, `393`), and an import
+  that writes a `mut` parameter, its own module's state, or calls a function
+  passed to it makes `B` a copy (`multifile/394`, `395`). Across an import the
+  proof is stricter: every call and kernel must name its callee (a declared
+  function, a lambda written there, an operator), a value of another module
+  must be plain data (numbers, or an array of them), a parameter pack counts as
+  a write, and so does code that is no Blade source of the program (a provider,
+  a built-in module). A root that may share what it names -- a call, or a
+  `|> compute` of anything but a map -- adds its whole reach (the arguments, the
+  callee and everything they name), which must be never written too and must
+  stay inside this module (`symmetry/155`: `id1(X)` hands back `X`'s cells, with
+  or without `|> compute`). The proof also fails when another
   module of the program imports this one. `blade plan` records every judged
   alias, `[alias-identity v1] B: applied [...]` or `declined -- <first failed
   condition>`. Identity is a language fact: `BLADE_TRANSPOSE_ELIDE`, which

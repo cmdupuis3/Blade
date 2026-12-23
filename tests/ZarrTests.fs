@@ -3217,7 +3217,7 @@ let dev = reduce(back - T, (+), axes = 2)
     // whole translation unit with "redeclared as different kind of entity".
     // `j0` covers the same hazard from <cmath>'s Bessel functions.
     //
-    // The mangling is an EMISSION concern (CodeGenState.indexTypeCppName), so
+    // The mangling is an EMISSION concern (CodeGenState.typeCppName), so
     // the fixture asserts both halves: the Blade-visible names are untouched
     // (`sample.dims.time` still resolves in source), and the emitted C++ never
     // carries the bare alias.

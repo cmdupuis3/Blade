@@ -5891,7 +5891,7 @@ let rec private writeRulesHoldsStorage (t: IRType) =
 // run-time pack index) holds what its initializer holds.
 let rec private writeRulesExprHoldsStorageF (lets: System.Collections.Generic.Dictionary<IRId, IRExpr>) (fuel: int) (e: IRExpr) =
     match e with
-    | IRCurry (a, _, _) | IRSlice (a, _, _, _) | IRSubset (a, _, _, _) | IRShift (a, _, _, _)
+    | IRCurry (a, _, _) | IRShift (a, _, _, _)
     | IRReverse (a, _) | IRDiag a | IRPolyIndex (a, _) | IRPolyTail (a, _) | IRTupleDecons a ->
         writeRulesExprHoldsStorageF lets fuel a
     | IRTupleCons (h, tl) -> writeRulesExprHoldsStorageF lets fuel h || writeRulesExprHoldsStorageF lets fuel tl
@@ -5996,7 +5996,7 @@ let rec private swStorageAt (w: StorageWalk) (seen: System.Collections.Generic.H
              // scalar member -- `m(0, 1)` -- is a value read, no view)
              | _ -> all (es |> List.filter w.HoldsStorage))
         | IRStructLit (_, fields) -> all (fields |> List.map snd |> List.filter w.HoldsStorage)
-        | IRIndex (a, _, _) | IRCurry (a, _, _) | IRSlice (a, _, _, _) | IRFieldAccess (a, _) ->
+        | IRIndex (a, _, _) | IRCurry (a, _, _) | IRFieldAccess (a, _) ->
             swStorageAt w seen (fuel - 1) owner [] a
         | IRIf (_, t, f) -> allAt path [ t; f ]
         | IRLet _ -> swStorageAt w seen (fuel - 1) owner path (snd (IRLift.peelLetChain e))
@@ -6072,7 +6072,7 @@ let rec private swStorageAt (w: StorageWalk) (seen: System.Collections.Generic.H
         // forms that may hand back (a view of) an operand's storage and
         // have no proved fresh-copy emission in every lane (residual
         // view nodes, pack projections): their operands, conservatively
-        | IRSubset (a, _, _, _) | IRReverse (a, _) | IRShift (a, _, _, _) | IRDiag a
+        | IRReverse (a, _) | IRShift (a, _, _, _) | IRDiag a
         | IRPolyIndex (a, _) | IRPolyTail (a, _) | IRCompoundProject (a, _) ->
             swStorageAt w seen (fuel - 1) owner [] a
         // `|> compute` of a DEFERRED computation (a map, a deferred binder)
@@ -6086,7 +6086,7 @@ let rec private swStorageAt (w: StorageWalk) (seen: System.Collections.Generic.H
             let rec strip (e: IRExpr) = match e with IRCompute y -> strip y | e -> e
             (match strip x with
              | IRVar (id, _) when w.Deferred.Contains id -> Some Set.empty
-             | (IRVar _ | IRParam _ | IRIndex _ | IRCurry _ | IRSlice _ | IRTupleProj _ | IRFieldAccess _ | IRPure _) as c ->
+             | (IRVar _ | IRParam _ | IRIndex _ | IRCurry _ | IRTupleProj _ | IRFieldAccess _ | IRPure _) as c ->
                  swStorageAt w seen (fuel - 1) owner path c
              | _ -> Some Set.empty)
         // IDENTITY WRAPPERS (second Codex look, finding 3): `pure(x)` is the
@@ -6418,7 +6418,7 @@ let private wjJudgedStorage (wj: WriteJudgment) (owner: IRCallable option) (node
         // WALKER: spine -- root name of a write target for the reaching-definitions refinement; default None = "no root", safe because wjJudgedStorage then uses swStorageOfCapture (the flow-insensitive superset)
         let rec peel (x: IRExpr) (path: (int * bool) list) =
             match x with
-            | IRIndex (a, _, _) | IRCurry (a, _, _) | IRSlice (a, _, _, _) | IRFieldAccess (a, _) -> peel a []
+            | IRIndex (a, _, _) | IRCurry (a, _, _) | IRFieldAccess (a, _) -> peel a []
             | IRTupleProj (a, k, flat) -> peel a ((k, flat) :: path)
             | IRVar (id, _) when wj.Walk.HoldsStorage x && not (wj.Walk.Deferred.Contains id) -> Some (id, path)
             | _ -> None
@@ -6801,7 +6801,7 @@ let rec private borrowValueSuccs (w: StorageWalk) (refs: IRExpr -> IRId list) (s
     | IRStructLit (_, fs) -> fs |> List.map snd |> List.filter (fun m -> not (isArr m)) |> List.collect inner
     | IRTupleCons (h, t) -> [ h; t ] |> List.filter (fun m -> not (isArr m)) |> List.collect inner
     | IRIndex (a, _, _) -> if isArr e then inner a else []
-    | IRCurry (a, _, _) | IRSlice (a, _, _, _) | IRSubset (a, _, _, _) | IRShift (a, _, _, _) | IRReverse (a, _)
+    | IRCurry (a, _, _) | IRShift (a, _, _, _) | IRReverse (a, _)
     | IRDiag a | IRPolyIndex (a, _) | IRPolyTail (a, _) | IRTupleDecons a | IRPure a | IRTupleProj (a, _, _)
     | IRFieldAccess (a, _) | IRCompoundProject (a, _) ->
         inner a
@@ -7145,7 +7145,7 @@ let rec private borrowWalk (ctx: BorrowCtx) (owner: IRCallable option) (span: Bl
     // callable child is a kernel it runs per cell (fail closed). Leaves, scalar
     // operations, views, eager array operations, wrappers evaluated in place,
     // effects and markers all read this way.
-    | IRLit _ | IRParam _ | IRExtent _ | IRRank _ | IRIndex _ | IRCurry _ | IRSlice _ | IRSubset _ | IRContains _
+    | IRLit _ | IRParam _ | IRExtent _ | IRRank _ | IRIndex _ | IRCurry _ | IRContains _
     | IRBinOp _ | IRUnaryOp _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _ | IRFieldAccess _
     | IRTupleDecons _ | IRPure _ | IRPolyIndex _ | IRPolyTail _ | IRProdSum _ | IRCompute _ | IRGuard _
     | IRChoice _ | IRBind _ | IRParallel _ | IRFusion _ | IRFallback _ | IRArrayProduct _ | IRFunctorMap _
@@ -7189,7 +7189,6 @@ and private borrowWalkTarget (ctx: BorrowCtx) (owner: IRCallable option) (span: 
     match t with
     | IRIndex (a, idxs, _) -> idxs |> List.fold walk (borrowWalkTarget ctx owner span s a)
     | IRCurry (a, i, _) -> walk (borrowWalkTarget ctx owner span s a) i
-    | IRSlice (a, _, lo, hi) -> walk (walk (borrowWalkTarget ctx owner span s a) lo) hi
     | IRFieldAccess (a, _) | IRTupleProj (a, _, _) -> borrowWalkTarget ctx owner span s a
     | IRVar _ | IRParam _ -> s
     | other -> walk s other
@@ -7246,7 +7245,7 @@ let private borrowUnprovedDetachedSites (deferred: Set<IRId>) (modules: IRModule
             | IRCompute x ->
                 (match strip x with
                  | IRVar (id, _) when deferred.Contains id -> ()
-                 | IRVar _ | IRParam _ | IRIndex _ | IRCurry _ | IRSlice _ | IRTupleProj _ | IRFieldAccess _ | IRPure _ -> ()
+                 | IRVar _ | IRParam _ | IRIndex _ | IRCurry _ | IRTupleProj _ | IRFieldAccess _ | IRPure _ -> ()
                  | s when IR.isFreshPoolFormWith (fun _ -> false) s -> ()
                  | s -> candidates.Add((s, span)))
             | _ -> ()) root
@@ -7703,7 +7702,7 @@ let private ifRuleForcingReads (ctx: IfRuleCtx) (n: IRExpr) : IRId list =
         | _ -> false
     iterIRExpr (fun x ->
         match x with
-        | IRIndex (a, _, _) | IRCurry (a, _, _) | IRSlice (a, _, _, _) | IRSubset (a, _, _, _)
+        | IRIndex (a, _, _) | IRCurry (a, _, _)
         | IRExtent (a, _) | IRContains (a, _) -> note a
         | IRApp (_, args, _) -> args |> List.iter note
         | IRProdSum es -> es |> List.iter note
@@ -7845,7 +7844,7 @@ let private ifRuleForcesOf (ctx: IfRuleCtx) (unconditional: bool) (e0: IRExpr) :
             | _ -> Set.empty
         let here =
             match e with
-            | IRIndex (a, _, _) | IRCurry (a, _, _) | IRSlice (a, _, _, _) | IRSubset (a, _, _, _) | IRContains (a, _) -> note a
+            | IRIndex (a, _, _) | IRCurry (a, _, _) | IRContains (a, _) -> note a
             | IRApp (_, args, _) -> args |> List.map note |> Set.unionMany
             | IRProdSum es -> es |> List.map note |> Set.unionMany
             | _ -> Set.empty

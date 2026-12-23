@@ -1,0 +1,11 @@
+// TEST: A let static that calls an imported static function does not fold (rejects)
+// MODULE: Main
+// Gap G615: the compiler folds a static function only in the module that
+// defines it, so this static has no compile-time value and the extent under it
+// is not a written zero: the static's own error stands, not BL3039.
+module Main
+from Lib import past_three
+let static n = past_three(3)
+type Rows = Idx<n>
+// ERROR: BL4002
+// ERROR-CONTAINS: does not evaluate at compile time

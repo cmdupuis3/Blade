@@ -1,0 +1,12 @@
+// TEST: Stored alias packs under an imported lambda and section
+// MODULE: Main
+// Gap G610, the value spellings of an imported kernel: a `let`-bound lambda
+// and an operator section, both spliced at the kernel slot that names them.
+module Main
+import Lib
+let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let B = A
+let s = method_for(A, B) <@> Lib.m |> compute
+let t = reduce(B, Lib.op)
+// EXPECT: s = [[1.0, 2.0, 3.0], [4.0, 6.0], [9.0]]
+// EXPECT: t = 6.0

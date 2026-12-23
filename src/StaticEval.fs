@@ -126,6 +126,12 @@ type StaticEnv = {
     Widths: Map<string, Blade.Types.ElemType>
 }
 
+/// An environment that knows no name (a literal-only expression needs none).
+let emptyStaticEnv () : StaticEnv =
+    { Values = Map.empty; Globals = Map.empty; Functions = Map.empty
+      CalledFunctions = ref Set.empty; ProviderRoots = Map.empty
+      Structs = Map.empty; Segments = Map.empty; Widths = Map.empty }
+
 /// Normalize a fold result for consumers: Float32 / Int32 values as the
 /// SVFloat / SVInt of the same (rounded / wrapped) value, recursively.
 let rec normalizeStatic (v: StaticValue) : StaticValue =
@@ -527,6 +533,11 @@ type Budget = {
 type private Fuel = {
     mutable Left: int
     MaxDepth: int
+    /// Did an Int32 operation, an integer power or a narrowing to Int32 leave
+    /// its width (`wrapsNarrow`)? The value is the wrapped one either way; only
+    /// a reader that must not act on a wrapped value asks (`exactStaticInt`,
+    /// `resolveExactStatics`).
+    mutable Wrapped: bool
 }
 
 /// Total node visits one ordinary `let static` fold may take.
@@ -699,6 +710,33 @@ let private literalMisfitLeaf (fw: Blade.Types.ElemType) (iw: Blade.Types.ElemTy
         | _ -> None
     go e
 
+/// Does this integer operation leave the width it is computed at, where the
+/// checker's own extent arithmetic (Int64, TypeLower.evalConstExpr) would not?
+/// Int32 `+ - *`, and `^` at either width.
+let private wrapsNarrow (op: BinOp) (lv: StaticValue) (rv: StaticValue) : bool =
+    let leaves32 (r: int64) = int64 (int32 r) <> r
+    let powLeaves (lo: int64) (hi: int64) (a: int64) (e: int64) =
+        if e <= 1L || (a >= -1L && a <= 1L) then false
+        elif e > 63L then true
+        else
+            let v = System.Numerics.BigInteger.Pow (System.Numerics.BigInteger a, int e)
+            v < System.Numerics.BigInteger lo || v > System.Numerics.BigInteger hi
+    let exponent = match rv with SVInt32 n -> Some (int64 n) | SVInt n -> Some n | _ -> None
+    match op, lv, rv, exponent with
+    | OpAdd, SVInt32 a, SVInt32 b, _ -> leaves32 (int64 a + int64 b)
+    | OpSub, SVInt32 a, SVInt32 b, _ -> leaves32 (int64 a - int64 b)
+    | OpMul, SVInt32 a, SVInt32 b, _ -> leaves32 (int64 a * int64 b)
+    | OpCaret, SVInt32 a, _, Some e -> powLeaves (int64 System.Int32.MinValue) (int64 System.Int32.MaxValue) (int64 a) e
+    | OpCaret, SVInt a, _, Some e -> powLeaves System.Int64.MinValue System.Int64.MaxValue a e
+    | _ -> false
+
+/// A static's value read by name, at the width `Widths` records for it.
+let private atRecordedWidth (env: StaticEnv) (name: string) (v: StaticValue) : StaticValue =
+    match Map.tryFind name env.Widths, v with
+    | Some Blade.Types.ETFloat32, SVFloat f -> SVFloat32 (float32 f)
+    | Some Blade.Types.ETInt32, SVInt n -> SVInt32 (int32 n)
+    | _ -> v
+
 let private refuseMisfit (fw: Blade.Types.ElemType) (iw: Blade.Types.ElemType) (e: Expr) =
     match literalMisfitLeaf fw iw e with
     | Some (sp, et, text) -> raise (LiteralMisfit (sp, et, text))
@@ -734,12 +772,8 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
 
     | ExprKind.ExprVar name ->
         match Map.tryFind name env.Values with
-        | Some v ->
-            // A Float32 / Int32 static reads back at its width.
-            (match Map.tryFind name env.Widths, v with
-             | Some Blade.Types.ETFloat32, SVFloat f -> Ok (SVFloat32 (float32 f))
-             | Some Blade.Types.ETInt32, SVInt n -> Ok (SVInt32 (int32 n))
-             | _ -> Ok v)
+        // A Float32 / Int32 static reads back at its width.
+        | Some v -> Ok (atRecordedWidth env name v)
         | None ->
             // Could be a static function used as a value (shouldn't happen normally)
             Error $"Static evaluation: undefined variable '{name}'"
@@ -780,7 +814,9 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
             let iw = match ov with SVInt32 _ -> Blade.Types.ETInt32 | SVInt _ -> Blade.Types.ETInt64 | _ -> iw0
             refuseMisfit fw iw litSide
             evalLitTree env fuel (depth + 1) fw iw litSide |> Result.bind (fun lv' ->
-                if isLitOnly l then evalBinOp op lv' ov else evalBinOp op ov lv'))
+                let lv, rv = if isLitOnly l then lv', ov else ov, lv'
+                if wrapsNarrow op lv rv then fuel.Wrapped <- true
+                evalBinOp op lv rv))
     | ExprKind.ExprBinOp (_, op, l, r) ->
         // Both operands are visited at depth + 1 and BOTH draw from the same
         // step pool. Under the old `fuel - 1`-per-child threading they each
@@ -812,6 +848,7 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
                             $"implicit numeric conversion at compile time: {m} in a static expression, and Blade converts nothing implicitly "
                             + "(formalism 2.4: a float static is a constant of its own width) -- convert one operand explicitly (`Float64(..)`)"))
                 | None -> ())
+            if wrapsNarrow op lv rv then fuel.Wrapped <- true
             evalBinOp op lv rv))
 
     | ExprKind.ExprUnaryOp (op, e) ->
@@ -839,7 +876,11 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
                 let iw = match target with Blade.Types.ETInt32 | Blade.Types.ETInt64 -> target | _ -> iw0
                 evalLitTree env fuel (depth + 1) fw iw arg
             else evalCore env fuel (depth + 1) arg
-        operand |> Result.bind (convertStatic target)
+        operand |> Result.bind (fun v ->
+            (match target, v with
+             | Blade.Types.ETInt32, SVInt n when int64 (int32 n) <> n -> fuel.Wrapped <- true
+             | _ -> ())
+            convertStatic target v)
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar fname }, args) ->
         match Map.tryFind fname env.Functions with
         | Some funcDef ->
@@ -959,7 +1000,8 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
     // into Values under their qualified name by checkModule's pre-pass --
     // consult that before treating the field access as a structural read.
     | ExprKind.ExprField ({ Kind = ExprKind.ExprVar objName }, field) when Map.containsKey $"{objName}.{field}" env.Values ->
-        Ok (env.Values[$"{objName}.{field}"])
+        let name = $"{objName}.{field}"
+        Ok (atRecordedWidth env name (env.Values[name]))
 
     | ExprKind.ExprField (obj, field) ->
         evalCore env fuel (depth + 1) obj |> Result.bind (fun ov ->
@@ -1078,12 +1120,15 @@ and private evalLitTree env fuel depth (fw: Blade.Types.ElemType) (iw: Blade.Typ
     let recur = evalLitTree env fuel (depth + 1) fw iw
     match e.Kind with
     | ExprKind.ExprLit (LitInt n) ->
+        if iw = Blade.Types.ETInt32 && int64 (int32 n) <> n then fuel.Wrapped <- true
         Ok (if iw = Blade.Types.ETInt32 then SVInt32 (int32 n) else SVInt n)
     | ExprKind.ExprLit (LitFloat f) ->
         Ok (if fw = Blade.Types.ETFloat32 then SVFloat32 (float32 f) else SVFloat f)
     | ExprKind.ExprUnaryOp (op, x) -> recur x |> Result.bind (evalNeg op)
     | ExprKind.ExprBinOp (_, op, l, r) ->
-        recur l |> Result.bind (fun lv -> recur r |> Result.bind (fun rv -> evalBinOp op lv rv))
+        recur l |> Result.bind (fun lv -> recur r |> Result.bind (fun rv ->
+            if wrapsNarrow op lv rv then fuel.Wrapped <- true
+            evalBinOp op lv rv))
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar fname }, args) ->
         args |> List.map recur |> seqResults |> Result.bind (applyBuiltin fname)
     | _ -> evalCore env fuel depth e
@@ -1475,7 +1520,7 @@ and evalBinOp (op: BinOp) (lv: StaticValue) (rv: StaticValue) : Result<StaticVal
 /// Fold an expression under an explicit budget. Each call starts a FRESH
 /// pool at depth zero -- the budget bounds one top-level fold, not the compiler.
 let evalExprWith (env: StaticEnv) (budget: Budget) (expr: Expr) : Result<StaticValue, string> =
-    (try evalCore env { Left = budget.Steps; MaxDepth = budget.Depth } 0 expr
+    (try evalCore env { Left = budget.Steps; MaxDepth = budget.Depth; Wrapped = false } 0 expr
      with
      | LiteralMisfit (_, et, text) -> Error (Blade.Types.LiteralDefaults.misfitMessage et text)
      | StaticValueMisfit (_, msg) -> Error msg)
@@ -1485,14 +1530,14 @@ let evalExprWith (env: StaticEnv) (budget: Budget) (expr: Expr) : Result<StaticV
 /// SVInt32 (resolveStatics records the width of the static it binds).
 /// Unfold also needs these tags when it reifies a folded value as source.
 let internal evalExprNarrow (env: StaticEnv) (fuel: int) (expr: Expr) : Result<StaticValue, string> =
-    try evalCore env { Left = fuel; MaxDepth = defaultBudget.Depth } 0 expr
+    try evalCore env { Left = fuel; MaxDepth = defaultBudget.Depth; Wrapped = false } 0 expr
     with
     | LiteralMisfit (_, et, text) -> Error (Blade.Types.LiteralDefaults.misfitMessage et text)
     | StaticValueMisfit (_, msg) -> Error msg
 
 /// resolveStatics' fold: a literal misfit escapes as LiteralMisfit, reported at the literal.
-let private evalNarrowRaw (env: StaticEnv) (fuel: int) (expr: Expr) : Result<StaticValue, string> =
-    evalCore env { Left = fuel; MaxDepth = defaultBudget.Depth } 0 expr
+let private evalNarrowRaw (env: StaticEnv) (fuel: Fuel) (expr: Expr) : Result<StaticValue, string> =
+    evalCore env fuel 0 expr
 
 /// Fold an expression under a STEP budget of `fuel`, at the default depth
 /// ceiling. The historical signature; every existing call site passes
@@ -1501,6 +1546,23 @@ let private evalNarrowRaw (env: StaticEnv) (fuel: int) (expr: Expr) : Result<Sta
 /// budget is the one such caller today).
 let evalExpr (env: StaticEnv) (fuel: int) (expr: Expr) : Result<StaticValue, string> =
     evalExprWith env { defaultBudget with Steps = fuel } expr
+
+/// The integer an index extent folds to, as TypeLower.lowerExtentExpr folds it:
+/// a literal-only extent in Int64 arithmetic, any other with each static read
+/// at its wide value. None when it does not fold, is no integer, or was reached
+/// only by a wrap (`Fuel.Wrapped`).
+let exactStaticInt (env: StaticEnv) (expr: Expr) : int64 option =
+    let fuel = { Left = maxSteps; MaxDepth = maxDepth; Wrapped = false }
+    let folded =
+        try
+            if isLitOnly expr then evalLitTree env fuel 0 Blade.Types.ETFloat64 Blade.Types.ETInt64 expr
+            else evalCore { env with Widths = Map.empty } fuel 0 expr
+        with
+        | LiteralMisfit (_, et, text) -> Error (Blade.Types.LiteralDefaults.misfitMessage et text)
+        | StaticValueMisfit (_, msg) -> Error msg
+    match folded |> Result.map normalizeStatic with
+    | Ok (SVInt n) when not fuel.Wrapped -> Some n
+    | _ -> None
 
 // Static Resolution -- Main Entry Point
 
@@ -1604,7 +1666,12 @@ let inheritDomainBounds (extentOf: string -> Expr option) (fields: FieldDecl lis
             | None -> f
         | _ -> f)
 
-let resolveStatics (decls: Located<Decl> list) : Result<StaticEnv * StaticFailure list, string> =
+/// resolveStatics' body. `imported` is what the module's imports bring in
+/// (values under the names they are read by, `k` or `Lib.k`, and their widths);
+/// `exact` leaves a static unfolded when its value was reached only by a wrap
+/// or would be read from a provider's store.
+let private resolveStaticsCore (exact: bool) (imported: Map<string, StaticValue>) (importedWidths: Map<string, Blade.Types.ElemType>)
+                               (decls: Located<Decl> list) : Result<StaticEnv * StaticFailure list, string> =
     // Phase 1: Collect static function definitions and static value decls
     let mutable staticFuncs : Map<string, StaticFuncDef> = Map.empty
     let mutable pendingRev : PendingStatic list = []
@@ -1667,6 +1734,7 @@ let resolveStatics (decls: Located<Decl> list) : Result<StaticEnv * StaticFailur
                 Map.add alias pname acc
             | _ -> acc) Map.empty
     let providerRoots =
+        if exact then Map.empty else
         decls |> List.fold (fun acc d ->
             match d.Value with
             | DeclLet { Pattern = { Kind = PatternKind.PatVar root }; Value = { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprField ({ Kind = ExprKind.ExprVar alias }, "load") }, [{ Kind = ExprKind.ExprLit (LitString path) }]) } }
@@ -1753,7 +1821,7 @@ let resolveStatics (decls: Located<Decl> list) : Result<StaticEnv * StaticFailur
             |> List.collect (fun pd -> pd.Names |> List.map (fun n -> (n, pd)))
             |> Map.ofList
         let calledRef = ref Set.empty
-        let mutable env = { Values = Map.empty; Globals = Map.empty; Functions = staticFuncs; CalledFunctions = calledRef; ProviderRoots = providerRoots; Structs = structInfos; Segments = segmentTables decls; Widths = Map.empty }
+        let mutable env = { Values = imported; Globals = imported; Functions = staticFuncs; CalledFunctions = calledRef; ProviderRoots = providerRoots; Structs = structInfos; Segments = segmentTables decls; Widths = importedWidths }
         let mutable failures : StaticFailure list = []
         let mutable evaluated = Set.empty
 
@@ -1769,6 +1837,7 @@ let resolveStatics (decls: Located<Decl> list) : Result<StaticEnv * StaticFailur
                     // float32 literals and a float32 product), any other value
                     // is folded at its own width and converted once.
                     let mutable misfit = None
+                    let fuel = { Left = maxSteps; MaxDepth = maxDepth; Wrapped = false }
                     let folded =
                       try
                         match annotWidth pd.Annot with
@@ -1786,9 +1855,9 @@ let resolveStatics (decls: Located<Decl> list) : Result<StaticEnv * StaticFailur
                                     { pd.Expr with Kind = ExprKind.ExprApp ({ pd.Expr with Kind = ExprKind.ExprVar (if w = Blade.Types.ETFloat32 then "Float32" else "Float64") }, [ pd.Expr ]) }
                                 | _ ->
                                     { pd.Expr with Kind = ExprKind.ExprApp ({ pd.Expr with Kind = ExprKind.ExprVar (if w = Blade.Types.ETInt32 then "Int32" else "Int64") }, [ pd.Expr ]) }
-                            evalNarrowRaw env maxSteps lit
+                            evalNarrowRaw env fuel lit
                         | Some w ->
-                            evalNarrowRaw env maxSteps pd.Expr
+                            evalNarrowRaw env fuel pd.Expr
                             |> Result.bind (fun v ->
                                 match v with
                                 | SVFloat _ | SVFloat32 _ | SVInt _ | SVInt32 _ ->
@@ -1797,7 +1866,7 @@ let resolveStatics (decls: Located<Decl> list) : Result<StaticEnv * StaticFailur
                                     // folds to it.
                                     convertStatic w (adaptToDeclared w v pd.Expr.Span "this `let static` initializer")
                                 | _ -> Ok v)
-                        | None -> evalNarrowRaw env maxSteps pd.Expr
+                        | None -> evalNarrowRaw env fuel pd.Expr
                       with
                       | LiteralMisfit (sp, et, text) ->
                         let msg = Blade.Types.LiteralDefaults.misfitMessage et text
@@ -1807,6 +1876,7 @@ let resolveStatics (decls: Located<Decl> list) : Result<StaticEnv * StaticFailur
                         misfit <- Some (sp, msg)
                         Error msg
                     match folded with
+                    | Ok _ when exact && fuel.Wrapped -> ()
                     | Ok value ->
                         // Top level: every folded static is a module global,
                         // so `Globals` tracks `Values` exactly here. Values
@@ -1824,6 +1894,21 @@ let resolveStatics (decls: Located<Decl> list) : Result<StaticEnv * StaticFailur
             | _ -> ()
 
         Ok (env, failures)
+
+let resolveStatics (decls: Located<Decl> list) : Result<StaticEnv * StaticFailure list, string> =
+    resolveStaticsCore false Map.empty Map.empty decls
+
+/// The statics of a module for a reader that REFUSES on what they say
+/// (TypeCheck.emptyDimensionErrors): the values `resolveStatics` folds, seeded
+/// with the module's imported statics, less each one it must not act on -- a
+/// value only a wrap reached, or one read from a provider's store. What depends
+/// on a static left out is left out too. None on a circular dependency. It
+/// opens no file, so it may run before every elaboration.
+let resolveExactStatics (imported: Map<string, StaticValue>) (importedWidths: Map<string, Blade.Types.ElemType>)
+                        (decls: Located<Decl> list) : StaticEnv option =
+    match resolveStaticsCore true imported importedWidths decls with
+    | Ok (env, _) -> Some env
+    | Error _ -> None
 
 /// Convert a StaticValue to a printable string (for debugging)
 let rec ppStaticValue (v: StaticValue) : string =

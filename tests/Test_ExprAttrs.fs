@@ -293,16 +293,6 @@ let test_reduce_arm = {
 ///    catch-all — verify exhaustive handling
 /// ------------------------------------------------------------
 
-let test_slice_finds_refs = {
-    Name = "Exhaustiveness: IRSlice picks up start/stop refs"
-    Run = fun () ->
-        // arr_1[2:start_3:stop_4]
-        let e = IRSlice (IRVar (1, intTy), 0, IRVar (3, intTy), IRVar (4, intTy))
-        let actual = exprAttrs e
-        let expected = mkAttrs [1; 3; 4] []
-        (actual, expected)
-}
-
 let test_join_finds_refs = {
     Name = "Exhaustiveness: IRJoin picks up refs in joined arrays"
     Run = fun () ->
@@ -505,7 +495,6 @@ let allAttrsTests : AttrsTest list = [
     test_contains_arm
     test_sort_arm
     test_reduce_arm
-    test_slice_finds_refs
     test_join_finds_refs
     test_shift_with_pad
     // Phase C foundation: contains-probe propagation

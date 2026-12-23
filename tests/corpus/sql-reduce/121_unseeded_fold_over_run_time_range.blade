@@ -1,0 +1,10 @@
+// TEST: An unseeded fold over a range whose length only the run knows
+// Gap G536: the fold carries a BL8003 test (design-finding note 4), and the
+// LLVM lane, which had none and baked every extent, sent the program to the
+// C++ lane. It now emits the test and the loop. Three cells are kept:
+// 0 + 2 + 4 = 6.
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let w = compound(xs, mask(xs, lambda(x) -> x > 150.0))
+let n = extents(w)
+let r = reduce(method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0, (+))
+// EXPECT: r = 6.0

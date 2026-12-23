@@ -5539,7 +5539,7 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
                 match resolveCallable f with
                 | Some c -> Map.tryFind c.Id facts |> Option.defaultValue NotFresh
                 | None -> NotFresh
-            // Params, captures, IRIndex/IRSlice/IRCurry views, IRIf/IRMatch,
+            // Params, captures, IRIndex/IRCurry views, IRIf/IRMatch,
             // IRTuple, materializer forms, unresolved callees: all NotFresh.
             | _ -> NotFresh
     let classifyMember facts (c: IRCallable) lets retExpr =

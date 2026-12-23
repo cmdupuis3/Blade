@@ -1,0 +1,7 @@
+// TEST: A static extent that a static function makes zero is a dimension with no content (rejects)
+// Gap G615: the initializer is a static function call, folded at compile time.
+static function past_three(k: Int64) -> Int64 = k - 3
+let static n = past_three(3)
+type Nothing = Idx<n>
+let r = method_for(range<Nothing>) <@> lambda(i) -> Float64(i) |> compute
+// ERROR: BL3039 @ 4:20-4:21

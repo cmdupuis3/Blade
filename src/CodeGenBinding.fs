@@ -854,7 +854,7 @@ let private reduceNonEmptyGuard (ctx: CodeGenContext) (builder: IRBuilder) (ind:
                 let levelConds (b: LoopIndexBinding) : Result<string list, string> =
                     match domainPlanOfLevel b with
                     // a closed-form domain level: its static count decides
-                    // (an empty domain warns at check time and fails here)
+                    // (an empty domain is BL3040 at its declaration; fail closed)
                     | Some plan -> if plan.Card >= 1L then Ok [] else Ok [ "0" ]
                     | None ->
                     // a level bounded by an outer index has no bound to read

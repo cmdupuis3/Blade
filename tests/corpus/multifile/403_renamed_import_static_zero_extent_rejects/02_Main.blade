@@ -1,0 +1,10 @@
+// TEST: A zero static read through a renamed import is a dimension with no content (rejects)
+// MODULE: Main
+// Gap G615: an extent holds no `L.n0`, so the qualified name reaches it through
+// this module's own `let static`. Lib folds its static with its own function.
+module Main
+import Lib as L
+let static n = L.n0 * 2
+type Nothing = Idx<n>
+let r = method_for(range<Nothing>) <@> lambda(i) -> Float64(i) |> compute
+// ERROR: BL3039 @ 8:20-8:21
