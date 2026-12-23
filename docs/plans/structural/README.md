@@ -53,9 +53,9 @@ Each feature page ends with its own list. The items large enough to need a plan 
 | Recurrences with deeper lags in reverse mode | 01 milestone C | `if` in the reverse subset, or separate first steps |
 | Stencils over a streamed array, on the shared access record | 02 P1c | partly met: 07 streams a rank-1 stencil over a chunked axis |
 | Reverse rules through symmetric storage in a stencil | 02 §2.5 | a differentiation convention for complex numbers |
-| Per-particle symmetric pair sums | 03 §3.4 | [plan-compact-sym-folds](../plan-compact-sym-folds.md) §5.6 |
+| Per-particle symmetric pair sums | 03 §3.4 | [symmetric-arrays.md](../../features/symmetric-arrays.md) |
 | Tiles on more than the leading axis; stencils in the tile cache | 04 | nothing |
-| Operators as values; separable operators | 05 step 2 | a design for what forces the matrix. `m.lu` is the first operator value ([plan-fortran-killer-2](../plan-fortran-killer-2.md) §6.2) |
+| Operators as values; separable operators | 05 step 2 | a design for what forces the matrix. `m.lu` is the first operator value ([linear-algebra.md](../../features/linear-algebra.md)) |
 | Symmetric storage over a constrained domain | 06 §2.4 | the invariance check, designed there |
 | Congruences in closed form | 06 class A3 | nothing |
 | Streaming of rank 3 and above, rank-2 stencils, NetCDF and Icechunk; the nested file and chunk shape; two-dimensional mosaics of stores | 07 | nothing |
