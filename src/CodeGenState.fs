@@ -238,6 +238,22 @@ type RecReplayPlan =
       /// (row p, snapshot binding id, its C++ name) -- `__snap_<p>_<x> = x(p)`.
       Snapshots: (int64 * int * string) list }
 
+/// A closure bound to a local under a DECLARED type, `std::function<R(P...)>`
+/// (a main-local function, CodeGen.genFuncDefAsLambda; a `let` of a lifted
+/// lambda, CodeGenBinding.genVarAliasBindingCore). The assembler
+/// (CodeGen.settleCallables) re-declares it `auto` when the finished unit only
+/// ever CALLS the name, so the call inlines.
+type BoundClosure =
+    { /// The local's C++ name.
+      Name: string
+      /// The declared type, exactly as the definition spells it.
+      Erased: string
+      /// It keeps the declared type however it is used: its own body names it
+      /// (an `auto` name cannot be read inside its initializer), or the
+      /// function is `where repro` (the indirect call keeps the body out of a
+      /// caller whose contraction licence would re-fuse it).
+      KeepErased: bool }
+
 /// A direct member of a returned tuple or struct literal.
 type FreshReturnMember =
     | TupleReturnMember of int
@@ -716,12 +732,9 @@ type internal EmissionTables =
       /// not CodeGen.rewriteOneCellReads rewrote the body. A recogniser that reads a
       /// kernel's cell reads asks it back (CodeGenBinding.tryGenOrbitActionCpp).
       ReadHelperMaps: Map<IRId, IRExpr> ref
-      /// The callables that read a deferred module map privately (a read helper or
-      /// a body naming the map), named ONLY as the head of a call (never passed,
-      /// stored or returned as a value) and never recursive: a main-local one is
-      /// bound as a plain C++ lambda (`auto`), not a type-erased `std::function`,
-      /// so its call inlines (CodeGen.genFuncDefAsLambdaCore).
-      PlainCallables: Set<IRId> ref
+      /// Every closure bound under a `std::function` type so far
+      /// (BoundClosure, above; CodeGen.settleCallables).
+      BoundClosures: System.Collections.Generic.List<BoundClosure>
       /// THE SLOT READERS (the private memo's run-time loop versioning): per read
       /// helper served by a built slot, (the helper's C++ name, its reader's -- a
       /// file-scope function that reads the cell from the slot with no flag test --
@@ -938,7 +951,7 @@ let internal newCppEmission () : CppEmission =
             DeferredUnstored = ref Map.empty
             DeferredCaptureValues = ref Map.empty
             ReadHelperMaps = ref Map.empty
-            PlainCallables = ref Set.empty
+            BoundClosures = System.Collections.Generic.List<BoundClosure>()
             MemoSlotReaders = ref []
             MemoFilling = ref Set.empty
             TopLevelStored = ref (fun _ -> None)
@@ -999,10 +1012,12 @@ type EmitModes =
       /// `where cuda` kernels are emitted for the device: see setCudaEmitMode.
       CudaEmit: bool
       /// `where mpi` kernels decompose across ranks: see setMpiEmitMode.
-      MpiEmit: bool }
+      MpiEmit: bool
+      /// Functions nothing in the program names are written too: see setKeepUncalled.
+      KeepUncalled: bool }
 
 let private defaultEmitModes : EmitModes =
-    { SplitTiming = false; SplitTimingOnlyBinding = None; CudaEmit = false; MpiEmit = false }
+    { SplitTiming = false; SplitTimingOnlyBinding = None; CudaEmit = false; MpiEmit = false; KeepUncalled = false }
 
 let private emitModesStorage = System.Threading.AsyncLocal<EmitModes | null>()
 
@@ -2024,6 +2039,17 @@ let cudaEmitModeEnabled () : bool =
 let setMpiEmitMode (on: bool) : unit =
     setEmitModes { emitModes () with MpiEmit = on }
 
+/// Write every function of the program, the uncalled ones included. A test that
+/// reads a function's TEXT asks for it: the assembler leaves out a definition
+/// nothing in the unit names (CodeGen.settleCallables) -- the generic copy every
+/// call left for its specialization, the lifted kernel every nest inlined.
+/// Default OFF. A setting (EmitModes.KeepUncalled).
+let setKeepUncalled (on: bool) : unit =
+    setEmitModes { emitModes () with KeepUncalled = on }
+
+let keepUncalledEnabled () : bool =
+    (emitModes ()).KeepUncalled
+
 /// Query whether MPI decomposition should actually be emitted (vs serial).
 let mpiEmitModeEnabled () : bool =
     (emitModes ()).MpiEmit
@@ -2287,11 +2313,11 @@ let readHelperMaps () : Map<IRId, IRExpr> = (emission ()).Tables.ReadHelperMaps.
 /// Install the read-helper table (CodeGen.rewriteOneCellReads).
 let setReadHelperMaps (m: Map<IRId, IRExpr>) : unit = (emission ()).Tables.ReadHelperMaps.Value <- m
 
-/// The read helpers bound as a plain C++ lambda (CodeGen.rewriteOneCellReads).
-let plainCallables () : Set<IRId> = (emission ()).Tables.PlainCallables.Value
+/// The closures bound under a `std::function` type (BoundClosure).
+let boundClosures () : BoundClosure list = (emission ()).Tables.BoundClosures |> List.ofSeq
 
-/// Install them (CodeGen.rewriteOneCellReads).
-let setPlainCallables (s: Set<IRId>) : unit = (emission ()).Tables.PlainCallables.Value <- s
+/// Record one, where its definition is rendered.
+let noteBoundClosure (c: BoundClosure) : unit = (emission ()).Tables.BoundClosures.Add c
 
 /// Install the slot readers (CodeGen.installMemoSlotReaders).
 let setMemoSlotReaders (rs: (string * string * string) list) : unit = (emission ()).Tables.MemoSlotReaders.Value <- rs

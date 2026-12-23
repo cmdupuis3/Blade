@@ -26,7 +26,7 @@ let private cppOfSource (testName: string) (src: string) : Result<string, string
     try
         match lower src with
         | Error e -> Error ($"lower: {e}")
-        | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir testName))
+        | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
 /// The guard-break shape the rec-array machinery emits: `if (!(__vN)) {`.
@@ -7002,7 +7002,7 @@ let private pullPlanAndCpp (src: string) : Result<Blade.Effects.Decision list * 
             match lower src with
             | Error e -> Error ($"lower: {e}")
             | Ok ir ->
-                let cpp = fst (CodeGen.genSelfContainedProgramFromIR ir "plan_case")
+                let cpp = withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir "plan_case"))
                 Ok (Blade.Effects.Decisions.drain (), cpp)
         with ex -> Error ($"codegen raised: {ex.Message}")
     Blade.Effects.Decisions.drain () |> ignore
@@ -12491,7 +12491,7 @@ let private nfSameSrc =
 let private nfCallsPerLine (callee: string) (cpp: string) =
     let lines =
         cpp.Replace("\r\n", "\n").Split('\n')
-        |> Array.filter (fun l -> not (System.Text.RegularExpressions.Regex.IsMatch(l.TrimStart(), @"^Array<[^>]*> " + callee)))
+        |> Array.filter (fun l -> not (System.Text.RegularExpressions.Regex.IsMatch(l.TrimStart(), @"^(static )?Array<[^>]*> " + callee)))
     let counts = lines |> Array.map (fun l -> System.Text.RegularExpressions.Regex.Matches(l, @"\b" + callee + @"\w*\(").Count)
     ((if counts.Length = 0 then 0 else Array.max counts), Array.sum counts)
 
@@ -12588,7 +12588,7 @@ let private cppOfMulti (name: string) (sources: (string * string) list) : Result
     try
         match fst (Blade.Lowering.lowerMultiSourceCaptured sources) with
         | Error e -> Error ($"lower: {e}")
-        | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir name))
+        | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir name)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
 /// Calls of `callee` anywhere in the program outside its declarations, gate on and off.

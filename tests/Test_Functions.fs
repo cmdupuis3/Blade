@@ -3,6 +3,7 @@
 // only names the categories; edit the .blade files to change tests.
 module Blade.Tests.Functions
 
+open System
 open Blade.Tests.Corpus
 open Blade.Tests.TestHarness
 
@@ -37,8 +38,17 @@ let private countOccurrences (hay: string) (needle: string) : int =
 ///
 /// Shared (not private) so other emission-shape blocks compiled after this one
 /// -- Test_Sqlish's gather-elision pins -- reach the same path rather than
-/// re-deriving it.
+/// re-deriving it. Every function is WRITTEN (withUncalled): these blocks read
+/// how a body is emitted, whether or not the program ends up calling it.
 let cppOf (name: string) (src: string) : Result<string, string> =
+    try
+        match fst (Blade.Lowering.lowerCaptured src) with
+        | Error e -> Error ($"lower: {e}")
+        | Ok ir -> Ok (withUncalled (fun () -> fst (Blade.CodeGen.genSelfContainedProgramFromIR ir name)))
+    with ex -> Error ($"codegen raised: {ex.Message}")
+
+/// The same, exactly as a build gets it: the functions nothing names left out.
+let private cppWritten (name: string) (src: string) : Result<string, string> =
     try
         match fst (Blade.Lowering.lowerCaptured src) with
         | Error e -> Error ($"lower: {e}")
@@ -104,6 +114,109 @@ let runFactoryFlattenTests () : BlockResult =
 // escaping). The corpus pins the values (functions/330-340); only the emitted
 // text shows which capture each site chose -- a `[&]` closure over a live
 // frame prints the same numbers as a `[=]` one.
+//
+// CALLABLES (CodeGen.settleCallables). A closure the program only ever CALLS is a
+// plain C++ lambda (`auto`), whose call g++ inlines; one used as a value, one
+// that names itself and one of a `where repro` function keep their declared
+// std::function type. A function nothing names is not written, and a written
+// file-scope one is `static`. The corpus pins the values (functions/1341-1347,
+// multifile/254, structs/070); both spellings print the same numbers.
+let private callableEmissionChecks (check: string -> bool -> string -> unit) : unit =
+    let linesOf (cpp: string) = cpp.Replace("\r\n", "\n").Split '\n' |> Array.map _.Trim()
+    /// The line that defines the closure `name` (its declarator before ` = [`).
+    let closureLine (name: string) (lines: string[]) =
+        lines |> Array.tryFind (fun l -> l.Contains $" {name} = [") |> Option.defaultValue "<no such line>"
+    let expect (program: string) (src: string) (checks: string[] -> (string * bool * string) list) =
+        match cppWritten program src with
+        | Error e -> check $"{program}: lowers + generates" false e
+        | Ok cpp -> for (name, ok, detail) in checks (linesOf cpp) do check name ok detail
+    let data = "let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]\nlet k: Float64 = 2.0\n"
+    expect "callable_called"
+        (data
+         + "function scaled(x: Float64) -> Float64 = x * k\n"
+         + "let ys = method_for(xs) <@> lambda(x) -> scaled(x) + 1.0 |> compute\n")
+        (fun lines ->
+            [ "a capturing function only called is a plain lambda",
+              (closureLine "scaled" lines).StartsWith "auto scaled = [&](double x) -> double {", closureLine "scaled" lines
+              "a program of plain calls has no std::function",
+              not (lines |> Array.exists (fun l -> l.Contains "std::function")), "" ])
+    expect "callable_value"
+        (data
+         + "function shifted(x: Float64) -> Float64 = x + k\n"
+         + "function ap(f: Float64 -> Float64, x: Float64) -> Float64 = f(x) * 2.0\n"
+         + "let ys = method_for(xs) <@> lambda(x) -> shifted(x) * 3.0 |> compute\n"
+         + "let r = ap(shifted, 1.0)\n")
+        (fun lines ->
+            [ ("a capturing function also passed as a value keeps std::function",
+              (closureLine "shifted" lines).StartsWith "std::function<double(double)> shifted = [&](double x) -> double {", closureLine "shifted" lines) ])
+    expect "callable_recursive"
+        "let base: Int64 = 3\n\
+         function climb(n: Int64) -> Int64 = if n <= 0 then base else n + climb(n - 1)\n\
+         function twice(n: Int64) -> Int64 = climb(n) * 2 + base\n\
+         let r = twice(4)\n"
+        (fun lines ->
+            [ "a self-recursive capturing function keeps std::function",
+              (closureLine "climb" lines).StartsWith "std::function<int64_t(int64_t)> climb = [&](int64_t n) -> int64_t {", closureLine "climb" lines
+              "its caller is a plain lambda",
+              (closureLine "twice" lines).StartsWith "auto twice = [&](int64_t n) -> int64_t {", closureLine "twice" lines ])
+    expect "callable_repro"
+        (data
+         + "function kept(x: Float64) where repro -> Float64 = x * k\n"
+         + "let ys = method_for(xs) <@> lambda(x) -> kept(x) + 1.0 |> compute\n")
+        (fun lines ->
+            [ ("a `where repro` capturing function keeps std::function",
+              (closureLine "kept" lines).StartsWith "std::function<double(double)> kept = [&](double x) -> double {", closureLine "kept" lines) ])
+    expect "callable_let_lambda"
+        (data
+         + "function ap(f: Float64 -> Float64, x: Float64) -> Float64 = f(x)\n"
+         + "let called = lambda(x: Float64) -> x * k\n"
+         + "let handed = lambda(x: Float64) -> x - k\n"
+         + "let r = called(3.0) + handed(1.0) + ap(handed, 5.0)\n")
+        (fun lines ->
+            [ "a let-bound lambda only called is a plain lambda copying its captures",
+              (closureLine "called" lines).StartsWith "auto called = [=](double x) mutable {", closureLine "called" lines
+              "a let-bound lambda also passed keeps std::function",
+              (closureLine "handed" lines).StartsWith "std::function<double(double)> handed = [=](double x) mutable {", closureLine "handed" lines ])
+    expect "callable_uncalled"
+        (data
+         + "function used(x: Float64) -> Float64 = x * x + 1.0\n"
+         + "function helper(x: Float64) -> Float64 = x - 7.5\n"
+         + "function never(x: Float64) -> Float64 = helper(x) * 3.0\n"
+         + "function never_capturing(x: Float64) -> Float64 = never(x) * k\n"
+         + "let r = used(xs(1))\n")
+        (fun lines ->
+            let naming (name: string) =
+                lines |> Array.filter (fun l -> Text.RegularExpressions.Regex.IsMatch(l, @"\b" + name + @"\b"))
+            [ "a called file-scope function has internal linkage",
+              lines |> Array.contains "static double used(double x);" && lines |> Array.contains "static double used(double x) {",
+              String.concat " | " (naming "used")
+              "functions nothing names are not written, with the functions only they name",
+              [ "never"; "never_capturing"; "helper" ] |> List.forall (naming >> Array.isEmpty),
+              String.concat " | " (naming "never_capturing") ])
+    expect "struct_literal"
+        "struct P {\n    a: Float64,\n    b: Float64\n}\nlet p = P { b = 2.0, a = 1.0 }\n"
+        (fun lines ->
+            [ ("a struct literal is positional, in declaration order",
+              lines |> Array.contains "P p = P { 1.0, 2.0 };",
+              (lines |> Array.tryFind (fun l -> l.StartsWith "P p") |> Option.defaultValue "<no such line>")) ])
+    // The census of a function that is not written: every `[omp]` line of the
+    // whole emission is still in the text, and the function is not.
+    let prior = Environment.GetEnvironmentVariable "BLADE_OMP_THREADS"
+    Environment.SetEnvironmentVariable("BLADE_OMP_THREADS", "1")
+    try
+        let src =
+            data
+            + "function never(v: Array<Float64 like Idx<3>>) -> Array<Float64 like Idx<3>> =\n"
+            + "    method_for(v) <@> lambda(x) where omp -> x * 2.0 |> compute\n"
+        let census (cpp: string) = linesOf cpp |> Array.filter (fun l -> l.Contains "[omp] requested but emitted serial") |> Array.length
+        match cppOf "callable_census" src, cppWritten "callable_census" src with
+        | Ok all, Ok written ->
+            check "a function that is not written leaves its [omp] census lines"
+                (census all > 0 && census written = census all && not (written.Contains " never("))
+                $"{census all} line(s) in the whole emission, {census written} written"
+        | Error e, _ | _, Error e -> check "a function that is not written leaves its [omp] census lines" false e
+    finally Environment.SetEnvironmentVariable("BLADE_OMP_THREADS", prior)
+
 let runClosureCaptureEmissionTests () : BlockResult =
     printHeader "Closure Capture Emission"
     let mutable passed = 0
@@ -167,6 +280,7 @@ let runClosureCaptureEmissionTests () : BlockResult =
             ""
     | Error e ->
         check "closure capture source lowers + generates" false e
+    callableEmissionChecks check
     { Block = "Closure Capture Emission"
       Passed = passed
       Failed = failed

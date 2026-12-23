@@ -507,8 +507,15 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
     | IRFieldAccess (obj, field) ->
         $"{(exprToCppCore subst names obj)}.{field}"
     | IRStructLit (typeName, fields) ->
-        let fieldInits = fields |> List.map (fun (fname, e) -> 
-            $".{fname} = {(exprToCppCore subst names e)}") |> String.concat ", "
+        // Positional: C++17 has no designated initializers. Every struct
+        // literal's fields are in DECLARATION order (the checker and the static
+        // evaluator order them), and a misplaced one of the same type would be a
+        // silent wrong value, so the order is checked where the declaration is known.
+        (match IR.tryLookupStructFieldsByName typeName with
+         | Some decl when List.map fst decl <> List.map fst fields ->
+             Blade.Failure.internalError "C++ generator" $"a literal of struct '{typeName}' whose fields are not in declaration order"
+         | _ -> ())
+        let fieldInits = fields |> List.map (fun (_, e) -> exprToCppCore subst names e) |> String.concat ", "
         $$"""{{(Blade.Types.TypeOrigins.cppName typeName)}} { {{fieldInits}} }"""
     // PM44 (keyed-cell projection): a literal keyed read of a projected
     // `.read` renders as the cell its sweep retained.

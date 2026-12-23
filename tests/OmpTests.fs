@@ -76,7 +76,7 @@ let private cppOf (testName: string) (src: string) : Result<string, string> =
     try
         match fst (lowerCaptured src) with
         | Error e -> Error ($"lower: {e}")
-        | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir testName))
+        | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
 /// A kernel body and the two arrays it folds over, spelled once. Each case
@@ -1145,7 +1145,7 @@ let private planAndCppOf (testName: string) (src: string) : Result<Blade.Effects
             match fst (lowerCaptured src) with
             | Error e -> Error ($"lower: {e}")
             | Ok ir ->
-                let cpp = fst (CodeGen.genSelfContainedProgramFromIR ir testName)
+                let cpp = withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName))
                 Ok (Blade.Effects.Decisions.drain (), cpp)
         with ex -> Error ($"codegen raised: {ex.Message}")
     Blade.Effects.Decisions.drain () |> ignore
@@ -4923,8 +4923,8 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
             finally for (k, v) in priors do System.Environment.SetEnvironmentVariable(k, v)
         let funcBody (cpp: string) (fname: string) =
             let cpp = cpp.Replace("\r\n", "\n")
-            // the DEFINITION (`double f(...) {`), not the forward declaration
-            let m = System.Text.RegularExpressions.Regex.Match(cpp, "\ndouble " + fname + @"\([^;{]*\) \{\n")
+            // the DEFINITION (`static double f(...) {`), not the forward declaration
+            let m = System.Text.RegularExpressions.Regex.Match(cpp, "\nstatic double " + fname + @"\([^;{]*\) \{\n")
             let defAt = if m.Success then m.Index + m.Length - 2 else -1
             let endAt = if defAt < 0 then -1 else cpp.IndexOf("\n}\n", defAt)
             if endAt < 0 then None else Some (cpp.Substring(defAt, endAt - defAt))

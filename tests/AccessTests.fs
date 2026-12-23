@@ -37,7 +37,7 @@ let private cppOf (name: string) (gate: string option) (src: string) : Result<st
         try
             match lower src with
             | Error e -> Error $"lower: {e}"
-            | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir name))
+            | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir name)))
         with ex -> Error $"codegen raised: {ex.Message}")
 
 /// The gather loop's window guard, `((0LL <= __vN) && (__vN < MLL))`:

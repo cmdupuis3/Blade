@@ -1,0 +1,9 @@
+// TEST: Library functions only the importing module names are emitted
+// MODULE: Main
+module Main
+import Lib
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let ys = method_for(xs) <@> lambda(x) -> Lib.scaled(x) + Lib.square(x) |> compute
+let ns = method_for(0..Lib.count(1)) <@> lambda(i) -> i * 2 |> compute
+// EXPECT: ys = [4.0, 10.0, 28.0]
+// EXPECT: ns = [0, 2, 4]

@@ -83,7 +83,7 @@ let private cppOfGates (blasOn: bool) (cublasOn: bool) (testName: string) (src: 
     try
         match lower src with
         | Error e -> Error ($"lower: {e}")
-        | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir testName))
+        | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
 /// The host-only emit: BLAS as asked, cuBLAS explicitly OFF.

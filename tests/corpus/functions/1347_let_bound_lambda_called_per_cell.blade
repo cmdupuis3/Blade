@@ -1,0 +1,21 @@
+// TEST: let-bound lambdas with captures, called per cell
+// B5: a `let` of a lambda is a closure value that copies its captures; one that
+// is only called is bound as a plain C++ lambda. At top level, inside a function
+// body, and beside one that is passed on.
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let k: Float64 = 3.0
+let scale = lambda(x: Float64) -> x * k
+let top = method_for(xs) <@> lambda(x) -> scale(x) + 1.0 |> compute
+function body(v: Array<Float64 like Idx<3>>, s: Float64) -> Float64 = {
+    let shift = lambda(x: Float64) -> x + s
+    let ys = method_for(v) <@> lambda(x) -> shift(x) * 2.0 |> compute
+    reduce(ys, (+)) + shift(0.5)
+}
+let r = body(xs, 1.0)
+function ap(f: Float64 -> Float64, x: Float64) -> Float64 = f(x)
+let q = lambda(x: Float64) -> x - k
+let used = q(10.0) + ap(q, 5.0)
+// EXPECT: top = [4.0, 7.0, 13.0]
+// (2 + 3 + 5) * 2 + 1.5
+// EXPECT: r = 21.5
+// EXPECT: used = 9.0
