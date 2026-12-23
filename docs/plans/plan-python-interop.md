@@ -296,6 +296,17 @@ What differs from the sections above:
 - **Memory from a failed call** is found on a ledger behind the library's own array `new`, so scratch blocks
   are covered as well as arrays.
 
+**Packed classes (phase 2).** Symmetric, antisymmetric and Hermitian groups cross as their pools, in both
+directions, alone or beside other groups (`python/blade/_arrays.py`; the layout is in `blade_library.hpp`). A
+caller asks per result for the pool or the full array. What differs from the design:
+
+- An array with several groups, such as `SymIdx<2, I>, J`, has a class of its own, `MixedArray`.
+- Arithmetic on a subclass gives the library's class, since a subclass may promise more than arithmetic keeps.
+- `-> SymmetricArray` is checked per version, so such a function refuses `cross(a, b)` when it is called.
+- When the version for a repeated argument does not compile, the one for different arrays is used.
+- B8 compares the axes of a result that carry an index type's name, or a number. An anonymous `Idx<n>` is not
+  compared: a callee's own `n` can stand there.
+
 Known limits: a stack overflow, or running out of memory inside a packed matrix product's worker, still
 ends the process; calls into one library take turns; only Windows was tested.
 

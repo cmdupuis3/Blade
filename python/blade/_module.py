@@ -8,10 +8,11 @@ from pathlib import Path
 import numpy as np
 
 from ._adapt import adapter_for
+from ._arrays import BladeArray, class_of
 from ._compiler import build, cache_dir, digest
-from ._errors import BladeError
-from ._library import Library
-from ._types import BY_NUMPY, ArrayType, DType, MutType, Type, check_name
+from ._errors import BladeCompileError, BladeError
+from ._library import Library, describe_groups
+from ._types import BY_NUMPY, ArrayType, DType, MutType, PackedType, Type, check_name, packed_index
 
 
 def load(path, *, check_missing=True):
@@ -95,8 +96,25 @@ def _stub_with_doc():
 _EMPTY_BODIES = {_stub.__code__.co_code, _stub_with_doc.__code__.co_code}
 
 
+class _Version:
+    """One built function and how a call reaches it."""
+
+    def __init__(self, export, returns=None, takes=None):
+        self.entry = export.entry
+        self.params = export.params
+        self._export = export
+        self._returns = returns     # what a packed result becomes (Export.__call__)
+        self._takes = takes         # the arguments it takes, by position, when one array fills several of the call's
+
+    def __call__(self, args, check_missing):
+        if self._takes is not None:
+            args = [args[i] for i in self._takes]
+        return self._export(args, check_missing, self._returns)
+
+
 class Function:
-    """A Blade function callable from Python. Each combination of element types is compiled once and kept."""
+    """A Blade function callable from Python. Each combination of element types, and of arguments that are one and the
+    same array, is compiled once and kept: Blade keeps the triangle of `cross(a, a)` only when it sees one name twice."""
 
     def __init__(self, module, target, declared, check_missing, types=None, returns=inspect.Signature.empty):
         self._module = module
@@ -104,6 +122,7 @@ class Function:
         self._check_missing = bool(check_missing)
         self._built = {}
         self._only = None       # the version every call uses, once no argument can select another
+        self._fixed = None      # the type text of every parameter, when the annotations give them all
         self._signature = None
         self._types = {}
         self.__name__ = self.__qualname__ = target
@@ -162,16 +181,23 @@ class Function:
         if self._only is not None:
             return self._only
         names = list(self._types) if self._signature is not None else [str(i) for i in range(len(args))]
-        key = tuple(_describe(self._types.get(n), n, a) for n, a in zip(names, args))
+        if self._fixed is None:
+            given = [_describe(self._types.get(n), n, a) for n, a in zip(names, args)]
+            if self._signature is not None and None not in self._types.values():
+                self._fixed = tuple(given)
+        else:
+            given = list(self._fixed)
+        same = _repeated(args, [self._types.get(n) for n in names], given)
+        key = (tuple(given), same)
         found = self._built.get(key)
         if found is None:
             with self._module._lock:
                 found = self._built.get(key)
                 if found is None:
-                    found = self._built[key] = self._build(names, key)
+                    found = self._built[key] = self._build(names, given, same)
         return found
 
-    def _build(self, names, given):
+    def _build(self, names, given, same):
         own = self._module
         if self._target in own.skipped:
             raise BladeError("BL7001", f"`{self._target}` cannot be called from Python: {own.skipped[self._target]}")
@@ -180,27 +206,103 @@ class Function:
             if self._signature is not None:
                 _check_declaration(self._target, self._types, own.exports[self._target]["params"])
                 self._check_return(own.exports[self._target])
-            self._only = own._library().exports[self._target]
+            self._only = _Version(own._library().exports[self._target], self._packed_as())
             return self._only
         axes = dict.fromkeys(a.name for t in self._types.values() for a in _axes(t))
         lines = [f"type py_ax_{a} = Idx<py_n_{a}>" for a in axes]
         export = f"py_fn_{self._target}"
-        params = ", ".join(f"py_a_{n}: {t}" for n, t in zip(names, given))
-        lines.append(f"function {export}({params}) = {self._target}({', '.join(f'py_a_{n}' for n in names)})")
-        built = Library(*build(own._path, own._digest, "\n".join(lines) + "\n", [export])).exports[export]
+        takes = [i for i, first in enumerate(same) if first == i]
+        params = ", ".join(f"py_a_{names[i]}: {given[i]}" for i in takes)
+        lines.append(f"function {export}({params}) = {self._target}({', '.join(f'py_a_{names[i]}' for i in same)})")
+        try:
+            built = Library(*build(own._path, own._digest, "\n".join(lines) + "\n", [export])).exports[export]
+        except BladeCompileError:
+            if len(takes) == len(names):
+                raise
+            # A declaration that holds for two arrays may not for one (a declared dense result, for one): the version
+            # for different arrays is right for equal ones too.
+            return self._version_of(names, given)
         self._check_return(built.entry)
-        if self._signature is not None and None not in self._types.values():
+        built = _Version(built, self._packed_as(), takes if len(takes) < len(names) else None)
+        if self._fixed is not None and not _may_repeat(self._types.values(), given):
             self._only = built
         return built
+
+    def _version_of(self, names, given):
+        """The version for these types with every argument an array of its own."""
+        same = tuple(range(len(names)))
+        key = (tuple(given), same)
+        if key not in self._built:
+            self._built[key] = self._build(names, given, same)
+        return self._built[key]
+
+    def _packed_as(self):
+        """What a packed result becomes, by the return annotation (Export.__call__)."""
+        want = self._signature.return_annotation if self._signature is not None else None
+        if isinstance(want, ArrayType):
+            return "dense"
+        return want if _is_packed_class(want) and want is not BladeArray else None
 
     def _check_return(self, entry):
         if self._signature is not None and self._signature.return_annotation is not inspect.Signature.empty:
             _check_result(self._target, self._signature.return_annotation, entry["result"])
 
 
+def _is_packed_class(annotation):
+    return isinstance(annotation, type) and issubclass(annotation, BladeArray)
+
+
+def _is_array(value):
+    return isinstance(value, BladeArray) or (isinstance(value, np.ndarray) and value.ndim > 0)
+
+
+def _same_array(a, b):
+    """Is this one array? The same object, or the same cells of the same memory read the same way."""
+    if a is b:
+        return True
+    if isinstance(a, BladeArray) or isinstance(b, BladeArray):
+        return (isinstance(a, BladeArray) and isinstance(b, BladeArray) and a.groups == b.groups and a.shape == b.shape
+                and _same_array(a.pool, b.pool))
+    return (a.dtype == b.dtype and a.shape == b.shape and a.strides == b.strides
+            and a.__array_interface__["data"][0] == b.__array_interface__["data"][0])
+
+
+def _repeated(args, types, given):
+    """For each argument the position of the first one that is the same array, its own for a new array. Two parameters
+    take one array only when their types agree; one without an annotation agrees with any, and `given` then holds the
+    annotated type for both. A written argument is always its own: the library refuses it as shared memory."""
+    same = list(range(len(args)))
+    arrays = [i for i, a in enumerate(args) if _is_array(a) and not given[i].startswith("mut ")]
+    if len(arrays) < 2:
+        return tuple(same)
+    typed = {i: types[i] is not None for i in arrays}
+    for k, i in enumerate(arrays):
+        for j in arrays[:k]:
+            if same[j] == j and _same_array(args[j], args[i]) and (given[j] == given[i] or not (typed[i] and typed[j])):
+                same[i] = j
+                if typed[i] and not typed[j]:
+                    given[j], typed[j] = given[i], True
+                given[i] = given[j]
+                break
+    return tuple(same)
+
+
+def _may_repeat(types, given):
+    """Can one array fill two of these fully typed parameters?"""
+    arrays = [text for t, text in zip(types, given) if not isinstance(t, DType) and not text.startswith("mut ")]
+    return len(set(arrays)) < len(arrays)
+
+
 def _axes(annotation):
     inner = annotation.inner if isinstance(annotation, MutType) else annotation
-    return inner.axes if isinstance(inner, ArrayType) else ()
+    return inner.axes if isinstance(inner, (ArrayType, PackedType)) else ()
+
+
+def _groups_of(annotation):
+    """The groups an array annotation describes, as BladeArray.groups has them."""
+    if isinstance(annotation, PackedType):
+        return ((annotation.kind, len(annotation.axes)),)
+    return (("dense", 1),) * len(annotation.axes)
 
 
 def _is_text(annotation):
@@ -216,9 +318,10 @@ def _check_declaration(function, types, params):
         if t is None:
             continue
         inner = t.inner if isinstance(t, MutType) else t
-        dtype, rank = (inner.dtype, len(inner.axes)) if isinstance(inner, ArrayType) else (inner, None)
-        if (dtype.numpy, rank, isinstance(t, MutType)) != (p["dtype"], p["axes"] and len(p["axes"]), p["mut"]):
-            has = p["dtype"] if p["axes"] is None else f"{p['dtype']} array of {len(p['axes'])} axes"
+        dtype, groups = (inner, ()) if isinstance(inner, DType) else (inner.dtype, _groups_of(inner))
+        declared = tuple((g["class"], g["rank"]) for g in p["groups"])
+        if (dtype.numpy, groups, isinstance(t, MutType)) != (p["dtype"], declared, p["mut"]):
+            has = p["dtype"] if p["axes"] is None else _array_text(p["dtype"], declared)
             raise TypeError(f"{function}: parameter `{name}` is annotated {t!r}, and Blade declares "
                             f"`{p['name']}` a {'mut ' if p['mut'] else ''}{has}")
         for a, b in zip(_axes(t), p["axes"] or ()):
@@ -230,9 +333,9 @@ def _check_declaration(function, types, params):
 def _check_annotations(function, types):
     for name, t in types.items():
         inner = t.inner if isinstance(t, MutType) else t
-        if inner is not None and not isinstance(inner, (ArrayType, DType, Type)):
-            raise TypeError(f"{function}: parameter `{name}` is annotated {inner!r}; use blade types such as f64 or "
-                            "Array[f64, 'station']")
+        if inner is not None and not isinstance(inner, (ArrayType, PackedType, DType, Type)):
+            raise TypeError(f"{function}: parameter `{name}` is annotated {inner!r}; use blade types such as f64, "
+                            "Array[f64, 'station'] or Symmetric[f64, 'station']")
 
 
 def _describe(annotation, name, value):
@@ -245,6 +348,15 @@ def _describe(annotation, name, value):
         return annotation.blade
     if isinstance(annotation, ArrayType):
         return f"Array<{annotation.dtype.blade} like {', '.join('py_ax_' + a.name for a in annotation.axes)}>"
+    if isinstance(annotation, PackedType):
+        return annotation.blade("py_ax_" + annotation.axes[0].name)
+    if isinstance(value, BladeArray):
+        axes = []
+        for d, (kind, rank) in enumerate(value.groups):
+            extent = f"py_n_{name}_{d}"
+            # HermitianIdx takes a length or a name, not `Idx<...>`.
+            axes.append(f"Idx<{extent}>" if kind == "dense" else packed_index(kind, rank, extent if kind == "hermitian" else f"Idx<{extent}>"))
+        return f"Array<{BY_NUMPY[value.dtype.name].blade} like {', '.join(axes)}>"
     if isinstance(value, np.ndarray) and value.ndim > 0:
         dtype = BY_NUMPY.get(value.dtype.name)
         if dtype is None:
@@ -262,23 +374,34 @@ def _describe(annotation, name, value):
     return dtype.blade
 
 
+def _array_text(dtype, groups):
+    return f"{dtype} array of {len(groups)} axes" if class_of(groups) is None else f"{describe_groups(groups)}, {dtype}"
+
+
 def _check_result(function, want, got):
     """A return annotation is a claim about the Blade function's result: refuse a build that gives something else."""
     def text(r):
-        return f"{r['dtype']} array of {r['rank']} axes" if r["kind"] == "array" else r.get("dtype", "") + " " + r["kind"]
-    if isinstance(want, ArrayType):
-        good = got["kind"] == "array" and got["dtype"] == want.dtype.numpy and got["rank"] == len(want.axes)
+        return _array_text(r["dtype"], groups) if r["kind"] == "array" else r.get("dtype", "") + " " + r["kind"]
+    groups = tuple((g["class"], g["rank"]) for g in got["groups"]) if got["kind"] == "array" else ()
+    if isinstance(want, (ArrayType, PackedType)):
+        good = (got["kind"] == "array" and got["dtype"] == want.dtype.numpy and got["rank"] == len(want.axes)
+                and (isinstance(want, ArrayType) or groups == _groups_of(want)))
         if good:
             names = [g["axis"]["name"] for g in got["groups"] for _ in range(g["rank"])]
             good = all(n is None or not n.startswith("py_ax_") or n == "py_ax_" + a.name for n, a in zip(names, want.axes))
             if not good:
                 raise TypeError(f"{function} returns axes ({', '.join((n or '?').removeprefix('py_ax_') for n in names)}), "
                                 f"and the return annotation says {want!r}")
+    elif _is_packed_class(want):
+        cls = class_of(groups)
+        good = cls is not None and (want is BladeArray or issubclass(want, cls))
     elif isinstance(want, DType):
         good = got["kind"] == "scalar" and got["dtype"] == want.numpy
     elif want is None:
         good = got["kind"] == "none"
     else:
-        raise TypeError(f"{function}: the return annotation must be a blade type such as f64 or Array[f64, 'station']")
+        raise TypeError(f"{function}: the return annotation must be a blade type such as f64 or Array[f64, 'station'], "
+                        "or a packed class such as blade.SymmetricArray")
     if not good:
-        raise TypeError(f"{function} returns {text(got).strip()}, and the return annotation says {want!r}")
+        raise TypeError(f"{function} returns {text(got).strip()}, and the return annotation says "
+                        + (want.__name__ if _is_packed_class(want) else repr(want)))

@@ -1,0 +1,10 @@
+// TEST: Generic Gram Of A Complex Array (rejects)
+// ERROR: BL7001
+// ERROR-CONTAINS: `gram` of one array with itself, inside `own`, at elements of type Complex128
+// A generic body is checked before its element type is known, so `gram(x, x)` is typed symmetric; over complex
+// elements it is Hermitian, and `g(1, 0)` read the stored `g(0, 1)` without its conjugate: (3, 9), not (3, -9).
+type I = Idx<2>
+function own(x: T^2) = gram(x, x)
+let z: Array<Complex128 like I, I> = [[complex(1.0, 2.0), complex(0.0, 1.0)], [complex(3.0, -1.0), complex(2.0, 2.0)]]
+let g = own(z)
+let below = g(1, 0)

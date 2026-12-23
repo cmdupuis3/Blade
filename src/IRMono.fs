@@ -920,6 +920,26 @@ let internal refuseArrayApps (funcName: string) (e: IRExpr) : unit =
                 $"'{funcName}': a specialization applies an array as a function -- an arrow parameter's array instance was not made at type checking (TypeEnv.ArrowVariant)")))
         | _ -> ()) e
 
+/// `gram(x, x)` of one array is symmetric over a real element and Hermitian over a complex one. A generic body is
+/// checked before its element is known, as symmetric, and every type built on that -- the function's result, a read's
+/// mirror -- would drop the conjugate at a complex instance (`g(1, 0)` read as `g(0, 1)`). Refused by name, for a
+/// sharing instance (`cross(z, z)`) too: a wrong number is the alternative.
+let private refuseGenericHermitianGram (funcName: string) (bindings: Map<int, IRType>) (body: IRExpr) : unit =
+    iterIRExpr (fun e ->
+        match e with
+        | IRGram (l, _, true) ->
+            (match typeOf l with
+             | ArrayElem a when not (collectInferIds a.ElemType).IsEmpty ->
+                match stripUnits (substTypeInIRType bindings a.ElemType) with
+                | IRTScalar (ETComplex64 | ETComplex128 as et) ->
+                  let elem = castNameOf et
+                  Blade.Failure.unsupported ($"`gram` of one array with itself, inside `{funcName}`, at elements of type {elem}: a function generic in the element "
+                                             + $"type is checked as if the result were symmetric, and over {elem} it is Hermitian. Give the parameter its element type, "
+                                             + $"`{elem}^2` or `Array<{elem} like I, J>`")
+                | _ -> ()
+             | _ -> ())
+        | _ -> ()) body
+
 let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (builder: IRBuilder) (callables: Map<IRId, IRCallable>) : IRFuncDef * IRCallable list =
     // The spec is KEYED and NAMED by the call site's bindings; it is
     // SUBSTITUTED with those plus what its inner generic calls teach.
@@ -975,6 +995,7 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
         |> Map.ofList
     let bodyWithTypes = substTypeInIRExpr bindings func.Body
     refuseArrayApps func.Name bodyWithTypes
+    refuseGenericHermitianGram func.SourceName bindings func.Body
 
     // Lifted lambdas capturing HM-polymorphic params must be cloned-and-
     // specialized alongside their enclosing function: the lambda lives in
@@ -1127,6 +1148,7 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
                      let combinedRemap = addAll innerRemap varIdRemap
                      let substBody = substTypeInIRExpr bindings lam.Body
                      refuseArrayApps lam.Name substBody
+                     refuseGenericHermitianGram func.SourceName bindings lam.Body
                      let newBody =
                          substBody
                          |> mapIRExpr (fun e2 ->

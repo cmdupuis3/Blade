@@ -1,0 +1,21 @@
+// TEST: Generic Function Maps An Antisymmetric Array
+// EXPECT: a = -24.0
+// EXPECT: b = 18.0
+// EXPECT: c = -18.0
+// EXPECT: z = 0.0
+// The elementwise map a generic body gets at its instance walks a strict simplex: each row is one cell shorter
+// than the symmetric one's. It ran the symmetric bounds and wrote past every row, the last one past the pool; at
+// rank 3 it followed row pointers that do not exist.
+function wedge(a: T^0, b: T^0) where anticomm(a, b) = a - b
+function wedge3(a: T^0, b: T^0, c: T^0) where anticomm(a, b, c) = (a - b) * (b - c) * (a - c)
+function tripled(x) = x * 3.0
+let v: Array<Float64 like Idx<4>> = [1.0, 2.0, 5.0, 9.0]
+let w: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let u: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let d2 = tripled((object_for(wedge) <@> (v, v)) |> compute)
+let d3 = tripled((object_for(wedge3) <@> (w, w, w)) |> compute)
+let d0 = tripled((object_for(wedge3) <@> (u, u, u)) |> compute)
+let a = d2(0, 3)
+let b = d3(1, 0, 2)
+let c = d3(0, 1, 2)
+let z = d0(0, 1, 0)

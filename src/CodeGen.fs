@@ -5845,7 +5845,7 @@ let providerIncludes (modul: IRModule) : string list =
 /// genModuleSplit (they need the callables table first).
 /// `library`: the export request and the entry module's functions (`blade build-lib`), None for a program.
 let private genSelfContainedProgram (library: (LibraryRequest * Set<IRId>) option) (spool: Blade.OptimizePrivateSpool.Plan option) (modul: IRModule) (testName: string) : string =
-    library |> Option.iter (fun (request, entryFunctions) -> Blade.CodeGenLibrary.keepDeclaredSignatures request entryFunctions modul)
+    let declared = library |> Option.map (fun (request, entryFunctions) -> Blade.CodeGenLibrary.keepDeclaredSignatures request entryFunctions modul) |> Option.defaultValue Set.empty
     let builder = IRBuilder()
     // Codegen-synthesized ids (sequence children, __s1 stages, __ret temps)
     // must not collide with typecheck/lowering ids arriving in the module --
@@ -5986,7 +5986,7 @@ let private genSelfContainedProgram (library: (LibraryRequest * Set<IRId>) optio
         // module-level code (an export that reads a module value is refused), no `main`, no run record.
         if mpiOn then Blade.Failure.unsupported "a library build does not support MPI kernels (--mpi)"
         if not cudaProtos.IsEmpty then Blade.Failure.unsupported "a library build does not support CUDA kernels (--cuda)"
-        let (exports, skipped) = Blade.CodeGenLibrary.planExports request entryFunctions modul
+        let (exports, skipped) = Blade.CodeGenLibrary.planExports request entryFunctions declared modul
         (libraryManifestCell ()).Value <- Blade.CodeGenLibrary.manifest exports skipped
         let entries = Blade.CodeGenLibrary.entryPoints exports
         // The entry points are the roots: what they do not reach is left out, the module's own statements included.
