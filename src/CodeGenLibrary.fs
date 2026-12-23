@@ -275,12 +275,14 @@ type LibParam =
       Axes: LibAxis list option
       IsMut: bool
       /// An index value (or an array of them): the axis it points into.
-      IndexOf: LibAxis option }
+      IndexOf: LibAxis option
+      /// The unit of its values, as `unitOf` spells it.
+      Unit: string option }
 
 type LibResult =
     | LibUnit
-    | LibScalar of ElemType
-    | LibArray of ElemType * LibGroup list
+    | LibScalar of ElemType * unit: string option
+    | LibArray of ElemType * LibGroup list * unit: string option
     | LibTuple of LibResult list
 
 type LibExport = { Function: IRFuncDef; Symbol: string; Params: LibParam list; Result: LibResult }
@@ -306,6 +308,17 @@ let rec private elemOf (ty: IRType) : Result<ElemType * IdxRef option, string> =
     | IRTIdxTagged (inner, IRefAny) -> elemOf inner
     | IRTIdxTagged (inner, tag) -> elemOf inner |> Result.map (fun (et, _) -> (et, Some tag))
     | other -> Error $"the type {Blade.IRPrint.ppIRType other}"
+
+/// The unit a type carries, as text `Float64<...>` takes back: the checker's own rendering, and `1` for a value whose
+/// units cancelled. None: the type says nothing about a unit, which is not a claim that the value has none.
+let rec private unitOf (ty: IRType) : string option =
+    Blade.StackGuard.check "library exports" Blade.Ast.noSpan
+    match ty with
+    | IRTUnitAnnotated (_, u) ->
+        let n = unitNormalize u
+        if u.Nominal.IsNone && Map.isEmpty n.Dims && scaleIsOne n.Scale then Some "1" else Some (ppUnitSigType u)
+    | IRTIdxTagged (inner, _) -> unitOf inner
+    | _ -> None
 
 let private paramOf (types: IRTypeDef list) (allAxes: LibAxis list) (isMut: bool) (p: IRParam) : Result<LibParam, string> =
     let elem, axes =
@@ -334,7 +347,7 @@ let private paramOf (types: IRTypeDef list) (allAxes: LibAxis list) (isMut: bool
                  | Some a, _ | None, Some a -> Ok (Some a)
                  | None, None -> Error $"parameter `{p.Name}` indexes `{name}`, and no array argument carries that axis, so its range cannot be checked")
             | Some _ -> Error $"parameter `{p.Name}` indexes an axis whose extent is not known here"
-        index |> Result.map (fun index -> { Name = p.Name; Elem = et; Cpp = elemTypeToCpp elem; Axes = axes; IsMut = isMut; IndexOf = index })
+        index |> Result.map (fun index -> { Name = p.Name; Elem = et; Cpp = elemTypeToCpp elem; Axes = axes; IsMut = isMut; IndexOf = index; Unit = unitOf elem })
 
 let rec private resultOf (ty: IRType) : Result<LibResult, string> =
     Blade.StackGuard.check "library exports" Blade.Ast.noSpan
@@ -360,8 +373,23 @@ let rec private resultOf (ty: IRType) : Result<LibResult, string> =
                         // a result's extents are read off the array, so an unnamed one is no reason to refuse
                         { Rank = ix.Rank; Kind = k; Axis = (match axisOf ix with Ok a -> a | Error _ -> { Name = None; Extent = None; Symbol = None }) })
                         arr.IndexTypes kinds
-                if (groups |> List.sumBy _.Rank) > 16 then Error "an array of more than 16 axes" else Ok (LibArray (et, groups))
-    | t -> elemOf t |> Result.map (fun (et, _) -> LibScalar et)
+                if (groups |> List.sumBy _.Rank) > 16 then Error "an array of more than 16 axes" else Ok (LibArray (et, groups, unitOf arr.ElemType))
+    | t -> elemOf t |> Result.map (fun (et, _) -> LibScalar (et, unitOf t))
+
+/// `r` with an axis that carries only its extent's name given the index type's: `gram(x, x)` over `type S = Idx<n>` is
+/// `SymIdx<2, n>`, and when S is the one parameter axis of extent `n`, that is S.
+let rec private withIndexTypeNames (parameterAxes: LibAxis list) (r: LibResult) : LibResult =
+    Blade.StackGuard.check "library exports" Blade.Ast.noSpan
+    let named (a: LibAxis) =
+        if a.Symbol.IsNone || a.Name <> a.Symbol then a
+        else
+            match parameterAxes |> List.filter (fun p -> p.Symbol = a.Symbol) |> List.map _.Name |> List.distinct with
+            | [ name ] -> { a with Name = name }
+            | _ -> a
+    match r with
+    | LibUnit | LibScalar _ -> r
+    | LibArray (et, groups, unit) -> LibArray (et, groups |> List.map (fun g -> { g with Axis = named g.Axis }), unit)
+    | LibTuple parts -> LibTuple (parts |> List.map (withIndexTypeNames parameterAxes))
 
 /// The names of the module values `f` reads, itself or through anything it calls: a library runs no module code, so
 /// such a value would never be computed.
@@ -413,7 +441,7 @@ let planExports (request: LibraryRequest) (entryFunctions: Set<IRId>) (modul: IR
         | Error e, _ -> Error e
         | _, Error e -> Error $"the result: {e}"
         | Ok ps, Ok _ when ps.Length > 64 -> Error "more than 64 parameters"
-        | Ok ps, Ok r -> Ok { Function = f; Symbol = $"blade_fn_{f.SourceName}"; Params = ps; Result = r }
+        | Ok ps, Ok r -> Ok { Function = f; Symbol = $"blade_fn_{f.SourceName}"; Params = ps; Result = withIndexTypeNames axes r }
     let judged = candidates |> List.map (fun f -> (f.SourceName, f, judge f))
     match request.Exports with
     | Some names ->
@@ -495,7 +523,7 @@ let private entryPoint (e: LibExport) : string list =
         match r with
         | LibUnit -> []
         | LibScalar _ -> [ $"        results.put_scalar(out[{next ()}], {value});" ]
-        | LibArray (_, groups) ->
+        | LibArray (_, groups, _) ->
             let k = next ()
             let firsts = groups |> List.scan (fun at g -> at + g.Rank) 0
             let table = List.zip (List.take groups.Length firsts) groups |> List.map (fun (f, g) -> $"{{ {f}, {g.Rank}, '{g.Kind}' }}") |> String.concat ", "
@@ -528,15 +556,17 @@ let private jsonAxis (a: LibAxis) =
     let extent = match a.Extent with Some n -> string n | None -> "null"
     $"{{\"name\": {name}, \"extent\": {extent}}}"
 
+let private jsonUnit (u: string option) = match u with Some u -> json u | None -> "null"
+
 let rec private jsonResult (r: LibResult) : string =
     Blade.StackGuard.check "library manifest" Blade.Ast.noSpan
     match r with
     | LibUnit -> "{\"kind\": \"none\"}"
-    | LibScalar et -> $"{{\"kind\": \"scalar\", \"dtype\": {json (dtypeName et)}}}"
-    | LibArray (et, groups) ->
+    | LibScalar (et, unit) -> $"{{\"kind\": \"scalar\", \"dtype\": {json (dtypeName et)}, \"unit\": {jsonUnit unit}}}"
+    | LibArray (et, groups, unit) ->
         let cls (k: char) = match k with 's' -> "symmetric" | 'a' -> "antisymmetric" | 'h' -> "hermitian" | _ -> "dense"
         let gs = groups |> List.map (fun g -> $"{{\"rank\": {g.Rank}, \"class\": {json (cls g.Kind)}, \"axis\": {jsonAxis g.Axis}}}")
-        $"{{\"kind\": \"array\", \"dtype\": {json (dtypeName et)}, \"rank\": {groups |> List.sumBy _.Rank}, \"groups\": {jsonList gs}}}"
+        $"{{\"kind\": \"array\", \"dtype\": {json (dtypeName et)}, \"rank\": {groups |> List.sumBy _.Rank}, \"groups\": {jsonList gs}, \"unit\": {jsonUnit unit}}}"
     | LibTuple parts -> $"{{\"kind\": \"tuple\", \"items\": {jsonList (parts |> List.map jsonResult)}}}"
 
 /// The library's description for its caller, one JSON object.
@@ -545,7 +575,7 @@ let manifest (exports: LibExport list) (skipped: (string * string) list) : strin
         let axes = match p.Axes with Some axes -> jsonList (axes |> List.map jsonAxis) | None -> "null"
         let mutText = if p.IsMut then "true" else "false"
         let index = match p.IndexOf with Some a -> jsonAxis a | None -> "null"
-        $"{{\"name\": {json p.Name}, \"dtype\": {json (dtypeName p.Elem)}, \"axes\": {axes}, \"mut\": {mutText}, \"index\": {index}}}"
+        $"{{\"name\": {json p.Name}, \"dtype\": {json (dtypeName p.Elem)}, \"axes\": {axes}, \"mut\": {mutText}, \"index\": {index}, \"unit\": {jsonUnit p.Unit}}}"
     let fn (e: LibExport) =
         $"    {{\"name\": {json e.Function.SourceName}, \"symbol\": {json e.Symbol},\n     \"params\": {jsonList (e.Params |> List.map param)},\n     \"slots\": {resultSlots e.Result}, \"result\": {jsonResult e.Result}}}"
     let skip (n, why) = $"    {{\"name\": {json n}, \"reason\": {json why}}}"

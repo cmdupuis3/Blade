@@ -13,6 +13,7 @@
 See python/README.md for the rules at the boundary.
 """
 
+from . import _xarray  # noqa: F401  (labelled arrays; imports xarray only when one is passed)
 from ._errors import BladeCompileError, BladeError
 from ._module import Function, Module, load, source
 from ._types import (Array, ArrayType, Axis, Mut, Type, bool_, c64, c128, f32,

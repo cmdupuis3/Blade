@@ -25,3 +25,9 @@ def adapter_for(kind):
                 break
         _known[kind] = found
         return found
+
+
+def spread(function, args, kwargs):
+    """One argument that stands for several (a dataset): the arguments it stands for. Anything else: as given."""
+    of = getattr(adapter_for(type(args[0])), "spread", None)
+    return (args, kwargs) if of is None else of(function, args[0], kwargs)

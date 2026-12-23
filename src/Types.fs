@@ -1112,7 +1112,7 @@ let scaleSqrt (s: UnitScale) : UnitScale option =
         | Some num, Some den -> Some (normScale num den (s.Consts |> Map.map (fun _ e -> e / 2)))
         | _ -> None
 
-/// Render a scale for diagnostics: `86400`, `1/60`, `2 * pi`, `pi^2 / 4`.
+/// Render a scale for diagnostics: `86400`, `1 / 60`, `2 * pi`, `pi^2 / 4`, `1 / (2 * pi)`.
 /// The rational numerator is elided when it is 1 and a constant carries the
 /// numerator instead, so `2 * pi` does not print as `2 * pi` with a stray 1.
 let ppUnitScale (s: UnitScale) : string =
@@ -1124,7 +1124,10 @@ let ppUnitScale (s: UnitScale) : string =
     let denParts = (if s.Den.IsOne then [] else [string s.Den]) @ denConsts
     let numStr = if List.isEmpty numParts then "1" else String.concat " * " numParts
     if List.isEmpty denParts then numStr
-    else $"""{numStr} / {(String.concat " * " denParts)}"""
+    else
+        // `1 / (2 * pi)`: without the parentheses the text reads back as `pi / 2`.
+        let den = String.concat " * " denParts
+        if denParts.Length > 1 then $"{numStr} / ({den})" else $"{numStr} / {den}"
 
 /// Irrational constants usable as unit scale factors, by double value.
 /// `System.Math.PI` is the correctly-rounded double for pi, bit-identical to

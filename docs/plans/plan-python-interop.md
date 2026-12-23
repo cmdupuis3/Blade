@@ -296,6 +296,20 @@ What differs from the sections above:
 - **Memory from a failed call** is found on a ledger behind the library's own array `new`, so scratch blocks
   are covered as well as arrays.
 
+**xarray (phase 3).** `python/blade/_xarray.py` turns a call on labelled arrays into one on plain arrays; the README
+describes the rules. The manifest now gives each parameter's and result's `unit`, spelled as Blade prints it, and `1`
+for a unit that cancelled. A result axis that only carries an extent's name (`gram(x, x)` over
+`type S = Idx<n>`) is given the index type's name when that is certain. What differs from the design:
+
+- **A function with concrete types is still called as it stands.** Its units are checked by a wrapper call that is
+  type-checked and never built, so units cost one compiler run and no second library.
+- **A scalar with a unit comes back as a DataArray without dimensions.** A NumPy scalar would drop the unit.
+- **C6 is open, and it shows.** `cross(x, x)` through a `T^2` parameter has no axis names, so an unannotated call
+  cannot be labelled, and a wrong name in a return annotation is found only by its length. Units are lost the same way
+  through `prodsum`, `gram`, a `-> T^0` annotation and a kernel applied inside a generic function.
+- **Mixing two axes is not refused everywhere.** `gram` and `prodsum` accept two different names, and so does a generic
+  function whose parameters have different type variables (`T^1`, `X^1`).
+
 Known limits: a stack overflow, or running out of memory inside a packed matrix product's worker, still
 ends the process; calls into one library take turns; only Windows was tested.
 

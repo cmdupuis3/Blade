@@ -7,22 +7,23 @@ from pathlib import Path
 
 import numpy as np
 
-from ._adapt import adapter_for
+from ._adapt import adapter_for, spread
 from ._compiler import build, cache_dir, digest
 from ._errors import BladeError
 from ._library import Library
 from ._types import BY_NUMPY, ArrayType, DType, MutType, Type, check_name
 
 
-def load(path, *, check_missing=True):
+def load(path, *, check_missing=True, units=False):
     """Load a Blade file. Nothing is compiled until a function is called (or `.compile()` is).
 
-    check_missing=False skips the scan that refuses NaN and infinity in the arguments."""
+    check_missing=False skips the scan that refuses NaN and infinity in the arguments. units=True gives every labelled
+    argument the unit its attrs["units"] names, so Blade checks units at the call, and labels the result with its unit."""
     path = Path(path).resolve()
-    return Module(path, path.read_bytes(), check_missing)
+    return Module(path, path.read_bytes(), check_missing, units)
 
 
-def source(text, *, check_missing=True):
+def source(text, *, check_missing=True, units=False):
     """A Blade module from text, for short examples and notebooks. It can import the standard library only."""
     data = text.encode("utf-8")
     home = cache_dir() / "sources" / digest(data)[:32]
@@ -30,13 +31,13 @@ def source(text, *, check_missing=True):
     if not path.is_file() or path.read_bytes() != data:
         home.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
-    return Module(path.resolve(), data, check_missing)
+    return Module(path.resolve(), data, check_missing, units)
 
 
 class Module:
     """`module.name(...)` calls a function of the file; `@module.function` gives one named, typed parameters."""
 
-    def __init__(self, path, data, check_missing):
+    def __init__(self, path, data, check_missing, units=False):
         self._path = path
         self._digest = digest(data)
         self._check_missing = check_missing
@@ -44,6 +45,8 @@ class Module:
         self._own = None
         self._own_library = None
         self._undeclared = {}
+        self._with_units = bool(units)
+        self._units = {}        # attrs["units"] text -> the type argument it becomes, None when it is no unit of the module
 
     def __repr__(self):
         return f"<blade module {str(self._path)!r}>"
@@ -53,7 +56,7 @@ class Module:
             raise AttributeError(name)
         with self._lock:
             if name not in self._undeclared:
-                self._undeclared[name] = Function(self, name, None, self._check_missing)
+                self._undeclared[name] = Function(self, name, None, self._check_missing, units=self._with_units)
             return self._undeclared[name]
 
     @property
@@ -78,12 +81,13 @@ class Module:
                 self._own_library = Library(*build(self._path, self._digest))
             return self._own_library
 
-    def function(self, declaration=None, *, name=None, check_missing=None):
+    def function(self, declaration=None, *, name=None, check_missing=None, units=None):
         """Decorator: bind the Blade function of this name (or `name=`) with the types the annotations give."""
         check = self._check_missing if check_missing is None else check_missing
+        with_units = self._with_units if units is None else units
 
         def bind(declared):
-            return Function(self, name or declared.__name__, declared, check)
+            return Function(self, name or declared.__name__, declared, check, units=with_units)
         return bind if declaration is None else bind(declaration)
 
 
@@ -98,11 +102,14 @@ _EMPTY_BODIES = {_stub.__code__.co_code, _stub_with_doc.__code__.co_code}
 class Function:
     """A Blade function callable from Python. Each combination of element types is compiled once and kept."""
 
-    def __init__(self, module, target, declared, check_missing, types=None, returns=inspect.Signature.empty):
+    def __init__(self, module, target, declared, check_missing, types=None, returns=inspect.Signature.empty,
+                 units=False):
         self._module = module
         self._target = check_name(target, "a Blade function's name")
         self._check_missing = bool(check_missing)
         self._built = {}
+        self._units = bool(units)
+        self._bindings = {}     # this function with the types labelled arguments gave it (_xarray.py)
         self._only = None       # the version every call uses, once no argument can select another
         self._signature = None
         self._types = {}
@@ -132,6 +139,8 @@ class Function:
         return f"<blade function {self._target} of {str(self._module._path)!r}>"
 
     def __call__(self, *args, **kwargs):
+        if len(args) == 1:
+            args, kwargs = spread(self, args, kwargs)
         if self._signature is not None:
             bound = self._signature.bind(*args, **kwargs)
             bound.apply_defaults()
@@ -143,6 +152,11 @@ class Function:
             if adapter is not None:
                 return adapter(self, args)
         return self._version(args)(args, self._check_missing)
+
+    def _described(self, args):
+        """A call on plain values, and the manifest entry of the version that ran: what an adapter labels a result by."""
+        version = self._version(args)
+        return version(args, self._check_missing), version.entry
 
     def derive(self, types, returns=inspect.Signature.empty):
         """This Blade function bound with other annotations: `types` maps each parameter name to one, in order."""
@@ -266,6 +280,12 @@ def _check_result(function, want, got):
     """A return annotation is a claim about the Blade function's result: refuse a build that gives something else."""
     def text(r):
         return f"{r['dtype']} array of {r['rank']} axes" if r["kind"] == "array" else r.get("dtype", "") + " " + r["kind"]
+    if isinstance(want, tuple):
+        if got["kind"] != "tuple" or len(got["items"]) != len(want):
+            raise TypeError(f"{function} does not return {len(want)} values, as the return annotation says")
+        for w, g in zip(want, got["items"]):
+            _check_result(function, w, g)
+        return
     if isinstance(want, ArrayType):
         good = got["kind"] == "array" and got["dtype"] == want.dtype.numpy and got["rank"] == len(want.axes)
         if good:
