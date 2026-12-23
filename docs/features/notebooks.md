@@ -1,0 +1,58 @@
+# Long computations in notebooks
+
+Status: built. How to lay out a notebook that trains or simulates for minutes, with a chart that moves
+while it runs. The four networks built this way are listed in
+[examples/README.md](../../examples/README.md); the operations they use are in
+[equivariant-nn.md](equivariant-nn.md).
+
+## A chart that updates while a cell runs
+
+```blade check
+import plot
+let x: Array<Float64 like Idx<3>> = [0.0, 1.0, 2.0]
+let ok = plot.stream("loss", x, x * x, (0 : epoch), ("Training loss" : title))
+```
+
+`plot.stream(name, x, y)` adds points to the chart called `name`; every call with that name extends the
+same chart. Call it from the step of a recursive array and the chart grows as the array is computed.
+`epoch`, `title`, `xlabel` and `ylabel` are optional, in any order. The points are sent as they are, not
+thinned. In a notebook each call appears at once; under `blade run` it is an ordinary output line.
+
+`display.emit_id(mime, id, data)` is the general form: any output, with a name that a later call replaces.
+
+## Laying out the cells
+
+A notebook evaluates the whole session at each cell, and reuses what has not changed.
+
+- **Train in one binding and plot in another.** A binding that draws is not reused, so it runs again at
+  every later cell.
+- **Keep cells within the interpreter.** A cell it cannot run falls back to compiling the session, and
+  what was kept is lost. It also has a budget of a billion steps; past that the cell stops with BL8005
+  and does not fall back.
+- **Pack the weights into one array.** A recursive array holds numbers, not tuples, so the state of a
+  training loop is one row: the weights, plus a cell for the loss.
+
+## What the moment-descriptor experiment found
+
+A fifth notebook described molecules by the moments of their atom pairs, instead of by histograms of
+pair distances, and predicted aspirin's energy. It lost, and was removed on 2026-08-28. So that nobody
+repeats it:
+
+- Test error (mean squared, constant prediction = 1.09): histogram 0.89, moments 1.03 to 1.05, moments
+  within distance windows 1.06.
+- 8 to 64 times more training, weight decay, learned windows and atom-centred moments did not change the
+  order. The moments fitted the training part of the trajectory and did not carry over to the rest.
+- Validating on frames taken evenly from the training trajectory reversed the ranking of the models. Use
+  a separate stretch of the trajectory.
+- The histogram is itself the zeroth moment within windows. The higher moments added 0.015 ± 0.029.
+
+`examples/matched_moments.bladenb` is the case where moments are the only signal, by construction.
+
+## Not built
+
+- An operation that rotates irreps by a given matrix, and one that rescales them by an invariant
+  ([equivariant-nn.md](equivariant-nn.md)).
+- `max` as a fold operator: write `lambda(a, b) -> if a > b then a else b`.
+- Chart output that is still there after the notebook is closed and reopened.
+- A clear error when a sizing function such as `ml.total_dim` is used outside `let static`; it reports an
+  internal name (BL2001).

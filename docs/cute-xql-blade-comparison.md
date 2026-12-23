@@ -329,7 +329,7 @@ bijection D → [0,|D|), enumeration order, coordinate map D → labels).
 
 9. **Domain/symmetry compatibility.** Compact storage of a D-supported array is sound iff D
    is G-invariant, so a constrained domain never licenses symmetry by itself. *Status:
-   designed (structural/06 §2.4), not mechanized.*
+   designed ([structural/06](plans/structural/README.md) §2.4), not mechanized.*
 
 ## 5. Recommendations
 
@@ -370,8 +370,8 @@ bijection D → [0,|D|), enumeration order, coordinate map D → labels).
 1. Emit and consume the shared layout descriptor in the Zarr, NetCDF and Icechunk
    providers, and in `blade plan --json`.
 2. Target CuTe tilers from the CUDA path and blocked compute rather than hand-rolled tiling.
-3. Build the designed piecewise-affine offsets for constrained domains (structural/06
-   §3.3). Today storage is hashed.
+3. Build the designed piecewise-affine offsets for constrained domains
+   ([structural/06](plans/structural/README.md) §3.3). Today storage is hashed.
 4. Fix a doc drift: formalism.md §3.4 still says Hermitian stores n², but it shares the
    SymIdx pool (`src/IRStorage.fs:348-354`).
 
@@ -382,7 +382,7 @@ bijection D → [0,|D|), enumeration order, coordinate map D → labels).
 ## 6. Sources
 
 - Blade: `docs/formalism.md` (§3, §4, §6-§12), `docs/features/sql.md`, `docs/proofs.md`,
-  `docs/plans/structural/02,06,07`, `src/StructIdxFence.fs`, `src/StructIdxSpec.fs`,
+  `docs/features/domains.md`, `docs/features/chunked-data.md`, `src/StructIdxFence.fs`, `src/StructIdxSpec.fs`,
   `src/cpp/index_types.h`, `proofs/`.
 - CuTe: `docs/02-06`, `pycute/{layout,algebra,shape,stride,swizzle,tensor,accessor}.py`,
   `examples/{einsum,einfold,im2col}.py`, `test/test_composition.py`.

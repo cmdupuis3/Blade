@@ -67,8 +67,8 @@ means ≤ on every counter for every input, < on at least one.
 
 θ = the recorded description of this machine: cache geometry, SIMD width,
 core count, BLAS/CUDA presence, toolchain identity. θ lives in the
-`toolchain.json` regime (plan-toolchain-packaging.md — LANDED, doctor/setup
-phases open): probed by `blade doctor`/`blade setup`, written once, versioned,
+`toolchain.json` regime ([toolchain](../features/toolchain.md) — built, doctor and
+setup included): probed by `blade doctor`/`blade setup`, written once, versioned,
 inspectable. **Compile time never probes hardware; it reads the manifest.**
 That is what keeps T1 whole while admitting machine facts: emission is
 reproducible given (program, declarations, θ), including on a *different*

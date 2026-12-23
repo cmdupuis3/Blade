@@ -293,7 +293,7 @@ pow-2 branch (B12).
 
 Arc 1 composes with `plan-unroll-and-jam.md` (fold ILP) and `plan-deferred-combinators.md`
 (shares the ReadOnce census — build it once). Arc 2 rides the rec-array materialization
-branch and feeds Arc 6, which extends `plan-forward-mode-ad.md`/`plan-ad-combinators.md`.
+branch and feeds Arc 6, which extends [automatic differentiation](../features/automatic-differentiation.md).
 Arc 3's LAPACK routing extends `LinAlgPatterns.fs`'s existing table; its diff-testing
 doctrine is `blade_lapack.hpp:19-30`. Arc 4's slab math reuses the existing mpi prologue;
 GPU defers to `plan-mlir-backend.md`. Arc 5's runtime-shape half is

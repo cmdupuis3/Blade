@@ -1,0 +1,78 @@
+# The LLVM back end
+
+Status: experimental, off by default. With `BLADE_LLVM=1`, `blade run`, `compile` and `emit` write LLVM
+IR and hand it to clang instead of writing C++ for g++. Tests: `blade test llvm`.
+
+```powershell
+$env:BLADE_LLVM = "1"
+blade run prog.blade
+```
+
+The whole program goes through LLVM or none of it. When something is not supported, one line names it and
+the program is compiled through C++ as usual:
+
+```
+[blade] llvm lane refused: ... ; falling back to C++
+```
+
+It needs clang: the one on `PATH`, `C:\msys64\clang64\bin\clang.exe`, or `BLADE_LLVM_CLANG`.
+
+## What it is for
+
+Compile time. Six programs reached an executable 4.5 times faster than through g++ (2026-08-18), because
+clang reads no C++ headers. Run time was level on large inputs, and this is expected: Blade's speed comes
+from which loops it writes, and it can write those in either language. Telling LLVM more facts about
+the arrays was the original reason for building it, and the measurements did not support that. Current
+timings per kernel are in `bench/results/stats.csv`.
+
+It is also a second compiler to check the first against.
+
+## What it covers
+
+Numbers, booleans and strings; dense arrays of fixed size; symmetric and antisymmetric packed arrays of
+any rank; ragged rows and `group_by`; `let rec`, with `while`; folds; `match`; functions and recursion.
+In the last count (2026-10-17) it compiled 513 of 788 comparable test programs, 65%.
+
+It declines, among others:
+
+- complex numbers, structs, functions passed to named functions;
+- files (NetCDF, Zarr, CSV, Icechunk), plots, CUDA and MPI;
+- a fold over one axis of a matrix (`reduce(A, (+))` at rank 2 or more);
+- `group_by` on text keys or on several keys;
+- most arrays whose size is known only when the program runs.
+
+`where omp` is accepted but starts no threads: a fold is vectorized instead, and the build says so.
+
+## How it is built
+
+- `src/EmitLlvm.fs` writes the IR as text, and clang compiles it in one step at `-O3`. Local variables are
+  stack slots; LLVM turns them into registers.
+- An array is one block of memory with its sizes written into the code. Ragged rows are one block plus a
+  table of row starts, so a read is one lookup. When the row lengths are known the table is a constant.
+- `src/cpp/blade_llvm_shim.c` allocates, prints and reports errors, with the same output as a C++ build,
+  byte for byte.
+- Memory allocated in a function or a loop step is freed when it ends, unless it is returned.
+- Arithmetic follows the same contract as the other back ends ([formalism.md](../formalism.md) §2.4),
+  and folds the same rules ([fast-folds.md](fast-folds.md)).
+
+| To check | Run |
+|---|---|
+| the emitted text, no compiler needed | `blade test llvm goldens` |
+| one folder of `tests/corpus` in both back ends | `blade test llvm <folder>` |
+| the ordinary suite through LLVM | `blade test --llvm-backend` |
+| compile and run times against C++ | `blade test llvm-bench` |
+
+`BLADE_LLVM_FACTS=off` leaves out what the compiler tells LLVM about aliasing and termination, which
+helps to find a wrong one.
+
+**Two measured dead ends.** Splitting a symmetric map into square tiles cost about 7% and won nothing, so
+it is off (`BLADE_LLVM_BRICKS` turns it on). Unrolling the loop over ragged rows helps only below about 8
+rows.
+
+## Not built
+
+- Threads.
+- Ragged arrays returned from functions; two ragged arrays walked together; row starts padded to full
+  vector width.
+- Compiling at run time, for sizes read from a file. This is the one thing LLVM offers that C++ output
+  cannot.

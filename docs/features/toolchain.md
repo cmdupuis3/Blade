@@ -1,0 +1,65 @@
+# Setting up the native tools
+
+Status: built. How Blade finds the C++ compiler and the optional libraries, and how to configure them.
+Tests: `blade test linalg` (the BLAS choice), `tests/SetupTests.fs`.
+
+Building Blade needs only the .NET SDK. Running a Blade program also needs g++ with OpenMP. BLAS,
+LAPACK, NetCDF, MPI, CUDA and clang are optional.
+
+```bash
+blade doctor           # what works, what is missing, and where each setting came from (--json)
+blade setup            # save the settings now in the environment
+```
+
+`blade doctor` compiles, links and runs a small program for each tool. Finding a program on the path is
+not enough: on Windows a second MinGW earlier on the path lets `g++` start and then fail without a
+message.
+
+## Settings
+
+Each setting is an environment variable, or a key of the same name in `blade.toolchain.json` beside the
+compiler. The environment wins, one setting at a time. `BLADE_TOOLCHAIN_FILE` names another file. All
+the settings are listed in [knobs.md](../reference/knobs.md).
+
+## BLAS and LAPACK
+
+Without a configured library Blade writes its own loops. The first of these that applies is used:
+
+| Set | Meaning |
+|---|---|
+| `BLADE_BLAS=0` | no library |
+| `BLADE_BLAS_LINK`, with `BLADE_BLAS_INCLUDE`, `BLADE_LAPACK_LINK`, `BLADE_LAPACK_INCLUDE` as needed | exactly these link inputs and include folders; for MKL or BLIS |
+| `OPENBLAS_DIR` | an OpenBLAS installation folder |
+| `BLADE_BLAS=1` | `-lopenblas` from the system's own folders |
+
+With the explicit form LAPACK is used only if `BLADE_LAPACK_LINK` is also set, since some BLAS libraries
+come without it. For MKL set `BLADE_BLAS_FLAVOR=mkl`, because its headers have other names.
+
+`BLADE_BLAS_PREFER` decides who computes what both Blade and the library can: `native`, `library`, or
+automatic, which prefers the library only when it is MKL. `blade plan` names the choice.
+
+`blade setup` can configure the library for you:
+
+| Command | What it does |
+|---|---|
+| `blade setup --blas=source` | downloads OpenBLAS at the version in `deps.json` and builds it. Needs git and make, and gfortran for LAPACK |
+| `blade setup --blas=prebuilt --blas-dir DIR` | uses an existing OpenBLAS. `--blas-link` and the options beside it do the same for another library |
+| `blade setup --blas=system` | uses the one from the package manager |
+| `blade setup --blas=none` | removes the BLAS settings |
+
+It tests a configuration as `doctor` does before saving it, and saves nothing that fails.
+
+## Why it is this way
+
+- The setup logic is in the compiler, not in shell scripts, because one version then serves every
+  system. .NET is there before any other tool is.
+- What differs between systems, such as library names and link flags, is data in `src/Platforms.fs`.
+- The interpreter calls the same C math library as compiled programs on that system. Their results are
+  compared bit for bit on one machine, not between machines.
+
+## Not built
+
+- The `--minimal`, `--default` and `--full` presets of `blade setup`. NetCDF, MPI and CUDA are checked
+  but not installed.
+- An automatic check on Linux that compiles and runs programs. The Linux job builds the compiler and
+  tests its LLVM output only.

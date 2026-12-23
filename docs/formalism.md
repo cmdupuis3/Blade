@@ -1171,7 +1171,7 @@ extents — lookup hashes the tuple directly. Keys keep their **given order**
 buffer is laid out in that order. Duplicate keys are a construction error.
 
 **A `static struct` name as an index type** (enumerable constrained domains,
-docs/plans/structural/06) — `range<R>` and `Array<T like R>` accept the name of
+[features/domains.md](features/domains.md)) — `range<R>` and `Array<T like R>` accept the name of
 a `static struct R { f₁: Int32<min=a, max=b>, ... } where p₁, p₂, ...` whose
 fields are `Int32` or `Nat` with static bounds: the iteration space is the
 struct's SOLUTION SET, in lex order of the fields (first field outermost), and
@@ -2787,7 +2787,7 @@ reverse<I>     // reversed
 
 (`blocked<I, K>` was a spec-level placeholder for block iteration; it never had a
 parser arm and is gone. Block structure is a property of the AXIS: `Chunked<I, K>`
-and `segments(A)`, plans/structural/07.)
+and `segments(A)`, [features/chunked-data.md](features/chunked-data.md).)
 
 `range<CompoundIdx<...>>` emits mask-true tuples. Virtual and real arrays
 compose in one loop:

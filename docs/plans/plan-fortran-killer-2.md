@@ -8,7 +8,7 @@ writes alias the pool), and P2 6.1 (units on reverse-mode cotangents) LANDED; ea
 carries a "Landed" note below with its tests. Still planning only: P1 indexed RNG,
 6.2 factor-once, 6.3 matrix-free linearization, 7's manifests / run records /
 restartable state -- each waits on a surface decision listed in
-[plan-structural-synthesis.md](plan-structural-synthesis.md) section 3 or here.
+the structural synthesis (closed; [structural/](structural/README.md)) or here.
 Source snapshot: master at `7d1053e`. Two Sol/medium agents reviewed numerical
 operators and storage/data workflows; the parent reviewed optimization contracts,
 random generation, and the first audit's comparative claims.
