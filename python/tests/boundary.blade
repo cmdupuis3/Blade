@@ -1,0 +1,49 @@
+// The functions python/tests calls: one per rule of the boundary.
+type Station = Idx<n>
+type Time = Idx<m>
+let g: Float64 = 9.81
+let static shift = 3
+
+function mean(row: T^1) -> T^0 = reduce(row, (+)) / Float64(extents(row))
+function covariance(a: T^1, b: T^1) where comm(a, b) = mean((a - mean(a)) * (b - mean(b)))
+function wedge(a: T^0, b: T^0) where anticomm(a, b) = a - b
+function triple(a: T^0, b: T^0, c: T^0) where comm(a, b, c) = a * b * c
+function add(x: T^1, y: T^1) = x + y
+function cross(x: T^2, y: T^2) = (object_for(covariance) <@> (x, y)) |> compute
+
+// concrete types: exported as they stand
+function fall(t: Float64) -> Float64 = 0.5 * g * t * t
+function shifted(k: Int64) -> Int64 = k + shift
+function negate(b: Bool) -> Bool = !b
+function half(x: Float32) -> Float32 = x * 0.5
+function phase(z: Complex128) -> Complex128 = z * z
+function cov(x: Array<Float64 like Station, Time>) = (object_for(covariance) <@> (x, x)) |> compute
+function herm(x: Array<Complex128 like Station, Time>) = gram(x, x)
+function anti(x: Array<Float64 like Station>) = (object_for(wedge) <@> (x, x)) |> compute
+function cube(x: Array<Float64 like Station>) = (object_for(triple) <@> (x, x, x)) |> compute
+function axpy(a: Float64, x: Array<Float64 like Station>, y: Array<Float64 like Station>) = a * x + y
+function both(x: Array<Float64 like Station>) = (x * 2.0, (reduce(x, (+)), x))
+function same(x: Array<Float64 like Station>) = x
+function four(x: Array<Float64 like Idx<4>>) = x + 1.0
+function at(x: Array<Float64 like Station>, k: Nat<Station>) -> Float64 = x(k)
+function first(x: Array<Float64 like Station>) -> Float64 = x((0 : Station))
+function bump(x: mut Array<Float64 like Station>, d: Float64) = { x((0 : Station)) = x((0 : Station)) + d; x }
+function idiv(a: Int64, b: Int64) -> Int64 = a / b
+function pardiv(x: Array<Int64 like Station>, d: Int64) = (method_for(x) <@> lambda(a) where omp(a: 1) -> a / d) |> compute
+function parsum(x: Array<Float64 like Station>) -> Float64 = reduce(x, lambda(a, b) where comm(a, b), omp -> a + b)
+
+// Called here at one length and from Python at others: no fact about this call may be compiled into the function.
+let here = axpy(2.0, [1.0, 2.0, 3.0], [0.0, 0.0, 0.0])
+
+// a recursion whose step is a function of its own
+type Step = Idx<5>
+type Cell = Idx<3>
+function decay(u: Array<Float64 like Cell>) = (method_for(u) <@> lambda(v) -> 0.5 * v + 1.0) |> compute
+function march(start: Array<Float64 like Cell>) = {
+    let rec r: Array<Float64 like Step, Cell> =
+        match r with
+        | zero -> zero
+        | zero :: s -> zero :: start
+        | prefix :: k -> prefix :: decay(prefix(k - 1))
+    r
+}

@@ -86,8 +86,16 @@ and TilePlan = {
     Hoisted: bool
 }
 
-type ProgramEmissionOptions = { PrivateSpool: PrivateSpoolPolicy option }
-let defaultProgramEmissionOptions : ProgramEmissionOptions = { PrivateSpool = None }
+/// A program emitted as a shared library (`blade build-lib`, CodeGenLibrary.fs): the functions to export, or None
+/// for every one that can be. `AllowNone`: a file with nothing to export is an answer, not a refusal (the manifest
+/// alone was asked for).
+type LibraryRequest = { Exports: string list option; AllowNone: bool }
+
+type ProgramEmissionOptions =
+    { PrivateSpool: PrivateSpoolPolicy option
+      /// Some: entry points instead of `main`. None (every other verb): the program, its text unchanged.
+      Library: LibraryRequest option }
+let defaultProgramEmissionOptions : ProgramEmissionOptions = { PrivateSpool = None; Library = None }
 
 type PrivateSpoolEmission = { Plan: Blade.OptimizePrivateSpool.Plan; Committed: bool }
 
@@ -592,6 +600,8 @@ type internal EmissionUnit =
       ExternalSortGrant: PrivateSpoolPolicy option ref
       /// Whether a sort site emitted the external form (see ExternalSortGrant).
       ExternalSortUsed: bool ref
+      /// A library build's manifest (CodeGenLibrary.manifest), "" for a program; the CLI reads it after the assembly.
+      LibraryManifest: string ref
       /// Whether the program CURRENTLY being assembled has MPI scaffolding (emit gate
       /// on AND module uses mpi) -- MPI_Init has run and __blade_mpi_rank/size exist.
       /// Set alongside the generators' mpiOn computation; consumed by provider-I/O
@@ -944,6 +954,7 @@ let internal newCppEmission () : CppEmission =
             MemberUsed = ref false
             ExternalSortGrant = ref None
             ExternalSortUsed = ref false
+            LibraryManifest = ref ""
             MpiProgramOn = ref false }
       Channels =
           { ExprWarnings = ref []
@@ -1146,6 +1157,9 @@ let cudaKernelDefsCell () : DeclCollector = (emission ()).Unit.CudaKernelDefs
 
 /// The emission state's `Unit.SymmDecls` (CppEmission, CodeGenState.fs).
 let symmDeclsCell () : DeclCollector = (emission ()).Unit.SymmDecls
+
+/// The emission state's `Unit.LibraryManifest` (CppEmission, CodeGenState.fs).
+let libraryManifestCell () : string ref = (emission ()).Unit.LibraryManifest
 
 /// The emission state's `Unit.ModuleGlobalDecls` (CppEmission, CodeGenState.fs).
 let moduleGlobalDeclsCell () : DeclCollector = (emission ()).Unit.ModuleGlobalDecls

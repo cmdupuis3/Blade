@@ -8,6 +8,10 @@ obj/
 .idea/
 *.binlog
 
+# ---- Python ----
+__pycache__/
+*.egg-info/
+
 # ---- F# scripting ----
 .fake/
 .ionide/

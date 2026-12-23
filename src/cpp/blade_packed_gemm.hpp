@@ -32,6 +32,9 @@
 #include <cstdint>
 #include <algorithm>
 #include "blade_tiles.h"
+#ifndef BLADE_LIB_PARK
+#define BLADE_LIB_PARK(p) ((void)0)   // see nested_array_utilities.hpp
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -59,7 +62,9 @@ struct Scratch {
     double* get(size_t need) {
         if (need > cap) {
             delete[] raw;
+            raw = nullptr; cap = 0;   // the next line may throw
             raw = new double[need + 8];
+            BLADE_LIB_PARK(raw);   // held for the thread, not for the call that grew it
             p = reinterpret_cast<double*>((reinterpret_cast<uintptr_t>(raw) + 63) & ~uintptr_t(63));
             cap = need;
         }

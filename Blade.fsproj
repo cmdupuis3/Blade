@@ -634,6 +634,8 @@
     <Compile Include="src/CodeGenTiles.fs" />
     <Compile Include="src/CodeGenBinding.fs" />
     <Compile Include="src/CodeGenPrivateSpool.fs" />
+    <!-- `blade build-lib`: exports, their C entry points, the manifest, and failures caught in OpenMP workers. -->
+    <Compile Include="src/CodeGenLibrary.fs" />
     <Compile Include="src/CodeGen.fs" />
     <!-- The direct LLVM back end (BLADE_LLVM lane): IRProgram -> textual .ll,
          whole-program refusal, no C++ in between. Placed AFTER the CodeGen
@@ -827,6 +829,7 @@
     <Compile Include="tests/IRTraversalTests.fs" />
     <Compile Include="tests/PchTests.fs" />
     <Compile Include="tests/BuildLineTests.fs" />
+    <Compile Include="tests/PythonTests.fs" />
     <!-- Wave 3 (E-G5) threaded let-rec step: the threaded build vs the
          threads-off build by raw bits at fixed team sizes. g++. -->
     <Compile Include="tests/RecStepTests.fs" />
@@ -1044,6 +1047,14 @@
     </None>
     <None Include="src/cpp/blade_band_pipeline.hpp">
       <Link>cpp/blade_band_pipeline.hpp</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_library.hpp">
+      <Link>cpp/blade_library.hpp</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_library_entry.hpp">
+      <Link>cpp/blade_library_entry.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Include="src/cpp/blade_tiles.h">

@@ -15,6 +15,12 @@
 // -- and so do the standalone cpp/*_tests.cpp harnesses.
 #include "blade_portability.hpp"
 #include <cstdio>
+// A library build (blade_library.hpp, included ahead of this header) keeps a ledger of each call's
+// array blocks; one that outlives its call leaves the ledger here. A program has no ledger.
+#ifndef BLADE_LIB_PARK
+#define BLADE_LIB_PARK(p) ((void)0)
+#define BLADE_LIB_UNPARK(p) ((void)0)
+#endif
 #include <new>
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS
 #include "blade_pool_capacity.hpp"
@@ -315,6 +321,7 @@ namespace blade_pool {
 #endif
                         }
                         BLADE_POOL_COUNT(reused);
+                        BLADE_LIB_UNPARK(r);
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS
                         operation.success();
 #endif
@@ -368,6 +375,7 @@ namespace blade_pool {
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS
                     capacity_detail::Guard guard;
 #endif
+                    BLADE_LIB_PARK(p);
                     c.s[c.n++] = Slot{ p, cells, b, &TypeTag<T>::id, &delete_block<T> };
                     c.bytes += b;
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS

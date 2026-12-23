@@ -61,7 +61,7 @@ let runPrivateSpoolTests (workDirectory: string) : int =
         | Ok ir -> ir
         | Error e -> failwith ("D08 fixture did not lower: " + e)
     let emit (p: PrivateSpoolPolicy) (ir: IRProgram) =
-        Blade.CodeGen.genSelfContainedProgramFromIRWithOptions {PrivateSpool=Some p} ir "D08_private_spool" |> fst
+        Blade.CodeGen.genSelfContainedProgramFromIRWithOptions { Blade.CodeGenState.defaultProgramEmissionOptions with PrivateSpool = Some p } ir "D08_private_spool" |> fst
     let marker = "// private-statistic-spool-v1:"
     let resultLine (output: string) = output.Split('\n') |> Array.tryFind _.Trim().StartsWith("result = ") |> Option.map _.Trim()
     let rootEmpty () = Directory.GetFileSystemEntries(ownedRoot).Length = 0
@@ -571,7 +571,7 @@ let runExternalSortTests (workDirectory: string) : int =
         let ds = Blade.Effects.Decisions.drain () |> List.filter (fun d -> d.Rule = "external-sort")
         text, ds
     let emit (p: PrivateSpoolPolicy) (ir: IRProgram) =
-        decided (fun () -> Blade.CodeGen.genSelfContainedProgramFromIRWithOptions {PrivateSpool=Some p} ir "ST14_external_sort" |> fst)
+        decided (fun () -> Blade.CodeGen.genSelfContainedProgramFromIRWithOptions { Blade.CodeGenState.defaultProgramEmissionOptions with PrivateSpool = Some p } ir "ST14_external_sort" |> fst)
     let marker = "// external-sort v1 (ST14): `perm`"
     let rootEmpty () = Directory.GetFileSystemEntries(ownedRoot).Length = 0
     let native = OperatingSystem.IsWindows() && Blade.Build.capabilities.Value.HasGpp
@@ -685,7 +685,7 @@ let runExternalSortTests (workDirectory: string) : int =
                     for (k, v) in saved2 do Environment.SetEnvironmentVariable(k, v)
             let pinsT = [ ("BLADE_PRINT", "fp,fq") ]
             let termCpp, termDs =
-                termDecided pinsT (fun () -> Blade.CodeGen.genSelfContainedProgramFromIRWithOptions {PrivateSpool=Some policy} (lower terminalSrc) "D5_sort_terminal" |> fst)
+                termDecided pinsT (fun () -> Blade.CodeGen.genSelfContainedProgramFromIRWithOptions { Blade.CodeGenState.defaultProgramEmissionOptions with PrivateSpool = Some policy } (lower terminalSrc) "D5_sort_terminal" |> fst)
             check "D5 route: both sorts feed their folds (no sorted output declared)"
                 (termCpp.Contains "sort-terminal v1 (G127): `s` is NEVER STORED" && termCpp.Contains "sort-terminal v1 (G127): `t` is NEVER STORED"
                  && not (termCpp.Contains "s__buf") && not (termCpp.Contains "t__buf")) ""
@@ -698,12 +698,12 @@ let runExternalSortTests (workDirectory: string) : int =
              | Some r, Some e -> check "D5 the terminal fold equals the stored fold (fp, fq)" (values r = values e && r.Contains "fp = " && r.Contains "fq = ") (r + " / " + e)
              | _ -> ())
             let termResPolicy, _ =
-                termDecided pinsT (fun () -> Blade.CodeGen.genSelfContainedProgramFromIRWithOptions {PrivateSpool=Some { policy with ResidentBytes = 1048576UL }} (lower terminalSrc) "D5_sort_terminal_res" |> fst)
+                termDecided pinsT (fun () -> Blade.CodeGen.genSelfContainedProgramFromIRWithOptions { Blade.CodeGenState.defaultProgramEmissionOptions with PrivateSpool = Some { policy with ResidentBytes = 1048576UL } } (lower terminalSrc) "D5_sort_terminal_res" |> fst)
             (match termRef, nativeCheck "D5_terminal_resident_selection" termResPolicy (fun code _ -> code = 0) with
              | Some r, Some e -> check "D5 the terminal fold in the resident branch equals the stored fold" (values r = values e) ""
              | _ -> ())
             let declinedWith (pins: (string * (string | null)) list) (src: string) (needle: string) =
-                let _, ds = termDecided pins (fun () -> Blade.CodeGen.genSelfContainedProgramFromIRWithOptions {PrivateSpool=Some policy} (lower src) "D5_decl" |> fst)
+                let _, ds = termDecided pins (fun () -> Blade.CodeGen.genSelfContainedProgramFromIRWithOptions { Blade.CodeGenState.defaultProgramEmissionOptions with PrivateSpool = Some policy } (lower src) "D5_decl" |> fst)
                 ds |> List.exists (fun d -> match d.Outcome with Blade.Effects.Declined w -> w.Contains needle | _ -> false), sprintf "%A" ds
             let ok1, d1 = declinedWith [ ("BLADE_PRINT", null) ] terminalSrc "is printed"
             check "D5 plan: a printed sort keeps its output" ok1 d1

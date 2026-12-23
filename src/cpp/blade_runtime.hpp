@@ -386,6 +386,13 @@ namespace blade_rt {
   };
   template <class K> using set_of = std::unordered_set<K, set_hash<K>, set_eq<K>>;
 }
+// The text a failure points at outlives the function that built it. A program ends
+// there, so one buffer serves; in a library build several workers may fail at once.
+#ifdef BLADE_LIBRARY
+#define BLADE_PANIC_TEXT thread_local
+#else
+#define BLADE_PANIC_TEXT static
+#endif
 namespace blade_rt {
   struct Frame { const char* fn; const char* file; int line; };
   // 65 slots, not 64: slots 0..63 are the trace, slot 64 is a write-only
@@ -452,6 +459,15 @@ namespace blade_rt {
   inline std::atomic<int> panicking{0};
   [[noreturn]] inline void panic(const char* code, const char* msg,
                                  const char* file, int line) {
+#ifdef BLADE_LIBRARY
+    // A guest does not end its host: the entry point turns this into a status
+    // (blade_library_entry.hpp). A failing omp worker's is caught in the worker
+    // and rethrown after the join (CodeGenLibrary.fs).
+    std::ostringstream where, trace;
+    if (file && line > 0) where << file << ":" << line;
+    for (int i = (depth < 64 ? depth : 64) - 1; i >= 0; --i) trace << stack[i].fn << "\n";
+    throw blade_lib::Failure{ code, blade_lib::take_detail(msg), where.str(), trace.str() };
+#else
     if (panicking.exchange(1) != 0) { for (;;) (void)panicking.load(); }
     exit_code = code;
     exit_message = msg;
@@ -472,6 +488,7 @@ namespace blade_rt {
     for (auto h : failure_exit_hooks) if (h) h();
     std::fflush(nullptr);
     std::_Exit(1);
+#endif
   }
   // The generated main's catch-all for a C++ exception. A runtime header
   // that must fail with a specific code (but may not call panic itself --
@@ -689,7 +706,7 @@ namespace blade_rt {
     for (size_t i = 0; i < coords.size(); ++i) os << (i ? ", " : "") << coords[i];
     os << "]; missing here: " << rule
        << ") -- read it with .read_present for the present cells as a compound array, or .present for the presence mask";
-    static std::string msg;
+    BLADE_PANIC_TEXT std::string msg;
     msg = os.str();
     panic("BL8015", msg.c_str(), nullptr, 0);
   }
@@ -714,7 +731,7 @@ namespace blade_rt {
     os << "provider write of '" << var << "' to '" << path << "': " << t.count
        << " cell(s) are NaN or infinite (first at flat cell " << t.first
        << ") -- a read of the store would refuse them; mask or replace them before writing";
-    static std::string msg;
+    BLADE_PANIC_TEXT std::string msg;
     msg = os.str();
     panic("BL8015", msg.c_str(), nullptr, 0);
   }
@@ -727,7 +744,7 @@ namespace blade_rt {
     os << "provider write of '" << var << "' to '" << path << "': " << t.count
        << " cell(s) are NaN or infinite (first at flat cell " << t.first
        << ") -- a read of the store would refuse them; mask or replace them before writing";
-    static std::string msg;
+    BLADE_PANIC_TEXT std::string msg;
     msg = os.str();
     panic("BL8015", msg.c_str(), nullptr, 0);
   }

@@ -29,8 +29,10 @@ inline void blade_band_pause() {
 
 // Bounds are the original half-open IR ranges, not assumed to start at zero.
 // There are no barriers between tiles; only the implicit join at team exit.
-// A tile that fails reports as any other omp body of this code base does: one
-// diagnostic followed by process exit, never an exception across the team.
+// A tile that fails reports as any other omp body of this code base does: in a
+// program, one diagnostic followed by process exit; in a library build, the
+// first failure stops the team and is rethrown after the join. Never an
+// exception across the team.
 template<class Tile>
 inline void blade_band_pipeline(int64_t block_lo, int64_t block_hi,
                                 int64_t band_lo, int64_t band_hi,
@@ -57,6 +59,9 @@ inline void blade_band_pipeline(int64_t block_lo, int64_t block_hi,
     // makes the block-major fallback a valid order for any caller.
     if (lead < 0) lead = 0;
     const auto state = std::make_unique<blade_band_state[]>(static_cast<std::size_t>(bands));
+#ifdef BLADE_LIBRARY
+    blade_lib::TeamFailure failure;
+#endif
     const auto ready = [&](int64_t a, int64_t j) {
         return j < blocks
             && (a == 0 || state[a-1].done.load(std::memory_order_acquire) > j)
@@ -72,7 +77,12 @@ inline void blade_band_pipeline(int64_t block_lo, int64_t block_hi,
             state[a].busy.store(false, std::memory_order_release);
             return false;
         }
+#ifdef BLADE_LIBRARY
+        try { tile(block_lo + j, band_lo + a); }
+        catch (...) { failure.capture(); return false; }   // the band stays busy: the workers leave on failed()
+#else
         tile(block_lo + j, band_lo + a);
+#endif
         state[a].done.store(j + 1, std::memory_order_release);
         state[a].busy.store(false, std::memory_order_release);
         return true;
@@ -83,6 +93,9 @@ inline void blade_band_pipeline(int64_t block_lo, int64_t block_hi,
         unsigned idle = 0;
         // The last band's completion implies all its predecessors finished too.
         while (state[bands-1].done.load(std::memory_order_acquire) < blocks) {
+#ifdef BLADE_LIBRARY
+            if (failure.failed()) break;
+#endif
             bool ran = try_tile(preferred);
             if (!ran) {
                 for (int64_t a = preferred + 1; a < bands; ++a) {
@@ -99,5 +112,8 @@ inline void blade_band_pipeline(int64_t block_lo, int64_t block_hi,
             else { idle = 0; std::this_thread::yield(); }
         }
     }
+#ifdef BLADE_LIBRARY
+    failure.rethrow();
+#endif
 #endif
 }

@@ -5038,6 +5038,11 @@ let runtimeHeaderNames : string list =
       "blade_tiles.h"
       // Licensed front-ring pipeline, C++ only; included only for a band plan.
       "blade_band_pipeline.hpp"
+      // A library build (`blade build-lib`): the failure channel and allocation
+      // ledger, included first, and the entry-point helpers, included last.
+      // INCLUDED only by a library; deployed unconditionally like the rest.
+      "blade_library.hpp"
+      "blade_library_entry.hpp"
       // The explicit K-lane vector fold forms (blade_fold::dot / sq / dot3 /
       // sum, review items M9 / M14) and the Path B chunk partition
       // (blade_fold::chunk_lo). INCLUDED only by a program with a licensed

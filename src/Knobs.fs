@@ -694,6 +694,11 @@ let testFsharpParallel =
         [ v "1 / on" "run the F# pipeline unlocked (an experiment)" ]
         Untouched EnvOnly false
         "Runs the test harness's F# pipeline unlocked (an experiment; the default stays locked)."
+let python =
+    knob "BLADE_PYTHON" TestHarness [ Harness ] "`python` on PATH"
+        [ v "<path>" "this interpreter; it needs numpy and pytest" ]
+        Untouched EnvOnly false
+        "The Python interpreter `blade test python` runs the package's suite with."
 let grDir =
     knob "GRDIR" Infrastructure [ Compiler ] "unset: no GR, the display helper is not spawned"
         [ v "<dir>" "GR's install root, trimmed; its bin directory must exist (it goes on the helper's PATH)" ]
@@ -721,7 +726,7 @@ let all : Knob list =
       poolEarlyRelease
       blasLink; blasInclude; lapackLink; lapackInclude; msmpiBin; llvmBricks; llvmFacts
       llvmDumpIr; shapeSpecCap; debugShapeSpec; gradDump; memcheckCxx; exeCacheVerbose
-      grRender; llvmGoldenUpdate; testFsharpParallel; grDir ]
+      grRender; llvmGoldenUpdate; testFsharpParallel; python; grDir ]
 
 /// The entry named `name`, if the registry has one.
 let tryFind (name: string) : Knob option =

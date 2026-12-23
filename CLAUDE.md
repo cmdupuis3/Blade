@@ -45,6 +45,7 @@ declarations (`where comm(...)`, `where omp(...)`, index types), never from hand
 | `proofs/`, `oracles/` | the Rocq proofs; programs that compute expected values |
 | `bench/` | the comparison with Fortran. `bench/results/stats.csv` is the only table of timings; `bench/notes/gap-register.md` is the list of known defects (its lines are very long: never grep it with a bounded repetition) |
 | `protocol/` | the editor and MCP package, and the texts of the error codes |
+| `python/` | the Python package `blade`: calls Blade functions on NumPy arrays through `blade build-lib` (its README; `blade test python`) |
 | `legacy/` | old; do not imitate |
 
 ## Build and run
@@ -57,6 +58,7 @@ blade check prog.blade                  # types and lowering, no C++
 blade run prog.blade                    # compile and run
 blade emit prog.blade                   # print the C++
 blade plan prog.blade                   # what the optimizer decided
+blade build-lib prog.blade              # a shared library other programs call, and a JSON description
 blade doctor                            # is the toolchain in order?
 ```
 

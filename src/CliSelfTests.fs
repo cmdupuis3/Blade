@@ -7477,6 +7477,9 @@ let internal testKeyTable : TestKeyRow list =
       // on the fly by IcechunkWrite; only the e2e compile+run block needs
       // g++ and skips without it.
       { Keys = [ "icechunk" ]; Run = Exits Blade.Tests.IcechunkTests.runIcechunkTests }
+      // The Python package (python/): pytest against this compiler. Skips
+      // without a Python that has numpy and pytest (BLADE_PYTHON names one).
+      { Keys = [ "python" ]; Run = Blocks [ Blade.Tests.PythonTests.runPythonTests ] }
       // The display print form (P3-26, src/PrintForm.fs): emission facts and
       // the three lanes' display text. Also in the default suite (RunAll.fs
       // yields `printForm`).

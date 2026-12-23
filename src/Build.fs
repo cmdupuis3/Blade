@@ -605,6 +605,18 @@ let buildCublasDevice (cppFullPath: string) : Result<string, BuildFailure> =
         | Error e -> Error e
         | Ok () -> Ok libFile
 
+/// The directories a compiled library's own dependencies load from (Windows: the g++ runtime beside the compiler,
+/// OpenBLAS beside its import library). A program finds them on PATH; a host that loads a library must be told.
+let runtimeLibraryDirs () : string list =
+    if Platforms.os <> Platforms.Windows then []
+    else
+        let path = match Environment.GetEnvironmentVariable "PATH" with | null -> "" | p -> p
+        let gpp =
+            path.Split(Path.PathSeparator)
+            |> Array.tryFind (fun d -> try File.Exists (Path.Combine(d.Trim(), "g++.exe")) with _ -> false)
+        let blas = Toolchain.get Knobs.openblasDir.Name |> Option.map (fun d -> Path.Combine(d, "bin"))
+        [ gpp; blas ] |> List.choose id |> List.map _.Trim() |> List.filter Directory.Exists |> List.distinct
+
 /// Best-effort copy of a runtime DLL to the exe's directory, so a memcheck
 /// build keeps running outside the shell environment that produced it.
 /// `searchDirs` (the compiler's own bin directory) are probed before PATH.
@@ -1413,6 +1425,9 @@ let private notePreludeOnlyFailure (key: string) : unit =
                 eprintfn "[cache] pch dropped %s after %d failures" (Path.GetFileName (Path.GetDirectoryName p)) strikes
         | _ -> pchMemo[key] <- PchUnusable
 
+/// The include line that makes a translation unit a shared library (CodeGen.genSelfContainedProgram).
+let private libraryInclude = "#include \"blade_library.hpp\""
+
 /// Compile a C++ file with g++. `extraLinkInputs` are appended after the
 /// source (linker order) -- e.g. the hybrid mpi+cuda build passes the
 /// nvcc-built device DLL here (MinGW links DLL export tables directly).
@@ -1428,7 +1443,10 @@ let private notePreludeOnlyFailure (key: string) : unit =
 let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string list) (cppFile: string) (outputDir: string) : Result<string, BuildFailure> =
     if CodeGen.memcheckEnabled () then compileCppMemcheck srcText extraLinkInputs cppFile outputDir else
     try
-        let exeExt = Platforms.exeExtension
+        // A library build (`blade build-lib`) announces itself by its include line, like every back end below.
+        let isLibrary = (match srcText with Some t -> t.Contains libraryInclude | None -> false)
+        // Not the platform's own extension: the executable cache stamps every DLL its command line names.
+        let exeExt = if isLibrary then ".bladelib" else Platforms.exeExtension
         let exeFile = Blade.Nullness.changeExtension cppFile exeExt
         
         let cppFullPath = Path.GetFullPath(cppFile)
@@ -1557,8 +1575,13 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
         // header is compiled (the precompiled prelude is built with exactly
         // it); `args` is the same text as before the split, so the executable
         // cache's keys are unchanged.
-        let compileHalf = $"-std=c++17 {optFlags ()}{rrDefines}{tileDefines} {ompFlag} {safetyFlags}{blasCompileFlags}"
-        let linkHalf = $" -o \"{exeFullPath}\" \"{cppFullPath}\"{extraFlags}{netcdfFlags}{mpiFlags}{blasLinkFlags}"
+        // -Bsymbolic: the library's own array new / delete, never the host's (a Windows DLL binds that way anyway).
+        let (libCompile, libLink) =
+            if not isLibrary then ("", "")
+            elif Platforms.os = Platforms.Windows then ("", " -shared")
+            else (" -fPIC -fvisibility=hidden", " -shared -Wl,-Bsymbolic")
+        let compileHalf = $"-std=c++17 {optFlags ()}{rrDefines}{tileDefines} {ompFlag} {safetyFlags}{blasCompileFlags}{libCompile}"
+        let linkHalf = $"{libLink} -o \"{exeFullPath}\" \"{cppFullPath}\"{extraFlags}{netcdfFlags}{mpiFlags}{blasLinkFlags}"
         let args = compileHalf + linkHalf
         
         // The executable cache (Stage 4.1, above). v1 scope, deliberately

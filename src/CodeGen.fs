@@ -5843,7 +5843,9 @@ let providerIncludes (modul: IRModule) : string list =
 /// ids read by genPrintStatements, the include flags read below) start empty,
 /// and the deterministic-deallocation facts are reinstalled by genModule /
 /// genModuleSplit (they need the callables table first).
-let private genSelfContainedProgram (spool: Blade.OptimizePrivateSpool.Plan option) (modul: IRModule) (testName: string) : string =
+/// `library`: the export request and the entry module's functions (`blade build-lib`), None for a program.
+let private genSelfContainedProgram (library: (LibraryRequest * Set<IRId>) option) (spool: Blade.OptimizePrivateSpool.Plan option) (modul: IRModule) (testName: string) : string =
+    library |> Option.iter (fun (request, entryFunctions) -> Blade.CodeGenLibrary.keepDeclaredSignatures request entryFunctions modul)
     let builder = IRBuilder()
     // Codegen-synthesized ids (sequence children, __s1 stages, __ret temps)
     // must not collide with typecheck/lowering ids arriving in the module --
@@ -5978,6 +5980,22 @@ let private genSelfContainedProgram (spool: Blade.OptimizePrivateSpool.Plan opti
     // S0: module-level bindings promoted to namespace scope (declaration only).
     let moduleGlobalDecls = (moduleGlobalDeclsCell ()).Value
 
+    match library with
+    | Some (request, entryFunctions) ->
+        // A library: the file-scope functions, their failures caught in the workers, and the entry points. No
+        // module-level code (an export that reads a module value is refused), no `main`, no run record.
+        if mpiOn then Blade.Failure.unsupported "a library build does not support MPI kernels (--mpi)"
+        if not cudaProtos.IsEmpty then Blade.Failure.unsupported "a library build does not support CUDA kernels (--cuda)"
+        let (exports, skipped) = Blade.CodeGenLibrary.planExports request entryFunctions modul
+        (libraryManifestCell ()).Value <- Blade.CodeGenLibrary.manifest exports skipped
+        let entries = Blade.CodeGenLibrary.entryPoints exports
+        // The entry points are the roots: what they do not reach is left out, the module's own statements included.
+        let kept = settleCallables (typeDefs @ symmDecls @ moduleGlobalDecls @ entries) [] { emitted with Setup = []; Compute = [] }
+        // What the program form prints before a panic becomes part of the failure's message (blade_library.hpp, `detail`).
+        let bodies = Blade.CodeGenLibrary.captureWorkerFailures ((String.concat "\n" (fileScopeLines kept)).Replace("std::cerr", "blade_lib::detail()"))
+        ("#include \"blade_library.hpp\"" :: includes @ [ "#include \"blade_library_entry.hpp\"" ] @ typeDefs @ [""] @ symmDecls @ moduleGlobalDecls @ memberDecls
+         @ [""; bodies] @ entries) |> String.concat "\n"
+    | None ->
     // (the record reads the text as emitted, a function left out included)
     let rrLines = runRecordLines modul testName mpiOn (fileScopeLines emitted @ itemLines emitted.Setup @ itemLines emitted.Compute @ printCode)
     (includes @ typeDefs @ [""] @ mpiDecls @ rrLines @ symmDecls @ moduleGlobalDecls @ memberDecls @ [""] @ cudaProtos @ dllBinds @ [""] @ funcDefs @ mainBody) |> String.concat "\n"
@@ -6055,10 +6073,11 @@ let private genSelfContainedProgramFromIRWithOptionsUnguarded (options: ProgramE
                     None
                 else Some plan
     let cell = exprWarningsCell ()
+    let libraryOf (entry: IRModule) = options.Library |> Option.map (fun request -> (request, entry.Functions |> List.map _.Id |> Set.ofList))
     let code =
         match program.Modules with
         | [] -> "// Empty program\nint main() { return 0; }\n"
-        | [modul] -> genSelfContainedProgram spool modul testName
+        | [modul] -> genSelfContainedProgram (libraryOf modul) spool modul testName
         | modules ->
             // Multi-module: merge all modules into one for code generation
             // Functions and bindings from earlier modules come first
@@ -6082,7 +6101,7 @@ let private genSelfContainedProgramFromIRWithOptionsUnguarded (options: ProgramE
                 DerivedFuncOrigins = modules |> List.fold (fun acc m -> Map.fold (fun a k v -> Map.add k v a) acc m.DerivedFuncOrigins) Map.empty
                 FunctionAliasNames = modules |> List.fold (fun acc m -> Set.union acc m.FunctionAliasNames) Set.empty
             }
-            genSelfContainedProgram None merged testName
+            genSelfContainedProgram (libraryOf (List.last modules)) None merged testName
     // Expression-position refusals become real `#error` directives. They are
     // appended to the END of the translation unit rather than spliced at the
     // refusal site because the refusal site is an EXPRESSION and a preprocessor

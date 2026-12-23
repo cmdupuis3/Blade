@@ -20,7 +20,7 @@ let internal usageTestBlockKeys =
       "ide-serve"; "instance-guards"; "knobs"; "lapack"; "lietables"; "linalg"; "linalg-empty"; "llvm"; "llvm-bench"; "module-resolve"; "mpi"
       "multifile"; "netcdf"; "normalize"; "omp-coverage"; "omp-pragma"; "omp-reduce"; "optimize"; "orbit-scatter"; "owned-move"; "pch"; "print-form"
       "oracles"; "orbrank"; "orbwreath"; "permoracle"; "permspec"; "pgoracle"; "pgspec"; "polyoracle"; "rec-step"
-      "provider-desugar"; "rand-mirror"; "rep-check"; "rep-differential"; "rep-reject"; "row-tile"; "run-record"
+      "provider-desugar"; "python"; "rand-mirror"; "rep-check"; "rep-differential"; "rep-reject"; "row-tile"; "run-record"
       "setup"; "shape"; "shapespec"; "smoke"; "spans"; "strict-pins"; "structidx"; "structidxoracle"; "subst"; "syrk-tile"; "fold-lanes"
       "surface"; "surfacing"; "sympower"; "timing"; "treerank"; "type-structure"; "unify"
       "validate-arrow"; "validation-codes"; "zarr" ]
@@ -64,6 +64,13 @@ let printUsage () =
     printfn "  compile <file.blade> [-o <exe>]   Compile to an executable (default: beside the source,"
     printfn "                                    named after it); prints its path. Also --verbose,"
     printfn "                                    --memcheck, --cuda"
+    printfn "  build-lib <file.blade> [-o <lib>] Compile to a shared library other programs call (default:"
+    printfn "                                    beside the source); prints its path"
+    printfn "      --manifest <out.json>         ... writing the exported functions' types as JSON"
+    printfn "      --export <a,b>                ... exporting these functions (default: every one with"
+    printfn "                                    concrete parameter types that reads no module value)"
+    printfn "      --append <more.blade>         ... compiling this text as if it ended the file"
+    printfn "      --no-compile                  ... stopping at the manifest (no C++ compile)"
     printfn "  emit <file.blade> [-o <out.cpp>]  Emit C++ source without compiling (stdout without -o;"
     printfn "                                    with -o the runtime headers are deployed beside it)"
     printfn "  check <file.blade>                Type-check and lower (no code generation)"
@@ -222,7 +229,11 @@ type internal VerbArgs =
       Mpi: int option
       Memcheck: bool
       Cuda: bool
-      RunRecord: string option }
+      RunRecord: string option
+      Manifest: string option
+      Export: string list option
+      Append: string option
+      NoCompile: bool }
 
 /// The flags each file verb accepts. `--strict-pins`, `--no-cache` and
 /// `--print` are MODES stripped from argv before any verb sees it (see
@@ -231,6 +242,7 @@ let private verbFlags (verb: string) : string list =
     match verb with
     | "run" -> [ "--verbose"; "--mpi"; "--memcheck"; "--cuda"; "--run-record" ]
     | "compile" -> [ "-o"; "--verbose"; "--memcheck"; "--cuda" ]
+    | "build-lib" -> [ "-o"; "--verbose"; "--manifest"; "--export"; "--append"; "--no-compile" ]
     | "emit" -> [ "-o"; "--verbose"; "--cuda" ]
     | "check" -> [ "--verbose" ]
     | "plan" -> [ "--json"; "--verbose" ]
@@ -246,7 +258,8 @@ let internal parseVerbArgs (verb: string) (toks: string list) : Result<VerbArgs,
     let allowed = verbFlags verb
     let empty =
         { File = None; Output = None; Verbose = false; Json = false
-          Mpi = None; Memcheck = false; Cuda = false; RunRecord = None }
+          Mpi = None; Memcheck = false; Cuda = false; RunRecord = None
+          Manifest = None; Export = None; Append = None; NoCompile = false }
     let accepted () =
         match allowed with
         | [] -> "it takes no options"
@@ -273,6 +286,14 @@ let internal parseVerbArgs (verb: string) (toks: string list) : Result<VerbArgs,
              | _ -> Error $"--mpi expects a positive rank count, got '{n}'")
         | [ "--mpi" ] -> Error "--mpi requires a rank count (e.g. run prog.blade --mpi 4)"
         | "--run-record" :: p :: tl when not (p.StartsWith "--") -> go { o with RunRecord = Some p } tl
+        | "--manifest" :: p :: tl when not (p.StartsWith "--") -> go { o with Manifest = Some p } tl
+        | "--manifest" :: _ -> Error "--manifest requires a destination path (e.g. build-lib prog.blade --manifest prog.json)"
+        | "--append" :: p :: tl when not (p.StartsWith "--") -> go { o with Append = Some p } tl
+        | "--append" :: _ -> Error "--append requires a file of Blade text"
+        | "--export" :: names :: tl when not (names.StartsWith "--") ->
+            go { o with Export = Some (names.Split(',', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries) |> Array.toList) } tl
+        | "--export" :: _ -> Error "--export requires a comma-separated list of function names"
+        | "--no-compile" :: tl -> go { o with NoCompile = true } tl
         | "--run-record" :: _ -> Error "--run-record requires a destination path (e.g. run prog.blade --run-record run.json)"
         | f :: tl when o.File.IsNone -> go { o with File = Some f } tl
         | f :: _ -> Error $"unexpected argument '{f}' for `{verb}` (it takes one source file)"
@@ -285,13 +306,17 @@ let internal parseVerbArgs (verb: string) (toks: string list) : Result<VerbArgs,
 ///
 /// `mark` is the phase-timing sink; the caller owns the stopwatch so the marks
 /// of both halves land on one timeline.
-let private frontEndToIR (filePath: string) (strictPins: bool) (mark: string -> unit)
+let rec private frontEndToIR (filePath: string) (strictPins: bool) (mark: string -> unit)
+        : Result<Blade.IR.IRProgram * Blade.Diagnostics.SourceMap, string> =
+    frontEndOfSource filePath (File.ReadAllText filePath) strictPins mark
+
+/// `frontEndToIR` on a text that stands for `filePath` (its name in diagnostics, its directory for imports).
+and private frontEndOfSource (filePath: string) (source: string) (strictPins: bool) (mark: string -> unit)
         : Result<Blade.IR.IRProgram * Blade.Diagnostics.SourceMap, string> =
     // Env-gated compiler perf counters (BLADE_PERF_COUNTERS=1); refreshed
     // here so the gate is live before the front end runs. See
     // docs/plan-compile-speed.md Stage 5.
     Blade.PerfCounters.refresh ()
-    let source = File.ReadAllText(filePath)
     // Errors come back as coded, spanned Diagnostics, rendered rustc-style with source snippets.
     let useColor = not Console.IsErrorRedirected
     // `lowerFileDiag` resolves file-based imports (`import units.SI` ->
@@ -685,6 +710,71 @@ let compileToExeWith (options: Blade.CodeGenState.ProgramEmissionOptions) (fileP
 /// notebook / IDE render lanes and the test helpers come through here.
 let compileToExe (filePath: string) (outputPath: string option) (verbose: bool) (strictPins: bool) : Result<string, string> =
     compileToExeWith Blade.CodeGenState.defaultProgramEmissionOptions filePath outputPath verbose strictPins
+
+/// `blade build-lib`: a shared library with one C entry point per exported function, and the manifest that
+/// describes them (CodeGenLibrary.fs; docs/plans/plan-python-interop.md section 6). The manifest names every
+/// source file the build read, with its hash, so a caller can tell when a library is out of date.
+let buildLibrary (filePath: string) (outputPath: string option) (manifestPath: string option) (exports: string list option)
+                 (append: string option) (compile: bool) (verbose: bool) : int =
+    if not (File.Exists filePath) then reportFailure $"File not found: {filePath}"
+    elif CodeGen.memcheckEnabled () then reportFailure "build-lib does not support BLADE_MEMCHECK: the instrumented runtime owns the allocator the library replaces"
+    else
+    let (timing, swAll, mark) = phaseTimers ()
+    let source =
+        let own = File.ReadAllText filePath
+        match append with
+        | Some extra -> own.TrimEnd() + "\n\n" + File.ReadAllText extra
+        | None -> own
+    let options = { Blade.CodeGenState.defaultProgramEmissionOptions with Library = Some { Exports = exports; AllowNone = not compile } }
+    match frontEndOfSource filePath source false mark with
+    | Error e -> reportFailure e
+    | Ok (ir, sm) ->
+    match cppBackendOfIR options ir (Blade.Nullness.fileStem filePath) sm verbose timing swAll mark with
+    | Error e -> reportFailure e
+    | Ok (cpp, _) ->
+    let json = Blade.Effects.Decisions.jsonString
+    let sources =
+        sm.Files |> Map.toList |> List.map fst |> List.filter File.Exists |> List.map (fun f ->
+            use sha = System.Security.Cryptography.SHA256.Create()
+            let digest = sha.ComputeHash(File.ReadAllBytes f) |> Array.map _.ToString("x2") |> String.concat ""
+            $"    {{\"path\": {json (Path.GetFullPath f)}, \"sha256\": \"{digest}\"}}")
+    let runtimeDirs = Build.runtimeLibraryDirs () |> List.map json |> String.concat ", "
+    let sourceLines = String.concat ",\n" sources
+    let manifest =
+        (Blade.CodeGenState.libraryManifestCell ()).Value.TrimEnd().TrimEnd('}').TrimEnd()
+        + $",\n  \"runtime_dirs\": [{runtimeDirs}],\n  \"sources\": [\n{sourceLines}]\n}}\n"
+    let writeManifest () =
+        match manifestPath with
+        | Some p -> File.WriteAllText(p, manifest)
+        | None -> ()
+    if not compile then
+        writeManifest ()
+        (if manifestPath.IsNone then printf "%s" manifest)
+        0
+    else
+    let buildDir = freshBuildDir filePath
+    let cppFile = Path.Combine(buildDir, Blade.Nullness.fileStem filePath + ".cpp")
+    File.WriteAllText(cppFile, cpp)
+    CodeGen.deployRuntimeHeaders buildDir
+    if verbose then eprintfn "[Emit] %s" cppFile
+    match Build.compileForBackendSource (Some cpp) capabilities.Value CpuOnly cppFile buildDir with
+    | Error e ->
+        (match backendRejection e cppFile with
+         | Some first -> reportFailure (reportBackendRejection first (BuildFailure.text e) cppFile buildDir verbose)
+         | None ->
+            (if not verbose then removeBuildDir buildDir)
+            reportFailure $"Compilation failed:\n{BuildFailure.text e}")
+    | Ok built ->
+        let dest =
+            match outputPath with
+            | Some out -> Path.GetFullPath out
+            | None -> Path.GetFullPath (Blade.Nullness.changeExtension filePath Platforms.sharedLibExtension)
+        (match Blade.Nullness.directoryOf dest with Some d when d <> "" -> Directory.CreateDirectory d |> ignore | _ -> ())
+        File.Copy(built, dest, true)
+        writeManifest ()
+        if verbose then eprintfn "[Build] kept %s" buildDir else removeBuildDir buildDir
+        printfn "%s" dest
+        0
 
 /// One stderr line naming an OS-level crash of the compiled program
 /// (Build.describeCrashExit); the exit code itself is passed through unchanged.

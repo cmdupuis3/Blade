@@ -53,7 +53,7 @@ let private dispatchInner (args: string[]) : int =
     let noCacheVerb =
         args.Length >= 1 &&
         (match args[0] with
-         | "compile" | "run" | "test" -> true
+         | "compile" | "build-lib" | "run" | "test" -> true
          | _ -> false)
     if noCacheVerb && Array.contains "--no-cache" args then
         System.Environment.SetEnvironmentVariable("BLADE_EXE_CACHE", "0")
@@ -214,6 +214,15 @@ let private dispatchInner (args: string[]) : int =
             | "emit", Some f -> withGrant (fun opts -> inSourceDir f (fun () -> emitFile opts f o.Output o.Verbose strictPins))
             | "check", Some f -> inSourceDir f (fun () -> checkFile f strictPins)
             | _, Some f -> withGrant (fun opts -> inSourceDir f (fun () -> planFile opts f o.Json))
+
+    | _ when args.Length >= 1 && args[0] = "build-lib" ->
+        match parseVerbArgs "build-lib" (args[1..] |> Array.toList) with
+        | Error msg -> usageFailure msg
+        | Ok { File = None } -> usageFailure "build-lib needs a source file (e.g. build-lib prog.blade)"
+        | Ok ({ File = Some f } as o) ->
+            let dir = try Blade.Nullness.directoryOf (System.IO.Path.GetFullPath f) with _ -> None
+            Blade.ProviderRegistry.SourceBase.within dir (fun () ->
+                buildLibrary f o.Output o.Manifest o.Export o.Append (not o.NoCompile) o.Verbose)
 
     // Native-toolchain health report (docs/plans/plan-toolchain-packaging.md).
     | [| "doctor" |] -> Blade.Doctor.runDoctor false
