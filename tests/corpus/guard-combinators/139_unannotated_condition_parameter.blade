@@ -1,0 +1,12 @@
+// TEST: The condition of a guard may be an unannotated parameter
+// The condition's use makes the parameter a Bool (formalism 10.4), in a named
+// function and in a kernel, so nothing has to be annotated.
+function keep(c, x: Float64) -> Float64 = guard(c, x)
+let a = keep(true, 2.5)
+let b = keep(a < 1.0, 2.5)
+// EXPECT: a = 2.5
+// EXPECT: b = 0.0
+let flags: Array<Bool like Idx<3>> = [true, false, true]
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let r = method_for(zip(flags, xs)) <@> lambda(f, x) -> guard(f, x) |> compute
+// EXPECT: r = [1.0, 0.0, 3.0]

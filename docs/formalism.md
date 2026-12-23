@@ -1634,7 +1634,14 @@ through a variable-less array expression of runtime extent, a runtime-extent pla
 beside a compact or sparse slot, and the anonymous ascription `(5 : Idx<3>)` itself,
 whose READS are checked but not the ascription). A plain slot beside a structured one (a compact
 group read by its flat coordinates, a compound or sparse tuple key) is judged
-the same way against its static extent. Compact, compound, sparse and ragged
+the same way against its static extent. The axis of a PER-GROUP RESULT --
+`let s = method_for(gv) <@> lambda(r) -> reduce(r, (+)) |> compute` over a
+`group_by`, a partial fold of the grouped value, `extents(gk)` -- is an anonymous
+slot too, counted by position: 0 .. the number of groups - 1. A value of an
+`EnumIdx` type, integer or text, does not index it (BL4003): the value is a key,
+as it is in `gv(p)`, and the axis has no keys. State the key type,
+`let s: Array<Float64 like R> = ...`, and `s(p)` reads p's group; a position is a
+plain integer. Compact, compound, sparse and ragged
 slots keep their own disciplines (a compact group's LITERAL coordinates are range-checked at
 compile time, each against the group's extent); compiler-synthesized buffers and indices (`let rec`
 prefixes, which read zero past the prefix by design, reduce desugars, AD
@@ -4172,7 +4179,9 @@ the base case; together they characterize when the two entry points coincide.
     `zero` at a sum type -- or at a composite with such a part, or with an
     array part whose shape is not static -- is refused (BL7004 in code
     generation, the same refusal in the interpreter).
-- `guard(p, c)` — `c` if p, else zeros of c's shape; `guard(p, guard(q, c)) ≡
+- `guard(p, c)` — `c` if p, else zeros of c's shape. `p` is one `Bool`, as the
+  condition of an `if` is: a number, a String, a tuple, a function or an array (a
+  mask included) is BL3001. `guard(p, guard(q, c)) ≡
   guard(p && q, c)`; exhaustive guards compose to plain choice.
 - `c₁ <|> c₂` — first non-zero; associative, idempotent, `M <@> zero` is the
   identity.

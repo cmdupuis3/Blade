@@ -507,8 +507,18 @@ and inferExprInner (env: TypeEnv) (expr: Expr) : TypeResult<TypedExpr> =
             Ok (mkTyped (TExprRead tE) tE.Type))
     | ExprKind.ExprGuard (cond, body) ->
         inferExpr env cond |> Result.bind (fun tC ->
+        // The condition is ONE Bool, as an `if`'s is (inferIfExpr). Left
+        // unchecked, a number went through C++ truthiness, a FUNCTION was a
+        // non-null pointer (always true) and an array reached g++. An open
+        // condition (an unannotated parameter) becomes a Bool here, so its
+        // callers are judged.
+        if cond.Span.StartLine > 0 then setCurrentExprSpan cond.Span
+        unify env.Shared.Subst (IRTScalar ETBool) tC.Type
+        |> Result.mapError (fun _ ->
+            TypeMismatchErr $"the condition of a `guard` must be one Bool, and this one has type {ppIRType (env.Shared.Subst.Resolve tC.Type)}: write a comparison or a Bool value, and call a function to get its answer")
+        |> Result.bind (fun () ->
         inferExpr env body |> Result.bind (fun tB ->
-            Ok (mkTyped (TExprGuard (tC, tB)) tB.Type)))
+            Ok (mkTyped (TExprGuard (tC, tB)) tB.Type))))
     
     // mask(array, pred) -- construct the Bool PRESENCE array over the source's
     // own index space: m(i) = pred(A(i)). mask is the predicate-driven mask

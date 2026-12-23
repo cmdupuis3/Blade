@@ -1,0 +1,23 @@
+// TEST: An integer label reads a grouping by the same labels as a key
+// The integer twin of index-types/777. The labels are 1 and 0 in that order, so a
+// label and the position of its group differ: a per-group result with the key type
+// is indexed by the label, `gv(p, 0)` reads the label's group, and an unannotated
+// result is indexed by position, here the label's written value as an integer.
+// The group of label 1 holds 2.0; the group of label 0 holds 1.0 and 4.0.
+type R = EnumIdx<[1, 0]>
+type I = Idx<3>
+let d: Array<R like I> = [0, 1, 0]
+let v: Array<Float64 like I> = [1.0, 2.0, 4.0]
+let gk = group_keys(d)
+let gv = group_by(v, gk)
+let s: Array<Float64 like R> = method_for(gv) <@> lambda(r) -> reduce(r, (+)) |> compute
+// EXPECT: s = [2.0, 5.0]
+let twice = method_for(range<R>) <@> lambda(p) -> s(p) * 2.0 |> compute
+// EXPECT: twice = [4.0, 10.0]
+let back = method_for(d) <@> lambda(p) -> s(p) |> compute
+// EXPECT: back = [5.0, 2.0, 5.0]
+let firsts = method_for(range<R>) <@> lambda(p) -> gv(p, 0) |> compute
+// EXPECT: firsts = [2.0, 1.0]
+let q = method_for(gv) <@> lambda(r) -> reduce(r, (+)) |> compute
+let by_position = method_for(range<R>) <@> lambda(p) -> q(Int64(p)) |> compute
+// EXPECT: by_position = [5.0, 2.0]

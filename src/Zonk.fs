@@ -1009,14 +1009,29 @@ let private anonPlainSlot (ix: IRIndexType) =
 let private allPlainRecords (at: IRArrayType) =
     at.IndexTypes |> List.forall (fun ix -> isDenseAxisKind ix.IxKind && ix.Symmetry = SymNone && ix.Rank <= 1)
 
+/// THE AXIS OF A PER-GROUP RESULT (`reduce(r, (+))` per row of a group_by,
+/// `extents(gk)`) IS COUNTED BY POSITION: one dense coordinate, 0 .. groups - 1,
+/// judged as an anonymous plain slot. Its kind (IxKGroupOuter) fits none of the
+/// rules below, so every subscript of one was read unchecked. The GROUPED value
+/// itself, which has a group's rows beside that axis, is no such result:
+/// groupReadSubscripts judges it.
+let private asPlainGroupAxes (at: IRArrayType) : IRArrayType =
+    let isGroupAxis (ix: IRIndexType) = ix.IxKind = IxKGroupOuter && ix.Symmetry = SymNone && ix.Rank <= 1
+    if List.exists isGroupAxis at.IndexTypes
+       && not (at.IndexTypes |> List.exists (fun ix -> isRaggedRowKind ix.IxKind)) then
+        { at with IndexTypes = at.IndexTypes |> List.map (fun ix -> if isGroupAxis ix then { ix with Tag = None; IxKind = IxKPlain } else ix) }
+    else at
+
 /// AN IRREPS OR SEQUENCE AXIS IS JUDGED AS AN ANONYMOUS PLAIN ONE. Its `__` tag
 /// carries the axis's parameters (a spec, a kind), and read as a compiler
 /// buffer's name it stood every rule below down: `A(0, 4)` over an axis of 3
 /// read the cell beyond, a write went there, and a view crashed, where the
 /// interpreter fails BL8006. As an anonymous slot its proofs are positional (an
 /// in-range literal, a range parameter whose static bounds fit) and no tag is
-/// trusted, so an index of another spec is checked too.
-let private asGuardedSlots (at: IRArrayType) : IRArrayType =
+/// trusted, so an index of another spec is checked too. (A per-group result's
+/// axis likewise: asPlainGroupAxes.)
+let private asGuardedSlots (arrTy: IRArrayType) : IRArrayType =
+    let at = asPlainGroupAxes arrTy
     let special (ix: IRIndexType) =
         ix.IxKind <> IxKPlain && isDenseAxisKind ix.IxKind && ix.Symmetry = SymNone && ix.Rank <= 1
     if List.exists special at.IndexTypes then
@@ -1032,7 +1047,7 @@ let rec private viewBase (e: TypedExpr) (consumed: int) : (TypedExpr * int * int
     match e.Kind with
     | TExprIndex (b, xs, _) | TExprApp (b, xs) ->
         match b.Type with
-        | ArrayElem bat when allPlainRecords bat && xs.Length <= bat.IndexTypes.Length
+        | ArrayElem bat when allPlainRecords (asPlainGroupAxes bat) && xs.Length <= bat.IndexTypes.Length
                              && not (xs |> List.exists (_.Kind.IsTExprTuple)) ->
             (match b.Kind with
              | TExprVar _ -> Some (b, bat.IndexTypes.Length, consumed + xs.Length)
@@ -1133,6 +1148,27 @@ let rec private pureSelectionExtent (arr: TypedExpr) (span: Blade.Ast.Span) (k: 
         | _ -> None
     | _ -> None
 
+/// The written value of an integer label, as posToKey builds it: a table of
+/// literals read at a pure position. Reading it twice changes nothing.
+let private isKeyRead (e: TypedExpr) : bool =
+    match e.Kind with
+    | TExprIndex ({ Kind = TExprArrayLit (keys, _) }, [ p ], _) -> List.forall isLiteralIndex keys && isPureIndexExpr p
+    | _ -> false
+
+/// A read `w(1)` of a dense halo window at a LITERAL offset, by a window
+/// parameter whose halo has static bounds. The loop over that halo compares the
+/// halo's declared extent with the array's own before it starts (BL8009), when
+/// the array's extent is only known at run time; the comparison finds the read by
+/// its shape, which a guard around the subscript would hide.
+let private isStaticHaloRead (a: TypedExpr) : bool =
+    match a.Kind, subscriptGuardCtx.Value with
+    | (TExprApp ({ Kind = TExprVar (_, wid, _) } as w, [ o ]) | TExprIndex ({ Kind = TExprVar (_, wid, _) } as w, [ o ], _)), Some ctx ->
+        (match w.Type with
+         | IRTIdxTagged (_, IRefNamed t) ->
+             t.StartsWith (haloWinTagPrefix + "d:") && isLiteralIndex o && ctx.RangeFedBounds.ContainsKey wid
+         | _ -> false)
+    | _ -> false
+
 /// Wrap the unproven subscripts of one (zonked) read in their guards.
 /// `boundTemp`: `arr` is the `__arr` binding zonkExpr made of an array
 /// expression (a user read, not a compiler buffer).
@@ -1218,13 +1254,32 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
         let checkedBlock (a: TypedExpr) (conds: TypedExpr list) =
             let cond = conds |> List.reduce (fun l r -> mkAt a (TExprBinOp (Blade.Ast.Elementwise, Blade.Ast.OpAnd, l, r)) boolTy)
             mkAt a (TExprBlock ([ TStmtExpr (mkAt a (TExprConstraintCheck (cond, "BL8006", "index out of bounds: a position outside its ragged row")) IRTUnit) ], Some a)) a.Type
+        // Slot k is the axis of a per-group result (asPlainGroupAxes).
+        let isGroupAxis (k: int) =
+            at.IndexTypes[k].IxKind = IxKPlain
+            && (match arr.Type with
+                | ArrayElem written -> written.IndexTypes[k].IxKind = IxKGroupOuter
+                | _ -> false)
+        // An integer EnumIdx VALUE subscripting a slot of ANOTHER type (an
+        // anonymous axis) is observed: its key is the position read there. Not
+        // on a per-group axis: there the value names a GROUP, as it does in
+        // `gv(p)`, its written value counts none, and the two would answer with
+        // different groups. Refused, as a text label is.
+        let observed (k: int) (a: TypedExpr) =
+            match intEnumKeysOfType a.Type, subscriptGuardCtx.Value with
+            | Some (tag, _), Some ctx when isGroupAxis k ->
+                ctx.EnumKeyErrors.Add((a.Span, $"a value of the EnumIdx type '{tag}' does not index a per-group result, whose axis is counted by position: give the result its key type, `let s: Array<Float64 like {tag}> = ...`, and index that, or write the position itself (`Int64(..)` of the value is its written value)"))
+                a
+            | Some (tag, keys), _ when at.IndexTypes[k].Tag <> Some tag -> posToKey keys a
+            | _ -> a
         let raggedFlat =
             rank = 2 && idxs.Length = 2 && isRagged at.IndexTypes[1] && pureRow arr
             && ((Blade.IRPrint.tryEvalIntIR at.IndexTypes[0].Extent).IsSome || arr.Kind.IsTExprVar)
             && isPureIndexExpr idxs[0] && isPureIndexExpr idxs[1]
             && not idxs[1].Kind.IsTExprWildcard && not (mentionsReservedName idxs[1])
         let raggedFlatCheck (i: TypedExpr) =
-            let j = idxs[1]
+            // the coordinate the read uses: a label's written value
+            let j = observed 1 (idxs[1])
             let rowTy = mkArrayLike { at with IndexTypes = [ at.IndexTypes[1] ] }
             let row = mkAt i (TExprIndex (arr, [ i ], None)) rowTy
             checkedBlock i (outerConds arr at i @ inRange j j (mkAt j (TExprExtents row) intTy))
@@ -1240,12 +1295,7 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
         List.mapi (fun k (a: TypedExpr) ->
             if owned k a then a else
             let ix = at.IndexTypes[k]
-            // An integer EnumIdx VALUE subscripting a slot of ANOTHER type (an
-            // anonymous axis) is observed: its key is the position read there.
-            let a =
-                match intEnumKeysOfType a.Type with
-                | Some (tag, keys) when ix.Tag <> Some tag -> posToKey keys a
-                | _ -> a
+            let a = observed k a
             match enumKeyOrdinal ix a with
             | Some ord -> ord
             | None ->
@@ -1253,7 +1303,7 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
             // a group_by): that axis is counted by position, and the text of a
             // label is none. The grouped value itself takes one (groupReadSubscripts).
             (match a.Type, subscriptGuardCtx.Value with
-             | LabelType (tag, _), Some ctx when ix.IxKind = IxKGroupOuter ->
+             | LabelType (tag, _), Some ctx when ix.IxKind = IxKGroupOuter || isGroupAxis k ->
                  ctx.EnumKeyErrors.Add((a.Span, $"a label of '{tag}' does not index a per-group result, whose axis is counted by position: give the result its key type, `let s: Array<Float64 like {tag}> = ...`, and index that"))
              | _ -> ())
             // THE RAGGED INNER COORDINATE (formalism 3.10): checked at run
@@ -1264,8 +1314,12 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
             match k with
             | 0 when raggedFlat -> raggedFlatCheck a
             | 1 when raggedFlat -> a
-            | 0 when rank = 1 && isRagged ix && pureRow arr && isPureIndexExpr a
+            | 0 when rank = 1 && isRagged ix && pureRow arr && (isPureIndexExpr a || isKeyRead a)
                      && not a.Kind.IsTExprWildcard && not (mentionsReservedName a) -> raggedCurriedCheck a
+            // A halo's window read of a per-group result whose group count is a
+            // run-time value: the halo loop's own comparison covers it.
+            | _ when isGroupAxis k && not boundTemp && arr.Kind.IsTExprVar
+                     && (Blade.IRPrint.tryEvalIntIR ix.Extent).IsNone && isStaticHaloRead a -> a
             | _ ->
             // A LITERAL position into a plain slot with NO static extent --
             // `m(5)` with `m: T^1`, or `m: Array<Float64 like Idx<n>>` (formalism
@@ -1653,7 +1707,7 @@ let private needsBoundArray (arr: TypedExpr) (idxs: TypedExpr list) : bool =
                           && not (idxs |> List.exists (_.Kind.IsTExprTuple))
                           && (arrayExtentExpr arr arr.Span 0).IsNone
                           && not (isPackElement arr) ->
-        List.zip idxs (List.truncate idxs.Length at.IndexTypes)
+        List.zip idxs (List.truncate idxs.Length (asPlainGroupAxes at).IndexTypes)
         |> List.exists (fun (a, ix) ->
             ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1
             && isPositionType a.Type
