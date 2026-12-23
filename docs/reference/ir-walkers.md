@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-581 hand-written IR walkers in src/: 174 in state 2, 385 in state 3, 21 open findings, 1 unclassified.
+581 hand-written IR walkers in src/: 174 in state 2, 386 in state 3, 21 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -177,7 +177,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenFusion.fs | `visitStatementSpine` | 17 | 2 | generic descent |
 | src/CodeGenFusion.fs | `rewriteByNameOperands/f` | 21 | 2 | generic descent |
 | src/CodeGenFusion.fs | `forcedAliasClosure/go` | 11 | 3 | spine -- closes forced ids over DeferredAliasOf and deferred IRVar aliases; default acc = "end of the alias chain", safe because the closure only grows the excluded set namedComputeSlotOf consults |
-| src/CodeGenLibrary.fs | `moduleValueRefusal/writtenIn` | 29 | open | default at line 646 |
+| src/CodeGenLibrary.fs | `moduleValueRefusal/writtenIn` | 29 | 3 | channel -- every node of a function, through iterIRExpr, and the functions it reaches by a module value's name; default () = "this node writes nothing", safe because it only words a refusal already decided |
 | src/CodeGenLibrary.fs | `moduleValueRefusal/root` | 6 | 3 | spine -- the root name of a place, through its subscripts, views and lets; default None = "no name to report", safe because it only words a refusal already decided |
 | src/CodeGenLoopNest.fs | `kernelBodyContainsInnerLoop` | 9 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `flattenAssocOp` | 5 | 3 | spine -- flattens a chain of ONE commutative-associative op at one mode into operands; default [expr] = "an operand, not this op", safe because each operand is rendered whole by the caller |
