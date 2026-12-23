@@ -13,6 +13,8 @@ The seven structural plans, 01 to 07, have [their own page](structural/README.md
 | `plan-ad-combinators.md` | the same page | joins, `>>=`; `compound` and `<\|:>` in reverse |
 | `plan-match-statements.md` | [match.md](../features/match.md); the `while` guard in [recursive-array-storage.md](../features/recursive-array-storage.md) | function clauses, `converged_at`, several patterns per arm |
 | `plan-rec-array-windowing.md`, `plan-rec-array-windowing-p2.md` | [recursive-array-storage.md](../features/recursive-array-storage.md) | elementwise results during the sweep, writing rows to a file |
+| `plan-toolchain-packaging.md` | [toolchain.md](../features/toolchain.md) | setup presets, a Linux check that runs programs |
+| `plan-group-rowmap-ungroup.md` | [sql.md §7c](../features/sql.md#7c-segmentsa-filesa-ungroup--structural-groupings-of-a-segmented-axis) | `ungroup` of a key grouping, a scatter (section 5.4, gap G138); more kernel shapes (G137, G139) |
 
 ## The sections cited
 

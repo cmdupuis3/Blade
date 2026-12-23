@@ -46,7 +46,7 @@ Optional dependencies, all probed by `doctor`:
 * **CUDA** — nvcc (+ MSVC Build Tools on Windows)
 
 Configuration is env vars or a `blade.toolchain.json` beside the binary (env
-wins per key); see [docs/plans/plan-toolchain-packaging.md](docs/plans/plan-toolchain-packaging.md).
+wins per key); see [docs/features/toolchain.md](docs/features/toolchain.md).
 
 ## Current State
 
