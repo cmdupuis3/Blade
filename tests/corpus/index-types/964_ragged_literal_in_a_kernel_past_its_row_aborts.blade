@@ -1,0 +1,8 @@
+// TEST: A cell past the row of a kernel's own ragged literal aborts (aborts)
+// Gap G597: the literal is read under the check any ragged array has.
+// ABORT: error[BL8006]: index out of bounds: a position outside its ragged row
+type Two = Idx<2>
+let bad = method_for(range<Two>) <@> lambda(i) -> {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    r(0, i)
+} |> compute

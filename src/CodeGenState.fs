@@ -2543,6 +2543,16 @@ let deferredCaptureSentinel (id: IRId) (resolved: string) : string option =
         Some token
     | _ -> None
 
+/// A refusal that counts only if its sentinel reaches the translation unit: it
+/// joins the queue settleStreamedValueLeaks settles, so a render that is made and
+/// then discarded costs nothing (exprError refuses, and warns, at the render).
+/// `token` is the identifier rendered in place, `BLADE_CODEGEN_ERROR_..`.
+let deferredExprError (token: string) (msg: string) : string =
+    let entry = (token, msg, (currentDeclCell ()).Value)
+    let cell = streamedLeaksCell ()
+    if not (List.contains entry cell.Value) then cell.Value <- cell.Value @ [entry]
+    token
+
 /// Settle the deferred leaks against the finished translation unit: each whose
 /// sentinel actually appears becomes a BL7004 refusal (spanned at the
 /// declaration that rendered it) and an `#error` appended to the unit.

@@ -278,6 +278,18 @@ let rec private genFuncBodyScoped
     // and so never needs this reconciliation; the binary `<&!>` chain, whose
     // typing IS nested, still does.
     let mutable currentTupleChildren = ctx.TupleChildren
+    // The context a statement's arms are rendered in (below): the body's own,
+    // less the deferred maps the statement has forced already.
+    let mutable armBase = ctx
+    // A conditional's arm that needs statements (statementArmsOf, gap G591:
+    // `1.0 + (if p then tot(guard(q, a)) else 0.0)`, a `match` case, an `if` a let
+    // binds) is emitted as a body of its own, with its own allocation scope,
+    // inside a lambda called in its place, as the arms of a returned scalar `if`
+    // are. An expression without one renders as it always did.
+    let exprToCpp (names: Map<IRId, string>) (e: IRExpr) : string =
+        exprToCppWithArms (fun scope arm ->
+            let armCtx = { armBase with VarNames = scope; GroupedArrays = currentGrouped; TupleChildren = currentTupleChildren }
+            calledLambda (irTypeToCpp (inferExprType arm)) (genFuncBody armCtx builder scope "" arm)) names e
     // Indentation for genApplyCombinator emissions: the function body lives one
     // level deeper than the function declaration's ctx.Indent.
     let bodyIndent = ctx.Indent + 1
@@ -316,6 +328,7 @@ let rec private genFuncBodyScoped
         // Every allocation emitted while THIS let renders is owned by it (see
         // setAllocOwner); the fold overwrites the stamp each iteration.
         setAllocOwner (Some id)
+        armBase <- { ctx with DeferredComputations = stmtDeferred }
         let varName = (localVarName id)
         // Collapse stacked IRCompute wrappers before dispatching. `compute` is
         // idempotent at inference, but IR construction can stack the user's
@@ -1261,7 +1274,7 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
         if not (List.isEmpty (namedComputeSlotsOfStmt value)) then emitBodyComputeLet (id, value) else
         let formed = closureFormationForces id value
         if not formed.IsEmpty then formedClosures.Add id |> ignore
-        let ids = (moduleDeferredReadsOf value @ formed) |> List.distinct
+        let ids = (moduleDeferredReadsOf (outsideStatementArms currentNames value) @ formed) |> List.distinct
         if List.isEmpty ids then emitBodyLetCore ctx currentDeferred (id, value) else
         setAllocOwner (preludeOwner id value)
         let forceCtx = { ctx with VarNames = currentNames; Indent = bodyIndent; GroupedArrays = currentGrouped; TupleChildren = currentTupleChildren
@@ -1651,18 +1664,8 @@ or return a scalar and materialize at the call site"
             // arms refused above.
             let retTy = irTypeToCpp (inferExprType retExpr)
             let armIife (arm: IRExpr) =
-                let lines = genFuncBody { ctx with VarNames = currentNames; GroupedArrays = currentGrouped; TupleChildren = currentTupleChildren } builder currentNames "" arm
-                // The arm's body is joined onto one line when no line of it holds
-                // `//`; otherwise each line keeps its own line (an IIFE may span
-                // lines), so neither an emitter comment (`// flat elementwise:
-                // ...`, `...;  // private-memo v1: ...`) nor a string literal
-                // holding `//` swallows the rest of the ternary (g++ "expected ':'
-                // before ';'", BL9002). Nothing is cut out of a line.
-                if lines |> List.exists (fun l -> l.Contains "//") then
-                    let body = lines |> List.map (fun l -> l.TrimEnd()) |> String.concat "\n"
-                    $"[&]() -> {retTy} {{\n{body}\n}}()"
-                else
-                    $"""[&]() -> {retTy} {{ {String.concat " " (lines |> List.map (fun l -> l.Trim()))} }}()"""
+                genFuncBody { ctx with VarNames = currentNames; GroupedArrays = currentGrouped; TupleChildren = currentTupleChildren } builder currentNames "" arm
+                |> calledLambda retTy
             // The CONDITION runs on every call: a deferred module value it reads
             // by name (a whole-array argument `h(g)`, a positional read -- the
             // body of a fused composition stage `st1` substituted into `st2`'s
@@ -1671,7 +1674,8 @@ or return a scalar and materialize at the call site"
             // inside its own body (gap: failure-contract/426, BL9002 "'g' was
             // not declared", the memo's holder sat only in the else arm).
             let (condForce, condNames) =
-                match moduleDeferredReadsOf cond with
+                armBase <- { ctx with DeferredComputations = currentDeferred; DeferredAliasOf = currentAliasOf }
+                match moduleDeferredReadsOf (outsideStatementArms currentNames cond) with
                 | [] -> ([], currentNames)
                 | ids ->
                     let (code, ctxF) =
@@ -1679,6 +1683,7 @@ or return a scalar and materialize at the call site"
                             { ctx with VarNames = currentNames; Indent = ctx.Indent + 1; GroupedArrays = currentGrouped; TupleChildren = currentTupleChildren
                                        DeferredComputations = currentDeferred; DeferredAliasOf = currentAliasOf }
                             builder "__retdef" ids
+                    armBase <- ctxF
                     (code, ctxF.VarNames)
             let retStr = $"(({exprToCpp condNames cond}) ? {armIife thenE} : {armIife elseE})"
             let retVarName = $"__ret{builder.FreshId()}"
@@ -1717,11 +1722,12 @@ or return a scalar and materialize at the call site"
                     // forcing`): moduleDeferredReadsOf skips a bare name, and
                     // the return named a module map main never declares
                     // (BL9002); it is forced here like any other read of it.
-                    ((moduleDeferredReadsOf retExpr)
+                    ((moduleDeferredReadsOf (outsideStatementArms currentNames retExpr))
                      @ (match retExpr with
                         | IRVar (rid, _) | IRCompute (IRVar (rid, _)) when Map.containsKey rid currentDeferred -> [ rid ]
                         | _ -> []))
             let stmts = stmts @ retForce
+            armBase <- retCtx
             let currentNames = retCtx.VarNames
             let retStr = exprToCpp currentNames retExpr
             // `return t` where a body let bound `t` to a JOINED reduce: the
@@ -1890,9 +1896,14 @@ and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: 
     // call result is registered with the frame there); the call names them.
     // A bare map argument is bound under `|> compute` (a body let must be
     // forced; the call would materialize it anyway).
+    // A computed `<$>` stage over an array in the argument slot (gap G590) has no
+    // C++ expression either: its call is split even when it is the one argument
+    // that may fail.
+    let isStageArg (a: IRExpr) = a.IsIRCompute && (Blade.IRLift.arrayStageInPlace a).IsSome
+    let argType (a: IRExpr) = if isStageArg a then computedMemberType ctx a else inferExprType a
     let splitOrderedArgs (v: IRExpr) : (IRId * IRExpr) list * IRExpr =
         match v with
-        | IRApp (f, args, ty) when callNeedsArgumentOrder ctx args ->
+        | IRApp (f, args, ty) when callNeedsArgumentOrder ctx args || List.exists isStageArg args ->
             let (pre, args') =
                 args |> List.indexed |> List.fold (fun (pre, acc) (k, a) ->
                     if memberMayFail ctx a then
@@ -1901,7 +1912,7 @@ and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: 
                             match a with
                             | IRApplyCombinator _ | IRComposeApply _ -> IRCompute a
                             | a -> a
-                        (pre @ [ (tmp, bound) ], acc @ [ IRVar (tmp, inferExprType a) ])
+                        (pre @ [ (tmp, bound) ], acc @ [ IRVar (tmp, argType a) ])
                     // a rebindable name before an argument that may write is
                     // read at its position too (nameReadBeforeLaterWrite: L10,
                     // reviewer N1); the body let of a name is the `auto` alias

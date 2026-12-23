@@ -22,6 +22,79 @@ open Blade.CodeGenExpr
 let exprToCppCtx (ctx: CodeGenContext) (expr: IRExpr) : string =
     exprToCpp ctx.VarNames expr
 
+/// THE ARMS OF AN EXPRESSION THAT NEED STATEMENTS (gap G591): the arms of its
+/// `if`s, `match`es, scalar guards and scalar choices that compute an array
+/// guard, or a `<$>` stage over an array, on the way to a SCALAR
+/// (`1.0 + (if p then tot(guard(q, a)) else 0.0)`; IRLift.armNeedsStatements).
+/// The array may be evaluated only where its arm is taken, so it cannot move
+/// ahead of the statement, and a C++ conditional has no room for it: each such
+/// arm is rendered as statements inside a lambda called in its place. (`p && r`
+/// is an `if` here: the lift makes it one when `r` needs a let.) Each arm
+/// comes with the names in scope there. An arm that holds storage is left out
+/// (nothing would own the array after the branch): the array guard in it is
+/// refused where it is rendered.
+let internal statementArmsOf (names: Map<IRId, string>) (e: IRExpr) : (IRExpr * Map<IRId, string>) list =
+    if not (Blade.IRLift.armNeedsStatements e) then [] else
+    let found = System.Collections.Generic.List<IRExpr * Map<IRId, string>>()
+    // collects the conditional arms on the way down; every other node hands its children on (childrenOf), so nothing is skipped
+    let rec go (names: Map<IRId, string>) (e: IRExpr) : unit =
+        let arm (names: Map<IRId, string>) (a: IRExpr) =
+            let ty = inferExprType a
+            if Blade.IRLift.armNeedsStatements a && not (isUnitValue a) && Blade.Optimize.holdsNoStorage ty then found.Add (a, names)
+            else go names a
+        match e with
+        | IRIf (c, t, f) ->
+            go names c
+            arm names t
+            arm names f
+        | IRMatch (s, cases) ->
+            go names s
+            for c in cases do
+                // the binders' names as renderMatchExpr declares them
+                let names' = patternBoundIds c.Pattern |> Set.fold (fun m id -> Map.add id $"__match_{id}" m) names
+                c.Guard |> Option.iter (arm names')
+                arm names' c.Body
+        | IRGuard (c, b) ->
+            go names c
+            arm names b
+        | IRChoice (l, r) ->
+            arm names l
+            arm names r
+        | IRLet (id, v, b) ->
+            go names v
+            go (Map.add id (localVarName id) names) b
+        | e -> childrenOf e |> List.iter (go names)
+    go names e
+    List.ofSeq found
+
+/// `e` without the arms rendered as statements of their own: what the
+/// statement around them reads. An arm forces its own reads, where it runs.
+let internal outsideStatementArms (names: Map<IRId, string>) (e: IRExpr) : IRExpr =
+    match statementArmsOf names e with
+    | [] -> e
+    | arms ->
+        e |> rewriteTopDown (fun n ->
+            if arms |> List.exists (fun (a, _) -> obj.ReferenceEquals (a, n)) then ValueSome (IRLit IRLitUnit) else ValueNone)
+
+/// `e` as C++ text, each of its statement arms as `renderArm` renders it.
+let internal exprToCppWithArms (renderArm: Map<IRId, string> -> IRExpr -> string) (names: Map<IRId, string>) (e: IRExpr) : string =
+    match statementArmsOf names e with
+    | [] -> exprToCpp names e
+    | arms -> exprToCppCore (arms |> List.map (fun (a, scope) -> (a, renderArm scope a))) names e
+
+/// Statements that end in a `return`, as a lambda called in place. The lines are
+/// joined onto one when none of them holds `//` or a directive; otherwise each
+/// keeps its own line (a lambda may span lines), so neither an emitter comment
+/// (`// flat elementwise: ...`, `...;  // private-memo v1: ...`) nor a string
+/// literal holding `//` swallows the rest of the expression (g++ "expected ':'
+/// before ';'", BL9002). Nothing is cut out of a line.
+let internal calledLambda (retTy: string) (lines: string list) : string =
+    if lines |> List.exists (fun l -> l.Contains "//" || l.TrimStart().StartsWith "#") then
+        let body = lines |> List.map (fun l -> l.TrimEnd()) |> String.concat "\n"
+        $"[&]() -> {retTy} {{\n{body}\n}}()"
+    else
+        $"""[&]() -> {retTy} {{ {String.concat " " (lines |> List.map (fun l -> l.Trim()))} }}()"""
+
 /// Render an IRExpr with a contains-substitution map active. Intended for a
 /// mask renderer that walks its predicate, hoists builds for each hoistable
 /// contains, builds the substitution map, and then calls this function to
@@ -8071,7 +8144,12 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
             [extentsDecl; allocDecl] @ initCode
 
 /// Generate code for a scalar binding
-let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: IRType) : string list =
+let rec genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: IRType) : string list =
+    genScalarBindingWith (exprToCppCtx ctx) ctx name value ty
+
+/// genScalarBinding with the value's text from `exprToCppCtx` as given (a value
+/// with statement arms, gap G591).
+and internal genScalarBindingWith (exprToCppOf: IRExpr -> string) (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: IRType) : string list =
     let ind = indentStr ctx
     // Defense for upstream type-inference cache misses: when the binding's
     // declared type is IRTInfer or IRTUnit but the value isn't actually
@@ -8123,7 +8201,7 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
             [ ind + renderUnitStmts emptySubst ctx.VarNames value ]
         else
             // Genuinely unit-valued: emit as expression statement
-            let valueStr = exprToCppCtx ctx value
+            let valueStr = exprToCppOf value
             [$"{ind}{valueStr};"]
     | _ ->
         // Array-typed bindings render as Array<T,N>/Ragged<T> wrappers when the
@@ -8249,7 +8327,7 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
             match resolvedTy with
             | ArrayElem arr when producesWrapper -> cppArrayTypeStr arr
             | _ -> irTypeToCpp resolvedTy
-        let valueStr = exprToCppCtx ctx value
+        let valueStr = exprToCppOf value
         // Deterministic deallocation, site 3: `let r = f(a)` where the CALLEE
         // allocated the pool. Restricted to FreshPool callees -- a NotFresh return
         // may hand back its own parameter, so `r.data == a.data` and registering

@@ -1,0 +1,9 @@
+// TEST: Cells Of A Squaring Stage Are Not The Operand's Unit (rejects)
+// ERROR: BL3006
+// Gap G651: the stage's cells are meters^2, as the map's are, so adding one to a
+// length is refused.
+Unit meters
+let d: Array<Float64<meters> like Idx<2>> = [4.0, 2.0]
+let far = sort(d, lambda(x: Float64<meters>) -> x)
+let squares = (lambda(x) -> x * x) <$> far |> compute
+let bad = squares(0) + far(0)

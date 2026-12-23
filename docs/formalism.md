@@ -3816,6 +3816,10 @@ the `f` of `f <$> c` is an instance at c's cell type, as it is as the kernel of
 `method_for(c) <@> f`: two stages may use one declaration at two types. Each
 generic part of a composition `f >> g` is an instance too.
 
+The cells of `f <$> c` are what f returns, as for that map: a number with the
+unit f's body computes from the cell's, a tuple, a struct. An f that returns an
+array for a cell is refused (BL3007): `method_for(c) <@> f` has its axes.
+
 A `<$>` stage over an UNCOMPUTED guard or choice is accepted only where the laws
 of 10.4 and the stage over the computed value give the same cells: §10.4, "A
 stage over an uncomputed guard or choice" (BL4022).

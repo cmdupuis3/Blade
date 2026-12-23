@@ -3656,7 +3656,7 @@ and inferBinOpCore env mode op left right : TypeResult<TypedExpr> =
             noteStagedReynolds env tC
             match functorMapInheritError env tF tC with
             | Some e -> Error e
-            | None -> Ok (mkTyped (TExprFunctorMap (tF, tC)) outputType)))
+            | None -> outputType |> Result.map (mkTyped (TExprFunctorMap (tF, tC)))))
 
     | OpArrayProd ->
         inferArrayProdOp env left right mode op
@@ -4682,8 +4682,8 @@ and inferApplyObjectForSection (env: TypeEnv) (objInfo: TypedObjectForInfo) (rR:
                     match functorMapParamClash env f acc |> Option.orElseWith (fun () -> functorMapInheritError env f acc) with
                     | Some e -> Error e
                     | None ->
-                        let outputType = functorMapOutputType env f acc
-                        Ok (mkTyped (TExprFunctorMap (f, acc)) outputType)))
+                        functorMapOutputType env f acc
+                        |> Result.map (mkTyped (TExprFunctorMap (f, acc)))))
             funcs |> List.rev |> List.fold applyFmap (Ok comp)
         | OpChoice ->
             // object_for(<|>) <@> (c1, c2, ...) -> left-fold producing TExprChoice

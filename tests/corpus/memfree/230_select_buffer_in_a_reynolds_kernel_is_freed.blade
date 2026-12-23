@@ -1,0 +1,12 @@
+// TEST: Memfree Select Buffer In A Reynolds Kernel Is Freed
+// Gap G648: a `reynolds` kernel is written out once a permutation, never called;
+// each copy of its block frees the buffer of its `if` with array-literal arms.
+type A = Array<Float64 like Idx<2>>
+let xs: A = [1.0, 5.0]
+let ys: A = [1.0, 5.0]
+let r = method_for(xs, ys) <@> reynolds(lambda(x, y) -> {
+    let a: A = if x > 4.0 then [x, y] else [y, x]
+    a(0) * 2.0 + a(1)
+}) |> compute
+// a cell is g(x, y) + g(y, x): 3 + 3, 11 + 11, 15 + 15
+// EXPECT: r = [[6.0, 22.0], [22.0, 30.0]]

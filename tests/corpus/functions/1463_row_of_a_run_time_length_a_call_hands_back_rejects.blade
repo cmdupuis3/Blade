@@ -1,0 +1,16 @@
+// TEST: A Row Of A Run-Time Length A Call Hands Back Is Refused (rejects)
+// Gap G561's own program: the row `pick` returns has a length only the run
+// knows and the generated code has no name for it (G562). It is the coded
+// refusal `method_for(m, d) <@> pick` gets, not an undeclared C++ name (BL9002).
+// REJECT-AT: codegen
+// ERROR-CONTAINS: the row kernel returns an array whose length cannot be known before the loop runs
+// WARN-CODEGEN: the row kernel returns an array whose length cannot be known before the loop runs
+function pick(v: T^1, w: T^1) -> T^1 = w
+function dbl(row: T^1) -> T^1 = row * 2.0
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n4 = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+let s3 = Float64([1.0, 2.0, 3.0])
+let d4 = Float64(1..(n4 + 1)) |> compute
+let m = Float64([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+let d = (method_for(s3, d4) <@> lambda(a, b) -> a * b) |> compute
+let r = method_for(m, d) <@> lambda(a, b) -> dbl(pick(a, b)) |> compute

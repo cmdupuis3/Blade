@@ -1,0 +1,24 @@
+// TEST: Memfree Call Arm Beside A Literal Arm Is Freed
+// Gap G646: an `if` or `match` with an array literal in one arm is one buffer; an
+// arm that is a call copies its result into it. The call's array is freed after
+// the copy, and so is the array of a literal argument of that call. `same` hands
+// its argument back: `xs` is never freed.
+type I = Idx<2>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+let xs: A = [7.0, 8.0]
+function half(u: A) -> A = u * 0.5
+function same(u: A) -> A = u
+function trip(k: Int64) -> Float64 = {
+    let a: A = if k % 2 == 0 then [1.0, 2.0] else half(xs)
+    let b: A = if k % 2 == 0 then [1.0, 2.0] else same(xs)
+    let c: A = if k % 2 == 0 then [1.0, 2.0] else half([2.0, 4.0])
+    let d: A = match k % 2 with
+        | 0 -> [1.0, 2.0]
+        | _ -> half(xs)
+    a(0) + b(1) + c(1) + d(1)
+}
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> trip(k), (+))
+// 20 trips of 1 + 2 + 2 + 2 and 20 of 3.5 + 8 + 2 + 4
+// EXPECT: total = 490.0
+// EXPECT: xs = [7.0, 8.0]

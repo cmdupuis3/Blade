@@ -328,7 +328,7 @@ let rec private rawBinOpOperandType (e: IRExpr) : IRType option =
 /// computed (`tot(guard(p, a))`, gap G331): it is an array of its body's type
 /// (`typeOf`'s rule, TypeVia: a choice's left operand, a fallback's right one),
 /// and unanswered it taught `tot` nothing (BL6001). A scalar one keeps None.
-// WALKER: spine -- follows an array guard / choice / fallback, under compute, to the operand that carries its type; default = the known or raw-binop type, else None = "type unknown", from which a call site learns nothing (BL6001 at validation)
+// WALKER: spine -- follows an array guard / choice / fallback / stage, under compute, to the operand that carries its type; default = the known or raw-binop type, else None = "type unknown", from which a call site learns nothing (BL6001 at validation)
 let rec hmArgType (e: IRExpr) : IRType option =
     let arrayOnly (t: IRType option) =
         match t |> Option.map stripUnits with
@@ -341,6 +341,14 @@ let rec hmArgType (e: IRExpr) : IRType option =
         | IRBinOp (IRElementwise, _, _, _, _) -> rawBinOpOperandType e
         | IRGuard (_, x) | IRChoice (x, _) | IRFallback (_, x) -> arrayOnly (hmArgType x)
         | IRCompute x -> arrayOnly (hmArgType x)
+        // a `<$>` stage over an array (gap G590) is an array of what the stage
+        // returns; a stage whose own result is still a type variable teaches
+        // nothing
+        | IRFunctorMap (f, x) ->
+            (match arrayOnly (hmArgType x) |> Option.map stripUnits, stageCellType f with
+             | Some (ArrayElem arr), Some cell when isClosedCellType cell ->
+                 Some (mkArrayLike { arr with ElemType = cell })
+             | _ -> None)
         | _ -> None
 
 /// Collect call sites of HM-polymorphic functions.

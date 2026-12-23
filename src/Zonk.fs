@@ -1434,6 +1434,49 @@ let private isStaticHaloRead (a: TypedExpr) : bool =
          | _ -> false)
     | _ -> false
 
+/// A subscript that a second evaluation repeats exactly: a pure index, or a
+/// guard block over one (`{ check(0 <= i < n); i }`, the outer coordinate's own
+/// guard), which repeats the same check.
+let private isRepeatableIndex (x: TypedExpr) : bool =
+    isPureIndexExpr x
+    || (match x.Kind with
+        | TExprBlock (stmts, Some v) ->
+            isPureIndexExpr v
+            && stmts |> List.forall (function
+                | TStmtExpr { Kind = TExprConstraintCheck _ } -> true
+                | _ -> false)
+        | _ -> false)
+
+/// An array expression that a second evaluation repeats exactly: a name, a
+/// struct field or tuple member of one, rows of one at repeatable subscripts, or
+/// a choice of those under a pure condition. The check of a ragged cell read
+/// spells its row a second time; anything else is bound first (boundRaggedRead).
+let rec private isRepeatableRow (e: TypedExpr) : bool =
+    match e.Kind with
+    | TExprVar _ -> true
+    | TExprField (b, _, _)
+    | TExprTupleIndex (b, { Kind = TExprLit (Blade.Ast.LitInt _) }) -> isRepeatableRow b
+    | TExprIndex (f, xs, _) -> isRepeatableRow f && xs |> List.forall isRepeatableIndex
+    | TExprApp (f, xs) ->
+        (match f.Type with ArrayElem _ -> true | _ -> false)
+        && isRepeatableRow f && xs |> List.forall isRepeatableIndex
+    | TExprIf (c, t, f) -> isPureCondExpr c && isRepeatableRow t && isRepeatableRow f
+    | _ -> false
+
+/// An array whose own extents can be read off it: a repeatable row that is no
+/// subscripted view.
+let private hasOwnExtents (e: TypedExpr) : bool =
+    match e.Kind with
+    | TExprIndex _ | TExprApp _ -> false
+    | _ -> isRepeatableRow e
+
+/// The inner axis of a ragged array. (A group_by result's rows are materialized
+/// as plain arrays and keep their own discipline.)
+let private isRaggedAxis (ix: IRIndexType) : bool =
+    match ix.IxKind with
+    | IxKRaggedInline | IxKRagged | IxKRaggedOpaque -> true
+    | _ -> false
+
 /// Wrap the unproven subscripts of one (zonked) read in their guards.
 /// `boundTemp`: `arr` is the `__arr` binding zonkExpr made of an array
 /// expression (a user read, not a compiler buffer).
@@ -1467,33 +1510,8 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
         // on the OUTER subscript of a flat read `u(i, j)`: C++ evaluates an
         // operator[]'s argument before the call, so the check runs before the
         // row view exists. A curried read `u(i)(j)` checks on `j`. Only for row
-        // expressions that are safe to evaluate twice.
-        // A guard block over a pure index (`{ check(0 <= i < n); i }`, the
-        // outer coordinate's own guard) is pure too: evaluating it again
-        // repeats the same check.
-        let pureGuarded (x: TypedExpr) =
-            isPureIndexExpr x
-            || (match x.Kind with
-                | TExprBlock (stmts, Some v) ->
-                    isPureIndexExpr v
-                    && stmts |> List.forall (function
-                        | TStmtExpr { Kind = TExprConstraintCheck _ } -> true
-                        | _ -> false)
-                | _ -> false)
-        let rec pureRow (e: TypedExpr) =
-            match e.Kind with
-            | TExprVar _ -> true
-            | TExprIndex (f, xs, _) -> pureRow f && xs |> List.forall pureGuarded
-            | TExprApp (f, xs) ->
-                (match f.Type with ArrayElem _ -> true | _ -> false)
-                && pureRow f && xs |> List.forall pureGuarded
-            | _ -> false
-        let isRagged (ix: IRIndexType) =
-            match ix.IxKind with
-            // (A group_by result's rows are materialized as plain arrays and keep
-            // their own discipline.)
-            | IxKRaggedInline | IxKRagged | IxKRaggedOpaque -> true
-            | _ -> false
+        // expressions that are safe to evaluate twice (isRepeatableRow; a read
+        // of any other is bound first, boundRaggedRead).
         let intTy = IRTScalar ETInt64
         let boolTy = IRTScalar ETBool
         let mkAt (a: TypedExpr) k ty = mkTypedSpan k ty a.Span
@@ -1507,18 +1525,34 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
             match Blade.IRPrint.tryEvalIntIR baseAt.IndexTypes[0].Extent with
             | Some n -> inRange i i (mkAt i (TExprLit (Blade.Ast.LitInt n)) intTy)
             | None ->
-                match baseArr.Kind with
-                | TExprVar _ ->
-                    let r = baseAt.IndexTypes.Length
-                    let exts =
-                        if r = 1 then mkAt i (TExprExtents baseArr) intTy
-                        else mkAt i (TExprTupleIndex (mkAt i (TExprExtents baseArr) (IRTTuple (List.replicate r intTy)),
-                                                      mkAt i (TExprLit (Blade.Ast.LitInt 0L)) intTy)) intTy
-                    inRange i i exts
-                | _ -> []
+                if not (hasOwnExtents baseArr) then [] else
+                let r = baseAt.IndexTypes.Length
+                let exts =
+                    if r = 1 then mkAt i (TExprExtents baseArr) intTy
+                    else mkAt i (TExprTupleIndex (mkAt i (TExprExtents baseArr) (IRTTuple (List.replicate r intTy)),
+                                                  mkAt i (TExprLit (Blade.Ast.LitInt 0L)) intTy)) intTy
+                inRange i i exts
         let checkedBlock (a: TypedExpr) (conds: TypedExpr list) =
             let cond = conds |> List.reduce (fun l r -> mkAt a (TExprBinOp (Blade.Ast.Elementwise, Blade.Ast.OpAnd, l, r)) boolTy)
             mkAt a (TExprBlock ([ TStmtExpr (mkAt a (TExprConstraintCheck (cond, "BL8006", "index out of bounds: a position outside its ragged row")) IRTUnit) ], Some a)) a.Type
+        // The same check on a coordinate that is evaluated once: an impure one
+        // is bound inside its own subscript, as guardIndex binds it.
+        let checkedOnce (a: TypedExpr) (condsOf: TypedExpr -> TypedExpr list) =
+            match subscriptGuardCtx.Value with
+            | Some ctx when not (isPureIndexExpr a || isKeyRead a) ->
+                let vid = ctx.FreshId ()
+                let name = $"__sub{vid}"
+                let v = mkAt a (TExprVar (name, vid, None)) a.Type
+                let tb : TypedBinding = {
+                    Name = name; VarId = vid; Type = a.Type
+                    Identity = None; IsMutable = false; IsLetMut = false; Value = a
+                    SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
+                match (checkedBlock v (condsOf v)).Kind with
+                | TExprBlock (check, final) -> mkAt a (TExprBlock (TStmtLet tb :: check, final)) a.Type
+                | _ -> a
+            | None when not (isPureIndexExpr a || isKeyRead a) ->
+                Blade.Failure.internalError "zonk" "an impure ragged subscript needs a guard binding, but zonk ran without a SubscriptGuardCtx (only TypeCheck.checkModule may zonk a module)"
+            | _ -> checkedBlock a (condsOf a)
         // Slot k is the axis of a per-group result (asPlainGroupAxes).
         let isGroupAxis (k: int) =
             at.IndexTypes[k].IxKind = IxKPlain
@@ -1537,17 +1571,28 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
                 a
             | Some (tag, keys), _ when at.IndexTypes[k].Tag <> Some tag -> posToKey keys a
             | _ -> a
-        let raggedFlat =
-            rank = 2 && idxs.Length = 2 && isRagged at.IndexTypes[1] && pureRow arr
-            && ((Blade.IRPrint.tryEvalIntIR at.IndexTypes[0].Extent).IsSome || arr.Kind.IsTExprVar)
-            && isPureIndexExpr idxs[0] && isPureIndexExpr idxs[1]
+        let raggedCell =
+            rank = 2 && idxs.Length = 2 && isRaggedAxis at.IndexTypes[1] && isRepeatableRow arr
+            && ((Blade.IRPrint.tryEvalIntIR at.IndexTypes[0].Extent).IsSome || hasOwnExtents arr)
             && not idxs[1].Kind.IsTExprWildcard && not (mentionsReservedName idxs[1])
+        // (a halo window's read at a literal offset keeps its shape, as below)
+        let raggedFlat =
+            raggedCell && isRepeatableIndex idxs[1] && not idxs[0].Kind.IsTExprWildcard
+            && (isPureIndexExpr idxs[0] || (isPositionType idxs[0].Type && not (isStaticHaloRead idxs[0])))
+        // An inner coordinate that must be evaluated once is checked in its own
+        // subscript, after the row's (a read whose row coordinate the inner one
+        // could change is bound instead, boundRaggedRead).
+        let raggedInnerOnce =
+            raggedCell && isRepeatableIndex idxs[0] && not (isRepeatableIndex idxs[1])
+            && isPositionType idxs[1].Type && not (isStaticHaloRead idxs[1])
+        let raggedConds (i: TypedExpr) (j: TypedExpr) =
+            let rowTy = mkArrayLike { at with IndexTypes = [ at.IndexTypes[1] ] }
+            let row = mkAt i (TExprIndex (arr, [ i ], None)) rowTy
+            outerConds arr at i @ inRange j j (mkAt j (TExprExtents row) intTy)
         let raggedFlatCheck (i: TypedExpr) =
             // the coordinate the read uses: a label's written value
             let j = observed 1 (idxs[1])
-            let rowTy = mkArrayLike { at with IndexTypes = [ at.IndexTypes[1] ] }
-            let row = mkAt i (TExprIndex (arr, [ i ], None)) rowTy
-            checkedBlock i (outerConds arr at i @ inRange j j (mkAt j (TExprExtents row) intTy))
+            checkedOnce i (fun i -> raggedConds i j)
         let raggedCurriedCheck (j: TypedExpr) =
             let outer =
                 match arr.Kind with
@@ -1556,7 +1601,7 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
                      | ArrayElem bat when bat.IndexTypes.Length = 2 -> outerConds b bat i
                      | _ -> [])
                 | _ -> []
-            checkedBlock j (outer @ inRange j j (mkAt j (TExprExtents arr) intTy))
+            checkedOnce j (fun j -> outer @ inRange j j (mkAt j (TExprExtents arr) intTy))
         List.mapi (fun k (a: TypedExpr) ->
             if owned k a then a else
             let ix = at.IndexTypes[k]
@@ -1579,7 +1624,9 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
             match k with
             | 0 when raggedFlat -> raggedFlatCheck a
             | 1 when raggedFlat -> a
-            | 0 when rank = 1 && isRagged ix && pureRow arr && (isPureIndexExpr a || isKeyRead a)
+            | 1 when raggedInnerOnce -> checkedOnce a (fun j -> raggedConds (observed 0 (idxs[0])) j)
+            | 0 when rank = 1 && isRaggedAxis ix && isRepeatableRow arr
+                     && (isPureIndexExpr a || isKeyRead a || (isPositionType a.Type && not (isStaticHaloRead a)))
                      && not a.Kind.IsTExprWildcard && not (mentionsReservedName a) -> raggedCurriedCheck a
             // A halo's window read of a per-group result whose group count is a
             // run-time value: the halo loop's own comparison covers it.
@@ -2000,6 +2047,100 @@ let private boundArrayRead (arr: TypedExpr) (idxs: TypedExpr list) (nodeTy: IRTy
         let read = mkTypedSpan (mkRead v (guardSubscriptsPlainAt true v idxs)) nodeTy arr.Span
         mkTypedSpan (TExprBlock ([ TStmtLet tb ], Some read)) nodeTy arr.Span
     | None -> mkTypedSpan (mkRead arr (guardSubscripts arr idxs)) nodeTy arr.Span
+
+/// THE READ OF A RAGGED CELL WHOSE CHECK CANNOT SPELL ITS ROW A SECOND TIME
+/// (gap G642): `make()(1, j)`, `make()(1)(j)`, `pair(k)[0](1, j)`,
+/// `t.rows(i, next())`. The inner coordinate is checked against its row's own
+/// length, so what a second evaluation would repeat is bound first, once, in
+/// written order -- the call (never its row alone: whoever frees the call's
+/// result needs the name of all of it), then the coordinates:
+/// `{ let __arrN = make(); __arrN({ check; 1 }, j) }`. None where the read needs
+/// no block (guardSubscripts judges it in place) or is not one of these.
+let private boundRaggedRead (arr: TypedExpr) (idxs: TypedExpr list) (nodeTy: IRType)
+                            (mkRead: TypedExpr -> TypedExpr list -> TypedExprKind) : TypedExpr option =
+    let isArrayRead (f: TypedExpr) = match f.Type with ArrayElem _ -> true | _ -> false
+    // the coordinates of the views `arr` is made of, outermost first
+    let rec viewCoordinates (e: TypedExpr) : TypedExpr list =
+        match e.Kind with
+        | TExprIndex (b, xs, _) -> viewCoordinates b @ xs
+        | TExprApp (b, xs) when isArrayRead b -> viewCoordinates b @ xs
+        | TExprField (b, _, _) | TExprTupleIndex (b, { Kind = TExprLit (Blade.Ast.LitInt _) }) -> viewCoordinates b
+        | _ -> []
+    let isCell =
+        match arr.Type with
+        | ArrayElem at when at.IndexTypes.Length = idxs.Length ->
+            (match at.IndexTypes with
+             | [ row ] -> isRaggedAxis row
+             | [ _; row ] -> isRaggedAxis row
+             | _ -> false)
+        | _ -> false
+    if not isCell then None else
+    let coords = viewCoordinates arr @ idxs
+    let inner = List.last idxs
+    let outer = List.take (coords.Length - 1) coords
+    match subscriptGuardCtx.Value with
+    | Some ctx when coords |> List.forall (fun a ->
+                        isPositionType a.Type && not a.Kind.IsTExprWildcard && not (mentionsReservedName a))
+                    && not (isStaticHaloRead inner)
+                    && not (isRepeatableRow arr && List.exists isStaticHaloRead outer)
+                    // judged in place: the check may spell the row again, and the
+                    // inner coordinate cannot change which row that is
+                    && not (isRepeatableRow arr && (isRepeatableIndex inner || outer |> List.forall isLiteralIndex)) ->
+        let stmts = System.Collections.Generic.List<TypedStmt>()
+        let bind (prefix: string) (e: TypedExpr) : TypedExpr =
+            let vid = ctx.FreshId ()
+            let name = $"{prefix}{vid}"
+            stmts.Add(TStmtLet {
+                Name = name; VarId = vid; Type = e.Type
+                Identity = None; IsMutable = false; IsLetMut = false; Value = e
+                SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None })
+            mkTypedSpan (TExprVar (name, vid, None)) e.Type e.Span
+        // with one coordinate that must be evaluated once, every other keeps its
+        // place in the order
+        let mayChange = coords |> List.exists (isRepeatableIndex >> not)
+        let coord (a: TypedExpr) =
+            if isLiteralIndex a || (not mayChange && isRepeatableIndex a) then a
+            else
+                let v = bind "__sub" a
+                // a compiler's name is no proof here
+                (match v.Kind with TExprVar (_, vid, _) -> ctx.Positions.Add vid |> ignore | _ -> ())
+                v
+        // `e` with what must be evaluated once replaced by the name bound to it;
+        // None = an expression no binding here can name
+        let rec named (e: TypedExpr) : TypedExpr option =
+            match e.Kind with
+            | TExprVar (name, _, _) -> if isCompilerArrayName name then None else Some e
+            | TExprField (b, f, slot) -> named b |> Option.map (fun b -> { e with Kind = TExprField (b, f, slot) })
+            | TExprTupleIndex (b, ({ Kind = TExprLit (Blade.Ast.LitInt _) } as k)) ->
+                named b |> Option.map (fun b -> { e with Kind = TExprTupleIndex (b, k) })
+            | TExprIndex (b, xs, id) ->
+                named b |> Option.map (fun b -> { e with Kind = TExprIndex (b, List.map coord xs, id) })
+            | TExprApp (b, xs) when isArrayRead b ->
+                named b |> Option.map (fun b -> { e with Kind = TExprApp (b, List.map coord xs) })
+            // a row boundArrayRead made of a call's result: its binding goes first
+            | TExprBlock ([ TStmtLet tb ], Some row) when tb.Name.StartsWith "__arr" && ctx.IsCompilerName tb.Name ->
+                stmts.Add(TStmtLet tb)
+                (match row.Kind with
+                 | TExprIndex (b, xs, id) when b.Kind.IsTExprVar -> Some { row with Kind = TExprIndex (b, List.map coord xs, id) }
+                 | TExprApp (b, xs) when b.Kind.IsTExprVar -> Some { row with Kind = TExprApp (b, List.map coord xs) }
+                 | _ -> None)
+            | _ when not mayChange && isRepeatableRow e -> Some e
+            // the checker judged a literal's cell at literal coordinates (BL4003)
+            | TExprArrayLit _ when List.forall isLiteralIndex coords -> None
+            | _ ->
+                match IR.stripUnits e.Type with
+                // a ROW is bound where a call hands it over; a row an `if` with an
+                // impure condition picks has no C++ declaration (gap G656)
+                | ArrayElem at when at.IndexTypes.Length = 1 && isRaggedAxis at.IndexTypes[0] && not e.Kind.IsTExprApp -> None
+                | ArrayElem _ | IRTNamed _ | IRTTuple _ -> Some (bind "__arr" e)
+                | _ -> None
+        match named arr with
+        | None -> None
+        | Some arr' ->
+            let idxs' = List.map coord idxs
+            let read = mkTypedSpan (mkRead arr' (guardSubscriptsPlainAt true arr' idxs')) nodeTy arr.Span
+            Some (mkTypedSpan (TExprBlock (List.ofSeq stmts, Some read)) nodeTy arr.Span)
+    | _ -> None
 
 /// G208 (1): the subscripts of an ASSIGNMENT TARGET whose array is an
 /// expression needsBoundArray would bind for a read (`(if c then a else b)(k)
@@ -2465,7 +2606,10 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
                     (boundArrayRead f' args'' (zt expr.Type) (fun a xs -> TExprApp (a, xs))).Kind
                 elif isTarget && needsBoundArray f' args'' then
                     TExprApp (f', guardTargetSubscripts f' args'')
-                else TExprApp (f', guardSubscripts f' args'')
+                else
+                    match (if isTarget then None else boundRaggedRead f' args'' (zt expr.Type) (fun a xs -> TExprApp (a, xs))) with
+                    | Some read -> read.Kind
+                    | None -> TExprApp (f', guardSubscripts f' args'')
             | fty ->
                 // G190 (a), the ARGUMENT case: a parameter whose leading slot
                 // is an OPAQUE RaggedIdx (`a: Array<T like RaggedIdx<_>>`, a
@@ -2525,7 +2669,10 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
                 (boundArrayRead arr' idxs' (zt expr.Type) (fun a xs -> TExprIndex (a, xs, id))).Kind
             elif isTarget && needsBoundArray arr' idxs' then
                 TExprIndex (arr', guardTargetSubscripts arr' idxs', id)
-            else TExprIndex (arr', guardSubscripts arr' idxs', id)
+            else
+                match (if isTarget then None else boundRaggedRead arr' idxs' (zt expr.Type) (fun a xs -> TExprIndex (a, xs, id))) with
+                | Some read -> read.Kind
+                | None -> TExprIndex (arr', guardSubscripts arr' idxs', id)
         | TExprField (obj, fld, idx) -> TExprField (z obj, fld, idx)
         // Collections
         | TExprTuple es -> TExprTuple (zs es)

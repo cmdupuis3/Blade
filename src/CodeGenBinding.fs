@@ -772,16 +772,26 @@ let internal stagedArrayType (ctx: CodeGenContext) (value: IRExpr) : IRType opti
                 | Some t -> Some t
                 | None -> (match inferExprType f with FuncElem (_, r) -> Some r | _ -> None)
             match arrayOf c, cellTy with
-            | Some (ArrayElem arr), Some t when (match stripUnits t with IRTScalar _ -> true | _ -> false) ->
+            | Some (ArrayElem arr), Some t when isClosedCellType t ->
                 Some (mkArrayLike { arr with ElemType = t })
             | Some (ArrayElem _ as at), _ -> Some at
             | _ -> None
         | IRChoice (l, _) -> arrayOf l
         | IRGuard (_, b) -> arrayOf b
         | _ -> (match stripUnits (inferExprType e) with ArrayElem _ as t -> Some t | _ -> None)
-    match value with
-    | IRCompute (IRFunctorMap _) | IRFunctorMap _ -> arrayOf value
+    match Blade.IRLift.stripComputes value with
+    | IRFunctorMap _ as stage -> arrayOf stage
     | _ -> None
+
+/// The type a computed member is bound at: a name's own, and a `<$>` stage's
+/// ARRAY type, which `inferExprType` does not answer (gap G590).
+let internal computedMemberType (ctx: CodeGenContext) (c: IRExpr) : IRType =
+    match c with
+    | IRVar (_, t) -> t
+    | _ ->
+        match stagedArrayType ctx c with
+        | Some t -> t
+        | None -> inferExprType c
 
 /// Read a name at its own position of an ordered emission
 /// (CodeGenExprSupport.nameReadBeforeLaterWrite): `auto <tmp> = <name>;` and
@@ -1001,8 +1011,8 @@ and materializeLiteralMembers (ctx: CodeGenContext) (builder: IRBuilder) (name: 
         | IRVar _ | IRCompute (IRVar _) when not inTuple -> e
         | leaf ->
             match explicitComputeTupleMember accCtx leaf with
-            | Some c -> bindTemp c (inferExprType c)
-            | None when bareDeferredTupleMember accCtx leaf -> bindTemp leaf (inferExprType leaf)
+            | Some c -> bindTemp c (computedMemberType accCtx c)
+            | None when bareDeferredTupleMember accCtx leaf -> bindTemp leaf (computedMemberType accCtx leaf)
             | None -> leaf
     match value with
     | IRArrayLit _ | IRStructLit _ ->
@@ -1384,8 +1394,8 @@ and genBindingDispatch (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
         // positionally in it (`x(0) = g(1)`) is forced first, at the
         // statement, as in every other binding. (A write THROUGH a deferred
         // binding is refused at lowering, BL4005, gap G60.)
-        let (forceCode, ctx) = forceDeferredPositionalReads ctx builder ($"{name}__def") binding.Value
-        let code = [$"{ind}{(exprToCppCtx ctx binding.Value)};"]
+        let (forceCode, ctx) = forceDeferredPositionalReads ctx builder ($"{name}__def") (outsideStatementArms ctx.VarNames binding.Value)
+        let code = [$"{ind}{(exprToCppWithArms (genStatementArm ctx builder) ctx.VarNames binding.Value)};"]
         let ctx' = addVarName binding.Id name ctx
         (forceCode @ code, ctx')
 
@@ -1668,15 +1678,16 @@ and genScalarExprBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
     // the condition.
     | IRIf _ when ifNeedsMemberOrder ctx binding.Value ->
         genMemberOrderedIfBinding ctx binding builder
-    // A SCALAR `if` at main's top level with an array guard inside an arm
-    // (`if p then tot(guard(q, a)) else 0.0`, gap G331): the lift bound the
-    // guard to a let INSIDE the arm (an untaken arm evaluates nothing), and a
-    // C++ conditional expression has no room for the array it is computed into,
-    // so each arm is emitted in its own branch, as an array-valued arm is.
+    // An `if` at main's top level with an array guard, or a `<$>` stage over an
+    // array (gap G590), inside an arm (`if p then tot(guard(q, a)) else 0.0`,
+    // gap G331): the lift bound it to a let INSIDE the arm (an untaken arm
+    // evaluates nothing), and a C++ conditional expression has no room for the
+    // array it is computed into, so each arm is emitted in its own branch, as an
+    // array-valued arm is.
     // (In a function body the return arm of genFuncBodyScoped does this.)
     | IRIf (_, t, f) when (currentAllocScope ()).IsNone
-                          && (match stripUnits binding.Type with IRTScalar _ -> true | _ -> false)
-                          && (existsIRExpr IRLift.isArrayGuard t || existsIRExpr IRLift.isArrayGuard f) ->
+                          && (match stripUnits binding.Type with IRTScalar ETUnit | IRTUnit -> false | IRTScalar _ | ArrayElem _ | IRTTuple _ -> true | _ -> false)
+                          && (IRLift.armNeedsStatements t || IRLift.armNeedsStatements f) ->
         genMemberOrderedIfBinding ctx binding builder
     // A call whose argument is an explicit compute of an unforced array,
     // `f(m1 |> compute, 2.0)` (gap G57): the arguments are evaluated left to
@@ -1715,7 +1726,8 @@ and genScalarExprBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
     // below; this pre-pass covers reads nested in binops / ifs / calls / match.
     // After forcing, those bases are no longer in DeferredComputations, so the
     // IRIndex arm's guard falls through to the plain by-name render.
-    let (forceCode, ctx) = forceDeferredPositionalReads ctx builder ($"{name}__def") binding.Value
+    // (An arm rendered as statements of its own forces its reads itself.)
+    let (forceCode, ctx) = forceDeferredPositionalReads ctx builder ($"{name}__def") (outsideStatementArms ctx.VarNames binding.Value)
     let prepend (code, ctx') = (forceCode @ code, ctx')
     // Check if it's a tuple of deferred computations
     prepend <|
@@ -1751,9 +1763,46 @@ and genScalarExprBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
         (forceCode @ code, ctx')
     | _ ->
         // Scalar expressions including tuples, field access, match, bind, pure
-        let code = genScalarBinding ctx name binding.Value binding.Type
+        let code = genScalarBindingWith (exprToCppWithArms (genStatementArm ctx builder) ctx.VarNames) ctx name binding.Value binding.Type
         let ctx' = addVarName binding.Id name ctx
         (code, ctx')
+
+/// An arm of a conditional that needs statements (statementArmsOf, gap G591), as
+/// a lambda called in its place: the arm's let chain through the ordinary let
+/// path, then the scalar it ends in. The lets are a scope of their own, run and
+/// left once: the one pass of a loop's body (genForRangeBinding), with the same
+/// escape analysis and the same per-let owners, so an array the arm computes is
+/// freed at the lambda's end and one that leaves it (a write to an outer name)
+/// is not. (A function body renders its arms with genFuncBody instead.)
+and genStatementArm (ctx: CodeGenContext) (builder: IRBuilder) (names: Map<IRId, string>) (arm: IRExpr) : string =
+    let armCtx = { ctx with VarNames = names; Indent = ctx.Indent + 1 }
+    let resultTy = inferExprType arm
+    let (lets, final) = unrollLetChain arm
+    let resultId = builder.FreshId()
+    let lets =
+        lets @ [ (resultId, final) ]
+        |> List.collect (fun (id, v) ->
+            let (hoisted, v') = hoistFreshPoolCallArgs builder v
+            hoisted @ [ (id, v') ])
+    let escapes = computeScopeEscapes armCtx LoopScope lets
+    let allocDepth = allocScopeDepth ()
+    pushAllocScope SLoop escapes
+    noteLeavingLets (literalsLeavingScope armCtx LoopScope lets)
+    try
+        let (code, ctxA) =
+            lets |> List.fold (fun (accCode, accCtx) (id, value) ->
+                setAllocOwner (Some id)
+                let tmp : IRBinding =
+                    { Id = id; Name = localVarName id; Type = (if id = resultId then resultTy else inferExprType value)
+                      Value = value; IsConst = true; IsMutable = false }
+                let (lines, ctx') = genBinding accCtx tmp builder
+                (accCode @ lines, addVarName id (localVarName id) ctx')) ([], armCtx)
+        setAllocOwner None
+        let frees = popAllocScopeFrees (indentStr armCtx)
+        if Map.containsKey resultId ctxA.DeferredComputations then
+            exprError "unevaluated computation used as value - use |> compute"
+        else calledLambda (irTypeToCpp resultTy) (code @ frees @ [ $"{indentStr armCtx}return {localVarName resultId};" ])
+    finally truncateAllocScopeStack allocDepth
 
 /// This emitter's view of deferred binders for the SHARED member-order
 /// predicates (IRLift.DeferredView; Codex second look of W4-1, finding 4):
@@ -1939,12 +1988,8 @@ and genMemberOrderedTupleBinding (ctx: CodeGenContext) (binding: IRBinding) (bui
                 if Map.containsKey tmp.Id ctx'.DeferredComputations then refused.Value <- true
                 ((accCode @ code, ctx'), IRVar (tmp.Id, ty))
             match explicitComputeTupleMember accCtx leaf with
-            | Some c ->
-                let ty = match c with IRVar (_, t) -> t | _ -> inferExprType c
-                bindTemp (IRCompute c) ty
-            | None when bareDeferredTupleMember accCtx leaf ->
-                let ty = match leaf with IRVar (_, t) -> t | _ -> inferExprType leaf
-                bindTemp (IRCompute leaf) ty
+            | Some c -> bindTemp (IRCompute c) (computedMemberType accCtx c)
+            | None when bareDeferredTupleMember accCtx leaf -> bindTemp (IRCompute leaf) (computedMemberType accCtx leaf)
             | None when arrayGuardMember leaf ->
                 let g = stripComputeWrappers leaf
                 bindTemp (IRCompute g) (inferExprType g)
@@ -2070,9 +2115,7 @@ and genOrderedCallBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: I
                     let (c, ctx') = genBinding accCtx tmp builder
                     (accCode @ c, ctx', acc @ [ IRVar (tmp.Id, ty) ])
                 match explicitComputeTupleMember accCtx a with
-                | Some c ->
-                    let ty = match c with IRVar (_, t) -> t | _ -> inferExprType c
-                    bindTemp (IRCompute c) ty
+                | Some c -> bindTemp (IRCompute c) (computedMemberType accCtx c)
                 | None ->
                     match a with
                     | IRVar (id, _) when Map.containsKey id accCtx.DeferredComputations ->

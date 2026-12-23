@@ -613,19 +613,17 @@ and private stageWalk (a: BladeArray) (staticElem: IRType option) (wrappers: IRE
 
 /// The element type a stage stack stores (applyWrappersToValue,
 /// forceComposeMeth), first source that answers: the STATIC type of the
-/// forced expression (a scalar element type, units included; IR.typeOf types
+/// forced expression (a cell type, units included; IR.typeOf types
 /// a staged node `f <$> c` by f's return type, an alias by its binding's
-/// array type); the declared scalar return type of the LAST kernel applied
+/// array type); the declared cell return type of the LAST kernel applied
 /// (the stack is innermost-first; a composition `IRCompose (k, f)` ends with
 /// f); the kind of the first computed cell when it differs from the input's
 /// (a generic kernel); else the input's element type.
 and private stageResultElem (staticElem: IRType option) (wrappers: IRExpr list) (inputElem: IRType) (firstCell: Value option) : IRType =
-    let isScalarType (t: IRType) =
-        match stripUnits t with
-        | IRTScalar _ | IRTIdxTagged (IRTScalar _, _) -> true
-        | _ -> false
+    // (a tuple or a struct is a cell too, G651: stored under the input's type,
+    // the pair a stage makes of a number was written into a store of numbers)
     match staticElem with
-    | Some s when isScalarType s -> s
+    | Some s when isClosedCellType s -> s
     | _ ->
     // WALKER: spine -- follows IRCompose to the last stage's declared scalar return; default typeOf/resolveKernel or None = "unknown", safe because stageResultElem then falls back to the first cell's kind, then the input's element type
     let rec declaredRet (w: IRExpr) : IRType option =
@@ -633,10 +631,10 @@ and private stageResultElem (staticElem: IRType option) (wrappers: IRExpr list) 
         | IRCompose (_, f) -> declaredRet f
         | _ ->
             match (try Some (typeOf w) with _ -> None) with
-            | Some (FuncElem (_, ret)) when isScalarType ret -> Some ret
+            | Some (FuncElem (_, ret)) when isClosedCellType ret -> Some ret
             | _ ->
                 match resolveKernel w with
-                | Some rk when isScalarType rk.Callable.RetType -> Some rk.Callable.RetType
+                | Some rk when isClosedCellType rk.Callable.RetType -> Some rk.Callable.RetType
                 | _ -> None
     match wrappers |> List.tryLast |> Option.bind declaredRet with
     | Some ret -> ret
@@ -656,14 +654,14 @@ and private stageResultElem (staticElem: IRType option) (wrappers: IRExpr list) 
     | _ -> inputElem
 
 /// The element type of an expression's static IR type, for stageResultElem:
-/// an array type's element, a scalar type itself; None when typeOf cannot
+/// an array type's element, a cell type itself; None when typeOf cannot
 /// answer.
 and private staticElemOf (expr: IRExpr) : IRType option =
     match (try Some (typeOf expr) with _ -> None) with
     | Some t ->
         (match stripUnits t with
          | ArrayElem at -> Some at.ElemType
-         | IRTScalar _ | IRTIdxTagged (IRTScalar _, _) -> Some t
+         | _ when isClosedCellType t -> Some t
          | _ -> None)
     | None -> None
 

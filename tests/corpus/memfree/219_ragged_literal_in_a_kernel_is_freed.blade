@@ -1,0 +1,18 @@
+// TEST: Memfree Ragged Literal In A Kernel
+// Gap G597: a kernel's ragged literal of computed cells is freed once a cell, by
+// the called body for a map and by the block for a fold's kernel.
+type Trips = Idx<40>
+let ones = method_for(range<Trips>) <@> lambda(k) -> Float64(1.0) |> compute
+let mapped = method_for(ones) <@> lambda(x) -> {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[x], [x * 2.0, x * 3.0]]
+    r(0, 0) + r(1, 1)
+} |> compute
+let a = reduce(mapped, (+))
+// 40 * 4
+// EXPECT: a = 160.0
+let b = reduce(ones, lambda(p, x) -> {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[x], [x * 2.0, x * 3.0]]
+    p + r(1, 0)
+})
+// 1 + 39 * 2
+// EXPECT: b = 79.0

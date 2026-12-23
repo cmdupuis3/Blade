@@ -2831,6 +2831,26 @@ let rec functorWrapperRetType (w: IRExpr) : IRType option =
     | IRCompose (_, f) -> functorWrapperRetType f
     | _ -> resolveCallable w |> Option.map _.RetType
 
+/// Is `t` the type of ONE CELL a stage may yield (G651): a number, a Bool, a
+/// text, a tuple, a struct or sum value, under a unit or an index tag? An array
+/// (a row per cell), a function and an open type answer false.
+let rec isCellType (t: IRType) : bool =
+    match t with
+    | IRTScalar _ | IRTTuple _ | IRTNamed _ -> true
+    | Tagged inner -> isCellType inner
+    | _ -> false
+
+/// isCellType of a type that is CLOSED: every member of a tuple is such a cell
+/// too. A callable's declared return type may still hold the declaration's own
+/// variables (a generic `swap(p) = (p[1], p[0])`) or an array member; the
+/// consumers after type checking then keep the type the checker gave the stage.
+let rec isClosedCellType (t: IRType) : bool =
+    match t with
+    | IRTScalar _ | IRTNamed _ -> true
+    | IRTTuple ts -> ts |> List.forall isClosedCellType
+    | Tagged inner -> isClosedCellType inner
+    | _ -> false
+
 /// Beta-reduce one wrapper over `body`: a one-parameter callable's body with
 /// its parameter replaced by `body`; anything else (an unresolved reference,
 /// an `IRCompose`) is applied as a call.
@@ -2880,16 +2900,11 @@ let composeFunctorWrappers (freshId: unit -> IRId) (kernel: IRExpr) (outputType:
                 registerSyntheticCallable { c with Id = freshId (); Body = wrapBody c.Body }) kernel
     // The cells are what the OUTERMOST stage returns (the wrappers are
     // innermost first). An array keeps its shape: a stage whose return type
-    // is not a scalar here (an open one) leaves the element type as typed.
+    // is no cell's here (an open one) leaves the element type as typed.
     let cellTy = List.last wrappers |> functorWrapperRetType
-    let rec isCell (t: IRType) =
-        match t with
-        | IRTScalar _ -> true
-        | Tagged inner -> isCell inner
-        | _ -> false
     let outTy =
         match outputType, cellTy with
-        | ArrayElem arr, Some t when isCell t -> mkArrayLike { arr with ElemType = t }
+        | ArrayElem arr, Some t when isClosedCellType t -> mkArrayLike { arr with ElemType = t }
         | ArrayElem _, _ -> outputType
         | _, Some t -> t
         | _, None -> outputType
@@ -4282,6 +4297,15 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
     | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _
     | IROpaqueExtent | IRRange _ ->
         unreachableTyping "IntValued" expr
+
+/// What one cell of a `<$>` stage `f` is: the result of its last stage, else the
+/// result `f`'s own type names (a function the callable table does not hold yet).
+// follows a composition to its last stage; default = that stage's own result type, None when its type is no function's
+let rec stageCellType (f: IRExpr) : IRType option =
+    match functorWrapperRetType f, f with
+    | Some t, _ -> Some t
+    | None, IRCompose (_, last) -> stageCellType last
+    | None, _ -> (match typeOf f with FuncElem (_, r) -> Some r | _ -> None)
 
 /// THE STORE OF A WHOLE ROW, `g(i) = v` with fewer subscripts than axes: the array, its type and the number of subscripts,
 /// for a plain dense array. Every lane copies v's cells into g's row (gap G512); nothing is shared afterwards.

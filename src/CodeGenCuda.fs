@@ -139,6 +139,8 @@ let cudaDeviceBodyRefusal (declared: Set<IRId>) (names: Map<IRId, string>) (body
     let spell id = Map.tryFind id names |> Option.defaultValue ((localVarName id))
     if not (kernelBodyIsExpressionShaped body) then
         Some "a kernel-local array materialization"
+    elif bindsRaggedLiteral body then
+        Some "a kernel-local ragged literal"
     elif deviceVariableIntPow body then
         Some "an integer `^` with a non-literal exponent (its negative-exponent panic, BL8013, has no device form)"
     elif deviceConstraintCheck body then
@@ -4009,6 +4011,19 @@ let private applyTrailingExtentDims (ctx: CodeGenContext) (tempCtx: CodeGenConte
                                     + "such as a callee's declared return type V<u>^1, which names a rank and a unit but no length. "
                                     + "Drop that return annotation (the length is then traced to the argument it comes from) "
                                     + "or declare it over a concrete index type (Array<Float64<u> like I>)"
+                                let errLine = codegenError ctx "" msg |> String.concat "\n"
+                                ($"0\n{errLine}\n", false)
+                            // A COMPILER-MINTED length no operand carries, alone
+                            // or inside an extent expression, is no C++ name
+                            // either (G561: `__elementwise_inferred_n_6`, BL9002).
+                            | e when existsIRExpr (function
+                                                   | IRParam (pn, _, _) -> pn.StartsWith "__" && pn.Contains "_inferred_n"
+                                                   | _ -> false) e ->
+                                let msg =
+                                    "the row kernel returns an array whose length cannot be known before the loop runs: "
+                                    + "it cannot be traced to one of the rows the kernel is handed. "
+                                    + "Return a row the kernel's own body makes from one of its parameters, "
+                                    + "or declare the returned row over a concrete index type (Array<Float64 like I>)"
                                 let errLine = codegenError ctx "" msg |> String.concat "\n"
                                 ($"0\n{errLine}\n", false)
                             | _ -> (exprToCppCtx tempCtx ix.Extent, false))

@@ -1545,11 +1545,21 @@ let joinedStmts (stmts: string list) : string =
     |> List.filter (fun s -> not (s.StartsWith("//", System.StringComparison.Ordinal)) || s.Contains '\n')
     |> String.concat " "
 
+/// Does the body name a RAGGED or dependent-index LITERAL (gap G597: `lambda(i) ->
+/// { let r = [[1.0], [2.0, 3.0]]; r(1, 0) }`)? The lifted body stores it as any
+/// function's: automatic arrays for plain numbers that stay, else a pool its scope
+/// frees. Inline it would be one pool a cell (materializeInlineForm).
+let bindsRaggedLiteral (body: IRExpr) : bool =
+    body |> existsIRExpr (function
+        | IRLet (_, IRArrayLit (_, at), _) -> isTwoLevelRagged at
+        | _ -> false)
+
 /// Is a kernel with this body CALLED from its nest rather than inlined into it
-/// (the two body rules of routeKernelBodyThroughCall, and a select stored into a
-/// buffer of its own, G631: the called body frees the buffer)?
+/// (the two body rules of routeKernelBodyThroughCall, a ragged literal the body
+/// names, and a select stored into a buffer of its own, G631: the called body
+/// frees the buffer)?
 let kernelBodyNeedsCall (body: IRExpr) : bool =
-    not (kernelBodyIsExpressionShaped body) || bindsFreshCallArray body || holdsSelectBuffer body
+    not (kernelBodyIsExpressionShaped body) || bindsFreshCallArray body || bindsRaggedLiteral body || holdsSelectBuffer body
 
 let routeKernelBodyThroughCall (info: ApplyInfo) (cg: LoopNestCodeGen) : LoopNestCodeGen =
     let namesDeferredModuleValue =

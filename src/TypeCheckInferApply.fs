@@ -941,7 +941,12 @@ and packSpine (env: TypeEnv) (operands: TypedExpr list) : TypedExpr list =
 /// open result replaced the whole type: `sq <$> (reynolds map)` was typed a
 /// scalar, and every lane printed the array as one (a heap pointer). A
 /// wrapper over a map the pipeline fusion composes never reached here.
-and functorMapOutputType (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : IRType =
+/// The cell is what the map `method_for(c) <@> f` types it (G651): a tuple, a
+/// struct and an index value are cells as a number is, and a number carries the
+/// unit f's body computes from the cell's (stageCellUnits). A stage that hands
+/// back an ARRAY per cell would need the row map's extra axes, which no lane
+/// builds for a stage: refused, naming the map that has them.
+and functorMapOutputType (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : TypeResult<IRType> =
     (match env.Shared.Subst.Resolve tF.Type, env.Shared.Subst.Resolve tC.Type with
      | FuncElem ([ p ], _), ArrayElem arr ->
          (match env.Shared.Subst.Resolve p with
@@ -954,14 +959,56 @@ and functorMapOutputType (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : IRType
     match env.Shared.Subst.Resolve tF.Type, env.Shared.Subst.Resolve tC.Type with
     | FuncElem (_, retTy), ArrayElem arr ->
         match env.Shared.Subst.Resolve retTy with
-        | IRTScalar et ->
-            // Array with updated element type. Wrap et as IRTScalar
-            // since arr.ElemType is IRType post-B2.
-            mkArrayLike { arr with ElemType = IRTScalar et }
-        | IRTInfer _ as r -> mkArrayLike { arr with ElemType = r }
-        | r -> r
-    | FuncElem (_, retTy), _ -> retTy
-    | _ -> tC.Type  // fallback: preserve computation type
+        | IRTInfer _ as r -> Ok (mkArrayLike { arr with ElemType = r })
+        | r when isCellType r || (IR.stripUnits r).IsIRTInfer ->
+            let walked =
+                match stageCellUnits env tF with
+                // the `<@>` seam's own deferral (buildApplyBodyUnits): inside a
+                // lambda whose parameters are still open the units are provisional
+                | Error _ when env.InLambdaBody
+                               && (typedExprHasProvisionalUnits env tC || typedExprHasProvisionalUnits env tF) -> Ok None
+                | u -> u
+            walked |> Result.map (fun units ->
+                let cell =
+                    match IR.stripUnits r, units with
+                    | (IRTScalar _ as bare), Some (Some u) -> IRTUnitAnnotated (bare, u)
+                    | (IRTScalar _ as bare), Some None -> bare
+                    | _ -> r
+                mkArrayLike { arr with ElemType = cell })
+        | ArrayElem _ ->
+            Error (BuiltinArgErr "`f <$> c` maps each cell of c to one cell, and this f returns an array for a cell. Write the map, `method_for(c) <@> f`, whose result has the array's axes after c's")
+        | r -> Ok r
+    | FuncElem (_, retTy), _ -> Ok retTy
+    | _ -> Ok tC.Type  // fallback: preserve computation type
+
+/// The unit of the cells a `<$>` stage yields, computed from its BODY as a map
+/// kernel's is (kernelBodyUnits; G651): the body was typed while its parameter
+/// was open, so the units its type carries may be the cell's own where the body
+/// squares it. Some u: what the walk computed (u = None, no claim, is a bare
+/// number, as for the kernel); None: the stage is a declared function of concrete
+/// types, whose signature carries its unit. The parts of a composition `f >> g`
+/// are walked in order, g's parameter at the unit f's cells have. An operation
+/// the units forbid is the map's error.
+and stageCellUnits (env: TypeEnv) (tF: TypedExpr) : TypeResult<UnitSig option option> =
+    let subst = env.Shared.Subst
+    let rec walk (paramUnits: UnitSig option) (stage: TypedExpr) : TypeResult<UnitSig option option> =
+        let resolved = resolveTypedExprDeep env stage
+        match resolved.Kind with
+        | TExprLambda { Params = [ p ]; Body = body } ->
+            let bound = if paramUnits.IsSome then Map.ofList [ (p.VarId, paramUnits) ] else Map.empty
+            kernelBodyUnits env bound body |> Result.map Some
+        | TExprCompose (OpCompose, f, g) ->
+            walk paramUnits f |> Result.bind (fun first ->
+                let handed =
+                    match first, subst.Resolve f.Type with
+                    | Some u, _ -> u
+                    | None, FuncElem (_, r) -> IR.getUnits (subst.Resolve r)
+                    | None, _ -> None
+                walk handed g)
+        | _ -> Ok None
+    match subst.Resolve tF.Type with
+    | FuncElem ([ p ], _) -> walk (IR.getUnits (subst.Resolve p)) tF
+    | _ -> Ok None
 
 /// A parameter whose type is a WRITTEN TUPLE meets the cell its operand hands
 /// it (G622): member by member, as an unannotated parameter takes the cell's
@@ -2434,7 +2481,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                 | IRParam ("?", k, _) when isAbstractAxisExtent e -> Some $"?#{k}"
                 | _ -> None
             let isMintedPlaceholder (e: IRExpr) = (placeholderKey e).IsSome
-            let placeholderFibers : Map<string, IRIndexType> =
+            let placeholderAxes : (string * IRIndexType) list =
                 lambdaInfo.Params
                 |> List.mapi (fun i p ->
                     match IR.stripUnits (env.Shared.Subst.Resolve p.Type) with
@@ -2449,7 +2496,27 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                         else []
                     | _ -> [])
                 |> List.concat
-                |> Map.ofList
+            let placeholderFibers : Map<string, IRIndexType> = Map.ofList placeholderAxes
+            let oneLength (a: IRIndexType) (b: IRIndexType) =
+                match tryEvalIntIR a.Extent, tryEvalIntIR b.Extent with
+                | Some x, Some y -> x = y
+                | _ -> a.Extent = b.Extent
+            // TWO ROWS, ONE PLACEHOLDER (G561): `lambda(a: T^1, b: T^1) -> a *
+            // reduce(b, (+))` gives both parameters, and the result, the one
+            // record minted for `T`. Over rows of two lengths the record does
+            // not say which row the result is as long as; the body does.
+            let sharedByTwoLengths (key: string) =
+                match placeholderAxes |> List.filter (fun (k, _) -> k = key) with
+                | (_, first) :: rest -> rest |> List.exists (fun (_, f) -> not (oneLength first f))
+                | [] -> false
+            // A placeholder an ENCLOSING array carries (a captured parameter of
+            // the function this map is in) names that array's axis, and the
+            // instance fills it in: such a record is left as it is below.
+            let namedOutside (key: string) =
+                lambdaInfo.Captures |> List.exists (fun c ->
+                    match IR.stripUnits (env.Shared.Subst.Resolve c.Type) with
+                    | ArrayElem a -> a.IndexTypes |> List.exists (fun ix -> placeholderKey ix.Extent = Some key)
+                    | _ -> false)
             // A placeholder NO parameter carries: the return is a CALL of a
             // length-preserving callee (`lambda(x) -> unit_scale(center(x))`).
             // Plain application does not unify a callee's parameter into the
@@ -2488,42 +2555,122 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                      | IRLit (IRLitInt _) -> Some ix
                      | _ -> None)
                 | _ -> None
-            let rec spineFiber (e: TypedExpr) (axis: int) (depth: int) : IRIndexType option =
+            //
+            // Where a signature does not say, the BODY does (G561). `dbl(pick(a,
+            // b))` with `pick(v: T^1, w: T^1) -> T^1 = w` stopped at `pick`,
+            // whose result is an open variable both its rows share, and the
+            // output kept `dbl`'s placeholder: `out_extents[1] =
+            // __elementwise_inferred_n_6`, which nothing declares. So a callee
+            // whose body is known is read with its parameters standing for the
+            // arguments, a let-bound name stands for its value, and an
+            // elementwise map or operator is as long as the row it walks (two
+            // co-iterated rows have one length, checked where they meet).
+            // `names`: what the variables of the body being read stand for;
+            // `inCallee`: that body is not the kernel's own, so its names are
+            // not the kernel's parameters. `follow` is false for a record an
+            // ENCLOSING array carries (`namedOutside`), which already has an
+            // answer: it is read from signatures alone, as it always was.
+            let isRowType (t: IRType) =
+                match IR.stripUnits (env.Shared.Subst.Resolve t) with
+                | ArrayElem _ -> true
+                | IRTInfer id -> env.Shared.Subst.GetArityConstraint id |> Option.exists (fun k -> k >= 1)
+                | _ -> false
+            // Of rows walked together, one whose length is a literal; else the last.
+            let coIterated (axes: IRIndexType list) =
+                axes |> List.tryFindBack (fun ix -> (tryEvalIntIR ix.Extent).IsSome) |> Option.orElse (List.tryLast axes)
+            let rec spineFiberIn (follow: bool) (names: Map<IRId, int -> IRIndexType option>) (inCallee: bool) (e: TypedExpr) (axis: int) (depth: int) : IRIndexType option =
                 if depth > 32 then None else
+                let sub (x: TypedExpr) = spineFiberIn follow names inCallee x axis (depth + 1)
+                // A name the program assigns may hold another row later.
+                let bindName (name: string) (vid: IRId) (value: TypedExpr) (names: Map<IRId, int -> IRIndexType option>) =
+                    if not follow || env.Shared.AssignedNames.Contains name then names
+                    else Map.add vid (fun ax -> spineFiberIn follow names inCallee value ax (depth + 1)) names
                 match e.Kind with
-                | TExprVar (pn, _, _) ->
-                    (match paramFiberAxis pn axis with
-                     | Some f -> Some f
-                     | None -> capturedAxis e axis)
-                | TExprBlock (_, Some fe) -> spineFiber fe axis (depth + 1)
-                | TExprLet (_, _, _, b) -> spineFiber b axis (depth + 1)
+                | TExprVar (pn, vid, _) ->
+                    (if inCallee then None else paramFiberAxis pn axis)
+                    |> Option.orElseWith (fun () -> capturedAxis e axis)
+                    |> Option.orElseWith (fun () -> Map.tryFind vid names |> Option.bind (fun at -> at axis))
+                | TExprBlock (stmts, Some fe) ->
+                    let names =
+                        stmts |> List.fold (fun ns s ->
+                            match s with
+                            | TStmtLet b when b.SubBindings.IsEmpty -> bindName b.Name b.VarId b.Value ns
+                            | _ -> ns) names
+                    spineFiberIn follow names inCallee fe axis (depth + 1)
+                | TExprLet (name, vid, v, b) -> spineFiberIn follow (bindName name vid v names) inCallee b axis (depth + 1)
+                | TExprCompute x | TExprUnaryOp (_, x) | TExprArrayNegate x | TExprArrayConjugate x | TExprSort (x, _) when follow -> sub x
+                | TExprApply info when follow && not info.IsComposeApply && info.KernelOutputRank = 0 && info.KernelTDims.IsEmpty
+                                       && info.KernelInputRanks |> List.forall ((=) 0)
+                                       && (info.Arrays.Length = 1 || info.IsCoIteration) ->
+                    capturedAxis e axis
+                    |> Option.orElseWith (fun () ->
+                        info.Arrays
+                        |> List.filter (fun a -> match IR.stripUnits (env.Shared.Subst.Resolve a.Type) with ArrayElem at -> not at.IsVirtual | _ -> true)
+                        |> List.choose sub
+                        |> coIterated)
+                | TExprBinOp (Elementwise, _, l, r) when follow ->
+                    [ l; r ] |> List.filter (fun x -> isRowType x.Type) |> List.choose sub |> coIterated
+                | TExprIf (_, t, f) when follow ->
+                    (match sub t, sub f with
+                     | Some a, Some b when oneLength a b -> Some a
+                     | _ -> None)
                 | TExprApp (f, args) ->
+                    // the callee's body, its parameters standing for the arguments
+                    let byBody () =
+                        match calleeDeclId env f |> Option.bind (witnessInlineFn env) with
+                        | Some (paramIds, body) when follow && paramIds.Length = args.Length ->
+                            let bound =
+                                List.zip paramIds args
+                                |> List.map (fun (pid, a) -> (pid, fun ax -> spineFiberIn follow names inCallee a ax (depth + 1)))
+                                |> Map.ofList
+                            spineFiberIn follow bound true body axis (depth + 1)
+                        | _ -> None
                     (match env.Shared.Subst.Resolve f.Type with
                      | FuncElem (paramTys, retTy) ->
                          (match IR.stripUnits (env.Shared.Subst.Resolve retTy) with
                           | ArrayElem rArr when axis < rArr.IndexTypes.Length ->
                               let rec_ = rArr.IndexTypes[axis]
-                              if not (isMintedPlaceholder rec_.Extent) then None
+                              if not (isMintedPlaceholder rec_.Extent) then
+                                  (match rec_.Extent with
+                                   | IRLit (IRLitInt _) when follow -> Some rec_
+                                   | _ -> None)
                               else
-                                  paramTys
-                                  |> List.mapi (fun pi pt -> (pi, pt))
-                                  |> List.tryPick (fun (pi, pt) ->
-                                      match IR.stripUnits (env.Shared.Subst.Resolve pt) with
-                                      | ArrayElem pArr when pi < args.Length ->
-                                          pArr.IndexTypes
-                                          |> List.tryFindIndex (fun ix -> ix.Extent = rec_.Extent)
-                                          |> Option.bind (fun pAxis -> spineFiber (args[pi]) pAxis (depth + 1))
-                                      | _ -> None)
-                          | _ -> None)
+                                  let carriers =
+                                      paramTys
+                                      |> List.mapi (fun pi pt -> (pi, pt))
+                                      |> List.choose (fun (pi, pt) ->
+                                          match IR.stripUnits (env.Shared.Subst.Resolve pt) with
+                                          | ArrayElem pArr when pi < args.Length ->
+                                              pArr.IndexTypes
+                                              |> List.tryFindIndex (fun ix -> ix.Extent = rec_.Extent)
+                                              |> Option.map (fun pAxis -> spineFiberIn follow names inCallee (args[pi]) pAxis (depth + 1))
+                                          | _ -> None)
+                                  // (two parameters of one variable, over rows of
+                                  // two lengths: the body says which comes back)
+                                  match List.choose id carriers with
+                                  | first :: rest when rest |> List.exists (fun f -> not (oneLength first f)) ->
+                                      byBody () |> Option.orElse (Some first)
+                                  | first :: _ -> Some first
+                                  | [] -> if carriers.IsEmpty then byBody () else None
+                          | _ -> byBody ())
                      | _ -> None)
+                // any other value whose own type fixes its length
+                | _ when follow -> capturedAxis e axis
                 | _ -> None
+            let spineFiber (key: string) (axis: int) : IRIndexType option =
+                spineFiberIn (not (namedOutside key)) Map.empty false lambdaInfo.Body axis 0
             let tDims =
                 arr.IndexTypes |> List.mapi (fun j idx -> (j, idx)) |> List.map (fun (j, idx) ->
                     match placeholderKey idx.Extent with
+                    | Some key when sharedByTwoLengths key ->
+                        (match spineFiber key j with
+                         | Some f -> { f with Kind = TDimension }
+                         // (neither row can be named: refused where it is stored, BL7004)
+                         | None -> { idx with Extent = IRParam ("?", 0, IRTNat None); Kind = TDimension })
                     | Some key when placeholderFibers.ContainsKey key ->
                         { placeholderFibers[key] with Kind = TDimension }
-                    | Some _ ->
-                        (match spineFiber lambdaInfo.Body j 0 with
+                    | Some key ->
+                        (match spineFiber key j with
                          | Some f -> { f with Kind = TDimension }
                          | None -> { idx with Kind = TDimension })
                     | _ -> { idx with Kind = TDimension })

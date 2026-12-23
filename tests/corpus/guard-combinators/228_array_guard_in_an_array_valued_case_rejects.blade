@@ -1,0 +1,17 @@
+// TEST: Array Guard In An Array Valued Case (rejects)
+// Gap G591: an arm that computes an array guard on the way to an ARRAY has no
+// owner for that array after the branch, so the C++ lane does not build it. It
+// is a coded refusal that names the rewrite; g++ rejected it before (BL9002).
+// The interpreter runs it.
+// (No `// ERROR: BL7004` pin: the driver mints the code, as for loops/190.)
+// ERROR-CONTAINS: bind the guard first
+// REJECT-AT: codegen
+type I = Idx<3>
+let b: Array<Float64 like I> = [9.0, 4.0, 3.0]
+let one: Int64 = 1
+function half(v: Array<Float64 like I>) -> Array<Float64 like I> = v / 2.0
+function f(k: Int64, p: Bool, x: Array<Float64 like I>) -> Array<Float64 like I> =
+    match k with
+    | 1 -> half(guard(p, x))
+    | _ -> x
+let r = f(one, true, b)
