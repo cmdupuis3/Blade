@@ -1,31 +1,12 @@
 # Blade Feature Module: Graphs and Trees
 
-Status: **design refreshed (2026-08-25); implemented through P5 (2026-08-26).**
-`TreeIdx<shape>` declares, constructs from a flat preorder literal, serves
-STATIC whole-path reads `T((c0, c1, …))` and their composition
-`T((p))((q))`, and crosses function boundaries — all in both lanes, alongside
-`extents`, printing and `reduce`. The derived dense axes `LeafIdx<S>` /
-`NodeIdx<S>` are plain `Idx` records, and `leaves(T)` retypes a tree's pool onto
-its leaf axis at zero cost, which is the sanctioned route for every bulk form
-(`method_for(leaves(T)) <@> f`). Still refused, each for a stated reason:
-`method_for` / `object_for` over a tree-slotted operand, `range<>` slots,
-non-literal or wildcard coordinates, paths that stop at an internal node
-(including a partial path BOUND to a name — escaping subtree views are cut),
-reads of a tree slot combined with other slots, and a tree argument reaching a
-parameter that declares no tree slot or a different one — see the plan doc's §6. This revision rewrites the v10-era sketch
-into current Blade notation and current Blade mechanism. The settled theory is
-kept in substance (§1); what changed is the *surface*, and in four places the
-surface change forced a substantive correction — each is marked
-**[correction]** and argued, not asserted.
+Status: DESIGN. The part that is built, trees with a shape fixed at compile time, has its own page:
+[trees.md](trees.md). Graphs, nested shapes, run-time paths, subtree values and sibling symmetry are not
+built. Where this page and trees.md differ, trees.md is what the compiler does.
 
-**Reading the code blocks.** This is a design document: its blocks use the
-FULL designed surface — the nested `leaf` shape sugar, `degrees(...)`,
-`Path<...>`, child/order virtual arrays, the graph arc. The implemented subset
-spells a shape as its preorder degree sequence (§2.3), and only blocks that
-compile today are untagged; the rest carry the `sketch` tag (`blade test docs`
-skips them). The first block of §2.3 is the implemented surface, run.
-
-Implementation plan: [plans/plan-graphs-trees.md](../plans/plan-graphs-trees.md).
+**Reading the code blocks.** The blocks use the full designed surface, and those that do not compile
+carry the `sketch` tag, which `blade test docs` skips. The first block of §2.3 is the built form, and it
+is run. Places where the design corrected the older sketch are marked **[correction]**.
 
 Source material: the deleted `rewrite/blade_extensions_v10.md` §2.3–2.4
 (recover with `git show 3bedf83^:rewrite/blade_extensions_v10.md`) and the

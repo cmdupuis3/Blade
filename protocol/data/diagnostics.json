@@ -157,7 +157,7 @@
       "fix": "Read the detail -- it names the condition precisely. A store that is \"not found\" or \"not a store\" is a path problem first: every verb resolves a relative store path against the SOURCE FILE's directory at compile time (a notebook cell's against the notebook's directory), never against the directory the command was run from, so check the path relative to the source before checking the data. A misspelled ref is answered by one of the names it lists; an ambiguous bare ref is answered by a marker (`repo.checkout(\"release\", ic.tag)` or `ic.branch`); a missing repo is a path relative to the source file's directory (for a notebook cell, the notebook's own directory); an Offline repo must be brought online in the tool that manages it; a spec version other than 2 needs a different reader, by design.",
       "examples": [],
       "docs": [
-        "docs/plans/plan-icechunk-provider.md"
+        "docs/features/icechunk.md"
       ]
     },
     "BL2010": {
@@ -900,8 +900,8 @@
         "tests/corpus/trees/004_treeidx_malformed_open_rejects.blade"
       ],
       "docs": [
-        "docs/features/graphs-trees.md",
-        "docs/plans/plan-graphs-trees.md"
+        "docs/features/trees.md",
+        "docs/features/graphs-trees.md"
       ]
     },
     "BL4022": {
