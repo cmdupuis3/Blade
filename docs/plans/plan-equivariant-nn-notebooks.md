@@ -927,7 +927,7 @@ Blocks: hard/soft per notebook; INFRA = §4 workstream.
 | 16 | `ppl.comoments(A, k)` is k=2 only | MF/WE | `PplElaborate.fs:446,466` | no — center + `ppl.moments(·,k)`; better: derive_poly route | `PplElaborate.fs` subset-lattice expansion |
 | 17 | Cartesian bridge rank-2 only (no sym3/4_to_irreps) | MF/WE | `CartesianBridge.fs:1,54-76` | no — ✅PROBED P3 derive_poly route | optional: source rows from `SymPowerTables` |
 | 18 | `ml.y_to` capped at lmax ≤ 2 | MF | `MLElaborate.fs:207-209` | no (depth from stacking; jet carries l=3,4) | `yToDecl` closed forms |
-| 19 | `if`/`match` unsupported in reverse-differentiated code | MF | `equivariant-nn.md:386-387` | NB1-soft (keep loss branch-free) | `Grad.fs` |
+| 19 | `if`/`match` unsupported in reverse-differentiated code | MF | `equivariant-nn.md:389-390` | NB1-soft (keep loss branch-free) | `Grad.fs` |
 | 20 | `reduce` over a call-result binding refused in diffed code (BL5500) | WE | `ad/013:14-17` | NB1-soft | inline/rec-array reduce |
 | 21 | No `EnumIdx` from provider data columns (only CSV headers) | MF | `CsvProvider.fs:12,219`; `NetcdfProvider.fs:348-355` | no (Int64 gather keys) | provider attr, someday |
 | 22 | No reshape/view builtin | WE | no hits in `src/*.fs` | no (shape in the writer) | — |

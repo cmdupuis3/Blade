@@ -177,7 +177,7 @@ map capability (`src/GradNormalize.fs:12-24, 160-310`) classifies operands at
 a `halo` stencil map (v1): the transposed stencil's adjoint needs a zero-Pad
 boundary the surface has no spelling for -- use `ad.jvp`"*. Verified: a
 `grad(f)` over the §1.2 stencil fails `blade check` with `error[BL5500]` and
-that message. `plan-ad-combinators.md:482-495` records the same verdict
+that message. `plan-ad-combinators.md` §2.9 (REV) records the same verdict
 ("Tier-1 scatter-add ... REV needs a `halo` boundary parameter").
 
 **A data-dependent read's adjoint is a scatter with accumulation.** `adjointOf`'s
@@ -405,7 +405,7 @@ which offset.
 ### 2.4 Boundary semantics
 
 Forward: the only boundary Blade has is **Shrink** (`src/TypeLower.fs:1587-1594`,
-`plan-ad-combinators.md:485-486`, `plan-distributed-memory.md` §4.3.5 proposes
+`plan-ad-combinators.md` §2.9 (REV), `plan-distributed-memory.md` §4.3.5 proposes
 `periodic`/`clamp`/`reflect` "serially first"). The record therefore carries no
 boundary field in v1; adding one later is a field, not a redesign.
 

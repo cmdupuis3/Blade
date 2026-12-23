@@ -1,6 +1,20 @@
 # Plan (draft): AD through loop-object combinators — the C-track
 
-Status: design draft. Date 2026-08-15.
+Status: **FORWARD MODE BUILT, REVERSE MODE IN PART**, on master (#38,
+2026-08-17, and later work). Written as a design draft, 2026-08-15.
+
+- Built forward: the C1 linear forms (`compound` and `<|:>` included), maps,
+  `halo`, `reynolds`, symmetric tangent storage, `gram`, pipelines, `sort`,
+  grouped peels and pack kernels (`tests/corpus/ad-jvp-comb/`).
+- Built in reverse: the C1 flows except the two below, `gram`, `sort`, grouped
+  peels, and eager rank-0 maps, `halo` stencils included
+  (`plan-equivariant-nn-notebooks.md` §5, `structural/02-access-descriptions.md`).
+- Open, each refused by name: joins (`<&>` / `<&!>`), `<*>` and `>>=` in both
+  modes; `compound` and `<|:>` in reverse (`ad-jvp-comb/106`, `107`).
+- `<|>` is refused for good (§2.13).
+
+The table in §2 keeps the draft's difficulty ratings; only the cells marked
+SHIPPED were updated.
 
 **Cite discipline.** Every `file:line` below was read in the worktree
 `.claude/worktrees/forward-mode-ad` at `9cb7a53` (= `db83e85` + the forward-mode
@@ -26,7 +40,7 @@ them is **refuted** (§2.13/§2.14).
 
 **0.1 The transform is pre-typecheck source-to-source.** `ad.grad` rewrites
 surface AST and lets the ordinary pipeline typecheck, lower, and codegen the
-result (`Grad.fs:22-25`); jvp keeps that slot (`plan-forward-mode-ad.md:81`,
+result (`Grad.fs:22-25`); jvp keeps that slot (`plan-forward-mode-ad.md:84`,
 last elaborator, `TypeCheck.fs:17582`). **Consequence: a rule with no surface
 Blade spelling is BLOCKED regardless of how easy the calculus is.** Half the
 BLOCKED verdicts below are of exactly this kind — the mathematics is a
@@ -375,7 +389,7 @@ base case would inject a spurious 1. Pin it.
 6. **Storage.** The intersection rule means interleaving a differently-symmetric
    tangent would collapse the class to `SymNone`. It does not: the jvp ABI gives
    the tangent the primal's declared `TypeExpr` **verbatim**
-   (`plan-forward-mode-ad.md:55-56`), so the intersection is preserved. Worth an
+   (`plan-forward-mode-ad.md:58-59`), so the intersection is preserved. Worth an
    explicit pin.
 
 ### 2.7 `<&>` / `<&!>` — map form
@@ -412,7 +426,7 @@ base case would inject a spurious 1. Pin it.
    `TypeCheck.fs:6030-6053`). The kernel and seed slots carry an `IRTuple` of k
    kernels / k seeds (`TypeCheck.fs:6049-6053`).
 2. **FWD.** **This is the definitive break in the default hypothesis**, and
-   `plan-forward-mode-ad.md:98-101` already records it. For a fold with kernel g,
+   `plan-forward-mode-ad.md:101-104` already records it. For a fold with kernel g,
    the tangent recurrence is
 
    ```
@@ -601,7 +615,7 @@ base case would inject a spurious 1. Pin it.
    `let ch2_enabled = false`). Where p does depend on differentiable data, the
    Dirac term at the switching set is dropped — the standard subgradient
    convention, which the jvp plan has already committed to for if/match with a
-   *pinned* convention (`plan-forward-mode-ad.md:158-161`, the ml oracle's
+   *pinned* convention (`plan-forward-mode-ad.md:161-164`, the ml oracle's
    zero-norm convention, `oracles/ml/Autodiff.fs:103`). Admit, document, pin.
 3. **REV.** `guard(p, cot)` routed into c's adjoint — the same predicate again.
    Pleasingly symmetric.
@@ -741,7 +755,7 @@ test on the data.
    ```
 
    And it does, for free: the jvp ABI gives the tangent the primal's declared
-   `TypeExpr` **verbatim** (`plan-forward-mode-ad.md:55-56`), so a
+   `TypeExpr` **verbatim** (`plan-forward-mode-ad.md:58-59`), so a
    `CompoundIdx<m>`-typed A yields a `CompoundIdx<m>`-typed Ȧ with the identical
    whole-mask-hash identity (`formalism.md:359-360`). Dense-left degenerates to
    `Ȧ`, mirroring the primal's `A`.
@@ -1272,7 +1286,7 @@ cures it.
 ### 2.20 Recursive arrays and `let rec` (for completeness)
 
 Covered by the base plan, not the C-track: F1 uses the `StmtForIn` lane and F2
-lifts the additive-only restriction (`plan-forward-mode-ad.md:93-97`,
+lifts the additive-only restriction (`plan-forward-mode-ad.md:96-100`,
 `:157-161`). The C-track's only interaction is that a recursive array's slice
 expression may *contain* combinators, in which case the C-track rules apply
 inside the lane body. The **implicit zero history** rule
@@ -1340,7 +1354,7 @@ kind of thing an implementation "helpfully" guards.
    symmetric/Reynolds/fused computation (M2.5)"*. A tangent program that fuses a
    reduce over a symmetric loop is **unrunnable in the interpreter** even though
    codegen handles it — and skips do not affect exit codes, so the differential
-   coverage would vanish silently (`plan-forward-mode-ad.md:221-226`). **Design
+   coverage would vanish silently (`plan-forward-mode-ad.md:224-229`). **Design
    tranche 1 to stay inside the interpreter's subset, and require zero skips.**
 
 ---
@@ -1446,7 +1460,7 @@ ever pays for it.
   but the permutation carried as data (§2.17b).
 - **`align` / `stencil`** — paper surface: AST + Lowering + TypeCheck arms, zero
   users (§2.9).
-- **Complex / Wirtinger** — inherits `plan-forward-mode-ad.md:249`.
+- **Complex / Wirtinger** — inherits `plan-forward-mode-ad.md:252`.
 - **`>>=` beyond the let reading**, and right-distribution rewrites
   (`formalism.md:1083-1087`).
 

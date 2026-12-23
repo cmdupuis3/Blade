@@ -379,16 +379,20 @@ residual pins are the differential gate. Equivariance posture mirrors
 grad's: tangents are not re-judged (equivariance of the directional
 derivative is a theorem given the primal).
 
-Remaining: combinator rules (`<@>`/`>>@`/…) for FORWARD mode (reverse mode
-lowers eager rank-0 maps as of 2026-08-26 — `GradNormalize.expandEagerMap`,
-with the surviving reverse refusals enumerated in
-`docs/plans/plan-equivariant-nn-notebooks.md` §5/census row 15; the C-track;
-`proofs/BladeJacobian.v`'s `tangent_joint_swap` already licenses
-joint-pair symmetric tangent storage for when kernels land),
-triangular-tape exploitation for symmetric intermediates, wrt-lists for
-reverse mode, if/match in REVERSE-differentiated code, taping for
-nonlinear loop recurrences in reverse mode, stencil/decomposition
-interactions, framework bindings.
+Combinator rules are built in forward mode: maps, `halo`, `reynolds`, `gram`,
+pipelines, `sort`, grouped peels and pack kernels (`ad-jvp-comb/`), with
+symmetric tangent storage for a `comm` map, licensed by
+`proofs/BladeJacobian.v`'s `tangent_joint_swap`. Reverse mode lowers eager
+rank-0 maps (`GradNormalize.expandEagerMap`) and runs a first-order `let rec`
+backwards, nonlinear steps included (`ad/034`–`036`).
+
+Remaining: joins (`<&>`/`<&!>`), `<*>` and `>>=` in either mode; `match` in
+either mode, and `if`/`else` in reverse; `compound` and `<|:>` in reverse (the
+other surviving reverse refusals are in
+`docs/plans/plan-equivariant-nn-notebooks.md` §5/census row 15); recurrences
+that read further back than one step in reverse; triangular-tape exploitation
+for symmetric intermediates; wrt-lists for reverse mode; stencil/decomposition
+interactions; framework bindings.
 
 ### 11b. v7 implementation status (ops elaboration)
 

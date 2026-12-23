@@ -1,6 +1,8 @@
 # Plan: forward-mode AD (`ad.jvp`)
 
-Status: **EXECUTED through F3** on this branch (F0 shared fixes + the
+Status: **BUILT through F4, on master, with one gap: `match` (stage F2) is
+still refused in forward mode, BL5501; `if` / `else` is built.** What landed:
+F0 to F3 (F0 shared fixes + the
 array-literal adjoint fix; F1 parity jvp + BL5501 + `ad-jvp/` corpus; F2
 forward-only extensions incl. units; F3 composition — HVP via
 `ad.jvp(ad.grad(f))` with depth-indexed tangent prefixes, and
@@ -13,7 +15,8 @@ propagation") — never implemented; its vocabulary appears nowhere else in the
 tree. The Coq side is ahead of the implementation: `proofs/BladeJacobian.v:351`
 defines the literal jvp schema `tangent a da b db e := d_a e·da + d_b e·db` and
 proves `tangent_joint_swap` (+ the `semantic_hypothesis_insufficient` refutation
-and `per_dim_swap_not_symmetry`), currently consumed by nothing.
+and `per_dim_swap_not_symmetry`), which F4 consumes: a `comm` map's tangent takes
+symmetric storage (`tests/corpus/ad-jvp-comb/013`).
 
 ## 1. What and why
 

@@ -1,6 +1,8 @@
 # Toolchain Packaging & Dependency Setup
 
-Status: approved 2026-08-09. Spans two repos: this one (compiler) and
+Status: approved 2026-08-09; BUILT on master except the setup presets
+(`--minimal` / `--default` / `--full`) and a Linux CI lane that compiles
+programs (see Phasing). Spans two repos: this one (compiler) and
 `../Blade-REPL` (extension; its vendor/fetch work is tracked there).
 Goal: someone who clones either repo can get a working build environment
 with one command, on any OS.
@@ -72,7 +74,7 @@ The tier's expansion into compile/link halves is
 `Build.compileCppWithExtra`. Tests: `blade test linalg` → "BLAS Tier
 Resolution" block (pure in-process, whole env surface pinned).
 
-## `blade doctor` (next)
+## `blade doctor` (landed, `src/Doctor.fs`)
 
 F# verb reusing Build.fs probes, but with **real compile/link probes, not
 PATH probes**:
@@ -89,7 +91,7 @@ PATH probes**:
 Every probe that exists in Build.fs stays there; doctor only orchestrates
 and reports.
 
-## `blade setup` (after doctor)
+## `blade setup` (landed, `src/Setup.fs`)
 
 `blade setup [--minimal|--default|--full] [--blas=source|prebuilt|system|none]`,
 idempotent throughout; ends by running doctor's relevant probes so setup
@@ -109,30 +111,31 @@ cannot report success on a config that doesn't link. Writes
 - `--blas=system` — print (optionally run) the package-manager line from the
   per-OS data table; writes `BLADE_BLAS=1`.
 - `--blas=none` — configures nothing; TierOff.
-- `--default` adds NetCDF; `--full` adds MPI + CUDA checks.
+- `--default` adds NetCDF; `--full` adds MPI + CUDA checks. NOT BUILT: none of the
+  three presets is parsed today.
 
 `deps.json` at the repo root pins names/versions/URLs (the OpenBLAS tag
 today; grows with setup). `../Blade-REPL/deps.json` is its sibling for
 plotly/GR.
 
-## OS-independence gaps being fixed on this branch
+## OS-independence gaps (both fixed)
 
 1. **MPI link line was Windows-spelled unconditionally** (`-lmsmpi`) — now
    `Platforms.mpiLinkFlag`; the mpiexec prober keeps its MS-MPI arms
    Windows-gated with a plain `mpiexec` fallback.
 2. **The interpreter was Windows-pinned**: `src/Interp/Numerics.fs` libm
-   shims hard-coded `DllImport("ucrtbase.dll")` — being replaced by a
+   shims hard-coded `DllImport("ucrtbase.dll")` — replaced by a
    DllImportResolver mapping a logical `blade_libm` to `Platforms.libmName`.
    Byte-identity is a per-platform property: the identity claim is against
    the *local* g++ binary, which calls the same platform libm.
 
 ## CI as the proof (last)
 
-`.github/workflows/dotnet.yml` is currently decorative (`dotnet test` on an
-`Exe` project discovers nothing; it also watches a `main` branch that
-doesn't exist — the default branch is `master`). Rework to ubuntu:
+`.github/workflows/ci.yml` builds the compiler on ubuntu and runs the LLVM
+emission goldens there, which compile no program; every lane that compiles and
+runs programs is Windows. Still to do on ubuntu:
 `apt install g++ libopenblas-dev` → `dotnet build` → `Blade test`. A green
-Linux CI is the demonstration that packaging is OS-independent, and what
+Linux run of that is the demonstration that packaging is OS-independent, and what
 keeps gaps 1–2 fixed. Blocked on validating the suite on Linux at least
 once (the interp byte-identity blocks compare against glibc libm there —
 expected to hold per-platform, never yet run).
@@ -140,8 +143,8 @@ expected to hold per-platform, never yet run).
 ## Phasing
 
 1. ~~Platforms.fs + Toolchain.fs + BLAS tiers~~ (landed, this branch)
-2. ~~Portability fixes (MPI spelling~~ landed~~; libm resolver~~ in progress)
-3. `blade doctor`
-4. `blade setup` + deps.json growth
-5. Blade-REPL vendor fetcher + tracking fixes (in progress, its repo)
-6. Linux CI
+2. ~~Portability fixes (MPI spelling; libm resolver)~~ (landed)
+3. ~~`blade doctor`~~ (landed 2026-08-10)
+4. ~~`blade setup` + deps.json growth~~ (landed 2026-08-10, without the presets)
+5. Blade-REPL vendor fetcher + tracking fixes (tracked in its repo)
+6. Linux CI: the build and the emission goldens only, so far

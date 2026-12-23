@@ -112,7 +112,7 @@ decides everything about recurrences in AD. Verified branch map:
 The memo's citations are accurate: `:1145` is the forward branch, `:1188` the
 triangular inner loop. The branch's own comment (`:1145-1151`) already
 acknowledges "O(n) where grad's unroll is O(n^2)", and
-`plan-forward-mode-ad.md:98-99` called the unroll "an O(n^2) reverse-mode
+`plan-forward-mode-ad.md:101-102` called the unroll "an O(n^2) reverse-mode
 artifact" when jvp was designed. The unroll predates the repo reorganization
 commit `a32e6d7` (the oldest history `git log -S` reaches for that text).
 
@@ -447,7 +447,7 @@ accepted set). Then emit exactly what the forward branch emits today
 (`:1172-1179`): `bufLet`, `seedWrite`, and
 `StmtForIn (stepVar, 1..N, [s(stepVar) = SLICE[prefix := s]])`. Delete the
 triangular emitter; the `__rk`/`__rm` fresh prefixes become unused (they are
-listed in `plan-forward-mode-ad.md:104`'s prefix inventory -- update that
+listed in `plan-forward-mode-ad.md:107`'s prefix inventory -- update that
 line). The forward branch's *statements* must stay byte-identical so no
 `ad-jvp` pin moves; the natural refactor is to hoist the direct-loop
 construction into a local and call it from both mode paths. Update the
@@ -694,7 +694,7 @@ depend on it.
    `<Compile>` entry in `Blade.fsproj`'s tests group, in dependency order
    after `LinAlgTests.fs`'s neighbours -- read the fsproj comments first) and
    its `CliSelfTests.fs` key.
-6. Docs: `plan-forward-mode-ad.md:104` prefix inventory (`__rk __rm` gone);
+6. Docs: `plan-forward-mode-ad.md:107` prefix inventory (`__rk __rm` gone);
    `plan-fortran-killer.md` Arc 6 note that its first step landed;
    `docs/plans/README.md` index row for this file (the memo notes two plans
    were already missing from the index); `examples/04:70-75` comment;
