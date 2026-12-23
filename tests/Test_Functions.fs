@@ -180,9 +180,9 @@ let private callableEmissionChecks (check: string -> bool -> string -> unit) : u
     expect "callable_uncalled"
         (data
          + "function used(x: Float64) -> Float64 = x * x + 1.0\n"
-         + "function helper(x: Float64) -> Float64 = x - 7.5\n"
-         + "function never(x: Float64) -> Float64 = helper(x) * 3.0\n"
-         + "function never_capturing(x: Float64) -> Float64 = never(x) * k\n"
+         + "function uncalled_helper(x: Float64) -> Float64 = x - 7.5\n"
+         + "function uncalled_fn(x: Float64) -> Float64 = uncalled_helper(x) * 3.0\n"
+         + "function uncalled_capturing(x: Float64) -> Float64 = uncalled_fn(x) * k\n"
          + "let r = used(xs(1))\n")
         (fun lines ->
             let naming (name: string) =
@@ -191,8 +191,8 @@ let private callableEmissionChecks (check: string -> bool -> string -> unit) : u
               lines |> Array.contains "static double used(double x);" && lines |> Array.contains "static double used(double x) {",
               String.concat " | " (naming "used")
               "functions nothing names are not written, with the functions only they name",
-              [ "never"; "never_capturing"; "helper" ] |> List.forall (naming >> Array.isEmpty),
-              String.concat " | " (naming "never_capturing") ])
+              [ "uncalled_fn"; "uncalled_capturing"; "uncalled_helper" ] |> List.forall (naming >> Array.isEmpty),
+              [ "uncalled_fn"; "uncalled_capturing"; "uncalled_helper" ] |> List.map (naming >> String.concat " | ") |> String.concat " | " ])
     expect "struct_literal"
         "struct P {\n    a: Float64,\n    b: Float64\n}\nlet p = P { b = 2.0, a = 1.0 }\n"
         (fun lines ->

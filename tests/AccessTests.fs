@@ -137,7 +137,8 @@ let private computedOffsetDeclines () =
 let private outputDir = Path.Combine("generated_cpp_tests", "access")
 
 /// Compile and run `src` under `gate`: the printed lines minus the timing
-/// line. `Error (true, <the build's sentence>)` when the toolchain is missing (decided by the build failure's type).
+/// line. Without contraction: what is compared is the accumulation ORDER, and
+/// g++ fuses a multiply-add differently in each inlined copy of a body. `Error (true, <the build's sentence>)` when the toolchain is missing (decided by the build failure's type).
 let private runUnder (name: string) (gate: string option) (src: string) : Result<string list, bool * string> =
     match cppOf name gate src with
     | Error e -> Error (false, e)
@@ -148,7 +149,12 @@ let private runUnder (name: string) (gate: string option) (src: string) : Result
         CodeGen.deployRuntimeHeaders outputDir
         let cppFile = Path.Combine(outputDir, name + ".cpp")
         File.WriteAllText(cppFile, cpp)
-        match Build.compileCpp cppFile outputDir with
+        let compiled =
+            let var = "BLADE_FP_CONTRACT"
+            let prev = System.Environment.GetEnvironmentVariable var
+            System.Environment.SetEnvironmentVariable(var, "off")
+            try Build.compileCpp cppFile outputDir finally System.Environment.SetEnvironmentVariable(var, prev)
+        match compiled with
         | Error e when Blade.Build.BuildFailure.isSkip e -> Error (true, Blade.Build.BuildFailure.text e)
         | Error e -> Error (false, $"compile ({cppFile}): {e}")
         | Ok exe ->
