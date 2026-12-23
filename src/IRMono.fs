@@ -2980,6 +2980,56 @@ let private abCapturesOf (ab: ArrayBinOps) (e: IRExpr) : CaptureInfo list option
         // captures sharing a source name (a shadowed `x`) need distinct ones.
         let used = System.Collections.Generic.HashSet<string>()
         Some (order |> Seq.map (fun c -> if used.Add c.Name then c else { c with Name = $"__v{c.Id}" }) |> List.ofSeq)
+/// The sign of `e` when every variable of `ps` changes sign: Some true, it changes too; Some false, it does not.
+// WALKER: rule -- an operation not listed is not shown to keep or change the sign, and the map is refused
+let rec private abSignChanges (ps: Set<IRId>) (e: IRExpr) : bool option =
+    let reads = existsIRExpr (function IRVar (id, _) -> ps.Contains id | _ -> false)
+    match e with
+    | _ when not (reads e) -> Some false
+    | IRVar _ -> Some true
+    | IRUnaryOp (IRNeg, a) -> abSignChanges ps a
+    // a divisor that reads one is zero on the diagonal, which is not stored
+    | IRBinOp (_, IRDiv, a, b, _) when not (reads b) -> abSignChanges ps a
+    | IRBinOp (_, IRMul, a, b, _) -> Option.map2 (<>) (abSignChanges ps a) (abSignChanges ps b)
+    | IRBinOp (_, (IRAdd | IRSub), a, b, _) ->
+        (match abSignChanges ps a, abSignChanges ps b with
+         | Some x, Some y when x = y -> Some x
+         | _ -> None)
+    | _ -> None
+/// Does `e` become its conjugate when every variable of `ps` does? A subtree that reads none must be real.
+// WALKER: rule -- an operation not listed is not shown to commute with conjugation, and the map is refused
+let rec private abConjugates (ps: Set<IRId>) (e: IRExpr) : bool =
+    let isReal (x: IRExpr) = match typeOf x with AnyPrimElem (ETComplex64 | ETComplex128) -> false | AnyPrimElem _ -> true | _ -> false
+    match e with
+    | _ when isReal e && not (existsIRExpr (fun n -> match n with IRVar (id, _) when ps.Contains id -> not (isReal n) | _ -> false) e) -> true
+    | IRVar (id, _) -> ps.Contains id
+    | IRComplex (_, (IRLit (IRLitFloat 0.0) | IRLit (IRLitFloat32 0.0f))) -> not (existsIRExpr (function IRVar (id, _) -> ps.Contains id | _ -> false) e)
+    | IRUnaryOp ((IRNeg | IRConj | IRReal), a) -> abConjugates ps a
+    | IRBinOp (_, (IRAdd | IRSub | IRMul | IRDiv), a, b, _) -> abConjugates ps a && abConjugates ps b
+    | _ -> false
+/// BL4015 AT THE INSTANCE. A map keeps the packed class of the array it walks, and a mirrored cell is read as the
+/// negative or the conjugate of the stored one, so the kernel must commute with that (TypeCheckSupport.
+/// compactClassInheritError). TypeCheck judges the maps whose operand types it sees; in a generic body the class
+/// arrives here, unjudged: `shift(x) = x + 1.0` over an antisymmetric array read s(2, 0) as -(d(0, 2) + 1.0).
+/// `operands`: each array with its kernel parameter. `together`: one walk over all of them (a co-iteration), whose
+/// mirrored cells change together.
+let private abRequireClassKept (ab: ArrayBinOps) (loc: SrcLoc) (together: bool) (operands: (IRArrayType * IRId) list) (body: IRExpr) : unit =
+    let mirrored (m: StructuralTransform.Mirror) =
+        operands |> List.filter (fun (arr, _) ->
+            arr.IndexTypes |> List.exists (fun ix -> ix.Rank > 1 && StructuralTransform.inheritedMirror ix.Symmetry (orbitLevelsOf ix) = m))
+        |> List.map snd
+    let groups (ids: IRId list) = if ids.IsEmpty then [] elif together then [ Set.ofList ids ] else ids |> List.map Set.singleton
+    let refuse (cls: string) (law: string) =
+        let where = match ab.Scope.Value with Some s -> $" in `{s}`" | None -> ""
+        let span = if isNull loc then Blade.Ast.noSpan else loc.Span
+        raise (Blade.Diagnostics.BladeDiagnosticException (
+                Blade.Diagnostics.mkError "BL4015" Blade.Diagnostics.PhTypes span
+                    ($"an elementwise operation{where} is called with an array of {cls} class: its result would keep that storage, which is right only "
+                     + $"for an operation that {law}. Pass a dense copy instead (`decompact(A, 0)`)")))
+    if groups (mirrored StructuralTransform.Negate) |> List.exists (fun ps -> abSignChanges ps body <> Some true) then
+        refuse "ANTISYMMETRIC (AntisymIdx)" "changes sign with its operand (`x * 2.0`, `x + y`, `-x`; not `x + 1.0`, `x * x` or a math function)"
+    if groups (mirrored StructuralTransform.Conjugate) |> List.exists (fun ps -> not (abConjugates ps body)) then
+        refuse "HERMITIAN (HermitianIdx)" "commutes with conjugation (`+ - * /` with real scalars or other Hermitian arrays; not a complex scalar or a math function)"
 // `method_for(arr) <@> kernel |> compute` over ONE array with a scalar
 // kernel: the map both broadcast rewrites below build.
 let private abMapOneArray (builder: IRBuilder) (arr: IRExpr) (la: IRArrayType) (kernel: IRExpr) (outputType: IRType) : IRExpr =
@@ -3004,7 +3054,7 @@ let private abMapOneArray (builder: IRBuilder) (arr: IRExpr) (la: IRArrayType) (
 // effectful scalar ran once here and per cell there.) The `let` form
 // survives only for an operand `capturesOf` cannot move into a kernel.
 let private abBroadcastScalar (ab: ArrayBinOps) op (arr: IRExpr) (arrTy: IRType) (la: IRArrayType)
-                    (scalarE: IRExpr) (sElem: ElemType) (scalarOnLeft: bool) : IRExpr =
+                    (scalarE: IRExpr) (sElem: ElemType) (scalarOnLeft: bool) (loc: SrcLoc) : IRExpr =
     let arrElem = arrayBinOpKernelElem la.ElemType
     let kernelRet = if isCmpOrLogicalIROp op then IRTScalar ETBool else IRTScalar arrElem
     let xId = ab.Builder.FreshId()
@@ -3023,6 +3073,8 @@ let private abBroadcastScalar (ab: ArrayBinOps) op (arr: IRExpr) (arrTy: IRType)
     let kbody =
         if scalarOnLeft then IRBinOp (IRElementwise, op, sOperand, xVar, SrcLoc.Nowhere)
         else IRBinOp (IRElementwise, op, xVar, sOperand, SrcLoc.Nowhere)
+    // judged with the scalar as written: what is captured for it hides that it is real
+    abRequireClassKept ab loc false [ (la, xId) ] (if scalarOnLeft then IRBinOp (IRElementwise, op, scalarE, xVar, loc) else IRBinOp (IRElementwise, op, xVar, scalarE, loc))
     let parms : IRParam list =
         [ { Name = "__bx"; Type = IRTScalar arrElem; Index = 0; VarId = xId } ]
     let lam = mkLambdaCallable ab.Builder parms kbody kernelRet caps false [] [] false false 256 false
@@ -3073,6 +3125,7 @@ let private abRebuildLoweredBroadcast (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
                     // the scalar may well be called too (`capturesOf`
                     // keeps clear of `__bx`).
                     let parms = k.Params |> List.map (fun p -> { p with Name = "__bx" })
+                    abRequireClassKept ab SrcLoc.Nowhere false [ (la, k.Params.Head.VarId) ] body
                     // The same operator function lowering named.
                     let lam = { mkLambdaCallable ab.Builder parms body k.RetType caps false [] [] false false 256 false
                                   with SourceName = k.SourceName }
@@ -3098,6 +3151,7 @@ and private abLiftUnaryKernel (ab: ArrayBinOps) (uop: IRUnaryOp) (mkBody: IRExpr
         let elem = arrayBinOpKernelElem la.ElemType
         let xId = ab.Builder.FreshId()
         let kbody = mkBody (IRVar (xId, IRTScalar elem))
+        abRequireClassKept ab SrcLoc.Nowhere false [ (la, xId) ] kbody
         let kernelRet = typeOf kbody
         let parms : IRParam list =
             [ { Name = "__bx"; Type = IRTScalar elem; Index = 0; VarId = xId } ]
@@ -3125,6 +3179,7 @@ let private abCoIterationMap (ab: ArrayBinOps) op (l: IRExpr) (r: IRExpr) (loc: 
         IRBinOp (IRElementwise, op,
                  IRVar (aId, IRTScalar elemTypeL),
                  IRVar (bId, IRTScalar elemTypeR), loc)
+    abRequireClassKept ab loc true [ (la, aId); (ra, bId) ] kbody
     let parms : IRParam list =
         [ { Name = "__zl"; Type = IRTScalar elemTypeL; Index = 0; VarId = aId }
           { Name = "__zr"; Type = IRTScalar elemTypeR; Index = 1; VarId = bId } ]
@@ -3225,6 +3280,7 @@ let private abOuterProductMap (ab: ArrayBinOps) op (l: IRExpr) (r: IRExpr) (loc:
         IRBinOp (IRElementwise, op,
                  IRVar (aId, IRTScalar elemTypeL),
                  IRVar (bId, IRTScalar elemTypeR), loc)
+    abRequireClassKept ab loc false [ (la, aId); (ra, bId) ] kbody
     let parms : IRParam list =
         [ { Name = "__ol"; Type = IRTScalar elemTypeL; Index = 0; VarId = aId }
           { Name = "__or"; Type = IRTScalar elemTypeR; Index = 1; VarId = bId } ]
@@ -3322,9 +3378,9 @@ let rec private abRewrite (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
         // erase at codegen): `v - lmean(v)` over `Float64<m>` cells has a
         // `Float64<m>` scalar, which a bare IRTScalar match left raw.
         | Some ((ArrayElem la) as lt), Some (AnyPrimElem sElem) ->
-            abBroadcastScalar ab op l lt la r sElem false
+            abBroadcastScalar ab op l lt la r sElem false loc
         | Some (AnyPrimElem sElem), Some ((ArrayElem ra) as rt) ->
-            abBroadcastScalar ab op r rt ra l sElem true
+            abBroadcastScalar ab op r rt ra l sElem true loc
         | _ -> e
     // AN OUTER PRODUCT whose operands became arrays only at an instance
     // (D4: `head [*] outer(tail)` in a pack kernel -- TypeCheck typed it
@@ -3344,10 +3400,10 @@ let rec private abRewrite (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
             abOuterProductMap ab op l r loc la lt ra rt
         | Some ((ArrayElem la) as lt), Some (AnyPrimElem sElem) ->
             abOuterMixClash ab loc (arrayBinOpKernelElem la.ElemType) sElem
-            abBroadcastScalar ab op l lt la r sElem false
+            abBroadcastScalar ab op l lt la r sElem false loc
         | Some (AnyPrimElem sElem), Some ((ArrayElem ra) as rt) ->
             abOuterMixClash ab loc sElem (arrayBinOpKernelElem ra.ElemType)
-            abBroadcastScalar ab op r rt ra l sElem true
+            abBroadcastScalar ab op r rt ra l sElem true loc
         | _ -> e
     | _ -> e
 // A ROUNDED CAST over an operand the clone made an array --

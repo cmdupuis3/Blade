@@ -1206,7 +1206,7 @@ let buildLoopNestCodeGen
             List.zip sharedRecords baseDims
             |> List.collect (fun (sr, baseDim) ->
                 let isAntisymmetric = sr.Symmetry = SymAntisymmetric
-                let isTriangular = sr.Symmetry = SymSymmetric || isAntisymmetric
+                let isTriangular = sr.Symmetry = SymSymmetric || sr.Symmetry = SymHermitian || isAntisymmetric
                 [0 .. sr.Rank - 1] |> List.map (fun k ->
                     let level = baseDim + k
                     let indexName = $"__i{level}"

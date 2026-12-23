@@ -1,0 +1,15 @@
+// TEST: Generic Sum Of Two Hermitian Arrays
+// EXPECT: below = (6.0,-18.0)
+// EXPECT: above = (6.0,18.0)
+// EXPECT: corner = 34.0
+// One walk over two Hermitian pools has the triangle's bounds; it ran the square's, past every row's end.
+type I = Idx<2>
+function add(x, y) = x + y
+function twice(x) = x * 2.0
+let z: Array<Complex128 like I, I> = [[complex(1.0, 2.0), complex(0.0, 1.0)], [complex(3.0, -1.0), complex(2.0, 2.0)]]
+let h = gram(z, z)
+let g = twice(h)
+let s = add(g, h)
+let below = s(1, 0) - h(1, 0)
+let above = s(0, 1) - h(0, 1)
+let corner = real(s(1, 1)) - 20.0

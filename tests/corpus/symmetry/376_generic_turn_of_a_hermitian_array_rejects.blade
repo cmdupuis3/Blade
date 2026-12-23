@@ -1,0 +1,10 @@
+// TEST: Generic Turn Of A Hermitian Array (rejects)
+// ERROR: BL4015
+// ERROR-CONTAINS: an elementwise operation in `turn` is called with an array of HERMITIAN (HermitianIdx) class
+// i * H is not Hermitian: the lower half was read as the conjugate of the stored upper one.
+type I = Idx<2>
+function turn(x) = x * complex(0.0, 1.0)
+let z: Array<Complex128 like I, I> = [[complex(1.0, 2.0), complex(0.0, 1.0)], [complex(3.0, -1.0), complex(2.0, 2.0)]]
+let h = gram(z, z)
+let s = turn(h)
+let below = s(1, 0)

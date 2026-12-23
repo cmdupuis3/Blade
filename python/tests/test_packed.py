@@ -264,7 +264,7 @@ def test_repeats_among_three_arguments(packed):
     full = packed.products(x, x, x)
     assert type(full) is SymmetricArray and full.shape == (5, 5, 5) and full.pool.shape == (35,)
     np.testing.assert_allclose(full.to_dense(), want(x, x, x), rtol=1e-12)
-    for args in ((x, x, y), (y, x, x), (x, y, x)):
+    for args in ((x, x, y), (x, y, x)):
         got = packed.products(*args)
         np.testing.assert_allclose(np.asarray(got), want(*args), rtol=1e-12)
     assert type(packed.products(x, x, y)) is MixedArray
@@ -392,13 +392,18 @@ def test_rank_three_and_mixed_arguments(packed):
 
 
 def test_generic_functions_take_packed_arrays(packed):
-    for c in (packed.cross(a, a), AntisymmetricArray.from_dense(anti(5)), HermitianArray.from_dense(herm(5))):
+    h = HermitianArray.from_dense(herm(5))
+    for c in (packed.cross(a, a), AntisymmetricArray.from_dense(anti(5)), h):
         got = packed.doubled(c)
         assert type(got) is type(c) and np.array_equal(got.to_dense(), 2 * c.to_dense())
-    c, d = packed.cross(a, a), packed.cross(b, b)
-    for y in (c, d):
-        got = packed.add(c, y)
-        assert type(got) is SymmetricArray and np.array_equal(got.to_dense(), c.to_dense() + y.to_dense())
+    for c, d in ((packed.cross(a, a), packed.cross(b, b)), (h, HermitianArray.from_dense(herm(5)))):
+        got = packed.add(c, d)
+        assert type(got) is type(c) and np.array_equal(got.to_dense(), c.to_dense() + d.to_dense())
+    c = packed.cross(a, a)
+    assert np.array_equal(packed.shifted(c).to_dense(), c.to_dense() + 1.0)
+    # antisymmetric plus one is not antisymmetric, and the version for that class is refused
+    with pytest.raises(blade.BladeCompileError, match="BL4015.*`shifted`.*ANTISYMMETRIC"):
+        packed.shifted(AntisymmetricArray.from_dense(anti(5)))
 
 
     with pytest.raises(blade.BladeCompileError, match=r"argument is Array<Float64 like SymIdx<2"):

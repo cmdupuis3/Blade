@@ -16,6 +16,7 @@ function overlap(x: T^2, y: T^2) = gram(x, y)
 function add(x, y) = x + y
 function doubled(x) = x * 2.0
 function tripled(x) = x * 3.0
+function shifted(x) = x + 1.0
 function dense_only(x: T^2) = x * 2.0
 function gap(x: T^1, y: T^1) = reduce((x - y) * (x - y), (+))
 function dense_cross(x: T^2, y: T^2) -> T^2 = (object_for(covariance) <@> (x, y)) |> compute

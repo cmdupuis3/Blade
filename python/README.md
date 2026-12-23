@@ -85,7 +85,8 @@ SymmetricArray.from_pool(cells, n)          # no copy; the order is in src/cpp/b
   result is made without calling `__init__`. Arithmetic on it gives a plain `SymmetricArray`: the negative of a
   covariance is not one.
 - **A packed argument needs a function that takes one**: a parameter declared `SymIdx<2, I>`, or one with no declared
-  type. `T^2` means a dense array in Blade. Nothing is packed or expanded for you on the way in.
+  type. `T^2` means a dense array in Blade. Nothing is packed or expanded for you on the way in. Blade refuses an
+  operation whose result would not be of the array's class, such as `x + 1.0` on an antisymmetric array (BL4015).
 - A dense copy above 64 MiB that you did not ask for by name gives a `RuntimeWarning`.
 
 ## When something fails

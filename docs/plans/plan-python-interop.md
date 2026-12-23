@@ -304,6 +304,11 @@ caller asks per result for the pool or the full array. What differs from the des
 - Arithmetic on a subclass gives the library's class, since a subclass may promise more than arithmetic keeps.
 - `-> SymmetricArray` is checked per version, so such a function refuses `cross(a, b)` when it is called.
 - When the version for a repeated argument does not compile, the one for different arrays is used.
+- Packed arguments reach generic functions, which few Blade programs did, and that showed wrong code in the
+  compiler itself: elementwise operations in a generic body ran past the rows of an antisymmetric or Hermitian
+  array and were never asked whether they keep its class (now BL4015 there too), a generic `gram(x, x)` over
+  complex elements was typed symmetric (now BL7001: name the element type), and the axis after a packed group read
+  the wrong run-time length. Corpus: `symmetry/373` to `377`.
 - B8 compares the axes of a result that carry an index type's name, or a number. An anonymous `Idx<n>` is not
   compared: a callee's own `n` can stand there.
 
