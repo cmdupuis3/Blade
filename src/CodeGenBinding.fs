@@ -1177,7 +1177,7 @@ and genBindingDispatch (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
         let ctx' = addVarName binding.Id name ctx
         (code, ctx')
     | IRArrayLit (elements, arrType) ->
-        let code = genArrayLiteral ctx name binding.Name elements arrType
+        let code = genArrayLiteral ctx name binding.Name (letLeavesItsFrame binding.Id) elements arrType
         let ctx' = addVarName binding.Id name ctx
         (code, ctx')
     | IRUninit _ ->
@@ -11800,6 +11800,7 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
     let chainBlock = match cellChain with Some _ -> cellEpiBlockR () | None -> 0L
     let allocDepth = allocScopeDepth ()
     pushAllocScope SLoop escapes
+    noteLeavingLets (literalsLeavingScope ctx LoopScope bodyLets)
     let (bodyCode, frees) =
         try
             let (code, _) =
@@ -11941,6 +11942,7 @@ and genFrontBandPipeline (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
             let escapes = computeScopeEscapes tileCtx LoopScope tileLets
             let depth = allocScopeDepth ()
             pushAllocScope SLoop escapes
+            noteLeavingLets (literalsLeavingScope tileCtx LoopScope tileLets)
             let tileCode, frees =
                 try
                     let code, _ =
@@ -12148,6 +12150,7 @@ and genRecStepTimeLoop (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
         let escapes = computeScopeEscapes ctx LoopScope lets
         let allocDepth = allocScopeDepth ()
         pushAllocScope SLoop escapes
+        noteLeavingLets (literalsLeavingScope ctx LoopScope lets)
         try
             let code = render ()
             (code, popAllocScopeFrees indent)

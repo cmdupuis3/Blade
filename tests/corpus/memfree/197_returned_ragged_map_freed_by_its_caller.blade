@@ -1,0 +1,28 @@
+// TEST: Memfree Returned Ragged Map Freed By Its Caller
+// Gap G628: a ragged map a function returns is one pool and one row table of the
+// call's own, over the length tables of its operand, which are static. Each trip
+// frees one bound by name, one the function names first, one handed on by a
+// second function, and one used as the argument of a bound call, and never a length table.
+type Trips = Idx<40>
+function make() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+function doubled(a: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = method_for(a) <@> lambda(e) -> e * 2.0 |> compute
+function raised(a: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = {
+    let m = method_for(a) <@> lambda(e) -> e + 1.0 |> compute
+    m
+}
+function pass(a: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = {
+    let s = doubled(a)
+    s
+}
+function total(r: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Float64 = r(0, 0) + r(1, 0) + r(1, 1)
+function trip(k: Int64) -> Float64 = {
+    let r = make()
+    let s = doubled(r)
+    let t = raised(r)
+    let p = pass(r)
+    let u = total(doubled(r))
+    s(1, 1) + t(1, 0) + p(0, 0) + u + r(1, 1) + Float64(k)
+}
+let total_trips = reduce(method_for(range<Trips>) <@> lambda(k) -> trip(k), (+))
+// a trip is 6 + 3 + 2 + 12 + 3 + k: 40 * 26 + 780
+// EXPECT: total_trips = 1820.0

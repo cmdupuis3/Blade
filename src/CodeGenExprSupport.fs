@@ -1295,6 +1295,121 @@ let freshReturnOf (calleeExpr: IRExpr) : FreshReturn =
     | Some c -> (freshReturnFactsCell ()).Value |> Map.tryFind c.Id |> Option.defaultValue NotFresh
     | None -> NotFresh
 
+/// Flatten a body's nested IRLet chains into (id, value) pairs plus the residual
+/// return expression. Deliberately a verbatim mirror of genFuncBody's local
+/// `deepUnroll`, including the nested-value hoist: the escape analysis must see
+/// EXACTLY the statement list codegen will emit, or an allocation could land in a
+/// frame whose escape set was computed from a different shape.
+// WALKER: spine -- verbatim mirror of genFuncBodyWith's deepUnroll over the IRLet chain; default ([], expr) = "end of the chain", safe because the escape analysis must see exactly the statement list codegen emits, and it does
+let rec deepUnrollBody (expr: IRExpr) : (IRId * IRExpr) list * IRExpr =
+    match expr with
+    | IRLet (id, value, body) ->
+        let (innerLets, innerFinal) = deepUnrollBody value
+        let (restLets, restFinal) = deepUnrollBody body
+        match innerLets with
+        | [] -> ((id, value) :: restLets, restFinal)
+        | _ -> (innerLets @ [(id, innerFinal)] @ restLets, restFinal)
+    | _ -> ([], expr)
+
+/// A two-level ragged or dependent-index array type: `Ragged<T>` in C++.
+let internal isTwoLevelRagged (at: IRArrayType) : bool =
+    at.IndexTypes.Length = 2 && (isRaggedArrayType at || isDepIdxArrayType at)
+
+/// Is this forced map the ragged peel's elementwise form (CodeGenCuda.
+/// genRaggedElementwisePeel; its dispatch, tryApplyRaggedPeel, restated)? One
+/// ragged operand that is not a grouping, a ragged result, a kernel of one
+/// parameter. That form makes one pool and one row table, `rows[g] = pool +
+/// offsets[g]` with `offsets[0] = 0`, so row 0 starts the pool; it BORROWS the
+/// operand's extents, lens and offsets. A map over a `group_by` result gives
+/// each row a block of its own and is not this form.
+let private raggedMapOwnsOnePool (info: ApplyInfo) : bool =
+    let raggedRows (at: IRArrayType) =
+        at.IndexTypes.Length = 2
+        && at.IndexTypes[0].IxKind <> IxKGroupOuter
+        && (isRaggedFamilyKind at.IndexTypes[1].IxKind || at.IndexTypes[1].IxKind = IxKDepInner)
+    match info.ArrayTypes, info.OutputType with
+    | [ operand ], ArrayElem out when info.Arrays.Length = 1 && raggedRows operand && raggedRows out ->
+        (match resolveCallable info.Kernel with
+         | Some k -> k.Params.Length = 1
+         | None -> false)
+    | _ -> false
+
+/// A returned `if` whose every arm NAMES a ragged array, one of this body's lets
+/// among them (`if first then a else b`, gap G625). The arm taken is copied into
+/// one pool under one row table before the body's frees (genFuncBodyScoped), so
+/// the caller owns the copy and every arm stays its owner's, taken or not. Four
+/// places ask, and must agree: this proof, computeFreshReturnFacts, the escape
+/// and heap rules (computeScopeEscapes, literalsLeavingScope), and that return.
+/// The answer reads the expression's shape and the body's let ids alone. A choice
+/// among parameters and module names only makes no copy.
+let copiedRaggedChoice (scopeLets: (IRId * IRExpr) list) (e: IRExpr) : bool =
+    // WALKER: whitelist -- the arms of a returned `if`; default None = "an arm that is not a name", safe because no copy is made and the caller then frees nothing
+    let rec arms (a: IRExpr) : IRId list option =
+        StackGuard.check "returned ragged choice" Blade.Ast.noSpan
+        match a with
+        | IRVar (id, _) -> Some [ id ]
+        | IRParam _ -> Some []
+        | IRIf (_, x, y) -> Option.map2 (@) (arms x) (arms y)
+        | _ -> None
+    match e, inferExprType e with
+    | IRIf _, ArrayElem at when isTwoLevelRagged at && Blade.Optimize.holdsNoStorage at.ElemType ->
+        (match arms e with
+         | Some ids -> scopeLets |> List.exists (fun (id, _) -> List.contains id ids)
+         | None -> false)
+    | _ -> false
+
+/// Does a call of `callee` hand back a ragged array of ONE pool under ONE row
+/// table whose row 0 starts the pool, both made by the call (gaps G595, G628): a
+/// literal, an elementwise map, or a copy of either (copiedRaggedChoice)? Then
+/// the caller frees both and nothing else: the length tables are `static
+/// constexpr` in every ragged producer, or the operand's own, which are static
+/// for the same reason. `fresh` judges a callee
+/// as freshCallChoice's does; freshness says nobody else holds the storage, this
+/// says how it was allocated. Asked of a callee's own return, and of a member
+/// of the tuple or struct it returns.
+let private raggedPoolProof (fresh: IRCallable -> bool) =
+    let rec fromCall (seen: Set<IRId>) (f: IRExpr) =
+        StackGuard.check "returned ragged array" Blade.Ast.noSpan
+        match resolveCallable f with
+        | Some c when not (seen.Contains c.Id) && fresh c ->
+            let (lets, retExpr) = deepUnrollBody c.Body
+            copiedRaggedChoice lets retExpr || tail (seen.Add c.Id) lets retExpr
+        | _ -> false
+    // WALKER: whitelist -- a returned literal or elementwise map, a name bound to one, a forwarding call or a choice of those; default false = "storage of another origin", safe because the caller then frees nothing (a leak)
+    and tail (seen: Set<IRId>) (lets: (IRId * IRExpr) list) (e: IRExpr) =
+        StackGuard.check "returned ragged array" Blade.Ast.noSpan
+        match e with
+        | IRArrayLit (_, at) -> isTwoLevelRagged at
+        | IRCompute (IRApplyCombinator info) -> raggedMapOwnsOnePool info
+        | IRApp (f, _, _) -> fromCall seen f
+        | IRIf (_, a, b) -> tail seen lets a && tail seen lets b
+        | IRVar (id, _) ->
+            match lets |> List.tryFind (fun (i, _) -> i = id) with
+            | Some (_, v) -> tail seen (lets |> List.filter (fun (i, _) -> i <> id)) v
+            | None -> false
+        | _ -> false
+    (fromCall Set.empty, tail Set.empty)
+
+/// raggedPoolProof of a callee's return.
+let returnsRaggedPoolWith (fresh: IRCallable -> bool) (callee: IRExpr) : bool =
+    fst (raggedPoolProof fresh) callee
+
+/// raggedPoolProof of a value a body names, over that body's lets.
+let bindsRaggedPoolWith (fresh: IRCallable -> bool) (lets: (IRId * IRExpr) list) (value: IRExpr) : bool =
+    snd (raggedPoolProof fresh) lets value
+
+/// Is this value a call whose result is a ragged array the caller owns?
+let ownsReturnedRagged (value: IRExpr) : bool =
+    match value, stripUnits (inferExprType value) with
+    | IRApp (f, _, _), ArrayElem at when isTwoLevelRagged at ->
+        returnsRaggedPoolWith (fun c -> freshReturnOf (IRVar (c.Id, IRTUnit)) = FreshPool) f
+    | _ -> false
+
+/// deallocate_ragged_storage's arguments for a wrapper `ownsReturnedRagged`
+/// accepts, read off the wrapper: its row table, and the pool row 0 starts.
+let raggedStorageArgs (wrapper: string) : string =
+    $"{wrapper}.data, ({wrapper}.extents[0] > 0 ? {wrapper}.data[0] : nullptr)"
+
 /// ROW DESTINATION (Blade.OptimizeRowDest): the row argument's cell type, and
 /// the trailing parameter a planned step function declares for it.
 let rowDestElem (p: Blade.OptimizePlans.RowDestPlan) : string =
@@ -1411,19 +1526,30 @@ let rec internal branchingReturnMaterializes (e: IRExpr) : bool =
 /// inlined body would name a map nothing declared (decision 6, L18).
 ///
 /// So is a body that NAMES AN ARRAY A CALL MADE (G519: `lambda(s) -> { let m =
-/// half(u); m(5) }`). It renders inline, but the inline block has no scope exit
-/// to free `m` at, so it leaked once a cell; the lifted body frees it.
+/// half(u); m(5) }`; a ragged one, G627). It renders inline, but the inline
+/// block has no scope exit to free `m` at, so it leaked once a cell; the lifted
+/// body frees it.
 let private bindsFreshCallArray (body: IRExpr) : bool =
     body |> existsIRExpr (fun e ->
         match e with
-        | IRLet (_, IRApp (f, _, ty), _) ->
-            (match ty with ArrayElem at -> isFreeableDenseArrayType at || isFreeableSparseArrayType at | _ -> false) && freshReturnOf f = FreshPool
+        | IRLet (_, (IRApp (f, _, ty) as call), _) ->
+            ((match ty with ArrayElem at -> isFreeableDenseArrayType at || isFreeableSparseArrayType at | _ -> false) && freshReturnOf f = FreshPool)
+            || ownsReturnedRagged call
         | _ -> false)
 
+/// A form's statements on ONE line, for the block of an expression: a line that is
+/// a comment is left out, or it would comment out every statement after it (the
+/// unfilled buffer of `IRUninit` ends with one).
+let joinedStmts (stmts: string list) : string =
+    stmts
+    |> List.filter (fun s -> not (s.StartsWith("//", System.StringComparison.Ordinal)) || s.Contains '\n')
+    |> String.concat " "
+
 /// Is a kernel with this body CALLED from its nest rather than inlined into it
-/// (the two body rules of routeKernelBodyThroughCall)?
+/// (the two body rules of routeKernelBodyThroughCall, and a select stored into a
+/// buffer of its own, G631: the called body frees the buffer)?
 let kernelBodyNeedsCall (body: IRExpr) : bool =
-    not (kernelBodyIsExpressionShaped body) || bindsFreshCallArray body
+    not (kernelBodyIsExpressionShaped body) || bindsFreshCallArray body || holdsSelectBuffer body
 
 let routeKernelBodyThroughCall (info: ApplyInfo) (cg: LoopNestCodeGen) : LoopNestCodeGen =
     let namesDeferredModuleValue =

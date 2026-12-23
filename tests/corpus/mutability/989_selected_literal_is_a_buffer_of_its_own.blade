@@ -1,0 +1,13 @@
+// TEST: An if with an array literal arm is storage of its own
+// Gap G631 and formalism 2.7: a write to the selected array never reaches the
+// name in the other arm, and an assignment reads the old value first.
+type I = Idx<2>
+let n: Int64 = 1
+let xs: Array<Float64 like I> = [7.0, 8.0]
+let mut s = if n > 1 then [1.0, 2.0] else xs
+s(0) = 10.0
+// EXPECT: xs = [7.0, 8.0]
+// EXPECT: s = [10.0, 8.0]
+let mut t: Array<Float64 like I> = [1.0, 2.0]
+t = if n > 0 then [t(1), t(0)] else xs
+// EXPECT: t = [2.0, 1.0]

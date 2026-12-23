@@ -1559,7 +1559,9 @@ and inferIfExpr (env: TypeEnv) (cond: Expr) (thenBr: Expr) (elseBr: Expr) : Type
         // R29: one peer judgment for every join (adaptLiteralPeersChecked):
         // a literal-only branch that does not fit the other branch's
         // width is BL3020 at the literal.
-        adaptLiteralPeersChecked env [ tThen; tElse ] |> Result.bind (fun adapted ->
+        adaptLiteralPeersChecked env [ tThen; tElse ]
+        |> Result.bind (adaptArrayLiteralPeers env)
+        |> Result.bind (fun adapted ->
         let tThen, tElse =
             match adapted with
             | [ a; b ] -> a, b
@@ -1600,11 +1602,15 @@ and inferIfExpr (env: TypeEnv) (cond: Expr) (thenBr: Expr) (elseBr: Expr) : Type
 // ---- Array literal ----
 and inferArrayLit (env: TypeEnv) (elems: Expr list) : TypeResult<TypedExpr> =
     elems |> List.map (inferExpr env) |> sequenceResults
-    |> Result.bind (agreeRaggedRows env)
+    |> Result.bind (agreeNestedCells env)
     |> Result.bind (agreeElements env)
-    |> Result.map (fun tElems ->
+    |> Result.bind (fun tElems ->
         let arrTy = inferArrayLitType env.Shared.Builder tElems
-        mkTyped (TExprArrayLit (tElems, arrTy)) (mkArrayLike arrTy))
+        match namedRowExtentClash env arrTy tElems with
+        | Some (row, e) ->
+            if row.Span.StartLine > 0 then setCurrentExprSpan row.Span
+            Error e
+        | None -> Ok (mkTyped (TExprArrayLit (tElems, arrTy)) (mkArrayLike arrTy)))
 
 // ---- Virtual arrays ----
 // Iteration-tagging: when the source index type carries a user-named tag
@@ -2027,7 +2033,13 @@ and inferSortExpr (env: TypeEnv) (array: Expr) (key: Expr) : TypeResult<TypedExp
                 // Same unification, same reason, as inferMask's predicate
                 // param; a named-function key already carries declared
                 // params, so only the lambda arm needs it.
-                let unifyKeyParam = cellParamMeets env tKey arrTy.ElemType
+                let unifyKeyParam =
+                    let met = cellParamMeets env tKey arrTy.ElemType
+                    // (a unit clash inside a tuple cell names the member, G636)
+                    match tKey.Kind with
+                    | TExprLambda info when info.Params.Length = 1 ->
+                        met |> nameMemberClash env (fun () -> kernelSlotLabel env tKey 0) (info.Params[0].Type) arrTy.ElemType
+                    | _ -> met
                 // THE KEY'S RESULT TYPE (gap G126; docs/features/sql.md
                 // section 9): a real, integer, Bool or String scalar --
                 // the types sort's total preorder is written for, in
@@ -2379,7 +2391,11 @@ and inferReductionJoin (env: TypeEnv) (legs: Expr list) (_site: Expr) : TypeResu
         let tK = tKernels[i]
         (match env.Shared.Subst.Resolve tK.Type with
          | FuncElem (paramTys, _) ->
-            paramTys |> List.fold (fun acc pTy -> acc |> Result.bind (fun () -> unify env.Shared.Subst pTy elem)) (Ok ())
+            List.indexed paramTys
+            |> List.fold (fun acc (k, pTy) ->
+                acc |> Result.bind (fun () ->
+                    unify env.Shared.Subst pTy elem
+                    |> nameMemberClash env (fun () -> kernelSlotLabel env tK k) pTy elem)) (Ok ())
          | _ -> Ok ())
         |> Result.map (fun () -> settleOpenProjections env tK)
         |> Result.bind (fun () ->
@@ -2677,8 +2693,10 @@ and inferReduceGeneral (env: TypeEnv) (array: Expr) (kernel: Expr) (init: Expr o
                 let kernelUnify =
                     match env.Shared.Subst.Resolve(tKernel.Type) with
                     | FuncElem (paramTys, _) ->
-                        paramTys |> List.fold (fun acc pTy ->
-                            acc |> Result.bind (fun () -> unify env.Shared.Subst pTy arrTy.ElemType))
+                        List.indexed paramTys |> List.fold (fun acc (k, pTy) ->
+                            acc |> Result.bind (fun () ->
+                                unify env.Shared.Subst pTy arrTy.ElemType
+                                |> nameMemberClash env (fun () -> kernelSlotLabel env tKernel k) pTy arrTy.ElemType))
                             (Ok ())
                     | _ -> Ok ()
                 // The init seeds the accumulator, so it must share the
@@ -2967,7 +2985,13 @@ and inferMask (env: TypeEnv) array pred : TypeResult<TypedExpr> =
             // type into the standalone-lifted function signature and
             // the body's operator/field-access positions resolve
             // against the real element type.
-            let unifyPredParam = cellParamMeets env tPred arrTy.ElemType
+            let unifyPredParam =
+                let met = cellParamMeets env tPred arrTy.ElemType
+                // (a unit clash inside a tuple cell names the member, G636)
+                match tPred.Kind with
+                | TExprLambda info when info.Params.Length = 1 ->
+                    met |> nameMemberClash env (fun () -> kernelSlotLabel env tPred 0) (info.Params[0].Type) arrTy.ElemType
+                | _ -> met
             unifyPredParam |> Result.bind (fun () ->
                 // (F2: and its field reads / tuple projections of that
                 // parameter take their types: `lambda(q) -> q.ok`)
@@ -3619,8 +3643,14 @@ and inferBinOpCore env mode op left right : TypeResult<TypedExpr> =
     | OpFunctor ->
         // <$> : (alpha -> beta) x Computation alpha -> Computation beta
         // f <$> c  transforms the result of computation c by applying f
-        inferExpr env left |> Result.bind (fun tF ->
+        // (a generic declaration as f: an instance of it, G637)
+        inferExpr env left |> Result.bind (stageInstance env) |> Result.bind (fun tF ->
         inferExpr env right |> Result.bind (fun tC ->
+            // (a WRITTEN tuple parameter meets the cells first: its members are
+            // then known where the output type reads them)
+            match functorMapParamClash env tF tC with
+            | Some e -> Error e
+            | None ->
             // Output type: same array shape, element type from f's return
             let outputType = functorMapOutputType env tF tC
             noteStagedReynolds env tC
@@ -4486,6 +4516,57 @@ and etaExpandFunctionKernelSeeded (env: TypeEnv) (kernelExpr: Expr) (seeds: IRTy
         | None -> None
     | _ -> None
 
+/// THE STAGE OF A `<$>` that names a GENERIC declaration (G637: a width-only
+/// `twice(p: Tuple<2>)`, an unannotated or `T^0` parameter, a nested generic
+/// function) is the wrapper a map kernel takes (etaExpandFunctionKernel, the
+/// `<@>` seam's own): an INSTANCE of the declaration, whose open types the
+/// cells decide. The bare reference carries the declaration's own variables,
+/// and meeting the cells bound them for every other use. A composition
+/// `f >> g`, inline or named, is rebuilt from its instances where a part is
+/// generic; a `let` alias is followed. A stage with nothing generic in it -- a
+/// lambda, a function of concrete types, a builtin -- is returned unchanged, so
+/// its emitted code is what it was.
+and stageInstance (env: TypeEnv) (tF: TypedExpr) : TypeResult<TypedExpr> =
+    let subst = env.Shared.Subst
+    let rec named (fuel: int) (e: TypedExpr) : TypedExpr =
+        match e.Kind with
+        | TExprVar (name, vid, _) when fuel > 0 && not (env.Shared.AssignedNames.Contains name) ->
+            (match lookupVar name env with
+             | Some { VarId = v; TypedValue = Some ({ Kind = (TExprVar _ | TExprCompose (OpCompose, _, _)) } as value) } when v = vid ->
+                 named (fuel - 1) { value with Span = e.Span }
+             | _ -> e)
+        | _ -> e
+    // The name of a closed declaration of one parameter with a variable of its own left open.
+    let genericName (e: TypedExpr) : string option =
+        match e.Kind with
+        | TExprVar (name, vid, _) ->
+            (match lookupVar name env with
+             | Some info when info.VarId = vid ->
+                 let quantified, closed = calleeQuantifier env e
+                 (match subst.Resolve info.Type with
+                  | FuncElem ([ _ ], _) when closed && freeInferVars subst info.Type |> Set.exists quantified -> Some name
+                  | _ -> None)
+             | _ -> None)
+        | _ -> None
+    // None: nothing generic in it.
+    let rec instance (e: TypedExpr) : TypeResult<TypedExpr> option =
+        let e = named 64 e
+        match e.Kind with
+        | TExprCompose (OpCompose, f, g) ->
+            (match instance f, instance g with
+             | None, None -> None
+             | fi, gi ->
+                 fi |> Option.defaultValue (Ok f) |> Result.bind (fun f ->
+                 gi |> Option.defaultValue (Ok g) |> Result.bind (fun g ->
+                     match subst.Resolve f.Type, subst.Resolve g.Type with
+                     | FuncElem ([ fIn ], fRet), FuncElem ([ gIn ], gRet) ->
+                         unify subst fRet gIn |> Result.map (fun () ->
+                             { e with Kind = TExprCompose (OpCompose, f, g); Type = mkFuncArrow [ fIn ] gRet })
+                     | _ -> Ok e))
+                 |> Some)
+        | _ -> genericName e |> Option.bind (fun name -> etaExpandFunctionKernel env (mkExpr e.Span (ExprKind.ExprVar name)))
+    instance tF |> Option.defaultValue (Ok tF)
+
 and inferApply (env: TypeEnv) (tLeft: TypedExpr) (tRight: TypedExpr) : TypeResult<TypedExpr> =
     let rL = resolveTypedExpr env tLeft
     let rR = resolveTypedExpr env tRight
@@ -4596,12 +4677,13 @@ and inferApplyObjectForSection (env: TypeEnv) (objInfo: TypedObjectForInfo) (rR:
             // `f <$> acc`.
             let applyFmap (accR: TypeResult<TypedExpr>) (f: TypedExpr) : TypeResult<TypedExpr> =
                 accR |> Result.bind (fun acc ->
+                stageInstance env f |> Result.bind (fun f ->
                     noteStagedReynolds env acc
-                    match functorMapInheritError env f acc with
+                    match functorMapParamClash env f acc |> Option.orElseWith (fun () -> functorMapInheritError env f acc) with
                     | Some e -> Error e
                     | None ->
                         let outputType = functorMapOutputType env f acc
-                        Ok (mkTyped (TExprFunctorMap (f, acc)) outputType))
+                        Ok (mkTyped (TExprFunctorMap (f, acc)) outputType)))
             funcs |> List.rev |> List.fold applyFmap (Ok comp)
         | OpChoice ->
             // object_for(<|>) <@> (c1, c2, ...) -> left-fold producing TExprChoice
@@ -5843,6 +5925,16 @@ and checkExprInner (env: TypeEnv) (expected: IRType) (expr: Expr) : TypeResult<T
         checkExpr env expected thenBr |> Result.bind (fun tThen ->
         checkExpr env expected elseBr |> Result.map (fun tElse ->
             mkTyped (TExprIf (tCond, tThen, tElse)) expected)))
+    // An array literal in an arm (gap G631) takes the declared element width,
+    // as it does in a `match` arm: `let a: Array<Float64 like Idx<2>> = if c
+    // then [1.0, 2.0] else xs`. Only an `if` that holds one: every other
+    // array-valued `if` is inferred whole and then unified, as before.
+    | ExprKind.ExprIf (cond, thenBr, elseBr), ArrayElem arr
+            when not (env.Shared.Subst.Resolve arr.ElemType).IsIRTInfer && endsInArrayLiteral expr ->
+        checkExpr env (IRTScalar ETBool) cond |> Result.bind (fun tCond ->
+        checkExpr env expected thenBr |> Result.bind (fun tThen ->
+        checkExpr env expected elseBr |> Result.map (fun tElse ->
+            mkTyped (TExprIf (tCond, tThen, tElse)) expected)))
 
     | _ ->
         checkExprDefault env expr expected
@@ -6918,6 +7010,7 @@ and trialRestorePoint (env: TypeEnv) : unit -> unit =
     let retargets0 = keysOf env.Shared.ArrowRetargets
     let openArgs0 = System.Collections.Generic.HashSet<TypedExpr>(env.Shared.OpenCallArgs, HashIdentity.Reference)
     let parallel0 = keysOf env.Shared.FuncParallel
+    let paramNames0 = keysOf env.Shared.FuncParamNames
     let foldBuiltin0 = keysOf env.Shared.FuncFoldBuiltin
     let mutualRet0 = List.ofSeq env.Shared.MutualReturnFuncs
     let joinLegs0 = List.ofSeq env.Shared.JoinLegLists
@@ -6930,6 +7023,7 @@ and trialRestorePoint (env: TypeEnv) : unit -> unit =
         for a in List.ofSeq env.Shared.OpenCallArgs do
             if not (openArgs0.Contains a) then env.Shared.OpenCallArgs.Remove a |> ignore
         trimDict env.Shared.FuncParallel parallel0
+        trimDict env.Shared.FuncParamNames paramNames0
         trimDict env.Shared.FuncFoldBuiltin foldBuiltin0
         env.Shared.MutualReturnFuncs.Clear()
         for kv in mutualRet0 do env.Shared.MutualReturnFuncs[kv.Key] <- kv.Value

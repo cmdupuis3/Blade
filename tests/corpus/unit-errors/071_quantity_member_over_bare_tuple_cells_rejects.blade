@@ -1,0 +1,12 @@
+// TEST: A Quantity Member Over Bare Tuple Cells (rejects)
+// ERROR: BL3010
+// ERROR-CONTAINS: argument 1, component 1 (`p[0]`)
+// Gap G636: a quantity slot takes only values asserted to be that quantity, a
+// member of a tuple parameter as a whole parameter. It was accepted.
+Unit meters
+Unit seconds
+Unit mps = meters / seconds
+Unit speed: mps
+let n: Float64 = 1.0
+let ts = [(Float64(4.0), n), (Float64(6.0), n)]
+let bad = (method_for(ts) <@> lambda(p: (Float64<speed>, Float64)) -> p[1]) |> compute

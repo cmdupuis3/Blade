@@ -1,0 +1,11 @@
+// TEST: A Mask Predicate Member In Another Unit (rejects)
+// ERROR: BL3006
+// ERROR-CONTAINS: argument 1, component 1 (`p[0]`)
+// Gap G636: a predicate, a sort key and a fold kernel meet their cells by
+// unification; a unit clash inside a tuple cell names the member.
+Unit meters
+Unit seconds
+let n: Float64 = 1.0
+let d: Float64<meters> = 4.0
+let ts = [(d, n), (d, n)]
+let bad = mask(ts, lambda(p: (Float64<seconds>, Float64)) -> p[1] > 0.5)

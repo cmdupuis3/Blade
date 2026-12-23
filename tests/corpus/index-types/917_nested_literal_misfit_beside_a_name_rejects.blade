@@ -1,0 +1,6 @@
+// TEST: A literal that does not fit the width another row fixes is refused (rejects)
+// Gap G596: the Int32 name fixes the width, so the literal is not wrapped.
+let a: Int32 = 1
+let m = [[a, 2], [5000000000, 4]]
+// ERROR: BL3020
+// ERROR-CONTAINS: 5000000000

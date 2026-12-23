@@ -1,0 +1,23 @@
+// TEST: Dependent rows chosen by an if, and read off a call in place
+// Gaps G625 and G627 over a DepIdx: the copy the choice returns keeps the row
+// lengths, and a cell read off the call is copied out before the rows go.
+function pick(first: Bool) -> Array<Float64 like DepIdx<Idx<3>, lambda(i) -> Idx<3 - i>>> = {
+    let a: Array<Float64 like DepIdx<Idx<3>, lambda(i) -> Idx<3 - i>>> = [
+        [1.0, 2.0, 3.0],
+        [4.0, 5.0],
+        [6.0]
+    ]
+    let b: Array<Float64 like DepIdx<Idx<3>, lambda(i) -> Idx<3 - i>>> = [
+        [10.0, 20.0, 30.0],
+        [40.0, 50.0],
+        [60.0]
+    ]
+    if first then a else b
+}
+let x = pick(true)
+let y = pick(false)
+let s = x(0, 2) + x(1, 1) + y(2, 0)
+// EXPECT: s = 68.0
+type Two = Idx<2>
+let cells = method_for(range<Two>) <@> lambda(k) -> pick(Int64(k) == 0)(1, 0) |> compute
+// EXPECT: cells = [4.0, 40.0]

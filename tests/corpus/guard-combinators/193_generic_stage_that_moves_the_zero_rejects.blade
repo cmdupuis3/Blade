@@ -1,0 +1,10 @@
+// TEST: A Generic Stage That Moves The Zero (rejects)
+// ERROR: BL4022
+// ERROR-CONTAINS: `inc` maps the zero 0.0 to 1.0
+// Gap G637: a generic declaration is a stage by a wrapper that calls it; the
+// judgment still names the function and evaluates its body at the zero.
+type I = Idx<3>
+let a: Array<Float64 like I> = [1.5, 0.0, -2.0]
+let no: Bool = false
+function inc(z: T^0) = z + 1.0
+let r = inc <$> guard(no, a) |> compute

@@ -339,6 +339,11 @@ type AllocScope = {
     /// exception-path truncate) retires them from streamBufDeclsCell -- a later
     /// nest in a different scope must re-declare, not reference a dead name.
     mutable StreamBufNames: Set<string>
+    /// The lets whose value outlives this frame (gap G595,
+    /// CodeGenLoopNest.literalsLeavingScope). Read for a ragged literal only,
+    /// whose cells are automatic arrays unless it is named here. Not `Escapes`:
+    /// that set also pins what a kernel of the frame merely reads.
+    mutable Leaves: Set<IRId>
 }
 
 type internal SibStash =
@@ -2139,13 +2144,22 @@ let takeUnhandledIRNodeDiagnostics () : Blade.Diagnostics.Diagnostic list =
     cell.Value <- []
     entries |> List.map (fun (what, declName) ->
         let where = if declName = "" then "" else $" (while emitting '{shownDeclName declName}')"
+        let way =
+            // an array literal the lift could not give a statement of its own: a
+            // name is always one (G631)
+            if what.StartsWith("IRArrayLit ", System.StringComparison.Ordinal) then
+                "an array literal needs a statement of its own here: bind it to a name \
+                 first (`let a: <its type> = [...]`), and write the name where the \
+                 literal stands -- in an `if` or `match` arm, bind each arm's literal \
+                 before the branch."
+            else
+                "materializing the sub-expression with `|> compute` and binding it to \
+                 a name often routes around the hole."
         Blade.Diagnostics.Codes.backendLimit (emittedDeclSpan declName)
             ($"code generation has no rule for {what}{where}")
         |> Blade.Diagnostics.withNote
-            "this is a gap in the C++ back end, not an error in your program -- \
-             the construct typechecked and lowered. Please report it; meanwhile, \
-             materializing the sub-expression with `|> compute` and binding it to \
-             a name often routes around the hole.")
+            ("this is a gap in the C++ back end, not an error in your program -- \
+              the construct typechecked and lowered. Please report it; meanwhile, " + way))
 
 // DELIBERATE CODEGEN REFUSALS, surfaced as coded diagnostics.
 //

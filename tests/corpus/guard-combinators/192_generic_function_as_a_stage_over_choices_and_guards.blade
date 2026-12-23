@@ -1,0 +1,33 @@
+// TEST: A Generic Function As A Stage Over Choices And Guards
+// Gap G637: `dbl` is one declaration at two element types. The first stage bound
+// the declaration's own variable, so the second was a stage of the wrong
+// instance. The zero judgment (formalism 10.4) reads the declaration's body at
+// each stage's own element type.
+type I = Idx<3>
+let a: Array<Float64 like I> = [1.5, 0.0, -2.0]
+let b: Array<Float64 like I> = [9.0, 4.0, 3.0]
+let c: Array<Float32 like I> = [0.5, 0.0, 1.0]
+let d: Array<Float32 like I> = [0.0, 2.5, 8.0]
+let yes: Bool = true
+let no: Bool = false
+function dbl(z: T^0) = z * 2.0
+let wide = dbl <$> (a <|> b) |> compute
+let narrow = dbl <$> (c <|> d) |> compute
+let on = dbl <$> guard(yes, a) |> compute
+let off = dbl <$> guard(no, c) |> compute
+let composed = (dbl >> dbl) <$> (a <|> b) |> compute
+let folded = object_for(<$>) <@> (dbl, a <|> b) |> compute
+function staged(x: Array<Float64 like I>, y: Array<Float64 like I>) -> Array<Float64 like I> = {
+    let local = x <|> y
+    dbl <$> local |> compute
+}
+let in_body = staged(a, b)
+let called = dbl(Float64(4.0))
+// EXPECT: wide = [3.0, 8.0, -4.0]
+// EXPECT: narrow = [1.0, 5.0, 2.0]
+// EXPECT: on = [3.0, 0.0, -4.0]
+// EXPECT: off = [0.0, 0.0, 0.0]
+// EXPECT: composed = [6.0, 16.0, -8.0]
+// EXPECT: folded = [3.0, 8.0, -4.0]
+// EXPECT: in_body = [3.0, 8.0, -4.0]
+// EXPECT: called = 8.0

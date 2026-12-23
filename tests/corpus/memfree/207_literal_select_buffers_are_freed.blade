@@ -1,0 +1,19 @@
+// TEST: Memfree Literal Select Buffers Are Freed
+// Gap G631: an `if` with array literals in its arms is one buffer, freed by the
+// body that binds it, by the caller it is returned to and by the kernel it is
+// bound in.
+type Trips = Idx<40>
+type J = Idx<3>
+function make(k: Int64) -> Array<Float64 like Idx<2>> = if k > 19 then [1.0, 2.0] else [3.0, 4.0]
+function trip(k: Int64) -> Float64 = {
+    let a: Array<Float64 like Idx<2>> = if k > 19 then [1.0, 1.0] else [2.0, 2.0]
+    let b = make(k)
+    let inner = method_for(range<J>) <@> lambda(j) -> {
+        let c: Array<Float64 like Idx<2>> = if Int64(j) > 0 then [1.0, 0.0] else [0.0, 1.0]
+        c(0)
+    } |> compute
+    a(0) + b(1) + reduce(inner, (+))
+}
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> trip(k), (+))
+// 20 trips of 2 + 4 + 2 and 20 of 1 + 2 + 2
+// EXPECT: total = 260.0

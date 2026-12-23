@@ -271,8 +271,10 @@ type TypeError =
     /// BL3010: a function parameter declared with a QUANTITY (nominal unit)
     /// received an argument that does not carry that quantity — bare and
     /// structurally-dimensioned arguments are both rejected; the caller must
-    /// ascribe (`x : speed`). `got` describes the argument's signature.
-    | QuantityArgMismatch of pos: int * quantity: string * got: string
+    /// ascribe (`x : speed`). `where` names the argument, and the member of a
+    /// tuple argument (`argument 1, component 2 (`p[1]`)`); `got` describes
+    /// the value's signature.
+    | QuantityArgMismatch of where: string * quantity: string * got: string
     /// BL3016: a parameter's index slot and the argument's BOTH carry a
     /// compile-time-literal extent, and they differ. Codegen bakes a literal
     /// parameter extent into loop bounds and result allocations (a symbolic

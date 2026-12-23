@@ -478,6 +478,11 @@ Float32, `i32 + 1` is Int32), a declared type (a `let`, a struct field, a
 return, a parameter), a cast target, a generic type variable that a
 NON-literal argument fixed (below), the other branch of an `if` / the other
 arms of a `match`, the other elements of an array literal, an index position.
+The elements of a NESTED array literal are its cells at every depth, in any
+order: `[[1, 2], [x, y]]` over Int64 names stores four Int64 cells, and rows of
+two fixed widths are refused as `[x32, x64]` is. The tuples of one literal
+share their widths component by component, and an array literal passed as an
+argument takes its parameter's, in the components of its tuples too.
 It adapts only when its VALUE fits the width it is given: an integer literal
 past Int32's range where an Int32 is fixed (`g(5000000000)` over `i: Int32`,
 `let x: Int32 = 5000000000`), or a float literal that does not round to a
@@ -871,8 +876,11 @@ be mixed), and it denotes exactly the type the parenthesized
 `(T1, ..., Tk)` denotes — one node, not two that agree. Prefer it whenever a
 component is anything but a plain scalar, because written components are the
 only ones that are actually *checked* (a wrong unit or rank inside a
-component is reported at the call as `argument i, component j`) and the only
-ones that survive to codegen.
+component, at any depth, is reported at the call as `argument i, component j`,
+with the component's spelling, `p[j]`) and the only ones that survive to
+codegen. A written component's unit is held to the rule of a plain parameter in
+the same place: a unit accepts a bare value and is accepted by one, two units
+that disagree are `BL3006`, and a quantity takes only that quantity (`BL3010`).
 A bare comma **constructs** a tuple at any binding site — `let t = b, c` has
 type `Tuple<2>` — matching the parenthesized literal `(b, c)` byte-for-byte
 from the checker down, and it **destructures** on the pattern side the same
@@ -956,13 +964,27 @@ the same zip receives the pair spliced; both read the same cells. Any other
 schema over a zip would regroup inside the pair and is an arity error
 (`BL3002`).
 
+An array whose cells ARE tuples is one plain operand too, and it hands the
+kernel one tuple per cell. A tuple type written on the parameter facing it
+names that cell's type and changes nothing else: with `ts` an
+`Array<(Int64, Float64) like I>`, the parameter of
+`method_for(ts) <@> lambda(p: (Int64, Float64)) -> ...` (or `p: Tuple<2>`, or
+an alias of the tuple) is the one `lambda(p)` has, so it is ONE parameter for
+arity, for `comm` / `anticomm` positions and for symmetry deduction. The
+annotation is checked against the cell member by member and nothing converts:
+`(Int32, Float64)` over these cells is `BL3001`, a tuple of another width
+is `BL3002`, and a member's unit has the verdict of a plain kernel parameter's.
+Plain operands are still never gathered: `method_for(A, B)` over
+arrays of numbers does not fill a `Tuple<2>` parameter.
+
 Two shapes are refused rather than guessed at:
 
 - A `where` clause (`comm`, `omp`, ...) together with a `Tuple<N>` kernel
   parameter is refused (`BL3034`): `comm`/`anticomm` address parameters by
   position and the parallel strategies by name, and realizing a `Tuple<N>`
   parameter as its `k` row parameters renumbers both. Write the parameters
-  flat to use a `where` clause.
+  flat to use a `where` clause. (A tuple parameter that names a tuple CELL has
+  no row parameters and is not refused.)
 - `zip(...)` cannot appear beside another array in one operand pack —
   `(A, zip(B, C))` is refused (`BL3033`), both loop orientations. Co-iterating
   a zip nested inside an outer loop is a real feature, just not implemented
@@ -3771,6 +3793,11 @@ pure   : α → Computation α
 (<$>)  : (α → β) × Computation α → Computation β                  // f <$> c ≡ c >>= pure ∘ f
 (|> compute) : Computation α → α                                  // trigger evaluation
 ```
+
+A generic function (a `T^0` or unannotated parameter, a `Tuple<N>`) named as
+the `f` of `f <$> c` is an instance at c's cell type, as it is as the kernel of
+`method_for(c) <@> f`: two stages may use one declaration at two types. Each
+generic part of a composition `f >> g` is an instance too.
 
 A `<$>` stage over an UNCOMPUTED guard or choice is accepted only where the laws
 of 10.4 and the stage over the computed value give the same cells: §10.4, "A

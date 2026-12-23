@@ -1365,7 +1365,7 @@ module CppZarr =
         | IRTScalar ETFloat32 -> "float"
         | IRTScalar ETFloat64 -> "double"
         | IRTScalar ETInt32 -> "int"
-        | IRTScalar ETInt64 -> "long long"
+        | IRTScalar ETInt64 -> "int64_t"
         | _ -> "double"
 
     /// On-disk C++ type per normalized dtype code.
@@ -1937,7 +1937,7 @@ module CppZarr =
             match elemCpp with
             | "double" -> "MPI_DOUBLE"
             | "float" -> "MPI_FLOAT"
-            | "long long" -> "MPI_LONG_LONG"
+            | "int64_t" -> "MPI_LONG_LONG"
             | "int" -> "MPI_INT"
             | other -> unsupported $"Zarr codegen: variable '{meta.Name}': no MPI datatype for element type '{other}'"
         let gather =

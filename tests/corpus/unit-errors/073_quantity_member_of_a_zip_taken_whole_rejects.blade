@@ -1,0 +1,12 @@
+// TEST: A Quantity Member Of A Zip Taken Whole (rejects)
+// ERROR: BL3010
+// ERROR-CONTAINS: argument 1, component 2 (`p[1]`)
+// Gap G636: a zip taken whole hands the parameter one member per array. The
+// second array is in the base unit, not asserted to be the quantity.
+Unit meters
+Unit seconds
+Unit mps = meters / seconds
+Unit speed: mps
+let ns: Array<Float64 like Idx<2>> = [10.0, 20.0]
+let vs: Array<Float64<mps> like Idx<2>> = [1.0, 2.0]
+let bad = (method_for(zip(ns, vs)) <@> lambda(p: (Float64, Float64<speed>)) -> p[0]) |> compute

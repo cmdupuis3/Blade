@@ -797,6 +797,10 @@ and SharedTables() =
     /// SERIAL nest (`Parallel = []` reached lowering). Names matter because
     /// `extractParallelism` resolves `omp(a: n)` by NAME, but wrapper params are renamed (`__k<uid>_<i>`); surfacing remaps by position. Shared by reference.
     member val FuncParallel : System.Collections.Generic.Dictionary<IRId, string list * ParallelStrategy list> = System.Collections.Generic.Dictionary<IRId, string list * ParallelStrategy list>() with get
+    /// A function declaration's parameter NAMES, by binder id: read only by a
+    /// diagnostic that names a member of a tuple parameter (`p[1]`,
+    /// TypeCheckSupport.calleeParamNames). Shared by reference.
+    member val FuncParamNames : System.Collections.Generic.Dictionary<IRId, string list> = System.Collections.Generic.Dictionary<IRId, string list>() with get
     /// Named 2-param functions whose BODY is a bare builtin commutative +
     /// associative op over the two params (`a + b`, `a * b`, `a && b`,
     /// `a || b`, either order): funcName -> true. Populated by
@@ -1578,8 +1582,8 @@ class IS implemented, and the dense result folds like any other array." op level
     // know the seam, so it names none rather than guess one.
     | UnitMismatch ("", left, right) -> $"Unit mismatch: {left} vs {right}"
     | UnitMismatch (context, left, right) -> $"Unit mismatch in {context}: {left} vs {right}"
-    | QuantityArgMismatch (pos, quantity, got) ->
-        $"argument {pos}: the parameter's declared type carries the quantity '{quantity}', and a quantity-typed slot only accepts values ASSERTED to be that quantity -- this argument is {got}. Ascribe it at the call site (e.g. `x : {quantity}`); matching dimensions alone do not imply the quantity."
+    | QuantityArgMismatch (where, quantity, got) ->
+        $"{where}: the parameter's declared type carries the quantity '{quantity}', and a quantity-typed slot only accepts values ASSERTED to be that quantity -- this argument is {got}. Ascribe it at the call site (e.g. `x : {quantity}`); matching dimensions alone do not imply the quantity."
     | ExtentArgMismatch (pos, dim, expected, actual) ->
         $"argument {pos}: extent mismatch on index slot {dim} -- the parameter declares Idx<{expected}> but the argument has Idx<{actual}>. A LITERAL parameter extent is baked into the emitted loop bounds and result allocations (a symbolic extent like Idx<n> reads the argument's extent at runtime instead), so this reads past the argument's allocation rather than merely disagreeing. Make the extents match, or declare the parameter over a symbolic extent."
     | ExtentAscribeMismatch (site, dim, expected, actual) ->

@@ -1,0 +1,13 @@
+// TEST: An array literal takes the width of the array in the other arm
+// Gap G631: the branches of an `if` are each other's context (formalism 2.4),
+// for an array literal as for a scalar one. No annotation here.
+let n: Int64 = 1
+let xs: Array<Float64 like Idx<2>> = [7.0, 8.0]
+let after = if n > 1 then xs else [0.1, 2.0]
+let before = if n > 0 then [0.1, 2.0] else xs
+let exact = after(0) == Float64(0.1) && before(0) == Float64(0.1)
+// EXPECT: exact = true
+// Two literals join to the wider of their defaults.
+let joined = if n > 0 then [1, 2] else [5000000000, 3]
+let far = joined(1) * 5000000000
+// EXPECT: far = 10000000000

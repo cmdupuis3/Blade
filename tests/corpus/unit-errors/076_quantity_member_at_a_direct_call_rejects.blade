@@ -1,0 +1,11 @@
+// TEST: A Quantity Member At A Direct Call (rejects)
+// ERROR: BL3010
+// ERROR-CONTAINS: argument 1, component 1 (`p[0]`)
+// Gap G636: units/033 for a member of a tuple parameter.
+Unit meters
+Unit seconds
+Unit mps = meters / seconds
+Unit speed: mps
+let n: Float64 = 1.0
+function twice(p: (Float64<speed>, Float64)) -> Float64<speed> = p[0] + p[0]
+let bad = twice((Float64(4.0), n))

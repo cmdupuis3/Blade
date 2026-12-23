@@ -952,6 +952,8 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
             (match ty with
              | ArrayElem at when isFreeableSparseArrayType at ->
                  registerShapedAlloc varName "deallocate_sparse" memberName
+             | ArrayElem at when isTwoLevelRagged at ->
+                 registerShapedAlloc varName "deallocate_ragged_storage" (raggedStorageArgs memberName)
              | ArrayElem at ->
                  registerPoolAlloc AllocDense (elemTypeToCpp at.ElemType) (arrayRank at)
                      "nullptr" (varName + "_extents") memberName None
@@ -974,6 +976,13 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
             && (match inferExprType value with ArrayElem at -> isFreeableSparseArrayType at | _ -> false) ->
             let valStr = exprToCpp currentNames value
             registerShapedAlloc varName "deallocate_sparse" varName
+            currentNames <- Map.add id varName currentNames
+            [$"{indent}auto {varName} = {valStr};"]
+        // ... and a returned ragged literal or elementwise map: the caller owns
+        // its pool and row table (gaps G595, G628).
+        | IRApp _ when ownsReturnedRagged value ->
+            let valStr = exprToCpp currentNames value
+            registerReturnedRagged varName
             currentNames <- Map.add id varName currentNames
             [$"{indent}auto {varName} = {valStr};"]
         | IRApp (fn, _, _) when
@@ -1604,6 +1613,8 @@ or return a scalar and materialize at the call site"
                 Id = builder.FreshId(); Name = retVarName; Type = inferExprType r
                 Value = forceDeferringForm r; IsConst = false; IsMutable = true
             }
+            // so does a ragged literal's own storage (gap G595)
+            noteLeavingLets (Set.singleton tempBinding.Id)
             // EVERY allocation this binding registers leaves with the value;
             // free everything the frame held before it. Sparing the delta
             // rather than the NAME `__retN` is what covers the multi-pool
@@ -1784,6 +1795,15 @@ or return a scalar and materialize at the call site"
                     $"{indent}std::copy_n({source}.data, {source}.size(), {rv}.data);" ]
                 @ popAllocScopeFrees indent
                 @ [ $"{indent}return {rv};" ]
+            // The ragged choice (gap G625): the arm taken is copied, by the
+            // stored-copy form every other copy of a ragged array uses, and the
+            // copy leaves with the value.
+            | ArrayElem at when copiedRaggedChoice lets retExpr ->
+                let rv = $"__ret{builder.FreshId()}"
+                (match materializeArrayCopyForm emptySubst currentNames rv (elemTypeToCpp at.ElemType) retExpr with
+                 | Some (copy, _leavesWithValue) ->
+                     stmts @ (copy |> List.map (fun s -> indent + s)) @ popAllocScopeFrees indent @ [ $"{indent}return {rv};" ]
+                 | None -> Blade.Failure.unreachable "function body return" "a two-level ragged array has a stored-copy form")
             | ArrayElem sat when (returnedInteriorView lets retExpr).IsSome ->
                 let retVarName = $"__ret{builder.FreshId()}"
                 let viewName = retVarName + "_vw"
@@ -2028,6 +2048,7 @@ and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: 
         computeScopeEscapes ctx (FuncScope (if isUnitExpr retExpr then None else Some retExpr)) lets
     let allocDepth = allocScopeDepth ()
     pushAllocScope SFunc escapes
+    noteLeavingLets (literalsLeavingScope ctx (FuncScope (if isUnitExpr retExpr then None else Some retExpr)) lets)
     // G190 (b): this body's private forces of module deferred maps declare
     // their holders in ONE C++ scope; track the names so a re-force renames.
     let forceNames = bodyForceNamesCell ()
@@ -5260,10 +5281,14 @@ let genPrintStatements (modul: IRModule) : string list =
                 //       source's rows with the source's lens/extents (formalism
                 //       2.7), or the source's wrapper under the read-only alias
                 //       plan -- printed like the literal.
+                //   (e) A dependent-index array a CALL returned: the callee's
+                //       wrapper, lens included. (A ragged call's result still
+                //       takes the skip below.)
                 let isRaggedLiteralBinding =
                     (isRaggedArrayType arrType || isDepIdxArrayType arrType) &&
                     (match b.Value with
                      | IRArrayLit _ | IRVar _ -> true
+                     | IRApp _ -> isDepIdxArrayType arrType && rank = 2
                      | _ -> false)
                 // A FULL compound read that leaves trailing dims (B((i,j)) or
                 // B((i,j), _) on Array<T like CompoundIdx<m>, Idx<...>>) binds

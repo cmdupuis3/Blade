@@ -1,0 +1,30 @@
+// TEST: A Kernel Parameter Names Its Tuple Cell's Type
+// Gap G622: an array whose cells are tuples hands the kernel ONE tuple per
+// cell, so a written tuple type on the parameter means what the unannotated
+// parameter is given (tuples/089). Every line was BL3002. Nothing is gathered:
+// plain operands beside it keep their own parameters (tuples/1081).
+let ts = [(Int64(1), Float64(2.0)), (Int64(3), Float64(4.0))]
+let ws = Float64([10.0, 20.0])
+type I = Idx<2>
+let written = (method_for(ts) <@> lambda(p: (Int64, Float64)) -> p[0] * 2) |> compute
+let width = (method_for(ts) <@> lambda(p: Tuple<2>) -> p[1] * 3.0) |> compute
+let listed = (method_for(ts) <@> lambda(p: Tuple<Int64, Float64>) -> p[0] + 1) |> compute
+let both = (method_for(ts) <@> lambda(p: (Int64, Float64)) -> Float64(p[0]) * p[1]) |> compute
+let K = object_for(lambda(p: (Int64, Float64)) -> p[1] * 2.0)
+let object = (K <@> ts) |> compute
+let zs = (method_for(zip(ts, ws)) <@> lambda(p: (Int64, Float64), w) -> p[1] + w) |> compute
+let os = (method_for(ts, ws) <@> lambda(p: (Int64, Float64), w) -> p[1] * w) |> compute
+let after = (method_for(ws, ts) <@> lambda(w, p: Tuple<2>) -> p[1] * w) |> compute
+let ranged = (method_for(range<I>, ts) <@> lambda(i, p: (Int64, Float64)) -> p[0] * 10 + Int64(i)) |> compute
+let nest = [((Int64(1), Float64(2.0)), true), ((Int64(3), Float64(4.0)), false)]
+let inner = (method_for(nest) <@> lambda(p: ((Int64, Float64), Bool)) -> p[0][1]) |> compute
+// EXPECT: written = [2, 6]
+// EXPECT: width = [6.0, 12.0]
+// EXPECT: listed = [2, 4]
+// EXPECT: both = [2.0, 12.0]
+// EXPECT: object = [4.0, 8.0]
+// EXPECT: zs = [12.0, 24.0]
+// EXPECT: os = [[20.0, 40.0], [40.0, 80.0]]
+// EXPECT: after = [[20.0, 40.0], [40.0, 80.0]]
+// EXPECT: ranged = [[10, 30], [11, 31]]
+// EXPECT: inner = [2.0, 4.0]

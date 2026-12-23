@@ -1,0 +1,16 @@
+// TEST: A Stage Over A Call Or A Sort Written In Place
+// The operand is bound to a name before the stage reads it, as a map's is (it
+// was BL9002, `arr0` not declared, or BL7004 for a sort of a named array).
+type I = Idx<3>
+let a: Array<Float64 like I> = [1.5, 0.5, -2.0]
+function plus(x: Array<Float64 like I>, d: Float64) -> Array<Float64 like I> = x + d
+function square(x: Float64) -> Float64 = x * x
+let called = square <$> plus(a, 1.0) |> compute
+let ordered = square <$> sort(a, lambda(x: Float64) -> x) |> compute
+let twice_staged = square <$> (square <$> plus(a, 1.0)) |> compute
+function inside(x: Array<Float64 like I>) -> Array<Float64 like I> = square <$> plus(x, 1.0) |> compute
+let in_body = inside(a)
+// EXPECT: called = [6.25, 2.25, 1.0]
+// EXPECT: ordered = [4.0, 0.25, 2.25]
+// EXPECT: twice_staged = [39.0625, 5.0625, 1.0]
+// EXPECT: in_body = [6.25, 2.25, 1.0]

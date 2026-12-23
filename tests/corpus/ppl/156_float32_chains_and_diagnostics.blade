@@ -2,7 +2,7 @@
 // D4: a sampler's width is its latent's (lp(th: Float32)): proposals, accept draws, the step and the accept test
 // are Float32, and so are chain_mean / chain_var / autocorr / ess / rhat and dist over the chain. The same program at
 // Float64 accepts the same proposals (chain_mean 1.21597998 there).
-// cv and es are judged against a bound: their last Float32 digit follows the rounding of the folds (the licensed
+// cv, es and d1 are judged against a bound: their last Float32 digit follows the rounding of the folds (the licensed
 // build contracts, the interpreter does not).
 import ppl as ppl
 import ad as ad
@@ -21,10 +21,11 @@ let es_near = abs(es - 339.54) < 0.05
 let rh = ppl.rhat(c, c)
 let d = ppl.dist(h, 2)
 let d1 = ppl.cumulant(d, 1)
+let d1_near = abs(d1(0) - 1.21433) < 0.00005
 // EXPECT: cm = 1.21598
 // EXPECT: cv_near = true
 // EXPECT: hm = 1.20077
 // EXPECT: ac = [1.0, 0.619, 0.401435, 0.292016]
 // EXPECT: es_near = true
 // EXPECT: rh = 0.998143
-// EXPECT: d1 = [1.21433]
+// EXPECT: d1_near = true

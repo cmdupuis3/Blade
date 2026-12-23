@@ -1042,6 +1042,13 @@ let _ = nc.write("out.nc", A)
     check "genReadCompoundVar(Float32 var) reads via nc_get_var_float" (f32Has "nc_get_var_float") ""
     check "genReadCompoundVar(Float32 var) bundles Compound<float" (f32Has "nested_array_utilities::Compound<float,") ""
 
+    // An Int64 pool is `int64_t`, the type every consumer names, cast at the call
+    // (`int64_t` is `long` on Linux, G621).
+    let i64Code =
+        NetcdfProvider.CppNetcdf.genReadCompoundVar "f.nc" "B" "B_mask" "B" { crVarArr with ElemType = IRTScalar ETInt64 } crMaskArr
+    let i64Has (sub: string) = i64Code |> List.exists (fun s -> s.Contains sub)
+    check "genReadCompoundVar(Int64 var): an int64_t pool, cast at nc_get_var_longlong"
+        (i64Has "Compound<int64_t, 2> B" && i64Has "int64_t* B_dense" && i64Has "(long long*)B_dense") ""
     // Mask-type coverage: an Int32 mask reads via nc_get_var_int into an int buffer.
     let crMaskI32 = { crMaskArr with ElemType = IRTScalar ETInt32 }
     let i32Code = NetcdfProvider.CppNetcdf.genReadCompoundVar "f.nc" "B" "B_mask" "B" crVarArr crMaskI32

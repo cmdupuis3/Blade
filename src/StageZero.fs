@@ -245,15 +245,51 @@ and private reachMember (t: Tables) (seen: Set<IRId>) (tup: TypedExpr) (k: int) 
 // The stage.
 // ---------------------------------------------------------------------------
 
+/// THE INSTANCE a generic declaration's body is read at: a type variable of its
+/// signature -> the element type this use fixes. A declaration's own typed body
+/// is generic (a use binds none of its variables: G637), so a judgment of one
+/// use reads the types through it.
+type private Instance = Map<int, ElemType>
+
+let rec private elemAt (inst: Instance) (ty: IRType) : ElemType option =
+    match stripUnits ty with
+    | IRTScalar et -> Some et
+    | IRTInfer v -> Map.tryFind v inst
+    | IRTIdxTagged (inner, _) -> elemAt inst inner
+    | ArrayElem a -> elemAt inst a.ElemType
+    | _ -> None
+
+/// The instance of a callee entered from `inst`: what each parameter's type
+/// learns from the type it is handed, over the caller's own (a callee that is a
+/// lambda of the caller's body reads the caller's variables too).
+let private enter (inst: Instance) (pairs: (IRType * IRType) list) : Instance =
+    let rec learn (acc: Instance) (p: IRType, a: IRType) : Instance =
+        match stripUnits p, stripUnits a with
+        | IRTInfer v, _ when acc.ContainsKey v -> acc
+        | IRTInfer v, _ -> (match elemAt inst a with Some et -> Map.add v et acc | None -> acc)
+        | ArrayElem pa, ArrayElem aa -> learn acc (pa.ElemType, aa.ElemType)
+        | IRTTuple ps, IRTTuple es when ps.Length = es.Length -> List.zip ps es |> List.fold learn acc
+        | _ -> acc
+    pairs |> List.fold learn Map.empty |> Map.fold (fun acc v et -> Map.add v et acc) inst
+
 /// A stage resolved to its scalar callables, applied in order.
-type private Stage = { Param: IRId; ParamType: IRType; Body: TypedExpr }
+type private Stage = { Param: IRId; ParamType: IRType; Body: TypedExpr; Inst: Instance }
+
+/// The function a named stage's wrapper applies (`lambda(__k) -> f(__k)`, the
+/// form a generic declaration takes as a stage: TypeCheckInfer.stageInstance),
+/// or the stage itself.
+let private writtenStage (f: TypedExpr) : TypedExpr =
+    match f.Kind with
+    | TExprLambda { Params = [ p ]; Body = { Kind = TExprApp (({ Kind = TExprVar _ } as g), [ { Kind = TExprVar (_, id, _) } ]) } }
+        when id = p.VarId && p.Name.StartsWith "__k" -> g
+    | _ -> f
 
 let rec private resolveStage (t: Tables) (seen: Set<IRId>) (f: TypedExpr) : Stage list option =
     match f.Kind with
-    | TExprLambda { Params = [ p ]; Body = body } -> Some [ { Param = p.VarId; ParamType = p.Type; Body = body } ]
+    | TExprLambda { Params = [ p ]; Body = body } -> Some [ { Param = p.VarId; ParamType = p.Type; Body = body; Inst = Map.empty } ]
     | TExprVar (_, id, _) when not (seen.Contains id) ->
         match t.Funcs.TryGetValue id with
-        | true, { Params = [ p ]; Body = body } -> Some [ { Param = p.VarId; ParamType = p.Type; Body = body } ]
+        | true, { Params = [ p ]; Body = body } -> Some [ { Param = p.VarId; ParamType = p.Type; Body = body; Inst = Map.empty } ]
         | true, _ -> None
         | _ ->
             // a name stands for ONE stage only when it is never reassigned
@@ -270,17 +306,12 @@ let rec private resolveStage (t: Tables) (seen: Set<IRId>) (f: TypedExpr) : Stag
     | _ -> None
 
 let private stageName (f: TypedExpr) : string =
-    match f.Kind with
+    match (writtenStage f).Kind with
     | TExprVar (name, _, _) -> $"`{name}`"
     | TExprLambda _ -> $"the lambda{at f.Span}"
     | _ -> $"the stage{at f.Span}"
 
-let rec private elemOf (ty: IRType) : ElemType option =
-    match stripUnits ty with
-    | IRTScalar et -> Some et
-    | IRTIdxTagged (inner, _) -> elemOf inner
-    | ArrayElem a -> elemOf a.ElemType
-    | _ -> None
+let private elemOf (ty: IRType) : ElemType option = elemAt Map.empty ty
 
 let private isInt et = et = ETInt32 || et = ETInt64
 let private isFloat et = et = ETFloat32 || et = ETFloat64
@@ -415,13 +446,13 @@ let private castTo (target: ElemType) (v: ZVal) : ZVal option =
 
 /// The compile-time value of a scalar expression, or None when it cannot be
 /// decided (a run-time capture, an effect, a panic, a form not listed).
-let rec private evalZ (t: Tables) (env: Map<IRId, ZVal>) (fuel: int ref) (depth: int) (e: TypedExpr) : ZVal option =
+let rec private evalZ (t: Tables) (inst: Instance) (env: Map<IRId, ZVal>) (fuel: int ref) (depth: int) (e: TypedExpr) : ZVal option =
     fuel.Value <- fuel.Value - 1
     if fuel.Value < 0 || depth > 64 then None else
-    let ev = evalZ t env fuel depth
+    let ev = evalZ t inst env fuel depth
     match e.Kind with
     | TExprLit lit ->
-        match lit, elemOf e.Type with
+        match lit, elemAt inst e.Type with
         | LitInt n, Some et when isInt et -> Some (ZI (wrapInt et n, et))
         | LitInt n, Some et when isFloat et -> Some (ZF (roundTo et (float n), et))
         | LitFloat x, Some et when isFloat et -> Some (ZF (roundTo et x, et))
@@ -462,17 +493,17 @@ let rec private evalZ (t: Tables) (env: Map<IRId, ZVal>) (fuel: int ref) (depth:
         | Some (ZB false) -> ev b
         | _ -> None
     | TExprLet (_, id, v, body) ->
-        ev v |> Option.bind (fun x -> evalZ t (Map.add id x env) fuel depth body)
+        ev v |> Option.bind (fun x -> evalZ t inst (Map.add id x env) fuel depth body)
     | TExprBlock (stmts, Some final) ->
         let rec go env (ss: TypedStmt list) =
             match ss with
-            | [] -> evalZ t env fuel depth final
+            | [] -> evalZ t inst env fuel depth final
             | TStmtLet b :: rest when List.isEmpty b.SubBindings ->
-                evalZ t env fuel depth b.Value |> Option.bind (fun x -> go (Map.add b.VarId x env) rest)
+                evalZ t inst env fuel depth b.Value |> Option.bind (fun x -> go (Map.add b.VarId x env) rest)
             | _ -> None
         go env stmts
     | TExprComplexLit (re, im) ->
-        match ev re, ev im, elemOf e.Type with
+        match ev re, ev im, elemAt inst e.Type with
         | Some (ZF (r, _)), Some (ZF (i, _)), Some et when isComplex et -> Some (ZC (roundTo et r, roundTo et i, et))
         | _ -> None
     | TExprFma (a, b, c) ->
@@ -484,20 +515,21 @@ let rec private evalZ (t: Tables) (env: Map<IRId, ZVal>) (fuel: int ref) (depth:
         | Some (ps, body) when ps.Length = args.Length ->
             let vals = args |> List.map ev
             if vals |> List.forall Option.isSome then
-                let env' = List.zip ps (vals |> List.map Option.get) |> List.fold (fun m (p, v) -> Map.add p v m) env
-                evalZ t env' fuel (depth + 1) body
+                let env' = List.zip ps (vals |> List.map Option.get) |> List.fold (fun m (p: TypedParam, v) -> Map.add p.VarId v m) env
+                let inst' = enter inst (List.map2 (fun (p: TypedParam) (a: TypedExpr) -> (p.Type, a.Type)) ps args)
+                evalZ t inst' env' fuel (depth + 1) body
             else None
         | _ -> None
     | _ -> None
 
 /// A callee the evaluator may enter: a user function or a never-reassigned
 /// let-bound lambda.
-and private resolveStageLike (t: Tables) (f: TypedExpr) : (IRId list * TypedExpr) option =
+and private resolveStageLike (t: Tables) (f: TypedExpr) : (TypedParam list * TypedExpr) option =
     match f.Kind with
-    | TExprLambda info -> Some (info.Params |> List.map _.VarId, info.Body)
+    | TExprLambda info -> Some (info.Params, info.Body)
     | TExprVar (_, id, _) ->
         match t.Funcs.TryGetValue id with
-        | true, fd -> Some (fd.Params |> List.map _.VarId, fd.Body)
+        | true, fd -> Some (fd.Params, fd.Body)
         | _ ->
             if t.Mutable.Contains id || t.Assigned.ContainsKey id then None
             else
@@ -512,7 +544,7 @@ and private constantOf (t: Tables) (fuel: int ref) (depth: int) (id: IRId) : ZVa
     if t.Mutable.Contains id || t.Assigned.ContainsKey id then None
     else
         match t.Lets.TryGetValue id with
-        | true, v -> evalZ t Map.empty fuel (depth + 1) v
+        | true, v -> evalZ t Map.empty Map.empty fuel (depth + 1) v
         | _ -> None
 
 type private Z2 =
@@ -527,7 +559,7 @@ let private z2 (t: Tables) (stages: Stage list) (inputElem: ElemType option) : Z
         let fuel = ref 10_000
         let result =
             stages |> List.fold (fun acc s ->
-                acc |> Option.bind (fun v -> evalZ t (Map.ofList [ (s.Param, v) ]) fuel 0 s.Body)) (Some zero)
+                acc |> Option.bind (fun v -> evalZ t s.Inst (Map.ofList [ (s.Param, v) ]) fuel 0 s.Body)) (Some zero)
         match result with
         | Some v when isExactZero v -> Z2Holds
         | Some v -> Z2Moves (zero, v)
@@ -550,8 +582,8 @@ let rec private literalValue (e: TypedExpr) : float option =
 /// `v * c` is zero exactly when v is: a Float (or complex) product by a
 /// finite c with |c| >= 1 cannot underflow; an Integer product by an ODD c is
 /// a bijection modulo 2^n, so wrapping never reaches 0.
-let private productKeepsZeroCells (operand: TypedExpr) (c: TypedExpr) : bool =
-    match literalValue c, elemOf operand.Type with
+let private productKeepsZeroCells (inst: Instance) (operand: TypedExpr) (c: TypedExpr) : bool =
+    match literalValue c, elemAt inst operand.Type with
     | Some x, Some et when isFloat et || isComplex et ->
         not (System.Double.IsNaN x || System.Double.IsInfinity x) && abs x >= 1.0
     | Some x, Some et when isInt et -> abs (System.Math.IEEERemainder (x, 2.0)) = 1.0
@@ -560,8 +592,8 @@ let private productKeepsZeroCells (operand: TypedExpr) (c: TypedExpr) : bool =
 /// `v / c` is zero exactly when v is: a Float (or complex) quotient by
 /// 0 < |c| <= 1 cannot underflow; an Integer quotient only by +1 / -1 (any
 /// other divisor truncates a small cell to 0).
-let private quotientKeepsZeroCells (operand: TypedExpr) (c: TypedExpr) : bool =
-    match literalValue c, elemOf operand.Type with
+let private quotientKeepsZeroCells (inst: Instance) (operand: TypedExpr) (c: TypedExpr) : bool =
+    match literalValue c, elemAt inst operand.Type with
     | Some x, Some et when isFloat et || isComplex et -> x <> 0.0 && abs x <= 1.0
     | Some x, Some et when isInt et -> x = 1.0 || x = -1.0
     | _ -> false
@@ -585,8 +617,8 @@ let private castKeepsZeroCells (source: ElemType option) (target: ElemType optio
 /// added to the language later included -- is refused by the default arm ON
 /// PURPOSE, until someone proves it keeps zero cells zero and non-zero cells
 /// non-zero and lists it here.
-let rec private keepsZeroCells (t: Tables) (depth: int) (x: IRId) (e: TypedExpr) : bool =
-    let keeps = keepsZeroCells t depth x
+let rec private keepsZeroCells (t: Tables) (inst: Instance) (depth: int) (x: IRId) (e: TypedExpr) : bool =
+    let keeps = keepsZeroCells t inst depth x
     match e.Kind with
     // the parameter itself
     | TExprVar (_, id, _) -> id = x
@@ -594,29 +626,32 @@ let rec private keepsZeroCells (t: Tables) (depth: int) (x: IRId) (e: TypedExpr)
     | TExprBlock ([], Some final) -> keeps final
     // v * c and c * v
     | TExprBinOp (Elementwise, OpMul, a, c) when (literalValue c).IsSome ->
-        productKeepsZeroCells a c && keeps a
+        productKeepsZeroCells inst a c && keeps a
     | TExprBinOp (Elementwise, OpMul, c, a) when (literalValue c).IsSome ->
-        productKeepsZeroCells a c && keeps a
+        productKeepsZeroCells inst a c && keeps a
     // v / c
     | TExprBinOp (Elementwise, OpDiv, a, c) when (literalValue c).IsSome ->
-        quotientKeepsZeroCells a c && keeps a
+        quotientKeepsZeroCells inst a c && keeps a
     // -v
     | TExprUnaryOp (OpNeg, a) -> keeps a
     // conj(v)
     | TExprUnaryOp (OpConj, a) -> keeps a
     // a cast that cannot create or remove a zero
     | TExprUnaryOp (OpCast name, a) ->
-        castKeepsZeroCells (elemOf a.Type) (castTargetOf name) && keeps a
+        castKeepsZeroCells (elemAt inst a.Type) (castTargetOf name) && keeps a
     // f(v) for a named stage f that is itself on the list: a composition
     | TExprApp (f, [ a ]) when depth < 16 ->
         match resolveStage t Set.empty f with
-        | Some ss -> stageKeepsZeroCellsAt t (depth + 1) ss && keeps a
+        | Some ss ->
+            // (the first stage is handed `a`; every one of them may read this body's variables)
+            let ss = ss |> List.mapi (fun i s -> { s with Inst = enter inst (if i = 0 then [ (s.ParamType, a.Type) ] else []) })
+            stageKeepsZeroCellsAt t (depth + 1) ss && keeps a
         | None -> false
     | _ -> false
 
 and private stageKeepsZeroCellsAt (t: Tables) (depth: int) (stages: Stage list) : bool =
     stages |> List.forall (fun s ->
-        (elemOf s.ParamType).IsSome && keepsZeroCells t depth s.Param s.Body)
+        (elemAt s.Inst s.ParamType).IsSome && keepsZeroCells t s.Inst depth s.Param s.Body)
 
 let private stageKeepsZeroCells (t: Tables) (stages: Stage list) : bool = stageKeepsZeroCellsAt t 0 stages
 
@@ -679,7 +714,7 @@ let private judgeOne (t: Tables) (span: Span) (f: TypedExpr) (c: TypedExpr) : St
             | None, None -> None
             | g, ch ->
                 let reasons = [ g; ch ] |> List.choose id |> String.concat "; and "
-                let fName = match f.Kind with TExprVar (n, _, _) -> n | _ -> "f"
+                let fName = match (writtenStage f).Kind with TExprVar (n, _, _) -> n | _ -> "f"
                 let cName = match c.Kind with TExprVar (n, _, _) -> n | _ -> "c"
                 let inside =
                     if r.Guard && r.Choice then $"inside the guard and on each side of the choice, `guard(p, {fName} <$> c)` / `({fName} <$> a) <|> ({fName} <$> b)`"

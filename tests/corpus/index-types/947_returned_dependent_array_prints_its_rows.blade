@@ -1,0 +1,7 @@
+// TEST: A Dependent-Index Array Returned By A Call Prints Its Rows
+// The print read a second extent the wrapper does not have (`[[], [], []]`).
+type D = DepIdx<Idx<3>, lambda(i) -> Idx<3 - i>>
+function dbl(a: Array<Float64 like D>) -> Array<Float64 like D> = method_for(a) <@> lambda(e) -> e * 2.0 |> compute
+let x: Array<Float64 like D> = [[1.0, 2.0, 3.0], [4.0, 5.0], [6.0]]
+let t = dbl(x)
+// EXPECT: t = [[2.0, 4.0, 6.0], [8.0, 10.0], [12.0]]

@@ -1,0 +1,9 @@
+// TEST: A named row fixes the width of the bracketed rows beside it
+// Gap G596: a row that is already an array stands for its cells, so 0.1 is
+// stored at the Float64 of `xs`.
+let xs: Array<Float64 like Idx<2>> = [1.5, 2.5]
+let m = [[0.1, 0.5], xs]
+let exact = m(0, 0) == Float64(0.1)
+// EXPECT: exact = true
+let last = m(1, 1)
+// EXPECT: last = 2.5

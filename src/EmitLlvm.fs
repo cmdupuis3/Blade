@@ -503,7 +503,7 @@ let private computeModuleFacts (m: IRModule) (callables: Map<IRId, IRCallable>) 
         let unrolled =
             m.Functions
             |> List.filter (fun f -> match f.RetType with ArrayElem _ -> true | _ -> false)
-            |> List.map (fun f -> (f.Id, Blade.CodeGenLoopNest.deepUnrollBody f.Body))
+            |> List.map (fun f -> (f.Id, Blade.CodeGenExprSupport.deepUnrollBody f.Body))
         let acc = HashSet<IRId>()
         let rec fix () =
             let mutable changed = false

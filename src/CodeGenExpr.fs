@@ -82,6 +82,19 @@ let (|InlineArrayCall|_|) (value: IRExpr) : unit option =
          | _ -> None)
     | _ -> None
 
+/// A read of ONE storage-free cell of a call that hands back a ragged array its
+/// caller owns (`f()(1, 0)`, `f()(1)(0)`, gap G627): the call, and the read over
+/// a name bound to its result. Every other ragged call keeps its inline text.
+let private (|OwnedRaggedCellRead|_|) (e: IRExpr) : (IRExpr * (IRExpr -> IRExpr)) option =
+    match e with
+    | IRIndex ((InlineArrayCall _ as call), idxs, ident)
+            when ownsReturnedRagged call && Blade.Optimize.holdsNoStorage (inferExprType e) ->
+        Some (call, fun op -> IRIndex (op, idxs, ident))
+    | IRIndex (IRIndex ((InlineArrayCall _ as call), rows, rowIdent), cells, ident)
+            when ownsReturnedRagged call && Blade.Optimize.holdsNoStorage (inferExprType e) ->
+        Some (call, fun op -> IRIndex (IRIndex (op, rows, rowIdent), cells, ident))
+    | _ -> None
+
 /// An inline PARTIAL subscript -- a row VIEW `d(j)` of a stored array -- as a
 /// fold's operand (gap G207 (ii)). A consumer that spells its operand per
 /// element read re-evaluated the view (and its BL8006 subscript check) per
@@ -151,15 +164,21 @@ let private literalCells (value: IRExpr) : (int * int64) option =
 /// Scope.KernelMoves): Some (the admitted rebinding literals) when every use of
 /// `id` is in place or an admitted rebinding, the value is a dense plain array
 /// literal, a plain dense sort/mask or a fresh-returning call's plain dense
-/// result (including owning sparse calls), and the
-/// block's value holds no storage. Only literals admit rebinding; the others
+/// result (including owning sparse calls and owned ragged ones, gap G627), and
+/// the block's value holds no storage. Only literals admit rebinding; the others
 /// keep their original allocation. A direct whole-array argument is also
 /// admitted when the callee returns a fresh array of storage-free elements
 /// and the shared retention analysis proves the call keeps no storage.
 let private kernelOwnedLet (id: IRId) (value: IRExpr) (body: IRExpr) : IRId list option =
     let literalShape = literalCells value
+    let ownedRagged =
+        ownsReturnedRagged value
+        && (match stripUnits (inferExprType value) with
+            | ArrayElem at -> Blade.Optimize.holdsNoStorage at.ElemType
+            | _ -> false)
     let ownsResult =
         literalShape.IsSome
+        || ownedRagged
         || (match value, stripUnits (inferExprType value) with
             | (IRSort _ | IRMask _ | IRApp _), ArrayElem at ->
                 (match value with IRApp (f, _, _) -> freshReturnOf f = FreshPool | _ -> true)
@@ -217,6 +236,13 @@ let private kernelOwnedLet (id: IRId) (value: IRExpr) (body: IRExpr) : IRId list
              | IRTScalar _ -> List.iter walk idxs
              | _ -> ok <- false)
         | IRExtent (b, _) when isId b -> ()
+        // a row's length (the check of a cell read asks for it) and a fold of a
+        // row's cells keep no name for the row
+        | IRExtent (IRIndex (b, idxs, _), _) when ownedRagged && isId b -> List.iter walk idxs
+        | IRIndex (IRIndex (b, rows, _), cells, _)
+                when ownedRagged && isId b && (stripUnits (inferExprType e)).IsIRTScalar ->
+            List.iter walk rows; List.iter walk cells
+        | IRReduce (IRIndex (b, idxs, _), k, i) when ownedRagged && isId b -> List.iter walk idxs; walk k; Option.iter walk i
         | IRReduce (a, k, i) when isId a -> walk k; Option.iter walk i
         | IRProdSum args when args |> List.exists isId -> args |> List.filter (isId >> not) |> List.iter walk
         | IRApp (f, args, _) when args |> List.exists isId
@@ -527,6 +553,10 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         // Scalar keyed reads bind the returned wrapper once and release both
         // allocations only after the read. Views/carriers keep the old path.
         bindInlineArrayCall subst names (exprMayRetain expr) arr (fun op -> renderIndexExpr subst names op indices)
+    | OwnedRaggedCellRead (call, readOf) ->
+        // the ragged twin (gap G627): the cell is copied out, then the pool and
+        // the row table go
+        bindInlineArrayCall subst names (exprMayRetain expr) call (fun op -> exprToCppCore subst names (readOf op))
     | IRIndex (arr, indices, _) ->
         // Carousel substitution (reference equality, see SubstMap): a dense
         // halo window read hoisted to a rotating local renders as that local.
@@ -2204,7 +2234,16 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
     // fold's own evaluation point (operand before seed, the interpreter's
     // order), fold the binding, free a caller-owned pool after the fold.
     | InlineArrayCall _ ->
-        bindInlineArrayCall subst names (exprMayRetain (IRReduce (arrExpr, kernelExpr, initExpr))) arrExpr (fun op -> renderReduceExpr subst names op kernelExpr initExpr)
+        let fold = IRReduce (arrExpr, kernelExpr, initExpr)
+        // a fold of a whole ragged array frees it only where its value holds no storage
+        let keeps = exprMayRetain fold || (ownsReturnedRagged arrExpr && not (Blade.Optimize.holdsNoStorage (inferExprType fold)))
+        bindInlineArrayCall subst names keeps arrExpr (fun op -> renderReduceExpr subst names op kernelExpr initExpr)
+    // A ROW OF A RAGGED CALL (`reduce(f()(1), (+))`, gap G627): the call is
+    // bound once and freed after the fold; the row is then the view below.
+    | IRIndex ((InlineArrayCall _ as call), idxs, ident)
+            when ownsReturnedRagged call
+                 && Blade.Optimize.holdsNoStorage (inferExprType (IRReduce (arrExpr, kernelExpr, initExpr))) ->
+        bindInlineArrayCall subst names (exprMayRetain (IRReduce (arrExpr, kernelExpr, initExpr))) call (fun op -> renderReduceExpr subst names (IRIndex (op, idxs, ident)) kernelExpr initExpr)
     // An inline ROW VIEW (`reduce(d(j), (+), s)`, gap G207 (ii)): bound once
     // before the seed (bindInlineArrayCall frees only a call's pool; the
     // retention flag is passed for the same reason as the call arm, G221).
@@ -2465,7 +2504,7 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
 /// freed. The consumer's result is a scalar, never a view into the binding,
 /// so the free cannot dangle. The IIFE sits where the fold sat, so the call
 /// is evaluated exactly once, at the fold's own point in evaluation order.
-// WALKER: whitelist -- binds an inline array call once; only FreshPool dense unsymmetric or owning sparse results are freed; default "" = "no free", safe because the binding then leaks instead of dangling (G221)
+// WALKER: whitelist -- binds an inline array call once; only FreshPool dense unsymmetric, owned ragged or owning sparse results are freed; default "" = "no free", safe because the binding then leaks instead of dangling (G221)
 and bindInlineArrayCall (subst: SubstMap) (names: Map<IRId, string>) (retains: bool) (call: IRExpr) (render: IRExpr -> string) : string =
     let fnv (t: string) =
         let mutable h = 2166136261u
@@ -2483,6 +2522,9 @@ and bindInlineArrayCall (subst: SubstMap) (names: Map<IRId, string>) (retains: b
         | IRApp (f, _, _), ArrayElem at
                 when not retains && freshReturnOf f = FreshPool && isFreeableSparseArrayType at ->
             $" nested_array_utilities::deallocate_sparse({cname});"
+        // every consumer's result is a value without storage (gap G627)
+        | IRApp _, ArrayElem _ when not retains && ownsReturnedRagged call ->
+            $" nested_array_utilities::deallocate_ragged_storage({raggedStorageArgs cname});"
         | IRApp (f, _, _), ArrayElem at
             when not retains
                  && freshReturnOf f = FreshPool
@@ -2686,7 +2728,7 @@ and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : s
             // there is no statement scope whose exit could carry a free. Drop the
             // descriptors (unchanged pre-existing leak).
             | Some (preludeStmts, allocs) ->
-                let prelude = preludeStmts |> String.concat " "
+                let prelude = joinedStmts preludeStmts
                 // G245 (a): an admitted rebinding literal records its frees for the
                 // assignment that consumes it (Scope.KernelMoves)
                 if (kernelMoves ()).ContainsKey id then
@@ -2750,6 +2792,10 @@ and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : s
                                  || (ownedMoveTarget id value && Blade.Optimize.holdsNoStorage (inferExprType body))) ->
                         let v = localVarName id
                         $$"""([&]() { auto {{v}} = {{valStr}}; auto __r{{id}} = {{bodyStr}}; nested_array_utilities::deallocate_sparse({{v}}); return __r{{id}}; }())"""
+                    | IRApp _, ArrayElem _ when ownsReturnedRagged value && kernelOwnedLet id value body = Some [] ->
+                        // ... and the call's ragged array (gap G627)
+                        let v = localVarName id
+                        $$"""([&]() { auto {{v}} = {{valStr}}; auto __r{{id}} = {{bodyStr}}; nested_array_utilities::deallocate_ragged_storage({{raggedStorageArgs v}}); return __r{{id}}; }())"""
                     | IRApp (f, _, _), ArrayElem at when kernelOwnedLet id value body = Some [] ->
                         // the block owns the call's array: freed at its end
                         let v = localVarName id
@@ -2827,7 +2873,7 @@ and renderUnitStmts (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) 
                         (match allocs |> List.map materializedFreeLines with
                          | [ Some fl ] -> (emission ()).Scope.KernelMoveFrees <- Map.add letId fl (kernelMoveFrees ())
                          | _ -> ())
-                    (prelude |> String.concat " ", "")
+                    (joinedStmts prelude, "")
                 | None ->
                     // G46: an assignable let of an existing dense array copies
                     match kernelLetCopy subst names letId value body with

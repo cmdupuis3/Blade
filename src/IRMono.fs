@@ -1711,8 +1711,32 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
             // Original module order, so emission order is unchanged for them.
             hmFuncs |> List.choose (fun f -> Map.tryFind f.Id keep)
 
+    // A LIFTED CALLABLE THAT CAPTURED A GENERIC NESTED FUNCTION (`function
+    // choose(z) = if big then ..`, a kernel or lambda calling `choose`) captured
+    // the abstract original, which is gone: its body now calls instances. What it
+    // must hand them is what THEY capture (`big`), so each such capture is
+    // replaced by the captures of the instances the body names, transitively.
+    let repairCaptures : IRFuncDef -> IRFuncDef =
+        let rescued = rescuedHmFuncs |> List.map _.Id |> Set.ofList
+        let replaced = Set.difference hmFuncIdSet rescued
+        let specById = specFuncs |> List.map (fun s -> (s.Id, s)) |> Map.ofList
+        let rec capturesOf (seen: Set<IRId>) (body: IRExpr) : CaptureInfo list =
+            StackGuard.check "generic captures" Blade.Ast.noSpan
+            collectVarRefsIR body |> Set.toList |> List.collect (fun id ->
+                match Map.tryFind id specById with
+                | Some s when not (seen.Contains id) ->
+                    (s.Captures |> List.filter (fun c -> not (replaced.Contains c.Id))) @ capturesOf (seen.Add id) s.Body
+                | _ -> [])
+        fun f ->
+            if not (f.Captures |> List.exists (fun c -> replaced.Contains c.Id)) then f
+            else
+                let own = f.Params |> List.map _.VarId |> Set.ofList
+                let kept = f.Captures |> List.filter (fun c -> not (replaced.Contains c.Id))
+                let gained = capturesOf (Set.singleton f.Id) f.Body |> List.filter (fun c -> not (own.Contains c.Id))
+                { f with Captures = kept @ gained |> List.distinctBy _.Id }
+
     { modul with
-        Functions = newFunctions @ rescuedHmFuncs @ specFuncs @ cloneFuncs
+        Functions = newFunctions @ rescuedHmFuncs @ specFuncs @ cloneFuncs |> List.map repairCaptures
         Bindings = newBindings
         DerivedFuncOrigins =
             derivedOrigins

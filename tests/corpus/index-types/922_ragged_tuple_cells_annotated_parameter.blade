@@ -1,0 +1,14 @@
+// TEST: A map kernel annotates its tuple parameter over ragged and rectangular cells
+// Gap G622: the operand's cell IS a tuple, so the annotation names the cell's
+// type, as the unannotated parameter takes it (index-types/847). It was BL3002,
+// "the operand in that position is a plain value".
+let rg: Array<(Int64, Float64) like Idx<2>, RaggedIdx<_>> = [[(1, 2.0)], [(3, 4.0), (5, 6.0)]]
+let firsts = method_for(rg) <@> lambda(p: (Int64, Float64)) -> p[0] * 2 |> compute
+let last_first = firsts(1, 1)
+// EXPECT: last_first = 10
+let seconds = method_for(rg) <@> lambda(p: Tuple<2>) -> p[1] * 3.0 |> compute
+let last_second = seconds(1, 0)
+// EXPECT: last_second = 12.0
+let rc: Array<(Int64, Float64) like Idx<2>, Idx<2>> = [[(1, 2.0), (3, 4.0)], [(5, 6.0), (7, 8.0)]]
+let doubled = method_for(rc) <@> lambda(p: (Int64, Float64)) -> p[0] * 2 |> compute
+// EXPECT: doubled = [[2, 6], [10, 14]]

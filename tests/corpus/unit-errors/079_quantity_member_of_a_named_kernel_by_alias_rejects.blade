@@ -1,0 +1,14 @@
+// TEST: A Quantity Member Of A Named Kernel By Alias (rejects)
+// ERROR: BL3010
+// ERROR-CONTAINS: argument 1, component 1 (`cell[0]`)
+// Gap G636: the kernel is a declaration and its parameter's tuple is an alias;
+// the message names the declaration's own parameter.
+Unit meters
+Unit seconds
+Unit mps = meters / seconds
+Unit speed: mps
+type Cell = (Float64<speed>, Float64)
+let n: Float64 = 1.0
+let ts = [(Float64(4.0), n), (Float64(6.0), n)]
+function second(cell: Cell) -> Float64 = cell[1]
+let bad = (method_for(ts) <@> second) |> compute

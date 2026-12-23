@@ -2438,7 +2438,7 @@ module CppIcechunk =
         | IRTScalar ETFloat32 -> "float"
         | IRTScalar ETFloat64 -> "double"
         | IRTScalar ETInt32 -> "int"
-        | IRTScalar ETInt64 -> "long long"
+        | IRTScalar ETInt64 -> "int64_t"
         | _ -> "double"
 
     let private normPath (p: string) : string = p.Replace('\\', '/')

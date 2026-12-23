@@ -1,0 +1,20 @@
+// TEST: Memfree Returned Ragged Literal Freed By Its Caller
+// Gap G595: a returned ragged literal is the caller's pool and row table. Each
+// trip frees one bound by name, one a second function hands on, and one used as
+// the argument of a bound call, each exactly once.
+type Trips = Idx<40>
+function make() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+function pass() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = {
+    let r = make()
+    r
+}
+function total(r: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Float64 = r(0, 0) + r(1, 0) + r(1, 1)
+function trip(k: Int64) -> Float64 = {
+    let r = make()
+    let s = pass()
+    let t = total(make())
+    r(1, 1) + s(1, 0) + t + Float64(k)
+}
+let total_trips = reduce(method_for(range<Trips>) <@> lambda(k) -> trip(k), (+))
+// a trip is 3 + 2 + 6 + k: 40 * 11 + 780
+// EXPECT: total_trips = 1220.0

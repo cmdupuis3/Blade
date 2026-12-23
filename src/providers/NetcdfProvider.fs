@@ -675,6 +675,14 @@ module CppNetcdf =
                     (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan why))
         | None -> ()
 
+    /// The cast a read's destination needs at the libnetcdf call. An Int64 pool is
+    /// `int64_t`, the type every consumer names; the `_longlong` entry points take
+    /// `long long`, which is another type where `int64_t` is `long` (Linux, G621).
+    let private ncCell (et: ElemType) : string =
+        match et with
+        | ETInt64 -> "(long long*)"
+        | _ -> ""
+
     /// Generate C++ code to open a NetCDF file and read a variable
     let genReadVar (filePath: string) (varName: string) (cppVarName: string) (arrType: IRArrayType) : string list =
         refuseUnreadable filePath varName
@@ -696,7 +704,7 @@ module CppNetcdf =
             | ETFloat32 -> "float"
             | ETFloat64 -> "double"
             | ETInt32   -> "int"
-            | ETInt64   -> "long long"
+            | ETInt64   -> "int64_t"
             | _         -> "double"
 
         let extentsFromDims =
@@ -735,7 +743,7 @@ module CppNetcdf =
                 $"""{elemCpp}* {cppVarName}_flat = new {elemCpp}[{(String.concat " * " extentNames)}];"""
             ]
             @ ncChecked cppVarName $"reading variable '{varName}' from '{filePath}'"
-                $"nc_get_var_{ncGetSuffix}({cppVarName}_ncid, {cppVarName}_varid, {cppVarName}_flat)"
+                $"nc_get_var_{ncGetSuffix}({cppVarName}_ncid, {cppVarName}_varid, {ncCell primElem}{cppVarName}_flat)"
             @ [
                 $"nc_close({cppVarName}_ncid);"
             ]
@@ -799,7 +807,7 @@ module CppNetcdf =
             | ETFloat32 -> "float"
             | ETFloat64 -> "double"
             | ETInt32   -> "int"
-            | ETInt64   -> "long long"
+            | ETInt64   -> "int64_t"
             | _         -> "double"
         let maskElem =
             match maskArrType.ElemType with
@@ -858,7 +866,7 @@ module CppNetcdf =
         // mask against the leading (compound) ones -- each before its read.
         @ ncShapeGuard v "var" $"{v}_varid" varName filePath extentNames
         @ ncChecked v $"reading variable '{varName}' from '{filePath}'"
-            $"nc_get_var_{ncGet primElem}({v}_ncid, {v}_varid, {v}_dense)"
+            $"nc_get_var_{ncGet primElem}({v}_ncid, {v}_varid, {ncCell primElem}{v}_dense)"
         @ [
             // integer mask over the leading masked dims -- size is grid, not total
             $"{maskCpp}* {v}_maskraw = new {maskCpp}[{v}_grid];"
@@ -940,14 +948,16 @@ module CppNetcdf =
         @ ncChecked cppVarName $"ending define mode for '{filePath}'"
             $"nc_enddef({cppVarName}_ncid)"
         @ ncChecked cppVarName $"writing variable '{varName}' to '{filePath}'"
-            (sprintf "nc_put_var_%s(%s_ncid, %s_varid, %s_flat)"
+            (sprintf "nc_put_var_%s(%s_ncid, %s_varid, %s%s_flat)"
                 (match primElem with
                  | ETFloat32 -> "float"
                  | ETFloat64 -> "double"
                  | ETInt32 -> "int"
                  | ETInt64 -> "longlong"
                  | _ -> "double")
-                cppVarName cppVarName cppVarName)
+                cppVarName cppVarName
+                (match primElem with ETInt64 -> "(const long long*)" | _ -> "")
+                cppVarName)
         // nc_close flushes buffered writes, so its status matters here (unlike the read paths).
         @ ncChecked cppVarName $"closing '{filePath}' after writing {varName}"
             $"nc_close({cppVarName}_ncid)"
@@ -966,7 +976,7 @@ module CppNetcdf =
             | ETFloat32 -> "float"
             | ETFloat64 -> "double"
             | ETInt32   -> "int"
-            | ETInt64   -> "long long"
+            | ETInt64   -> "int64_t"
             | _         -> "double"
         let rank = arrType.IndexTypes.Length
         if rank < 2 then
@@ -999,13 +1009,13 @@ module CppNetcdf =
     /// STREAMED fiber reads: the in-nest read -- sets the site coordinates and pulls one trailing-axis fiber into the destination buffer.
     let genStreamFiber (filePath: string) (varName: string) (cppVarName: string) (destBuf: string) (siteExprs: string list) (arrType: IRArrayType) : string list =
         let v = cppVarName
-        let suffix =
+        let suffix, dest =
             match arrType.ElemType with
-            | IRTScalar ETFloat32 -> "float"
-            | IRTScalar ETFloat64 -> "double"
-            | IRTScalar ETInt32 -> "int"
-            | IRTScalar ETInt64 -> "longlong"
-            | _ -> "double"
+            | IRTScalar ETFloat32 -> "float", destBuf
+            | IRTScalar ETFloat64 -> "double", destBuf
+            | IRTScalar ETInt32 -> "int", destBuf
+            | IRTScalar ETInt64 -> "longlong", $"{ncCell ETInt64}({destBuf})"
+            | _ -> "double", destBuf
         // The boundary rule per FIBER (BL8015): there is no pre-scan at open
         // (that would be a second full read), so a missing cell refuses
         // inside the consuming nest, naming the fiber's site coordinates.
@@ -1015,7 +1025,7 @@ module CppNetcdf =
             | _ -> $"{v}_fiber_ext[0]"
         [ for d in 0 .. siteExprs.Length - 1 -> $"{v}_start[{d}] = (size_t)({siteExprs[d]});" ]
         @ ncChecked v $"streaming a fiber of '{varName}' from '{filePath}'"
-            $"nc_get_vara_{suffix}({v}_ncid, {v}_varid, {v}_start, {v}_count, {destBuf})"
+            $"nc_get_vara_{suffix}({v}_ncid, {v}_varid, {v}_start, {v}_count, {dest})"
         @ Blade.ProviderRegistry.refuseScanCpp (missingRuleOf filePath varName) varName filePath
             destBuf fiberLen siteExprs [] [ fiberLen ]
 

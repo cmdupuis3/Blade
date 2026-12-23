@@ -1,0 +1,7 @@
+// TEST: A name of another width in the other arm is refused (rejects)
+// Gap G631: the declaration widens literals only; `ys` is Float32 and nothing
+// converts it.
+let n: Int64 = 1
+let ys: Array<Float32 like Idx<2>> = [7.0, 8.0]
+let a: Array<Float64 like Idx<2>> = if n > 0 then [1.0, 2.0] else ys
+// ERROR: BL3001

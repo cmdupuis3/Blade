@@ -963,6 +963,54 @@ and functorMapOutputType (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : IRType
     | FuncElem (_, retTy), _ -> retTy
     | _ -> tC.Type  // fallback: preserve computation type
 
+/// A parameter whose type is a WRITTEN TUPLE meets the cell its operand hands
+/// it (G622): member by member, as an unannotated parameter takes the cell's
+/// own type -- nothing converts (formalism 2.4), so `(Int32, Float64)` over
+/// `(Int64, Float64)` cells is a type error. Two things `unify` alone does not
+/// say: an index value meets a member declared `Int64`, the position it is, as
+/// it meets an `Int64` parameter; and each member is RESOLVED at its turn, so
+/// two members sharing one open variable (a `Tuple<2>` whose body ties them)
+/// are refused over cells of two types, where unify would promote the variable
+/// to the wider one. Any other pair of types is unify's.
+and meetTupleCell (env: TypeEnv) (paramTy: IRType) (cell: IRType) : TypeResult<unit> =
+    let resolve (t: IRType) = env.Shared.Subst.Resolve t
+    match resolve paramTy, resolve cell with
+    | IRTTuple ps, IRTTuple cs when ps.Length = cs.Length ->
+        let meetMember (acc: TypeResult<unit>) (p: IRType, c: IRType) =
+            acc |> Result.bind (fun () ->
+                match resolve p, resolve c with
+                | IRTScalar ETInt64, (IRTNat _ | IRTIdxTagged (IRTScalar ETInt64, _)) -> Ok ()
+                | IRTTuple _, IRTTuple _ -> meetTupleCell env p c
+                | pr, cr -> unify env.Shared.Subst pr cr)
+        List.zip ps cs |> List.fold meetMember (Ok ())
+    | _ -> unify env.Shared.Subst paramTy cell
+
+/// `f <$> c` meets the cells as the map `method_for(c) <@> f` does.
+/// functorMapOutputType binds only a parameter still wholly open, so an
+/// annotation went unread here. Its UNITS, a plain parameter's and each
+/// member's of a tuple one (G636), get the `<@>` seam's verdicts; where the
+/// parameter is a WRITTEN tuple the cells must be that tuple (meetTupleCell). A
+/// plain parameter's element class is judged at lowering (acJudgeSlot). A generic
+/// declaration arrives as an instance (TypeCheckInfer.stageInstance); one still
+/// unfinished (a stage of itself in its own body) holds its own GENERIC
+/// variables, which one use may not bind: left as it was.
+and functorMapParamClash (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : TypeError option =
+    match env.Shared.Subst.Resolve tF.Type, env.Shared.Subst.Resolve tC.Type with
+    | FuncElem ([ p ], _), ArrayElem arr ->
+        let judged (judge: string -> IRType -> IRType -> TypeError option) =
+            slotAndMembersClash env judge (fun () -> kernelSlotLabel env (resolveTypedExpr env tF) 0) p arr.ElemType
+        judged (quantitySlotClash env)
+        |> Option.orElseWith (fun () -> judged (unitSlotClash env))
+        |> Option.orElseWith (fun () ->
+         match env.Shared.Subst.Resolve p, IR.stripUnits (env.Shared.Subst.Resolve arr.ElemType) with
+         | IRTTuple _, (IRTTuple _ | IRTScalar _)
+             when not (freeInferVars env.Shared.Subst p |> Set.exists env.Shared.Subst.IsPolymorphicId) ->
+             (match meetTupleCell env p arr.ElemType with
+              | Ok () -> None
+              | Error e -> Some e)
+         | _ -> None)
+    | _ -> None
+
 and functorMapInheritError (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr)
                            : TypeError option =
     match env.Shared.Subst.Resolve tC.Type with
@@ -985,9 +1033,11 @@ and functorMapInheritError (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr)
             | TExprLambda li ->
                 (Blade.Deduce.deduceSignParities signResolver li.Params li.Body,
                  Blade.Deduce.deduceConjCommutes li.Params li.Body,
-                 (match li.Params with
-                  | (p: TypedParam) :: _ -> p.Name
-                  | [] -> "the mapped element"))
+                 (match li.Params, li.Body.Kind with
+                  // (the wrapper a generic declaration is a stage by: its function's name)
+                  | p :: _, TExprApp ({ Kind = TExprVar (name, _, _) }, _) when p.Name.StartsWith "__k" -> name
+                  | p :: _, _ -> p.Name
+                  | [], _ -> "the mapped element"))
             | TExprVar (name, id, _) ->
                 // A top-level `function` is bound with TypedValue = None, so
                 // resolveTypedExpr can never surface it as a lambda; read its
@@ -1190,10 +1240,64 @@ and buildApplyInfo (env: TypeEnv)
     // two readings are the splice (`lambda(a, b)`, the pair unpacked into two
     // parameters) and the direct bind (`lambda(p: Tuple<2>)`, the pair whole);
     // any other schema over a zip would regroup inside the pair.
-    let widthOfParam (p: TypedParam) =
+    //
+    // A CELL THAT IS A TUPLE (G622). An operand array whose cells are tuples
+    // (`Array<(Int64, Float64) like I>`) is one plain NODE of the spine, and it
+    // hands the kernel one tuple per iteration: a tuple parameter facing it
+    // names that cell's type, exactly what the unannotated parameter is given by
+    // inference. Its width is then ONE operand, everywhere below: the matcher,
+    // the defaults fill, the expansion into rows (there are no rows to rebuild
+    // it from), the `comm` refusal and the omp remap all see the ordinary
+    // parameter the unannotated spelling has, and the row unification judges the
+    // annotation (meetTupleCell). Nothing is gathered: over plain operands the
+    // parameter keeps its written width, and the refusal below.
+    let writtenWidth (p: TypedParam) =
         match env.Shared.DeclaredTupleWidths.TryGetValue p.VarId with
         | true, w -> w
         | _ -> 1
+    let zipTakenWhole =
+        not sharedIndexTypes.IsEmpty
+        && (match lambdaInfo.Params with
+            | p :: rest ->
+                writtenWidth p = arrays.Length
+                && rest |> List.forall (fun q -> writtenWidth q = 1 && q.Default.IsSome)
+            | [] -> false)
+    let genericCell (at: IRArrayType) =
+        match IR.stripUnits (env.Shared.Subst.Resolve at.ElemType) with
+        | IRTInfer v -> env.Shared.Subst.IsPolymorphicId v
+        | _ -> false
+    let tupleCellParams : TypeResult<Set<IRId>> =
+        // The parameters in step with the operands: one each, except that a
+        // virtual operand (`range<I, J>`) hands one per index it iterates.
+        let rec pair (ps: TypedParam list) (ops: (TypedExpr * IRArrayType) list) (acc: Set<IRId>) =
+            match ps, ops with
+            | [], _ | _, [] -> Ok acc
+            | p :: pt, (n, at) :: rest ->
+                if (tupleNodeWidth env n).IsSome then pair pt rest acc
+                elif at.IsVirtual then
+                    let slots = at.IndexTypes |> List.sumBy (_.Rank)
+                    pair (List.skip (min slots ps.Length) ps) rest acc
+                elif writtenWidth p = 1 || at.IndexTypes.IsEmpty then pair pt rest acc
+                else
+                    match IR.stripUnits (env.Shared.Subst.Resolve at.ElemType) with
+                    | IRTTuple ts when ts.Length <> writtenWidth p ->
+                        Error (KernelPackArity
+                                 ($"kernel parameter '{p.Name}' is declared a {writtenWidth p}-tuple, but each cell of the operand in that position is a {ts.Length}-tuple. Annotate the cell's own type, or leave the parameter unannotated to take it."))
+                    | IRTTuple _ -> pair pt rest (Set.add p.VarId acc)
+                    // An enclosing lambda's row, its cells still open: this
+                    // parameter decides them, and the outer application judges
+                    // the row against its operand.
+                    | IRTInfer v when not (env.Shared.Subst.IsPolymorphicId v)
+                                      && (env.Shared.Subst.GetLiteralDefault v).IsNone
+                                      && (env.Shared.Subst.GetElemCast v).IsNone ->
+                        pair pt rest (Set.add p.VarId acc)
+                    | _ -> pair pt rest acc
+        if zipTakenWhole || arrays.Length <> arrayTypes.Length
+           || not (lambdaInfo.Params |> List.exists (fun p -> writtenWidth p > 1)) then Ok Set.empty
+        else pair lambdaInfo.Params (List.zip arrays arrayTypes) Set.empty
+    let! tupleCellParams = tupleCellParams
+    let widthOfParam (p: TypedParam) =
+        if tupleCellParams.Contains p.VarId then 1 else writtenWidth p
     let anyWideParam = lambdaInfo.Params |> List.exists (fun p -> widthOfParam p > 1)
     let zipPack = not sharedIndexTypes.IsEmpty
     let spineMatch : TypeResult<(TypedExpr list * ArrayIdentity list * IRArrayType list * int list) option> =
@@ -1255,6 +1359,13 @@ and buildApplyInfo (env: TypeEnv)
                         Error (KernelPackArity
                                  ($"kernel parameter '{p.Name}' is declared `Tuple<{k}>` but the operand in that position is a {tw}-tuple. Widths are matched at the TOP LEVEL only -- a `Tuple<{k}>` cannot re-count across nesting. Write the operands flat, or change the annotation to `Tuple<{tw}>`."))
                     | None, 1 -> walk pt nt (n :: acc)
+                    | None, k when (match env.Shared.Subst.Resolve n.Type with
+                                    | ArrayElem at -> genericCell at
+                                    | _ -> false) ->
+                        // A GENERIC operand's cell is no known tuple here (the
+                        // unannotated spelling's projection is refused too).
+                        Error (KernelPackArity
+                                 ($"kernel parameter '{p.Name}' is declared a {k}-tuple, but the operand in that position is an array whose cell type is GENERIC in this declaration, so its cells are not known to be tuples. Declare the operand with its cell type (`ts: Array<(Int64, Float64) like Idx<n>>`)."))
                     | None, k ->
                         // The REGROUP is retired: k plain operands are not
                         // gathered into a `Tuple<k>` parameter.
@@ -1308,10 +1419,7 @@ and buildApplyInfo (env: TypeEnv)
         // entries -- `lambda(x, y: Tuple<2>, s = 1.0)` over 3 rows keeps two
         // params, not three. With every width 1 this is `expectedRows`
         // exactly, so the ordinary case is unchanged.
-        let widthOf (p: TypedParam) =
-            match env.Shared.DeclaredTupleWidths.TryGetValue p.VarId with
-            | true, w -> w
-            | _ -> 1
+        let widthOf = widthOfParam
         let satisfiedPrefix =
             let mutable acc = 0
             let mutable n = 0
@@ -1358,11 +1466,7 @@ and buildApplyInfo (env: TypeEnv)
     // downstream also pins the annotation's element slots -- the tuple the let
     // builds then has exactly p's declared type, with nothing left to reconcile.
     let declaredParamCount = lambdaInfo.Params.Length
-    let declaredParamWidths =
-        lambdaInfo.Params |> List.map (fun p ->
-            match env.Shared.DeclaredTupleWidths.TryGetValue p.VarId with
-            | true, w -> w
-            | _ -> 1)
+    let declaredParamWidths = lambdaInfo.Params |> List.map widthOfParam
     let declaredTotalWidth = List.sum declaredParamWidths
     // A `where` clause on a kernel that also declares a tuple parameter splits
     // by CONJUNCT CLASS, because the two classes address parameters in
@@ -2724,36 +2828,18 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
     // with a quantity type (`lambda(x: Float<speed>) -> ...`) rejects a row
     // whose element signature does not carry that nominal. Unannotated params
     // (still inference vars, sig None) and structural-unit params keep the
-    // permissive unification below exactly.
+    // permissive unification below exactly. A tuple parameter is judged member
+    // by member (G636), its rows' twin of a member of the tuple type.
+    let rowLabel (i: int) () : string * string option =
+        List.tryItem i (kernelRowLabels env lambdaInfo) |> Option.defaultValue ($"argument {i + 1}", None)
     let kernelQuantityClash =
         match schemaRows with
         | None -> None
         | Some expandedRows ->
-            let sigOf (t: IRType) =
-                match env.Shared.Subst.Resolve t with
-                | ArrayElem at ->
-                    let e = env.Shared.Subst.Resolve at.ElemType
-                    (IR.getUnits e, not e.IsIRTInfer)
-                | IRTInfer _ -> (None, false)
-                | resolved -> (IR.getUnits resolved, true)
             List.zip resolvedParamTypes expandedRows
-            |> List.mapi (fun i (paramTy, row) -> (i, sigOf paramTy, sigOf row))
-            |> List.tryPick (fun (i, (pu, _), (ru, rConcrete)) ->
-                match pu with
-                | Some pu when pu.Nominal.IsSome
-                               && rConcrete
-                               && (match ru with
-                                   | Some r -> r.Nominal <> pu.Nominal
-                                   | None -> true) ->
-                    let got =
-                        match ru with
-                        | None -> "bare (it carries no unit signature)"
-                        | Some r ->
-                            match r.Nominal with
-                            | Some qn -> $"the quantity '{qn}'"
-                            | None -> $"structurally dimensioned ({ppUnitSig r})"
-                    Some (QuantityArgMismatch (i + 1, pu.Nominal.Value, got))
-                | _ -> None)
+            |> List.indexed
+            |> List.tryPick (fun (i, (paramTy, row)) ->
+                slotAndMembersClash env (quantitySlotClash env) (rowLabel i) paramTy row)
 
     // STRICT static EXTENT agreement for KERNEL parameters (BL3016, the <@>
     // twin of the extentClash check at the dispatch seam). The unification
@@ -2823,11 +2909,12 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                   (IRTNat _ | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), _)) -> true
                 | _ -> false
             (List.zip resolvedParamTypes rows)
-            |> List.fold (fun acc (paramTy, row) ->
+            |> List.indexed
+            |> List.fold (fun acc (i, (paramTy, row)) ->
                 acc |> Result.bind (fun () ->
-                    match unify env.Shared.Subst paramTy row with
+                    match meetTupleCell env paramTy row with
                     | Error _ when indexMeetsIntParam paramTy row -> Ok ()
-                    | r -> r))
+                    | r -> nameMemberClash env (rowLabel i) paramTy row r))
                 (Ok ())
         | None when hasPolyParam || lambdaInfo.Params.IsEmpty || expandedRows.IsEmpty ->
             Ok ()
@@ -2844,7 +2931,11 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                 else
                     $"""{declaredParamCount} parameter{(if declaredParamCount = 1 then "" else "s")} of total width {declaredTotalWidth}"""
             let steer =
-                if declaredParamCount = 1 && declaredTotalWidth = 1 && expandedRows.Length > 1 then
+                // (a parameter that already names a tuple, over an operand with
+                // tuple cells, is not told to write the annotation it has: G622)
+                let namesTuple =
+                    resolvedParamTypes |> List.exists (fun t -> (env.Shared.Subst.Resolve t).IsIRTTuple)
+                if declaredParamCount = 1 && declaredTotalWidth = 1 && expandedRows.Length > 1 && not namesTuple then
                     // 5.2's genuinely undecidable shape: one unannotated param
                     // over a width-k pack. The pack reading and the tuple
                     // reading are both well-formed and disagree, and the body

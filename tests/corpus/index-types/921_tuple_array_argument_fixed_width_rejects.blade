@@ -1,0 +1,7 @@
+// TEST: A name of another width in an array-of-tuples argument is refused (rejects)
+// Gap G623: the name's Int32 is fixed, and nothing converts it to the
+// parameter's Int64; the literals beside it do not hide it.
+function pick(r: Array<(Int64, Float64) like Idx<2>>) -> Int64 = r(1)[0]
+let n: Int32 = 3
+let v = pick([(1, 2.0), (n, 4.0)])
+// ERROR: BL3001

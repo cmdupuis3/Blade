@@ -1,0 +1,22 @@
+// TEST: Memfree Ragged Call Read In Place
+// Gap G627: a call returning a ragged array, read where it stands. The kernel
+// binds the result, copies the cell out (or folds the row) and frees the pool and
+// the row table; a kernel that names the result frees it at its own end.
+type Trips = Idx<40>
+function make() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+function inside(k: Int64) -> Float64 = make()(1, 1) + make()(0, 0) + Float64(k)
+let cells = reduce(method_for(range<Trips>) <@> lambda(k) -> make()(1, 0) + Float64(k), (+))
+// 40 * 2 + 780
+// EXPECT: cells = 860.0
+let rows = reduce(method_for(range<Trips>) <@> lambda(k) -> reduce(make()(1), (+)) + Float64(k), (+))
+// 40 * 5 + 780
+// EXPECT: rows = 980.0
+let bodies = reduce(method_for(range<Trips>) <@> lambda(k) -> inside(k), (+))
+// 40 * 4 + 780
+// EXPECT: bodies = 940.0
+let names = reduce(method_for(range<Trips>) <@> lambda(k) -> {
+    let r = make()
+    r(1, 1) + Float64(k)
+}, (+))
+// 40 * 3 + 780
+// EXPECT: names = 900.0

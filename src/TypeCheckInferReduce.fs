@@ -671,8 +671,10 @@ and tryInferReduceComputeLeaves (env: TypeEnv) (keepSpineName: unit -> bool) (co
             // (same unification the array form performs).
             (match env.Shared.Subst.Resolve(tKernel.Type) with
              | FuncElem (paramTys, _) ->
-                paramTys |> List.fold (fun acc pTy ->
-                    acc |> Result.bind (fun () -> unify env.Shared.Subst pTy elem0)) (Ok ())
+                List.indexed paramTys |> List.fold (fun acc (k, pTy) ->
+                    acc |> Result.bind (fun () ->
+                        unify env.Shared.Subst pTy elem0
+                        |> nameMemberClash env (fun () -> kernelSlotLabel env tKernel k) pTy elem0)) (Ok ())
              | _ -> Ok ())
             // (F2: projections of the now-known parameters, as the array form)
             |> Result.map (fun () -> settleOpenProjections env tKernel)

@@ -1,0 +1,45 @@
+// TEST: A ragged literal of plain numbers outlives the function that returns it
+// Gap G595: its cells and row table were automatic arrays of the callee, so the
+// caller read dead storage (SIGSEGV). Returned directly, by name, through an
+// alias, handed on by a second function, as an argument, and over a DepIdx.
+function direct() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+function named() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[10.0], [20.0, 30.0]]
+    r
+}
+function aliased() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[-1.0], [-2.0, -3.0]]
+    let q = r
+    q
+}
+function forwarded() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = {
+    let r = direct()
+    r
+}
+function ints() -> Array<Int64 like Idx<2>, RaggedIdx<_>> = [[4, 5], [6]]
+function triangle() -> Array<Float64 like DepIdx<Idx<3>, lambda(i) -> Idx<3 - i>>> = [
+    [1.0, 2.0, 3.0],
+    [4.0, 5.0],
+    [6.0]
+]
+function total(r: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Float64 = r(0, 0) + r(1, 0) + r(1, 1)
+let a = direct()
+let b = named()
+let c = aliased()
+let d = forwarded()
+let e = ints()
+let t = triangle()
+let s1 = total(a)
+// EXPECT: s1 = 6.0
+let s2 = total(b)
+// EXPECT: s2 = 60.0
+let s3 = total(c)
+// EXPECT: s3 = -6.0
+let s4 = total(d)
+// EXPECT: s4 = 6.0
+let s5 = total(direct())
+// EXPECT: s5 = 6.0
+let s6 = e(0, 1) * 10 + e(1, 0)
+// EXPECT: s6 = 56
+let s7 = t(0, 2) + t(1, 1) + t(2, 0)
+// EXPECT: s7 = 14.0

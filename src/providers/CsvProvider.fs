@@ -344,7 +344,7 @@ module CppCsv =
 
     let private elemCppOf (t: IRType) : string =
         match t with
-        | IRTScalar ETInt64 -> "long long"
+        | IRTScalar ETInt64 -> "int64_t"
         | IRTScalar ETInt32 -> "int"
         | IRTScalar ETFloat32 -> "float"
         | _ -> "double"
@@ -470,7 +470,7 @@ module CppCsv =
             | [r; c] -> (r, c)
             | _ -> unsupported $"CSV write of '{varName}': rank {extents.Length} is not supported (rank 1 or 2 only)"
         let elemCpp = elemCppOf arrType.ElemType
-        let isInt = (elemCpp = "long long" || elemCpp = "int")
+        let isInt = (elemCpp = "int64_t" || elemCpp = "int")
         let cellExpr =
             if isInt then
                 [ $"        if ({v}_c) {v}_out << ',';"

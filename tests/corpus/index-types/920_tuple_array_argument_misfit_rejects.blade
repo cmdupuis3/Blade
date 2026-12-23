@@ -1,0 +1,6 @@
+// TEST: A literal that does not fit the parameter's component is refused (rejects)
+// Gap G623: never wrapped, in an array of tuples as in a scalar argument.
+function pick(r: Array<(Int32, Float64) like Idx<2>>) -> Int32 = r(1)[0]
+let v = pick([(1, 2.0), (5000000000, 4.0)])
+// ERROR: BL3020
+// ERROR-CONTAINS: 5000000000

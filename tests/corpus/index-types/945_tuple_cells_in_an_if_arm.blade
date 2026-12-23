@@ -1,0 +1,13 @@
+// TEST: An array literal of tuples in an if arm takes the declared widths
+// Gap G631, with G623's cells.
+let n: Int64 = 1
+let ps: Array<(Int64, Float64) like Idx<2>> = [(9, 1.0), (8, 2.0)]
+let taken: Array<(Int64, Float64) like Idx<2>> = if n > 0 then [(1, 2.0), (5000000000, 4.0)] else ps
+let big = taken(1)[0]
+// EXPECT: big = 5000000000
+let other: Array<(Int64, Float64) like Idx<2>> = if n > 1 then [(1, 2.0), (3, 4.0)] else ps
+let from_name = other(1)[1]
+// EXPECT: from_name = 2.0
+function pick(r: Array<(Int64, Float64) like Idx<2>>) -> Int64 = r(1)[0]
+let argument = pick(if n > 0 then [(1, 2.0), (3, 4.0)] else [(5, 6.0), (7, 8.0)])
+// EXPECT: argument = 3

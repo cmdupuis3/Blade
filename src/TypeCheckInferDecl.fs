@@ -1600,6 +1600,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
              env.Shared.FuncParallel[funcVarId] <-
                  (funcDecl.Params |> List.map (_.Name), wc.Parallel)
          | _ -> ())
+        env.Shared.FuncParamNames[funcVarId] <- (funcDecl.Params |> List.map (_.Name))
         // Fold-kernel builtin-body bit, for the parallel-fold reorder
         // licence (checkFoldOmpLicense). Recorded here for the same reason
         // as the tables above: a named function's BODY is invisible at the

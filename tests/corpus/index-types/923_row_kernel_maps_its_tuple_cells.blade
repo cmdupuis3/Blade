@@ -1,0 +1,6 @@
+// TEST: A map inside a row kernel annotates its tuple parameter
+// Gap G622, one level down: the row's cells are tuples, and the inner map's
+// parameter names their type.
+let rc: Array<(Int64, Float64) like Idx<2>, Idx<2>> = [[(1, 2.0), (3, 4.0)], [(5, 6.0), (7, 8.0)]]
+let sums = method_for(rc) <@> lambda(row: Array<(Int64, Float64) like Idx<2>>) -> reduce(method_for(row) <@> lambda(p: (Int64, Float64)) -> p[1] * 2.0, (+)) |> compute
+// EXPECT: sums = [12.0, 28.0]

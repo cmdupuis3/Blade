@@ -1,0 +1,10 @@
+// TEST: A Nested Member In Another Unit At A Direct Call (rejects)
+// ERROR: BL3006
+// ERROR-CONTAINS: argument 1, component 1, component 2 (`p[0][1]`)
+// Gap G636: tuples/017 one level deeper.
+Unit meters
+Unit seconds
+let n: Float64 = 1.0
+let t: Float64<seconds> = 2.0
+function first(p: ((Float64, Float64<meters>), Float64)) -> Float64 = p[1]
+let bad = first(((n, t), n))

@@ -1,0 +1,6 @@
+// TEST: A cell of an if arm that does not fit the declared width is refused (rejects)
+// Gap G631: never wrapped.
+let n: Int64 = 1
+let a: Array<Int32 like Idx<2>> = if n > 0 then [1, 5000000000] else [2, 3]
+// ERROR: BL3020
+// ERROR-CONTAINS: 5000000000

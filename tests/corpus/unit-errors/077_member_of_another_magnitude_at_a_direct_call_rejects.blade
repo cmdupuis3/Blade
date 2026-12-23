@@ -1,0 +1,11 @@
+// TEST: A Member Of Another Magnitude At A Direct Call (rejects)
+// ERROR: BL3006
+// ERROR-CONTAINS: argument 1, component 2 (`p[1]`) expects
+// Gap G636: a call inserts no conversion factor, so a member at another
+// magnitude of its unit is refused by name, as a whole argument is.
+Unit second
+Unit day = 86400 * second
+let n: Float64 = 1.0
+let t: Float64<day> = 2.0
+function later(p: (Float64, Float64<second>)) -> Float64 = p[0]
+let bad = later((n, t))

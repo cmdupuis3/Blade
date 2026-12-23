@@ -1,0 +1,7 @@
+// TEST: A Width-Only Named Function Takes Tuple Cells
+// Gap G622: the kernel is a declaration with a `Tuple<2>` parameter, a partial
+// type each use decides (formalism 2.8): here the cell decides it.
+let ts = [(Int64(1), Float64(2.0)), (Int64(3), Float64(4.0))]
+function twice(p: Tuple<2>) = p[0] * 2
+let out = (method_for(ts) <@> twice) |> compute
+// EXPECT: out = [2, 6]
