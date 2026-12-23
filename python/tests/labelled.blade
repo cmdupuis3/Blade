@@ -1,0 +1,30 @@
+// The functions python/tests/test_xarray.py calls with labelled arrays.
+Unit meters
+Unit seconds
+Unit km = 1000 * meters
+Unit depth: meters
+type Station = Idx<n>
+type Time = Idx<m>
+type Step = Idx<3>
+
+// generic: the labels give the types
+function mean(row: T^1) = reduce(row, (+)) / Float64(extents(row))
+function covariance(a: T^1, b: T^1) where comm(a, b) = mean((a - mean(a)) * (b - mean(b)))
+function cross(x: T^2, y: T^2) = (object_for(covariance) <@> (x, y)) |> compute
+function add(x: T^1, y: T^1) = x + y
+function twice(x: T^k) = x + x
+function ratio(x: T^1, y: X^1) = x / y
+function scale(x: T^2, by: T^0) = x * by
+function outer(x: T^1, y: T^1) = (object_for(lambda(a, b) -> a * b) <@> (x, y)) |> compute
+function both(x: T^1) = (x + x, (reduce(x, (+)), x))
+function total(x: T^1) = reduce(x, (+))
+function dot(x: T^1, y: T^1) = prodsum(x, y)
+
+// concrete: called as they stand
+function rows(x: Array<Float64 like Station, Time>) = gram(x, x)
+function steps(x: Array<Float64 like Station>) -> Array<Float64 like Step, Station> = (method_for(range<Step>, x) <@> lambda(i, v) -> v * Float64(i)) |> compute
+function axpy(a: Float64, x: Array<Float64 like Station>, y: Array<Float64 like Station>) = a * x + y
+function bump(x: mut Array<Float64 like Station>, d: Float64) = { x((0 : Station)) = x((0 : Station)) + d; x }
+function at(x: Array<Float64<meters> like Station>, k: Nat<Station>) = x(k)
+function deep(x: Array<Float64<depth> like Station>) = x + x
+function lag(x: Array<Float64<meters> like Station>, t: Float64<seconds>) = x / t

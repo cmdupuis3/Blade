@@ -1,0 +1,10 @@
+// TEST: A Scale Denominator Of Two Factors Prints In Parentheses (rejects)
+// ERROR: BL3006
+// ERROR-CONTAINS: 1 / (2 * pi) * 1 / (seconds)
+// `1 / 2 * pi` reads back as pi / 2: a unit in a message, or in a library manifest, has to be text the
+// annotation `Float64<...>` takes with the same meaning.
+Unit seconds
+Unit turns = 2 * pi
+let a: Float64<seconds> = 1.0
+let b: Float64<1 / (turns * seconds)> = 1.0
+let c = a + b

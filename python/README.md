@@ -31,7 +31,9 @@ then in the checkout this directory sits in, then as `blade` on `PATH`. Until th
 
 - **Annotations** are `f64`, `f32`, `i64`, `i32`, `c128`, `c64`, `bool_`; `Array[f64, "station", "time"]`;
   `Mut[Array[...]]` for an argument the function writes; and `Type("Float64<meters>")` for any other Blade type.
-- **An axis name** used twice means one length, checked at every call. Two names never mix, even at equal length.
+- **An axis name** used twice means one length, checked at every call. Two names do not mix, even at equal length:
+  Blade refuses to add a `station` array to a `time` array. (It does not see it yet inside `gram` and `prodsum`, nor in a
+  generic function that gives its parameters different types, `x: T^1, y: X^1`.)
 - **The body** of a decorated function is `...`; anything else is refused, because it would not run.
 - **The first call compiles**, which takes some seconds. Later calls and later runs use the cache. `cross.compile()`
   builds ahead of time, and `stats.exports` / `stats.skipped` list what the file offers and why the rest cannot be
@@ -75,6 +77,53 @@ function lookup(k: Int64) -> Float64 = table(k)
 
 `stats.exports[name]["module_values"]` lists what a function reads.
 
+## xarray
+
+A function takes `xarray.DataArray` arguments as they are, and gives labelled results back.
+
+```python
+@stats.function
+def cross(x: Array[f64, "station", "time"], y: Array[f64, "station", "time"]) -> Array[f64, "station", "station"]: ...
+
+c = cross(da, db)        # a DataArray over (station, station_2), with the station coordinates on both
+c = cross(ds)            # a Dataset: its variables `x` and `y`
+```
+
+**Dimensions are names.** An annotated argument must have exactly the dimensions the annotation names, in any order.
+Without an annotation the array's own dimensions become its named axes. NumPy arrays and numbers may stand beside
+labelled ones; they are positional, as always.
+
+**Coordinates are compared, never aligned.** Two arguments that share a dimension need equal coordinates on it, or none.
+Values and order count, as in xarray's `join="exact"`.
+
+**What a result carries:**
+
+- Its dimensions are the ones the return annotation names, else the ones Blade deduced. Blade does not always know:
+  a call through a generic function (`T^2`) can lose them. Then the call asks for a return annotation. A tuple's is
+  written as a tuple: `-> (Array[f64, "station"], f64)`.
+- A return annotation is believed where Blade does not know better. Only the length is checked, so a wrong name of the
+  same length gives wrong labels.
+- A repeated dimension is numbered: `station`, `station_2`.
+- A dimension that came from an argument has that argument's coordinates. Other coordinates along it (a `height` for
+  each `station`) come back too, unless two arguments disagree about them. Coordinates without a dimension do not.
+- It has no `name`, and no `attrs` except a unit. Scalars are NumPy scalars. An argument declared `mut` is written in
+  place and comes back as the same object; its dimensions have to be in the declared order.
+
+**Units** are checked with `blade.load(path, units=True)` or `@stats.function(units=True)`. The Blade file declares them
+(`Unit meters`).
+
+- Every labelled argument needs `attrs["units"]`: a unit the file declares, or an expression of such units,
+  `meters / seconds^2`. A plain number is `"1"`. There is no table of other spellings: `"m s-1"` is an error unless the
+  file declares its parts and it is written as Blade writes it. Flags (`bool`) and index arguments need none.
+- Blade checks the call. Adding meters to seconds is a `BladeCompileError`, and so is adding meters to kilometers.
+- NumPy arguments and numbers have no unit, and Blade lets them meet any.
+- The result's unit is in its `attrs["units"]`, as Blade spells it: a unit declared as `Unit km = 1000 * meters` comes
+  back as `1000 * meters`. A scalar with a unit comes back as a DataArray without dimensions, so that it can carry it.
+- Blade can lose a unit on the way through a generic function. The result then has none, and the call warns.
+
+Refused, each with a sentence that names the argument: chunked (dask) arrays (pass `.compute()`), a MultiIndex, and
+element types Blade does not have, such as `datetime64`.
+
 ## When something fails
 
 `blade.BladeError` has `.code` (such as `BL8011`), `.message`, `.where` (`file.blade:line`) and `.trace`. The process
@@ -87,7 +136,7 @@ the compiler's report.
 
 ## Limits today
 
-- Dense arrays only: no xarray objects, no packed symmetric class, no ragged or masked arrays.
+- Dense arrays only: no packed symmetric class, no ragged or masked arrays.
 - Calls into one library run one at a time. Loops inside a call use all threads.
 - Tested on Windows only.
 
