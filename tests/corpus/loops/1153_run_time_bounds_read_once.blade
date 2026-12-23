@@ -1,0 +1,47 @@
+// TEST: loop bounds known only at run time
+// A nest over an array whose length only the run knows reads each bound once,
+// above the whole nest, in the C++ lane (an Int64 store could otherwise change
+// the extent as far as g++ can tell, and the loop stayed scalar). `unique` and
+// `intersect` make such lengths. Values: one level, two collapsed levels under
+// `where omp`, a triangle, zero-length arrays outside and inside, a fold over
+// two levels, groups of unequal length, and a kernel that writes a captured
+// binding (it keeps the bound in its header).
+let A = Int64([3, 1, 4, 1, 5])
+let B = Int64([2, 7, 2])
+let u = unique(A)
+let v = unique(B)
+let nothing = intersect(A, Int64([100, 200]))
+let one = method_for(u) <@> lambda(x) -> x * 2 + 1 |> compute
+let grid = method_for(u, v) <@> lambda(a, b) where omp(a: 1, b: 1) -> a * 10 + b |> compute
+let tri = method_for(u, u) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let t01 = tri(0, 1)
+let t13 = tri(1, 3)
+let t22 = tri(2, 2)
+let t33 = tri(3, 3)
+let empty_one = method_for(nothing) <@> lambda(x) -> x * 2 |> compute
+let no_rows = method_for(nothing, u) <@> lambda(a, b) where omp(a: 1, b: 1) -> a * 10 + b |> compute
+let no_columns = method_for(u, nothing) <@> lambda(a, b) where omp(a: 1, b: 1) -> a * 10 + b |> compute
+let sum_no_rows = reduce(no_rows, (+), 5, axes = 2)
+let sum_no_columns = reduce(no_columns, (+), 7, axes = 2)
+let total = reduce(method_for(u, v) <@> lambda(a, b) -> a * b, (+), axes = 2)
+let region = Int64([0, 1, 0, 1, 1])
+let groups = group_by(Int64([1, 2, 3, 4, 5]), group_keys(region))
+let group_sums = method_for(groups) <@> lambda(row: Array<Int64 like RaggedIdx<_>>) -> reduce(row, (+)) |> compute
+let mut count: Int64 = 0
+let counted = method_for(u) <@> lambda(x) -> { count = count + 1; x * count } |> compute
+let count_after = count
+// EXPECT: u = [3, 1, 4, 5]
+// EXPECT: v = [2, 7]
+// EXPECT: one = [7, 3, 9, 11]
+// EXPECT: grid = [[32, 37], [12, 17], [42, 47], [52, 57]]
+// EXPECT: t01 = 3
+// EXPECT: t13 = 5
+// EXPECT: t22 = 16
+// EXPECT: t33 = 25
+// EXPECT: empty_one = []
+// EXPECT: sum_no_rows = 5
+// EXPECT: sum_no_columns = 7
+// EXPECT: total = 117
+// EXPECT: group_sums = [4, 11]
+// EXPECT: counted = [3, 2, 12, 20]
+// EXPECT: count_after = 4

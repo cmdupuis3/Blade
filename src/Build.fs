@@ -392,15 +392,55 @@ let detectCapabilities () : Capabilities =
 /// Capabilities are environment-global; one shared view for every consumer.
 let capabilities = lazy (detectCapabilities ())
 
+/// Where a process launch looks for a tool given by bare name, in order: this
+/// executable's directory, the working directory, on Windows the system
+/// directories, then PATH.
+let private toolSearchDirs () : string list =
+    let exeDir =
+        match Environment.ProcessPath with
+        | null -> []
+        | p -> Blade.Nullness.directoryOf p |> Option.toList
+    let systemDirs =
+        if Platforms.os = Platforms.Windows then
+            [ Environment.SystemDirectory
+              Environment.GetFolderPath(Environment.SpecialFolder.Windows) ]
+        else []
+    let pathDirs =
+        match Environment.GetEnvironmentVariable "PATH" with
+        | null -> []
+        | p -> p.Split(Path.PathSeparator) |> Array.map (fun d -> d.Trim().Trim('"')) |> Array.toList
+    exeDir @ [ Environment.CurrentDirectory ] @ systemDirs @ pathDirs
+    |> List.filter (fun d -> d <> "")
+
+/// The file a launch of `tool` runs: `tool` itself (as spelled) when it names
+/// a file by path, else the full path of the first match in `dirs`. Windows
+/// runs a name without an extension as `<name>.exe`. None when there is no
+/// such file.
+let internal resolveToolIn (dirs: string list) (tool: string) : string option =
+    let spellings (p: string) =
+        if Platforms.os <> Platforms.Windows then [ p ]
+        elif Path.HasExtension p then [ p; p + ".exe" ]
+        else [ p + ".exe" ]
+    if tool = "" then None
+    elif tool.IndexOfAny([| '/'; '\\' |]) >= 0 then
+        spellings tool |> List.tryFind (fun p -> File.Exists p)
+    else
+        dirs
+        |> List.collect (fun d -> spellings (Path.Combine(d, tool)))
+        |> List.tryFind (fun p -> File.Exists p)
+        |> Option.map (fun p -> Path.GetFullPath p)
+
 /// Resolve the clang that compiles the BLADE_LLVM lane's `.ll`, in the
 /// documented order: the BLADE_LLVM_CLANG override (used VERBATIM, so a bad
 /// value fails loudly instead of being silently replaced), then `clang` on
 /// PATH, then the MSYS2 clang64 root the memcheck lane already depends on.
+/// The PATH answer is the FULL PATH of the file found, so the clang that is
+/// launched is the one `clangStamp` identifies.
 /// A function, not a value: the override is an environment variable.
 let resolveClang () : string option =
     match Knobs.raw Knobs.llvmClang with
     | null | "" ->
-        if clangPathProbe.Value then Some "clang"
+        if clangPathProbe.Value then Some (resolveToolIn (toolSearchDirs ()) "clang" |> Option.defaultValue "clang")
         else
             let msys2 = @"C:\msys64\clang64\bin\clang.exe"
             if File.Exists msys2 then Some msys2 else None
@@ -476,6 +516,38 @@ let cudaProgramHostFlags (onWindows: bool) : string =
     if onWindows then "-Xcompiler /Zc:preprocessor"
     else "-Xcompiler -Werror=float-conversion,-Werror=narrowing,-fwrapv"
 
+/// nvcc's DEVICE contraction flag (leading space included, or ""). nvcc fuses
+/// `a*b + c` in device code unless told not to (`-fmad=true` is its default),
+/// so a build that does not contract passes `-fmad=false`; a contracting build
+/// adds nothing. `Knobs.fpContracting` is the reading, so the device follows
+/// BLADE_FP_CONTRACT exactly where the host lanes do.
+let cudaContractFlag () : string =
+    if Knobs.fpContracting () then "" else " -fmad=false"
+
+// The nvcc command lines that compile DEVICE code, one function each, so
+// `blade test build-lines` can read them without a GPU. The host-only `.cpp`
+// half and the link step of the split build (compileCudaSplit) carry no device
+// code to contract and take no such flag.
+
+/// The cuBLAS shim's shared library (buildCublasDevice).
+let internal cublasDeviceArgs (onWindows: bool) (libFile: string) (cuFile: string) : string =
+    $"-std=c++17 -O2{cudaContractFlag ()} {cudaSharedHostFlags onWindows} -o \"{libFile}\" \"{cuFile}\" -lcublas"
+
+/// A whole-program `.cu` (compileCuda).
+let internal cudaProgramArgs (onWindows: bool) (exeFile: string) (cuFile: string) : string =
+    $"-std=c++17 -O2{cudaContractFlag ()} {cudaProgramHostFlags onWindows} -o \"{exeFile}\" \"{cuFile}\""
+
+/// The `.cu` half of the split build (compileCudaSplit). `/Zc:preprocessor`:
+/// CCCL refuses MSVC's traditional preprocessor. `-fwrapv`: integer overflow
+/// WRAPS on every g++ host half (optFlags); MSVC has no such flag.
+let internal cudaObjectArgs (onWindows: bool) (objFile: string) (cuFile: string) : string =
+    let host = if onWindows then "/Zc:preprocessor" else "-fwrapv"
+    $"-std=c++17 -O2{cudaContractFlag ()} -Xcompiler {host} -c -o \"{objFile}\" \"{cuFile}\""
+
+/// The device DLL of the hybrid MPI + CUDA build (compileCudaMpiHybrid).
+let internal cudaSharedArgs (onWindows: bool) (libFile: string) (cuFile: string) : string =
+    $"-std=c++17 -O2{cudaContractFlag ()} {cudaSharedHostFlags onWindows} -o \"{libFile}\" \"{cuFile}\""
+
 /// The include line a cuBLAS-dispatching program carries, analogous to the
 /// `blade_linalg.hpp` / `blade_lapack.hpp` sniffs below: codegen writes it
 /// exactly when `LinAlgPatterns.resolveNodeRoute` picked the device backend.
@@ -529,10 +601,7 @@ let buildCublasDevice (cppFullPath: string) : Result<string, BuildFailure> =
         | None ->
         // /Zc:preprocessor: CCCL headers refuse MSVC's traditional
         // preprocessor (same rule as compileCudaSplit / compileCudaMpiHybrid).
-        let sharedFlags = cudaSharedHostFlags onWindows
-        let args =
-            $"-std=c++17 -O2 {sharedFlags} -o \"{libFile}\" \"{cuFile}\" -lcublas"
-        match runProc "nvcc" args 300000 with
+        match runProc "nvcc" (cublasDeviceArgs onWindows libFile cuFile) 300000 with
         | Error e -> Error e
         | Ok () -> Ok libFile
 
@@ -1610,9 +1679,7 @@ let compileCuda (cuFile: string) (_outputDir: string) : Result<string, BuildFail
         // front-end doesn't accept -Werror=float-conversion, so route it via
         // -Xcompiler (cl.exe uses different flag spellings, so Windows drops
         // the g++-specific ones and relies on nvcc/cl defaults).
-        let hostWarn = cudaProgramHostFlags (Platforms.os = Platforms.Windows)
-
-        let args = $"-std=c++17 -O2 {hostWarn} -o \"{exeFullPath}\" \"{cuFullPath}\""
+        let args = cudaProgramArgs (Platforms.os = Platforms.Windows) exeFullPath cuFullPath
 
         let psi = ProcessStartInfo("nvcc", args)
         psi.RedirectStandardOutput <- true
@@ -1654,7 +1721,7 @@ let compileCudaSplit (cuFile: string) (cppFile: string) (outputDir: string) : Re
     let cuFull = Path.GetFullPath(cuFile)
     let cppFull = Path.GetFullPath(cppFile)
     let objExt = Platforms.objExtension
-    let cuObj = Path.ChangeExtension(cuFull, ".cu" + objExt)
+    let cuObj = Blade.Nullness.changeExtension cuFull (".cu" + objExt)
     let cppObj = Path.ChangeExtension(cppFull, ".cpp" + objExt)
     let exeFull = Path.GetFullPath(Path.Combine(outputDir, (Blade.Nullness.fileStem cppFile) + exeExt))
     if onWindows then
@@ -1664,7 +1731,7 @@ let compileCudaSplit (cuFile: string) (cppFile: string) (outputDir: string) : Re
         // on PATH. No OpenMP here: the rank-1 cuda host half has no
         // parallel loop. /Zc:preprocessor (CCCL refuses MSVC's traditional
         // preprocessor) applies to the .cu compile only.
-        let nvccCu  = $"-std=c++17 -O2 -Xcompiler /Zc:preprocessor -c -o \"{cuObj}\" \"{cuFull}\""
+        let nvccCu  = cudaObjectArgs true cuObj cuFull
         let nvccCpp = $"-std=c++17 -O2 -c -o \"{cppObj}\" \"{cppFull}\""
         let nvccLink = $"-std=c++17 -O2 -o \"{exeFull}\" \"{cuObj}\" \"{cppObj}\""
         match runProc "nvcc" nvccCu 120000 with
@@ -1682,7 +1749,7 @@ let compileCudaSplit (cuFile: string) (cppFile: string) (outputDir: string) : Re
         // `-fwrapv` on both host halves: integer overflow WRAPS (formalism
         // section 2.4), as on every other g++ line (optFlags). MSVC hosts (the
         // Windows arm above) have no such flag and are outside that clause.
-        let nvccCu = $"-std=c++17 -O2 -Xcompiler -fwrapv -c -o \"{cuObj}\" \"{cuFull}\""
+        let nvccCu = cudaObjectArgs false cuObj cuFull
         let gppCpp = $"-std=c++17 -O2 -fwrapv -fopenmp -Werror=float-conversion -Werror=narrowing -c -o \"{cppObj}\" \"{cppFull}\""
         let nvccLink = $"-std=c++17 -O2 -Xcompiler -fopenmp -o \"{exeFull}\" \"{cuObj}\" \"{cppObj}\""
         match runProc "nvcc" nvccCu 120000 with
@@ -1711,21 +1778,32 @@ let compileCudaMpiHybrid (cuFile: string) (cppFile: string) (outputDir: string) 
         let dllFull = Path.Combine(Path.GetFullPath outputDir, Blade.Nullness.fileStem cuFile + "_cuda" + dllExt)
         // /Zc:preprocessor on Windows: CCCL (thrust/complex.h) refuses MSVC's
         // traditional preprocessor (see compileCudaSplit).
-        let sharedFlags = cudaSharedHostFlags (caps.Platform = PWindows)
-        let nvccArgs = $"-std=c++17 -O2 {sharedFlags} -o \"{dllFull}\" \"{cuFull}\""
-        match runProc "nvcc" nvccArgs 180000 with
+        match runProc "nvcc" (cudaSharedArgs (caps.Platform = PWindows) dllFull cuFull) 180000 with
         | Error e -> Error e
         | Ok () -> compileCppWithExtra [dllFull] cppFile outputDir
 
 /// Identity stamp for one clang binary without spawning it: path, size,
 /// mtime ticks. A replaced or upgraded clang changes the stamp — the same
 /// stamp-not-hash choice `linkedDllStamp` makes for toolchain binaries.
-let private clangStamp (clang: string) : string =
+///
+/// The stamp is of the FILE the name launches: a bare name (BLADE_LLVM_CLANG
+/// is used verbatim, so it may be one) is looked up in `dirs` first, and a
+/// link is followed. It used to stamp the name as given, so a clang found on
+/// PATH was always `clang:missing` and an upgrade kept every cached program.
+let internal clangStampIn (dirs: string list) (clang: string) : string =
     try
-        let fi = System.IO.FileInfo(clang)
-        if fi.Exists then $"{clang}:{fi.Length}:{fi.LastWriteTimeUtc.Ticks}"
-        else $"{clang}:missing"
+        match resolveToolIn dirs clang with
+        | None -> $"{clang}:missing"
+        | Some path ->
+            let target =
+                match File.ResolveLinkTarget(path, true) with
+                | null -> path
+                | t -> t.FullName
+            let fi = FileInfo(target)
+            $"{target}:{fi.Length}:{fi.LastWriteTimeUtc.Ticks}"
     with _ -> $"{clang}:?"
+
+let private clangStamp (clang: string) : string = clangStampIn (toolSearchDirs ()) clang
 
 /// The preprocessor defines the shim is compiled with, beyond `-c -O2`. A
 /// memcheck build (BLADE_MEMCHECK=1) compiles the allocator with its

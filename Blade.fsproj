@@ -826,6 +826,7 @@
          (`blade test ir-traversal`). In-process, no toolchain; standalone only. -->
     <Compile Include="tests/IRTraversalTests.fs" />
     <Compile Include="tests/PchTests.fs" />
+    <Compile Include="tests/BuildLineTests.fs" />
     <!-- Wave 3 (E-G5) threaded let-rec step: the threaded build vs the
          threads-off build by raw bits at fixed team sizes. g++. -->
     <Compile Include="tests/RecStepTests.fs" />
@@ -1158,6 +1159,12 @@
          Blade.Tests.LinAlgTests.runLinAlgProbeTests (`blade test linalg`). -->
     <None Include="src/cpp/linalg_probe_tests.cpp">
       <Link>cpp/linalg_probe_tests.cpp</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <!-- Empty extents on the BLAS / LAPACK adapters, compiled and run by
+         Blade.Tests.LinAlgTests.runLinAlgEmptyTests (`blade test linalg`). -->
+    <None Include="src/cpp/linalg_empty_tests.cpp">
+      <Link>cpp/linalg_empty_tests.cpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>

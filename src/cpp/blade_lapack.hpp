@@ -70,6 +70,10 @@
 
 namespace blade_lapack {
 
+    // ORDER 0 NEVER REACHES THE LIBRARY. Every leading dimension below is n, and LAPACK asks for at least max(1, n), so an
+    // empty system came back as a bad-argument `info` and the caller reported it as singular (BL8007) or as an
+    // eigensolver failure (BL8008). There is nothing to compute or to write: each adapter returns 0 (success).
+
     // Shared post-processing: LAPACK order/sign -> Blade's documented convention.
     //
     // LAPACK returns eigenvalues ASCENDING and eigenvectors column-major (eigenvector k occupies z[k*n .. k*n+n-1]).
@@ -112,6 +116,7 @@ namespace blade_lapack {
 
     inline int blade_eigh_packed_s(size_t n, const float* ap_pool,
                                    float* lam, float** V) {
+        if (n == 0) return 0;
         const size_t cells = n * (n + 1) / 2;
         std::vector<float> ap(ap_pool, ap_pool + cells);     // self-dual: verbatim
         std::vector<float> w(n), z(n * n);
@@ -123,6 +128,7 @@ namespace blade_lapack {
 
     inline int blade_eigh_packed_d(size_t n, const double* ap_pool,
                                    double* lam, double** V) {
+        if (n == 0) return 0;
         const size_t cells = n * (n + 1) / 2;
         std::vector<double> ap(ap_pool, ap_pool + cells);    // self-dual: verbatim
         std::vector<double> w(n), z(n * n);
@@ -138,6 +144,7 @@ namespace blade_lapack {
 
     inline int blade_eigh_packed_c(size_t n, const std::complex<float>* ap_pool,
                                    float* lam, std::complex<float>** V) {
+        if (n == 0) return 0;
         const size_t cells = n * (n + 1) / 2;
         std::vector<std::complex<float>> ap(cells);
         for (size_t k = 0; k < cells; k++) ap[k] = std::conj(ap_pool[k]);
@@ -154,6 +161,7 @@ namespace blade_lapack {
 
     inline int blade_eigh_packed_z(size_t n, const std::complex<double>* ap_pool,
                                    double* lam, std::complex<double>** V) {
+        if (n == 0) return 0;
         const size_t cells = n * (n + 1) / 2;
         std::vector<std::complex<double>> ap(cells);
         for (size_t k = 0; k < cells; k++) ap[k] = std::conj(ap_pool[k]);
@@ -179,6 +187,7 @@ namespace blade_lapack {
     // Blade's own loops use, so a staged or sliced operand contributes exactly the values the native path read.
 
     inline int blade_eigh_dense_s(size_t n, float** Arows, float* lam, float** V) {
+        if (n == 0) return 0;
         std::vector<float> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[i * n + j] = Arows[i][j];
@@ -190,6 +199,7 @@ namespace blade_lapack {
     }
 
     inline int blade_eigh_dense_d(size_t n, double** Arows, double* lam, double** V) {
+        if (n == 0) return 0;
         std::vector<double> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[i * n + j] = Arows[i][j];
@@ -202,6 +212,7 @@ namespace blade_lapack {
 
     inline int blade_eigh_dense_c(size_t n, std::complex<float>** Arows,
                                   float* lam, std::complex<float>** V) {
+        if (n == 0) return 0;
         std::vector<std::complex<float>> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[i * n + j] = std::conj(Arows[i][j]);
@@ -215,6 +226,7 @@ namespace blade_lapack {
 
     inline int blade_eigh_dense_z(size_t n, std::complex<double>** Arows,
                                   double* lam, std::complex<double>** V) {
+        if (n == 0) return 0;
         std::vector<std::complex<double>> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[i * n + j] = std::conj(Arows[i][j]);
@@ -290,6 +302,7 @@ namespace blade_lapack {
 
     template <typename T>
     inline int blade_solve_t(size_t n, T** Arows, const T* b, T* x) {
+        if (n == 0) return 0;
         std::vector<T> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[j * n + i] = Arows[i][j];   // row-major in -> col-major scratch
@@ -310,6 +323,7 @@ namespace blade_lapack {
 
     template <typename T>
     inline int blade_lu_t(size_t n, T** Arows, T** LUrows, int64_t* piv) {
+        if (n == 0) return 0;
         std::vector<T> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[j * n + i] = Arows[i][j];
@@ -325,6 +339,7 @@ namespace blade_lapack {
 
     template <typename T>
     inline int blade_lu_solve_t(size_t n, T** LUrows, const int64_t* piv, const T* b, T* x, int trans) {
+        if (n == 0) return 0;
         std::vector<T> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[j * n + i] = LUrows[i][j];
@@ -369,6 +384,7 @@ namespace blade_lapack {
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) cm.a[j * n + i] = Arows[i][j];
         cm.ipiv.assign(n ? n : 1, 0);
+        if (n == 0) return 0;
         lapack_int info = detail::getrf((lapack_int)n, cm.a.data(), cm.ipiv.data());
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) LUrows[i][j] = cm.a[j * n + i];

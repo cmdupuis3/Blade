@@ -463,7 +463,12 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         if isComplexType (inferExprType e) then $"""{(complexFnName "conj")}({inner})"""
         else inner
     | IRUnaryOp (op, e) ->
-        renderUnaryOpTyped op (inferExprType e) (exprToCppCore subst names e)
+        // A cast the nest renderer spells itself (reference equality, see
+        // SubstMap): `Float64(i)` of a loop counter proved to fit an Int32
+        // (CodeGenLoopNest.counterCastSubst).
+        (match trySubst subst expr with
+         | Some spelled -> spelled
+         | None -> renderUnaryOpTyped op (inferExprType e) (exprToCppCore subst names e))
     | IRIf (cond, thenBr, elseBr) ->
         $"({(exprToCppCore subst names cond)} ? {(exprToCppCore subst names thenBr)} : {(exprToCppCore subst names elseBr)})"
     | IRTuple exprs ->

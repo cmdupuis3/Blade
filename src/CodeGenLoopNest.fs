@@ -1005,12 +1005,10 @@ let genLoopBoundExpr (compoundArrays: Set<string>) (binding: LoopIndexBinding) :
         |> String.concat " * "
     | _ -> $"{binding.ExtentArrayRef}.extents[{binding.ExtentDimRef}]"
 
-let genForLoopHeader (compoundArrays: Set<string>) (binding: LoopIndexBinding) : string =
-    match domainPlanOfLevel binding with
-    | Some plan -> genDomainLoopHeader binding plan
-    | None ->
-    let extentStr = genLoopBoundExpr compoundArrays binding
-
+/// The header of a plain level (no closed-form domain) whose un-subtracted
+/// bound is spelled `extentStr`: genLoopBoundExpr's text, or the constant the
+/// nest read it into (hoistNestBounds).
+let private genForLoopHeaderTo (extentStr: string) (binding: LoopIndexBinding) : string =
     // Compute bound subtraction from dependencies
     let subtraction =
         if binding.BoundDependencies.IsEmpty && binding.StrictOffset = 0 then ""
@@ -1020,6 +1018,100 @@ let genForLoopHeader (compoundArrays: Set<string>) (binding: LoopIndexBinding) :
             depParts @ offsetParts |> String.concat " - " |> sprintf " - %s"
 
     $"for (size_t {binding.IndexName} = 0; {binding.IndexName} < {extentStr}{subtraction}; {binding.IndexName}++) {{"
+
+let genForLoopHeader (compoundArrays: Set<string>) (binding: LoopIndexBinding) : string =
+    match domainPlanOfLevel binding with
+    | Some plan -> genDomainLoopHeader binding plan
+    | None -> genForLoopHeaderTo (genLoopBoundExpr compoundArrays binding) binding
+
+/// THE RUN-TIME BOUNDS OF A NEST, READ ONCE ABOVE IT. `__i0 < xs.extents[0]`
+/// is a load, and a body that stores Int64 cells may (as far as g++ can prove)
+/// store the extent itself, so the bound was re-read every step and the loop
+/// never vectorized. Returns the declarations to emit above the outermost
+/// header -- never between two levels, where a `collapse` construct admits no
+/// statement -- and each hoisted level's constant.
+///
+/// Only the array's OWN extent (genLoopBoundExpr) is hoisted: what a triangular
+/// level subtracts from it (the outer counters, the strict step) stays in its
+/// header. The extent does not change during the nest:
+///   * its text reads members of an array bound before the nest
+///     (`InputArrayNames`), never a name a level declares;
+///   * an extents table is written when its array is made, so only rebinding the
+///     array itself (`xs = e`) could move the bound, and a kernel that may
+///     write anything outside itself keeps the read in its header. So does a
+///     fold whose fold kernel may write: `FoldOmpDecline` names that reason,
+///     and any other reason it holds only costs the hoist.
+/// A member read cannot fail and has no effect, so reading an inner level's
+/// extent when the outer level has no trips is not observable. A literal bound
+/// is no load; a level whose range the caller owns (an MPI / segment slab, a
+/// thread's chunk) and a closed-form domain level read no bound here.
+let private hoistNestBounds (codeGen: LoopNestCodeGen) (compoundArrays: Set<string>) (outerRangeIsCallers: bool)
+                            : string list * Map<int, string> =
+    let runTime =
+        codeGen.Bindings |> List.indexed |> List.choose (fun (k, b) ->
+            if (k = 0 && outerRangeIsCallers) || (domainPlanOfLevel b).IsSome
+               || not (List.contains b.ExtentArrayRef codeGen.InputArrayNames) then None
+            else
+                let bound = genLoopBoundExpr compoundArrays b
+                match System.Int64.TryParse bound with
+                | true, _ -> None
+                | _ -> Some (k, bound))
+    let invariant () =
+        not (exprMayWrite codeGen.KernelExpr)
+        && (codeGen.FoldWrapper.IsNone || codeGen.FoldOmpDecline.IsNone)
+    if runTime.IsEmpty || not (invariant ()) then ([], Map.empty)
+    else
+        // numbered like scalarPreReads' locals: two nests can share one C++ scope
+        let cell = (emission ()).Handoffs.PreReadNests
+        cell.Value <- cell.Value + 1
+        let nestNo = cell.Value
+        // levels over one extent (a triangle, `method_for(a, a)`) share its constant
+        let read = runTime |> List.distinctBy snd |> List.map (fun (k, bound) -> (bound, $"__lb{nestNo}_{k}"))
+        let nameOf = Map.ofList read
+        (read |> List.map (fun (bound, name) -> $"const size_t {name} = {bound};"),
+         runTime |> List.map (fun (k, bound) -> (k, Map.find bound nameOf)) |> Map.ofList)
+
+/// `Float64(i)` / `Float32(i)` of a loop counter, through Int32. AVX2 converts
+/// packed Int32 to floating point and has no packed Int64 conversion, so the
+/// plain spelling can keep the loop scalar. Returns the casts of the nest's
+/// kernel to respell (SubstMap, by reference).
+///
+/// Only the kernel parameter bound to the counter itself qualifies, never a
+/// position computed from it, and only where its whole range is proved inside
+/// Int32: a level of literal extent n binds counter + outer counters + strict
+/// step, a coordinate in [0, n) (genForLoopHeader subtracts exactly those from
+/// the bound), plus a literal range start; reverse<I> binds n - 1 - counter.
+/// A parameter some other level binds too is left alone.
+///
+/// The value is the same bit for bit: the narrowing is exact, and each
+/// conversion rounds the same integer once, to nearest even. To Float64 both
+/// are exact; to Float32 an integer past 2^24 rounds, alike from either width.
+let counterCastSubst (codeGen: LoopNestCodeGen) (names: Map<IRId, string>) : SubstMap =
+    let fits (n: int64) (start: int64) =
+        n > 0L && n <= int64 System.Int32.MaxValue
+        && start >= int64 System.Int32.MinValue && start <= int64 System.Int32.MaxValue - (n - 1L)
+    let bounded, other =
+        codeGen.Bindings
+        |> List.collect (fun b -> b.Elements |> List.map (fun e ->
+            let ok =
+                match b.Extent, e.Virtual with
+                | _ when b.FusedRank.IsSome -> false
+                | IRLit (IRLitInt n), (VirtualRange None | VirtualReverse) -> fits n 0L
+                | IRLit (IRLitInt n), VirtualRange (Some (IRLit (IRLitInt start))) -> fits n start
+                | _ -> false
+            (e.ParamVarId, ok)))
+        |> List.partition snd
+    let ids = Set.difference (bounded |> List.map fst |> Set.ofList) (other |> List.map fst |> Set.ofList)
+    if ids.IsEmpty then emptySubst
+    else
+        let casts = ResizeArray<IRExpr * string>()
+        iterIRExpr (fun e ->
+            match e with
+            | IRUnaryOp (IRCast ((ETFloat64 | ETFloat32) as et, _), (IRVar (id, ty) as i))
+                when ids.Contains id && scalarElemOf ty = Some ETInt64 ->
+                    casts.Add((e, $"static_cast<{primTypeToCpp et}>(static_cast<int32_t>({exprToCpp names i}))"))
+            | _ -> ()) codeGen.KernelExpr
+        List.ofSeq casts
 
 // ---------------------------------------------------------------------------
 // FLAT-POOL WRITES FOR CANONICAL COMPACT FILL NESTS
@@ -2231,7 +2323,7 @@ let private nestSuppressedMarker (codeGen: LoopNestCodeGen) (pragmaLevel: int op
     else []
 
 /// The loop header of one nest level (genLoopNestStreamedCore).
-let private nestLevelHeader (codeGen: LoopNestCodeGen) (foldChunk: FoldChunkPlan option) (compoundArrays: Set<string>) (lastBindingIdx: int)
+let private nestLevelHeader (codeGen: LoopNestCodeGen) (foldChunk: FoldChunkPlan option) (bound: string) (lastBindingIdx: int)
         (cellBlock: int64 option) (isOuter: bool) (bidx: int) (binding: LoopIndexBinding) : string =
     // A closed-form domain level is its own affine nest; it is never
     // chunked (chunkable excludes it) and never MPI-sliced.
@@ -2253,7 +2345,7 @@ let private nestLevelHeader (codeGen: LoopNestCodeGen) (foldChunk: FoldChunkPlan
     // [__cbk, __cbe) that the strip-mine loop opened just above it.
     elif bidx = lastBindingIdx && cellBlock.IsSome then
         $"for (size_t {binding.IndexName} = __cbk; {binding.IndexName} < __cbe; {binding.IndexName}++) {{"
-    else genForLoopHeader compoundArrays binding
+    else genForLoopHeaderTo bound binding
 
 /// The element bindings of one nest level (genLoopNestStreamedCore): the peel lines appended, the operand
 /// positions' current names, the kernel parameters' final names and the streamed sites advanced.
@@ -2378,7 +2470,7 @@ let private mixedRowOwnership (body: IRExpr) : IRExpr option =
 // the operand -- freeing that would destroy the input. `NotFresh` (which is
 // also what an unresolvable callee reads as) leaks rather than guesses,
 // matching the surrounding block's rule 3.
-let private nestRowWriteLines (codeGen: LoopNestCodeGen) (nameMap: Map<int, string>)
+let private nestRowWriteLines (codeGen: LoopNestCodeGen) (nameMap: Map<int, string>) (casts: SubstMap)
         (renderKernel: IRExpr -> ReynoldsResult) (reynoldsResult: Lazy<ReynoldsResult>) : string list option =
     match codeGen.OutputType with
     | ArrayElem at when codeGen.FoldWrapper.IsNone
@@ -2427,7 +2519,7 @@ let private nestRowWriteLines (codeGen: LoopNestCodeGen) (nameMap: Map<int, stri
             | _ -> None
         match literalLeaves with
         | Some leaves ->
-            let subst = emptySubst
+            let subst = casts
             // Render the let prefix (empty for a bare literal body): each
             // non-unit value becomes a scoped local named __v<id> --
             // renderLetExpr's convention, so the leaves' IRVar references
@@ -2511,6 +2603,12 @@ let private genNestKernelWrite (windowReads: Rank1WindowReads option) (codeGen: 
         | IRTScalar _ -> "+="
         | _ -> "="
 
+    // The loop counters' casts to floating point (counterCastSubst). A Reynolds
+    // sum renders each parameter under other parameters' names, and a certified
+    // window renders through its own substitution: neither takes them.
+    let casts =
+        if codeGen.HasReynolds || windowReads.IsSome then emptySubst else counterCastSubst codeGen nameMap
+
     // LAZY, because rendering is not free of side effects: `exprToCpp`'s
     // refusal path appends to the expression-sentinel cell (which becomes an
     // `#error` in the translation unit) whether or not the caller keeps the
@@ -2525,6 +2623,7 @@ let private genNestKernelWrite (windowReads: Rank1WindowReads option) (codeGen: 
                     let center = exprToCpp nameMap w
                     node, $"{win}[static_cast<size_t>((static_cast<int64_t>({center}) + ({offset}LL)) - static_cast<int64_t>(__w_lo))]")
             { CppExpr = exprToCppWithSubst subst nameMap kernelExpr; TotalPerms = 1; UniqueTerms = 1 }
+        | None when not casts.IsEmpty -> { CppExpr = exprToCppWithSubst casts nameMap kernelExpr; TotalPerms = 1; UniqueTerms = 1 }
         | None -> genKernelExprWithReynolds kernelExpr codeGen.KernelParams codeGen.HasReynolds codeGen.IsAntisymmetric nameMap paramFinalNames
     let reynoldsResult = lazy (renderKernel codeGen.KernelExpr)
     if codeGen.HasReynolds && reynoldsResult.Value.UniqueTerms < reynoldsResult.Value.TotalPerms then
@@ -2535,7 +2634,7 @@ let private genNestKernelWrite (windowReads: Rank1WindowReads option) (codeGen: 
         match outRowDecl with
         | Some _ -> (outRowName, $"[{(List.last codeGen.Bindings).IndexName}]")
         | None -> (codeGen.OutputName, outputIdx)
-    let rowWriteLines : string list option = nestRowWriteLines codeGen nameMap renderKernel reynoldsResult
+    let rowWriteLines : string list option = nestRowWriteLines codeGen nameMap casts renderKernel reynoldsResult
     // Lazy for `reynoldsResult`'s reason: `rowWriteLines`, when it fires, is
     // the whole write, and rendering this line anyway would re-enter the
     // kernel expression -- and its sentinel side effect -- for nothing.
@@ -2874,6 +2973,9 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
     let (lines2, compactFlat, hotRow, cellStep, cellBlock, compactRow) =
         planNestRowEpilogues codeGen streamed outRowDecl outRowName ompLastLevel pragmaLevel ind depth lines
     lines <- lines2
+    // The run-time bounds, once, above the outermost header and its pragma.
+    let (boundDecls, boundNames) = hoistNestBounds codeGen compoundArrays (codeGen.MpiSlab || foldChunk.IsSome)
+    for d in boundDecls do lines <- lines @ [ind depth + d]
     for binding in codeGen.Bindings do
         let levelIdx = bidx
         // Generate the loop header (pragma only on the outermost loop).
@@ -2897,7 +2999,8 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
         // [__blade_mpi_lo_<out>, __blade_mpi_hi_<out>) -- bounds declared by
         // the slab prologue genApplyCombinator emitted before the nest.
         // Inner levels are untouched.
-        let header = nestLevelHeader codeGen foldChunk compoundArrays lastBindingIdx cellBlock isOuter bidx binding
+        let bound = Map.tryFind levelIdx boundNames |> Option.defaultWith (fun () -> genLoopBoundExpr compoundArrays binding)
+        let header = nestLevelHeader codeGen foldChunk bound lastBindingIdx cellBlock isOuter bidx binding
         // Output row hoist: just outside the innermost header, re-taken per
         // outer iteration. The
         // flat-pool plan replaces the skeleton walk with `pool + <closed-form
@@ -2917,7 +3020,6 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
                 lines <- lines @ [ ind depth + $"{ep.ChainElem} {ep.ChainName} = 0;" ]
                 match cellBlock with
                 | Some r ->
-                    let bound = genLoopBoundExpr compoundArrays binding
                     lines <- lines @ [ ind depth + $"for (size_t __cbk = 0; __cbk < (size_t)({bound}); __cbk += {r}) {{"
                                        ind (depth + 1) + $"const size_t __cbe = __cbk + {r} < (size_t)({bound}) ? __cbk + {r} : (size_t)({bound});" ]
                     depth <- depth + 1

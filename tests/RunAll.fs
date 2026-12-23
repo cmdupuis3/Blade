@@ -358,6 +358,10 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
     // Skipped without it — but needs no BLAS (it includes the BLAS-free
     // blade_linalg_views.hpp). (Also `blade test linalg`.)
     let linalgProbe = Blade.Tests.LinAlgTests.runLinAlgProbeTests ()
+    // Zero rows / columns on the BLAS and LAPACK adapters: against recording
+    // stubs (g++ only), and against the installed OpenBLAS when there is one.
+    // (Also `blade test linalg` / `blade test linalg-empty`.)
+    let linalgEmpty = Blade.Tests.LinAlgTests.runLinAlgEmptyTests ()
     // The BLAS-off syrk arm's packed-triangle tile, RAW-BIT against the serial
     // per-cell prodsum under -ffp-contract=off and against the one-fma-per-step
     // chain under =fast, plus a vfmadd census of each build. Needs g++,
@@ -460,6 +464,9 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
     // it. Against a private store. Needs g++, Skipped without. (Also
     // `blade test pch`.)
     let pchBlock = Blade.Tests.PchTests.runPchTests ()
+    // nvcc's contraction flag and the clang stamp. Pure in-process checks.
+    // (Also `blade test build-lines`.)
+    let buildLines = Blade.Tests.BuildLineTests.runBuildLineTests ()
     // Wave 3 (E-G5): the threaded `let rec` step, threads-on vs threads-off
     // by raw bits at fixed team sizes. Needs g++, Skipped without. (Also
     // `blade test rec-step`.)
@@ -613,7 +620,7 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
         [ yield r1; yield r2; yield attrs; yield subst
           yield normalize; yield unify; yield validateArrow; yield displayFrames; yield grRender
           yield shape; yield oracles; yield orbRank; yield treeRank; yield wigner; yield symPower; yield polyOracle; yield lieTables; yield permSpec; yield permOracle; yield structIdxSpec; yield structIdxOracle; yield pointSpec; yield pgOracle; yield cartBridge; yield spans; yield diagCore; yield diagCorpus; yield certSuggest; yield repDiff; yield repCheck; yield repReject; yield alloc; yield orbWreath
-          yield ompPragma; yield linalgEmit; yield linalgProbe; yield syrkTile; yield foldLanes; yield rowTile; yield blasTier; yield doctorBlock; yield setupBlock; yield factoryFlat; yield closureCapture; yield gatherElision; yield instanceGuards; yield lapackEmit; yield shapeSpec; yield flatPath; yield optimizeLayer; yield! Option.toList cellEpilogue; yield! Option.toList ownedMove; yield pchBlock; yield! Option.toList recStep; yield! Option.toList orbitScatter; yield randMirror; yield accessLayer; yield moduleResolve; yield providerDesugar; yield runRecord; yield printForm
+          yield ompPragma; yield linalgEmit; yield linalgProbe; yield linalgEmpty; yield buildLines; yield syrkTile; yield foldLanes; yield rowTile; yield blasTier; yield doctorBlock; yield setupBlock; yield factoryFlat; yield closureCapture; yield gatherElision; yield instanceGuards; yield lapackEmit; yield shapeSpec; yield flatPath; yield optimizeLayer; yield! Option.toList cellEpilogue; yield! Option.toList ownedMove; yield pchBlock; yield! Option.toList recStep; yield! Option.toList orbitScatter; yield randMirror; yield accessLayer; yield moduleResolve; yield providerDesugar; yield runRecord; yield printForm
           match omp with Some b -> yield b | None -> ()
           match ompReduce with Some b -> yield b | None -> ()
           yield bufType
