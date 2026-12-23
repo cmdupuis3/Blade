@@ -151,25 +151,54 @@ private:
     }
 };
 
+/// The exception being handled, as a Failure.
+inline Failure caught() {
+    try { throw; }
+    catch (const Failure& f) { return f; }
+    catch (const std::bad_alloc&) { return Failure{ "BL8005", "out of memory", "", "" }; }
+    catch (const std::exception& e) {
+        // A runtime header names its code in the text: "[BLnnnn] message".
+        const std::string w = e.what();
+        if (w.size() > 9 && w.compare(0, 3, "[BL") == 0 && w[7] == ']') return Failure{ w.substr(1, 6), w.substr(9), "", "" };
+        return Failure{ "BL8005", w, "", "" };
+    }
+    catch (...) { return Failure{ "BL8005", "unknown C++ exception", "", "" }; }
+}
+
+/// Compute the module's values, once. A failure is this call's and every later call's: a program stops at a failing
+/// statement, so nothing is tried again and no export runs against values that were never computed.
+inline void ready_module() {
+    static bool failed = false;
+    static Failure why{ "BL8005", "a module value could not be computed", "", "" };
+    if (!module_statements || module_ready) return;
+    if (failed) throw why;
+    try { module_statements(); }
+    catch (...) {
+        failed = true;
+        why = caught();
+        why.message += " (while computing the file's module values)";
+        throw why;
+    }
+    to_module([](const Block*) { return true; });
+    detail().str(std::string());
+    module_ready = true;
+}
+
 /// The frame of one call: one at a time, failures caught, storage settled. 0 = ok, 1 = failed
 /// (blade_failure_* read why, on the same thread).
 template <class Body> inline int32_t call(Body&& body) noexcept {
     std::lock_guard<std::mutex> one(call_lock());
     blade_rt::depth = 0;
     try {
+        ready_module();
         body();
         sweep(true);
         return 0;
     }
-    catch (const Failure& f) { fail(f.code, f.message, f.where, f.trace); }
-    catch (const std::bad_alloc&) { fail("BL8005", "out of memory", "", ""); }
-    catch (const std::exception& e) {
-        // A runtime header names its code in the text: "[BLnnnn] message".
-        const std::string w = e.what();
-        if (w.size() > 9 && w.compare(0, 3, "[BL") == 0 && w[7] == ']') fail(w.substr(1, 6), w.substr(9), "", "");
-        else fail("BL8005", w, "", "");
+    catch (...) {
+        try { const Failure f = caught(); fail(f.code, f.message, f.where, f.trace); }
+        catch (...) { fail("BL8005", "out of memory", "", ""); }
     }
-    catch (...) { fail("BL8005", "unknown C++ exception", "", ""); }
     sweep(false);
     return 1;
 }
@@ -181,5 +210,7 @@ BLADE_EXPORT const char* blade_failure_message() { return blade_lib::last_failur
 BLADE_EXPORT const char* blade_failure_where() { return blade_lib::last_failure.where.c_str(); }
 BLADE_EXPORT const char* blade_failure_trace() { return blade_lib::last_failure.trace.c_str(); }
 BLADE_EXPORT void blade_release(void* p) { blade_lib::give_back(p); }
+/// Blocks the module's own values hold: constant once they are computed.
+BLADE_EXPORT int64_t blade_module_blocks() { return blade_lib::module_count.load(); }
 /// Blocks on the ledger between calls: 0, always (the tests read it).
 BLADE_EXPORT int64_t blade_live_blocks() { std::lock_guard<std::mutex> one(blade_lib::call_lock()); return blade_lib::live_blocks(); }

@@ -215,10 +215,8 @@ it cannot fail.
 **C3. Memory after a failure.** Blade frees temporaries at scope exit in plain code, so a throw
 skips those frees. A library build records each call's allocations and releases them on failure.
 
-**C4. Module values.** Phase 1 refuses an export that reads one, with a coded diagnostic. Phase 3
-gives captured values namespace scope and runs them once at load; `computeModuleCaptureHoistIds`
-(`CodeGen.fs`) already does that promotion for file-scope callables. A captured loop object holds
-no data and should not force a closure.
+**C4. Module values.** BUILT (section 11). An export may read a module value. The library computes
+its module values once, before the first call.
 
 **C5. Threads.** `ctypes` releases the GIL, so two Python threads can enter one library. Some
 emitted state is one per program (the private memo's slots, for one), so calls into a library take
@@ -295,6 +293,21 @@ What differs from the sections above:
   recursion's step function when every call in the file can pass it; a library drops that plan for exports.
 - **Memory from a failed call** is found on a ledger behind the library's own array `new`, so scratch blocks
   are covered as well as arrays.
+
+**Module values (C4).** When an export reads a module value, the module's statements run once, under the call
+lock, before the first call's body. They are the text a program's `main` would hold, as one function whose locals are
+`static`; the functions that read a module value are closures among them, and the entry points call copies of those.
+Giving every value namespace scope, the first design, covers only values with a one-line definition.
+
+- All top-level statements run, not only the ones an export needs. If no export reads a module value, none runs.
+- A failing statement is the failure of that call and of every later one.
+- An export that may write a module value is refused. The judgment is the optimizer's write analysis, which counts an
+  array made by another function as possibly the module's.
+- An export that reads an uncomputed map is refused when a statement writes the map's inputs after its binding. The
+  borrow judgment (formalism 10.2) reports which maps those are.
+- What the module's values hold is counted apart from what a call leaves (`blade_module_blocks`). A map's memo slot
+  that a later call fills belongs to the module.
+- Module code that uses a data store is not run: the providers report a failed read by ending the process.
 
 Known limits: a stack overflow, or running out of memory inside a packed matrix product's worker, still
 ends the process; calls into one library take turns; only Windows was tested.

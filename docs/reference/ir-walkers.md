@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-578 hand-written IR walkers in src/: 172 in state 2, 385 in state 3, 21 open findings, 0 unclassified.
+581 hand-written IR walkers in src/: 174 in state 2, 385 in state 3, 21 open findings, 1 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -136,7 +136,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenCuda.fs | `materializeApplyOperands/valuesInScope` | 4 | 2 | generic descent |
 | src/CodeGenExpr.fs | `kernelOwnedLet/walk` | 42 | 2 | generic descent |
 | src/CodeGenExpr.fs | `orderFreeComponent` | 14 | 2 | generic descent |
-| src/CodeGenExpr.fs | `exprToCppCore` | 327 | 2 | generic descent |
+| src/CodeGenExpr.fs | `exprToCppCore` | 325 | 2 | generic descent |
 | src/CodeGenExpr.fs | `renderAppExpr` | 85 | 2 | exhaustive (no default arm) |
 | src/CodeGenExpr.fs | `renderProdSumExpr/isParam` | 4 | 2 | generic descent |
 | src/CodeGenExpr.fs | `renderFullTabulatedAccess` | 41 | 2 | exhaustive (no default arm) |
@@ -177,6 +177,8 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenFusion.fs | `visitStatementSpine` | 17 | 2 | generic descent |
 | src/CodeGenFusion.fs | `rewriteByNameOperands/f` | 21 | 2 | generic descent |
 | src/CodeGenFusion.fs | `forcedAliasClosure/go` | 11 | 3 | spine -- closes forced ids over DeferredAliasOf and deferred IRVar aliases; default acc = "end of the alias chain", safe because the closure only grows the excluded set namedComputeSlotOf consults |
+| src/CodeGenLibrary.fs | `moduleValueRefusal/writtenIn` | 29 | open | default at line 646 |
+| src/CodeGenLibrary.fs | `moduleValueRefusal/root` | 6 | 3 | spine -- the root name of a place, through its subscripts, views and lets; default None = "no name to report", safe because it only words a refusal already decided |
 | src/CodeGenLoopNest.fs | `kernelBodyContainsInnerLoop` | 9 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `flattenAssocOp` | 5 | 3 | spine -- flattens a chain of ONE commutative-associative op at one mode into operands; default [expr] = "an operand, not this op", safe because each operand is rendered whole by the caller |
 | src/CodeGenLoopNest.fs | `canonicalKey/norm` | 33 | 2 | generic descent |
@@ -313,7 +315,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/IRLift.fs | `selectIntoBuffer/armsFit` | 8 | 3 | spine -- the same values as literalOf; default = the leaf's own judgment (`fits`), so nothing is skipped |
 | src/IRLift.fs | `selectIntoBuffer/fill` | 15 | 3 | whitelist -- the shapes `fits` admitted, each stored in its place; default = an array value bound to a name and copied, the last shape it admits |
 | src/IRLift.fs | `selectIntoBuffer/intoBuffer` | 7 | 3 | spine -- the same values as armsFit, each replaced by its stores; default = the leaf `fits` admitted |
-| src/IRLift.fs | `liftExpr` | 701 | 2 | exhaustive (no default arm) |
+| src/IRLift.fs | `liftExpr` | 689 | 2 | exhaustive (no default arm) |
 | src/IRLift.fs | `computeDeferredIds/shouldDeferValue` | 49 | 3 | evaluator -- THE deferred-binding classification every lane shares; default false = "evaluated at its binding, has storage", the meaning of every non-listed form; safety analyses use the wider deferredValuePredicate (opaque fails closed) |
 | src/IRLift.fs | `computeDeferredIds/leafIsDeferred` | 4 | 3 | spine -- follows nested IRGuard bodies to their leaf; default isDeferred ids e = the leaf's own judgment, so nothing is skipped |
 | src/IRLift.fs | `deferredAliasClasses/tupleOf` | 4 | 3 | spine -- follows `let q = p` aliases to the tuple; default other = "end of alias chain", safe because the caller (deferredAliasClasses) then adds no class link and borrowPrintingClasses' closure (Lowering.borrowPrintingClasses) still forces every name a forced value reads |

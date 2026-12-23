@@ -7510,7 +7510,8 @@ let private judgeBorrowsTables (part: string -> unit) (splices: SpliceTable) (pr
     Blade.OptimizePlans.publishBorrowFacts
         { Judged = true; Borrowers = borrowers; Callables = allFuncs |> List.map _.Id |> Set.ofList
           Mentions = ctx.Mentions |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq
-          UnprovedDetached = unproved }
+          UnprovedDetached = unproved
+          StaleAtEnd = st.Dirty |> Map.keys |> Set.ofSeq }
     let hits = List.ofSeq ctx.Hits
     part "facts published"
     hits
@@ -7522,7 +7523,8 @@ let private judgeBorrows (part: string -> unit) (splices: SpliceTable) (printing
         Blade.OptimizePlans.publishBorrowFacts
             { Judged = false; Borrowers = Set.empty; Callables = Set.empty; Mentions = Map.empty
               // (the same census: a program the judgment did not run on hides no site)
-              UnprovedDetached = borrowUnprovedDetachedSites deferred modules allFuncs bodySpans }
+              UnprovedDetached = borrowUnprovedDetachedSites deferred modules allFuncs bodySpans
+              StaleAtEnd = Set.empty }
         []
     else judgeBorrowsTables part splices printing wj modules allFuncs bodySpans deferred
 

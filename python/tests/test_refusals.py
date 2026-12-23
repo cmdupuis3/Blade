@@ -96,9 +96,8 @@ def test_a_failure_says_where(lib):
 
 
 def test_a_function_that_reads_a_module_value(lib):
-    with refused("BL7001", "fall", "module value `g`"):
-        lib.fall(1.0)
-    assert "fall" in lib.skipped and "cov" in lib.exports
+    assert lib.fall(1.0) == 0.5 * 9.81
+    assert "fall" not in lib.skipped and "cov" in lib.exports
 
 
 def test_unknown_function(lib):

@@ -602,6 +602,9 @@ type internal EmissionUnit =
       ExternalSortUsed: bool ref
       /// A library build's manifest (CodeGenLibrary.manifest), "" for a program; the CLI reads it after the assembly.
       LibraryManifest: string ref
+      /// Is this assembly a library's (`ProgramEmissionOptions.Library`)? Read where the text of one emitted form
+      /// must differ (memoGuarded).
+      LibraryBuild: bool ref
       /// Whether the program CURRENTLY being assembled has MPI scaffolding (emit gate
       /// on AND module uses mpi) -- MPI_Init has run and __blade_mpi_rank/size exist.
       /// Set alongside the generators' mpiOn computation; consumed by provider-I/O
@@ -955,6 +958,7 @@ let internal newCppEmission () : CppEmission =
             ExternalSortGrant = ref None
             ExternalSortUsed = ref false
             LibraryManifest = ref ""
+            LibraryBuild = ref false
             MpiProgramOn = ref false }
       Channels =
           { ExprWarnings = ref []
@@ -1160,6 +1164,9 @@ let symmDeclsCell () : DeclCollector = (emission ()).Unit.SymmDecls
 
 /// The emission state's `Unit.LibraryManifest` (CppEmission, CodeGenState.fs).
 let libraryManifestCell () : string ref = (emission ()).Unit.LibraryManifest
+
+/// The emission state's `Unit.LibraryBuild` (CppEmission, CodeGenState.fs).
+let libraryBuildCell () : bool ref = (emission ()).Unit.LibraryBuild
 
 /// The emission state's `Unit.ModuleGlobalDecls` (CppEmission, CodeGenState.fs).
 let moduleGlobalDeclsCell () : DeclCollector = (emission ()).Unit.ModuleGlobalDecls
@@ -2479,26 +2486,41 @@ let memoSlotOf (id: IRId) : MemoSlot option = Map.tryFind id (emission ()).Table
 /// a team fills at most once, and a failing fill panics there (the runtime's
 /// first-thread-wins panic). With thread emission off the critical section is
 /// not written (no team can run).
+///
+/// In a LIBRARY the fill runs in whichever call reads the map first, so what it
+/// allocates is taken off that call's account (blade_lib::Keep), and a locked
+/// fill hands its failure over the end of the critical section, which no
+/// exception may leave.
 let memoGuarded (ind: string) (slot: MemoSlot) (body: string list) : string list =
     let f = slot.Flag
+    let library = (libraryBuildCell ()).Value
+    let keep = if library && not slot.Eager then [ $"{ind}    blade_lib::Keep __blade_keep;" ] else []
+    let kept = if library && not slot.Eager then [ $"{ind}    __blade_keep.done();" ] else []
+    let (guardOpen, guardClose, rethrow) =
+        if library && slot.Locked then
+            ([ $"{ind}            try {{" ], [ $"{ind}            }} catch (...) {{ __blade_fill.capture(); }}" ], [ $"{ind}    __blade_fill.rethrow();" ])
+        else ([], [], [])
     // the slow path is an out-of-line lambda run once (BLADE_COLD_LAMBDA), so the
     // use is one flag test and one read and inlines into a traversal's cell
     if slot.Eager then
         // EAGER: run where it stands (the map's binding), once, unguarded
         [ $"{ind}{{" ] @ body @ [ $"{ind}}}" ]
     elif not slot.Locked then
-        [ $"{ind}if (BLADE_UNLIKELY(!{f})) [&]() BLADE_COLD_LAMBDA {{" ] @ body @ [ $"{ind}    {f} = true;"; $"{ind}}}();" ]
+        [ $"{ind}if (BLADE_UNLIKELY(!{f})) [&]() BLADE_COLD_LAMBDA {{" ] @ keep @ body @ kept @ [ $"{ind}    {f} = true;"; $"{ind}}}();" ]
     else
         [ $"{ind}if (BLADE_UNLIKELY(!{f}.load(std::memory_order_acquire))) [&]() BLADE_COLD_LAMBDA {{" ]
+        @ (if rethrow.IsEmpty then [] else [ $"{ind}    blade_lib::TeamFailure __blade_fill;" ])
         // The BUILD's question, not this binding's (G430): a serial reader may run inside another binding's team.
         @ (if Blade.Toolchain.ompThreadEmissionEnabled () then [ $"{ind}    #pragma omp critical(blade_memo_{slot.Plan.MapId})" ] else [])
         @ [ $"{ind}    {{"
             $"{ind}        if (!{f}.load(std::memory_order_relaxed)) {{" ]
-        @ body
-        @ [ $"{ind}            {f}.store(true, std::memory_order_release);"
-            $"{ind}        }}"
-            $"{ind}    }}"
-            $"{ind}}}();" ]
+        @ guardOpen @ keep @ body @ kept
+        @ [ $"{ind}            {f}.store(true, std::memory_order_release);" ]
+        @ guardClose
+        @ [ $"{ind}        }}"
+            $"{ind}    }}" ]
+        @ rethrow
+        @ [ $"{ind}}}();" ]
 
 /// Copy the stored dense array `src` (a C++ name) into the slot: the slot owns
 /// its pool and its extents table, so nothing `src` shares (a borrowed extents

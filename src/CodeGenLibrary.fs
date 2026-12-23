@@ -1,8 +1,10 @@
 /// A Blade program emitted as a SHARED LIBRARY (`blade build-lib`; docs/plans/plan-python-interop.md section 6).
-/// Two halves, both used only when `ProgramEmissionOptions.Library` is set, so an ordinary build's text is untouched:
+/// Three parts, all used only when `ProgramEmissionOptions.Library` is set, so an ordinary build's text is untouched:
 ///   - `captureWorkerFailures`: a failure in a library is a C++ exception (blade_library.hpp), and an exception may
 ///     not leave an OpenMP worker. Every parallel construct whose body may fail catches in the worker and rethrows
 ///     after the join.
+///   - `moduleInit`: the module's own statements as one function that runs before the first call, for a library whose
+///     exports read module values.
 ///   - `planExports` / `entryPoints` / `manifest`: which functions can be called from outside, their C entry points
 ///     with the checks a Blade call site would have made, and the JSON description the caller reads.
 module Blade.CodeGenLibrary
@@ -173,17 +175,32 @@ let private failureTest (masked: string) : string -> bool =
 
 let private parallelRx = Regex(@"\bBLADE_OMP_PARALLEL\w*|#[ \t]*pragma[ \t]+omp[ \t]+parallel\b[^\n]*", RegexOptions.Compiled)
 
+/// A vectorized loop of one thread. An exception may not leave it either.
+let private simdRx = Regex(@"\bBLADE_OMP_SIMD(_REDUCTION)?\b", RegexOptions.Compiled)
+
 /// One replacement of `Length` characters at `At`.
 type private TextEdit = { At: int; Length: int; Text: string }
+
+/// `text` with every edit made. Edits at one place keep the order they were made in, an insertion before a replacement.
+let private applyEdits (text: string) (edits: ResizeArray<TextEdit>) : string =
+    if edits.Count = 0 then text
+    else
+        let sb = StringBuilder(text.Length + edits.Count * 64)
+        let mutable at = 0
+        for e in edits |> Seq.sortBy (fun e -> (e.At, e.Length)) do
+            sb.Append(text, at, e.At - at).Append(e.Text) |> ignore
+            at <- e.At + e.Length
+        sb.Append(text, at, text.Length - at).ToString()
 
 /// Every parallel construct whose body may fail: `try` around the body in the worker, the first failure stored,
 /// rethrown after the join, and later iterations skipped. The rest keep their text (a `try` or the skip test in an
 /// inner loop would cost its vectorization). Two shapes that cannot be wrapped run on one thread instead, which every
 /// licence permits: a body the shape test does not recognise, and a team with a barrier inside, which a failed worker
-/// would never reach.
+/// would never reach. An exception may not leave a team of one either, so that one is wrapped too, and its barriers go.
+/// (The one critical section the emitter writes, a memo slot's fill, holds its own failure: CodeGenState.memoGuarded.)
 let captureWorkerFailures (text: string) : string =
     let masked = mask text
-    if not (parallelRx.IsMatch masked) then text
+    if not (parallelRx.IsMatch masked || simdRx.IsMatch masked) then text
     else
     let mayFail = failureTest masked
     let edits = ResizeArray<TextEdit>()
@@ -197,6 +214,7 @@ let captureWorkerFailures (text: string) : string =
             if isMacro then m.Value = "BLADE_OMP_PARALLEL_NUM_THREADS"
             else not (Regex.IsMatch(m.Value, @"\bparallel[ \t]+for\b"))
         let serialize () =
+            // (a region stays one: its body asks for its thread number, and may run inside another team)
             if isRegion && isMacro then edits.Add { At = m.Index; Length = headEnd - m.Index; Text = "BLADE_OMP_PARALLEL_NUM_THREADS(1)" }
             else edits.Add { At = m.Index; Length = headEnd - m.Index; Text = if isMacro then "" else "// (serial in a library build)" }
         let flag = $"__blade_tf{m.Index}"
@@ -213,8 +231,11 @@ let captureWorkerFailures (text: string) : string =
             | Some stop ->
                 let body = masked.Substring(brace, stop - brace)
                 if mayFail body then
-                    if Regex.IsMatch(body, @"#[ \t]*pragma[ \t]+omp[ \t]+(barrier|single|for|critical)\b") then serialize ()
-                    else wrap (brace + 1) (stop - 1) stop
+                    let shared = Regex.Matches(body, @"#[ \t]*pragma[ \t]+omp[ \t]+(barrier|single|for)\b[^\n]*")
+                    wrap (brace + 1) (stop - 1) stop
+                    if shared.Count > 0 then
+                        serialize ()
+                        for s in shared do edits.Add { At = brace + s.Index; Length = s.Length; Text = "" }
         else
             // The nest: `for (...) {`, one level per collapsed loop. What may stand between the construct and its
             // loop is another loop hint.
@@ -249,15 +270,200 @@ let captureWorkerFailures (text: string) : string =
                 // Not the shape above: serial, unless the statement plainly cannot fail.
                 let stop = match masked.IndexOf(';', headEnd) with | -1 -> masked.Length | k -> k
                 if masked.IndexOf('{', headEnd, stop - headEnd) >= 0 || mayFail (masked.Substring(headEnd, stop - headEnd)) then serialize ()
-    if edits.Count = 0 then text
+    // A `simd` loop whose body may fail is an ordinary loop (its licence permits the serial order too).
+    for m in simdRx.Matches masked do
+        let headEnd =
+            let e = m.Index + m.Length
+            if e < masked.Length && masked[e] = '(' then defaultArg (closing masked '(' ')' e) e else e
+        let loop = skipSpace masked headEnd
+        let stop =
+            if String.CompareOrdinal(masked, loop, "for", 0, 3) <> 0 then None
+            else
+                closing masked '(' ')' (skipSpace masked (loop + 3))
+                |> Option.bind (fun afterHead ->
+                    let body = skipSpace masked afterHead
+                    if body < masked.Length && masked[body] = '{' then closing masked '{' '}' body
+                    else match masked.IndexOf(';', afterHead) with | -1 -> None | k -> Some k)
+        let safe = match stop with Some stop -> not (mayFail (masked.Substring(loop, stop - loop))) | None -> false
+        if not safe then edits.Add { At = m.Index; Length = headEnd - m.Index; Text = "" }
+    applyEdits text edits
+
+// ---- The module's own values -----------------------------------------------------------------------------------
+//
+// In a program a module value is a local of `main`, and a function that reads one is a closure in `main`. A library
+// keeps that text: the module's statements become the body of one function, run before the first call. Its locals get
+// `static` storage, so they and the closures over them outlive it, and the closures the entry points call are copied
+// to namespace scope at its end.
+
+type private Declaration =
+    | NoDeclaration
+    /// A local whose storage must be made permanent.
+    | Local
+    /// `static` already, or a type's own definition.
+    | Permanent
+    | UnknownForm
+
+let private statementWords =
+    Set.ofList [ "return"; "delete"; "throw"; "goto"; "new"; "else"; "case"; "default"; "break"; "continue"; "if"; "for"; "while"
+                 "do"; "switch"; "try"; "catch"; "sizeof" ]
+
+/// What the statement at `start` declares, read off its first tokens: a type, then a name, then `= ; [ { ( ,`.
+let private declarationAt (masked: string) (start: int) : Declaration =
+    let isWord (c: char) = Char.IsLetterOrDigit c || c = '_'
+    let wordAt (i: int) =
+        let mutable e = i
+        while e < masked.Length && isWord masked[e] do e <- e + 1
+        masked.Substring(i, e - i)
+    let charAt (i: int) = if i < masked.Length then masked[i] else ';'
+    /// Past `<...>`, brackets inside it included.
+    let afterAngles (i: int) =
+        if charAt i <> '<' then i
+        else
+            let mutable depth = 0
+            let mutable j = i
+            let mutable go = true
+            while go && j < masked.Length do
+                (match masked[j] with
+                 | '<' -> depth <- depth + 1
+                 | '>' -> depth <- depth - 1
+                 | '(' -> j <- (match closing masked '(' ')' j with Some e -> e - 1 | None -> masked.Length)
+                 | _ -> ())
+                j <- j + 1
+                if depth = 0 then go <- false
+            j
+    /// Past the qualified name (`std::map<K, V>::iterator`) that starts at `i`.
+    let rec afterName (i: int) =
+        let j = afterAngles (i + (wordAt i).Length)
+        if charAt j = ':' && charAt (j + 1) = ':' && isWord (charAt (j + 2)) then afterName (j + 2) else j
+    /// The declared name, past the pointer and reference marks of the type that ends at `i`.
+    let rec declarator (isAuto: bool) (i: int) =
+        let i = skipSpace masked i
+        match charAt i with
+        | '*' | '&' -> declarator isAuto (i + 1)
+        | '[' when isAuto -> UnknownForm      // `auto [a, b] = ..`: no `static` form in C++17
+        | c when isWord c && not (Char.IsDigit c) ->
+            (match wordAt i with
+             | "const" | "BLADE_RESTRICT" -> declarator isAuto (i + wordAt(i).Length)
+             | w when statementWords.Contains w -> UnknownForm
+             | w -> if "=;[{(,".Contains(charAt (skipSpace masked (i + w.Length))) then Local else UnknownForm)
+        | _ -> NoDeclaration
+    let rec typeAt (i: int) =
+        let i = skipSpace masked i
+        match wordAt i with
+        | "" -> if charAt i = '[' && charAt (i + 1) = '[' then (match closing masked '[' ']' i with Some e -> typeAt e | None -> UnknownForm) else NoDeclaration
+        | "static" | "using" | "typedef" | "extern" -> Permanent
+        | "const" | "constexpr" | "volatile" | "typename" as w -> typeAt (i + w.Length)
+        | "alignas" | "decltype" as w ->
+            (match closing masked '(' ')' (skipSpace masked (i + w.Length)) with
+             | Some e -> if w = "alignas" then typeAt e else declarator false e
+             | None -> UnknownForm)
+        | "struct" | "union" | "enum" as w ->
+            let j = skipSpace masked (i + w.Length)
+            let j = skipSpace masked (j + (wordAt j).Length)
+            if charAt j <> '{' then declarator false j
+            else
+                match closing masked '{' '}' j with
+                | Some e -> if charAt (skipSpace masked e) = ';' then Permanent else declarator false e
+                | None -> UnknownForm
+        | "unsigned" | "signed" | "long" | "short" as w ->
+            let mutable j = i + w.Length
+            while (match wordAt (skipSpace masked j) with "int" | "long" | "char" | "short" | "unsigned" -> true | _ -> false) do
+                j <- skipSpace masked j
+                j <- j + (wordAt j).Length
+            declarator false j
+        | w when statementWords.Contains w || Char.IsDigit w[0] -> NoDeclaration
+        | w -> declarator (w = "auto") (afterName i)
+    typeAt start
+
+/// `text` (the statements of a function body) with the storage of every local declared at its top level made `static`.
+/// A closure there names its variables instead of capturing them, so g++ rejects one that reads a local this missed.
+/// Error: a statement whose form is not known (fail closed: a pointer to a dead local would be read by a later call).
+let private withPermanentLocals (text: string) : Result<string, string> =
+    let masked = mask text
+    let edits = ResizeArray<TextEdit>()
+    let mutable unknown : string option = None
+    let wordRx = Regex(@"\G[A-Za-z_]\w*", RegexOptions.CultureInvariant)
+    let past (closer: int option) = defaultArg closer masked.Length
+    /// Past the statement at `i`; `top`: it stands at the body's own level.
+    let rec statement (top: bool) (i: int) : int =
+        Blade.StackGuard.check "library module values" Blade.Ast.noSpan
+        let i = skipSpace masked i
+        if i >= masked.Length then i
+        else
+        match masked[i] with
+        | ';' -> i + 1
+        | '{' -> past (closing masked '{' '}' i)
+        | '#' ->
+            let mutable e = i
+            let lineEnd (from: int) = match masked.IndexOf('\n', from) with | -1 -> masked.Length | k -> k
+            e <- lineEnd e
+            while e < masked.Length && masked.Substring(i, e - i).TrimEnd().EndsWith '\\' do e <- lineEnd (e + 1)
+            e
+        | _ ->
+        let word = wordRx.Match(masked, i).Value
+        let after = i + word.Length
+        let afterParens () = past (closing masked '(' ')' (skipSpace masked after))
+        match word with
+        | "if" | "for" | "while" | "switch" | "catch" -> statement false (afterParens ())
+        | "else" | "do" | "try" -> statement false after
+        | w when w.StartsWith "BLADE_" && not (";=".Contains(masked[min (masked.Length - 1) (skipSpace masked (if after < masked.Length && masked[after] = '(' then afterParens () else after))])) ->
+            // a loop hint or a parallel construct in front of its loop
+            if after < masked.Length && masked[after] = '(' then afterParens () else after
+        | _ ->
+            let mutable e = i
+            while e < masked.Length && masked[e] <> ';' do
+                e <- (match masked[e] with
+                      | '(' -> past (closing masked '(' ')' e)
+                      | '[' -> past (closing masked '[' ']' e)
+                      | '{' -> past (closing masked '{' '}' e)
+                      | _ -> e + 1)
+            if top then
+                (match declarationAt masked i with
+                 | NoDeclaration | Permanent -> ()
+                 | Local -> edits.Add { At = i; Length = 0; Text = "static " }
+                 | UnknownForm -> if unknown.IsNone then unknown <- Some (text.Substring(i, min 60 (e - i)).Split('\n')[0]))
+                let mutable k = i
+                while k < e do
+                    if masked[k] = '{' then k <- past (closing masked '{' '}' k)
+                    else
+                        if String.CompareOrdinal(masked, k, "[&]", 0, 3) = 0 then edits.Add { At = k; Length = 3; Text = "[]" }
+                        k <- k + 1
+            min masked.Length (e + 1)
+    let mutable at = 0
+    while at < masked.Length do at <- statement true at
+    match unknown with
+    | Some what -> Error what
+    | None -> Ok (applyEdits text edits)
+
+/// Can these module statements be kept by a library? None, or why not.
+let moduleProblem (modul: IRModule) (tilesUsed: bool) (statements: string list) : string option =
+    if not modul.ProviderReads.IsEmpty || not modul.ProviderWrites.IsEmpty then
+        Some "this file's module-level code reads or writes a data store at run time, which a library does not do; read it in Python and pass it as an argument"
+    elif tilesUsed then Some "BLADE_TILE_CACHE is set, and a library keeps no tile cache; unset it"
     else
-        // In text order; edits at one place keep the order they were made in, an insertion before a replacement.
-        let sb = StringBuilder(text.Length + edits.Count * 64)
-        let mutable at = 0
-        for e in edits |> Seq.sortBy (fun e -> (e.At, e.Length)) do
-            sb.Append(text, at, e.At - at).Append(e.Text) |> ignore
-            at <- e.At + e.Length
-        sb.Append(text, at, text.Length - at).ToString()
+        match withPermanentLocals (String.concat "\n" statements) with
+        | Ok _ -> None
+        | Error what -> Some $"a library cannot keep a module value declared as `{what}`; pass it as an argument"
+
+/// The function that computes the module's values, and the namespace-scope names of the closures (`closures`: C++ name,
+/// declared type) the entry points call.
+let moduleInit (closures: (string * string) list) (statements: string list) : string list =
+    let body =
+        match withPermanentLocals (String.concat "\n" statements) with
+        | Ok text -> text
+        | Error what -> Blade.Failure.unreachable "library module values" $"`{what}` passed the check of all the module's statements"
+    (closures |> List.map (fun (name, ty) -> $"static {ty} {name};"))
+    @ [ "// The module's own statements, run once before the first call (blade_library_entry.hpp, ready_module)."
+        "static void __blade_module_run() {"
+        body ]
+    // (called, not named: a closure the module's own code only calls stays one g++ can inline, CodeGen.settleCallables)
+    @ (closures |> List.map (fun (name, _) -> $"    ::{name} = [](auto... args) {{ return {name}(args...); }};"))
+    @ [ "}"
+        "[[maybe_unused]] static const bool __blade_module_set = (blade_lib::module_statements = &__blade_module_run, true);" ]
+
+/// A library prints nothing: every stream its text writes to is the silent one.
+let silenced (text: string) : string =
+    text.Replace("using std::cout;", "[[maybe_unused]] static std::ostream& cout = blade_lib::silent();").Replace("std::cout", "blade_lib::silent()")
 
 // ---- Exports ---------------------------------------------------------------------------------------------------
 
@@ -283,7 +489,13 @@ type LibResult =
     | LibArray of ElemType * LibGroup list
     | LibTuple of LibResult list
 
-type LibExport = { Function: IRFuncDef; Symbol: string; Params: LibParam list; Result: LibResult }
+type LibExport =
+    { Function: IRFuncDef
+      Symbol: string
+      Params: LibParam list
+      Result: LibResult
+      /// The module values it reads, itself or through what it calls.
+      ModuleValues: string list }
 
 /// What an axis can say at the boundary: its nominal name, a literal extent, or a symbolic one with a name. Any other
 /// extent (`Idx<n + 1>`) is a relation between arguments the entry point could not check: refused.
@@ -363,25 +575,99 @@ let rec private resultOf (ty: IRType) : Result<LibResult, string> =
                 if (groups |> List.sumBy _.Rank) > 16 then Error "an array of more than 16 axes" else Ok (LibArray (et, groups))
     | t -> elemOf t |> Result.map (fun (et, _) -> LibScalar et)
 
-/// The names of the module values `f` reads, itself or through anything it calls: a library runs no module code, so
-/// such a value would never be computed.
-let private moduleValuesRead (modul: IRModule) : IRFuncDef -> string list =
+/// The module values `f` names, itself or through anything it calls, and every function that reaches (`f` first). One
+/// export that names one makes the library run the module's statements.
+let private moduleReach (modul: IRModule) : IRFuncDef -> Set<IRId> * IRFuncDef list =
     let functions = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
-    let bindings = modul.Bindings |> List.map (fun b -> (b.Id, b.Name)) |> Map.ofList
+    let bindings = modul.Bindings |> List.map _.Id |> Set.ofList
     let refs (f: IRFuncDef) =
         Set.unionMany (collectVarRefsIR f.Body
                        :: (f.Captures |> List.map _.Id |> Set.ofList)
                        :: (Blade.Optimize.embeddedExtentExprs f.Body |> List.map collectVarRefsIR))
     fun f ->
-        let rec go (seen: Set<IRId>) (todo: IRId list) (read: Set<string>) =
+        let rec go (seen: Set<IRId>) (todo: IRId list) (values: Set<IRId>) (reached: IRFuncDef list) =
             match todo with
-            | [] -> Set.toList read
-            | id :: rest when seen.Contains id -> go seen rest read
+            | [] -> (values, List.rev reached)
+            | id :: rest when seen.Contains id -> go seen rest values reached
             | id :: rest ->
-                let read = match bindings.TryFind id with Some n -> read.Add n | None -> read
-                let next = match functions.TryFind id with Some g -> Set.toList (refs g) | None -> []
-                go (seen.Add id) (next @ rest) read
-        go Set.empty [ f.Id ] Set.empty
+                let values = if bindings.Contains id then values.Add id else values
+                match functions.TryFind id with
+                | Some g -> go (seen.Add id) (Set.toList (refs g) @ rest) values (g :: reached)
+                | None -> go (seen.Add id) rest values reached
+        go Set.empty [ f.Id ] Set.empty []
+
+/// Why an export that reads module values cannot be one, or None. A library computes them once and every call reads
+/// that one copy, so an export may only read them; and it runs after the module's last statement.
+let private moduleValueRefusal (modul: IRModule) (problem: string option) : IRFuncDef -> Set<IRId> * IRFuncDef list -> string option =
+    // THE shared write analysis (OptimizeAnalysis), callbacks joined; the storage it cannot prove the function's own
+    // counts as the module's.
+    let facts = lazy (Blade.OptimizeAnalysis.scheduleFactsWith true [] modul)
+    let bindings = modul.Bindings |> List.map (fun b -> (b.Id, b)) |> Map.ofList
+    let nameOf (id: IRId) = bindings[id].Name
+    let nodes (f: IRFuncDef) (visit: IRExpr -> unit) =
+        for r in f.Body :: Blade.Optimize.embeddedExtentExprs f.Body do iterIRExpr visit r
+    /// Could a write outside the function reach the module at all? Yes when it names a value that holds storage or
+    /// code, or assigns a module name; a function that only reads the module's scalars writes them no other way.
+    let mayReach (values: Set<IRId>) (reached: IRFuncDef list) : bool =
+        values |> Set.exists (fun id -> not (Blade.Optimize.holdsNoStorage bindings[id].Type))
+        || reached |> List.exists (fun g ->
+            let mutable assigned = false
+            nodes g (fun n -> match n with IRAssign (t, _) when not (Set.intersect (collectVarRefsIR t) values).IsEmpty -> assigned <- true | _ -> ())
+            assigned)
+    /// The module value a write in `reached` lands on, for the message: the root name of a written place, or of an
+    /// argument handed to a parameter the callee writes, through the lets that lead to it.
+    // WALKER: channel -- every node of a function, through iterIRExpr, and the functions it reaches by a module value's name; default () = "this node writes nothing", safe because it only words a refusal already decided
+    let rec writtenIn (seen: Set<IRId>) (g: IRFuncDef) : string option =
+        Blade.StackGuard.check "library exports" Blade.Ast.noSpan
+        let lets = System.Collections.Generic.Dictionary<IRId, IRExpr>()
+        nodes g (fun n -> match n with IRLet (id, v, _) -> lets[id] <- v | _ -> ())
+        // WALKER: spine -- the root name of a place, through its subscripts, views and lets; default None = "no name to report", safe because it only words a refusal already decided
+        let rec root (fuel: int) (e: IRExpr) =
+            match e with
+            | IRVar (id, _) when bindings.ContainsKey id -> Some (nameOf id)
+            | IRVar (id, _) when fuel > 0 && lets.ContainsKey id -> root (fuel - 1) (lets[id])
+            | IRIndex (b, _, _) | IRFieldAccess (b, _) | IRTupleProj (b, _, _) -> root fuel b
+            | _ -> None
+        let mutable hit = None
+        nodes g (fun n ->
+            let note (e: IRExpr) = if hit.IsNone then hit <- root 32 e
+            match n with
+            | IRAssign (target, _) -> note target
+            | IRVar (id, _) when bindings.ContainsKey id ->
+                // a module value that is a function (`let f = lambda ..`): what it writes
+                (match facts.Value.Resolve n with
+                 | Some c when hit.IsNone && not (seen.Contains c.Id) -> hit <- writtenIn (seen.Add c.Id) c
+                 | _ -> ())
+            | IRApp (h, args, _) ->
+                (match facts.Value.Resolve h with
+                 | Some c ->
+                     for k in (Blade.Optimize.callableWriteSummaryWith facts.Value c).Params do
+                         if k < args.Length then note args[k]
+                 | None -> ())
+            | _ -> ())
+        hit
+    let writtenValue (reached: IRFuncDef list) : string option = reached |> List.tryPick (fun g -> writtenIn (Set.singleton g.Id) g)
+    fun f (values, reached) ->
+        match Set.toList values, problem with
+        | [], _ -> None
+        | v :: _, Some why -> Some $"it reads the module value `{nameOf v}`, and {why}"
+        | v :: _, None ->
+            let stale =
+                match (Blade.OptimizePlans.plans ()).BorrowFacts with
+                | Some b when b.Judged ->
+                    if not (b.Callables.Contains f.Id) then Some v
+                    else Set.intersect b.StaleAtEnd (Map.tryFind f.Id b.Mentions |> Option.defaultValue Set.empty) |> Set.toList |> List.tryHead
+                | _ -> None
+            match stale with
+            | Some d ->
+                let d = match bindings.TryFind d with Some b -> b.Name | None -> nameOf v
+                Some $"it reads the uncomputed module map `{d}`, and storage that `{d}` reads is written after its binding; bind it with `|> compute`"
+            | None ->
+                if not ((Blade.Optimize.callableWriteSummaryWith facts.Value f).External && mayReach values reached) then None
+                else
+                    match writtenValue reached with
+                    | Some w -> Some $"it may write the module value `{w}`, and a library's module values are read-only once computed; take a copy (`let mut c = {w}`), or return the new value"
+                    | None -> Some $"it reads the module value `{nameOf v}` and may write storage that is not proved its own, which could be the module's; write only arrays the function makes itself"
 
 /// The declared functions of the entry module: not a lifted lambda, not a specialization of a generic one.
 let private declared (entryFunctions: Set<IRId>) (modul: IRModule) : IRFuncDef list =
@@ -395,16 +681,20 @@ let keepDeclaredSignatures (request: LibraryRequest) (entryFunctions: Set<IRId>)
     Blade.OptimizePlans.updatePlans (fun plans -> { plans with RowDest = plans.RowDest |> Map.filter (fun callee _ -> not (exported.Contains callee)) })
 
 /// The functions of the entry module that can be called from outside, and the ones that cannot, each with why.
-/// A name asked for by `--export` must be exportable (BL7001).
-let planExports (request: LibraryRequest) (entryFunctions: Set<IRId>) (modul: IRModule) : LibExport list * (string * string) list =
-    let valuesRead = moduleValuesRead modul
+/// A name asked for by `--export` must be exportable (BL7001). `problem`: why the module's statements cannot run in a
+/// library, if they cannot (moduleProblem).
+let planExports (request: LibraryRequest) (entryFunctions: Set<IRId>) (problem: string option) (modul: IRModule) : LibExport list * (string * string) list =
+    let reachOf = moduleReach modul
+    let nameOf = let names = modul.Bindings |> List.map (fun b -> (b.Id, b.Name)) |> Map.ofList in fun id -> names[id]
+    let valueRefusal = moduleValueRefusal modul problem
     // One function per declared name: not a lifted lambda, not a specialization of a generic one.
     let candidates =
         modul.Functions |> List.filter (fun f -> entryFunctions.Contains f.Id && f.Captures.IsEmpty && f.HoistFrame.IsNone && not (f.Name.StartsWith "__"))
     let judge (f: IRFuncDef) : Result<LibExport, string> =
-        match valuesRead f with
-        | v :: _ -> Error $"it reads the module value `{v}`, and a library runs no module-level code; pass it as an argument, or declare it `let static`"
-        | [] ->
+        let reach = reachOf f
+        match valueRefusal f reach with
+        | Some why -> Error why
+        | None ->
         let muts = MutParamTable.positions f.Id |> Set.ofList
         let axes =
             f.Params |> List.collect (fun p -> match p.Type with ArrayElem arr -> arr.IndexTypes |> List.choose (fun ix -> match axisOf ix with Ok a -> Some a | Error _ -> None) | _ -> [])
@@ -413,7 +703,7 @@ let planExports (request: LibraryRequest) (entryFunctions: Set<IRId>) (modul: IR
         | Error e, _ -> Error e
         | _, Error e -> Error $"the result: {e}"
         | Ok ps, Ok _ when ps.Length > 64 -> Error "more than 64 parameters"
-        | Ok ps, Ok r -> Ok { Function = f; Symbol = $"blade_fn_{f.SourceName}"; Params = ps; Result = r }
+        | Ok ps, Ok r -> Ok { Function = f; Symbol = $"blade_fn_{f.SourceName}"; Params = ps; Result = r; ModuleValues = fst reach |> Set.toList |> List.map nameOf |> List.sort }
     let judged = candidates |> List.map (fun f -> (f.SourceName, f, judge f))
     match request.Exports with
     | Some names ->
@@ -547,7 +837,7 @@ let manifest (exports: LibExport list) (skipped: (string * string) list) : strin
         let index = match p.IndexOf with Some a -> jsonAxis a | None -> "null"
         $"{{\"name\": {json p.Name}, \"dtype\": {json (dtypeName p.Elem)}, \"axes\": {axes}, \"mut\": {mutText}, \"index\": {index}}}"
     let fn (e: LibExport) =
-        $"    {{\"name\": {json e.Function.SourceName}, \"symbol\": {json e.Symbol},\n     \"params\": {jsonList (e.Params |> List.map param)},\n     \"slots\": {resultSlots e.Result}, \"result\": {jsonResult e.Result}}}"
+        $"    {{\"name\": {json e.Function.SourceName}, \"symbol\": {json e.Symbol},\n     \"params\": {jsonList (e.Params |> List.map param)},\n     \"slots\": {resultSlots e.Result}, \"result\": {jsonResult e.Result},\n     \"module_values\": {jsonList (e.ModuleValues |> List.map json)}}}"
     let skip (n, why) = $"    {{\"name\": {json n}, \"reason\": {json why}}}"
     String.concat "\n"
         [ "{"

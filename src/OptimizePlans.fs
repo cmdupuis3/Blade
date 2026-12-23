@@ -807,7 +807,13 @@ type BorrowJudgmentFacts =
       /// inputs through it. Named with its declaration's span. Filled whether
       /// or not the judgment ran (the same census), never a reason to refuse:
       /// the memo's storage gate declines on it.
-      UnprovedDetached: (string * Blade.Ast.Span) list }
+      UnprovedDetached: (string * Blade.Ast.Span) list
+      /// STALE AT THE END: the module-level borrowers whose storage a statement
+      /// writes after their binding. No use may follow such a write, so a
+      /// program never sees the difference; a library's exports run after the
+      /// last statement, and one that reads such a map is refused
+      /// (CodeGenLibrary.moduleValueRefusal).
+      StaleAtEnd: Set<IRId> }
 
 // ---- THE PLAN TABLES ---------------------------------------------------------
 //

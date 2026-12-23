@@ -68,7 +68,7 @@ let printUsage () =
     printfn "                                    beside the source); prints its path"
     printfn "      --manifest <out.json>         ... writing the exported functions' types as JSON"
     printfn "      --export <a,b>                ... exporting these functions (default: every one with"
-    printfn "                                    concrete parameter types that reads no module value)"
+    printfn "                                    concrete parameter types)"
     printfn "      --append <more.blade>         ... compiling this text as if it ended the file"
     printfn "      --no-compile                  ... stopping at the manifest (no C++ compile)"
     printfn "  emit <file.blade> [-o <out.cpp>]  Emit C++ source without compiling (stdout without -o;"
@@ -726,6 +726,8 @@ let buildLibrary (filePath: string) (outputPath: string option) (manifestPath: s
         | Some extra -> own.TrimEnd() + "\n\n" + File.ReadAllText extra
         | None -> own
     let options = { Blade.CodeGenState.defaultProgramEmissionOptions with Library = Some { Exports = exports; AllowNone = not compile } }
+    // (a print selection licenses dropping a value nothing prints; a library's callers may still read it)
+    Blade.PrintSelection.withoutSelection (fun () ->
     match frontEndOfSource filePath source false mark with
     | Error e -> reportFailure e
     | Ok (ir, sm) ->
@@ -774,7 +776,7 @@ let buildLibrary (filePath: string) (outputPath: string option) (manifestPath: s
         writeManifest ()
         if verbose then eprintfn "[Build] kept %s" buildDir else removeBuildDir buildDir
         printfn "%s" dest
-        0
+        0)
 
 /// One stderr line naming an OS-level crash of the compiled program
 /// (Build.describeCrashExit); the exit code itself is passed through unchanged.

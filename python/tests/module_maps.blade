@@ -1,0 +1,21 @@
+// Maps the module's own code never computes (test_module_values.py). Each is evaluated by the first call that reads
+// it and then kept, as a program keeps it to the end of `main`. This file writes no array: that is what lets the
+// compiler keep them.
+type I = Idx<5>
+let whole: Array<Int64 like I> = [1, 2, 3, 4, 5]
+let broken: Array<Int64 like I> = [1, 2, 0, 4, 5]
+let shares = method_for(whole) <@> lambda(v) -> 60 / v
+let team_shares = method_for(whole) <@> lambda(v) -> 120 / v
+let broken_shares = method_for(broken) <@> lambda(v) -> 60 / v
+let team_broken = method_for(broken) <@> lambda(v) -> 120 / v
+
+function whole_sum() -> Int64 = reduce(whole, (+))
+function share(q: Int64) -> Int64 = q + shares(1)
+function team_share(q: Int64) -> Int64 = q + team_shares(1)
+function broken_share(q: Int64) -> Int64 = q + broken_shares(1)
+function team_broken_share(q: Int64) -> Int64 = q + team_broken(1)
+function team(x: Array<Int64 like Idx<n>>) = method_for(x) <@> lambda(v) where omp(v: 1) -> team_share(v) |> compute
+function broken_team(x: Array<Int64 like Idx<n>>) = method_for(x) <@> lambda(v) where omp(v: 1) -> team_broken_share(v) |> compute
+
+// a call in the text, never made
+let never = if whole(0) > 5 then share(1) + broken_share(1) + reduce(team(whole), (+)) + reduce(broken_team(whole), (+)) else 0

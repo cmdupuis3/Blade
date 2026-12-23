@@ -50,6 +50,31 @@ is expanded to its full square. An argument declared `mut` changes in place, and
 
 Nothing is converted silently. A wrong element type, rank or container is a `TypeError` before the call.
 
+## Values the file computes
+
+A function may read what its file computes at top level, and what the modules it imports compute:
+
+```blade
+let g: Float64 = 9.81
+let table = method_for(0..100) <@> lambda(k) -> Float64(k) * g |> compute
+function fall(t: Float64) -> Float64 = 0.5 * g * t * t
+function lookup(k: Int64) -> Float64 = table(k)
+```
+
+- **They are computed once**, before the first call, by running all the file's top-level statements in order. Nothing is
+  printed. Every call reads the same values, and they stay in memory as long as the process does.
+- **If one of those statements fails**, that call raises its `BladeError`, and so does every later call into the library.
+  Nothing is tried again.
+- **A function may only read them.** One that assigns a module value, or writes into a module array itself or through what
+  it calls, is refused (BL7001), and `stats.skipped` names the value.
+- **A map without `|> compute`** is evaluated by the calls that read it. Write `|> compute` to compute it once.
+- **A data store** (CSV, NetCDF, Zarr) that top-level code reads or writes is not touched: functions that read a module
+  value of such a file are refused. Read the store in Python and pass the array.
+- A file none of whose functions reads a module value runs no top-level code. Each version of a generic function is a
+  library of its own and computes the values for itself.
+
+`stats.exports[name]["module_values"]` lists what a function reads.
+
 ## When something fails
 
 `blade.BladeError` has `.code` (such as `BL8011`), `.message`, `.where` (`file.blade:line`) and `.trace`. The process
@@ -63,7 +88,6 @@ the compiler's report.
 ## Limits today
 
 - Dense arrays only: no xarray objects, no packed symmetric class, no ragged or masked arrays.
-- A function that reads a module value (`let g = 9.81`) cannot be called; declare it `let static`, or pass it in.
 - Calls into one library run one at a time. Loops inside a call use all threads.
 - Tested on Windows only.
 

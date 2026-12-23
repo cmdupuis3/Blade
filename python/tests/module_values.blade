@@ -1,0 +1,78 @@
+// Module values that exported functions read (test_module_values.py). The library computes them once, before its
+// first call; each function here must answer what the same call answers at the end of `blade run`.
+from module_values_lib import scale, offset_by, squares
+type I = Idx<4>
+type Station = Idx<n>
+
+let g: Float64 = 9.81
+let half_g = g * 0.5
+let table = method_for(0..100) <@> lambda(k) -> Float64(k) * g |> compute
+let w: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let outer = (object_for(lambda(a, b) where comm(a, b) -> a * b) <@> (w, w)) |> compute
+let total = reduce(table, (+))
+let pair = (g, table)
+let times_g = lambda(x: Float64) -> x * g
+let static lengths = [3, 1, 2]
+let rows: Array<Float64 like Idx<3>, RaggedIdx<lengths>> = [[1.0, 2.0, 3.0], [4.0], [5.0, 6.0]]
+
+// written by the module's own statements, before and after the functions that read it
+let mut tally: Array<Float64 like Idx<3>> = [0.0, 0.0, 0.0]
+tally(1) = g
+let mut level: Float64 = 1.0
+function read_level() -> Float64 = level
+function read_tally(k: Int64) -> Float64 = tally(k)
+level = level + 41.0
+tally(2) = level
+
+// not computed by the module: a map, one that can fail, and one read whole by a call the module makes too
+let doubled = method_for(0..50) <@> lambda(k) -> Float64(k) * 2.0 + half_g
+let divisor: Int64 = 3
+let quotients = method_for(0..600) <@> lambda(k) -> Int64(k) * 7 / divisor
+function quotient_sum() -> Int64 = reduce(quotients, (+))
+let once = if g < 0.0 then quotient_sum() else 0
+let steps = [1, 2, 3, 4, 5, 6, 7, 8]
+function in_team(k: Int64) -> Int64 =
+    reduce(((method_for(0..8) <@> lambda(i) where omp(i: 1) -> quotient_sum() + Int64(i) * k) |> compute), (+))
+let once_in_team = if g < 0.0 then in_team(1) else 0
+
+let rec path: Array<Float64 like Idx<6>> =
+    match path with
+    | zero -> zero
+    | zero :: s -> zero :: 1.0
+    | prefix :: n -> prefix :: prefix(n - 1) * 0.5 + g
+
+// printed by a program, by a library not
+"a line of text"
+g * 2.0
+
+function fall(t: Float64) -> Float64 = 0.5 * g * t * t
+function lookup(k: Int64) -> Float64 = table(k)
+function twice_fall(t: Float64) -> Float64 = 2.0 * fall(t)
+function element(i: Nat<I>, j: Nat<I>) -> Float64 = outer(i, j)
+function read_total() -> Float64 = total + pair[1](3)
+function through_lambda(x: Float64) -> Float64 = times_g(x)
+function read_path(k: Int64) -> Float64 = path(k)
+function row_sum(i: Int64) -> Float64 = reduce(rows(i), (+))
+function read_doubled(k: Int64) -> Float64 = doubled(k)
+function all_doubled() = doubled |> compute
+function weights() = w
+function scaled(x: Array<Float64 like Station>) = (method_for(x) <@> lambda(v) where omp(v: 1) -> v * half_g + w((1 : I))) |> compute
+function own_copy(x: Float64) = { let mut c = w; c((0 : I)) = x; c }
+function imported(x: Float64) -> Float64 = scale * offset_by(x)
+function imported_table(k: Int64) -> Float64 = squares(k)
+function reads_nothing(x: Float64) -> Float64 = x + 1.0
+function ramp(x: Array<Float64 like Station>) = (method_for(x) <@> lambda(v) -> v + 1.0) |> compute
+function ramp_from(x: Array<Float64 like Station>) = { let mut r = ramp(x); r((0 : Station)) = g; r }
+function generic(row: T^1) -> T^0 = reduce(row, (+)) * g
+
+// refused: they would change what the next call reads
+function set_tally(x: Float64) -> Float64 = { tally(0) = x; tally(0) }
+function set_level(x: Float64) -> Float64 = { level = x; level }
+function put_first(a: mut Array<Float64 like Idx<3>>, x: Float64) -> Float64 = { a(0) = x; x }
+function fill_tally(x: Float64) -> Float64 = put_first(tally, x)
+function fill_through_callee(x: Float64) -> Float64 = 1.0 + fill_tally(x)
+let setter = lambda(x: Float64) -> { tally(0) = x; x }
+function through_setter(x: Float64) -> Float64 = setter(x)
+
+// refused: nothing here proves that the array `ramp` returns is not one of the module's
+function ramp_weighted(x: Array<Float64 like Station>) = { let mut r = ramp(x); r((0 : Station)) = w((0 : I)); r }

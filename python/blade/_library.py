@@ -162,6 +162,7 @@ class Library:
         self.release.argtypes = [ctypes.c_void_p]
         self.release.restype = None
         self.dll.blade_live_blocks.restype = ctypes.c_int64
+        self.dll.blade_module_blocks.restype = ctypes.c_int64
         for part in ("code", "message", "where", "trace"):
             getattr(self.dll, f"blade_failure_{part}").restype = ctypes.c_char_p
         self.exports = {e["name"]: Export(self, e) for e in manifest["exports"]}

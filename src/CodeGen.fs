@@ -3253,7 +3253,8 @@ let private installPrivateMemoSlots (modul: IRModule) : unit =
                               CppType = cppArrayTypeStr at
                               Compact = compact
                               Free = ref ""
-                              Locked = (p.FillMode <> Blade.OptimizePlans.MemoFillLazy && p.FillMode <> Blade.OptimizePlans.MemoFillEager)
+                              // (a library's uses are its callers', not only the ones this file shows: every fill is guarded)
+                              Locked = (p.FillMode <> Blade.OptimizePlans.MemoFillEager && (p.FillMode <> Blade.OptimizePlans.MemoFillLazy || (libraryBuildCell ()).Value))
                               Eager = (p.FillMode = Blade.OptimizePlans.MemoFillEager)
                               Served = origins |> Map.keys |> Set.ofSeq
                               CopyIn =
@@ -5982,13 +5983,31 @@ let private genSelfContainedProgram (library: (LibraryRequest * Set<IRId>) optio
 
     match library with
     | Some (request, entryFunctions) ->
-        // A library: the file-scope functions, their failures caught in the workers, and the entry points. No
-        // module-level code (an export that reads a module value is refused), no `main`, no run record.
+        // A library: the file-scope functions, their failures caught in the workers, and the entry points. No `main`,
+        // no run record, and no module-level code unless an export reads a module value.
         if mpiOn then Blade.Failure.unsupported "a library build does not support MPI kernels (--mpi)"
         if not cudaProtos.IsEmpty then Blade.Failure.unsupported "a library build does not support CUDA kernels (--cuda)"
-        let (exports, skipped) = Blade.CodeGenLibrary.planExports request entryFunctions modul
+        let problem = Blade.CodeGenLibrary.moduleProblem modul (tilesUsedCell ()).Value (itemLines emitted.Setup @ itemLines emitted.Compute)
+        let (exports, skipped) = Blade.CodeGenLibrary.planExports request entryFunctions problem modul
         (libraryManifestCell ()).Value <- Blade.CodeGenLibrary.manifest exports skipped
         let entries = Blade.CodeGenLibrary.entryPoints exports
+        if exports |> List.exists (fun e -> not e.ModuleValues.IsEmpty) then
+            // The module's statements run before the first call. A function that reads one of their values is a closure
+            // among them, and its entry point calls the copy `moduleInit` puts at namespace scope.
+            let closures =
+                exports |> List.choose (fun e ->
+                    let name = sanitizeCppName e.Function.Name
+                    emitted.Setup @ emitted.Compute
+                    |> List.tryFind (fun it -> it.Callable = Some name)
+                    |> Option.map (fun it ->
+                        let head = it.Lines |> List.find (fun l -> l.TrimStart().StartsWith "std::function<")
+                        (name, head.Substring(0, head.IndexOf($" {name} = [", System.StringComparison.Ordinal)).Trim())))
+            let kept = settleCallables (typeDefs @ symmDecls @ moduleGlobalDecls @ entries @ (closures |> List.map (fun (name, _) -> name + "("))) [] emitted
+            let init = Blade.CodeGenLibrary.moduleInit closures (itemLines kept.Setup @ itemLines kept.Compute)
+            let bodies = Blade.CodeGenLibrary.captureWorkerFailures ((String.concat "\n" (fileScopeLines kept @ init)).Replace("std::cerr", "blade_lib::detail()"))
+            ("#include \"blade_library.hpp\"" :: includes @ [ "#include \"blade_library_entry.hpp\"" ] @ typeDefs @ [""] @ symmDecls @ moduleGlobalDecls @ memberDecls
+             @ [""; bodies] @ entries) |> String.concat "\n" |> Blade.CodeGenLibrary.silenced
+        else
         // The entry points are the roots: what they do not reach is left out, the module's own statements included.
         let kept = settleCallables (typeDefs @ symmDecls @ moduleGlobalDecls @ entries) [] { emitted with Setup = []; Compute = [] }
         // What the program form prints before a panic becomes part of the failure's message (blade_library.hpp, `detail`).
@@ -6015,6 +6034,7 @@ let beginProgramAssembly () : unit =
 /// assembler (CLI, REPL, notebook and every test lane go through here).
 let private genSelfContainedProgramFromIRWithOptionsUnguarded (options: ProgramEmissionOptions) (program: IRProgram) (testName: string) : string * string list =
     beginProgramAssembly ()
+    (libraryBuildCell ()).Value <- options.Library.IsSome
     // the totality reading's storage facts, from every module (deferredBinderIsTotal)
     installTopLevelStored program.Modules
     installTextIndexAliases program.Modules

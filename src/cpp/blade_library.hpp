@@ -12,6 +12,8 @@
 // with scalar new belong to C++ containers and are released by their destructors as it unwinds.
 // Blocks meant to outlive a call leave the ledger explicitly: blade_pool's retained blocks
 // (BLADE_LIB_PARK / BLADE_LIB_UNPARK) and the packed-gemm scratch (BLADE_LIB_PARK).
+// The storage of the module's own values (`let table = ...` that an export reads) leaves it as
+// MODULE blocks, which live as long as the library and have their own count (settle_module, Keep).
 // One call runs at a time (Library::lock), so a live block on the ledger is the current call's.
 #pragma once
 #define BLADE_LIBRARY 1
@@ -27,6 +29,7 @@
 #include <exception>
 #include <mutex>
 #include <new>
+#include <ostream>
 #include <sstream>
 #include <string>
 #include <type_traits>
@@ -41,11 +44,11 @@ namespace blade_lib {
 
 // ---- The allocation ledger ---------------------------------------------------
 
-enum : std::uint32_t { LINKED = 0, FREE_STANDING = 1, RESULT = 2 };
+enum : std::uint32_t { LINKED = 0, FREE_STANDING = 1, RESULT = 2, MODULE = 3 };
 struct Block {
     Block* prev; Block* next;
     std::uint32_t shard; std::uint32_t state;
-    std::uint64_t pad;
+    std::uint64_t keep;   // the Keep it was allocated under, 0: none
 };
 static_assert(sizeof(Block) == 32, "the header keeps malloc's 16-byte alignment");
 
@@ -63,10 +66,14 @@ struct Hold {
     explicit Hold(Shard& x) : s(x) { while (s.busy.exchange(true, std::memory_order_acquire)) {} }
     ~Hold() { s.busy.store(false, std::memory_order_release); }
 };
+inline std::atomic<std::int64_t> module_count{0};   // MODULE blocks alive
+inline std::atomic<int> keeps_open{0};
+inline std::uint64_t& current_keep() { static thread_local std::uint64_t id = 0; return id; }
 inline Block* block_of(void* p) { return static_cast<Block*>(p) - 1; }
 inline void link(Block* b) {
     b->shard = my_shard();
     b->state = LINKED;
+    b->keep = keeps_open.load(std::memory_order_relaxed) ? current_keep() : 0;
     Shard& s = shards[b->shard];
     Hold h(s);
     b->prev = nullptr;
@@ -76,6 +83,7 @@ inline void link(Block* b) {
 }
 inline void unlink(Block* b) {
     if (b->state == FREE_STANDING) return;
+    if (b->state == MODULE) { module_count.fetch_sub(1); b->state = FREE_STANDING; return; }
     Shard& s = shards[b->shard];
     Hold h(s);
     if (b->prev) b->prev->next = b->next; else s.first = b->next;
@@ -126,6 +134,46 @@ inline std::int64_t live_blocks() noexcept {
     for (Shard& s : shards) { Hold h(s); for (Block* b = s.first; b; b = b->next) ++n; }
     return n;
 }
+
+// ---- The module's own values ------------------------------------------------------
+
+/// Take the blocks `mine` accepts off the ledger: they live as long as the library.
+template <class F> inline void to_module(F&& mine) noexcept {
+    for (Shard& s : shards) {
+        Hold h(s);
+        for (Block* b = s.first; b; ) {
+            Block* next = b->next;
+            if (mine(b)) {
+                if (b->prev) b->prev->next = b->next; else s.first = b->next;
+                if (b->next) b->next->prev = b->prev;
+                b->state = MODULE;
+                module_count.fetch_add(1);
+            }
+            b = next;
+        }
+    }
+}
+
+/// The module's statements (set by a library whose exports read a module value, else null). They run once, before
+/// the first call's body (blade_library_entry.hpp, ready_module).
+inline void (*module_statements)() = nullptr;
+inline bool module_ready = false;
+
+/// Storage a LATER call computes for a module value (an uncomputed map's memo slot, filled at its first use): what
+/// is allocated under a Keep and still alive at `done` stays with the module. A fill that fails keeps nothing.
+/// While the module's statements run there is nothing to do: all they leave is settled together at their end.
+class Keep {
+    std::uint64_t id, outer;
+    static std::uint64_t fresh() { static std::atomic<std::uint64_t> n{0}; return n.fetch_add(1) + 1; }
+public:
+    Keep() : id(fresh()), outer(current_keep()) { current_keep() = id; keeps_open.fetch_add(1); }
+    ~Keep() { keeps_open.fetch_sub(1); current_keep() = outer; }
+    Keep(const Keep&) = delete;
+    void done() noexcept { if (module_ready) to_module([this](const Block* b) { return b->state == LINKED && b->keep == id; }); }
+};
+
+/// Where a library's module statements print: nowhere.
+inline std::ostream& silent() { static std::ostream none(nullptr); return none; }
 
 // ---- Failure -------------------------------------------------------------------
 

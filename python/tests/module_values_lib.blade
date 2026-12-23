@@ -1,0 +1,6 @@
+// Imported by module_values.blade.
+module module_values_lib
+let scale: Float64 = 2.5
+let shift = scale * 4.0
+let squares = method_for(0..20) <@> lambda(k) -> Float64(k) * Float64(k) + shift |> compute
+function offset_by(x: Float64) -> Float64 = x + shift
