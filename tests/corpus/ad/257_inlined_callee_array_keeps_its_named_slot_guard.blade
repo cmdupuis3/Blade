@@ -1,0 +1,13 @@
+// TEST: An inlined callee's array keeps its named index slot and its read check (aborts)
+// Gap G269 (with G187): the declared result type names the slot `K`; a computed
+// read past its end is BL8006 in the derivative as in the primal.
+import ad as ad
+type K = Idx<3>
+type A = Array<Float64 like K>
+function table() -> A = [0.1, 0.2, 0.3]
+let at: Int64 = 7
+function f(x: Float64) -> Float64 = { let t = table(); x * t(at) }
+let x0: Float64 = 0.5
+let g = ad.grad(f)(x0)
+// ABORT: BL8006
+// WARN: BL4003

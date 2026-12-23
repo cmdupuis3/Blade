@@ -4216,9 +4216,13 @@ type StructFieldPrint =
     /// A DENSE array of printable scalars: its values in the top-level array
     /// format (genPrintArrayFlat: rank 2 nested, every other rank one flat run).
     | FieldDenseArray of rank: int
-    /// Any other array (compact/symmetric, ragged, compound, sparse, wreath, or
-    /// a non-scalar element): a fixed placeholder -- never the wrapper's data
-    /// pointer, which is what `cout << row.field` streamed.
+    /// A DENSE array whose elements are not scalars (tuples, structs, sum
+    /// types, functions): its values in the same format when the element has a
+    /// print form of its own (aggregatePrintOfIn decides), else `text`.
+    | FieldDenseCells of rank: int * text: string
+    /// Any other array (compact/symmetric, ragged, compound, sparse, wreath): a
+    /// fixed placeholder -- never the wrapper's data pointer, which is what
+    /// `cout << row.field` streamed.
     | FieldOpaqueArray of text: string
 
 let structFieldPrint (ftype: IRType) : StructFieldPrint =
@@ -4234,23 +4238,31 @@ let structFieldPrint (ftype: IRType) : StructFieldPrint =
             not (isCompoundArrayType at || isSparseArrayType at || isRaggedArrayType at || isDepIdxArrayType at)
             && at.IndexTypes |> List.forall (fun ix -> ix.Symmetry = SymNone)
         if dense && rank >= 1 && scalarElem at.ElemType then FieldDenseArray rank
+        elif dense && rank >= 1 then FieldDenseCells (rank, $"<rank-{rank} array>")
         else FieldOpaqueArray $"<rank-{rank} array>"
     | _ -> FieldScalar
 
-/// The statements printing the dense array `expr` (a struct field) in the
-/// top-level array format, no name and no newline: `[a, b]`, `[[a], [b]]`.
-/// Wrapped in its own `{ }` so several fields in one row cannot collide.
-let genPrintFieldArray (expr: string) (rank: int) (ind: string) : string list =
-    let v d = $"__f{d}"
+/// The statements printing the dense array `expr` (a struct field, a tuple
+/// component) in the top-level array format, no name and no newline: `[a, b]`,
+/// `[[a], [b]]`. `cell` gives the statements printing one element from its C++
+/// expression and the indent. Wrapped in its own `{ }` so several fields in one
+/// row cannot collide; an array INSIDE an element of another names its loop
+/// variables apart, because its `expr` reads the enclosing ones.
+let genPrintFieldCells (cell: string -> string -> string list) (expr: string) (rank: int) (ind: string) : string list =
+    let name (k: int) (d: int) = $"__f{k}_{d}"
+    // (every nest subscripts with its axis-0 variable, at any rank)
+    let level = Seq.initInfinite id |> Seq.find (fun k -> not (expr.Contains ("[" + name k 0)))
+    let v d = name level d
     if rank = 2 then
         [ $"{ind}{{"
           $"{ind}    cout << \"[\";"
-          $$"""{{ind}}    for (size_t __f0 = 0; __f0 < {{expr}}.extents[0]; __f0++) {"""
-          $"{ind}        if (__f0) cout << \", \";"
+          $$"""{{ind}}    for (size_t {{v 0}} = 0; {{v 0}} < {{expr}}.extents[0]; {{v 0}}++) {"""
+          $"{ind}        if ({v 0}) cout << \", \";"
           $"{ind}        cout << \"[\";"
-          $$"""{{ind}}        for (size_t __f1 = 0; __f1 < {{expr}}.extents[1]; __f1++) {"""
-          $"{ind}            if (__f1) cout << \", \";"
-          $"{ind}            cout << blade_rt::pv({expr}[__f0][__f1]);"
+          $$"""{{ind}}        for (size_t {{v 1}} = 0; {{v 1}} < {{expr}}.extents[1]; {{v 1}}++) {"""
+          $"{ind}            if ({v 1}) cout << \", \";" ]
+        @ cell $"{expr}[{v 0}][{v 1}]" $"{ind}            "
+        @ [
           $"{ind}        }}"
           $"{ind}        cout << \"]\";"
           $"{ind}    }}"
@@ -4267,11 +4279,15 @@ let genPrintFieldArray (expr: string) (rank: int) (ind: string) : string list =
           $"{ind}    bool __ffirst = true;" ]
         @ loops
         @ [ $"{inner}if (!__ffirst) cout << \", \";"
-            $"{inner}__ffirst = false;"
-            $"{inner}cout << blade_rt::pv({expr}{idx});" ]
+            $"{inner}__ffirst = false;" ]
+        @ cell $"{expr}{idx}" inner
         @ [ for d in rank - 1 .. -1 .. 0 -> $"""{ind}    {(String.replicate d "    ")}}}""" ]
         @ [ $"{ind}    cout << \"]\";"
             $"{ind}}}" ]
+
+/// genPrintFieldCells over scalar elements.
+let genPrintFieldArray (expr: string) (rank: int) (ind: string) : string list =
+    genPrintFieldCells (fun e ind -> [ $"{ind}cout << blade_rt::pv({e});" ]) expr rank ind
 
 /// The keys of the INTEGER EnumIdx a tag names (through aliases), in
 /// position order: a value of it is a KEY represented as its POSITION (D2).
@@ -4321,6 +4337,9 @@ type AggregatePrint =
     /// A dense array of printable scalars: its values in the top-level array
     /// format (genPrintFieldArray -- rank 2 nested, every other rank flat).
     | APDenseArray of rank: int
+    /// A dense array of aggregates (tuples, structs): each element spelled like
+    /// its literal, in the same array format.
+    | APArrayOf of rank: int * cell: AggregatePrint
     /// Any other array: the struct-field placeholder (`<rank-2 array>`).
     | APOpaque of text: string
     | APTuple of AggregatePrint list
@@ -4369,6 +4388,17 @@ let aggregatePrintOfIn (variants: bool) (types: IRTypeDef list) (t: IRType) : Ag
             (match structFieldPrint at, keyedElem with
              | FieldDenseArray rank, Some keys -> Some (APKeyedArray (rank, keys))
              | FieldDenseArray rank, None -> Some (APDenseArray rank)
+             | FieldDenseCells (rank, text), _ ->
+                 let cell =
+                     match at with
+                     | ArrayElem a -> (match IR.stripUnits a.ElemType with
+                                       | FuncElem _ -> None
+                                       | IRTTuple _ | IRTNamed _ -> go seen a.ElemType
+                                       | _ -> None)
+                     | _ -> None
+                 (match cell with
+                  | Some p -> Some (APArrayOf (rank, p))
+                  | None -> Some (APOpaque text))
              | FieldOpaqueArray text, _ -> Some (APOpaque text)
              | FieldScalar, _ -> None)
         | IRTTuple ts when not ts.IsEmpty -> ts |> List.map (go seen) |> all |> Option.map APTuple
@@ -4422,6 +4452,28 @@ let aggregatePrintOf (types: IRTypeDef list) (t: IRType) : AggregatePrint option
 let aggregatePrintOfForm (types: IRTypeDef list) (t: IRType) : AggregatePrint option =
     aggregatePrintOfIn (Blade.PrintForm.current () = Blade.PrintForm.Display) types t
 
+/// How one CELL of a top-level array prints. Every array printer below walks a
+/// store and streams `blade_rt::pv(<cell>)`; an array whose elements are tuples
+/// or structs is walked the same way, whatever its store (dense, compact,
+/// ragged, grouped, compound, wreath), and each cell prints through the
+/// aggregate formatter instead (`aggregateCellPrint`). Shared with the
+/// interpreter's twin (Interp/Print.fs).
+type CellPrint =
+    | CellScalar
+    | CellAggregate of AggregatePrint
+    /// No printed form: a function, a sum type in the test form, a tuple or
+    /// struct holding one.
+    | CellFormless
+
+let arrayCellPrint (types: IRTypeDef list) (elem: IRType) : CellPrint =
+    match IR.stripUnits elem with
+    | FuncElem _ -> CellFormless
+    | IRTTuple _ | IRTNamed _ ->
+        (match aggregatePrintOfForm types elem with
+         | Some ap -> CellAggregate ap
+         | None -> CellFormless)
+    | _ -> CellScalar
+
 /// The display spelling of a constructor name: its last dotted segment (a
 /// module's constructor is written unqualified, like its literal).
 let variantCtorDisplayName (c: string) : string =
@@ -4460,12 +4512,11 @@ let rec genPrintAggregate (ap: AggregatePrint) (expr: string) (ind: string) : st
         let table = keys |> List.map (fun k -> $"{k}LL") |> String.concat ", "
         [ $"{ind}cout << std::array<int64_t, {keys.Length}>{{{{{table}}}}}[{expr}];" ]
     | APDenseArray rank -> genPrintFieldArray expr rank ind
+    | APArrayOf (rank, cell) -> genPrintFieldCells (genPrintAggregate cell) expr rank ind
     | APKeyedArray (rank, keys) ->
         let table = keys |> List.map (fun k -> $"{k}LL") |> String.concat ", "
-        let e = System.Text.RegularExpressions.Regex.Escape expr
-        let cellRe = System.Text.RegularExpressions.Regex($@"cout << blade_rt::pv\(({e}(\[[^\]]+\])+)\);")
-        genPrintFieldArray expr rank ind
-        |> List.map (fun l -> cellRe.Replace(l, $"cout << std::array<int64_t, {keys.Length}>{{{{{table}}}}}[$1];"))
+        genPrintFieldCells
+            (fun e ind -> [ $"{ind}cout << std::array<int64_t, {keys.Length}>{{{{{table}}}}}[{e}];" ]) expr rank ind
     | APOpaque text -> [ $"{ind}cout << \"{text}\";" ]
     | APTuple parts ->
         [ $"{ind}cout << \"(\";" ]
@@ -4675,16 +4726,17 @@ let isInternalBindingName (name: string) : bool = Blade.PrintSelection.isInterna
 /// storage order (the compound record alone, or with two or more trailing
 /// dims), Some true = nested rows (exactly one trailing dim: one row of
 /// `trailing_stride` cells per present compound cell), None = no printed form
-/// (a non-scalar element). The print rank regime with the compound axis
+/// (an element without one). The print rank regime with the compound axis
 /// counted as one axis; both lanes read it (Interp/ArrayOps.printCompoundCells).
-let compoundPrintShape (arrType: IRArrayType) : bool option =
-    let scalarElem =
+let compoundPrintShape (types: IRTypeDef list) (arrType: IRArrayType) : bool option =
+    let elemPrints =
         match IR.stripUnits arrType.ElemType with
         | IRTScalar et -> et <> ETUnit
         | IRTIdxTagged (IRTScalar et, _) -> et <> ETUnit
+        | IRTTuple _ | IRTNamed _ -> (arrayCellPrint types arrType.ElemType).IsCellAggregate
         | _ -> false
     match arrType.IndexTypes with
-    | head :: trailing when head.IxKind = IxKCompound && scalarElem
+    | head :: trailing when head.IxKind = IxKCompound && elemPrints
                             && trailing |> List.forall (fun ix -> ix.IxKind <> IxKCompound && ix.IxKind <> IxKSparse) ->
         Some (List.length trailing = 1)
     | _ -> None
@@ -4708,15 +4760,10 @@ let hasNoPrintedForm (modul: IRModule) (b: IRBinding) : bool =
             && (match arrType.IndexTypes with
                 | [ ix ] -> (match orbitBaseExtent ix with IRLit (IRLitInt _) -> false | _ -> true)
                 | _ -> true)
-        let elemUnprintable =
-            match arrType.ElemType with
-            | FuncElem _ | IRTTuple _ -> true
-            | IRTNamed _ ->
-                not (arrayRank arrType = 1 && (aggregatePrintOfForm modul.Types arrType.ElemType).IsSome)
-            | _ -> false
         wreathUnprintable
-        || (isCompoundArrayType arrType && (compoundPrintShape arrType).IsNone)
-        || isSparseArrayType arrType || elemUnprintable
+        || (isCompoundArrayType arrType && (compoundPrintShape modul.Types arrType).IsNone)
+        || isSparseArrayType arrType
+        || (arrayCellPrint modul.Types arrType.ElemType).IsCellFormless
     | _ -> true
 
 /// The `--print` refusal for selected bindings with no printed form, one text
@@ -4756,6 +4803,24 @@ let private intEnumKeyedPrint (modul: IRModule) (b: IRBinding) (lines: string li
                 let l = cellRe.Replace(l, "cout << __ek[$1];")
                 scalarRe.Replace(l, "<< __ek[$1] << endl;"))
         [ $"    {{ static const int64_t __ek[] = {{{table}}};" ] @ body @ [ "    }" ]
+    | _ -> lines
+
+/// An array of TUPLES or STRUCTS: each streamed cell of its printer
+/// (`cout << blade_rt::pv(<cell>);`, always a statement on its own line)
+/// becomes the statements printing the cell like its literal.
+let private aggregateCellPrint (modul: IRModule) (b: IRBinding) (lines: string list) : string list =
+    match IR.stripUnits b.Type with
+    | ArrayElem arrType ->
+        (match arrayCellPrint modul.Types arrType.ElemType with
+         | CellAggregate ap ->
+             let streamed = "cout << blade_rt::pv("
+             lines |> List.collect (fun l ->
+                 let t = l.TrimStart ' '
+                 if t.StartsWith streamed && t.EndsWith ");" then
+                     genPrintAggregate ap (t.Substring(streamed.Length, t.Length - streamed.Length - 2))
+                                       (l.Substring(0, l.Length - t.Length))
+                 else [ l ])
+         | CellScalar | CellFormless -> lines)
     | _ -> lines
 
 let genPrintStatements (modul: IRModule) : string list =
@@ -4914,6 +4979,12 @@ let genPrintStatements (modul: IRModule) : string list =
                 // component from destructuring) renders as size_t -- streams
                 // like any integer scalar.
                 genPrintScalar b.Name
+            // No printed form for a cell, none for the array, in every store: a
+            // function (std::function isn't streamable), a sum type in the test
+            // form, a tuple or struct holding one. The value-checks around it
+            // (`let r = funcs(1)(5.0)`) still print.
+            | ArrayElem arrType when (arrayCellPrint modul.Types arrType.ElemType).IsCellFormless ->
+                [$"    // (array '{b.Name}' not auto-printed: its elements have no printed form)"]
             // An OrbIdx (iterated-wreath) binding is a FLAT pool, not an
             // Array<T,N>: print its cells in storage order. Ahead of every
             // other array arm because those all reach for `.extents` or a
@@ -4936,8 +5007,7 @@ let genPrintStatements (modul: IRModule) : string list =
                 // axis counted as ONE axis: alone (or with two or more trailing
                 // dims) one flat run, with exactly one trailing dim nested rows.
                 // The interpreter's twin is Interp/ArrayOps.printCompoundCells.
-                // A non-scalar element keeps the skip comment (no printed form).
-                match compoundPrintShape arrType with
+                match compoundPrintShape modul.Types arrType with
                 | Some nested ->
                     let v = sanitizeCppName b.Name
                     let i, j = printLoopVar 0, printLoopVar 1
@@ -4967,58 +5037,8 @@ let genPrintStatements (modul: IRModule) : string list =
                 // operator<<; value-checks read cells via full-key access.
                 [$"    // (sparse array '{b.Name}' not auto-printed; Sparse<T,RANK> has no operator<<)"]
             | ArrayElem arrType ->
-                // Arrays of named (struct) types -- cout's operator<<
-                // isn't defined for user types. For rank-1 arrays of structs,
-                // emit a per-field print loop driven by the IRTDStruct's
-                // declared field list (looked up from modul.Types). Format:
-                //   name = [{f1: V, f2: V}, {f1: V, f2: V}, ...]
-                // Higher ranks fall back to a skip comment for now;
-                // value-checks via scalar field reads still work in either
-                // case.
-                match arrType.ElemType with
-                | FuncElem _ ->
-                    // Arrays of functions have no general `operator<<`.
-                    // std::function isn't streamable, and a generic print
-                    // would need either signature-specific formatting or
-                    // address-printing -- neither is meaningful for testing.
-                    // Skip with a diagnostic comment so the surrounding
-                    // value-check on scalar results derived from calls
-                    // (e.g. `let r = funcs(1)(5.0)`) still runs.
-                    [$"    // (array '{b.Name}' of function values not auto-printed; std::function isn't streamable)"]
-                | IRTNamed structName ->
-                    // A rank-1 array of structs prints each ELEMENT spelled like
-                    // its literal, through the one aggregate formatter a struct
-                    // value uses (formalism 3.9: printing agrees with the
-                    // literal): `pts = [P { x = 1.0, y = 2.0 }, P { x = 3.0, y = 4.0 }]`.
-                    // It used to print `[{x: 1.0, y: 2.0}, ...]`, a spelling no
-                    // literal has. An element with no print form (a variant
-                    // field, a function field), or rank > 1, prints nothing.
-                    let rank = arrayRank arrType
-                    match aggregatePrintOfForm modul.Types arrType.ElemType, rank with
-                    | Some ap, 1 ->
-                        let bv = sanitizeCppName b.Name
-                        let firstVar = $"{bv}__first"
-                        [
-                            $"    cout << \"{b.Name} = [\";"
-                            $"    bool {firstVar} = true;"
-                            $$"""    for (size_t {{printLoopVar 0}} = 0; {{printLoopVar 0}} < {{bv}}.extents[0]; {{printLoopVar 0}}++) {"""
-                            $"        if (!{firstVar}) cout << \", \";"
-                            $"        {firstVar} = false;"
-                        ]
-                        @ genPrintAggregate ap $"{bv}[{printLoopVar 0}]" "        "
-                        @ [
-                            "    }"
-                            "    cout << \"]\" << endl;"
-                        ]
-                    | _ ->
-                        // No element print form, or rank > 1 -- emit a
-                        // diagnostic comment and skip.
-                        [$"    // (array '{b.Name}' of struct '{structName}' not auto-printed; access individual fields via {b.Name}[i].field)"]
-                | IRTTuple _ ->
-                    // std::tuple has no operator<<; value-checks read
-                    // components via destructuring instead.
-                    [$"    // (array '{b.Name}' of tuple values not auto-printed; std::tuple has no operator<<)"]
-                | _ ->
+                // (The cells of a tuple or struct array are spelled like their
+                // literals in every store: aggregateCellPrint, over these lines.)
                 let rank = arrayRank arrType
                 // Distinguish three cases for ragged-tagged bindings, based on
                 // what C++ metadata exists for each:
@@ -5203,7 +5223,7 @@ let genPrintStatements (modul: IRModule) : string list =
                              let j = l.LastIndexOf "<< endl;"
                              l.Substring(0, j) + $"<< \"{suffix}\" " + l.Substring(j))
                  | None -> lines
-     modul.Bindings |> List.collect (fun b -> displayFraming b (intEnumKeyedPrint modul b (printLinesOf b)))
+     modul.Bindings |> List.collect (fun b -> displayFraming b (intEnumKeyedPrint modul b (aggregateCellPrint modul b (printLinesOf b))))
     )
 
 /// Assemble the main() function wrapper around binding code and print statements.

@@ -1,0 +1,11 @@
+// TEST: Captured Plain Let Spelled With Two Underscores (rejects)
+// ============================================================================
+// G409. `__` prefixes every name the compiler mints, and the author may write it
+// too. A subscript of an array so named was taken for the compiler's own walk and
+// never checked; whose a name is is now read off the program as written.
+// The same spelling skipped the write rules: a function may write a binding it
+// captures only when that binding is declared `let mut`.
+let __z = Float64([1.0, 2.0, 3.0])
+function w(v: Float64) -> Float64 = { __z(0) = v; v }
+let r = w(3.0)
+// ERROR: BL4005 @ 8:39

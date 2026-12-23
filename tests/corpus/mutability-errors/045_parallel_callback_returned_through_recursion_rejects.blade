@@ -1,5 +1,5 @@
 // TEST: parallel callback returned through a self-recursive function (rejects)
-// ERROR: BL4005 @ 16:1
+// ERROR: BL4005 @ 16:84
 // ERROR-CONTAINS: a parallel kernel (`where omp` / cuda) writes storage captured from outside it
 // Gap G47, writing twin of loops/516 (rec_ret): the recursive function's
 // return value is the least fixpoint of its two branches, {launch}, so the

@@ -1,0 +1,6 @@
+// TEST: A named lambda means the same to two importers and through a re-export
+// MODULE: Mid
+module Mid
+from Lib import op, shifted, ys
+let u = reduce(ys, op)
+let c = op(Int64(4), Int64(5))

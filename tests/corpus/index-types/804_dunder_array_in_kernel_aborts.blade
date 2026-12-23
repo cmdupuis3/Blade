@@ -1,0 +1,12 @@
+// TEST: Kernel Reading Past An Array Spelled With Two Underscores (aborts)
+// ============================================================================
+// G409. `__` prefixes every name the compiler mints, and the author may write it
+// too. A subscript of an array so named was taken for the compiler's own walk and
+// never checked; whose a name is is now read off the program as written.
+// Both the array and the kernel's parameter: a parameter so named was taken for
+// a loop coordinate of the compiler's, which needs no check.
+let ks: Array<Int64 like Idx<2>> = [5, 9]
+let k = ks(0)
+let mut __a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let r = method_for(ks) <@> lambda(__i) -> __a(__i) |> compute
+// ABORT: BL8006

@@ -613,6 +613,18 @@ let (|TNegIntLit|_|) (kind: TypedExprKind) : int64 voption =
     | TExprUnaryOp (OpNeg, { Kind = TExprLit (LitInt n) }) -> ValueSome n
     | _ -> ValueNone
 
+/// An expression made only of numeric literals, by SHAPE alone: the arms of
+/// TypeCheckSupport.isLiteralOnly without its judgment of the types, for a
+/// reader that runs once every width is settled (Zonk).
+let rec literalShaped (e: TypedExpr) : bool =
+    match e.Kind with
+    | TExprLit (LitInt _ | LitFloat _) -> true
+    | TExprUnaryOp ((OpNeg | OpMath _), x) -> literalShaped x
+    | TExprBinOp (Elementwise, (OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret | OpMath2 _), l, r) ->
+        literalShaped l && literalShaped r
+    | TExprComplexLit (re, im) -> literalShaped re && literalShaped im
+    | _ -> false
+
 /// Create a typed expression with a given kind and type
 let mkTyped kind ty : TypedExpr =
     { IdentityBoundary = false; Kind = kind; Type = ty; Span = noSpan }

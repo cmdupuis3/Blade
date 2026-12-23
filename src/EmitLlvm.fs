@@ -12997,6 +12997,16 @@ let private emitTuplePrintLabelled (c: Ctx) (labelText: string) (ap: Blade.CodeG
          | _ -> bad "the pack has more components than the tuple's type")
     | _ -> bad "not a tuple"
 
+/// Whether a tuple's leaves include a struct, or an array of structs: this pass
+/// has no type definitions to print one by, and the C++ lane prints it.
+let private holdsStructLeaf (t: IRType) : bool =
+    Blade.IR.flattenTupleLeaves t
+    |> List.exists (fun leaf ->
+        match Blade.IR.stripUnits leaf with
+        | IRTNamed _ -> true
+        | ArrayElem at -> Blade.IR.flattenTupleLeaves at.ElemType |> List.exists (fun e -> (Blade.IR.stripUnits e).IsIRTNamed)
+        | _ -> false)
+
 let private emitTuplePrint (c: Ctx) (label: string) (ap: Blade.CodeGen.AggregatePrint) (parts: ValKind list) : unit =
     emitTuplePrintLabelled c (label + " = ") ap parts
 
@@ -13099,9 +13109,7 @@ let private emitPrints (c: Ctx) (bindings: IRBinding list) : unit =
                     // A struct component reaches the print below, which
                     // refuses it (the C++ lane prints it).
                     | true, _ -> not (Blade.CodeGen.isDestructureCarrier b)
-                                 && ((Blade.CodeGen.aggregatePrintOf [] b.Type).IsSome
-                                     || Blade.IR.flattenTupleLeaves b.Type
-                                        |> List.exists (fun t -> (Blade.IR.stripUnits t).IsIRTNamed))
+                                 && ((Blade.CodeGen.aggregatePrintOf [] b.Type).IsSome || holdsStructLeaf b.Type)
                     | _ -> false))
     // A selected name this pass would NOT print -- no such binding (a typo),
     // a function, a deferred loop value, a value with no printed form -- is
@@ -13140,12 +13148,11 @@ let private emitPrints (c: Ctx) (bindings: IRBinding list) : unit =
                         emitArrayPrintFramed c (label + "[") ("]" + suffix + "\n") a
                 | _ ->
                     match c.Fn.TupleSlots.TryGetValue b.Id with
+                    | true, _ when not (Blade.CodeGen.isDestructureCarrier b) && holdsStructLeaf b.Type ->
+                        refuse ($"the print of tuple '{b.Name}': a struct component")
                     | true, parts when not (Blade.CodeGen.isDestructureCarrier b) ->
                         match Blade.CodeGen.aggregatePrintOfIn true [] b.Type with
                         | Some ap -> emitTuplePrintLabelled c label ap parts
-                        | None when Blade.IR.flattenTupleLeaves b.Type
-                                    |> List.exists (fun t -> (Blade.IR.stripUnits t).IsIRTNamed) ->
-                            refuse ($"the print of tuple '{b.Name}': a struct component")
                         | None -> ()
                     | _ -> ()
         elif visible then
@@ -13179,15 +13186,14 @@ let private emitPrints (c: Ctx) (bindings: IRBinding list) : unit =
                 | true, a -> emitArrayPrint c b.Name a
                 | _ ->
                     match c.Fn.TupleSlots.TryGetValue b.Id with
+                    // No type defs here: a tuple holding a STRUCT reads as
+                    // formless, but the C++ lane prints it -- refuse
+                    // rather than print nothing.
+                    | true, _ when not (Blade.CodeGen.isDestructureCarrier b) && holdsStructLeaf b.Type ->
+                        refuse ($"the print of tuple '{b.Name}': a struct component")
                     | true, parts when not (Blade.CodeGen.isDestructureCarrier b) ->
                         match Blade.CodeGen.aggregatePrintOf [] b.Type with
                         | Some ap -> emitTuplePrint c b.Name ap parts
-                        // No type defs here: a tuple holding a STRUCT reads as
-                        // formless, but the C++ lane prints it -- refuse
-                        // rather than print nothing.
-                        | None when Blade.IR.flattenTupleLeaves b.Type
-                                    |> List.exists (fun t -> (Blade.IR.stripUnits t).IsIRTNamed) ->
-                            refuse ($"the print of tuple '{b.Name}': a struct component")
                         | None -> ()
                     | _ -> ()
 

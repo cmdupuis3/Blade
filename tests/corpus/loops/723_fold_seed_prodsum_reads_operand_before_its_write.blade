@@ -10,4 +10,4 @@ let d = method_for(x) <@> lambda(v) -> v * 2.0
 let p = method_for(d) <@> lambda(v) -> v + 1.0
 let s = reduce(p, (+), { x(0) = 10.0; prodsum(d, x) })
 let w = d(0)
-// ERROR: BL4005 @ 10:1
+// ERROR: BL4005 @ 10:26

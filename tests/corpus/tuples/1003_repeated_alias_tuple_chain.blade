@@ -1,0 +1,86 @@
+// TEST: Repeated Alias Tuple Chain
+// G270: twelve levels of a tuple that repeats one alias and is projected again,
+// at top level over a stored array and over an uncomputed map, and in a
+// function body. Each name leads to one value along 8^12 paths; the write
+// analysis follows each name once, so the program compiles as fast as a
+// one-level one (it took over a minute at ten levels).
+let a0: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let ap1 = (a0, a0, a0, a0, a0, a0, a0, a0)
+let a1 = ap1[1]
+let ap2 = (a1, a1, a1, a1, a1, a1, a1, a1)
+let a2 = ap2[2]
+let ap3 = (a2, a2, a2, a2, a2, a2, a2, a2)
+let a3 = ap3[3]
+let ap4 = (a3, a3, a3, a3, a3, a3, a3, a3)
+let a4 = ap4[4]
+let ap5 = (a4, a4, a4, a4, a4, a4, a4, a4)
+let a5 = ap5[5]
+let ap6 = (a5, a5, a5, a5, a5, a5, a5, a5)
+let a6 = ap6[6]
+let ap7 = (a6, a6, a6, a6, a6, a6, a6, a6)
+let a7 = ap7[7]
+let ap8 = (a7, a7, a7, a7, a7, a7, a7, a7)
+let a8 = ap8[0]
+let ap9 = (a8, a8, a8, a8, a8, a8, a8, a8)
+let a9 = ap9[1]
+let ap10 = (a9, a9, a9, a9, a9, a9, a9, a9)
+let a10 = ap10[2]
+let ap11 = (a10, a10, a10, a10, a10, a10, a10, a10)
+let a11 = ap11[3]
+let ap12 = (a11, a11, a11, a11, a11, a11, a11, a11)
+let a12 = ap12[4]
+let m0 = method_for(a0) <@> lambda(x) -> x * 2.0
+let mp1 = (m0, m0, m0, m0, m0, m0, m0, m0)
+let m1 = mp1[1]
+let mp2 = (m1, m1, m1, m1, m1, m1, m1, m1)
+let m2 = mp2[2]
+let mp3 = (m2, m2, m2, m2, m2, m2, m2, m2)
+let m3 = mp3[3]
+let mp4 = (m3, m3, m3, m3, m3, m3, m3, m3)
+let m4 = mp4[4]
+let mp5 = (m4, m4, m4, m4, m4, m4, m4, m4)
+let m5 = mp5[5]
+let mp6 = (m5, m5, m5, m5, m5, m5, m5, m5)
+let m6 = mp6[6]
+let mp7 = (m6, m6, m6, m6, m6, m6, m6, m6)
+let m7 = mp7[7]
+let mp8 = (m7, m7, m7, m7, m7, m7, m7, m7)
+let m8 = mp8[0]
+let mp9 = (m8, m8, m8, m8, m8, m8, m8, m8)
+let m9 = mp9[1]
+let mp10 = (m9, m9, m9, m9, m9, m9, m9, m9)
+let m10 = mp10[2]
+let mp11 = (m10, m10, m10, m10, m10, m10, m10, m10)
+let m11 = mp11[3]
+let mp12 = (m11, m11, m11, m11, m11, m11, m11, m11)
+let m12 = mp12[4]
+function body(k: Float64) -> Float64 = {
+    let b0: Array<Float64 like Idx<3>> = [k, 1.0, 2.0]
+    let bp1 = (b0, b0, b0, b0, b0, b0, b0, b0)
+    let b1 = bp1[1]
+    let bp2 = (b1, b1, b1, b1, b1, b1, b1, b1)
+    let b2 = bp2[2]
+    let bp3 = (b2, b2, b2, b2, b2, b2, b2, b2)
+    let b3 = bp3[3]
+    let bp4 = (b3, b3, b3, b3, b3, b3, b3, b3)
+    let b4 = bp4[4]
+    let bp5 = (b4, b4, b4, b4, b4, b4, b4, b4)
+    let b5 = bp5[5]
+    let bp6 = (b5, b5, b5, b5, b5, b5, b5, b5)
+    let b6 = bp6[6]
+    let bp7 = (b6, b6, b6, b6, b6, b6, b6, b6)
+    let b7 = bp7[7]
+    let bp8 = (b7, b7, b7, b7, b7, b7, b7, b7)
+    let b8 = bp8[0]
+    let bp9 = (b8, b8, b8, b8, b8, b8, b8, b8)
+    let b9 = bp9[1]
+    let bp10 = (b9, b9, b9, b9, b9, b9, b9, b9)
+    let b10 = bp10[2]
+    let bp11 = (b10, b10, b10, b10, b10, b10, b10, b10)
+    let b11 = bp11[3]
+    let bp12 = (b11, b11, b11, b11, b11, b11, b11, b11)
+    let b12 = bp12[4]
+    prodsum(b12, b12)
+}
+let r = prodsum(a12, m12) + body(3.0)
+// EXPECT: r = 42.0

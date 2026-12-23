@@ -6,35 +6,115 @@ module Blade.IRMono
 open Blade.Types
 open Blade.IR
 
-/// Two arrays a type variable was bound to at ONE call site, differing in
-/// nothing but the extents of their index records: the shared array type with
-/// every disagreeing extent replaced by a symbolic placeholder, else None.
+/// The placeholder standing for an extent on which the arguments of ONE call
+/// that share a type variable do not agree (mergeSharedBinding). It lives only
+/// in a call site's BINDINGS, where it separates (canonTypeKey) a call whose
+/// arguments disagree from one whose arguments share a run-time extent; the
+/// types a specialization or a caller carries never hold it (settleVarying,
+/// ownParamExtents).
+let private varyingExtentPrefix = "__hmvary"
+
+/// A type with every index record's Extent rewritten by `f`. Structural: it
+/// reaches the records of arrays inside tuples, functions and units.
+let rec private mapTypeExtents (f: IRExpr -> IRExpr) (ty: IRType) : IRType =
+    let ix (r: IRIndexType) = { r with Extent = f r.Extent }
+    match ty with
+    | IRTArrow (slots, result, identity) ->
+        IRTArrow (slots |> List.map (function
+                      | SIdx r -> SIdx (ix r)
+                      | SIdxVirt r -> SIdxVirt (ix r)
+                      | SVal t -> SVal (mapTypeExtents f t)), mapTypeExtents f result, identity)
+    | IRTTuple ts -> IRTTuple (ts |> List.map (mapTypeExtents f))
+    | IRTComputation t -> IRTComputation (mapTypeExtents f t)
+    | IRTPoly (t, v) -> IRTPoly (mapTypeExtents f t, v)
+    | IRTUnitAnnotated (t, u) -> IRTUnitAnnotated (mapTypeExtents f t, u)
+    | IRTIdxTagged (t, r) -> IRTIdxTagged (mapTypeExtents f t, r)
+    | _ -> ty
+
+let private isVaryingExtent (e: IRExpr) : bool =
+    match e with
+    | IRParam (n, _, _) -> n.StartsWith varyingExtentPrefix
+    | _ -> false
+
+let private hasVaryingExtent (ty: IRType) : bool =
+    let mutable found = false
+    mapTypeExtents (fun e -> (if isVaryingExtent e then found <- true); e) ty |> ignore
+    found
+
+/// A varying extent as a type outside the bindings spells it: an extent read
+/// at run time, named for the variable and the axis.
+let private settleVarying (ty: IRType) : IRType =
+    if not (hasVaryingExtent ty) then ty
+    else
+        mapTypeExtents (fun e ->
+            match e with
+            | IRParam (n, i, t) when isVaryingExtent e -> IRParam ("__hm" + n.Substring varyingExtentPrefix.Length, i, t)
+            | _ -> e) ty
+
+/// PARAMETER `pos`'s OWN type, where its arguments disagree with the others'
+/// (G534): each varying extent is named for the parameter and the axis, so no
+/// two parameters claim one extent, the emitted walk reads the parameter's own
+/// `.extents`, and shape specialization -- which decides by name -- bakes the
+/// parameters whose arguments ARE static and leaves the others. Spelled with
+/// `_inferred_n`, the mark of a compiler-minted size read from the operand
+/// that carries it (Interp/Loops.fs, CodeGenCuda.fs `operandAxisCarrying`).
+let private ownParamExtents (pos: int) (ty: IRType) : IRType =
+    let mutable k = 0
+    mapTypeExtents (fun e ->
+        match e with
+        | IRParam (n, i, t) when isVaryingExtent e ->
+            k <- k + 1
+            IRParam ($"__hm{n.Substring varyingExtentPrefix.Length}_p{pos}_inferred_n{k}", i, t)
+        | _ -> e) ty
+
+/// Do two index records of one rank and symmetry name the same STORAGE? The
+/// same kind does; so do two kinds of plain dense axis. A masked, keyed,
+/// orbit or ragged record is stored its own way and pairs only with its kind.
+let private oneStorage (x: IRIndexType) (y: IRIndexType) : bool =
+    let dense (ix: IRIndexType) =
+        match ix.IxKind with
+        | IxKPlain | IxKGroupOuter | IxKGroupMember | IxKSeq | IxKIrreps | IxKPgIrreps | IxKTree -> true
+        | _ -> false
+    x.IxKind = y.IxKind || (dense x && dense y)
+
+/// Two types ONE call site's arguments bound to one type variable, as the
+/// type every one of them has: the first, with each extent they disagree on
+/// replaced by a varying placeholder. None when they are not one type.
 ///
-/// A caret variable stands for the whole array type, but extents are not part
-/// of a `T^r` type's identity -- `shift(v: T^1, w: T^1)` called with a 3-array
-/// and a 5-array typechecks. Keeping the FIRST argument's type for both
-/// parameters specialized `w` as a 3-array: a fold over `w` read 3 of its 5
-/// cells (a silent wrong value), or past the end of an empty one. The
-/// placeholder is the one `Idx<n>` lowers to (an `IRParam` extent), so the
-/// body reads each parameter's own `.extents` at run time, and shape
-/// monomorphization -- which bakes a symbolic extent only when every argument
-/// agrees on it -- leaves it alone. Its name is unique to the variable and
-/// axis, so it cannot alias a declared `Idx<n>`.
-let private mergeArrayExtents (varId: int) (a: IRType) (b: IRType) : IRType option =
+/// A caret variable stands for the whole array type, but neither the extents
+/// nor the index names are part of a `T^r` type's identity (formalism 4.2;
+/// Unify.unify, TypeCheckSupport.firstAbstractVarConflict) --
+/// `shift(v: T^1, w: T^1)` called with a 3-array and a 5-array typechecks, and
+/// so does a named axis beside an unnamed one, or a literal beside a computed
+/// range. Keeping the FIRST argument's type for both parameters specialized
+/// `w` as a 3-array: a fold over `w` read 3 of its 5 cells (a silent wrong
+/// value), or past the end of a shorter one. The records are therefore merged
+/// whatever ELSE they differ in: a name both do not carry is dropped, and only
+/// a different storage (oneStorage) is a disagreement of types.
+let rec private mergeSharedBinding (varId: int) (a: IRType) (b: IRType) : IRType option =
+    if a = b then Some a else
     match a, b with
+    | IRTUnitAnnotated (ai, u), IRTUnitAnnotated (bi, _) -> mergeSharedBinding varId ai bi |> Option.map (fun t -> IRTUnitAnnotated (t, u))
+    | IRTUnitAnnotated (ai, _), _ -> mergeSharedBinding varId ai b
+    | _, IRTUnitAnnotated (bi, _) -> mergeSharedBinding varId a bi
     | ArrayElem aa, ArrayElem ba
-        when aa.ElemType = ba.ElemType && aa.IsVirtual = ba.IsVirtual
+        when aa.IsVirtual = ba.IsVirtual
              && aa.IndexTypes.Length = ba.IndexTypes.Length
-             && List.forall2 (fun (x: IRIndexType) (y: IRIndexType) ->
-                    x.Rank = y.Rank && x.Symmetry = y.Symmetry && x.IxKind = y.IxKind
-                    && x.Kind = y.Kind && x.Tag = y.Tag && x.Dependencies = y.Dependencies)
+             && List.forall2 (fun (x: IRIndexType) (y: IRIndexType) -> x.Rank = y.Rank && x.Symmetry = y.Symmetry && oneStorage x y)
                     aa.IndexTypes ba.IndexTypes ->
-        let ixs =
-            List.mapi2 (fun d (x: IRIndexType) (y: IRIndexType) ->
-                if extentsAgree x.Extent y.Extent then x
-                else { x with Extent = IRParam ($"__hm{varId}_extent{d}", 0, IRTNat None) })
-                aa.IndexTypes ba.IndexTypes
-        Some (mkArrayLike { aa with IndexTypes = ixs })
+        mergeSharedBinding varId aa.ElemType ba.ElemType
+        |> Option.map (fun elem ->
+            let ixs =
+                List.mapi2 (fun d (x: IRIndexType) (y: IRIndexType) ->
+                    let x = if x.Tag = y.Tag then x else { x with Tag = None; IxKind = IxKPlain }
+                    if extentsAgree x.Extent y.Extent then x
+                    else { x with Extent = IRParam ($"{varyingExtentPrefix}{varId}_extent{d}", 0, IRTNat None) })
+                    aa.IndexTypes ba.IndexTypes
+            mkArrayLike { aa with ElemType = elem; IndexTypes = ixs })
+    | IRTTuple xs, IRTTuple ys when xs.Length = ys.Length ->
+        let ts = List.map2 (mergeSharedBinding varId) xs ys
+        if List.forall Option.isSome ts then Some (IRTTuple (List.choose id ts)) else None
+    | IRTIdxTagged (ai, _), IRTIdxTagged (bi, _) when ai = bi -> Some a
     | _ -> None
 
 /// Unify a parameter type against an argument type, accumulating
@@ -50,11 +130,12 @@ let rec unifyParamWithArg (paramTy: IRType) (argTy: IRType) (acc: Map<int, IRTyp
     // open type ahead of a concrete scalar teaching the same variable).
     | IRTInfer _, IRTInfer _ -> acc
     | IRTInfer n, t when not (acc.ContainsKey n) -> Map.add n t acc
-    | IRTInfer n, t when acc[n] = t -> acc  // Consistent reuse -- fine
-    // The same array at two extents: generalize the extents (mergeArrayExtents).
-    | IRTInfer n, t when (mergeArrayExtents n (acc[n]) t).IsSome ->
-        Map.add n (mergeArrayExtents n (acc[n]) t).Value acc
-    | IRTInfer _, _ -> acc  // Inconsistent -- leave as-is; the IR validator will catch it
+    // The same variable taught twice: one type whose extents may disagree
+    // (mergeSharedBinding). Anything else keeps the first teaching.
+    | IRTInfer n, t ->
+        match mergeSharedBinding n (acc[n]) t with
+        | Some m -> Map.add n m acc
+        | None -> acc
     | ArrayElem pa, ArrayElem aa ->
         unifyParamWithArg pa.ElemType aa.ElemType acc
     | IRTTuple pts, IRTTuple ats when pts.Length = ats.Length ->
@@ -363,6 +444,8 @@ let rec canonTypeKey (ty: IRType) : string =
                     (match n with IRLit (IRLitInt v) -> string v | _ -> "d"),
                     (levels |> List.map (fun (r, p) -> $"""{r}{(if p then "p" else "m")}""")
                             |> String.concat "")
+                // arguments of one call disagree on it (mergeSharedBinding)
+                | e when isVaryingExtent e -> "v", ""
                 | _ -> "d", ""
             $"r{idx.Rank}s{symTag idx.Symmetry}{levelTag}e{ext}"
         $"""arr_{(canonTypeKey arr.ElemType)}__{(arr.IndexTypes |> List.map idxKey |> String.concat "_")}"""
@@ -860,10 +943,18 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
                 | _ -> ()
             iterIRExpr learn (substTypeInIRExpr bindings func.Body)
             learned
+    // A parameter whose type holds a varying extent is typed by its OWN
+    // argument's shape; every other occurrence of the variable reads its
+    // extent at run time.
+    let ownTypes = func.Params |> List.mapi (fun pos p -> ownParamExtents pos (substTypeInIRType bindings p.Type))
+    let ownTypeOf =
+        List.zip func.Params ownTypes
+        |> List.filter (fun (p, _) -> hasVaryingExtent (substTypeInIRType bindings p.Type))
+        |> List.map (fun (p, t) -> (p.VarId, t))
+        |> Map.ofList
+    let bindings = bindings |> Map.map (fun _ t -> settleVarying t)
     let newParams =
-        func.Params |> List.map (fun p ->
-            { p with Type = substTypeInIRType bindings p.Type
-                     VarId = builder.FreshId() })
+        List.zip func.Params ownTypes |> List.map (fun (p, t) -> { p with Type = t; VarId = builder.FreshId() })
     let newRetType = substTypeInIRType bindings func.RetType
     // Rewrite body: substitute types AND remap old param VarIds to new ones
     let varIdRemap =
@@ -1003,7 +1094,8 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
                                      match Map.tryFind cap.Id enclosingRemap with
                                      | Some n -> n
                                      | None -> cap.Id
-                             { cap with Id = newId; Type = substTypeInIRType bindings cap.Type })
+                             { cap with Id = newId
+                                        Type = Map.tryFind cap.Id ownTypeOf |> Option.defaultWith (fun () -> substTypeInIRType bindings cap.Type) })
                      // Clone lambda's own params with fresh VarIds (independent
                      // of the parent's param remap). The combined remap
                      // covers both parent's captures-as-our-captures and
@@ -1028,7 +1120,7 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
                          |> mapIRExpr (fun e2 ->
                              match e2 with
                              | IRVar (id2, ty) when combinedRemap.ContainsKey id2 ->
-                                 IRVar (combinedRemap[id2], ty)
+                                 IRVar (combinedRemap[id2], Map.tryFind id2 ownTypeOf |> Option.defaultValue ty)
                              | _ -> e2)
                      let newRet = substTypeInIRType bindings lam.RetType
                      let clone =
@@ -1059,7 +1151,8 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
     let bodyRewritten =
         mapIRExpr (fun e ->
             match e with
-            | IRVar (id, ty) when varIdRemap.ContainsKey id -> IRVar (varIdRemap[id], ty)
+            | IRVar (id, ty) when varIdRemap.ContainsKey id ->
+                IRVar (varIdRemap[id], Map.tryFind id ownTypeOf |> Option.defaultValue ty)
             | _ -> redirectToClones e) bodyWithTypes
     for kv in lambdaClones |> Seq.toList do
         lambdaClones[kv.Key] <- { kv.Value with Body = mapIRExpr redirectToClones kv.Value.Body }
@@ -1376,7 +1469,7 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
         |> List.choose (fun (k, v) ->
             match v with
             | IRTInfer _ -> None  // self-binding; ignore
-            | _ -> Some (k, v))
+            | _ -> Some (k, settleVarying v))
     let allObservedBindings : (int * IRType) list =
         let fromFns =
             modul.Functions |> List.collect (fun f -> collectAllBindingsFromExpr f.Body)
@@ -2139,7 +2232,7 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
                         | _ -> false
                     match e with
                     | IRLet _ | IRApp _ | IRTuple _ | IRStructLit _ | IRArrayLit _ | IRTupleCons _ | IRTupleProj _
-                    | IRTupleDecons _ | IRFieldAccess _ | IRIf _ | IRSequence _ | IRAssign _ | IRCompute _ | IRPure _
+                    | IRTupleDecons _ | IRFieldAccess _ | IRIf _ | IRSequence _ | IRAssignAt _ | IRCompute _ | IRPure _
                     | IRBind _ | IRMethodFor _ | IRObjectFor _ | IRApplyCombinator _ | IRZip _ | IRExtent _ | IRRank _
                     | IRMask _ | IRGroupKeys _ | IRGroupBy _ | IRUnique _ | IRStack _ | IRJoin _
                     | IRTranspose _ | IRSlice _ | IRCurry _ | IRSubset _ | IRReverse _ | IRPolyIndex _ | IRPolyTail _

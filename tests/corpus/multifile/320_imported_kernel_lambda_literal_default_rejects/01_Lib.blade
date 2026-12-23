@@ -1,0 +1,10 @@
+// TEST: An imported kernel lambda's literal call is refused as in one module (rejects)
+// MODULE: Lib
+// Gap G302: `sc` is spliced at every kernel use, so its direct call reads the
+// text at its own literal's width -- BL3019 in one module, and now split too
+// (the split program used to answer 20).
+module Lib
+let k: Int64 = 10
+let sc = lambda(x) -> x * k
+let ys: Array<Int64 like Idx<3>> = [1, 2, 3]
+let t = method_for(ys) <@> sc |> compute

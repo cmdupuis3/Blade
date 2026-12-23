@@ -144,8 +144,9 @@ module ReplTypes =
     let private eqLineRe = Regex(@"^([A-Za-z_][A-Za-z0-9_]*) = (.*)$", RegexOptions.Compiled)
 
     /// Split a bracketed body at the commas sitting at nesting depth zero, so a
-    /// row (`[1, 2]`) or a complex cell (`(1, 0)`) stays ONE part. Depth counts
-    /// `[` and `(` alike; commas inside quotes are literal.
+    /// row (`[1, 2]`), a complex or tuple cell (`(1, 0)`) or a struct cell
+    /// (`P { a = 1, b = 2 }`) stays ONE part. Depth counts `[`, `(` and `{`
+    /// alike; commas inside quotes are literal.
     let private splitTopLevelCommas (inner: string) : string list =
         let parts = ResizeArray<string>()
         let cur = System.Text.StringBuilder()
@@ -158,8 +159,8 @@ module ReplTypes =
             elif inQuotes then cur.Append(c) |> ignore
             else
                 match c with
-                | '[' | '(' -> depth <- depth + 1; cur.Append(c) |> ignore
-                | ']' | ')' -> depth <- depth - 1; cur.Append(c) |> ignore
+                | '[' | '(' | '{' -> depth <- depth + 1; cur.Append(c) |> ignore
+                | ']' | ')' | '}' -> depth <- depth - 1; cur.Append(c) |> ignore
                 | ',' when depth = 0 ->
                     parts.Add(cur.ToString())
                     cur.Clear() |> ignore

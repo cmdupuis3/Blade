@@ -1597,8 +1597,8 @@ let luSolveArray (lu: BladeArray) (piv: BladeArray) (rhs: BladeArray) (transpose
 
 /// eigh(S) -> (Q, LAM): symmetric eigendecomposition by cyclic two-sided
 /// Jacobi. Q's columns are the eigenvectors, LAM is descending, each Q column
-/// sign-fixed so the first row attaining the maximum |entry| is positive --
-/// the conventions `MathDecls.eighDecl` / `blade_lapack`'s `emit_values_desc`
+/// sign-fixed so its leading component is positive (`MathDecls.leadingFraction`)
+/// -- the conventions `MathDecls.eighDecl` / `blade_lapack`'s `emit_values_desc`
 /// / `emit_vectors_desc` document and reproduce.
 ///
 /// A DELIBERATE COPY of `BladeMath.Jacobi.eigh` (oracles/math/Jacobi.fs), not a
@@ -1684,15 +1684,14 @@ let eighArrays (operand: BladeArray) (outType: IRType) : BladeArray * BladeArray
                 perm[j + 1] <- a
     let lam = Array.init n (fun k -> ld[perm[k]])
     let qm = Array2D.init n n (fun i j -> qm[i, perm[j]])
-    // Sign fix: first row attaining max |entry| per column made positive.
+    // Sign fix: each column's leading component made positive.
     for j in 0 .. n - 1 do
         let mutable bigv = 0.0
+        for i in 0 .. n - 1 do bigv <- max bigv (abs (qm[i, j]))
+        let lead = Blade.Math.Decls.leadingFraction * bigv
         let mutable best = 0
-        for i in 0 .. n - 1 do
-            let mag = abs (qm[i, j])
-            if mag > bigv then
-                best <- i
-                bigv <- mag
+        for i in n - 1 .. -1 .. 0 do
+            if abs (qm[i, j]) >= lead then best <- i
         let flip = if qm[best, j] < 0.0 then -1.0 else 1.0
         for i in 0 .. n - 1 do qm[i, j] <- qm[i, j] * flip
     let qOut = allocDense qTy.ElemType qTy.IndexTypes [| int64 n; int64 n |]
@@ -2281,7 +2280,7 @@ let private forEachCoordRowMajor (extents: int64[]) (f: int64 list -> unit) : un
 /// byte-identical to it. `innerBound` takes the outer coordinate because a
 /// compact group's row shrinks with it (`extents[1] - i`, minus one more when
 /// the group is strict); a dense pair ignores its argument.
-let private emitNested2 (sb: StringBuilder) (name: string) (arr: BladeArray) (et: ElemType)
+let private emitNested2 (sb: StringBuilder) (name: string) (arr: BladeArray) (cell: Value -> string)
                         (outerBound: int64) (innerBound: int64 -> int64) : unit =
     sb.Append(name).Append(" = [") |> ignore
     let mutable i = 0L
@@ -2293,7 +2292,7 @@ let private emitNested2 (sb: StringBuilder) (name: string) (arr: BladeArray) (et
         while j < innerBound i do
             if not first then sb.Append(", ") |> ignore
             first <- false
-            sb.Append(formatCell et (readCell arr [ i; j ])) |> ignore
+            sb.Append(cell (readCell arr [ i; j ])) |> ignore
             j <- j + 1L
         sb.Append("]") |> ignore
         i <- i + 1L
@@ -2303,27 +2302,32 @@ let private emitNested2 (sb: StringBuilder) (name: string) (arr: BladeArray) (et
 /// newline. Rank 2 goes through emitNested2 -- see its twin's note on why only
 /// that rank nests. The twin of CodeGen.genPrintArrayFlat, byte-identical for
 /// any rank (the coord walk is rank-generic).
-let private emitFlat (sb: StringBuilder) (name: string) (arr: BladeArray) (et: ElemType) : unit =
+let private emitFlat (sb: StringBuilder) (name: string) (arr: BladeArray) (cell: Value -> string) : unit =
     if arr.Extents.Length = 2 then
-        emitNested2 sb name arr et (arr.Extents[0]) (fun _ -> arr.Extents[1])
+        emitNested2 sb name arr cell (arr.Extents[0]) (fun _ -> arr.Extents[1])
     else
     sb.Append(name).Append(" = [") |> ignore
     let mutable first = true
     forEachCoordRowMajor arr.Extents (fun coords ->
         if not first then sb.Append(", ") |> ignore
         first <- false
-        sb.Append(formatCell et (readCell arr coords)) |> ignore)
+        sb.Append(cell (readCell arr coords)) |> ignore)
     sb.Append("]").Append('\n') |> ignore
 
 /// The value text a DENSE array prints as -- emitFlat's `[...]` without the
-/// `name = ` framing or the newline. A struct's array-typed field prints this
-/// (the twin of CodeGen.genPrintFieldArray).
-let formatDenseArrayText (arr: BladeArray) (et: ElemType) : string =
+/// `name = ` framing or the newline, `cell` spelling each element. An
+/// array-typed struct field or tuple component prints this (the twin of
+/// CodeGen.genPrintFieldCells).
+let formatDenseCellsText (arr: BladeArray) (cell: Value -> string) : string =
     let sb = StringBuilder()
-    emitFlat sb "" arr et
+    emitFlat sb "" arr cell
     let s = sb.ToString()
     // emitFlat wrote `" = " + text + "\n"` for the empty name.
     s.Substring(3, s.Length - 4)
+
+/// formatDenseCellsText over scalar elements.
+let formatDenseArrayText (arr: BladeArray) (et: ElemType) : string =
+    formatDenseCellsText arr (formatCell et)
 
 /// Symmetric-aware print: mirrors CodeGen.genPrintArraySymAware (CodeGen.fs:9791)
 /// exactly. Iterates the compact (triangular/strict-triangular) index space in
@@ -2331,7 +2335,7 @@ let formatDenseArrayText (arr: BladeArray) (et: ElemType) : string =
 /// `extents[d] - sum(prior group vars) - a*strictConst` (strictConst 1 for
 /// antisym, 0 for sym/Hermitian) -- reading each raw stored cell (canonical by
 /// construction, no fold needed). Framing matches the flat printer.
-let private emitSymAware (sb: StringBuilder) (name: string) (arr: BladeArray) (et: ElemType) : unit =
+let private emitSymAware (sb: StringBuilder) (name: string) (arr: BladeArray) (cell: Value -> string) : unit =
     // Per-dimension descriptor in flattened order: (dimIdx, priorGroupDims, strictConst).
     let dims = ResizeArray<int * int list * int>()
     let mutable dimIdx = 0
@@ -2361,7 +2365,7 @@ let private emitSymAware (sb: StringBuilder) (name: string) (arr: BladeArray) (e
     if rank < 1 || rank > 8 then
         sb.Append(name).Append(" = <rank-").Append(string rank).Append(" array>").Append('\n') |> ignore
     elif rank = 2 then
-        emitNested2 sb name arr et (boundAt 0 [| 0L; 0L |]) (fun i -> boundAt 1 [| i; 0L |])
+        emitNested2 sb name arr cell (boundAt 0 [| 0L; 0L |]) (fun i -> boundAt 1 [| i; 0L |])
     else
         sb.Append(name).Append(" = [") |> ignore
         let coords : int64[] = Array.zeroCreate rank
@@ -2370,7 +2374,7 @@ let private emitSymAware (sb: StringBuilder) (name: string) (arr: BladeArray) (e
             if d = rank then
                 if not first then sb.Append(", ") |> ignore
                 first <- false
-                sb.Append(formatCell et (readCell arr (List.ofArray coords))) |> ignore
+                sb.Append(cell (readCell arr (List.ofArray coords))) |> ignore
             else
                 let (dIdx, priorDims, strictConst) = dims[d]
                 let sub = (priorDims |> List.sumBy (fun pd -> coords[pd])) + int64 (List.length priorDims * strictConst)
@@ -2402,13 +2406,15 @@ let rec private raggedFlatValues (s: Store) : Value list =
 /// genPrintStatements' compound arm, byte-identical to it. `nested` (from
 /// CodeGen.compoundPrintShape) prints one row of `TrailingStride` cells per
 /// present compound cell; otherwise the whole compact buffer is one flat run.
-let printCompoundCells (name: string) (cv: CompoundValue) (nested: bool) (sb: StringBuilder) : unit =
-    let et =
-        match elemThrough cv.ElemType with
-        | Some et -> et
-        | None -> raise (ArrayOpUnsupported $"print: compound '{name}' of non-scalar element type")
+/// `aggregate`: the cell text of a tuple or struct element (None for scalars).
+let printCompoundCells (name: string) (cv: CompoundValue) (nested: bool) (aggregate: (Value -> string) option) (sb: StringBuilder) : unit =
+    let text =
+        match aggregate, elemThrough cv.ElemType with
+        | Some f, _ -> f
+        | None, Some et -> formatCell et
+        | None, None -> raise (ArrayOpUnsupported $"print: compound '{name}' of non-scalar element type")
     let cells = raggedFlatValues cv.Data |> Array.ofList
-    let cell (k: int64) = if k < int64 cells.Length then formatCell et (cells[int k]) else formatCell et (zeroOfElemTy cv.ElemType)
+    let cell (k: int64) = text (if k < int64 cells.Length then cells[int k] else zeroOfElemTy cv.ElemType)
     sb.Append(name).Append(" = [") |> ignore
     if nested then
         for r in 0L .. cv.Cardinality - 1L do
@@ -2427,13 +2433,19 @@ let printCompoundCells (name: string) (cv: CompoundValue) (nested: bool) (sb: St
 /// Print a top-level ARRAY binding to `sb`, byte-matching the compiled binary.
 /// Dense scalar-element arrays (flat 1-3, grid 4, placeholder) via the flat
 /// emitters; symmetric/antisym/Hermitian (rank 2-8) via emitSymAware; ragged
-/// literals stream their flat backing buffer; non-scalar element arrays raise
-/// ArrayOpUnsupported (LATER; gate SKIPs).
-let printArrayBinding (b: IRBinding) (arr: BladeArray) (sb: StringBuilder) : unit =
+/// literals stream their flat backing buffer. `aggregate` spells one element of
+/// a tuple or struct array (Print.fs: formatAggregate over the element's print
+/// form); without it a non-scalar element raises ArrayOpUnsupported.
+let printArrayBinding (b: IRBinding) (arr: BladeArray) (aggregate: (Value -> string) option) (sb: StringBuilder) : unit =
     match stripUnits b.Type with
     | ArrayElem arrType ->
-        match elemThrough arrType.ElemType with
-        | Some et when isPrintableScalarEt et ->
+        let cellText =
+            match aggregate, elemThrough arrType.ElemType with
+            | Some f, _ -> Some f
+            | None, Some et when isPrintableScalarEt et -> Some (formatCell et)
+            | _ -> None
+        match cellText with
+        | Some cell ->
             match arr.Data with
             // A ragged / DepIdx literal AND a group_by result (or a copy of
             // one: `let h = g` shares the SRagged value) print their rows
@@ -2457,7 +2469,7 @@ let printArrayBinding (b: IRBinding) (arr: BladeArray) (sb: StringBuilder) : uni
                     |> List.truncate (int (lens[i]))
                     |> List.iteri (fun j v ->
                         if j > 0 then sb.Append(", ") |> ignore
-                        sb.Append(formatCell et v) |> ignore)
+                        sb.Append(cell v) |> ignore)
                     sb.Append("]") |> ignore)
                 sb.Append("]").Append('\n') |> ignore
             | _ ->
@@ -2472,17 +2484,17 @@ let printArrayBinding (b: IRBinding) (arr: BladeArray) (sb: StringBuilder) : uni
                     let cells = wreathCellCount arr
                     for k in 0 .. cells - 1 do
                         if k > 0 then sb.Append(", ") |> ignore
-                        sb.Append(formatCell et (readCell arr [ int64 k ])) |> ignore
+                        sb.Append(cell (readCell arr [ int64 k ])) |> ignore
                     sb.Append("]").Append('\n') |> ignore
                 // Every symmetric rank routes to emitSymAware, whose internal
                 // guard prints the `<rank-N array>` placeholder past rank 8;
                 // emitFlat dense-walks EVERY rank and would misread compact
                 // storage. Same routing as CodeGen genPrintStatements.
                 elif hasSymmetry arrType.IndexTypes && rank >= 2 then
-                    emitSymAware sb b.Name arr et
+                    emitSymAware sb b.Name arr cell
                 elif rank < 1 then
                     sb.Append(b.Name).Append(" = <rank-0>").Append('\n') |> ignore
                 else
-                    emitFlat sb b.Name arr et
-        | _ -> raise (ArrayOpUnsupported $"print: array '{b.Name}' of non-scalar element type")
+                    emitFlat sb b.Name arr cell
+        | None -> raise (ArrayOpUnsupported $"print: array '{b.Name}' of non-scalar element type")
     | _ -> raise (ArrayOpUnsupported $"print: binding '{b.Name}' is not an array type")

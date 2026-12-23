@@ -1,5 +1,5 @@
 // TEST: recursion rotating ten mut parameters reaches a captured array (rejects)
-// ERROR: BL4005 @ 15:1
+// ERROR: BL4005 @ 26:5
 // ERROR-CONTAINS: a parallel kernel (`where omp` / cuda) writes storage captured from outside it
 // Gap G41, Codex review W2F-6 finding 23: `f` writes its first parameter at
 // n = 0 and otherwise rotates its ten `mut` parameters, feeding the captured G

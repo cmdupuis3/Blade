@@ -682,6 +682,43 @@ let expand (program: Program) : Result<Program, Blade.Diagnostics.Diagnostic lis
     |> Result.mapError (fun msg ->
         [ Blade.Diagnostics.mkError "BL4002" (Blade.Diagnostics.Codes.phaseOfCode "BL4002") (Blade.Ast.synthSpan ()) msg ])
 
+/// Every expression a declaration evaluates: a binding's value, a function's
+/// (or method's) body and parameter defaults, a type's constraints.
+let private scopesOf (d: Decl) : Expr list =
+    let fnScopes (f: FunctionDecl) = f.Body :: (f.Params |> List.choose (_.Default))
+    match d with
+    | DeclLet b | DeclStatic b -> [ b.Value ]
+    | DeclFunction f -> fnScopes f
+    | DeclImpl impl -> impl.Methods |> List.collect fnScopes
+    | DeclType (TyDeclStruct (_, _, _, cs, _)) | DeclType (TyDeclMutualGroup (_, cs)) -> cs
+    | DeclType _ | DeclInterface _ | DeclUnit _ | DeclImport _ -> []
+
+/// THE `__` NAMES THE AUTHOR WROTE (G409): every such variable the program
+/// USES, in any module, read off the program AS PARSED -- before a pass that
+/// mints names of its own has run. `__` is the prefix of every name the
+/// compiler mints, but the author may write it too, so provenance is recorded
+/// here, once, and asked of IRBuilder.IsCompilerName. A variable's use is
+/// what is collected: a binding nothing names is subscripted, written and
+/// called nowhere. The parser mints one variable itself, the parameter of an
+/// operand section (`(+ s)`); its uses carry the whole section's span, where
+/// a written name's span is the name's own characters.
+let reservedNamesWritten (program: Program) : System.Collections.Generic.HashSet<string> =
+    let acc = System.Collections.Generic.HashSet<string>()
+    let isSectionParameter (n: string) (sp: Span) =
+        n = Blade.Ast.sectionParameterName
+        && not (sp.StartLine = sp.EndLine && sp.EndCol - sp.StartCol = n.Length)
+    let rec scan (e: Expr) =
+        mapExprPre (fun x ->
+            (match x.Kind with
+             | ExprKind.ExprVar n when n.StartsWith "__" && not (isSectionParameter n x.Span) -> acc.Add n |> ignore
+             // (mapExprPre does not descend into parameter defaults)
+             | ExprKind.ExprLambda (ps, _, _) -> ps |> List.choose (_.Default) |> List.iter scan
+             | _ -> ())
+            None) e |> ignore
+    for m in program.Modules do
+        for d in m.Decls do scopesOf d.Value |> List.iter scan
+    acc
+
 /// EVERY NAME A PROGRAM ASSIGNS (`x = ..`, `A(i) = ..`, `p.f = ..`, in any
 /// module, declaration, block or lambda): the one test of "this binding is
 /// never reassigned" that every body table a prover reads (the type checker's
@@ -704,14 +741,6 @@ let assignedNamesOf (decls: Located<Decl> list) : System.Collections.Generic.Has
             | StmtAssign (l, _, _) -> rootName l |> Option.iter (acc.Add >> ignore)
             | StmtForIn (_, _, body) -> stmts body
             | _ -> ()
-    let scopesOf (d: Decl) : Expr list =
-        let fnScopes (f: FunctionDecl) = f.Body :: (f.Params |> List.choose (_.Default))
-        match d with
-        | DeclLet b | DeclStatic b -> [ b.Value ]
-        | DeclFunction f -> fnScopes f
-        | DeclImpl impl -> impl.Methods |> List.collect fnScopes
-        | DeclType (TyDeclStruct (_, _, _, cs, _)) | DeclType (TyDeclMutualGroup (_, cs)) -> cs
-        | DeclType _ | DeclInterface _ | DeclUnit _ | DeclImport _ -> []
     for d in decls do
         for e in scopesOf d.Value do
             mapExprPre (fun x ->

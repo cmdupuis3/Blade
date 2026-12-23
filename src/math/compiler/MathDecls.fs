@@ -203,6 +203,37 @@ let ifE (c, t, f) = syn (ExprIf (c, t, f))
 let blockE (stmts, fin) = syn (ExprBlock (stmts, fin))
 let tupleE (xs: Expr list) = syn (ExprTuple xs)
 
+/// THE SIGN CONVENTION of a singular or eigen vector (G342; formalism 6.3): the LEADING component -- the first one whose
+/// magnitude is at least this fraction of the vector's largest -- is positive. A singular or eigen vector is defined only
+/// up to its sign, so the rule must not read a quantity rounding decides:
+///   * "the largest component is positive" does: a matrix with any structure has vectors with several components of ONE
+///     magnitude ((-1, 1, 1)/sqrt 3), and which of them rounds largest depends on the build's contraction;
+///   * so does a fraction such as 1/2: (1, -2, 1)/sqrt 6 sits exactly on it.
+/// Some vector sits on the boundary of any rule. 1/e puts it where no matrix a program can hold has one: the component
+/// ratios of an eigenvector are algebraic over the matrix's entries, floats are rational, and 1/e is not algebraic. The
+/// chosen component is at least 1/e of the largest, so its own sign is far above rounding. Low rather than near 1,
+/// because the sampled lobes of an oscillating vector have peaks at every ratio just under 1.
+///
+/// One constant for every route: the generated svd / eigh below, the interpreter's `eighArrays`, and
+/// `blade_lapack.hpp`'s `kLeadingFraction`; `oracles/math/Jacobi.fs` (a separate project) restates it.
+let leadingFraction = 0.36787944117144233
+
+/// Statements binding `flip` (a fresh let) to the factor, 1 or -1, that makes the vector `cellAt i` (i < n) follow the
+/// convention: one scan for the largest magnitude, one down to the leading component. `bigv` (float) and `best` (Int64)
+/// are the caller's hoisted scratch muts. An all-zero vector keeps its sign.
+let leadingSignFlip (p: Prec) (flip: string) (n: int) (cellAt: Expr -> Expr) : Stmt list =
+    let fLit = fLitP p
+    [ sAssign (v "bigv") (fLit 0.0)
+      sFor "i" 0 n
+        [ sLet "mag" (absE (cellAt (v "i")))
+          sAssign (v "bigv") (ifE (cmp OpGt (v "mag") (v "bigv"), v "mag", v "bigv")) ]
+      sLet "lead" (mul (fLit leadingFraction) (v "bigv"))
+      sAssign (v "best") (iLit 0)
+      sFor "ii" 0 n
+        [ sLet "i" (sub (iLit (n - 1)) (v "ii"))
+          sAssign (v "best") (ifE (cmp OpGe (absE (cellAt (v "i"))) (v "lead"), v "i", v "best")) ]
+      sLet flip (ifE (cmp OpLt (cellAt (v "best")) (fLit 0.0), syn (ExprUnaryOp (OpNeg, fLit 1.0)), fLit 1.0)) ]
+
 /// The descending order svd / eigh / eig return their values (and value-carrying columns) in: STABLE -- descending by
 /// the key, equal keys in EXTRACTION order (the order the algorithm produced them before the sort; R26). Fills the mut
 /// Int64 work array `perm` (n cells, `zerosIntLit`, declared by the caller) so that output position kk takes extracted
@@ -241,8 +272,10 @@ let stableDescPerm (perm: string) (n: int) (keyAt: Expr -> Expr) : Stmt list =
 /// a=|wp|^2, b=|wq|^2, c=wp.wq via the stable smaller-root formula (t^2 + 2*zeta*t - 1 = 0, zeta=(b-a)/2c); a pair with
 /// |c| <= 1e-15*sqrt(a)*sqrt(b) guards (split roots: sqrt(a*b) overflows once the entries pass ~1e77, which froze every
 /// pair as converged and returned non-orthogonal factors) to the identity through if-EXPRESSIONS. V accumulates the same column rotations from an
-/// identity. Post: S = column norms, ordered by `stableDescPerm` and gathered into S / U / V, U = normalized columns, sign fix (first
-/// row attaining max |entry| per U column made positive; U and V columns flip together).
+/// identity. Post: S = column norms, ordered by `stableDescPerm` and gathered into S / U / V, U = normalized columns, sign fix
+/// (`leadingSignFlip` on each V column; U and V columns flip together, so U*diag(S)*V^T is unchanged). V decides, not U: V's
+/// column is a unit vector as accurate as its singular value is separated, while U's is A*v/sigma -- rounding noise, or
+/// zero, for the null directions of a rank-deficient operand (centered data has one), whose V column is still well defined.
 ///
 /// Scratch muts are hoisted to the top and re-zeroed per use (no `let mut` inside loop bodies).
 let svdDecl (p: Prec) (name: string) (m: int) (n: int) (sweeps: int) : FunctionDecl =
@@ -340,27 +373,22 @@ let svdDecl (p: Prec) (name: string) (m: int) (n: int) (sweeps: int) : FunctionD
             @ [
               sLetMut "s" (zerosLit n)
               sFor "j" 0 n [ sAssign (idx "s" (v "j")) (idx "sraw" (idx "perm" (v "j"))) ]
-              // U = normalized columns, gathered: U's column j is w's column perm(j) (zero sigma -> zero column, documented)
+              // the factors, gathered: column j of U and of V is column perm(j) of w and of vv, both flipped by the sign
+              // V's column decides. Two loops, U first: w is dead before V's pool is made, so the peak holds w, vv and u
+              // or vv, u and vs, never all four (one n x n pool less than a single loop; the flip is read twice, n cells
+              // each time). U is normalized (zero sigma -> zero column, documented)
               sLetMut "u" (zerosLit (m * n))
               sFor "j" 0 n
-                [ sLet "pc" (idx "perm" (v "j"))
-                  sLet "inv" (ifE (cmp OpGt (idx "s" (v "j")) (fLit p.Tiny),
-                                      divE (fLit 1.0) (idx "s" (v "j")), fLit 0.0))
-                  sFor "i" 0 m [ sAssign (uAt (v "i") (v "j")) (mul (wAt (v "i") (v "pc")) (v "inv")) ] ]
-              // sign fix: first row attaining max |entry| per U column made positive; U and V columns flip together
-              // (first-max); V's column j is gathered from vv's column perm(j) as it is flipped
+                ([ sLet "pc" (idx "perm" (v "j")) ]
+                 @ leadingSignFlip p "flip" n (fun i -> vAt i (v "pc"))
+                 @ [ sLet "inv" (ifE (cmp OpGt (idx "s" (v "j")) (fLit p.Tiny),
+                                         divE (v "flip") (idx "s" (v "j")), fLit 0.0))
+                     sFor "i" 0 m [ sAssign (uAt (v "i") (v "j")) (mul (wAt (v "i") (v "pc")) (v "inv")) ] ])
               sLetMut "vs" (zerosLit (n * n))
               sFor "j" 0 n
-                [ sAssign (v "bigv") (fLit 0.0)
-                  sAssign (v "best") (iLit 0)
-                  sFor "i" 0 m
-                    [ sLet "mag" (absE (uAt (v "i") (v "j")))
-                      sAssign (v "best") (ifE (cmp OpGt (v "mag") (v "bigv"), v "i", v "best"))
-                      sAssign (v "bigv") (ifE (cmp OpGt (v "mag") (v "bigv"), v "mag", v "bigv")) ]
-                  sLet "flip" (ifE (cmp OpLt (uAt (v "best") (v "j")) (fLit 0.0), negOne, fLit 1.0))
-                  sLet "pc" (idx "perm" (v "j"))
-                  sFor "i" 0 m [ sAssign (uAt (v "i") (v "j")) (mul (uAt (v "i") (v "j")) (v "flip")) ]
-                  sFor "i" 0 n [ sAssign (flat "vs" n (v "i") (v "j")) (mul (vAt (v "i") (v "pc")) (v "flip")) ] ]
+                ([ sLet "pc" (idx "perm" (v "j")) ]
+                 @ leadingSignFlip p "flip" n (fun i -> vAt i (v "pc"))
+                 @ [ sFor "i" 0 n [ sAssign (flat "vs" n (v "i") (v "j")) (mul (vAt (v "i") (v "pc")) (v "flip")) ] ])
               // assemble rank-2 outputs as named lets: array literals are NOT supported inside a tuple (codegen IRArrayLit gap)
               sLet "uo" (nestedFromFlat "u" m n)
               sLet "vo" (nestedFromFlat "vs" n n) ],
@@ -379,7 +407,7 @@ let svdDecl (p: Prec) (name: string) (m: int) (n: int) (sweeps: int) : FunctionD
 /// guards to the identity (the tiny absolute floor keeps the guard alive on indefinite/zero diagonals; the roots are split
 /// so the product cannot overflow at large scale). Each rotation updates AW's
 /// columns AND rows (AW <- R^T AW R) and accumulates the column rotation into QM. Post: eigenvalues = diagonal,
-/// ordered by `stableDescPerm` and gathered into LAM / Q, sign fix on Q's columns (first row attaining max |entry| made positive).
+/// ordered by `stableDescPerm` and gathered into LAM / Q, sign fix on Q's columns (`leadingSignFlip`).
 /// Mirrors math/Jacobi.fs `eigh` operation-for-operation, so values agree to the ulp.
 let eighDecl (p: Prec) (name: string) (n: int) (sweeps: int) : FunctionDecl =
     let fLit = fLitP p
@@ -468,15 +496,9 @@ let eighDecl (p: Prec) (name: string) (n: int) (sweeps: int) : FunctionDecl =
               // sign fix on the eigenvector columns: Q's column j is QM's column perm(j), gathered as it is flipped
               sLetMut "qs" (zerosLit (n * n))
               sFor "j" 0 n
-                [ sLet "pc" (idx "perm" (v "j"))
-                  sAssign (v "bigv") (fLit 0.0)
-                  sAssign (v "best") (iLit 0)
-                  sFor "i" 0 n
-                    [ sLet "mag" (absE (qAt (v "i") (v "pc")))
-                      sAssign (v "best") (ifE (cmp OpGt (v "mag") (v "bigv"), v "i", v "best"))
-                      sAssign (v "bigv") (ifE (cmp OpGt (v "mag") (v "bigv"), v "mag", v "bigv")) ]
-                  sLet "flip" (ifE (cmp OpLt (qAt (v "best") (v "pc")) (fLit 0.0), negOne, fLit 1.0))
-                  sFor "i" 0 n [ sAssign (flat "qs" n (v "i") (v "j")) (mul (qAt (v "i") (v "pc")) (v "flip")) ] ]
+                ([ sLet "pc" (idx "perm" (v "j")) ]
+                 @ leadingSignFlip p "flip" n (fun i -> qAt i (v "pc"))
+                 @ [ sFor "i" 0 n [ sAssign (flat "qs" n (v "i") (v "j")) (mul (qAt (v "i") (v "pc")) (v "flip")) ] ])
               // tuple-of-variables boundary (IRArrayLit-in-tuple gap)
               sLet "qo" (nestedFromFlat "qs" n n) ],
             Some (tupleE [ v "qo"; v "lam" ]))

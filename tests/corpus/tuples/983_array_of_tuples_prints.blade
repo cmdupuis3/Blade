@@ -1,0 +1,22 @@
+// TEST: An array of tuples prints, each cell spelled like its literal
+// It used to print NOTHING in every lane (the C++ emitter left a comment,
+// "std::tuple has no operator<<"), so a program whose result was such an array
+// said nothing about it. Formalism 3.9: printing agrees with the literal.
+let ts = [(1, 2.5), (3, 4.5)]
+// EXPECT: ts = [(1, 2.5), (3, 4.5)]
+let flags = [("one", true), ("two", false)]
+// EXPECT: flags = [(one, true), (two, false)]
+let nested = [((1, 2.5), "a"), ((3, 4.5), "b")]
+// EXPECT: nested = [((1, 2.5), a), ((3, 4.5), b)]
+let one = [(7, 8.0, 9)]
+// EXPECT: one = [(7, 8.0, 9)]
+
+// A map's result, an array inside a cell, and a deferred map a read forces.
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let m = method_for(xs) <@> lambda(x) -> (x, [x, x + 1.0]) |> compute
+// EXPECT: m = [(1.0, [1.0, 2.0]), (2.0, [2.0, 3.0]), (3.0, [3.0, 4.0])]
+let g = method_for(xs) <@> lambda(x) -> (x > 1.5, 1)
+let (big, k) = g(1)
+// EXPECT: g = [(false, 1), (true, 1), (true, 1)]
+// EXPECT: big = true
+// EXPECT: k = 1

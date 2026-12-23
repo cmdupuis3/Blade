@@ -1,0 +1,10 @@
+// TEST: Scalar Spelled With Two Underscores Applied (rejects)
+// ============================================================================
+// G409. `__` prefixes every name the compiler mints, and the author may write it
+// too. A subscript of an array so named was taken for the compiler's own walk and
+// never checked; whose a name is is now read off the program as written.
+// ... and a scalar was accepted as an array, which the C++ compiler refused.
+let ks: Array<Int64 like Idx<2>> = [5, 9]
+let __x = ks(0)
+let r = __x(0)
+// ERROR: BL3003 @ 8:13

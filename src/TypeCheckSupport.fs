@@ -850,6 +850,21 @@ let rec isLiteralOnly (subst: Subst) (e: TypedExpr) : bool =
 let literalOnlyElem (subst: Subst) (e: TypedExpr) : ElemType option =
     if isLiteralOnly subst e then loElem subst e else None
 
+/// A literal-only expression whose width an ASCRIPTION fixed (`(0.1 : Float32)`,
+/// the owner's ruling on G567): a statement-less block around it. The ascription
+/// is the literal's nearest context, so nothing outside retypes it -- the block
+/// is not literal-only -- and a cast around it converts the value it names.
+/// Zonk drops the block; an inference-time reader of a literal's VALUE looks
+/// through it with `throughFixedLiteral`.
+let fixedLiteral (e: TypedExpr) : TypedExpr =
+    mkTypedSpan (TExprBlock ([], Some e)) e.Type e.Span
+
+/// The literal under `fixedLiteral`; any other expression as it is.
+let rec throughFixedLiteral (e: TypedExpr) : TypedExpr =
+    match e.Kind with
+    | TExprBlock ([], Some inner) -> throughFixedLiteral inner
+    | _ -> e
+
 /// Retype a literal-only tree to `target` (same class; a complex target
 /// retypes `complex(LO, LO)` with its components at the component width).
 /// None when the tree is not literal-only, the class differs, or a literal
@@ -1706,9 +1721,11 @@ let internal slotPerArg (arrTy: IRArrayType) : IRIndexType list =
 /// diagnostic the user cannot act on is noise. The ERROR arms are unaffected
 /// -- only the advisory warning is suppressed, and only on names the surface
 /// grammar reserves for the compiler.
-let internal isSynthesizedBuffer (tArr: TypedExpr) : bool =
+/// (A `__` name the AUTHOR wrote is no synthesized buffer:
+/// IRBuilder.IsCompilerName, G409.)
+let internal isSynthesizedBuffer (env: TypeEnv) (tArr: TypedExpr) : bool =
     match tArr.Kind with
-    | TExprVar (name, _, _) -> name.StartsWith "__"
+    | TExprVar (name, _, _) -> env.Shared.Builder.IsCompilerName name
     | _ -> false
 
 /// The INDEX twin of `isSynthesizedBuffer`: a subscript that mentions a
@@ -1721,10 +1738,10 @@ let internal isSynthesizedBuffer (tArr: TypedExpr) : bool =
 /// land on. The surface grammar reserves `__` names for the compiler, so a
 /// subscript mentioning one is never the author's. Only the advisory
 /// warning is affected; the ERROR arms (a differently-tagged index) are not.
-let internal isSynthesizedIndex (tArg: TypedExpr) : bool =
+let internal isSynthesizedIndex (env: TypeEnv) (tArg: TypedExpr) : bool =
     let rec mentionsReserved (e: TypedExpr) : bool =
         match e.Kind with
-        | TExprVar (name, _, _) -> name.StartsWith "__"
+        | TExprVar (name, _, _) -> env.Shared.Builder.IsCompilerName name
         | TExprBinOp (_, _, l, r) -> mentionsReserved l || mentionsReserved r
         | TExprUnaryOp (_, x) -> mentionsReserved x
         | TExprApp (f, args) -> mentionsReserved f || args |> List.exists mentionsReserved
@@ -1993,7 +2010,7 @@ let internal coerceIndexArgs (env: TypeEnv) (paramTys: IRType list) (tArgs: Type
                     intEnumKeysOfTag env tag |> Option.map (fun ks -> (tag, ks))
                 | _ -> None
             match enumParam, IR.stripUnits (env.Shared.Subst.Resolve a.Type) with
-            | Some (tag, keys), IRTScalar (ETInt64 | ETInt32) when not (isSynthesizedIndex a) ->
+            | Some (tag, keys), IRTScalar (ETInt64 | ETInt32) when not (isSynthesizedIndex env a) ->
                 (match subscriptLiteralValue a with
                  | Some k when List.contains k keys ->
                      Ok { a with Kind = TExprLit (LitInt k); Type = IRTIdxTagged (IRTScalar ETInt64, IRefNamed tag) }
@@ -2010,7 +2027,7 @@ let internal coerceIndexArgs (env: TypeEnv) (paramTys: IRType list) (tArgs: Type
                 | Some _, _ -> Ok a
                 | None, Some e ->
                     (match IR.stripUnits (env.Shared.Subst.Resolve a.Type) with
-                     | IRTScalar (ETInt32 | ETInt64) when not (isSynthesizedIndex a) ->
+                     | IRTScalar (ETInt32 | ETInt64) when not (isSynthesizedIndex env a) ->
                          Ok (checkedIndexConversion env a (env.Shared.Subst.Resolve (paramTys[i])) tag e a.Span)
                      | _ -> Ok a)
                 | None, None -> Ok a)
@@ -2122,7 +2139,7 @@ let internal checkArrayIndexTags (env: TypeEnv) (tArr: TypedExpr) (arrTy: IRArra
     match raggedInnerLiteralError env tArr arrTy tArgs with
     | Some e -> Error e
     | None ->
-    let synthetic = isSynthesizedBuffer tArr
+    let synthetic = isSynthesizedBuffer env tArr
     let tagMismatch =
         subscriptSlotPairs arrTy tArgs
         |> List.tryPick (fun (tArg, idxType) ->
@@ -2164,7 +2181,7 @@ let internal checkArrayIndexTags (env: TypeEnv) (tArr: TypedExpr) (arrTy: IRArra
                     // IndexTagMismatchNamed, which is already BL4003.
                     // An integer into an integer-valued EnumIdx slot is a KEY,
                     // looked up and checked at run time -- nothing to advise.
-                    if not synthetic && not (isSynthesizedIndex tArg) && not (slotIsIntEnumIdx env idxType) then
+                    if not synthetic && not (isSynthesizedIndex env tArg) && not (slotIsIntEnumIdx env idxType) then
                         emitWarning env "BL4003" tArg.Span ($"Array indexed with untagged integer where slot expects tag '{tagName}'. Consider an explicit cast like `(expr : {tagName})` or iterate via `range<{tagName}>` to flow the tag automatically.")
                     None
                 | _ -> None
@@ -4108,7 +4125,7 @@ let internal judgeNumericMix (env: TypeEnv) (op: BinOp) (l: TypedExpr) (r: Typed
     // is the conversion's class refusal (BL3001, the subscript sweep), not a mix.
     let idxCastVar (e: TypedExpr) =
         match e.Kind with
-        | TExprVar (n, _, _) -> n.StartsWith indexCastBindingPrefix
+        | TExprVar (n, _, _) -> n.StartsWith indexCastBindingPrefix && env.Shared.Builder.IsCompilerName n
         | _ -> false
     if idxCastVar l || idxCastVar r then None else
     match op with
@@ -4982,6 +4999,21 @@ let internal staticExtentClash (subst: Subst) (expected: IRType) (actual: IRType
             | _ -> None)
     | _ -> None
 
+/// staticExtentClash's other half, for a type VARIABLE two arguments share
+/// (G534): does `expected` (what the variable holds) state a LITERAL length on
+/// a plain axis where `actual` has one only the run knows? For a declared
+/// extent that is the declaration's claim; for a shared variable it is only
+/// the first argument's length.
+let private literalMeetsRunTimeExtent (subst: Subst) (expected: IRType) (actual: IRType) : bool =
+    let plain (ix: IRIndexType) = ix.Rank = 1 && ix.Symmetry = SymNone && ix.IxKind = IxKPlain
+    match IR.stripUnits (subst.Resolve expected), IR.stripUnits (subst.Resolve actual) with
+    | ArrayElem ea, ArrayElem aa when ea.IndexTypes.Length = aa.IndexTypes.Length ->
+        List.exists2 (fun (ei: IRIndexType) (ai: IRIndexType) ->
+                         plain ei && plain ai
+                         && (tryEvalIntIR ei.Extent).IsSome && (tryEvalIntIR ai.Extent).IsNone)
+                     ea.IndexTypes aa.IndexTypes
+    | _ -> false
+
 /// APPLYING A VALUE THAT TAKES NO ARGUMENTS: the head's RESOLVED type, when it
 /// is a scalar, a plain Nat, or an index value under a USER-named tag, and the
 /// head is a user-written, spanned variable. Such a head was routed to the
@@ -4993,11 +5025,12 @@ let internal staticExtentClash (subst: Subst) (expected: IRType) (actual: IRType
 /// at the call, and after a kernel's parameters meet their operands
 /// (buildApplyInfo) -- never post-zonk, where a zonk-DEFAULTED Float64 (an
 /// unreadable provider store's placeholder) would be a false refusal.
-let internal nonCallableHead (subst: Subst) (f: TypedExpr) : IRType option =
+let internal nonCallableHead (env: TypeEnv) (f: TypedExpr) : IRType option =
+    let subst = env.Shared.Subst
     let userHead =
         f.Span.StartLine > 0
         && (match f.Kind with
-            | TExprVar (nm, _, _) -> not (nm.StartsWith "__")
+            | TExprVar (nm, _, _) -> not (env.Shared.Builder.IsCompilerName nm)
             | _ -> false)
     if not userHead then None
     else
@@ -7700,7 +7733,7 @@ let private tryHaloWindowRead (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExp
 /// The last attempt of dispatchAppOrIndex, reached when no other recognised the head: a head
 /// that cannot take arguments is refused; anything else is applied to a fresh result.
 let private applyUnknownHead (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr list) : TypeResult<TypedExpr> =
-    match nonCallableHead env.Shared.Subst tFunc with
+    match nonCallableHead env tFunc with
     | Some t when not (List.isEmpty tArgs) -> Error (InvalidApplication t)
     | _ ->
     // THE WRONG BRACKET (design-finding note 7, owner ruling 2026-12-19): a
@@ -8044,7 +8077,7 @@ let private appRootDeclId (env: TypeEnv) (tFunc: TypedExpr) : IRId =
 // buffers, e.g. grad()'s out-buffer ABI).
 let private mutClashOf (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr list) (rootDeclId: IRId) =
     match appRootAndOffset tFunc with
-    | Some (fname, offset) when not (fname.StartsWith "__") ->
+    | Some (fname, offset) when not (env.Shared.Builder.IsCompilerName fname) ->
         (match env.Shared.MutParamPositions.TryGetValue rootDeclId with
          | true, positions ->
              positions
@@ -8053,7 +8086,7 @@ let private mutClashOf (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr list)
                  if i < 0 || i >= tArgs.Length then None
                  else
                      match (List.item i tArgs).Kind with
-                     | TExprVar (aname, _, _) when aname.StartsWith "__" -> None
+                     | TExprVar (aname, _, _) when env.Shared.Builder.IsCompilerName aname -> None
                      | TExprVar (aname, _, _) ->
                          (match lookupVar aname env with
                           | Some info when info.Assign = MutPassable -> None
@@ -8180,7 +8213,7 @@ let private coIterClashOf (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr li
 // mutClash.
 let private mutAliasClashOf (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr list) (rootDeclId: IRId) =
     match appRootAndOffset tFunc with
-    | Some (fname, offset) when not (fname.StartsWith "__") ->
+    | Some (fname, offset) when not (env.Shared.Builder.IsCompilerName fname) ->
         (match env.Shared.MutParamPositions.TryGetValue rootDeclId with
          | true, positions ->
              let rec root (t: TypedExpr) =
@@ -8197,7 +8230,7 @@ let private mutAliasClashOf (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr 
                  if i < 0 || i >= tArgs.Length then None
                  else
                      match (List.item i tArgs).Kind with
-                     | TExprVar (aname, _, _) when not (aname.StartsWith "__") ->
+                     | TExprVar (aname, _, _) when not (env.Shared.Builder.IsCompilerName aname) ->
                          tArgs |> List.indexed |> List.tryPick (fun (j, other) ->
                              if j <> i && isArray other && root other = Some aname then
                                  Some (j, fname, i, aname)
@@ -8214,7 +8247,7 @@ let private mutAliasClashOf (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr 
 // so a callee-local or parameter that merely shares the name is not.
 let private mutGlobalClashOf (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr list) (rootDeclId: IRId) =
     match appRootAndOffset tFunc with
-    | Some (fname, offset) when not (fname.StartsWith "__") ->
+    | Some (fname, offset) when not (env.Shared.Builder.IsCompilerName fname) ->
         (match env.Shared.MutParamPositions.TryGetValue rootDeclId,
                env.Shared.FuncOuterReads.TryGetValue rootDeclId with
          | (true, positions), (true, reads) ->
@@ -8229,7 +8262,7 @@ let private mutGlobalClashOf (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr
                  if i < 0 || i >= tArgs.Length then None
                  else
                      match rootVar (List.item i tArgs) with
-                     | Some (aname, vid) when not (aname.StartsWith "__")
+                     | Some (aname, vid) when not (env.Shared.Builder.IsCompilerName aname)
                                               && reads |> List.exists (fun (_, r) -> r = vid) ->
                          Some (i, fname, aname)
                      | _ -> None)
@@ -8685,9 +8718,18 @@ let private instantiatedReturn (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedEx
     // argument's LITERAL extents, so a later argument of a
     // different length means the instance cannot say what
     // length the result has.
+    // An argument whose length only the RUN knows is a
+    // different length too, as far as this call can tell
+    // (G534): `pick(s5, d2)` returning its second argument
+    // was typed Idx<5>, and `pick(s5, d2)(4)`, judged in
+    // range against that literal, was read past d2's end.
     let extentsDisagree =
         appArgPairs pCopies (tArgs |> List.map (_.Type))
-        |> List.exists (fun (_, pTy, aTy) -> (staticExtentClash env.Shared.Subst pTy aTy).IsSome)
+        |> List.exists (fun (_, pTy, aTy) ->
+            (staticExtentClash env.Shared.Subst pTy aTy).IsSome
+            || (match pTy with
+                | IRTInfer pid when copyIds.Contains pid -> literalMeetsRunTimeExtent env.Shared.Subst pTy aTy
+                | _ -> false))
     // An ARROW PARAMETER of the callee still OPEN at this call
     // (the caller's own parameter: arrowObligationClash
     // re-recorded the application on it, so the caller's
@@ -9325,7 +9367,7 @@ and private judgeCall (env: TypeEnv) (tFunc: TypedExpr) (paramTys: IRType list) 
     // `__` exemption as mutClash.
     let synthesizedCallee =
         match appRootAndOffset tFunc with
-        | Some (fname, _) -> fname.StartsWith "__"
+        | Some (fname, _) -> env.Shared.Builder.IsCompilerName fname
         | None -> false
     let judged : (int * TypeError) option * IRType option * IRType list =
         if isVariadic || tArgs.Length < paramTys.Length || synthesizedCallee then (None, None, [])
@@ -11987,13 +12029,13 @@ let rec internal assignRootName (t: TypedExpr) : string option =
 ///     into a non-`mut` parameter (which binds ReadOnly) or a `let static`
 ///     array was accepted and then dropped.
 ///
-/// `__`-prefixed targets are exempt from BOTH rules: those names are
-/// compiler-synthesized buffers, and one of them (the leading-axis fold's row
+/// COMPILER-minted targets are exempt from BOTH rules (IRBuilder.IsCompilerName:
+/// a `__` name the author wrote is not one, G409): they are synthesized buffers, and one of them (the leading-axis fold's row
 /// accumulator) assigns a whole array on purpose. Neither rule is about
 /// generated code -- same `__` gate the BL4003 buffer checks use.
 let internal assignTargetError (env: TypeEnv) (tL: TypedExpr) : TypeError option =
     match assignRootName tL with
-    | Some name when not (name.StartsWith "__") ->
+    | Some name when not (env.Shared.Builder.IsCompilerName name) ->
         let isWholeArrayRebind =
             match tL.Kind with
             | TExprVar (_, vid, _) -> Set.contains vid env.MutArrayParams

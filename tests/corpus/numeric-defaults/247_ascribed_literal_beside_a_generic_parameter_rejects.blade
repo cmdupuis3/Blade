@@ -1,0 +1,7 @@
+// TEST: An ascribed literal does not adapt to a generic instance of the other width (rejects)
+// Gap G567: `x + 0.1` takes x's width, `x + (0.1 : Float64)` is a Float64
+// operand, and the instance T = Float32 does not meet it.
+// ERROR: BL3019
+function f(x: T) = x + (0.1 : Float64)
+let a: Float32 = 0.0
+let v = f(a)

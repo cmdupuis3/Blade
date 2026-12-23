@@ -977,7 +977,7 @@ and unitRulesForOp (op: BinOp) (lUnits: UnitSig option) (rUnits: UnitSig option)
 /// static exponent", which the caller treats as a rejection, so the cap
 /// cannot silently drop a signature.
 and staticPowExponent (e: TypedExpr) : int option =
-    match e.Kind with
+    match (throughFixedLiteral e).Kind with
     | TExprLit (LitInt n) when n >= -1024L && n <= 1024L -> Some (int n)
     | TExprLit (LitFloat f) when System.Double.IsFinite f && f = floor f && abs f <= 1024.0 ->
         Some (int f)

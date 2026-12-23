@@ -1,0 +1,16 @@
+// TEST: A named lambda means the same to two importers and through a re-export
+// MODULE: Main
+module Main
+import Mid
+import Lib
+let z = Mid.op(1, 2)
+let w = reduce(Lib.ys, Mid.op)
+let v = reduce(Lib.ys, Mid.shifted)
+let q = Mid.op(Float64(1.0), Float64(2.0))
+// EXPECT: Lib.t = 6
+// EXPECT: Mid.u = 6
+// EXPECT: Mid.c = 9
+// EXPECT: z = 3
+// EXPECT: w = 6
+// EXPECT: v = 16
+// EXPECT: q = 3.0

@@ -1,5 +1,5 @@
 // TEST: parallel callback supplied as a writing lambda through a second-order call (rejects)
-// ERROR: BL4005 @ 9:1
+// ERROR: BL4005 @ 9:123
 // ERROR-CONTAINS: a parallel kernel (`where omp` / cuda) writes storage captured from outside it
 // Gap G41, Codex review W2F-7 finding 25: mutability-errors/036 with the
 // writer spelled as a lambda argument of the indirect call (a lambda is

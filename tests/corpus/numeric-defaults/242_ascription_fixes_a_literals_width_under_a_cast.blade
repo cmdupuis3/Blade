@@ -1,0 +1,43 @@
+// TEST: An ascription fixes a literal's width, and a cast around it converts that value
+// Gap G567, the owner's ruling: `Float64((0.1 : Float32))` is the Float32
+// nearest 0.1, converted exactly, the value of `Float64(Float32(0.1))`. The
+// ascription is the literal's nearest context, so the cast is not its context.
+// A cast directly over a bare literal is unchanged.
+Unit meters
+type Single = Float32
+let ascribed = Float64((0.1 : Float32))
+let casted = Float64(Float32(0.1))
+let agree = Float64((0.1 : Float32)) == Float64(Float32(0.1))
+let bare = Float64(0.1)
+let nested = Float64(((0.1 : Float32) : Float32))
+let alias = Float64((0.1 : Single))
+let quantity = Float64((0.1 : Float32<meters>))
+let whole = Float64((1.0 / 3.0 : Float32))
+let negated = Float64(-(0.1 : Float32))
+let product = Float64((0.1 : Float32) * (0.1 : Float32))
+let root = Float64(sqrt((0.1 : Float32)))
+let beside_a_literal = Float64((0.1 : Float32) + 0.2)
+let narrowed = Float64(Float32((0.1 : Float64)))
+let z = Complex128((0.1 : Float32))
+let small = Int64((7 : Int32))
+let wrapped = Int64((2147483647 : Int32) + (1 : Int32))
+let wrapped_product = Int64((100000 * 100000 : Int32))
+let wide = (2147483647 : Int64) + 1
+// EXPECT: ascribed = 0.100000001490116
+// EXPECT: casted = 0.100000001490116
+// EXPECT: agree = true
+// EXPECT: bare = 0.1
+// EXPECT: nested = 0.100000001490116
+// EXPECT: alias = 0.100000001490116
+// EXPECT: quantity = 0.100000001490116
+// EXPECT: whole = 0.333333343267441
+// EXPECT: negated = -0.100000001490116
+// EXPECT: product = 0.0100000007078052
+// EXPECT: root = 0.31622776389122
+// EXPECT: beside_a_literal = 0.300000011920929
+// EXPECT: narrowed = 0.100000001490116
+// EXPECT: z = (0.100000001490116,0.0)
+// EXPECT: small = 7
+// EXPECT: wrapped = -2147483648
+// EXPECT: wrapped_product = 1410065408
+// EXPECT: wide = 2147483648

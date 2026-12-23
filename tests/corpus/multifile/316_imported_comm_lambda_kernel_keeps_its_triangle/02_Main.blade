@@ -1,0 +1,8 @@
+// TEST: An imported lambda kernel keeps its comm claim and the packed triangle
+// MODULE: Main
+module Main
+import Lib
+let s = method_for(Lib.ys, Lib.ys) <@> Lib.m |> compute
+let total = reduce(s, (+), axes = 2)
+// EXPECT: s = [[1, 2, 3], [4, 6], [9]]
+// EXPECT: total = 36

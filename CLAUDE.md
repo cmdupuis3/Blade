@@ -590,8 +590,9 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   are single capitals (`T`, `X`). Units: lowercase physical names (`meters`, `mps`).
 - Values/functions: `snake_case` (`station_means`, `co_gain_dense`); short math scratch
   names (`k1`, `Z2`) are fine locally. Leading `__` marks internal non-API bindings.
-- `///` doc comment above a declaration; `//` banner blocks as section headers; trailing
-  `// EXPECT:` comments pin values in examples and corpus tests.
+- `///` doc comment above a declaration; `//` banner blocks as section headers; `// EXPECT:`
+  comment lines pin values in examples and corpus tests. A pin is a line of its own: one
+  written after code on the same line is not read.
 - 4-space indent inside `{ }` blocks. `where` goes between the parameter list and the return
   type (`function f(a: T^1, b: T^1) where comm(a, b) -> T^0 = ...`; after `->` it is a parse
   error).

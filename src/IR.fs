@@ -383,7 +383,16 @@ type IRExpr =
     // where to read the concrete extent from. Should not normally reach
     // codegen directly; the loop builder reads it via ExtentArrayRef.
     | IROpaqueExtent
-    | IRAssign of target: IRExpr * value: IRExpr
+    /// An assignment: a whole rebinding (`v = e`), an element, row or field
+    /// store. `loc` is the source position of the assignment (G305: the write
+    /// rules of Lowering and the lift's rebinding refusals report a refused
+    /// write there); equality-inert like every SrcLoc, and no emitter reads it.
+    /// Written and matched through the `IRAssign` constructor / view below,
+    /// which carry no location: only the builder that knows the span
+    /// (Lowering), the rebuilders that must keep it (IR.withChildren,
+    /// `withAssignParts`), an exhaustive match and the refusals name
+    /// `IRAssignAt`.
+    | IRAssignAt of target: IRExpr * value: IRExpr * loc: SrcLoc
     | IRForRange of varId: IRId * lo: IRExpr * hi: IRExpr * body: IRExpr
     /// Runtime constraint guard, statement-positioned:
     /// `if (!(cond)) { blade_rt::panic(code, message, file, line); }`.
@@ -671,6 +680,20 @@ let withAppParts (call: IRExpr) (func: IRExpr, args: IRExpr list, retType: IRTyp
     match call with
     | IRAppAt (_, _, _, loc) -> IRAppAt (func, args, retType, loc)
     | _ -> IRApp (func, args, retType)
+/// An assignment with no source location (a synthesized store): see IRAssignAt.
+let IRAssign (target: IRExpr, value: IRExpr) : IRExpr =
+    IRAssignAt (target, value, SrcLoc.Nowhere)
+/// The location-free view of an assignment: matches every IRAssignAt.
+[<return: Struct>]
+let (|IRAssign|_|) (e: IRExpr) : (IRExpr * IRExpr) voption =
+    match e with
+    | IRAssignAt (t, v, _) -> ValueSome (t, v)
+    | _ -> ValueNone
+/// The same assignment with new parts, keeping its location.
+let withAssignParts (assign: IRExpr) (target: IRExpr, value: IRExpr) : IRExpr =
+    match assign with
+    | IRAssignAt (_, _, loc) -> IRAssignAt (target, value, loc)
+    | _ -> IRAssign (target, value)
 
 type IRType = IRTypeG<IRExpr>
 type IRIndexType = IRIndexTypeG<IRExpr>
@@ -2101,6 +2124,17 @@ type IRBuilder() =
         id
 
     member _.CurrentId() = nextId
+    /// The `__` names the program's AUTHOR wrote, in any module
+    /// (Unfold.reservedNamesWritten over the program as parsed, set by
+    /// TypeCheck.checkProgram). The compiler mints names under the same
+    /// prefix, so a spelling alone never says whose a binding is (G409).
+    member val WrittenReservedNames = System.Collections.Generic.HashSet<string>() with get
+    /// Is `name` a name the COMPILER minted: under the `__` prefix, and not
+    /// written by the author? The test every rule that stands down on a
+    /// compiler-made binding asks. A name both wrote answers false -- the
+    /// binding is judged as the author's.
+    member this.IsCompilerName(name: string) : bool =
+        name.StartsWith "__" && not (this.WrittenReservedNames.Contains name)
     /// Raise the id floor so ids minted here can never collide with ids
     /// minted by an earlier builder (codegen builds a fresh IRBuilder and
     /// must not reuse typecheck/lowering-era ids -- a synthetic binding
@@ -2662,7 +2696,7 @@ let (|ExprShape|) (expr: IRExpr) : IRExpr list * (IRExpr list -> IRExpr) =
     | IRProdSum args -> args, (fun args' -> IRProdSum args')
     | IRPolyIndex (p, i) -> [p; i], (function [p'; i'] -> IRPolyIndex (p', i') | _ -> badChildren "IRPolyIndex")
     | IRPolyTail (p, drop) -> [p], (function [p'] -> IRPolyTail (p', drop) | _ -> badChildren "IRPolyTail")
-    | IRAssign (t, v) -> [t; v], (function [t'; v'] -> IRAssign (t', v') | _ -> badChildren "IRAssign")
+    | IRAssignAt (t, v, loc) -> [t; v], (function [t'; v'] -> IRAssignAt (t', v', loc) | _ -> badChildren "IRAssign")
     | IRConstraintCheck (c, code, msg, sp) -> [c], (function [c'] -> IRConstraintCheck (c', code, msg, sp) | _ -> badChildren "IRConstraintCheck")
     | IRBreakIf c -> [c], (function [c'] -> IRBreakIf c' | _ -> badChildren "IRBreakIf")
     | IRReplayRow (t, r) -> [r], (function [r'] -> IRReplayRow (t, r') | _ -> badChildren "IRReplayRow")
@@ -3011,7 +3045,7 @@ let irNodeMayAbort (e: IRExpr) : bool =
     | IRRaggedLookup _ | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _
     | IROrbitClass _ | IRSegments _ | IRSegmentsGrid _ -> false
     | IRDisplayEmit _ | IRDisplayJson _ | IRDisplayNum _ | IRDisplayStr _ -> false
-    | IRAssign _ | IRForRange _ | IRBreakIf _ | IRReplayRow _ | IRBeginPoolScope _ | IRReleasePools _ -> false
+    | IRAssignAt _ | IRForRange _ | IRBreakIf _ | IRReplayRow _ | IRBeginPoolScope _ | IRReleasePools _ -> false
     | IRArrayLit _ | IRArrayNegate _ | IRArrayConjugate _ | IRContains _ -> false
     // -- may abort (checked reads, folds, factorizations, refusals) ---------
     | IRIndex _ | IRSlice _ | IRCurry _ | IRSubset _ | IRPolyIndex _ | IRPolyTail _
@@ -3142,7 +3176,7 @@ let rec isFreshPoolFormWith (appFresh: IRExpr -> bool) (e: IRExpr) : bool =
     | IRUngroupGrid _ | IRUngroupRows _ | IRUngroup _ | IRGroupSizes _
     | IRPolyIndex _ | IRPolyTail _ | IRHaloUnhash _ | IRRank _ | IRExtent _
     | IRRaggedLookup _ | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _
-    | IRAssign _ | IRForRange _ | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ | IRBeginPoolScope _ | IRReleasePools _ -> false
+    | IRAssignAt _ | IRForRange _ | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ | IRBeginPoolScope _ | IRReleasePools _ -> false
 
 // Expression Mapping (bottom-up rewriter)
 
@@ -3830,7 +3864,7 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
                   let seqIdx = { Id = 0; Rank = 1; Extent = IRLit (IRLitInt (int64 exprs.Length)); Symmetry = SymNone; Tag = Some "__seq"; IxKind = IxKSeq; Kind = SDimension; Dependencies = [] }
                   mkArrayArrow [seqIdx] (IRTScalar et) None
               | _ -> elemType))
-    | IRAssign _ -> IRTUnit
+    | IRAssignAt _ -> IRTUnit
     | IRForRange _ -> IRTUnit
     | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _ -> IRTUnit
     | IRBreakIf _ | IRReplayRow _ -> IRTUnit

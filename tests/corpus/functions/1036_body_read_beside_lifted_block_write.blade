@@ -17,4 +17,4 @@ let forcing = method_for(backing) <@> lambda(e) -> e * 2.0
 // see it -- in every lane (the LLVM lane forced before the lifted write: 4.0)
 function f(x: Float64) -> Float64 = { let a = forcing(0) + { backing(0) = x; forcing(0) }; a }
 let r = f(5.0)
-// ERROR: BL4005 @ 17:1
+// ERROR: BL4005 @ 17:62

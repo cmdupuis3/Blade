@@ -298,13 +298,31 @@ let internal isDeferredForm (e: IRExpr) : bool =
 /// (`|> compute`, a stored value). Shared by the write analysis and the
 /// retention analysis (gap G221).
 let private outerDeferredValue (facts: WriteFacts) (id: IRId) : IRExpr option =
-    // WALKER: spine -- follows a read of an outer let through aliases, tuple projections, array views, tuples and let chains (the IRLift rule) to the deferred computation it runs; default None = "a stored value, nothing runs at the read": every other form is evaluated at its binding by IRLift.computeDeferredIds
-    let rec chase (seen: Set<IRId>) (x: IRExpr) =
+    // The computations each name leads to, found once per name: a chain of
+    // tuples that repeat an alias (`let p2 = (y1, y1, y1); let y2 = p2[0]; ..`)
+    // names one value along exponentially many paths (gap G270). An answer the
+    // cycle cut below shortened depends on where the chase began and is not kept.
+    let known = System.Collections.Generic.Dictionary<IRId, IRExpr list>()
+    let mutable cut = false
+    // WALKER: spine -- follows a read of an outer let through aliases, tuple projections, array views, tuples and let chains (the IRLift rule) to the deferred computation it runs; default [] = "a stored value, nothing runs at the read": every other form is evaluated at its binding by IRLift.computeDeferredIds
+    let rec chase (seen: Set<IRId>) (x: IRExpr) : IRExpr list =
         match x with
-        | IRVar (j, _) when not (seen.Contains j) ->
-            (match facts.OuterLet j with
-             | Some v -> chase (seen.Add j) v
-             | None -> None)
+        | IRVar (j, _) ->
+            (match known.TryGetValue j with
+             | true, live -> live
+             | _ when seen.Contains j ->
+                cut <- true
+                []
+             | _ ->
+                match facts.OuterLet j with
+                | None -> []
+                | Some v ->
+                    let cutBefore = cut
+                    cut <- false
+                    let live = chase (seen.Add j) v
+                    if not cut then known[j] <- live
+                    cut <- cut || cutBefore
+                    live)
         // a projection of a deferred pack runs the pack
         | IRTupleProj (b, _, _) -> chase seen b
         // an array VIEW (partial index `m(i)`, slice,
@@ -319,17 +337,21 @@ let private outerDeferredValue (facts: WriteFacts) (id: IRId) : IRExpr option =
             // every component is chased by the SAME
             // rules (names, projections, views,
             // deferred forms); a stored component
-            // (evaluated at its let) drops out
-            let live = es |> List.choose (chase seen)
-            if live.IsEmpty then None else Some (IRTuple live)
+            // (evaluated at its let) drops out, and a
+            // component named twice counts once
+            let taken = System.Collections.Generic.HashSet<IRExpr>(HashIdentity.Reference)
+            es |> List.collect (chase seen) |> List.filter taken.Add
         // a let CHAIN defers exactly when its final value does
         // (IRLift.computeDeferredIds): IRLift wraps a deferred binding this
         // way when it hoists an inline operand (`method_for([1.0, 2.0]) <@> k`);
         // the whole chain is what a read runs, prelude included
-        | IRLet (_, _, b) -> chase seen b |> Option.map (fun _ -> x)
-        | v when isDeferredForm v -> Some v
-        | _ -> None
-    facts.OuterLet id |> Option.bind (chase (Set.singleton id))
+        | IRLet (_, _, b) -> if (chase seen b).IsEmpty then [] else [ x ]
+        | v when isDeferredForm v -> [ v ]
+        | _ -> []
+    match facts.OuterLet id |> Option.map (chase (Set.singleton id)) with
+    | None | Some [] -> None
+    | Some [ one ] -> Some one
+    | Some live -> Some (IRTuple live)
 
 /// THE WRITE ANALYSIS (gaps G41 / G43; exprMayWriteWith / callableMayWriteWith): does evaluating `root` write storage
 /// that another evaluation can observe? Shared by codegen's reorder licence
@@ -413,6 +435,13 @@ let private writeAnalyzer (facts: WriteFacts) =
             s
     /// The writes of one body, as a provenance summary over its parameters.
     and walkBody (paramIdx: Map<IRId, int>) (paramNames: Map<string, int>) (body: IRExpr) : WriteProvenance =
+        let struct (s, _, _) = walkBodyAt paramIdx paramNames body
+        s
+    /// The same, with the first node found writing at all, and the first
+    /// found writing outside the body (an assignment, a call, a callable
+    /// named as a kernel): what `writeSiteOf` reports a refusal at.
+    and walkBodyAt (paramIdx: Map<IRId, int>) (paramNames: Map<string, int>) (body: IRExpr)
+        : struct (WriteProvenance * IRExpr voption * IRExpr voption) =
         let locals = System.Collections.Generic.Dictionary<IRId, IRExpr>()
         let walkedLets = System.Collections.Generic.HashSet<IRId>()
         // THE ROOTS: the body AND the extents its types carry (a range bound
@@ -487,8 +516,14 @@ let private writeAnalyzer (facts: WriteFacts) =
             | IRIndex (b, _, _) | IRFieldAccess (b, _) | IRTupleProj (b, _, _) -> targetBase b
             | other -> other
         let mutable acc = writeNone
-        let add (p: WriteProvenance) = acc <- writeJoin acc p
+        let mutable firstWrite : IRExpr voption = ValueNone
+        let mutable firstExternal : IRExpr voption = ValueNone
+        let addAt (node: IRExpr) (p: WriteProvenance) =
+            if firstWrite.IsNone && (p.External || not p.Params.IsEmpty) then firstWrite <- ValueSome node
+            if firstExternal.IsNone && p.External then firstExternal <- ValueSome node
+            acc <- writeJoin acc p
         let rec visit (e: IRExpr) =
+            let add (p: WriteProvenance) = addAt e p
             if not acc.External then
                 match e with
                 // A print-replay row (rec-print-replay v1) writes STORAGE
@@ -573,11 +608,11 @@ let private writeAnalyzer (facts: WriteFacts) =
         // writes (round 4 wave 6, the G186 diff review: a helper hiding such a
         // bound slipped past the join producer's interval audit)
         for r in roots do visit r
-        acc
-    (summaryOf, walkBody)
+        struct (acc, firstWrite, firstExternal)
+    (summaryOf, walkBody, walkBodyAt)
 
 let exprMayWriteWith (facts: WriteFacts) (root: IRExpr) : bool =
-    let (_, walkBody) = writeAnalyzer facts
+    let (_, walkBody, _) = writeAnalyzer facts
     let s = walkBody Map.empty Map.empty root
     s.External || not s.Params.IsEmpty
 
@@ -588,8 +623,29 @@ let exprMayWriteWith (facts: WriteFacts) (root: IRExpr) : bool =
 /// that treats the two differently (Lowering's parallel-body refusal: a
 /// `mut` parameter is the caller's to grant, a capture is a race).
 let callableWriteSummaryWith (facts: WriteFacts) (c: IRCallable) : WriteProvenance =
-    let (summaryOf, _) = writeAnalyzer facts
+    let (summaryOf, _, _) = writeAnalyzer facts
     summaryOf c
+
+/// WHERE a write these analyses found is written, for a refusal (G305): the
+/// span of the assignment, or of the call that makes it. `params` are the
+/// parameters `root` is a body of (a kernel's own; none for an expression), and
+/// a callable named as a kernel is followed into its body. None when the first
+/// writing node carries no location (a synthesized store, an unreadable name).
+let writeSiteOf (facts: WriteFacts) (ps: IRParam list) (root: IRExpr) : Blade.Ast.Span option =
+    let (_, _, walkBodyAt) = writeAnalyzer facts
+    let rec siteIn (seen: Set<IRId>) (ps: IRParam list) (root: IRExpr) : Blade.Ast.Span option =
+        let paramIdx = ps |> List.mapi (fun i p -> (p.VarId, i)) |> Map.ofList
+        let paramNames = ps |> List.mapi (fun i p -> (p.Name, i)) |> Map.ofList
+        let struct (_, firstWrite, firstExternal) = walkBodyAt paramIdx paramNames root
+        let located (loc: SrcLoc) = if loc.Span.StartLine > 0 then Some loc.Span else None
+        match (if firstExternal.IsSome then firstExternal else firstWrite) with
+        | ValueSome (IRAssignAt (_, _, loc)) | ValueSome (IRAppAt (_, _, _, loc)) -> located loc
+        | ValueSome n ->
+            (match facts.Resolve n with
+             | Some c when not (seen.Contains c.Id) -> siteIn (seen.Add c.Id) c.Params c.Body
+             | _ -> None)
+        | ValueNone -> None
+    siteIn Set.empty ps root
 
 /// An ABSTRACT FUNCTION VALUE for the callback table: the callables an
 /// expression may denote (`Fns`, by callable id), whether it may denote
@@ -846,7 +902,7 @@ let callbackTable (resolve: IRExpr -> IRCallable option) (funcs: IRCallable list
         |> Map.ofSeq
 
 let callableMayWriteWith (facts: WriteFacts) (c: IRCallable) : bool =
-    let (summaryOf, _) = writeAnalyzer facts
+    let (summaryOf, _, _) = writeAnalyzer facts
     let s = summaryOf c
     s.External || not s.Params.IsEmpty
 
@@ -1235,18 +1291,23 @@ let scheduleHasLifetimeBarrierIn (programFuncs: IRCallable list) (modul: IRModul
     for b in modul.Bindings do values[b.Id] <- bindingPayloadExpr modul b
     for e in (modul.Bindings |> List.map _.Value) @ ((programFuncs @ modul.Functions) |> List.map _.Body) do
         iterIRExpr (function IRLet (id, v, _) -> values[id] <- v | _ -> ()) e
-    let rec go seen e =
+    // (each name entered once per question: a second path to it finds nothing new)
+    let rec go (seen: System.Collections.Generic.HashSet<IRId>) e =
         match e with
         | IRBeginPoolScope _ | IRReleasePools _ -> true
-        | IRVar (id, _) when not (Set.contains id seen) ->
+        | IRVar (id, _) when not (seen.Contains id) ->
             match Map.tryFind id funcs with
-            | Some f -> go (Set.add id seen) f.Body
+            | Some f ->
+                seen.Add id |> ignore
+                go seen f.Body
             | None ->
                 match values.TryGetValue id with
-                | true, v when isDeferredForm v || isFunctionTyped (typeOf v) -> go (Set.add id seen) v
+                | true, v when isDeferredForm v || isFunctionTyped (typeOf v) ->
+                    seen.Add id |> ignore
+                    go seen v
                 | _ -> false
         | ExprShape (children, _) -> children |> List.exists (go seen)
-    go Set.empty
+    fun e -> go (System.Collections.Generic.HashSet<IRId>()) e
 
 /// THE COPY OF A STORED ARRAY (formalism 10.2; round K, lane k10b, design A of
 /// the lead's ruling): `a |> compute` over a STORED array `a` is that array's

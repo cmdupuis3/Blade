@@ -876,6 +876,10 @@ type Program = {
     Modules: ModuleDecl list
 }
 
+/// The parameter of the lambda an OPERAND SECTION abbreviates (`(+ s)` is
+/// `lambda(x) -> x + s`): the one variable the parser itself mints.
+let sectionParameterName = "__section_x"
+
 /// Strip a statement's StmtSpanned annotation (recursively, defensively --
 /// the parser emits exactly one layer). Walkers that don't report locations
 /// match on `unwrapStmt stmt` instead of adding a StmtSpanned arm.
@@ -991,6 +995,12 @@ let structConjuncts (fields: FieldDecl list) (declared: Expr list) : Expr list =
                 @ (b.Hi |> Option.map (fun hi -> inheritSpan hi (ExprBinOp (Elementwise, boundHiOp b, inheritSpan hi (ExprVar f.Name), hi))) |> Option.toList)
             | None -> [])
     declared @ boundConjuncts
+
+/// Does `outer` cover `inner`? (Two spans of one source file.)
+let spanContains (outer: Span) (inner: Span) : bool =
+    outer.File = inner.File
+    && (outer.StartLine, outer.StartCol) <= (inner.StartLine, inner.StartCol)
+    && (inner.EndLine, inner.EndCol) <= (outer.EndLine, outer.EndCol)
 
 /// Union of two spans: min start, max end. noSpan is the identity; the
 /// filename comes from whichever side has one.

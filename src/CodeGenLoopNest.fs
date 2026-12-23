@@ -7780,9 +7780,9 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
     match resolvedTy with
     | IRTUnit | IRTScalar ETUnit when isUnitVarRef -> []
     | IRTUnit ->
-        if isUnitExpr value && not (value.IsIRAssign || value.IsIRForRange) then
+        if isUnitExpr value && not (value.IsIRAssignAt || value.IsIRForRange) then
             []
-        elif (value.IsIRIf || value.IsIRAssign || value.IsIRForRange) && isUnitValue value then
+        elif (value.IsIRIf || value.IsIRAssignAt || value.IsIRForRange) && isUnitValue value then
             // a write under `|> compute` reaches this point as the write itself;
             // arms of different C++ types (a write, a call returning nothing)
             // are no ternary: an `if` statement, as in a function body

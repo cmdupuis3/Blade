@@ -258,7 +258,7 @@ and private expr (p: Printer) (e: IRExpr) : unit =
     | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _
     | IRSubset _ | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRUnseededSeed _ | IRNonEmptySeed _
     | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _
-    | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssign _ | IRForRange _
+    | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _
     | IRBreakIf _ | IRReplayRow _ ->
         raise (TileKeyRefused $"a `{caseName (Blade.Nullness.boxed e) typeof<IRExpr>}` node is not keyed")
 

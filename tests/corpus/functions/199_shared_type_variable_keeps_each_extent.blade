@@ -8,7 +8,7 @@
 // folded 3 of `y`'s 5 cells (`shift(x, y)` printed [-19, -18, -17]), or read
 // past the end of a shorter second argument (`both(y, x)` printed 3.8e135).
 // Now a variable bound to the same array at two extents is specialized with
-// those extents symbolic (IRMono.mergeArrayExtents): each parameter reads its
+// those extents symbolic (IRMono.mergeSharedBinding): each parameter reads its
 // own length at run time. Calls whose arguments agree still get the literal
 // extent baked in.
 // The count is taken in the row's own class (`row ^ 0`, functions/160).

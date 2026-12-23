@@ -16,6 +16,6 @@ function poke(a: mut Array<Float64 like Row>) -> Float64 = {
 }
 let r = poke(g)
 let s = reduce(g, (+))
-// ERROR: BL4005 @ 16:1
+// ERROR: BL4005 @ 16:9
 // ERROR-CONTAINS: a write through `g`, a deferred computation
 // REJECT-AT: lower

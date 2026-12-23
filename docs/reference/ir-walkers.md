@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-565 hand-written IR walkers in src/: 170 in state 2, 374 in state 3, 21 open findings, 0 unclassified.
+566 hand-written IR walkers in src/: 171 in state 2, 374 in state 3, 21 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -440,7 +440,8 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/Lowering.fs | `wjCompositionOfLocal` | 8 | 3 | spine -- a composition through let aliases; default None = "not a composition", safe because a mut-stage composition elsewhere is refused (scanV) and borrowWalk falls back to borrowKernelsOf |
 | src/Lowering.fs | `writeRulesStagesOfLocal` | 5 | 3 | spine -- stage kernels of an object_for composition; default [] for an aliased stage, safe because the mut-argument rule refuses composing a bound mut loop object (scanComp -> scanV) |
 | src/Lowering.fs | `borrowValueSuccs` | 42 | 2 | exhaustive (no default arm) |
-| src/Lowering.fs | `borrowWalk` | 121 | 2 | generic descent |
+| src/Lowering.fs | `borrowStoreIn` | 22 | 2 | generic descent |
+| src/Lowering.fs | `borrowWalk` | 124 | 2 | generic descent |
 | src/Lowering.fs | `borrowWalkTarget` | 9 | 2 | exhaustive (no default arm) |
 | src/Lowering.fs | `borrowWalkDeferredValue` | 7 | 3 | evaluator -- an uncomputed value runs only its block-initializer lets at binding; default s = "evaluates nothing here", safe because writing maps were forced at their let (G45 forceEffectfulModuleLets, S2) and reads are charged at uses |
 | src/Lowering.fs | `borrowUnprovedDetachedSites/freshish` | 6 | 3 | whitelist -- the value-carrying operands of the identity wrappers and of a choice / fallback; default false = "not proved fresh", safe because the site is then published and the memo's storage gate declines |
@@ -478,11 +479,11 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/Lowering.fs | `splitDeferredBodyReadsModule/placeIn` | 18 | 2 | generic descent |
 | src/Lowering.fs | `splitDeferredBodyReadsModule/rewriteBody` | 8 | 3 | spine -- a callable body's let chain; default stmt e = "the tail statement", safe because stmt rewrites only an admissible statement and otherwise returns it unchanged |
 | src/OptimizeAnalysis.fs | `cseFactsOf/ofExpr` | 46 | 2 | generic descent |
-| src/OptimizeAnalysis.fs | `outerDeferredValue/chase` | 30 | 3 | spine -- follows a read of an outer let through aliases, tuple projections, array views, tuples and let chains (the IRLift rule) to the deferred computation it runs; default None = "a stored value, nothing runs at the read": every other form is evaluated at its binding by IRLift.computeDeferredIds |
+| src/OptimizeAnalysis.fs | `outerDeferredValue/chase` | 43 | 3 | spine -- follows a read of an outer let through aliases, tuple projections, array views, tuples and let chains (the IRLift rule) to the deferred computation it runs; default [] = "a stored value, nothing runs at the read": every other form is evaluated at its binding by IRLift.computeDeferredIds |
 | src/OptimizeAnalysis.fs | `writeAnalyzer/rootVar` | 5 | 3 | spine -- assignment target's root name through element/field/projection steps; default None = "no local/param root", safe because only an IRVar root names a local or parameter and visit judges the write itself via targetBase/prov |
 | src/OptimizeAnalysis.fs | `writeAnalyzer/prov` | 32 | 3 | whitelist -- storage provenance of a value (params, locals, views, branches, lets, fresh pools); default {External = true} = "may be outside storage", safe because writeAnalyzer then counts a write through it as observable |
 | src/OptimizeAnalysis.fs | `writeAnalyzer/targetBase` | 4 | 3 | spine -- strips element/field/projection steps off an assignment target; default other = "the base", safe because visit hands it to prov, which answers External for any base it cannot prove fresh |
-| src/OptimizeAnalysis.fs | `writeAnalyzer/visit` | 76 | 2 | exhaustive (no default arm) |
+| src/OptimizeAnalysis.fs | `writeAnalyzer/visit` | 77 | 2 | exhaustive (no default arm) |
 | src/OptimizeAnalysis.fs | `writeAnalyzer/callAt` | 19 | 3 | whitelist -- resolved callee / callback candidates / combinator heads of a call; default = "unresolved head", safe because it adds External whenever facts.UnknownIsWrite, which every WriteFacts builder sets |
 | src/OptimizeAnalysis.fs | `writeAnalyzer/kernelRef` | 15 | 3 | whitelist -- a name resolving to a callable or callback; default false = "not judged as a callable", safe because visit then counts a function-typed name as a write and chases a data name's outer deferred value |
 | src/OptimizeAnalysis.fs | `callbackTable/scan` | 30 | 2 | generic descent |
@@ -491,7 +492,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/OptimizeAnalysis.fs | `retentionAnalyzer/callAt` | 10 | 3 | whitelist -- retaining callee / callback candidates / combinator heads; default = found when an unresolved head gets a storage-bearing argument (the documented fail-closed rule), and visit walks the head itself afterwards |
 | src/OptimizeAnalysis.fs | `retentionAnalyzer/kernelRef` | 13 | 3 | whitelist -- callable reference in a kernel slot; default false = "not a callable", safe because walk then sets found for a function-typed name and chases a data name's outer deferred value; an unresolved callback candidate sets found |
 | src/OptimizeAnalysis.fs | `scheduleFactsWith/chaseAlias` | 7 | 3 | spine -- follows let f = g aliases to a callee; default e = "end of chain", safe because resolve then answers None and scheduleFactsWith's UnknownIsWrite = true counts the call as a write |
-| src/OptimizeAnalysis.fs | `scheduleHasLifetimeBarrierIn/go` | 11 | 2 | generic descent |
+| src/OptimizeAnalysis.fs | `scheduleHasLifetimeBarrierIn/go` | 15 | 2 | generic descent |
 | src/OptimizeAssemblyDest.fs | `planAssemblyDest/go` | 4 | 3 | spine -- a binding's let spine to its tail; default (lets, tail) = "end of spine", safe because planAssemblyDest plans only a tail that is a transpose / stack / join and ignores any other |
 | src/OptimizeCallElision.fs | `elideCallsModule/rootVar` | 5 | 3 | spine -- assignment target's root id for the assigned census; default None = "no id of this module", safe because only an IRVar root can name a binding the mutArg and ecResultNotAssigned checks ask about |
 | src/OptimizeCallElision.fs | `elideCallsModule/plainExtent` | 10 | 3 | whitelist -- extent forms that cannot fail or write (literals, non-callable non-deferred names, extent reads, + - * and negation); default false, safe because ecJudge then declines the callee's map |

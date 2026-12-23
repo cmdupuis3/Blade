@@ -551,6 +551,22 @@ let isProductTag (tag: string) : bool = tag.StartsWith productTagPrefix
 /// where a sentinel's placeholder extent is not trusted.
 let isKindSentinelTag (tag: string) : bool = tag.StartsWith "__" && not (isProductTag tag)
 
+/// A Tag the COMPILER writes, as opposed to the name of an index type the
+/// author declared under the `__` prefix (`type __L = Idx<3>`, G409). A closed
+/// list: the kind sentinels below, and every tag with a payload (`__halowin|..`,
+/// `__irreps:..`, `__prod|..`, a store's `__icaxis|..`), which no identifier
+/// can spell.
+let isCompilerTag (tag: string) : bool =
+    tag.StartsWith "__"
+    && (tag |> Seq.exists (fun c -> not (System.Char.IsLetterOrDigit c || c = '_'))
+        || tag.StartsWith "__error_"
+        || (match tag with
+            | "__anon" | "__seq" | "__orbidx" | "__group_outer" | "__group_member"
+            | "__compoundidx" | "__compoundidx_dynamic" | "__sparseidx"
+            | "__raggedidx" | "__raggedidx_inline" | "__raggedidx_opaque"
+            | "__depidx" | "__depidx_outer" | "__depidx_inner" -> true
+            | _ -> false))
+
 // Halo window tag encoding. Like IrrepsIdx, the payload rides IN the Tag:
 // "__halowin|<k>:<innerName>|<o1,o2,..>", <k> = 'd' (dense inner) or 'c'
 // (compound inner: ordinals walk PRESENT cells), <innerName> = wrapped

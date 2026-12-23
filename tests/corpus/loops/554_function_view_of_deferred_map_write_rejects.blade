@@ -13,6 +13,6 @@ function poke(k: Float64) -> Float64 = {
     row(0)
 }
 let r = poke(5.0)
-// ERROR: BL4005 @ 9:1
+// ERROR: BL4005 @ 11:5
 // ERROR-CONTAINS: a write through `m`, a deferred computation
 // REJECT-AT: lower

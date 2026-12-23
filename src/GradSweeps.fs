@@ -65,6 +65,15 @@ type internal RevCtx = {
     RealScalars: Set<string>
 }
 
+/// An integer-literal exponent, bare or at the integer type a spliced
+/// parameter declares (`kernelCallBody`, G269).
+[<return: Struct>]
+let internal (|IntLiteralExponent|_|) (e: Expr) : int64 voption =
+    match e.Kind with
+    | ExprKind.ExprLit (LitInt n)
+    | ExprKind.ExprTyped ({ Kind = ExprKind.ExprLit (LitInt n) }, (TyInt32 | TyInt64 | TyNamed (("Int32" | "Int64"), []))) -> ValueSome n
+    | _ -> ValueNone
+
 /// A call to a same-module user function from inside a KERNEL BODY, resolved
 /// to the callee's body with its parameters substituted by the arguments.
 ///
@@ -113,10 +122,18 @@ let internal kernelCallBody (rc: RevCtx) (f: string) (args: Expr list)
         | ExprKind.ExprBlock _ ->
             err rc.Fname $"cannot differentiate the call to '{f}' inside a kernel body: only EXPRESSION-bodied same-module functions can be substituted into a kernel (v1), and '{f}' has a block body. Rewrite it as a single expression, or call it outside the kernel"
         | _ ->
+            // What the declaration decides about a value of literals stays on it
+            // (G269): the tangent of `g(a, 0.1)` with `s: Float32` reads the
+            // Float32 0.1 the kernel's own value reads.
+            let at (ty: TypeExpr option) (e: Expr) =
+                match ty with
+                | Some t -> inheritSpan e (ExprKind.ExprTyped (e, t))
+                | None -> e
             List.zip fd.Params args
             |> List.fold (fun acc (p, a) ->
+                let a = if p.Type.IsSome then at (literalTypeAt rc.Ctx p.Type a) a else a
                 acc |> Result.bind (fun b -> substParam rc.Fname p.Name a b))
-                (Ok fd.Body)
+                (Ok (at (literalTypeAt rc.Ctx fd.ReturnType fd.Body) fd.Body))
             |> Result.map (fun b -> (b, { rc with Inlining = f :: rc.Inlining })))
 
 /// Recover the sort plumbing by SHAPE rather than by name: inlining renames
@@ -260,7 +277,7 @@ let rec internal adjointOf (rc: RevCtx) (e: Expr) (cot: Expr) : Result<NStmt lis
         // l = r = 1e200 it answered 0 instead of -1e-200.
         adjointOf rc l (div c r) |> Result.bind (fun sl ->
         adjointOf rc r (neg (mul (div c r) (div l r))) |> Result.map (fun sr -> pre @ sl @ sr))
-    | ExprKind.ExprBinOp (_, OpCaret, b, { Kind = ExprKind.ExprLit (LitInt n) }) when int n >= 0 ->
+    | ExprKind.ExprBinOp (_, OpCaret, b, IntLiteralExponent n) when int n >= 0 ->
         // Constant natural exponent: emit the closed form directly rather
         // than routing through the general rule, which would leave a
         // pow(b, 2.0 - 1.0) in the output.
@@ -1166,7 +1183,7 @@ let rec internal tangentOfExpr (rc: RevCtx) (e: Expr) : Result<Expr, string> =
         tangentOfExpr rc r |> Result.map (fun tr ->
             // (l/r)*(tr/r), not l*tr/(r*r): see the adjoint's overflow note.
             subZ (divZ tl r) (mulZ (div l r) (divZ tr r))))
-    | { Kind = ExprKind.ExprBinOp (_, OpCaret, b, { Kind = ExprKind.ExprLit (LitInt n) }) } when int n >= 0 ->
+    | { Kind = ExprKind.ExprBinOp (_, OpCaret, b, IntLiteralExponent n) } when int n >= 0 ->
         // Constant natural exponent: closed form (mirrors the adjoint arm).
         let n' = int n
         if n' = 0 then Ok (fLit 0.0)
@@ -2415,7 +2432,8 @@ let internal prepareForSweeps (ctx: Ctx) (fd: FunctionDecl)
     if Set.isEmpty diffParams then
         err fname "no differentiable (Float or Float-array) parameters"
     else
-    normalizeBody fname ctx 0 fd |> Result.bind (fun (stmts, finalE) ->
+    normalizeBody fname ctx 0 fd |> Result.bind (fun (stmts, finalE, annotations) ->
+    setLetAnnotations fname annotations
     // Reserved-name gate. The transform's deterministic synthesized names
     // (`__g_<x>` cotangents, `__t_<x>` forward-mode tangents, `__primal`)
     // would silently SHADOW a same-named user binding: the synthesized

@@ -14,4 +14,4 @@ function k(a: Float64, b: Float64) -> Float64 = {
 }
 let p = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i + j) |> compute
 let total = reduce(method_for(p) <@> lambda(row: Array<Float64 like J>) -> G(0), k, 0.0)
-// ERROR: BL4005 @ 15:1
+// ERROR: BL4005 @ 11:5

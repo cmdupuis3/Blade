@@ -606,8 +606,9 @@ let internal preNormalizeBody (fname: string) (ctx: Ctx) (fd0: FunctionDecl) : R
         let rec scan (ss: Stmt list) : string option =
             ss |> List.tryPick (fun s ->
                 match unwrapStmt s with
-                | StmtLet { Pattern = { Kind = PatternKind.PatVar nm }; Type = Some t }
-                        when (elemUnitOf ctx t).IsSome -> Some nm
+                // (a literal takes the unit it is annotated with: no conversion)
+                | StmtLet { Pattern = { Kind = PatternKind.PatVar nm }; Type = Some t; Value = value }
+                        when (elemUnitOf ctx t).IsSome && not (literalDecides value) -> Some nm
                 | StmtForIn (_, _, body) -> scan body
                 | _ -> None)
         match scan stmts0 with
@@ -910,8 +911,102 @@ let internal ssaRebindLets (ctx: Ctx) (fd: FunctionDecl) : Result<FunctionDecl, 
                 { fd with Body = inheritSpan fd.Body (ExprBlock (List.rev stmts', fe')) }))
     | _ -> Ok fd
 
+// What an inlined callee's DECLARATION says about its types (G269). A splice
+// replaces the call by the callee's text, and a literal in that text -- or one
+// passed as an argument -- took its width from the declaration: `bump() ->
+// Float64 = { ...; 0.0 }` is a Float64 at the call and `let z = 0.0` is not.
+
+/// The SCALAR numeric type a declaration gives (a unit included), None for
+/// anything else: a type variable says nothing here.
+let rec internal declaredScalar (ctx: Ctx) (declared: TypeExpr option) : TypeExpr option =
+    match declared |> Option.map (resolveTy ctx) with
+    | Some (TyFloat32 | TyFloat64 | TyInt32 | TyInt64 | TyComplex64 | TyComplex128 as t)
+    | Some (TyNamed (("Float32" | "Float64" | "Int32" | "Int64" | "Complex64" | "Complex128"), ([] | [ _ ])) as t) -> Some t
+    | Some (TyBounded (b, _, _)) -> declaredScalar ctx (Some b)
+    | _ -> None
+
+/// The type an unannotated `let` gives a value of literals (formalism 2.4: the
+/// smaller width, the wider only for a literal that does not fit); None when
+/// literals do not decide it.
+let internal literalDefault (e: Expr) : TypeExpr option =
+    if not (literalDecides e) then None
+    else
+        let mutable isFloat = false
+        let mutable wide = false
+        let rec look (x: Expr) =
+            match x.Kind with
+            | ExprKind.ExprLit (LitFloat v) ->
+                isFloat <- true
+                if v <> 0.0 && (abs v > float System.Single.MaxValue || float32 v = 0.0f) then wide <- true
+            | ExprKind.ExprLit (LitInt n) -> if n > int64 System.Int32.MaxValue then wide <- true
+            | ExprKind.ExprUnaryOp (_, a) -> look a
+            | ExprKind.ExprBinOp (_, OpCaret, a, _) -> look a
+            | ExprKind.ExprBinOp (_, _, a, b) -> look a; look b
+            | ExprKind.ExprApp (_, args) -> isFloat <- true; args |> List.iter look
+            | ExprKind.ExprIf (_, a, b) -> look a; look b
+            | ExprKind.ExprMatch (_, cases) -> cases |> List.iter (fun c -> look c.Body)
+            | ExprKind.ExprBlock (_, Some final) -> look final
+            | ExprKind.ExprLet (_, body) -> look body
+            | _ -> ()
+        look e
+        Some (match isFloat, wide with
+              | true, false -> TyFloat32
+              | true, true -> TyFloat64
+              | false, false -> TyInt32
+              | false, true -> TyInt64)
+
+/// The type a callee's declaration gives a value literals would decide: its
+/// `declared` type, or with nothing declared the literals' default.
+let internal literalTypeAt (ctx: Ctx) (declared: TypeExpr option) (e: Expr) : TypeExpr option =
+    match declared with
+    | Some _ -> if literalDecides e then declaredScalar ctx declared else None
+    | None -> literalDefault e
+
+/// Does the type mean in the differentiated function what it means in the
+/// callee's declaration? Its extents may name neither the callee's parameters
+/// nor anything the differentiated function binds; no type variable. Plain
+/// index types only (fail closed).
+let internal closedInCaller (ctx: Ctx) (fname: string) (callee: FunctionDecl) (ty: TypeExpr) : bool =
+    let boundIn (fd: FunctionDecl) =
+        let rec ofStmts (ss: Stmt list) =
+            ss |> List.collect (fun s ->
+                match unwrapStmt s with
+                | StmtLet { Pattern = { Kind = PatternKind.PatVar n } } -> [ n ]
+                | StmtForIn (v, _, body) -> v :: ofStmts body
+                | _ -> [])
+        (fd.Params |> List.map _.Name)
+        @ (match fd.Body.Kind with ExprKind.ExprBlock (ss, _) -> ofStmts ss | _ -> [])
+    let taken =
+        lazy (Set.ofList (boundIn callee @ (match Map.tryFind fname ctx.Decls with Some fd -> boundIn fd | None -> [])))
+    let typeVar (n: string) =
+        List.contains n callee.TypeParams
+        || (n.Length = 1 && System.Char.IsUpper n[0] && not (Map.containsKey n ctx.TypeAliases))
+    let closedExtent (x: Expr) =
+        match x.Kind with
+        | ExprKind.ExprLit _ -> true
+        | _ -> Map.containsKey fname ctx.Decls && not (mentionsDeep taken.Value x)
+    match resolveTy ctx ty with
+    | TyArray (elem, idxs) ->
+        (match elem with
+         | TyNamed (n, _) | TyVar (n, _) when typeVar n -> false
+         | _ ->
+             (declaredScalar ctx (Some elem)).IsSome)
+        && idxs |> List.forall (fun i ->
+            match i with
+            | TyNamed (n, _) | TyVar (n, _) when typeVar n -> false
+            | _ -> (match resolveTy ctx i with TyIdx x -> closedExtent x | _ -> false))
+    | t -> (declaredScalar ctx (Some t)).IsSome
+
+/// The ARRAY type a declaration gives, where it means the same after the splice.
+let internal declaredArrayType (ctx: Ctx) (fname: string) (callee: FunctionDecl) (declared: TypeExpr option) : TypeExpr option =
+    declared |> Option.filter (fun t ->
+        (match resolveTy ctx t with TyArray _ -> true | _ -> false) && closedInCaller ctx fname callee t)
+
 /// Normalize + inline a function body to the flat NStmt fragment:
 /// all user calls inlined, all statements validated.
+///
+/// The third component is the annotations of the body's lets (`letAnnotations`),
+/// an inlined callee's included, by the names they have in the returned statements.
 ///
 /// MEMOIZED per (callee, depth), which is what stops a helper CHAIN from
 /// costing exponentially: `f` calling `g` twice, `g` calling `h` twice, is
@@ -932,7 +1027,7 @@ let internal ssaRebindLets (ctx: Ctx) (fd: FunctionDecl) : Result<FunctionDecl, 
 /// call-site-unique `__in<N>_` prefix -- so one shared fragment cannot leak
 /// a name from one site to another.
 let rec internal normalizeBody (fname: string) (ctx: Ctx) (depth: int) (fd: FunctionDecl)
-    : Result<NStmt list * Expr, string> =
+    : Result<NStmt list * Expr * Map<string, TypeExpr>, string> =
     if depth > maxInlineDepth then
         err fname $"call inlining exceeded depth {maxInlineDepth} (recursive functions are not differentiable)"
     else
@@ -943,14 +1038,18 @@ let rec internal normalizeBody (fname: string) (ctx: Ctx) (depth: int) (fd: Func
     |> Result.map (fun r -> ctx.NormMemo[(fd.Name, depth)] <- r; r)
 
 and internal normalizeBodyUncached (fname: string) (ctx: Ctx) (depth: int) (fd: FunctionDecl)
-    : Result<NStmt list * Expr, string> =
+    : Result<NStmt list * Expr * Map<string, TypeExpr>, string> =
     // Lower the imperative-free surface constructs (recursive arrays, reduce)
     // into accumulation/construction statements before the NFor pipeline runs.
     // SSA the let rebinds first: every name-keyed pass below assumes unique
     // binders (see `ssaRebindLets`). Rename refusals carry the mode prefix.
     (match ssaRebindLets ctx fd with Ok v -> Ok v | Error m -> err fname m) |> Result.bind (fun fd ->
     preNormalizeBody fname ctx fd |> Result.bind (fun body' ->
-    convertBody fname body' |> Result.bind (fun (stmts, finalE) ->
+    // The annotation each let of this body wrote, and what the declarations of
+    // the calls spliced into it say of the names they bind.
+    let written = ResizeArray<string * TypeExpr option>()
+    let declared = System.Collections.Generic.Dictionary<string, TypeExpr>()
+    convertBody fname (fun n ty -> written.Add (n, ty)) body' |> Result.bind (fun (stmts, finalE) ->
     // hoist calls inside the final expression too
     hoistCalls fname ctx finalE |> Result.bind (fun (finalHoist, finalE') ->
     let rec normStmts (ss: NStmt list) : Result<NStmt list, string> =
@@ -966,7 +1065,7 @@ and internal normalizeBodyUncached (fname: string) (ctx: Ctx) (depth: int) (fd: 
                     |> Result.map (fun pairs -> (pairs |> List.collect fst, pairs |> List.map snd))
                 argsFolded |> Result.bind (fun (argHoists, args') ->
                 normStmts argHoists |> Result.bind (fun argHoists' ->
-                inlineCall fname ctx depth callee args' name isMut
+                inlineCall fname ctx depth callee args' name isMut declared
                 |> Result.map (fun inlined -> argHoists' @ inlined)))
             | NLet (name, isMut, value) ->
                 hoistCalls fname ctx value |> Result.bind (fun (hoisted, value') ->
@@ -982,20 +1081,39 @@ and internal normalizeBodyUncached (fname: string) (ctx: Ctx) (depth: int) (fd: 
                 normStmts body |> Result.map (fun body' ->
                     [NFor (var, lo, hi, body')]))
         |> Result.map List.concat
-    normStmts (stmts @ finalHoist) |> Result.map (fun ns -> (ns, finalE'))))))
+    normStmts (stmts @ finalHoist) |> Result.map (fun ns ->
+        let own =
+            written |> List.ofSeq |> List.groupBy fst |> List.map (fun (n, tys) ->
+                (n, (match tys with
+                     | [ (_, None) ] -> (match declared.TryGetValue n with | true, ty -> Some ty | _ -> None)
+                     | [ (_, ty) ] -> ty
+                     | _ -> None)))
+            |> Map.ofList
+        let spliced = declared |> Seq.choose (fun (KeyValue (n, ty)) -> if own.ContainsKey n then None else Some (n, ty))
+        let annotations =
+            Seq.append spliced (own |> Map.toSeq |> Seq.choose (fun (n, ty) -> ty |> Option.map (fun t -> (n, t))))
+            |> Map.ofSeq
+        (ns, finalE', annotations))))))
 
 /// Inline `let target = callee(args)`: bind arguments to fresh param names,
 /// splice the callee's own normalized body with all its binders renamed,
 /// and bind the callee's final expression to `target` (or rename in place
 /// when the final expression is just a local variable -- avoiding an array
 /// alias, which the adjoint bookkeeping cannot track).
+///
+/// The callee's declaration still decides the types it decided at the call
+/// (G269), as annotations of the lets the splice makes (`annotations`): a
+/// literal argument has its parameter's declared type, a literal result the
+/// declared return type, a literal local the width a `let` gives it, and an
+/// array its declared type.
 and internal inlineCall (fname: string) (ctx: Ctx) (depth: int)
                        (callee: string) (args: Expr list)
                        (target: string) (targetMut: bool)
+                       (annotations: System.Collections.Generic.Dictionary<string, TypeExpr>)
     : Result<NStmt list, string> =
     let fd = ctx.Decls[callee]
     checkInlinable fname fd args.Length |> Result.bind (fun () ->
-    normalizeBody fname ctx (depth + 1) fd |> Result.bind (fun (calleeStmts, calleeFinal) ->
+    normalizeBody fname ctx (depth + 1) fd |> Result.bind (fun (calleeStmts, calleeFinal, calleeAnnotations) ->
         let tag = freshTag ctx "__in"
         // Param binding: plain-var arguments bind by RENAMING the callee
         // param to the caller's variable (no let) -- this is what routes
@@ -1016,21 +1134,45 @@ and internal inlineCall (fname: string) (ctx: Ctx) (depth: int)
             |> List.map (fun n -> (n, $"{tag}_{n}"))
             |> Map.ofList
         let ren = Map.fold (fun acc k v -> Map.add k v acc) paramRen localRen
+        let annotate (name: string) (ty: TypeExpr option) = ty |> Option.iter (fun t -> annotations[name] <- t)
+        // An unannotated let of literals has its own width, whatever name the
+        // splice gives it (a compiler-made name leaves the literal open).
+        let rec settle (ss: NStmt list) =
+            for s in ss do
+                match s with
+                | NLet (n, _, value) when not (n.StartsWith "__") ->
+                    Map.tryFind n localRen |> Option.iter (fun n' -> annotate n' (literalDefault value))
+                | NFor (_, _, _, body) -> settle body
+                | _ -> ()
+        settle calleeStmts
+        for KeyValue (n, ty) in calleeAnnotations do
+            match Map.tryFind n localRen with
+            | Some n' when closedInCaller ctx fname fd ty -> annotations[n'] <- ty
+            | _ -> ()
         // Rename refusals (binder capture) carry the mode prefix via `err`
         // so the expand boundary codes them BL5500/BL5501 correctly.
         let viaErr res = match res with Ok v -> Ok v | Error m -> err fname m
         viaErr (renameNStmts ren calleeStmts) |> Result.bind (fun renStmts ->
         viaErr (renameExpr ren calleeFinal) |> Result.bind (fun renFinal ->
         let paramLets =
-            paramBinds |> List.choose (fun (_, target, argOpt) ->
-                argOpt |> Option.map (fun a -> NLet (target, false, a)))
+            List.zip fd.Params paramBinds |> List.choose (fun (p, (_, target, argOpt)) ->
+                argOpt |> Option.map (fun a ->
+                    annotate target (declaredArrayType ctx fname fd p.Type)
+                    if p.Type.IsSome then annotate target (literalTypeAt ctx p.Type a)
+                    NLet (target, false, a)))
         match renFinal.Kind with
         | ExprKind.ExprVar localName when (localRen |> Map.exists (fun _ v2 -> v2 = localName)) ->
             // Final expr is a callee-local: rename that local to the target
             // name instead of emitting `let target = local` (array-alias).
             let ren2 = Map.ofList [(localName, target)]
+            (match annotations.TryGetValue localName with
+             | true, ty -> annotations[target] <- ty
+             | _ -> ())
+            annotate target (declaredArrayType ctx fname fd fd.ReturnType)
             viaErr (renameNStmts ren2 renStmts) |> Result.map (fun renStmts2 -> paramLets @ renStmts2)
         | _ ->
+            annotate target (declaredArrayType ctx fname fd fd.ReturnType)
+            annotate target (literalTypeAt ctx fd.ReturnType renFinal)
             Ok (paramLets @ renStmts @ [NLet (target, targetMut, renFinal)])))))
 
 // Classification: differentiable variables, array-ness

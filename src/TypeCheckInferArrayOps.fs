@@ -1489,7 +1489,7 @@ and inferReplicate ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) count
         // phase uses. env.StaticValues/StaticFunctions were populated in the
         // checkModule pre-pass.
         let n =
-            match tC.Kind with
+            match (throughFixedLiteral tC).Kind with
             | TExprLit (LitInt v) -> Some v
             | _ ->
                 let staticEnv : StaticEval.StaticEnv =

@@ -1,0 +1,11 @@
+// TEST: Fold Kernel Write Under An Inline Map Reported At The Store (rejects)
+// G305: the uncomputed operand has no name; the fold kernel that writes what it
+// reads is reported at its store.
+let mut a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let s = reduce(method_for(a) <@> lambda(x) -> x * 2.0, lambda(p, q) -> {
+    a(1) = p
+    p + q
+}, 0.0)
+// ERROR: BL4005 @ 5:5
+// ERROR-CONTAINS: during a traversal whose uncomputed operand reads it
+// REJECT-AT: lower

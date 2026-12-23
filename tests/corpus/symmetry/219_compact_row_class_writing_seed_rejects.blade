@@ -13,4 +13,4 @@ function poke(a: mut Array<Float64 like SymIdx<2, Pts>>) -> Float64 = {
     0.0
 }
 let sw = reduce(method_for(range<Pts>) <@> lambda(i) -> reduce(method_for(range<Pts>) <@> lambda(j) -> kw(i, j), (+)), (+), poke(kw))
-// ERROR: BL4005 @ 14:1
+// ERROR: BL4005 @ 14:125

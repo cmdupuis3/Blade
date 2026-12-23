@@ -1,0 +1,29 @@
+// TEST: A Float32 result or local of an inlined callee stays Float32 in the derivative
+// Gap G269: `Float64(z)` over a spliced literal had no type to convert (BL3019);
+// the primal and the derivative read the same single-precision value, 0.1 at
+// Float32 being 0.100000001490116.
+import ad as ad
+function c() -> Float32 = 0.1
+function plain() = 0.1
+function local(y: Float64) -> Float64 = { let s = 0.1; y * Float64(s) }
+function f_c(x: Float64) -> Float64 = x * Float64(c())
+function f_plain(x: Float64) -> Float64 = x * Float64(plain())
+function f_local(x: Float64) -> Float64 = x * local(x)
+let x0: Float64 = 0.5
+let one: Float64 = 1.0
+let v_c = f_c(x0)
+let v_plain = f_plain(x0)
+let v_local = f_local(x0)
+let g_c = ad.grad(f_c)(x0)
+let g_plain = ad.grad(f_plain)(x0)
+let g_local = ad.grad(f_local)(x0)
+let j_c = ad.jvp(f_c)(x0, one)
+let j_local = ad.jvp(f_local)(x0, one)
+// EXPECT: v_c = 0.0500000007450581
+// EXPECT: v_plain = 0.0500000007450581
+// EXPECT: v_local = 0.025000000372529
+// EXPECT: g_c = (0.0500000007450581, 0.100000001490116)
+// EXPECT: g_plain = (0.0500000007450581, 0.100000001490116)
+// EXPECT: g_local = (0.025000000372529, 0.100000001490116)
+// EXPECT: j_c = (0.0500000007450581, 0.100000001490116)
+// EXPECT: j_local = (0.025000000372529, 0.100000001490116)

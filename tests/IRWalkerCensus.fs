@@ -93,7 +93,7 @@ let private categoryList = String.concat "|" categories
 let private heads : Set<string> =
     let cases = FSharpType.GetUnionCases(typeof<Blade.IR.IRExpr>) |> Array.map _.Name |> Set.ofArray
     Set.union cases
-        (Set.ofList [ "IRApp"; "CallOfNamed"; "IndexOfNamed"; "ReduceOfNamed"; "ProjOfNamed"; "NegIntLit"
+        (Set.ofList [ "IRApp"; "IRAssign"; "CallOfNamed"; "IndexOfNamed"; "ReduceOfNamed"; "ProjOfNamed"; "NegIntLit"
                       "ExprShape"; "BinderShape"; "CarriedType"; "TypeVia"; "IntValued" ])
 
 let private armRe = Regex(@"^(\s*)\|\s*(?:\(\s*)*(?:ValueSome\s*\(?\s*|Some\s*\(?\s*)?([A-Z]\w*)\b", RegexOptions.Compiled)

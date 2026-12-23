@@ -538,8 +538,9 @@ let private z2 (t: Tables) (stages: Stage list) (inputElem: ElemType option) : Z
 // ---------------------------------------------------------------------------
 
 /// A numeric literal (a negated one included) and its magnitude.
-let private literalValue (e: TypedExpr) : float option =
+let rec private literalValue (e: TypedExpr) : float option =
     match e.Kind with
+    | TExprBlock ([], Some literal) -> literalValue literal
     | TExprLit (LitFloat x) -> Some x
     | TExprLit (LitInt n) -> Some (float n)
     | TExprUnaryOp (OpNeg, { Kind = TExprLit (LitFloat x) }) -> Some (-x)

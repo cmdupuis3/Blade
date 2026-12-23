@@ -1,0 +1,22 @@
+// TEST: A call substituted into a differentiated kernel keeps its declared types
+// Gap G269, the kernel twin of the inliner: the tangent of `g(a, 0.1)` with
+// `s: Float32` multiplied by a Float64 0.1 where the kernel's own value reads
+// the Float32 one; `k` keeps its integer power.
+import ad as ad
+type V = Array<Float64 like Idx<2>>
+function g(y: Float64, s: Float32) -> Float64 = y * Float64(s)
+function p(y: Float64, k: Int64) -> Float64 = y ^ k
+function fsq(y: Float32) -> Float32 = y * y
+function f_g(xs: V) -> V = method_for(xs) <@> lambda(a) -> g(a, 0.1) |> compute
+function f_p(xs: V) -> V = method_for(xs) <@> lambda(a) -> p(a, 3) |> compute
+function f_s(xs: V) -> Float64 = { let m = method_for(xs) <@> lambda(a) -> a * a * Float64(fsq(0.5)) |> compute; reduce(m, (+)) }
+let x: V = [1.0, 2.0]
+let w: V = [1.0, 1.0]
+let j_g = ad.jvp(f_g)(x, w)
+let j_p = ad.jvp(f_p)(x, w)
+let mut dx: V = [0.0, 0.0]
+let g_s = ad.grad(f_s)(x, dx)
+// EXPECT: j_g = ([0.100000001490116, 0.200000002980232], [0.100000001490116, 0.100000001490116])
+// EXPECT: j_p = ([1.0, 8.0], [3.0, 12.0])
+// EXPECT: g_s = 1.25
+// EXPECT: dx = [0.5, 1.0]

@@ -1,0 +1,15 @@
+// TEST: Literal Past The Shorter Returned Argument (aborts)
+// ============================================================================
+// G534, the result: `pick(s5, d2)` is the 2-cell array d2, but the call was
+// typed Idx<5>, so position 4 was judged in range at compile time and read past
+// the end of d2 in the compiled lanes.
+function pick(v: T^1, w: T^1) -> T^1 = w
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n0 = reduce(Int64(mask(xs, lambda(x) -> x > 900.0)), (+))
+let n2 = reduce(Int64(mask(xs, lambda(x) -> x > 250.0)), (+))
+let n4 = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+let s5 = Float64([1.0, 2.0, 3.0, 4.0, 5.0])
+let d2 = Float64(1..(n2 + 1)) |> compute
+let p = pick(s5, d2)
+let r = p(4)
+// ABORT: BL8006

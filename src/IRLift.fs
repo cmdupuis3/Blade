@@ -38,7 +38,7 @@ let isInlineForm (e: IRExpr) : bool =
     | IRSubset _ | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth
     | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _
     | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent
-    | IRAssign _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ -> false
+    | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ -> false
 
 /// Nodes whose ONLY emitter is `genBinding` -- they declare an extents table,
 /// call `allocate<>`, and run a fill nest, which is a STATEMENT SEQUENCE.
@@ -99,7 +99,7 @@ let isStatementShaped (e: IRExpr) : bool =
     | IRShift _ | IRDiag _ | IRSubset _ | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _
     | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRRank _ | IRPolyIndex _ | IRPolyTail _ | IRExtent _
     | IRRaggedLookup _ | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _
-    | IROrbitClass _ | IROpaqueExtent | IRAssign _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
+    | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
     | IRBreakIf _ | IRReplayRow _ -> false
 
 /// The four forms whose emission `genBinding` DEFERS: it records the value in
@@ -147,7 +147,7 @@ let isDeferringForm (e: IRExpr) : bool =
     | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _
     | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _
     | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _
-    | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssign _
+    | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssignAt _
     | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ -> false
 
 let forceDeferringForm (e: IRExpr) : IRExpr =
@@ -182,7 +182,7 @@ let isGroupTableForm (e: IRExpr) : bool =
     | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _
     | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _
     | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _
-    | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssign _
+    | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssignAt _
     | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ -> false
 
 /// `isStatementShaped` through an explicit `|> compute`. The user's own force
@@ -225,7 +225,7 @@ let isArraysSlotAutoMaterialized (e: IRExpr) : bool =
     | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _
     | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _
     | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _
-    | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssign _
+    | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssignAt _
     | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ -> false
 
 /// The `Arrays`-slot half of `isStatementShaped`: statement-shaped, NOT already
@@ -319,7 +319,7 @@ let internal isNestedLoopComputeArg (e: IRExpr) : bool =
     | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _ | IRRange _ | IRVirtualReverse _
     | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _
     | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _
-    | IROrbitClass _ | IROpaqueExtent | IRAssign _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
+    | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
     | IRBreakIf _ | IRReplayRow _ -> false
 
 /// An INLINE array literal sitting directly in a loop form's `Arrays` list --
@@ -375,7 +375,7 @@ let internal isArrayValuedSelect (e: IRExpr) : bool =
     | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _ | IRRange _ | IRVirtualReverse _
     | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _
     | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _
-    | IROrbitClass _ | IROpaqueExtent | IRAssign _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
+    | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
     | IRBreakIf _ | IRReplayRow _ -> false
 
 /// A LOOP FORM sitting directly in another loop form's `Arrays` list -- the
@@ -415,7 +415,7 @@ let internal isNestedLoopFormArg (e: IRExpr) : bool =
     | IRJoin _ | IRSubset _ | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _
     | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _
     | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent
-    | IRAssign _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ -> false
+    | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ -> false
 
 /// Peel any IRLet chain that descendant lifts produced.
 /// When a sub-expression's lift wraps it in `IRLet(id, v, IRLet(...,inner))`,
@@ -466,7 +466,7 @@ let internal isArrayFieldAccess (e: IRExpr) : bool =
     | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _ | IRRange _ | IRVirtualReverse _
     | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _
     | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _
-    | IROrbitClass _ | IROpaqueExtent | IRAssign _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
+    | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
     | IRBreakIf _ | IRReplayRow _ -> false
 
 /// Lift a single child if it's an inline form. Returns either ([], child)
@@ -801,7 +801,7 @@ let nodeExtentExprs (n: IRExpr) : IRExpr list =
     | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _
     | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _ | IRHaloUnhash _ | IRArity _ | IRNth
     | IRRank _ | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _
-    | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssign _ | IRForRange _
+    | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _
     | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ -> []
 
 /// `existsIRExpr` over `e` AND the type channel: every extent expression a
@@ -1110,22 +1110,37 @@ let rec private unbindableArrayNamesIn (lc: LiftContext) (e: IRExpr) : IRId list
     | IRTuple es | IRArrayLit (es, _) -> es |> List.collect (unbindableArrayNamesIn lc)
     | _ -> []
 
+/// Where the first whole assignment to `arr` that running `writers` reaches is
+/// written: the walk of the rule that refused it, stopped at the assignment.
+/// noSpan when only a call the walk cannot read counted as one.
+let private rebindingSpan (lc: LiftContext) (arr: IRId) (writers: IRExpr list) : Blade.Ast.Span =
+    let mutable found = Blade.Ast.noSpan
+    let isRebinding (n: IRExpr) =
+        match n with
+        | IRAssignAt (IRVar (id, _), _, loc) when id = arr ->
+            if found.StartLine = 0 then found <- loc.Span
+            true
+        | _ -> false
+    writers |> List.exists (fun w -> lc.Reaches isRebinding false w && found.StartLine > 0) |> ignore
+    found
+
 /// THE REFUSAL OF LEAD.md L20 (BL6002): an array name that a whole assignment
 /// rebinds cannot be held in place by any lane-safe `let`, so the two shapes in
 /// which the lift would evaluate the rebinding before a read of the name that
 /// precedes it in the source (or a read that follows it after it) are refused.
-/// Raised without a span: `liftInlineFormsModuleIn` respans it at the
-/// declaration being lifted.
-let private refuseRebinding (lc: LiftContext) (arr: IRId) (where: string -> string) : 'a =
+/// Raised at the rebinding itself when `writers` -- the expressions that may
+/// run it -- lead to one the walk reads (G305), else without a span:
+/// `liftInlineFormsModuleIn` places it against the declaration being lifted.
+let private refuseRebinding (lc: LiftContext) (arr: IRId) (writers: IRExpr list) (where: string -> string) : 'a =
     let name = lc.NameOf arr |> Option.defaultValue "the array"
     Blade.Failure.refuse
-        (Blade.Diagnostics.mkError "BL6002" Blade.Diagnostics.PhIRValidate Blade.Ast.noSpan
+        (Blade.Diagnostics.mkError "BL6002" Blade.Diagnostics.PhIRValidate (rebindingSpan lc arr writers)
             $"`{name}` is rebound by a whole assignment (`{name} = ...`) {where name}"
          |> Blade.Diagnostics.withNote
             $"help: give the rebinding its own statement, or read a copy first (`let a0 = {name} |> compute`) and use `a0` in the expression")
 
-let private refuseRebindingBesideRead (lc: LiftContext) (arr: IRId) : 'a =
-    refuseRebinding lc arr (fun name ->
+let private refuseRebindingBesideRead (lc: LiftContext) (arr: IRId) (writers: IRExpr list) : 'a =
+    refuseRebinding lc arr writers (fun name ->
         $"in one operand of an expression while another operand reads `{name}`: the operands cannot be evaluated in source order around that rebinding in every lane")
 
 /// THE TWO SHAPES (LEAD.md L20), checked where the sibling order is decided:
@@ -1149,7 +1164,9 @@ let private refuseUnorderableRebindings (lc: LiftContext) (children: ((IRId * IR
         let (binds, _) = arr[k]
         if not binds.IsEmpty then
             for x in heldBefore[k] do
-                if binds |> List.exists (fun (_, _, v) -> assignsWhole x v) then refuseRebindingBesideRead lc x
+                match binds |> List.filter (fun (_, _, v) -> assignsWhole x v) with
+                | [] -> ()
+                | writers -> refuseRebindingBesideRead lc x (writers |> List.map (fun (_, _, v) -> v))
     // (2)
     held |> List.iteri (fun j isHeld ->
         if isHeld then
@@ -1162,7 +1179,7 @@ let private refuseUnorderableRebindings (lc: LiftContext) (children: ((IRId * IR
                     if pins[k] then yield snd arr[k] ]
             for x in lc.WholeReboundIds do
                 if assignsWhole x writer && laterHoisted |> List.exists (reads x) then
-                    refuseRebindingBesideRead lc x)
+                    refuseRebindingBesideRead lc x [ writer ])
 
 /// A THIRD SHAPE of the same refusal (decision-6 reviewer N1, lane i2): a FOLD
 /// whose kernel or seed may whole-assign an array name the fold traverses
@@ -1264,7 +1281,7 @@ let private refuseFoldRebindingItsOperand (lc: LiftContext) (operands: IRExpr li
         lc.Reaches (fun n -> match n with IRAssign (IRVar (id, _), _) -> id = x | _ -> false) true
     for x in lc.WholeReboundIds do
         if operands |> List.exists (reads x) && kernelAndSeed |> List.exists (assignsWhole x) then
-            refuseRebinding lc x (fun name ->
+            refuseRebinding lc x kernelAndSeed (fun name ->
                 $"by a callable a fold runs while it traverses `{name}` (its kernel, its seed, or a kernel of the computation it folds): the fold traverses the storage `{name}` held when the fold began, which no lane can keep while the rebinding runs inside the traversal")
 
 /// THE TRAVERSAL SNAPSHOT (the reviewer's third pass, T3). An operation that
@@ -1305,7 +1322,7 @@ let private snapshotTraversedNames (lc: LiftContext) (callables: IRExpr list) (o
             | IRVar (x, ty) when (match stripUnits ty with ArrayElem _ -> true | _ -> false)
                                  && lc.WholeRebound x && callables |> List.exists (assignsWhole x) ->
                 if callables |> List.exists (writesElements x) then
-                    refuseRebinding lc x (fun name ->
+                    refuseRebinding lc x callables (fun name ->
                         $"and its elements are written by a callable that runs while an operation traverses `{name}`: the traversal reads the storage `{name}` held when it began, and no lane-safe `let` holds that storage against an element write")
                 let id = lc.Builder.FreshId()
                 bound[x] <- id
@@ -2045,9 +2062,9 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
                 | IRApplyCombinator _ | IRComposeApply _ -> IRCompute inner
                 | _ -> forceDeferringForm inner
             let ty = typeOf forced
-            wrapLets (peeled @ [ (id, ty, forced) ]) (IRAssign (target, IRVar (id, ty)))
-        else IRAssign (target, v')
-    | IRAssign (t, v) -> IRAssign (t, liftExpr lc v)
+            wrapLets (peeled @ [ (id, ty, forced) ]) (withAssignParts expr (target, IRVar (id, ty)))
+        else withAssignParts expr (target, v')
+    | IRAssignAt (t, v, loc) -> IRAssignAt (t, liftExpr lc v, loc)
     | IRBeginPoolScope _ -> expr
     | IRReleasePools (scope, pools, call) -> IRReleasePools (scope, pools, call)
     | IRConstraintCheck (c, code, msg, sp) -> IRConstraintCheck (liftExpr lc c, code, msg, sp)
@@ -2170,18 +2187,20 @@ let liftInlineFormsModuleWith (callbacks: IRId -> IRExpr list option) (programFu
           SnapshotCopies = System.Collections.Generic.HashSet<IRId>()
           Reaches = shapeReachesThrough callbacks callables
           NameOf = fun id -> Map.tryFind id names }
-    // A refusal the sibling order raises carries no span (the IR has none): it is
-    // respanned at the declaration being lifted, as the per-declaration loops
-    // respan a span-less stack-guard trip (the program's declaration-span table,
-    // `declSpanOf`).
+    // A refusal the sibling order raises is about a REBINDING (`refuseRebinding`),
+    // and carries the assignment's span when the walk read one. Inside the
+    // declaration being lifted that is where it is reported (G305). Otherwise --
+    // the assignment is in a function the expression calls, or was not read -- the
+    // fault is the expression's, reported at the declaration (the program's
+    // declaration-span table, `declSpanOf`), with the assignment as a note.
     let atDeclaration (names: string list) (lift: unit -> 'r) : 'r =
         try lift ()
-        with Blade.Diagnostics.BladeDiagnosticException d when d.Code = "BL6002" && d.Span.StartLine <= 0 ->
-            let span =
-                names
-                |> List.tryPick (fun n -> let s = declSpanOf n in if s.StartLine > 0 then Some s else None)
-                |> Option.defaultValue d.Span
-            Blade.Failure.refuse { d with Span = span }
+        with Blade.Diagnostics.BladeDiagnosticException d when d.Code = "BL6002" ->
+            match names |> List.tryPick (fun n -> let s = declSpanOf n in if s.StartLine > 0 then Some s else None) with
+            | Some decl when d.Span.StartLine <= 0 -> Blade.Failure.refuse { d with Span = decl }
+            | Some decl when not (Blade.Ast.spanContains decl d.Span) ->
+                Blade.Failure.refuse ({ d with Span = decl } |> Blade.Diagnostics.withNoteAt d.Span "the rebinding is here")
+            | _ -> Blade.Failure.refuse d
     // A `where omp` FOLD left inside a top-level binding's result TUPLE --
     // `let (a, b) = { ...; (kernel(x), reduce(x, lambda(u, v) where omp -> u + v, 0.0)) }`
     // -- rendered as an expression-position reduce, which opens no thread team,

@@ -1,0 +1,29 @@
+// TEST: Array literals of an inlined callee keep the types its declaration gives them
+// Gap G269: an array result, an array argument and an annotated local array of
+// an inlined callee were Float32 literals in the derivative (BL3020).
+import ad as ad
+type V = Array<Float64 like Idx<2>>
+function table() -> V = [0.1, 0.3]
+function table2() -> Array<Float64 like Idx<2>> = { let a: V = [0.1, 0.3]; a }
+function dot2(a: V, y: Float64) -> Float64 = a(0) * y + a(1)
+function local(y: Float64) -> Float64 = { let a: V = [0.1, 0.3]; y * a(0) + a(1) }
+function f_table(x: Float64) -> Float64 = { let a = table(); x * x * a(0) + a(1) }
+function f_table2(x: Float64) -> Float64 = { let a = table2(); x * x * a(0) + a(1) }
+function f_arg(x: Float64) -> Float64 = x * dot2([0.1, 0.3], x)
+function f_local(x: Float64) -> Float64 = x * local(x)
+let x0: Float64 = 0.5
+let one: Float64 = 1.0
+let g_table = ad.grad(f_table)(x0)
+let g_table2 = ad.grad(f_table2)(x0)
+let g_arg = ad.grad(f_arg)(x0)
+let g_local = ad.grad(f_local)(x0)
+let j_table = ad.jvp(f_table)(x0, one)
+let j_arg = ad.jvp(f_arg)(x0, one)
+let j_local = ad.jvp(f_local)(x0, one)
+// EXPECT: g_table = (0.325, 0.1)
+// EXPECT: g_table2 = (0.325, 0.1)
+// EXPECT: g_arg = (0.175, 0.4)
+// EXPECT: g_local = (0.175, 0.4)
+// EXPECT: j_table = (0.325, 0.1)
+// EXPECT: j_arg = (0.175, 0.4)
+// EXPECT: j_local = (0.175, 0.4)

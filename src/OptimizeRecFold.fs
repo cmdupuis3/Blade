@@ -366,7 +366,7 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRExpr.IRRaggedLookup.lengths", ChChild; "IRExpr.IRCompoundMask.mask", ChChild;
       "IRExpr.IRCompoundProject.parent", ChChild; "IRExpr.IRCompoundProject.prefixLen", ChInert;
       "IRExpr.IRSparseKeys.source", ChContainer; "IRExpr.IROrbitClass.levels", ChInert;
-      "IRExpr.IROrbitClass.extent", ChChild; "IRExpr.IRAssign.target", ChChild; "IRExpr.IRAssign.value", ChChild;
+      "IRExpr.IROrbitClass.extent", ChChild; "IRExpr.IRAssignAt.target", ChChild; "IRExpr.IRAssignAt.value", ChChild;
       "IRExpr.IRForRange.varId", ChBinder; "IRExpr.IRForRange.lo", ChChild; "IRExpr.IRForRange.hi", ChChild;
       "IRExpr.IRForRange.body", ChChild; "IRExpr.IRConstraintCheck.cond", ChChild;
       "IRExpr.IRConstraintCheck.span", ChInert; "IRExpr.IRBreakIf.cond", ChChild;

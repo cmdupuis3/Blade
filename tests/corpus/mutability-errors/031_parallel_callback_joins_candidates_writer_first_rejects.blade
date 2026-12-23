@@ -1,5 +1,5 @@
 // TEST: parallel callback joins every candidate -- writer first (rejects)
-// ERROR: BL4005 @ 12:1
+// ERROR: BL4005 @ 12:94
 // ERROR-CONTAINS: a parallel kernel (`where omp` / cuda) writes storage captured from outside it
 // Gap G41, Codex review W2F-6 finding 22, the reversed call-site order of 030.
 let mut G = Float64([0.0])

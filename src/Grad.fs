@@ -152,7 +152,9 @@ let private otherWidthLocal (w: AdWidth) (stmts: NStmt list) : string option =
             match s with
             // A compiler-synthesized local (`__c1`, the cast cotangent a
             // reverse sweep binds, re-differentiated by ad.jvp(ad.grad(f)))
-            // is the transform's own, at the width it was built for.
+            // is the transform's own, at the width it was built for. A value of
+            // literals has no cotangent or tangent to be at any width.
+            | NLet (_, _, { Kind = ExprKind.ExprTyped (literal, _) }) when literalDecides literal -> None
             | NLet (n, _, value) when not (n.StartsWith "__") ->
                 (match castWidthOf value with
                  | Some other when other <> w.Name -> Some $"the local '{n}' is {other} (its value converts, `{other}(...)`) in a {w.Name} function: a derivative is computed at the width of the function's own parameters, so keep the converted value inline (`{w.Name}({other}(x) * {other}(x))`) or declare the function at {other}"

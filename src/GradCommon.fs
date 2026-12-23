@@ -318,7 +318,7 @@ type internal Ctx = {
     /// callee depends on `Decls` -- and two requests see different prefix
     /// snapshots. Within one request `Decls`, the top-level name, and the
     /// mode are all fixed, which is what makes the key sufficient.
-    NormMemo: System.Collections.Generic.Dictionary<string * int, NStmt list * Expr>
+    NormMemo: System.Collections.Generic.Dictionary<string * int, NStmt list * Expr * Map<string, TypeExpr>>
     /// Per-synthesis memo of the arity-poly pack unroller, keyed
     /// (kernel name, arity), holding the SHAPE over canonical slot names.
     /// Same request-scoping rationale as `NormMemo`.
@@ -834,32 +834,28 @@ let internal substParamMany (fname: string) (subs: (string * Expr) list) (body: 
 /// as an ANONYMOUS array -- and a computed read of a NAMED index slot lost
 /// its formalism 3.10 guard (BL8006) in `f__grad` while the primal kept it.
 /// Keyed by the binding NAME (normalization rebuilds the value expressions,
-/// so their identity is no key) and by the differentiated function (`fname`,
-/// which every converted body of one synthesis carries, inlined callees
-/// included, so a nested synthesis neither clears nor feeds this one): every
-/// let a converted body binds is counted, and `toStmts` restores an
-/// annotation only for a name let EXACTLY ONCE across the expansion and
-/// annotated there (a rebinding, or a callee local of the same name, makes
-/// it ambiguous: no annotation). The driver names the owner before it emits.
+/// so their identity is no key) and by the differentiated function, so a
+/// nested synthesis neither clears nor feeds this one. `normalizeBody` hands
+/// back the annotations of the body it converted, an inlined callee's under
+/// the names the splice gave them (G269); a name let twice in one body is
+/// ambiguous and has none. The driver installs them (`setLetAnnotations`) and
+/// names the owner before it emits.
 /// Per program, like errMode (FlowCell, gap G193): it was a process global
 /// keyed by function NAME, so two concurrent syntheses of same-named
 /// functions could read each other's annotations.
 let internal letAnnotations =
-    FlowCell<System.Collections.Generic.Dictionary<string * string, TypeExpr option * int>>(fun () ->
-        System.Collections.Generic.Dictionary<string * string, TypeExpr option * int>())
+    FlowCell<System.Collections.Generic.Dictionary<string * string, TypeExpr>>(fun () ->
+        System.Collections.Generic.Dictionary<string * string, TypeExpr>())
 let internal letAnnotationOwner = FlowCell<string>(fun () -> "")
 let internal resetLetAnnotations (fname: string) =
     let d = letAnnotations.Value
     for k in List.ofSeq d.Keys do
         if fst k = fname then d.Remove k |> ignore
-let internal noteLetAnnotation (fname: string) (name: string) (ty: TypeExpr option) =
-    let d = letAnnotations.Value
-    match d.TryGetValue ((fname, name)) with
-    | true, (_, k) -> d[(fname, name)] <- (None, k + 1)
-    | _ -> d[(fname, name)] <- (ty, 1)
+let internal setLetAnnotations (fname: string) (annotations: Map<string, TypeExpr>) =
+    for KeyValue (name, ty) in annotations do letAnnotations.Value[(fname, name)] <- ty
 let internal restoredLetAnnotation (name: string) : TypeExpr option =
     match letAnnotations.Value.TryGetValue ((letAnnotationOwner.Value, name)) with
-    | true, (Some ty, 1) -> Some ty
+    | true, ty -> Some ty
     | _ -> None
 /// Fresh per-program synthesis state for the current flow (`expand`).
 let internal installProgramState () =
@@ -867,7 +863,25 @@ let internal installProgramState () =
     letAnnotations.Reset ()
     letAnnotationOwner.Reset ()
 
-let rec internal convertStmts (fname: string) (stmts: Stmt list) : Result<NStmt list, string> =
+/// Do literals alone decide the numeric type of `e`? (`0.5`, `-1.0 / 3.0`,
+/// `sqrt(2.0)`, an `if` or `match` whose every arm is one.) A name, an array
+/// read, a cast, an ascription and a user call carry a type of their own.
+let rec internal literalDecides (e: Expr) : bool =
+    match e.Kind with
+    | ExprKind.ExprLit (LitInt _ | LitFloat _) -> true
+    | ExprKind.ExprUnaryOp (OpNeg, x) -> literalDecides x
+    | ExprKind.ExprBinOp (_, (OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret), l, r) -> literalDecides l && literalDecides r
+    | ExprKind.ExprIf (_, t, f) -> literalDecides t && literalDecides f
+    | ExprKind.ExprMatch (_, cases) -> not cases.IsEmpty && cases |> List.forall (fun c -> literalDecides c.Body)
+    | ExprKind.ExprBlock (_, Some final) -> literalDecides final
+    | ExprKind.ExprLet (_, body) -> literalDecides body
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, args)
+        when isMathIntrinsic f || isBinaryMathIntrinsic f || isTernaryMathIntrinsic f ->
+        not args.IsEmpty && List.forall literalDecides args
+    | _ -> false
+
+/// `note`: told every let bound, with the annotation `toStmts` is to restore.
+let rec internal convertStmts (fname: string) (note: string -> TypeExpr option -> unit) (stmts: Stmt list) : Result<NStmt list, string> =
     let one stmt =
         match unwrapStmt stmt with
         | StmtSpanned _ -> err fname "internal: unwrapStmt left a span"
@@ -886,11 +900,14 @@ let rec internal convertStmts (fname: string) (stmts: Stmt list) : Result<NStmt 
                     | _ -> binding.Value
                 // an ARRAY annotation (written or through a type alias) is
                 // restored on the emitted let by `toStmts` (G187); scalar
-                // ones ride the value above
-                noteLetAnnotation fname name (match binding.Type with
-                                              | Some (TyArray _ as ty) -> Some ty
-                                              | Some (TyNamed (_, []) as ty) when (match value.Kind with ExprKind.ExprTyped _ -> false | _ -> true) -> Some ty
-                                              | _ -> None)
+                // ones ride the value above, and a literal's is restored too
+                // (the let then declares it, whatever name it is given)
+                note name (match binding.Type with
+                           | Some (TyArray _ as ty) -> Some ty
+                           | Some (TyFloat32 | TyFloat64 | TyInt32 | TyInt64 | TyNamed (("Float32" | "Float64" | "Int32" | "Int64"), _) as ty)
+                               when literalDecides binding.Value -> Some ty
+                           | Some (TyNamed (_, []) as ty) when (match value.Kind with ExprKind.ExprTyped _ -> false | _ -> true) -> Some ty
+                           | _ -> None)
                 Ok (NLet (name, isMut, value))
             | _ -> err fname "tuple/struct patterns in let are not differentiable (v1); bind names individually"
         | StmtExpr { Kind = ExprKind.ExprAssign (lhs, rhs) } ->
@@ -909,16 +926,16 @@ let rec internal convertStmts (fname: string) (stmts: Stmt list) : Result<NStmt 
         | StmtExpr _ ->
             err fname "bare expression statements are not supported in differentiated code"
         | StmtForIn (var, { Kind = ExprKind.ExprDotDot (lo, hi) }, body) ->
-            convertStmts fname body |> Result.map (fun nbody -> NFor (var, lo, hi, nbody))
+            convertStmts fname note body |> Result.map (fun nbody -> NFor (var, lo, hi, nbody))
         | StmtForIn _ ->
             err fname "for-in ranges must use the a..b form in differentiated code"
     stmts |> traverseR one
 
 /// A function body is either a block or a bare expression.
-let internal convertBody (fname: string) (body: Expr) : Result<NStmt list * Expr, string> =
+let internal convertBody (fname: string) (note: string -> TypeExpr option -> unit) (body: Expr) : Result<NStmt list * Expr, string> =
     match body.Kind with
     | ExprKind.ExprBlock (stmts, Some finalE) ->
-        convertStmts fname stmts |> Result.map (fun ns -> (ns, finalE))
+        convertStmts fname note stmts |> Result.map (fun ns -> (ns, finalE))
     | ExprKind.ExprBlock (_, None) ->
         err fname "function body has no final expression (must return a Float)"
     | _ -> Ok ([], body)

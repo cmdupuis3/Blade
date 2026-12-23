@@ -1,0 +1,12 @@
+// TEST: Rebinding In A Block Reported At The Assignment (rejects)
+// G305, the whole-reassignment spelling: `a = [..]` rebinds the name the map
+// reads, and is reported at the assignment.
+let r = {
+    let mut a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+    let g = method_for(a) <@> lambda(x) -> x * 2.0
+    a = [7.0, 8.0, 9.0]
+    reduce(g, (+))
+}
+// ERROR: BL4005 @ 6:5
+// ERROR-CONTAINS: is still used after it
+// REJECT-AT: lower

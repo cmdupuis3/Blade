@@ -1,5 +1,5 @@
 // TEST: parallel callback called through a tuple parameter (rejects)
-// ERROR: BL4005 @ 17:1
+// ERROR: BL4005 @ 17:84
 // ERROR-CONTAINS: a parallel kernel (`where omp` / cuda) writes storage captured from outside it
 // Gap G47, writing twin of loops/515: the tuple PARAMETER p is tracked
 // component-wise, so p[0] is launch and call0 feeds bump into launch's f.

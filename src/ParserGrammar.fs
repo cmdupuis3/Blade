@@ -1528,7 +1528,7 @@ and tryLeftOperandSection (tokens: Token list) : ParseResult<Expr> option =
 /// of the body -- copied into an escaping closure, and a reassigned local
 /// refused at the escape (BL4005), the same rules a hand-written lambda gets.
 and mkOperandSection (sp: Span) (binOp: BinOp) (operand: Expr) (operandOnLeft: bool) : Expr =
-    let pname = "__section_x"
+    let pname = sectionParameterName
     let parm : LambdaParam = { Name = pname; Type = None; Default = None; NameSpan = sp }
     let x = mkExpr sp (ExprVar pname)
     let body =

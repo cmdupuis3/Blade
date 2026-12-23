@@ -1352,7 +1352,7 @@ and inferGeneralApp (env: TypeEnv) (func: Expr) (args: Expr list) (expr: Expr) :
         let slotCopies : IRType list option =
             let synthesized =
                 match func.Kind with
-                | ExprKind.ExprVar fname -> fname.StartsWith "__"
+                | ExprKind.ExprVar fname -> env.Shared.Builder.IsCompilerName fname
                 | _ -> false
             let hasLambdaArg = args |> List.exists (fun a -> a.Kind.IsExprLambda || a.Kind.IsExprApp)
             match env.Shared.Subst.Resolve tFunc.Type with
@@ -1537,7 +1537,7 @@ and inferIfExpr (env: TypeEnv) (cond: Expr) (thenBr: Expr) (elseBr: Expr) : Type
     // checking here first would replace it with a bare type mismatch.
     let isRecArrayGuardVar =
         match cond.Kind with
-        | ExprKind.ExprVar n -> n.StartsWith "__grd_"
+        | ExprKind.ExprVar n -> n.StartsWith "__grd_" && env.Shared.Builder.IsCompilerName n
         | _ -> false
     (if isRecArrayGuardVar then Ok ()
      else unify env.Shared.Subst (IRTScalar ETBool) tCond.Type) |> Result.bind (fun () ->
@@ -2164,7 +2164,27 @@ and inferTypedAnnotation (env: TypeEnv) (tyAnno: TypeExpr) (e: Expr) : TypeResul
       | true when not e.Kind.IsExprArrayLit ->
           Error (EnumKeyObserved "a dense array ascribed an opaque `RaggedIdx<_>` type: that form is the type of a row PEELED from a ragged parent, and a dense array has no ragged parent to stand for (formalism 4.4). Pass a row of a ragged array (`R(0)` for `R: Array<T like Idx<n>, RaggedIdx<lens>>`), or keep the dense type.")
       | _ ->
+        // THE ASCRIPTION FIXES A LITERAL'S WIDTH (G567): a literal-only value,
+        // every literal cell of an array literal, and an integer static name
+        // (which adapts as a literal does) take no other width from here on.
+        let rec fixWidth (te: TypedExpr) : TypedExpr =
+            match te.Kind with
+            | TExprArrayLit (elems, arrTy) -> { te with Kind = TExprArrayLit (elems |> List.map fixWidth, arrTy) }
+            | TExprVar (n, _, _) when Map.containsKey n env.StaticValues
+                                      && (match IR.stripUnits (env.Shared.Subst.Resolve te.Type) with
+                                          | IRTScalar (ETInt32 | ETInt64) -> true
+                                          | _ -> false) -> fixedLiteral te
+            | _ when isLiteralOnly env.Shared.Subst te -> fixedLiteral te
+            | _ -> te
+        // Only an annotation that NAMES a width fixes one: under a type variable (`origin: T^0 = 0.0`, a
+        // generic parameter's default) the literal still takes the width its partners give `T`.
+        let rec namesWidth (t: IRType) : bool =
+            match IR.stripUnits (env.Shared.Subst.Resolve t) with
+            | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) -> true
+            | ArrayElem at -> namesWidth at.ElemType
+            | _ -> false
         let tE = { tE with Type = annoTy; IdentityBoundary = true }
+        let tE = if namesWidth annoTy then fixWidth tE else tE
         // A BOUNDED annotation (`-1.0 : Salinity`, Salinity =
         // Float64<psu, min=0.0>) asserts the bound exactly as a `let`
         // annotation does, so it gets the same guards: the value is bound
@@ -5060,7 +5080,7 @@ and inferPrefixPartial (env: TypeEnv) (func: Expr) (args: Expr list) (tFunc: Typ
     // write-back parameter is refused instead; supply it directly.
     let unsuppliedMut =
         match func.Kind with
-        | ExprKind.ExprVar fname when not (fname.StartsWith "__") ->
+        | ExprKind.ExprVar fname when not (env.Shared.Builder.IsCompilerName fname) ->
             (match declIdOfName env fname |> Option.map (fun fid -> env.Shared.MutParamPositions.TryGetValue fid) |> Option.defaultValue (false, []) with
              | true, positions -> positions |> List.tryFind (fun p -> p >= args.Length)
                                   |> Option.map (fun p -> (fname, p))

@@ -11,4 +11,4 @@ let q = method_for(x) <@> lambda(v) -> v + p(1)
 let r = method_for(x) <@> lambda(v) -> v + 2.0
 let s = reduce(p <&!> (q <&!> r), (+), { x(0) = 10.0; Float64(0) })
 let w = p(0)
-// ERROR: BL4005 @ 11:1
+// ERROR: BL4005 @ 11:42

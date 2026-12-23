@@ -1,5 +1,5 @@
 // TEST: parallel callback returned inside a tuple (rejects)
-// ERROR: BL4005 @ 15:1
+// ERROR: BL4005 @ 15:84
 // ERROR-CONTAINS: a parallel kernel (`where omp` / cuda) writes storage captured from outside it
 // Gap G47, writing twin of loops/516 (pair): the returned TUPLE keeps its
 // components, so pair(launch)[0] is launch and bump reaches launch's f.

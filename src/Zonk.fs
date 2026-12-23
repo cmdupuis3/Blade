@@ -206,6 +206,9 @@ let zonkVarInfo (subst: Subst) (v: TypedVarInfo) : TypedVarInfo =
 /// function type carries only the tag).
 type SubscriptGuardCtx = {
     FreshId: unit -> IRId
+    /// Is this `__` name one the COMPILER minted, not one the author wrote
+    /// (IRBuilder.IsCompilerName, G409)? The only reading of the prefix here.
+    IsCompilerName: string -> bool
     Positions: System.Collections.Generic.HashSet<IRId>
     IndexExtent: string -> int64 option
     /// The RUNTIME extent of a named index type whose extent is a program
@@ -290,6 +293,18 @@ let private isDataVar (vid: IRId) =
     | Some ctx -> ctx.DataVars.Contains vid
     | None -> false
 
+/// A name under the reserved `__` prefix that the author wrote (G409): an
+/// ordinary user name to every rule below.
+let private isWrittenReservedName (name: string) =
+    name.StartsWith "__"
+    && (match subscriptGuardCtx.Value with
+        | Some ctx -> not (ctx.IsCompilerName name)
+        | None -> false)
+
+/// The AD sort-as-permutation key's parameters (GradExpand).
+let private isSortPermutationKey (name: string) =
+    (name = "__spk" || name = "__spi") && not (isWrittenReservedName name)
+
 /// A `__` name a compiler pass gave a USER binder (G192 (2)): it keeps the
 /// user binder's provenance, so its subscripts are judged as the original
 /// was. The AD inliner's `__in<n>_<name>` (callee locals and expression-bound
@@ -298,8 +313,10 @@ let private isDataVar (vid: IRId) =
 /// `__mi<n>` and the partial-fold lowering's `__pf<n>` (each replaces a user
 /// kernel parameter), the fused pipeline stage parameter `__fs<n>`
 /// (GradFusion) and the unrolled pack parameter `__pk<n>` (GradPackUnroll).
+/// A `__` name the author wrote is a user binder outright (G409).
 [<TailCall>]
 let rec internal isUserProvenanceName (name: string) : bool =
+    if isWrittenReservedName name then true else
     let m = System.Text.RegularExpressions.Regex.Match(name, "^__in[0-9]+_(.+)$")
     if m.Success then
         let rest = m.Groups[1].Value
@@ -327,7 +344,7 @@ let internal recDomainBufferName (keyArgs: int) (suffix: string) =
 /// C++ locals; CodeGen's per-program name table handles them as bindings.
 [<TailCall>]
 let rec private recOwnedSubscripts (name: string) : int option =
-    if not (name.StartsWith "__") then None else
+    if not (name.StartsWith "__") || isWrittenReservedName name then None else
     // AD inlining may rename the buffer too; retain its slice boundary.
     let inlined = System.Text.RegularExpressions.Regex.Match(name, "^__in[0-9]+_(.+)$")
     if inlined.Success then recOwnedSubscripts (inlined.Groups[1].Value)
@@ -766,9 +783,15 @@ let private posToKey (keys: int64 list) (p: TypedExpr) : TypedExpr =
 
 /// An ANONYMOUS slot: no tag, or the `__anon` tag a stored anonymous range
 /// (`let v = 10..13`) carries (TypeCheckInfer, Lowering) -- user storage,
-/// never a compiler buffer (Codex diff review of G192 (1)).
+/// never a compiler buffer (Codex diff review of G192 (1)) -- or the name of
+/// an index type the author declared under the `__` prefix (`type __L =
+/// Idx<3>`). Such a name gates nothing (Unify.indexPairIncompatible: a `__`
+/// tag is structural), so its axis is an anonymous one, judged like any other
+/// (G409); only a tag the compiler itself writes marks a compiler's axis.
 let private isAnonSlotTag (ix: IRIndexType) =
-    ix.Tag.IsNone || ix.Tag = Some "__anon"
+    match ix.Tag with
+    | None -> true
+    | Some t -> t = "__anon" || (t.StartsWith "__" && not (isCompilerTag t))
 
 /// A literal subscript `a` PROVED in slot `ix`: its extent, as folded at zonk
 /// time, is a static integer n and 0 <= a < n (the decision-6 round's ruling
@@ -1098,7 +1121,7 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
                                      && not (isLiteralIndex a)
                                      && not a.Kind.IsTExprWildcard
                                      && not (ix.Tag |> Option.exists (fun tag -> isProvenIndex (Some tag) a))
-                                     && not ((ix.Tag.IsNone || ix.Tag = Some "__anon") && provenForAnonSlot (Blade.IRPrint.tryEvalIntIR ix.Extent) a)
+                                     && not (isAnonSlotTag ix && provenForAnonSlot (Blade.IRPrint.tryEvalIntIR ix.Extent) a)
                                      && not (guardedOrHaloIndex a) ->
                 let n = (Blade.IRPrint.tryEvalIntIR ix.Extent).Value
                 let ext = mkAt a (TExprLit (Blade.Ast.LitInt n)) intTy
@@ -1126,7 +1149,7 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
                 guardIndex a (mkAt a (TExprLit (Blade.Ast.LitInt n)) intTy) (anonLiteralOutside n)
             | IxKPlain, SymNone when ix.Rank <= 1
                                      && isLiteralIndex a
-                                     && (match ix.Tag with Some t -> not (t.StartsWith "__") || t = "__anon" | None -> true)
+                                     && (match ix.Tag with Some t -> not (t.StartsWith "__") || isAnonSlotTag ix | None -> true)
                                      && (Blade.IRPrint.tryEvalIntIR ix.Extent).IsNone
                                      && (runtimeExtent a k).IsSome ->
                 let shown = match ix.Tag with Some t -> $"{t} (its extent)" | None -> "the array's extent"
@@ -1468,10 +1491,10 @@ let private needsBoundArray (arr: TypedExpr) (idxs: TypedExpr list) : bool =
             ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1
             && isPositionType a.Type
             && (Blade.IRPrint.tryEvalIntIR ix.Extent).IsNone
-            && not (ix.Tag |> Option.exists (fun t -> t.StartsWith "__" && t <> "__anon"))
+            && not (ix.Tag |> Option.exists (fun t -> t.StartsWith "__" && not (isAnonSlotTag ix)))
             && not a.Kind.IsTExprWildcard && not (mentionsReservedName a)
             && (match ix.Tag with
-                | Some tag when tag <> "__anon" -> not (isProvenIndex (Some tag) a)
+                | Some tag when not (isAnonSlotTag ix) -> not (isProvenIndex (Some tag) a)
                 | _ -> true))
     | _ -> false
 
@@ -1566,7 +1589,7 @@ let private noteDataPredicateParams (subst: Subst) (kernel: TypedExpr) : unit =
             // The AD sort-as-permutation key (GradExpand: `__spk`, `__spi`) reads its own
             // identity permutation, in range by construction -- the one compiler-made
             // predicate parameter; its spelling is the only mark it has (G477).
-            if not (ctx.RangeFedParams.Contains p.VarId) && p.Name <> "__spk" && p.Name <> "__spi"
+            if not (ctx.RangeFedParams.Contains p.VarId) && not (isSortPermutationKey p.Name)
                && userIndexValue (zonkType subst p.Type) then
                 ctx.Positions.Add p.VarId |> ignore
                 ctx.DataVars.Add p.VarId |> ignore
@@ -2015,6 +2038,8 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
                 { c' with Pattern = foldEnumKeyPattern scr'.Type c'.Pattern }))
         | TExprLambda info -> TExprLambda (zonkLambdaInfo subst info)
         | TExprStruct (tn, flds) -> TExprStruct (tn, flds |> List.map (fun (n, e) -> (n, z e)))
+        // (a literal whose width an ascription fixed: the widths are settled)
+        | TExprBlock ([], Some literal) when literalShaped literal -> (z literal).Kind
         | TExprBlock (stmts, final) ->
             TExprBlock (stmts |> List.map (zonkStmt subst), final |> Option.map z)
         // Loop constructs
@@ -2084,7 +2109,7 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
     match zonked.Kind, zonked.Type with
     | TExprBlock ([ TStmtLet tb; TStmtExpr { Kind = TExprConstraintCheck (_, "BL8006", _) } ], Some _),
       IRTIdxTagged (_, IRefNamed tag)
-        when tb.Name.StartsWith indexCastBindingPrefix && isProvenIndex (Some tag) tb.Value ->
+        when tb.Name.StartsWith indexCastBindingPrefix && not (isWrittenReservedName tb.Name) && isProvenIndex (Some tag) tb.Value ->
         { tb.Value with Type = zonked.Type }
     | _ -> zonked
 

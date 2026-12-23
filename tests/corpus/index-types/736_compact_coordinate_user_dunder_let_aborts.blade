@@ -4,6 +4,7 @@
 // the compiler's own coordinates only (loop variables and lambda parameters it mints, never a
 // let, never a data parameter).
 // ABORT: BL8006
+// WARN: BL4003
 type J = Idx<3>
 let base: Array<Float64 like J> = [1.0, 2.0, 3.0]
 let M = method_for(base, base) <@> lambda(x, y) where comm(x, y) -> x * y |> compute

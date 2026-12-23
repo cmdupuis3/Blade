@@ -1641,6 +1641,50 @@ let flipMismatch (r: TypeResult<'a>) : TypeResult<'a> =
     | Error (UnitMismatch (c, l, rr)) -> Error (UnitMismatch (c, rr, l))
     | _ -> r
 
+/// The variable at the end of an inference chain that holds an ARRAY, with
+/// that array: what a second array met through the variable is compared with.
+[<TailCall>]
+let rec private findLeafInferArray (subst: Subst) (ty: IRType) : (int * IRArrayType) option =
+    match ty with
+    | IRTInfer id ->
+        match subst.TryFind id with
+        | Some (IRTInfer _ as next) -> findLeafInferArray subst next
+        | Some (ArrayElem at) -> Some (id, at)
+        | _ -> None
+    | _ -> None
+
+/// ONE VARIABLE, TWO LENGTHS (G534). A type variable standing for an array
+/// may meet a second array of another length: `T^r` fixes element, rank and
+/// symmetry, never an extent, so `shift(v: T^1, w: T^1)` takes a 3-array and a
+/// 5-array. The variable then has NO static extent on that axis -- it types
+/// both arrays, and whatever the callee returns at it. Keeping the first
+/// array's literal typed the second one (a kernel's second row, a result that
+/// is the second argument) at a length it does not have, and every walk and
+/// compile-time subscript judgment downstream trusted it. The variable is
+/// rebound with the unknown extent (`?`, read from the array at run time), as
+/// the scalar arm above rebinds one to a promoted width.
+///
+/// `held` is the array the variable holds, `met` the one it met. A literal
+/// against ANOTHER literal always disagrees. Against an extent that is no
+/// literal it disagrees when `metIsValue`: the variable is the expectation
+/// (unify's first side) and `met` is a value of unknown length. The other way
+/// round the unknown belongs to a DECLARATION (`Idx<n>`, a `T^1` axis), which
+/// claims nothing about the value. Dense plain records only: a compound or
+/// orbit record's Extent is its class, not a length.
+let private loosenHeldExtents (subst: Subst) (id: int) (held: IRArrayType) (met: IRArrayType) (metIsValue: bool) : unit =
+    let plain (ix: IRIndexType) = ix.Rank = 1 && ix.Symmetry = SymNone && ix.IxKind = IxKPlain
+    let disagrees (h: IRIndexType) (m: IRIndexType) =
+        plain h && plain m
+        && (match tryEvalIntIR h.Extent, tryEvalIntIR m.Extent with
+            | Some a, Some b -> a <> b
+            | Some _, None -> metIsValue
+            | None, _ -> false)
+    if List.exists2 disagrees held.IndexTypes met.IndexTypes then
+        let ixs =
+            List.map2 (fun h m -> if disagrees h m then { h with Extent = IRParam ("?", 0, IRTNat None) } else h)
+                held.IndexTypes met.IndexTypes
+        subst.Bind (id, mkArrayLike { held with IndexTypes = ixs })
+
 let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
     let orig1 = t1
     let orig2 = t2
@@ -1847,6 +1891,9 @@ let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
                 // genuine mismatches error (same silent-narrowing hazard
                 // scalar unification guards against).
                 unify subst a1.ElemType a2.ElemType
+                |> Result.map (fun () ->
+                    findLeafInferArray subst orig1 |> Option.iter (fun (id, held) -> loosenHeldExtents subst id held a2 true)
+                    findLeafInferArray subst orig2 |> Option.iter (fun (id, held) -> loosenHeldExtents subst id held a1 false))
     | IRTTuple ts1, IRTTuple ts2 when ts1.Length = ts2.Length ->
         List.zip ts1 ts2 |> List.fold (fun acc (a, b) ->
             acc |> Result.bind (fun () -> unify subst a b)) (Ok ())

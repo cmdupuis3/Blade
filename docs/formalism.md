@@ -509,7 +509,13 @@ divides in Float64, and the same expression unannotated is a Float32. A
 literal, or such an expression, under a width cast takes the CAST's width --
 `Float64(0.1)` is the double nearest 0.1, never the Float32 0.1 widened
 (0.100000001490116), and `Float64([0.1, 0.2])` the same for every element; a
-same-class cast of a literal is no conversion at all. A literal never changes
+same-class cast of a literal is no conversion at all. An ASCRIPTION fixes the
+width for good (user ruling 2026-12-22, G567): it is the literal's nearest
+context, so `Float64((0.1 : Float32))` converts the Float32 value and is
+0.100000001490116, as `Float64(Float32(0.1))` is, while `(0.1 : Float32) + x64`
+and `let y: Float64 = (0.1 : Float32)` mix two widths and are refused. The same
+holds for every literal cell of an ascribed array literal and for an ascribed
+integer static name. A literal never changes
 CLASS: an integer literal is never a float. Index-like integers -- extents,
 counts, subscripts, range elements and loop coordinates -- are Int64, and a
 literal in those positions is an Int64. A NAMED integer is the width its
@@ -1393,8 +1399,23 @@ additionally shows only the first five entries per level and elides the rest
 as `...`; that cap is the echo's alone, and `blade run` prints every cell.
 A tuple or a struct prints spelled like its literal too -- `t = (1, 2.0)`,
 `p = P { a = 1.0, b = 2.0 }` -- and so does each element of an array of
-structs, through the same formatter: `ps = [P { a = 1.0 }, P { a = 2.0 }]`.
-(A string inside one prints raw, as a string binding does.)
+them, whatever its rank and store (dense, compact, ragged, grouped, compound),
+at top level or inside a tuple or a struct:
+
+```blade
+let ts = [(1, 2.5), (3, 4.5)]
+let nest = [[(1, true)], [(2, false)]]
+let both = (ts, "end")
+// EXPECT: ts = [(1, 2.5), (3, 4.5)]
+```
+
+prints `nest = [[(1, true)], [(2, false)]]` and `both = ([(1, 2.5), (3, 4.5)], end)`.
+(A string inside one prints raw, as a string binding does.) What has no literal
+to be spelled like prints nothing, alone or as an array's element: a function,
+unit, a sparse array and, in the test form below, a sum-type value; `--print`
+refuses a selected binding of such a type by name (BL7004). A compact, ragged
+or compound array INSIDE a tuple or a struct prints the placeholder
+`<rank-2 array>`.
 
 Printing also agrees with the literal's TYPE. As in source, the decimal point
 is what tells a float from an integer: a `Float64`/`Float32` value, and each
@@ -1534,7 +1555,12 @@ leaf of a destructured `let`.
 Everything else -- a position, a plain `Int64`, a `Nat<_>` wildcard, a
 branch, a call, an element read out of an index-typed array (foreign-key
 DATA, including a kernel parameter the loop feeds from such an array) -- is
-checked. **`EnumIdx` subscripts are WRITTEN VALUES.** An `EnumIdx` type `R`
+checked. Spelling proves nothing: the compiler mints its own names under the
+prefix `__`, but a name so spelled that the program WRITES -- an array, a
+binding, a kernel or `mut` parameter, a function -- is the author's and is
+judged by every rule of this section, of §2.7 and of a call like any other
+name (G409), and an axis of an index type so named (`type __L = Idx<3>`) is
+an anonymous slot. **`EnumIdx` subscripts are WRITTEN VALUES.** An `EnumIdx` type `R`
 and an array over it are two tables chained: R maps a HIDDEN ORDINAL (0, 1, 2,
 ... in declaration order) to a WRITTEN VALUE (`100`, `200`, `300` in
 `EnumIdx<[100, 200, 300]>`), and an `Array<T like R>` maps a written value to
@@ -1761,6 +1787,12 @@ ONE value from the application: a higher-rank array (a partial read) or a
 function returning an array is refused at the argument, as is a scalar, or a
 function whose parameter is not an integer where the body passes one. An
 application nothing ever reaches is read as a function.
+A program means the same however it is split into modules: a use of the name in
+ANOTHER module (`Lib.op`, `from Lib import op`, a re-export) counts as a later
+use of it in every rule of this paragraph -- a kernel use there is its own
+instance, a use as a value there keeps the lambda one value, and one value takes
+its type from the first use over the modules in import order. A type nothing in
+the whole program decides takes its default.
 
 ```blade
 function first(c) = c(0) + 1.0
@@ -1905,7 +1937,11 @@ or an array of another rank, is refused rather than lifted or folded at the
 call site. Parameters that share one variable take
 one type, so two arrays of different rank cannot both be passed as `T`; a
 scalar meeting a `T^r` operand INSIDE the body broadcasts there, as any
-scalar-array arithmetic does, without the call expanding it. The fix the
+scalar-array arithmetic does, without the call expanding it. Arrays
+passed at one variable may differ in LENGTH: `T^k` fixes the element type, the rank and the symmetry, so each
+parameter has the length of its own argument, static or known only at run
+time, and no call requires two arguments to agree. A result returned at the
+variable has the length of the array the body returns. The fix the rank
 refusal suggests is the caller's or the declaration's: pass a value of the
 declared rank, or declare the parameter `T`.
 
@@ -2553,9 +2589,35 @@ domain library), `sum`/`mean` (rank-reducing, equivariance-preserving),
 exist only in static evaluation). What exists today: `reduce` (§6.4),
 `prodsum(a, b)` (the fused dot product), `gram`/`gram_apply`, the standard
 library's `stats.mean`/`variance`/`stddev`, and `import math as m` for
-`m.matmul`, `m.solve`, `m.lu`/`m.lu_solve`, `m.eigh`. Equivariance signatures live in the ML module
+`m.matmul`, `m.solve`, `m.lu`/`m.lu_solve`, `m.svd`, `m.eigh`, `m.eig`,
+`m.hosvd`. Equivariance signatures live in the ML module
 ([features/equivariant-nn.md](features/equivariant-nn.md)); the core carries
 the annotation hook only.
+
+**Order and sign of a decomposition.** `let (U, S, V) = m.svd(A)` and
+`let (Q, LAM) = m.eigh(S)` return their singular / eigen values in descending
+order (equal values keep the order the iteration produced them in), with the
+vectors in COLUMNS. A vector is defined only up to its sign (a unit phase,
+over the complex numbers), so the sign is fixed by rule: call the LEADING
+component of a vector the first one whose magnitude is at least 1/e of the
+vector's largest; it is positive (real and positive when complex). For `svd`
+the column of `V` decides, and the columns of `U` and `V` flip together, so
+`U diag(S) Vᵀ` is unchanged; `hosvd`'s factors are `eigh` vectors. The rule
+does not read what rounding decides: components of equal magnitude, as in
+`(1, 1, -1)/√3`, have no determinate largest, while no matrix of
+floating-point numbers has an eigenvector with an exact component ratio of
+1/e (such ratios are algebraic). Every route follows it: the generated Jacobi
+routine in each lane, LAPACK's `?syev` / `?spev` / `?heev` / `?hpev`, the
+interpreter. What no rule can fix is the BASIS a repeated value's vectors
+form: any rotation of them is as good an answer, and routes may differ there.
+
+```blade
+import math as m
+let S: Array<Float64 like Idx<3>, Idx<3>> = [[2.0, -1.0, 0.0], [-1.0, 2.0, -1.0], [0.0, -1.0, 2.0]]
+let (Q, lam) = m.eigh(S)      // columns (1, -sqrt 2, 1)/2, (1, 0, -1)/sqrt 2, (1, sqrt 2, 1)/2
+let first_row_positive = Q(0, 0) > 0.0 && Q(0, 1) > 0.0 && Q(0, 2) > 0.0
+// EXPECT: first_row_positive = true
+```
 
 ### 6.4 Additional value operators (v7-established)
 

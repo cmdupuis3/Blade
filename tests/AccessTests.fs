@@ -1156,11 +1156,11 @@ let private ckCases () : bool option list =
 /// are PER PROGRAM (GradCommon.FlowCell over AsyncLocal), not process
 /// globals keyed by function name. Two syntheses of SAME-NAMED functions in
 /// parallel tasks -- a host compiling two programs at once -- each install
-/// their own state (as `Grad.expand` does), note `sin` with their own
+/// their own state (as `Grad.expand` does), install `sin` with their own
 /// annotation, wait for the other at a barrier, and must read back their own
 /// annotation and mode. The barrier forces the interleaving the old globals
-/// lost (the second task's reset cleared the first's entry; its note made
-/// the name ambiguous).
+/// lost (the second task's reset cleared the first's entry, and its own
+/// replaced it).
 let private gradStatePerProgram () : bool =
     let name = "ad_state_per_program: two same-named syntheses in parallel keep their own annotations (G193)"
     let barrier = new System.Threading.Barrier(2)
@@ -1169,7 +1169,7 @@ let private gradStatePerProgram () : bool =
             GradCommon.installProgramState ()
             GradCommon.errMode.Value <- mode
             GradCommon.resetLetAnnotations "f"
-            GradCommon.noteLetAnnotation "f" "sin" (Some (Blade.Ast.TyNamed (tag, [])))
+            GradCommon.setLetAnnotations "f" (Map.ofList [ ("sin", Blade.Ast.TyNamed (tag, [])) ])
             GradCommon.letAnnotationOwner.Value <- "f"
             barrier.SignalAndWait()
             let back = GradCommon.restoredLetAnnotation "sin"

@@ -9,4 +9,4 @@ let mut x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
 let p = method_for(x) <@> lambda(v) -> v * 2.0
 let s = reduce(p, (+), { x(0) = 10.0; p(0) })
 let w = p(0)
-// ERROR: BL4005 @ 9:1
+// ERROR: BL4005 @ 9:26

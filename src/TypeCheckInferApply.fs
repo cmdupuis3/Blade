@@ -821,6 +821,54 @@ type ApplyKernelShape =
       KernelOutputRank: int
       Speedup: int64 }
 
+/// WHICH row parameter does a row kernel RETURN -- the operand its result's
+/// length comes from (its position; G534)? Read down the body's return spine:
+/// a parameter, an elementwise form of rows (two co-iterated rows have one
+/// length, checked where they meet), a call of a function whose body is known.
+/// None where the spine does not end at one parameter: an `if` of two rows, a
+/// row the body builds itself.
+let private returnedRowParam (env: TypeEnv) (info: TypedLambdaInfo) : int option =
+    let isRow (t: IRType) =
+        match IR.stripUnits (env.Shared.Subst.Resolve t) with
+        | ArrayElem _ -> true
+        | IRTInfer id ->
+            (env.Shared.Subst.GetArityConstraint id |> Option.exists (fun k -> k >= 1))
+            || (match IR.stripUnits (env.Shared.Subst.Resolve info.ReturnType) with
+                | IRTInfer r -> r = id
+                | _ -> false)
+        | _ -> false
+    // `ps`: the variables of the body being read, each with the kernel
+    // parameter it stands for.
+    let rec go (fuel: int) (ps: Map<IRId, int option>) (e: TypedExpr) : int option =
+        if fuel <= 0 then None else
+        let sub = go (fuel - 1) ps
+        match e.Kind with
+        | TExprVar (_, vid, _) -> Map.tryFind vid ps |> Option.flatten
+        | TExprBlock (stmts, Some fin) ->
+            // A name the block assigns whole may hold another row later.
+            let ps =
+                stmts |> List.fold (fun ps s ->
+                    match s with
+                    | TStmtLet b -> Map.add b.VarId (go (fuel - 1) ps b.Value) ps
+                    | TStmtAssign ({ Kind = TExprVar (_, vid, _) }, _) -> Map.add vid None ps
+                    | _ -> ps) ps
+            go (fuel - 1) ps fin
+        | TExprLet (_, vid, v, body) -> go (fuel - 1) (Map.add vid (sub v) ps) body
+        | TExprCompute x | TExprUnaryOp (_, x) -> sub x
+        | TExprBinOp (Elementwise, _, l, r) ->
+            [ l; r ] |> List.filter (fun x -> isRow x.Type) |> List.tryPick sub
+        | TExprIf (_, t, f) ->
+            (match sub t, sub f with
+             | Some a, Some b when a = b -> Some a
+             | _ -> None)
+        | TExprApp (f, args) ->
+            (match calleeDeclId env f |> Option.bind (witnessInlineFn env) with
+             | Some (paramIds, body) when paramIds.Length = args.Length ->
+                 go (fuel - 1) (List.zip paramIds (args |> List.map sub) |> Map.ofList) body
+             | _ -> None)
+        | _ -> None
+    go 64 (info.Params |> List.mapi (fun i p -> (p.VarId, Some i)) |> Map.ofList) info.Body
+
 /// The TOP-LEVEL TUPLE WIDTH of a value, by its STATIC type, seen through any
 /// number of alias hops (docs/plan-tuples-vs-arg-packs.md 6c, rule 1). `None`
 /// for anything that is not a tuple. This is the only thing the matcher reads
@@ -1186,7 +1234,7 @@ and buildApplyInfo (env: TypeEnv)
                     // `a`/`b` rather than `__`-prefixed, so it needs its own
                     // test: `(+)` has no parameter list to annotate either.
                     let synthetic =
-                        p.Name.StartsWith "__"
+                        env.Shared.Builder.IsCompilerName p.Name
                         || tKernel.Kind.IsTExprSection
                     match tupleNodeWidth env n, w with
                     | Some tw, 1 when not synthetic ->
@@ -2451,9 +2499,34 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                         match returnIsParam with
                         | Some (_, i) when i < arrayTypes.Length -> fiberAt i (arrayTypes[i])
                         | _ -> None
-                    match preferred with
-                    | Some _ -> preferred
-                    | None -> arrayTypes |> List.mapi fiberAt |> List.tryPick id
+                    let guess =
+                        match preferred with
+                        | Some _ -> preferred
+                        | None -> arrayTypes |> List.mapi fiberAt |> List.tryPick id
+                    // SEVERAL ROWS, ONE VARIABLE (G534): `pick(v: T^1, w: T^1)
+                    // -> T^1 = w` types both rows and the result at one
+                    // variable, so the type cannot say WHICH row comes back,
+                    // and the first one's length sized an output holding the
+                    // second's cells (truncated, or copied from past a
+                    // shorter row's end). Rows of one length answer alike;
+                    // otherwise the body says which parameter it returns, and
+                    // where it does not the length is unknown (BL7004).
+                    let isCandidate (i: int) =
+                        returnIsParam.IsNone
+                        || (match List.tryItem i resolvedParamTypes |> Option.map (fun t -> IR.stripUnits (env.Shared.Subst.Resolve t)), IR.stripUnits resolved with
+                            | Some (IRTInfer pid), IRTInfer id -> pid = id
+                            | _ -> false)
+                    let candidates =
+                        arrayTypes |> List.mapi fiberAt |> List.indexed
+                        |> List.choose (fun (i, f) -> if isCandidate i then f |> Option.map (fun f -> (i, f)) else None)
+                    let lengths (f: IRIndexType list) =
+                        f |> List.map (fun ix -> match tryEvalIntIR ix.Extent with Some n -> Choice1Of2 n | None -> Choice2Of2 ix.Extent)
+                    match candidates |> List.distinctBy (snd >> lengths) with
+                    | [] | [ _ ] -> guess
+                    | _ ->
+                        match returnedRowParam env lambdaInfo |> Option.bind (fun i -> List.tryFind (fun (j, _) -> j = i) candidates) with
+                        | Some (_, f) -> Some f
+                        | None -> guess |> Option.map (List.map (fun ix -> { ix with Extent = IRParam ("?", 0, IRTNat None) }))
                 match fiberOf with
                 | Some tDims -> (tDims, k)
                 // No operand supplies a k-deep fiber: leave it alone rather
@@ -2986,7 +3059,7 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
         match e.Kind with
         | TExprApp ({ Kind = TExprVar (_, vid, _) } as f, args)
                 when paramIds.Contains vid && not (List.isEmpty args) ->
-            (match nonCallableHead env.Shared.Subst f with
+            (match nonCallableHead env f with
              | Some t -> Some (InvalidApplication t)
              | None -> args |> List.tryPick appliedParam)
         | _ -> typedExprChildren e |> List.tryPick appliedParam
@@ -3213,7 +3286,7 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                     (match env.Shared.Subst.Resolve f.Type with
                      | IRTIdxTagged (_, IRefNamed t) when t.StartsWith haloWinTagPrefix ->
                          let lit =
-                             match offArgs with
+                             match offArgs |> List.map throughFixedLiteral with
                              | [ { Kind = TExprLit (LitInt k) } ] -> Some (int k)
                              | [ { Kind = TNegIntLit k } ] -> Some (int -k)
                              | _ -> None
@@ -4008,7 +4081,7 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
                     | ArrayElem at -> at.IndexTypes.Length = 1
                     | _ -> false
             let rec holdsScalarExpr (e: TypedExpr) : bool =
-                match e.Kind with
+                match (throughFixedLiteral e).Kind with
                 | TExprLit _ -> true
                 | TExprReduce (a, _, _) | TExprExtents a -> rankOne a
                 | TExprProdSum args -> args |> List.forall rankOne

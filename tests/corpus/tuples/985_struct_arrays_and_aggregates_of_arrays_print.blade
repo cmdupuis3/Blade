@@ -1,0 +1,16 @@
+// TEST: A rank-2 struct array prints, and so does an array of aggregates inside an aggregate
+// The same silence at rank 2 for structs, and a placeholder where such an array
+// was a tuple's component or a struct's field: `(<rank-1 array>, 3)`.
+struct P { x: Float64, n: Int64 }
+struct Box { items: Array<P like Idx<2>>, tag: String }
+let ps = [P { x = 1.0, n = 2 }, P { x = 3.0, n = 4 }]
+let grid = [[P { x = 1.0, n = 2 }, P { x = 3.0, n = 4 }], [P { x = 5.0, n = 6 }, P { x = 7.0, n = 8 }]]
+// EXPECT: grid = [[P { x = 1.0, n = 2 }, P { x = 3.0, n = 4 }], [P { x = 5.0, n = 6 }, P { x = 7.0, n = 8 }]]
+let pair = ([(1, true), (2, false)], 3)
+// EXPECT: pair = ([(1, true), (2, false)], 3)
+let boxes = [Box { items = ps, tag = "t" }]
+// EXPECT: boxes = [Box { items = [P { x = 1.0, n = 2 }, P { x = 3.0, n = 4 }], tag = t }]
+let deep = (1, (ps, [("a", [1, 2]), ("b", [3, 4])]))
+// EXPECT: deep = (1, ([P { x = 1.0, n = 2 }, P { x = 3.0, n = 4 }], [(a, [1, 2]), (b, [3, 4])]))
+let mixed = [(P { x = 1.0, n = 2 }, "q")]
+// EXPECT: mixed = [(P { x = 1.0, n = 2 }, q)]

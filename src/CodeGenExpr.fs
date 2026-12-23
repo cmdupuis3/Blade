@@ -292,7 +292,7 @@ let rec private orderFreeComponent (e: IRExpr) : bool =
     match e with
     // a call may write (a `mut` argument, a captured `let mut`), a let chain
     // is a block's statements: never order-free
-    | IRApp _ | IRAppAt _ | IRAssign _ | IRLet _ | IRSequence _ -> false
+    | IRApp _ | IRAppAt _ | IRAssignAt _ | IRLet _ | IRSequence _ -> false
     // an integer cast of an integer / Bool operand cannot fail (BL8014 is a
     // float operand's): irNodeMayAbort judges the node without its type
     | IRUnaryOp (IRCast ((ETInt64 | ETInt32), _), x)

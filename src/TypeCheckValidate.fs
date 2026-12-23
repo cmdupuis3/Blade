@@ -850,7 +850,7 @@ let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : Compi
     let mkErr (span: Span) (e: TypeError) : CompileError =
         { Error = e; Span = span; Context = []; Code = None }
     let judgeSubscripts (arr: TypedExpr) (arrTy: IRArrayType) (args: TypedExpr list) =
-        let synthetic = isSynthesizedBuffer arr
+        let synthetic = isSynthesizedBuffer env arr
         subscriptSlotPairs arrTy args
         |> List.tryPick (fun (a, ix) ->
             match subscriptClassOrRangeError env synthetic ix a with
@@ -871,7 +871,7 @@ let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : Compi
         // named type is refused (a position is an integer), and so is a
         // non-integer.
         | TExprBlock ([ TStmtLet tb; TStmtExpr { Kind = TExprConstraintCheck (_, "BL8006", _) } ], Some _)
-            when tb.Name.StartsWith indexCastBindingPrefix ->
+            when tb.Name.StartsWith indexCastBindingPrefix && env.Shared.Builder.IsCompilerName tb.Name ->
             (match IR.stripUnits (subst.Resolve expr.Type), IR.stripUnits (subst.Resolve tb.Value.Type) with
              | IRTIdxTagged (_, IRefNamed tag), IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), IRefNamed src)
                  when src <> tag && not (src.StartsWith "__") && not (isIndexPositionExpr tb.Value) ->

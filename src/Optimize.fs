@@ -181,6 +181,7 @@ let exprMayWriteWith (facts: WriteFacts) (root: IRExpr) : bool = OptimizeAnalysi
 let callbackTable (resolve: IRExpr -> IRCallable option) (funcs: IRCallable list) (bindings: (IRId * IRExpr) list) : Map<IRId, IRExpr list> = OptimizeAnalysis.callbackTable resolve funcs bindings
 type WriteProvenance = OptimizeAnalysis.WriteProvenance
 let callableWriteSummaryWith (facts: WriteFacts) (c: IRCallable) : WriteProvenance = OptimizeAnalysis.callableWriteSummaryWith facts c
+let writeSiteOf (facts: WriteFacts) (ps: IRParam list) (root: IRExpr) : Blade.Ast.Span option = OptimizeAnalysis.writeSiteOf facts ps root
 let callableMayWriteWith (facts: WriteFacts) (c: IRCallable) : bool = OptimizeAnalysis.callableMayWriteWith facts c
 let callableMayRetainWith (facts: WriteFacts) (c: IRCallable) : bool = OptimizeAnalysis.callableMayRetainWith facts c
 let retentionCheckerWith (facts: WriteFacts) : Set<IRId> -> Set<IRId> -> IRExpr -> bool = OptimizeAnalysis.retentionCheckerWith facts

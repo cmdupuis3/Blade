@@ -1,0 +1,12 @@
+// TEST: Store Past A Mut Parameter Spelled With Two Underscores (aborts)
+// ============================================================================
+// G409. `__` prefixes every name the compiler mints, and the author may write it
+// too. A subscript of an array so named was taken for the compiler's own walk and
+// never checked; whose a name is is now read off the program as written.
+// Through the caller's array.
+let ks: Array<Int64 like Idx<2>> = [5, 9]
+let k = ks(0)
+let mut __a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+function f(__x: mut Array<Float64 like Idx<3>>, q: Int64) -> Float64 = { __x(q) = 4.0; __x(0) }
+let r = f(__a, k)
+// ABORT: BL8006

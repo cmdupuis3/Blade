@@ -1,0 +1,21 @@
+// TEST: The declared types of an inlined callee survive a second differentiation
+// Gap G269: `ad.jvp(ad.grad(f))` differentiates the synthesized derivative, so
+// the types the first splice took from the declarations have to be written in it.
+// f(x) = x^2 * z + x * w: f' = 2 x z + w, f'' = 2 z.
+import ad as ad
+Unit meters
+function third() -> Float64 = 1.0 / 3.0
+function single() -> Float32 = 0.5
+function offset() -> Float64<meters> = 0.1
+function f(x: Float64) -> Float64 = { let z = third(); let w = single(); x * x * z + x * Float64(w) }
+function u(x: Float64<meters>) -> Float64<meters> = { let z = offset(); let y: Float64<meters> = 0.25; 2.0 * x + z + y }
+let x0: Float64 = 0.75
+let one: Float64 = 1.0
+let (v, d, dv, dd) = ad.jvp(ad.grad(f))(x0, one)
+let m0: Float64<meters> = 0.5
+let g = ad.grad(u)(m0)
+// EXPECT: v = 0.5625
+// EXPECT: d = 1.0
+// EXPECT: dv = 1.0
+// EXPECT: dd = 0.666666666666667
+// EXPECT: g = (1.35, 2.0)

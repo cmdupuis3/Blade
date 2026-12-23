@@ -1,0 +1,5 @@
+// TEST: An ascribed literal beside a value of the other width is the mixed-width refusal (rejects)
+// Gap G567: the ascription fixed the literal at Float32, so it does not adapt to x.
+// ERROR: BL3020
+let x: Float64 = 1.0
+let v = (0.1 : Float32) + x

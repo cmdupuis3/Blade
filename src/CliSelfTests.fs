@@ -7037,6 +7037,17 @@ let internal runCorpusWiringTestsWith (resolveTest: string list -> TestInvocatio
     record "a nested Bool pin with a non-Bool leaf or an empty row is malformed, not dropped"
         ((Blade.Tests.Expect.parseMalformedExpectLines badNested).Length = 2
          && (Blade.Tests.Expect.parseExpectedValues badNested).IsEmpty) ""
+    // T11: an array of tuples or structs prints its cells like their literals,
+    // so its pin is an assertion too: exact text, rank 1 or a rank-2 nest. An
+    // unbalanced one is malformed.
+    let aggSrc = "// EXPECT: t = [(1, a), (2, b)]\n// EXPECT: g = [[(1, true)], [(2, false)]]\n// EXPECT: p = [[P { x = 1.0 }], [P { x = 2.0 }]]"
+    let aggPins = Blade.Tests.Expect.parseExpectedValues aggSrc
+    record "an array of tuples or structs is a pin of its exact text"
+        (aggPins = [ Blade.Tests.Expect.ExpectedAggregate ("t", "[(1, a), (2, b)]")
+                     Blade.Tests.Expect.ExpectedAggregate ("g", "[[(1, true)], [(2, false)]]")
+                     Blade.Tests.Expect.ExpectedAggregate ("p", "[[P { x = 1.0 }], [P { x = 2.0 }]]") ]
+         && Blade.Tests.Expect.checkExpectedValues aggPins "t = [(1, a), (2, b)]\ng = [[(1, true)], [(2, false)]]\np = [[P { x = 1.0 }], [P { x = 2.0 }]]\n" = Ok ()
+         && (Blade.Tests.Expect.parseMalformedExpectLines "// EXPECT: t = [(1, a), (2, b]").Length = 1) ""
     // The `// ABORT:` alternation (decision 6, 2026-12-08): `A || B` holds
     // when the output contains A or B; a plain pin is judged as before; the
     // pins of a test are a conjunction.

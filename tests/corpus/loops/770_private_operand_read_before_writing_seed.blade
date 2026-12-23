@@ -15,4 +15,4 @@ let mut d: Array<Int64 like I> = [1, 2, 3]
 let e = method_for(d) <@> lambda(a) -> a + 1
 let p = method_for(e) <@> lambda(a) -> a + 1
 let s = reduce(p, (+), change(d))
-// ERROR: BL4005 @ 16:1
+// ERROR: BL4005 @ 16:24

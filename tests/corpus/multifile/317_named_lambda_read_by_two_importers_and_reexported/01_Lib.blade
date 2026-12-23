@@ -1,0 +1,9 @@
+// TEST: A named lambda means the same to two importers and through a re-export
+// MODULE: Lib
+// Gap G302: every module that uses the lambda is read, through a re-export too.
+module Lib
+let k: Int64 = 5
+let op = lambda(x, y) -> x + y
+let shifted = lambda(x, y) -> x + y + k
+let ys: Array<Int64 like Idx<3>> = [1, 2, 3]
+let t = reduce(ys, op)

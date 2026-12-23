@@ -1,5 +1,5 @@
 // TEST: parallel callback joins every candidate -- pure one first (rejects)
-// ERROR: BL4005 @ 16:1
+// ERROR: BL4005 @ 16:94
 // ERROR-CONTAINS: a parallel kernel (`where omp` / cuda) writes storage captured from outside it
 // Gap G41, Codex review W2F-6 finding 22: `launch` is called with `forward`
 // (pure: it forwards `twice` through `invoke`'s callback) and with `bump`
