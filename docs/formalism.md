@@ -1495,7 +1495,8 @@ verdict and the value are the same whether the operand's type is written
 `range<I>`) (G289). An integer annotation drops the index type as an
 annotation drops a unit -- `let p: Int64 = i + 1`, `-> Int64 = i` -- and
 the value is then a plain integer (an integer enters `I` only through the
-cast below; a value of an integer `EnumIdx` gives its written value).
+cast below; a value of an integer `EnumIdx` gives its written value, and an
+array of them under an integer element type is refused: write `Int64(xs)`).
 Comparisons (`i < j`, `i == j`) are Bools. Beside a
 float, a Bool or another non-integer the index value is refused exactly as
 an integer is (BL3020 for a float; `Float64(i)` is the conversion). A

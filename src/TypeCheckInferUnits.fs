@@ -52,6 +52,20 @@ and keyedEnumType (env: TypeEnv) (t: IRType) : (string * int64 list) option =
         intEnumKeysOfTag env tag |> Option.filter (keysArePositions >> not) |> Option.map (fun ks -> (tag, ks))
     | _ -> None
 
+/// Would reading a value of type `have` as `want` read such a value as a
+/// `Nat<_>` integer INSIDE an array, a tuple or a function type? unify lets the
+/// wildcard meet any tag; only a scalar has a place to produce the written value.
+and wildcardHidesKeys (env: TypeEnv) (want: IRType) (have: IRType) : bool =
+    let rec hides (w: IRType) (h: IRType) =
+        match IR.stripUnits (env.Shared.Subst.Resolve w), IR.stripUnits (env.Shared.Subst.Resolve h) with
+        | ArrayElem wa, ArrayElem ha -> hides wa.ElemType ha.ElemType
+        | IRTTuple ws, IRTTuple hs when ws.Length = hs.Length -> List.exists2 hides ws hs
+        | FuncElem (ws, wr), FuncElem (hs, hr) when ws.Length = hs.Length ->
+            List.exists2 (fun a b -> hides a b || hides b a) (wr :: ws) (hr :: hs)
+        | IRTIdxTagged (_, IRefAny), _ -> (keyedEnumType env h).IsSome
+        | _ -> false
+    hides want have
+
 /// Does an operand hand its kernel such values: its element, or a coordinate
 /// of the range it is?
 and feedsEnumKeys (env: TypeEnv) (at: IRArrayType) : bool =

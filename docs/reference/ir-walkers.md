@@ -136,7 +136,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenCuda.fs | `materializeApplyOperands/valuesInScope` | 4 | 2 | generic descent |
 | src/CodeGenExpr.fs | `kernelOwnedLet/walk` | 35 | 2 | generic descent |
 | src/CodeGenExpr.fs | `orderFreeComponent` | 14 | 2 | generic descent |
-| src/CodeGenExpr.fs | `exprToCppCore` | 313 | 2 | generic descent |
+| src/CodeGenExpr.fs | `exprToCppCore` | 323 | 2 | generic descent |
 | src/CodeGenExpr.fs | `renderAppExpr` | 85 | 2 | exhaustive (no default arm) |
 | src/CodeGenExpr.fs | `renderProdSumExpr/isParam` | 4 | 2 | generic descent |
 | src/CodeGenExpr.fs | `renderFullTabulatedAccess` | 41 | 2 | exhaustive (no default arm) |

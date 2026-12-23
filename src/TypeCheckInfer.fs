@@ -6011,6 +6011,11 @@ and checkExprDefault (env: TypeEnv) (expr: Expr) (expected: IRType) : TypeResult
              | None, _ when (match IR.stripUnits (env.Shared.Subst.Resolve expected) with
                              | IRTIdxTagged (_, IRefAny) -> true
                              | _ -> false) -> Ok (observeEnumKeyTyped env tE)
+             | _ when wildcardHidesKeys env expected tE.Type ->
+                 Error (EnumKeyObserved
+                         ("this annotation reads values of an EnumIdx as `Nat<_>` integers inside an array, a tuple or a "
+                          + "function: each is a KEY, represented as its position. Annotate the EnumIdx type, or convert "
+                          + "the values where they are read, `Int64(xs)`"))
              | _ -> Ok tE)
         | Error e ->
             // AN INDEX VALUE INTO AN INTEGER ANNOTATION (G289): an index value

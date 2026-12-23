@@ -318,7 +318,7 @@ let private retentionFreeCases () : bool list =
         | Error e -> resultLine Fail name e; false
         | Ok cpp ->
             // f is a main-local lambda when it captures, a free function otherwise
-            let lam = cpp.IndexOf "> f = [&](Array<double, 1> x) -> double {"
+            let lam = cpp.IndexOf " f = [&](Array<double, 1> x) -> double {"
             let fn = cpp.IndexOf "double f(Array<double, 1> x) {"
             let (start, close) = if lam >= 0 then (lam, "\n    };") else (fn, "\n}\n")
             let body = if start < 0 then "" else cpp.Substring(start, cpp.IndexOf(close, start) - start)
