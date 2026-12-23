@@ -1,0 +1,6 @@
+// TEST: A numeric cast of a whole range of text labels (rejects)
+// ERROR: BL3019
+// ERROR-CONTAINS: this operand is an array of labels of 'P'
+// casts/571 lifted: the cast of an array converts each cell's written value.
+type P = EnumIdx<["a", "b"]>
+let y = Int64(range<P>)

@@ -105,7 +105,8 @@ let builtInSteps : (string * string) list = [
 /// CLOSED names: declared only inside a helper whose body holds no emitted user
 /// code and no user declaration, over its own parameters (pattern, the scope
 /// argument). Not reserved.
-let closedNames : (string * string) list = [ ]
+let closedNames : (string * string) list = [
+    ("__tab", "CodeGenExpr.renderLiteralTableRead: a static of the label table's lambda, whose body is the literals and one read") ]
 
 /// Names the emitter MINTS AVOIDING the program's spellings (pattern, how).
 /// Not reserved: the minted side steps aside, so the user spelling keeps its

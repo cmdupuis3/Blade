@@ -22,6 +22,20 @@ open Blade.TypeLower
 open Blade.TypeCheckSupport
 open Blade.TypedBuilder
 
+/// The type of a value of the EnumIdx a type NAME names: an integer one's
+/// ordinal carrier, a string one's text. None when `name` is no EnumIdx.
+let enumValueTypeOf (env: TypeEnv) (name: string) : IRType option =
+    if (intEnumKeysOfTag env name).IsSome then Some (IRTIdxTagged (IRTScalar ETInt64, IRefNamed name))
+    elif (textEnumLabelsOfTag env name).IsSome then Some (IRTIdxTagged (IRTScalar ETString, IRefNamed name))
+    else None
+
+/// ...the same for an array's ELEMENT type, when its cells are such values.
+let enumValueTypeOfElem (env: TypeEnv) (elem: IRType) : IRType option =
+    match IR.stripUnits (env.Shared.Subst.Resolve elem) with
+    | IntTaggedIndex name when (intEnumKeysOfTag env name).IsSome -> enumValueTypeOf env name
+    | IRTIdxTagged (IRTScalar ETString, IRefNamed name) when (textEnumLabelsOfTag env name).IsSome -> enumValueTypeOf env name
+    | _ -> None
+
 /// R3 (deep review; the D2 ruling): a value of an INTEGER EnumIdx `R` is one
 /// of R's keys, represented as its POSITION. True when `t` is such a value
 /// (`R` itself, resolved through the substitution).

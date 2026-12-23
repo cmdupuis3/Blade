@@ -5742,6 +5742,7 @@ let private genSelfContainedProgramFromIRWithOptionsUnguarded (options: ProgramE
     beginProgramAssembly ()
     // the totality reading's storage facts, from every module (deferredBinderIsTotal)
     installTopLevelStored program.Modules
+    installTextIndexAliases program.Modules
     // The external stable sort's grant (round 4 wave 4 D1, ST14, rule
     // `external-sort v1`): the SAME explicit BLADE_PRIVATE_SPOOL policy, its
     // own site admission (CodeGenBinding.genSortBinding). A sort is exact in

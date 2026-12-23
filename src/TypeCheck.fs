@@ -224,6 +224,53 @@ and rangeFedLambdaParamsWithBounds (modul: TypedModule)
         | _ -> ()
     (fed, bounds)
 
+/// The kernel parameters that hold a label's ORDINAL (Zonk, LABEL ORDINALS): of a
+/// string EnumIdx type, and filled by a range at every occurrence of their lambda.
+/// A lambda that is also a value, or is also applied to a column of labels, takes
+/// labels (its range operand is then the array of them); so does a parameter some
+/// statement assigns. Collected BEFORE zonk, as the range feeds are.
+and labelOrdinalParams (isLabelType: string -> bool) (assigned: System.Collections.Generic.HashSet<IRId>)
+                       (modul: TypedModule) : System.Collections.Generic.HashSet<IRId> =
+    let occurrences = System.Collections.Generic.Dictionary<IRId, int>()
+    let filled = System.Collections.Generic.Dictionary<IRId, int>()
+    let bump (d: System.Collections.Generic.Dictionary<IRId, int>) k =
+        d[k] <- (match d.TryGetValue k with | true, n -> n + 1 | _ -> 1)
+    let isLabel (tag: string option) = tag |> Option.exists isLabelType
+    let rec walk (e: TypedExpr) =
+        match e.Kind with
+        | TExprApply info ->
+            (match operandFeeds info with
+             | Some feeds ->
+                 // A REYNOLDS kernel meets its operands in every order: each
+                 // parameter is an ordinal of one type only when all of them are.
+                 let permuted = match info.Kernel.Kind with TExprReynolds _ -> true | _ -> false
+                 let allLabels =
+                     feeds |> List.forall (fun (_, _, tags) -> tags |> Option.exists (List.forall isLabel))
+                     && (feeds |> List.collect (fun (_, _, tags) -> Option.defaultValue [] tags) |> List.distinct).Length = 1
+                 for (_, ps, tags) in feeds do
+                     match tags with
+                     | Some tags when not permuted || allLabels ->
+                         List.iter2 (fun (p: TypedParam) tag -> if isLabel tag then bump filled p.VarId) ps tags
+                     | _ -> ()
+             | None -> ())
+            // An object_for's kernel written in the application is the apply's own
+            // Kernel, held twice: one occurrence.
+            (match info.Loop.Kind with
+             | TExprObjectFor _ when not info.IsComposeApply -> ()
+             | _ -> walk info.Loop)
+            walk info.Kernel
+            info.Arrays |> List.iter walk
+        | TExprLambda li ->
+            for p in li.Params do bump occurrences p.VarId
+            walk li.Body
+        | _ -> for c in typedExprChildren e do walk c
+    for d in modul.Decls do
+        for e in declExprs d do walk e
+    let ordinals = System.Collections.Generic.HashSet<IRId>()
+    for KeyValue (pid, n) in filled do
+        if occurrences.TryGetValue pid = (true, n) && not (assigned.Contains pid) then ordinals.Add pid |> ignore
+    ordinals
+
 /// The user variables some statement of the module ASSIGNS (`j = e`, `j += e`,
 /// a tuple target's leaves), collected BEFORE zonk for the same reason as the
 /// range feeds: Zonk's subscript guard never trusts one as a proven index
@@ -1249,11 +1296,14 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
     let zonked =
         let saved = subscriptGuardCtx.Value
         let rangeFedSet, rangeFedBounds = rangeFedLambdaParamsWithBounds typedModule
+        let assignedVars = assignedUserVariables typedModule
+        let isLabelType tag = (textEnumLabelsOfTag currentEnv tag).IsSome
         subscriptGuardCtx.Value <-
             Some { FreshId = (fun () -> currentEnv.Shared.Builder.FreshId())
                    // An assigned variable holds whatever was last written:
                    // never a proven index (G474).
-                   Positions = assignedUserVariables typedModule
+                   Positions = assignedVars
+                   LabelOrdinals = labelOrdinalParams isLabelType assignedVars typedModule
                    Proven = System.Collections.Generic.HashSet<IRId>()
                    DataVars = System.Collections.Generic.HashSet<IRId>()
                    EnumKeyErrors = enumKeyErrorSink
@@ -1266,11 +1316,7 @@ let checkModule (env: TypeEnv) (modul: ModuleDecl) : TypedModule * TypeEnv * Com
                        match currentEnv.Shared.GroupOuters.TryGetValue id with
                        | true, gk -> Some gk
                        | _ -> None
-                   EnumLabels = fun tag ->
-                       match Map.tryFind tag currentEnv.TypeDefs with
-                       | Some (TDIEnumIdx (_, _, values, _)) when EnumValue.allString values ->
-                           Some (values |> List.choose (function EVString s -> Some s | _ -> None))
-                       | _ -> None
+                   EnumLabels = textEnumLabelsOfTag currentEnv
                    EnumKeys = fun tag -> intEnumKeysOfTag currentEnv tag
                    IndexExtent = fun tag ->
                        match Map.tryFind tag currentEnv.TypeDefs with

@@ -141,7 +141,12 @@ let rec zonkType (subst: Subst) (ty: IRType) : IRType =
             | SIdx idx -> SIdx (zonkIndexType subst idx)
             | SIdxVirt idx -> SIdxVirt (zonkIndexType subst idx)
             | SVal ty -> SVal (zonkType subst ty)
-        IRTArrow (slots |> List.map zonkSlot, zonkType subst ret, identity)
+        let ret' = zonkType subst ret
+        // The value of a range over a string EnumIdx is the array of its labels
+        // (LABEL ORDINALS below); only a kernel's operand stays a range.
+        (match slots, ret' with
+         | [ SIdxVirt ix ], IRTIdxTagged (IRTScalar ETString, IRefNamed _) -> IRTArrow ([ SIdx (zonkIndexType subst ix) ], ret', identity)
+         | _ -> IRTArrow (slots |> List.map zonkSlot, ret', identity))
     | IRTGroupKeys (outer, source, enumValues) -> IRTGroupKeys (zonkIndexType subst outer, zonkIndexType subst source, enumValues)
 
 and zonkIndexType (_subst: Subst) (idx: IRIndexType) : IRIndexType = idx  // Extents are IRExpr, not IRType
@@ -264,6 +269,10 @@ type SubscriptGuardCtx = {
     /// binding form added later -- is unproven by default (fail closed).
     /// Compiler-synthesized `__` names keep their own stand-down.
     Proven: System.Collections.Generic.HashSet<IRId>
+    /// The variables of a STRING EnumIdx type that hold their label's ORDINAL
+    /// (LABEL ORDINALS below): the kernel parameters TypeCheck.
+    /// labelOrdinalParams answers, and the `let` names zonkBinding adds.
+    LabelOrdinals: System.Collections.Generic.HashSet<IRId>
 }
 
 /// A USER index type's values (a compiler tag -- a halo window, a `__`
@@ -276,6 +285,159 @@ let private userIndexValue (t: IRType) =
 
 let subscriptGuardCtx =
     new System.Threading.ThreadLocal<SubscriptGuardCtx option>(fun () -> None)
+
+// ---------------------------------------------------------------------------
+// LABEL ORDINALS (formalism 3.10: an EnumIdx value is a WRITTEN VALUE).
+//
+// A value of a string EnumIdx `P` is typed as text, and a cell of an
+// `Array<P like I>` holds its label. The one place a value of P is NOT stored
+// is the index a `range<P>` hands its kernel (or a halo window over P reads):
+// the loop counts ordinals. Such a variable is kept as the ordinal -- an Int64
+// carrying P's tag -- and `zonkExpr` turns each USE of it into a read of P's
+// label table at it, `["a", "b"](i)` (labelRead). A subscript of a slot of P
+// takes the ordinal back out (labelSubscripts), so it is direct and unguarded;
+// `==` against a label or another ordinal compares ordinals (labelEdges); every
+// other use -- printing, a result cell, an argument, a match -- meets the text.
+//
+// A range over P that feeds no such parameter (bound to a name, sorted, handed
+// to a kernel that is also applied to a column) is the array of P's labels.
+// ---------------------------------------------------------------------------
+
+/// The labels of the string EnumIdx a type is a value of, with its name. The
+/// inner type is text for a label and Int64 for its ordinal.
+let private labelsOfTag (tag: string) : string list option =
+    subscriptGuardCtx.Value |> Option.bind (fun ctx -> ctx.EnumLabels tag)
+[<return: Struct>]
+let private (|LabelType|_|) (t: IRType) =
+    match IR.stripUnits t with
+    | IRTIdxTagged (IRTScalar ETString, IRefNamed tag) ->
+        (match labelsOfTag tag with
+         | Some labels -> ValueSome (tag, labels)
+         | None -> ValueNone)
+    | _ -> ValueNone
+
+let private ordinalType (tag: string) = IRTIdxTagged (IRTScalar ETInt64, IRefNamed tag)
+
+/// `t` with a label type replaced by its ordinal's.
+let private asOrdinalType (t: IRType) =
+    match t with
+    | LabelType (tag, _) -> ordinalType tag
+    | _ -> t
+
+/// P's labels as an array over P.
+let private labelTable (span: Blade.Ast.Span) (tag: string) (labels: string list) : TypedExpr =
+    let labelTy = IRTIdxTagged (IRTScalar ETString, IRefNamed tag)
+    let id = match subscriptGuardCtx.Value with Some ctx -> ctx.FreshId () | None -> 0
+    let at : IRArrayType =
+        { ElemType = labelTy
+          IndexTypes =
+            [ { Id = id; Rank = 1; Extent = IRLit (IRLitInt (int64 labels.Length))
+                Symmetry = SymNone; Tag = Some tag; Kind = SDimension; IxKind = IxKPlain
+                Dependencies = [] } ]
+          IsVirtual = false
+          Identity = None }
+    mkTypedSpan (TExprArrayLit (labels |> List.map (fun s -> mkTypedSpan (TExprLit (Blade.Ast.LitString s)) labelTy span), at))
+                (mkArrayLike at) span
+
+/// The label at an ordinal of P.
+let private labelRead (tag: string) (labels: string list) (ordinal: TypedExpr) : TypedExpr =
+    mkTypedSpan (TExprIndex (labelTable ordinal.Span tag labels, [ ordinal ], None))
+                (IRTIdxTagged (IRTScalar ETString, IRefNamed tag)) ordinal.Span
+
+/// A labelRead: the type's name and labels, and the ordinal. No user expression
+/// has the shape: a subscript typed as an ordinal is made only here.
+[<return: Struct>]
+let private (|LabelRead|_|) (e: TypedExpr) =
+    match e.Kind, e.Type with
+    | TExprIndex ({ Kind = TExprArrayLit _ }, [ { Type = IntTaggedIndex t } as ordinal ], _), LabelType (tag, labels) when t = tag ->
+        ValueSome (tag, labels, ordinal)
+    | _ -> ValueNone
+
+/// `==` / `!=` of an ordinal's label against a label of the type, or against
+/// another such ordinal: labels are distinct, so equal ordinals are equal labels.
+let private labelEdges (e: TypedExpr) : TypedExpr =
+    match e.Kind with
+    | TExprBinOp (Blade.Ast.Elementwise, ((Blade.Ast.OpEq | Blade.Ast.OpNeq) as op), l, r) ->
+        let literal (labels: string list) tag (x: TypedExpr) =
+            match x.Kind with
+            | TExprLit (Blade.Ast.LitString s) ->
+                labels |> List.tryFindIndex ((=) s)
+                |> Option.map (fun k -> mkTypedSpan (TExprLit (Blade.Ast.LitInt (int64 k))) (ordinalType tag) x.Span)
+            | _ -> None
+        let ordinals =
+            match l, r with
+            | LabelRead (tl, _, ol), LabelRead (tr, _, ord) when tl = tr -> Some (ol, ord)
+            | LabelRead (t, labels, ol), _ -> literal labels t r |> Option.map (fun k -> (ol, k))
+            | _, LabelRead (t, labels, ord) -> literal labels t l |> Option.map (fun k -> (k, ord))
+            | _ -> None
+        (match ordinals with
+         | Some (a, b) -> { e with Kind = TExprBinOp (Blade.Ast.Elementwise, op, a, b) }
+         | None -> e)
+    | _ -> e
+
+/// The tag each coordinate a range hands its kernel carries, one per parameter
+/// it feeds (TypeLower.iterationComponentTypes).
+let private rangeComponentTags (ixs: IRIndexType list) : string option list =
+    ixs |> List.collect (fun ix ->
+        match ix.Extent with
+        | IRSparseKeys (SkDomain p) -> p.Levels |> List.map (_.Axis)
+        | _ -> List.replicate ix.Rank ix.Tag)
+
+/// The lambda an apply's operands feed: its kernel, or a composition's first stage.
+let fedLambda (info: TypedApplyInfo) : TypedLambdaInfo option =
+    let rec first (e: TypedExpr) =
+        match e.Kind with
+        | TExprCompose (_, l, _) -> first l
+        | TExprObjectFor o -> first o.Kernel
+        | TExprReynolds (k, _) -> first k
+        | TExprLambda li -> Some li
+        | _ -> None
+    first (if info.IsComposeApply then info.Loop else info.Kernel)
+
+/// An operand's leaves: a zip's members apart, anything else itself.
+let rec private operandLeaves (a: TypedExpr) : TypedExpr list =
+    match a.Kind with
+    | TExprZip es -> es |> List.collect operandLeaves
+    | _ -> [ a ]
+
+/// What feeds each parameter of an apply's lambda (fedLambda), by operand (a
+/// zip's members apart): the operand, the parameters it fills, and for a range
+/// their coordinate tags (None: it hands over data). None when the counts do not
+/// line up.
+let operandFeeds (info: TypedApplyInfo) : (TypedExpr * TypedParam list * string option list option) list option =
+    let feeds =
+        info.Arrays |> List.collect operandLeaves |> List.map (fun a ->
+            match a.Kind with
+            | TExprRange ixs -> (a, Some (rangeComponentTags ixs))
+            | _ -> (a, None))
+    let width = function (_, Some (tags: string option list)) -> tags.Length | _ -> 1
+    match fedLambda info with
+    | Some li when li.Params.Length = List.sumBy width feeds ->
+        feeds
+        |> List.mapFold (fun rest f ->
+            let ps, rest = List.splitAt (width f) rest
+            ((fst f, ps, snd f), rest)) li.Params
+        |> fst |> Some
+    | _ -> None
+
+/// Is `a` a range with a coordinate over a string EnumIdx?
+let private isLabelRange (a: TypedExpr) =
+    match a.Kind with
+    | TExprRange ixs -> rangeComponentTags ixs |> List.exists (fun t -> t |> Option.bind labelsOfTag |> Option.isSome)
+    | _ -> false
+
+let private holdsOrdinal (vid: IRId) =
+    match subscriptGuardCtx.Value with
+    | Some ctx -> ctx.LabelOrdinals.Contains vid
+    | None -> false
+
+/// The type of a range operand whose kernel takes ordinals.
+let private asOrdinalRangeType (t: IRType) =
+    match t with
+    | IRTArrow (slots, elem, identity) ->
+        let virtualSlot = function SIdx ix -> SIdxVirt ix | s -> s
+        IRTArrow (slots |> List.map virtualSlot, asOrdinalType elem, identity)
+    | _ -> t
 
 let private taggedIndexInner (t: IRType) =
     match t with
@@ -807,6 +969,27 @@ let private subscriptSlots (at: IRArrayType) (idxs: TypedExpr list) : IRIndexTyp
                 else [ ix ])
     idxs |> List.mapi (fun k _ -> if k < slots.Length then Some slots[k] else None)
 
+/// The subscripts of one read with every ordinal's label that meets a slot of its
+/// own type back at the ordinal (LABEL ORDINALS), inside a sparse key's tuple too.
+let private labelSubscripts (arr: TypedExpr) (idxs: TypedExpr list) : TypedExpr list =
+    let isLabelRead (a: TypedExpr) = match a with LabelRead _ -> true | _ -> false
+    let at (slot: string option) (a: TypedExpr) =
+        match a with
+        | LabelRead (tag, _, ordinal) when slot = Some tag -> ordinal
+        | _ -> a
+    let mentions (a: TypedExpr) =
+        isLabelRead a || (match a.Kind with TExprTuple es -> es |> List.exists isLabelRead | _ -> false)
+    match arr.Type with
+    | ArrayElem arrTy when idxs |> List.exists mentions ->
+        List.map2 (fun (a: TypedExpr) (slot: IRIndexType option) ->
+            match a.Kind, slot with
+            | TExprTuple es, Some ix ->
+                let tags = rangeComponentTags [ ix ]
+                { a with Kind = TExprTuple (es |> List.mapi (fun k e -> at (List.tryItem k tags |> Option.flatten) e)) }
+            | _, Some ix -> at ix.Tag a
+            | _, None -> a) idxs (subscriptSlots arrTy idxs)
+    | _ -> idxs
+
 /// An integer or index-typed subscript: the only kind the anonymous arms
 /// guard. The provider verbs keep a generic application shape whose head
 /// is typed as the array (`z.stream(view)`: TypeCheckInfer) and whose
@@ -1066,6 +1249,13 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
             match enumKeyOrdinal ix a with
             | Some ord -> ord
             | None ->
+            // A label into a per-group result's axis (`reduce(g, (+))` per row of
+            // a group_by): that axis is counted by position, and the text of a
+            // label is none. The grouped value itself takes one (groupReadSubscripts).
+            (match a.Type, subscriptGuardCtx.Value with
+             | LabelType (tag, _), Some ctx when ix.IxKind = IxKGroupOuter ->
+                 ctx.EnumKeyErrors.Add((a.Span, $"a label of '{tag}' does not index a per-group result, whose axis is counted by position: give the result its key type, `let s: Array<Float64 like {tag}> = ...`, and index that"))
+             | _ -> ())
             // THE RAGGED INNER COORDINATE (formalism 3.10): checked at run
             // time against its row's own length, `extents(u(i))` (BL8006). It
             // was never checked: `u(0, 2)` on a length-1 row read row 1's
@@ -1771,6 +1961,47 @@ let private intEnumEdges (e: TypedExpr) : TypedExpr =
          | _ -> e)
     | _ -> e
 
+/// The range operands of an apply with a coordinate over a string EnumIdx, by
+/// leaf: does the kernel take that range's ordinals? It does when each of the
+/// labels it hands over fills a parameter TypeCheck.labelOrdinalParams answered.
+let private labelOperandsOf (info: TypedApplyInfo) : (TypedExpr * bool) list =
+    match operandFeeds info with
+    | Some feeds ->
+        feeds |> List.map (fun (a, ps, tags) ->
+            let takesOrdinals =
+                isLabelRange a
+                && List.forall2 (fun (p: TypedParam) tag ->
+                    (tag |> Option.bind labelsOfTag).IsNone || holdsOrdinal p.VarId) ps (Option.defaultValue [] tags)
+            (a, takesOrdinals))
+    | None -> info.Arrays |> List.map (fun a -> (a, false))
+
+/// A node of a label type where it is OBSERVED: a variable that holds an ordinal
+/// and a halo window read are read through the label table, a range that feeds no
+/// ordinal parameter is the array of the labels, and a lambda takes its
+/// parameters as they are held. `source` is the node before zonking.
+let private labelValue (source: TypedExpr) (e: TypedExpr) : TypedExpr =
+    match source.Kind, e.Kind, e.Type with
+    | TExprVar (_, vid, _), _, LabelType (tag, labels) when holdsOrdinal vid ->
+        labelRead tag labels { e with Type = ordinalType tag }
+    | _, (TExprApp (w, _) | TExprIndex (w, _, _)), LabelType (tag, labels)
+            when (match w.Type with IRTIdxTagged (_, IRefNamed t) -> t.StartsWith haloWinTagPrefix | _ -> false) ->
+        labelRead tag labels { e with Type = ordinalType tag }
+    | _, TExprRange [ ix ], _ when ix.Rank = 1 && isLabelRange e ->
+        let tag = ix.Tag.Value
+        labelTable e.Span tag (labelsOfTag tag).Value
+    | _, TExprRange _, _ when isLabelRange e ->
+        subscriptGuardCtx.Value |> Option.iter (fun ctx ->
+            ctx.EnumKeyErrors.Add((e.Span, "a range over several coordinates, one of them over an EnumIdx of labels, is an operand of a kernel written where it is applied: its labels are read inside that kernel. Write the kernel in the application, `method_for(range<P, I>) <@> lambda(p, i) -> ..`.")))
+        e
+    | _, TExprReverse ix, _ ->
+        (match ix.Tag |> Option.bind labelsOfTag with
+         | Some labels -> labelTable e.Span ix.Tag.Value (List.rev labels)
+         | None -> e)
+    | _, TExprLambda li, FuncElem (ps, ret) when li.Params |> List.exists (fun p -> holdsOrdinal p.VarId) && ps.Length = li.Params.Length ->
+        { e with Type = mkFuncArrow (li.Params |> List.map (_.Type)) ret }
+    | _, TExprReynolds ({ Type = kernelTy }, _), FuncElem _ when kernelTy.IsIRTArrow -> { e with Type = kernelTy }
+    | _ -> e
+
 /// Zonk all types in a TypedExpr tree (bottom-up)
 let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
     // TAILCALLS-OFF: grows with the depth of nested expressions; guarded by StackGuard.
@@ -1876,7 +2107,7 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
             // Lowering treats it as indexing, so install the same guards here.
             match f'.Type with
             | ArrayElem _ ->
-                let args'' = foldProductSubscripts f' args'
+                let args'' = foldProductSubscripts f' (labelSubscripts f' args')
                 if not isTarget && needsBoundArray f' args'' then
                     (boundArrayRead f' args'' (zt expr.Type) (fun a xs -> TExprApp (a, xs))).Kind
                 elif isTarget && needsBoundArray f' args'' then
@@ -1916,7 +2147,7 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
                                          && bat.IndexTypes[1].IxKind = IxKGroupMember
                       | _ -> false) && b.Kind.IsTExprVar ->
             let b' = z b
-            match groupStorageRead b' [ z i; z j ] (zt expr.Type) with
+            match groupStorageRead b' (labelSubscripts b' [ z i; z j ]) (zt expr.Type) with
             | Some e -> e.Kind
             | None ->
                 let arr' = z inner
@@ -1928,7 +2159,7 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
                                          && bat.IndexTypes[1].IxKind = IxKGroupMember
                       | _ -> false) && b.Kind.IsTExprVar ->
             let b' = z b
-            match groupStorageRead b' [ z i; z j ] (zt expr.Type) with
+            match groupStorageRead b' (labelSubscripts b' [ z i; z j ]) (zt expr.Type) with
             | Some e -> e.Kind
             | None -> TExprIndex (b', guardSubscripts b' [ z i; z j ], id)
         | TExprIndex (arr, idxs, id) ->
@@ -1936,7 +2167,7 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
             // Per-dimension coordinates of a product-framed compact group
             // fold to compound positions here, after the judgment has seen
             // every coordinate against its factor; then the ordinary guards.
-            let idxs' = foldProductSubscripts arr' (zs idxs)
+            let idxs' = foldProductSubscripts arr' (labelSubscripts arr' (zs idxs))
             if not isTarget && needsBoundArray arr' idxs' then
                 (boundArrayRead arr' idxs' (zt expr.Type) (fun a xs -> TExprIndex (a, xs, id))).Kind
             elif isTarget && needsBoundArray arr' idxs' then
@@ -2019,8 +2250,11 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
             TExprBlock (stmts |> List.map (zonkStmt subst), final |> Option.map z)
         // Loop constructs
         | TExprMethodFor info ->
+            // A stored loop's own operands are never read (each apply carries its
+            // operands): a range over labels stays the range it is.
             TExprMethodFor { info with
-                                Arrays = zs info.Arrays
+                                Arrays = info.Arrays |> List.map (fun a ->
+                                    if isLabelRange a then { a with Type = asOrdinalRangeType (zt a.Type) } else z a)
                                 ArrayTypes = info.ArrayTypes |> List.map (fun at ->
                                     { at with ElemType = zt at.ElemType
                                               IndexTypes = at.IndexTypes |> List.map (zonkIndexType subst) }) }
@@ -2052,10 +2286,27 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
                           | _ -> ())
                      | _ -> ())
              | _ -> ())
+            let labelOperands = labelOperandsOf info
+            // Leaf by leaf, by POSITION: one range node may be two operands
+            // (a stored loop joined with itself), each read its own way.
+            let rec operand (rest: (TypedExpr * bool) list) (a: TypedExpr) =
+                let leaves = operandLeaves a
+                let after = List.skip (min leaves.Length rest.Length) rest
+                match a.Kind, rest with
+                | TExprZip es, _ when leaves |> List.exists isLabelRange ->
+                    let es', _ = es |> List.mapFold operand rest
+                    ({ a with Kind = TExprZip es'; Type = zt a.Type }, after)
+                | TExprRange _, (_, true) :: _ -> ({ a with Type = asOrdinalRangeType (zt a.Type) }, after)
+                | _ -> (z a, after)
+            let labelArrayType (k: int) (at: IRArrayType) =
+                match List.tryItem k labelOperands with
+                | Some (_, true) -> { at with ElemType = asOrdinalType at.ElemType }
+                | Some (o, false) when isLabelRange o -> { at with IsVirtual = false }
+                | _ -> at
             TExprApply { info with
                             Loop = z info.Loop
                             Kernel = z info.Kernel
-                            Arrays = zs info.Arrays
+                            Arrays = info.Arrays |> List.mapFold operand labelOperands |> fst
                             // ELEMENT TYPES TOO, not just the index records. A
                             // loop's ArrayTypes are a SNAPSHOT taken while the
                             // body was being typed, so an element that was an
@@ -2066,16 +2317,17 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
                             // the element could legitimately still be a var at
                             // this point -- `loopOperandArrayType` used to
                             // hard-default every unresolved element to Float64.
-                            ArrayTypes = info.ArrayTypes |> List.map (fun at ->
+                            ArrayTypes = info.ArrayTypes |> List.mapi (fun k at ->
                                 { at with ElemType = zt at.ElemType
-                                          IndexTypes = at.IndexTypes |> List.map (zonkIndexType subst) })
+                                          IndexTypes = at.IndexTypes |> List.map (zonkIndexType subst) }
+                                |> labelArrayType k)
                             SharedIndexTypes = info.SharedIndexTypes |> List.map (zonkIndexType subst)
                             OutputType = zt info.OutputType }
     // Types are left as inference made them: a position keeps the `Nat<X>`
     // its open operand gave it, because the guard (guardSubscripts) trusts no
     // type -- only the closed PROVEN list -- and retyping a value node without
     // its binding / kernel return / apply output would only make them disagree.
-    let zonked = intEnumEdges { expr with Kind = kind; Type = zt expr.Type }
+    let zonked = intEnumEdges { expr with Kind = kind; Type = zt expr.Type } |> labelEdges |> labelValue expr
     // An index cast `(e : I)` whose operand was still OPEN when it was typed
     // got the checked conversion (TypeCheckInfer.inferIndexCast); when the
     // operand turned out to be a PROVEN index of I itself (a same-tag
@@ -2122,7 +2374,7 @@ and zonkPattern (subst: Subst) (pat: TypedPattern) : TypedPattern =
 
 and zonkStmt (subst: Subst) (stmt: TypedStmt) : TypedStmt =
     match stmt with
-    | TStmtLet b -> TStmtLet (zonkBinding subst b)
+    | TStmtLet b -> TStmtLet (keepOrdinal (zonkBinding subst b))
     | TStmtAssign (l, r) ->
         lvalueTarget.Value <- true
         let l' = zonkExpr subst l
@@ -2173,6 +2425,18 @@ and zonkBinding (subst: Subst) (b: TypedBinding) : TypedBinding =
         SubBindings = b.SubBindings |> List.map (fun (n, id, ty) -> (n, id, zt ty))
         PostChecks = b.PostChecks |> List.map (fun (id, e) -> (id, zonkExpr subst e)) }
 
+/// A block's `let j = i` of an ordinal, never reassigned, holds the ordinal too:
+/// a subscript by `j` is a subscript by `i`. (The assigned variables of the module
+/// were unproven before its value was: SubscriptGuardCtx.Positions.)
+and keepOrdinal (b: TypedBinding) : TypedBinding =
+    match subscriptGuardCtx.Value, b.Value with
+    | Some ctx, LabelRead (tag, _, ordinal) when b.SubBindings.IsEmpty && b.PostChecks.IsEmpty && not b.IsLetMut
+                                                 && not (ctx.Positions.Contains b.VarId) ->
+        ctx.LabelOrdinals.Add b.VarId |> ignore
+        if isProvenIndex None ordinal then giveProof b.VarId
+        { b with Type = ordinalType tag; Value = ordinal }
+    | _ -> b
+
 and zonkLambdaInfo (subst: Subst) (info: TypedLambdaInfo) : TypedLambdaInfo =
     // A user lambda parameter of an index type is PROVEN only when a range
     // feeds it; anything else hands it data (see RangeFedParams). `__`
@@ -2192,10 +2456,14 @@ and zonkLambdaInfo (subst: Subst) (info: TypedLambdaInfo) : TypedLambdaInfo =
                  ctx.CoordVars.Add p.VarId |> ignore
      | None -> ())
     { info with
-        Params = info.Params |> List.map (zonkParam subst)
+        Params = info.Params |> List.map (fun p ->
+            let p = zonkParam subst p
+            if holdsOrdinal p.VarId then { p with Type = asOrdinalType p.Type } else p)
         Body = zonkExpr subst info.Body
         ReturnType = zonkType subst info.ReturnType
-        Captures = info.Captures |> List.map (zonkVarInfo subst) }
+        Captures = info.Captures |> List.map (fun v ->
+            let v = zonkVarInfo subst v
+            if holdsOrdinal v.VarId then { v with Type = asOrdinalType v.Type } else v) }
 
 /// Zonk a TypedFunctionDecl
 let zonkFunctionDecl (subst: Subst) (decl: TypedFunctionDecl) : TypedFunctionDecl =

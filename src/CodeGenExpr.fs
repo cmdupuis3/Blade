@@ -420,11 +420,16 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
     // table an integer EnumIdx observation reads (Zonk.posToKey, F5), or a
     // user's inline lookup: a constant table read in O(1) -- an inline array
     // literal has no expression rendering otherwise (BL7001), and a lift
-    // would allocate it per evaluation.
+    // would allocate it per evaluation. A table of TEXT is the label table of a
+    // string EnumIdx (Zonk.labelRead).
     | IRIndex (IRArrayLit (elems, at), [ p ], _)
         when at.IndexTypes.Length = 1 && not elems.IsEmpty
-             && (match stripUnits at.ElemType with IRTScalar (ETInt64 | ETInt32 | ETFloat64 | ETFloat32) -> true | _ -> false)
-             && elems |> List.forall (function IRLit (IRLitInt _) | IRLit (IRLitFloat _) -> true | _ -> false) ->
+             && (match stripUnits at.ElemType with
+                 | IRTScalar (ETInt64 | ETInt32 | ETFloat64 | ETFloat32) ->
+                     elems |> List.forall (function IRLit (IRLitInt _) | IRLit (IRLitFloat _) -> true | _ -> false)
+                 | IRTScalar ETString | IRTIdxTagged (IRTScalar ETString, _) ->
+                     elems |> List.forall (function IRLit (IRLitString _) -> true | _ -> false)
+                 | _ -> false) ->
         renderLiteralTableRead subst names elems at p
     | ExprShape (children, rebuild)
         when children |> List.exists (function GatherTeardown _ -> true | _ -> false)
@@ -719,6 +724,11 @@ and private renderLiteralTableRead (subst: SubstMap) (names: Map<IRId, string>) 
     if elems |> List.forall (function IRLit (IRLitInt _) -> true | _ -> false) then
         let ks = elems |> List.map (function IRLit (IRLitInt k) -> $"{k}LL" | _ -> "0LL") |> String.concat ", "
         $"blade_arith::key_table<{ks}>::tab[{pStr}]"
+    // A table of text is built once, at its first read. (Call-shaped: a function
+    // that reads one keeps its frame.)
+    elif elems |> List.forall (function IRLit (IRLitString _) -> true | _ -> false) then
+        let cells = elems |> List.map (exprToCppCore subst names) |> String.concat ", "
+        $"[](int64_t __p) -> const std::string& {{ static const std::string __tab[] = {{ {cells} }}; return __tab[__p]; }}({pStr})"
     else
         let elemStr = elemTypeToCpp at.ElemType
         let cells = elems |> List.map (exprToCppCore subst names) |> String.concat ", "

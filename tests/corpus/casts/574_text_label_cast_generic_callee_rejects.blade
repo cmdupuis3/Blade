@@ -1,0 +1,8 @@
+// TEST: A generic callee that casts its parameter, handed a text label (rejects)
+// ERROR: BL3019
+// ERROR-CONTAINS: 'f' casts a value of its generic parameter type, and this call makes that type String
+// The callee observes its parameter, so its instance is the written value's:
+// refused at the call, as `f("a")` is.
+type P = EnumIdx<["a", "b"]>
+function f(v) = Float64(v)
+let y = method_for(range<P>) <@> lambda(i) -> f(i) |> compute

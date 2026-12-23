@@ -1,0 +1,11 @@
+// TEST: A halo window over labels reads the neighbour's label
+// `w(o)` is the neighbour, a value of P: it subscripts an array over P, compares
+// as text and is stored as its label.
+type P = EnumIdx<["a", "b"]>
+let x: Array<Float64 like P> = [1.5, 2.5]
+let step = method_for(halo<P, [0, 1]>) <@> lambda(w) -> x(w(1)) - x(w(0)) |> compute
+// EXPECT: step = [1.0]
+let next = method_for(halo<P, [0, 1]>) <@> lambda(w) -> { let k = w(1); k } |> compute
+// EXPECT: next = ["b"]
+let here = method_for(halo<P, [0, 1]>) <@> lambda(w) -> if w(0) == "a" then 1.0 else 2.0 |> compute
+// EXPECT: here = [1.0]

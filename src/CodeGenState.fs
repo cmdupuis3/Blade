@@ -381,7 +381,12 @@ type internal EmissionNames =
       /// (bindings, callables, parameters, captures), against which a name the
       /// emitter mints for a body local (`localVarName`) or a renamed parameter is
       /// lengthened (gap G252); see `installCppNameTable`.
-      UserSpellingCensus: Set<string> ref }
+      UserSpellingCensus: Set<string> ref
+      /// The C++ aliases that name TEXT: the string EnumIdx types of the program
+      /// (`installTextIndexAliases`). A value that holds such a type's ORDINAL
+      /// carries the same tag over an Int64, and must not be declared under the
+      /// alias (`irTypeToCpp`).
+      TextIndexAliases: Set<string> ref }
 
 /// Which declaration is being emitted: diagnostics and `blade plan` attribution.
 type internal EmissionDecl =
@@ -878,7 +883,8 @@ type internal CppEmission =
 let internal newCppEmission () : CppEmission =
     { Names =
           { UserNameRenames = ref Map.empty
-            UserSpellingCensus = ref Set.empty }
+            UserSpellingCensus = ref Set.empty
+            TextIndexAliases = ref Set.empty }
       Decl =
           { CurrentDecl = ref ""
             CurrentDeclId = ref -1
@@ -3162,6 +3168,17 @@ let inferExprType (expr: IRExpr) : IRType = IR.typeOf expr
 
 // C++ Type Mapping
 
+/// Install the program's text index aliases (Names.TextIndexAliases), from the
+/// type declarations of every module.
+let installTextIndexAliases (modules: IRModule list) : unit =
+    (emission ()).Names.TextIndexAliases.Value <-
+        modules
+        |> List.collect (_.Types)
+        |> List.choose (function
+            | IRTDEnumIdx (name, _, values) when EnumValue.underlyingElemType values = ETString -> Some (indexTypeCppName name)
+            | _ -> None)
+        |> Set.ofList
+
 /// Convert a primitive ElemType enum value to C++ type string.
 /// Use this only when you have a raw `ElemType` value (e.g., from
 /// promoteElemType). For array element types post-B2, use `elemTypeToCpp`
@@ -3357,7 +3374,12 @@ and irTypeToCpp = function
         // erase to the raw inner type rather than leaking the tag as a C++
         // type name. User aliases (no "__") render their emitted typedef.
         | IRefNamed name when name.StartsWith("__") -> irTypeToCpp inner
-        | IRefNamed name -> indexTypeCppName name
+        | IRefNamed name ->
+            let alias = indexTypeCppName name
+            (match inner with
+             | IRTScalar (ETInt64 | ETInt32) when Set.contains alias (emission ()).Names.TextIndexAliases.Value ->
+                 irTypeToCpp inner
+             | _ -> alias)
         | IRefAnon _ -> irTypeToCpp inner
         // The `Base<_>` wildcard names no index type, so there is no `using`
         // alias to render -- erase to the inner type, same as IRefAnon.

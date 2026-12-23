@@ -1,0 +1,8 @@
+// TEST: A numeric cast of the cells of an array of text labels (rejects)
+// ERROR: BL3019 @ 7:51
+// ERROR-CONTAINS: Int64() converts a number, and this operand is a label of 'P'
+// The cells of an array of labels. They were refused before casts/571 too, but
+// without a location, as `a String value` inside a generated lambda.
+type P = EnumIdx<["a", "b"]>
+let labels: Array<P like Idx<3>> = ["a", "b", "a"]
+let y = method_for(labels) <@> lambda(c) -> Int64(c) |> compute

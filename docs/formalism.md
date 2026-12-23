@@ -1556,7 +1556,14 @@ arithmetic section and `prodsum` over an array of R values
 names a written value, as a literal of type `R` does); a lambda value or a
 named function used as the kernel of a map over R values (it meets written
 values); a numeric parameter slot, at the top of an argument or as a component
-of a tuple argument. A GENERIC callee whose body observes its parameter's
+of a tuple argument. The written value of a String label is TEXT, so a use
+that wants a number refuses the label, as it refuses any String: a numeric
+cast (`Int64(p)`, `Float64(range<P>)`) is BL3019; an integer parameter or
+annotation, a comparison with a number, a negation and `prodsum` are BL3001;
+a subscript into an unnamed axis, or an axis of another type, is BL4003. The
+position behind the label is never the answer: compare the label with text,
+subscript an array over its type by it, or iterate a plain `Idx<n>` where a
+position is wanted. A GENERIC callee whose body observes its parameter's
 values -- arithmetic, a comparison, a cast, an intrinsic, a fold, prodsum, a
 sort key -- is handed a SCALAR of R as its written value, `Int64(r)`; handed an
 ARRAY of R values, the call is the call of the callee's ARRAY INSTANCE (§4.3):

@@ -473,7 +473,7 @@ and inferExprInner (env: TypeEnv) (expr: Expr) : TypeResult<TypedExpr> =
         inferDotDotRange env lo hi
     | ExprKind.ExprReverse idxTy ->
         let idx = lowerIndexType env 0 idxTy
-        let elemType = elemTypeForIterationIndex idx
+        let elemType = elemTypeForIterationIndex env idx
         Ok (mkTyped (TExprReverse idx) (mkVirtualArrayArrow [idx] elemType))
 
     | ExprKind.ExprHalo (innerTy, offsetsExpr) ->
@@ -484,7 +484,7 @@ and inferExprInner (env: TypeEnv) (expr: Expr) : TypeResult<TypedExpr> =
         // are re-derived from the tags at loop building.
         haloSlotsOf env innerTy offsetsExpr
         |> Result.map (fun slots ->
-            mkTyped (TExprRange slots) (mkVirtualArrayArrow slots (elemTypeForIterationIndex (List.last slots))))
+            mkTyped (TExprRange slots) (mkVirtualArrayArrow slots (elemTypeForIterationIndex env (List.last slots))))
 
     // ---- Zip / Stack ----
     | ExprKind.ExprZip exprs ->
@@ -1803,7 +1803,7 @@ and inferRangeExpr (env: TypeEnv) (idxTys: TypeExpr list) (expr: Expr) : TypeRes
     // element type).
     let elemType =
         match List.tryLast idxs with
-        | Some i -> elemTypeForIterationIndex i
+        | Some i -> elemTypeForIterationIndex env i
         | None -> IRTScalar ETInt64
     return mkTyped (TExprRange idxs) (mkVirtualArrayArrow idxs elemType) }))
 
@@ -3326,6 +3326,9 @@ and inferNumericCast (env: TypeEnv) (span: Span) (name: string) (target: ElemTyp
               | _ -> ())
          | _ -> ())
         let resolved = env.Shared.Subst.Resolve tArg.Type
+        match textLabelCastRefusal env name resolved with
+        | Some e -> Error e
+        | None ->
         let mkCast (resTy: IRType) =
             Ok (mkTypedSpan (TExprUnaryOp (OpCast name, tArg)) resTy span)
         let scalarResult (units: UnitSig option) =
@@ -3870,21 +3873,21 @@ and inferApplyKernelSide (env: TypeEnv) (left: Expr) (right: Expr) (mode: BinOpM
             let ops = match right.Kind with ExprKind.ExprTuple es -> es | _ -> [ right ]
             if ops.Length = parms.Length then
                 let hints = ops |> List.map (operandElemHint env)
-                // R3: an operand of integer EnumIdx keys SEEDS its
-                // parameter R (as a method former's lambda is seeded), so
-                // the body's arithmetic observes the key. A let-bound
+                // R3: an operand of EnumIdx values SEEDS its parameter
+                // R (as a method former's lambda is seeded), so the
+                // body observes the written value: an integer in
+                // arithmetic, a label in a match. A let-bound
                 // lambda VALUE used as `object_for(k)` arrives here too,
                 // its source substituted into the kernel position.
                 let seeds =
                     ops |> List.map (fun (o: Expr) ->
                         match o.Kind with
-                        | ExprKind.ExprRange [ TyNamed (n, []) ] when (intEnumKeysOfTag env n).IsSome ->
-                            Some (IRTIdxTagged (IRTScalar ETInt64, IRefNamed n))
+                        | ExprKind.ExprRange [ TyNamed (n, []) ] -> enumValueTypeOf env n
                         | ExprKind.ExprVar v ->
                             (match lookupVar v env with
                              | Some vi ->
                                  (match IR.stripUnits (env.Shared.Subst.Resolve vi.Type) with
-                                  | ArrayElem at when at.IndexTypes.Length = 1 && intEnumValueType env at.ElemType ->
+                                  | ArrayElem at when at.IndexTypes.Length = 1 && (enumValueTypeOfElem env at.ElemType).IsSome ->
                                       Some (env.Shared.Subst.Resolve at.ElemType)
                                   | _ -> None)
                              | None -> None)
@@ -4068,6 +4071,15 @@ and inferApplySeededKernel (env: TypeEnv) (left: Expr) (right: Expr) : TypeResul
         | ExprKind.ExprUnaryOp (OpNeg, _) -> Some [ e ]
         | ExprKind.ExprTuple es -> Some es
         | _ -> None
+    // A range over several coordinates, one of them a string EnumIdx, feeds one
+    // parameter per coordinate: `range<P, I>` seeds as `range<P>, range<I>` do.
+    let perCoordinate (o: Expr) =
+        match o.Kind with
+        | ExprKind.ExprRange tys
+                when tys.Length > 1
+                     && tys |> List.exists (function TyNamed (n, []) -> (textEnumLabelsOfTag env n).IsSome | _ -> false) ->
+            tys |> List.map (fun t -> { o with Kind = ExprKind.ExprRange [ t ] })
+        | _ -> [ o ]
     // G114: a STORED method former (`let loop = method_for(a)`, then
     // `loop <@> lambda ..`) hints its arrays' elements.
     let storedLoopHints (nParams: int) =
@@ -4107,7 +4119,7 @@ and inferApplySeededKernel (env: TypeEnv) (left: Expr) (right: Expr) : TypeResul
                   | _ -> None)
              | None -> None)
         | _ -> None
-    match operandsOf left, right.Kind with
+    match operandsOf left |> Option.map (List.collect perCoordinate), right.Kind with
     // R3: a NAMED function kernel over R keys (`method_for(codes) <@>
     // inc`): its eta wrapper `lambda(__k) -> inc(__k)` is typed with
     // the wrapper's parameter SEEDED as R, so the call inside it hands
@@ -4122,18 +4134,19 @@ and inferApplySeededKernel (env: TypeEnv) (left: Expr) (right: Expr) : TypeResul
         Some (inferLambdaHinted env parms wc body [] (storedLoopHints parms.Length).Value)
     | Some operands, ExprKind.ExprLambda (parms, wc, body)
             when parms.Length = operands.Length ->
-        let rTag (n: string) =
-            if (intEnumKeysOfTag env n).IsSome then Some (IRTIdxTagged (IRTScalar ETInt64, IRefNamed n)) else None
         let seedOf (o: Expr) =
             match o.Kind with
-            | ExprKind.ExprRange [ TyNamed (n, []) ] -> rTag n
+            | ExprKind.ExprRange [ TyNamed (n, []) ] -> enumValueTypeOf env n
             | ExprKind.ExprVar v ->
                 (match lookupVar v env with
                  | Some vi ->
                      (match IR.stripUnits (env.Shared.Subst.Resolve vi.Type) with
                       | ArrayElem at when at.IndexTypes.Length = 1 ->
                           (match IR.stripUnits (env.Shared.Subst.Resolve at.ElemType) with
-                           | IntTaggedIndex n -> rTag n
+                           | IntTaggedIndex n -> enumValueTypeOf env n
+                           // ...a column of labels too: its literal
+                           // patterns and branches are labels.
+                           | IRTIdxTagged (IRTScalar ETString, IRefNamed _) -> enumValueTypeOfElem env at.ElemType
                            // G110 (round 4 wave 4 lane A; formalism
                            // 2.4's partner rule): a NARROW numeric
                            // cell seeds its parameter too, so a
@@ -9334,7 +9347,7 @@ and inferForExpr env source kernelOpt : TypeResult<TypedExpr> =
                         // co-iterated values and the (i, j) coordinates.
                         let nOperands = tArrays.Length
                         let idxSlotTypes =
-                            sharedRecords |> List.collect iterationComponentTypes
+                            sharedRecords |> List.collect (iterationComponentTypes env)
                         let idxParamCount = idxSlotTypes.Length
                         let wantsIndices = lambdaInfo.Params.Length = nOperands + idxParamCount
                         if not wantsIndices && lambdaInfo.Params.Length <> nOperands then

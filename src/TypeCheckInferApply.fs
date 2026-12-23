@@ -1943,7 +1943,7 @@ and buildApplyKernelShape (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups:
            && lambdaInfo.Params.Length = arrays.Length + idxParamCount then
             let elemT =
                 match List.tryLast sharedIndexTypes with
-                | Some i -> elemTypeForIterationIndex i
+                | Some i -> elemTypeForIterationIndex env i
                 | None -> IRTScalar ETInt64
             let vExpr = mkTyped (TExprRange sharedIndexTypes) (mkVirtualArrayArrow sharedIndexTypes elemT)
             let vAt =
@@ -2616,7 +2616,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                 // the cell's CANONICAL index component (i1 <= ... <= ir, strict for
                 // AntisymIdx), typed with the component space's tag
                 // (docs/formalism.md 7.3; tests/corpus/loops/170-175).
-                at.IndexTypes |> List.collect iterationComponentTypes
+                at.IndexTypes |> List.collect (iterationComponentTypes env)
             else
                 let kRank = if i < kernelInputRanks.Length then kernelInputRanks[i] else 0
                 [perRowType at kRank])
@@ -3655,6 +3655,11 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         // Only MARKED vars are kept: an ordinary unconstrained var is
         // monomorphic by construction and still takes the fallback.
         | IRTInfer vid when env.Shared.Subst.IsPolymorphicId vid -> resolved
+        // The kernel's value is a halo window read (`lambda(w) -> w(1)`) that
+        // was typed while its window was open and is not settled yet
+        // (dischargeArrowApp): over labels its cells are the neighbour's
+        // label, not the window the fallback below would answer.
+        | IRTInfer vid when (openLabelWindowRead env vid).IsSome -> (openLabelWindowRead env vid).Value
         | _ ->
             // Fall back to common element type of input arrays when the
             // return type is unresolved (IRTInfer) or has no
