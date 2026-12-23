@@ -21,6 +21,11 @@ The seven structural plans, 01 to 07, have [their own page](structural/README.md
 | `plan-graphs-trees.md` | [trees.md](../features/trees.md); the design stays in [graphs-trees.md](../features/graphs-trees.md) | nested shapes, run-time paths, subtree values, graphs |
 | `plan-equivariant-nn-notebooks.md` | [notebooks.md](../features/notebooks.md), [examples/README.md](../../examples/README.md) | saved chart output; the rows of the gap list still open |
 | `plan-llvm-backend.md`, `plan-llvm-runtime-shapes.md` | [llvm-backend.md](../features/llvm-backend.md) | threads, padded rows, compiling at run time |
+| `plan-compact-sym-folds.md` | [symmetric-arrays.md](../features/symmetric-arrays.md) | folds over some of the axes, a name for the stored-cell fold |
+| `plan-simplex-blocked-compute.md` | [symmetric-arrays.md](../features/symmetric-arrays.md) | an array stored block by block; dropping the row pointers |
+| `plan-unroll-and-jam.md` | [linear-algebra.md](../features/linear-algebra.md) | the same treatment for `prodsum` and `reduce` inside any map |
+| `plan-fortran-killer-2.md` | [intermediate-arrays.md](../features/intermediate-arrays.md), [linear-algebra.md](../features/linear-algebra.md), [random-numbers.md](../features/random-numbers.md), [input-records.md](../features/input-records.md) | in [plan-fortran-killer.md](plan-fortran-killer.md), which is shortened to its open part |
+| `plan-test-tiers.md` | [testing.md](../testing.md) | merged test programs, measuring what `test integration` misses |
 
 ## The sections cited
 
@@ -120,3 +125,70 @@ The seven structural plans, 01 to 07, have [their own page](structural/README.md
 |---|---|
 | 0, C1 | Reading ragged arrays never needed sizes at compile time. What is missing is something that builds one at run time; only `group_by` does |
 | 3, D1 to D7 | One block and a table of row starts. The emitter allocates, the called code fills |
+
+### `plan-compact-sym-folds.md`
+
+| Section | What it says |
+|---|---|
+| 3.2 | The type checker counted a symmetric pair as one axis and the code generator as two. A fold's `axes` counts it as two |
+| 4.1, 4.3 | `reduce` means the full array, mirrored cells included, so that it agrees with `decompact`. For [1, 2, 3] times itself that is 36, not the 25 of the stored cells |
+| 4.4 | The fold over stored cells only should have its own name. `pool(A)` was the favourite |
+| 5.6 | With a licence: one pass, one sum for each number of mirror images, combined by additions. Rows, not square blocks, are the unit of work |
+| 5.7 | Without a licence: one pass that hands each stored cell to both of its rows, in the order the full array would |
+| P6 | Folds over a symmetric part of a larger array are refused in the same way |
+
+### `plan-simplex-blocked-compute.md`
+
+| Section | What it says |
+|---|---|
+| 0 | Square blocks over the existing storage: 1.07 times slower for a map at n = 6007, also when the size divides evenly. They pay when every cell reads whole rows. The eighth measurement: packed storage has no power-of-two slowdown |
+| 0a | Any rank works; the savings are 92% to 95% of the best possible in LLVM |
+| 0b | C++ writing straight into the block of memory was 1.5 times faster at rank 4. Finding 2 was the change to the generator that followed |
+| 0c | More than half of these small programs' time was the memory allocator |
+| 0d | The gain of 0b came from not building row pointers, not from the way cells are addressed |
+| 4a, 4b, 5 (S0, S1) | Two ways to use blocks, and two storage orders. S1, storing block by block, was never tried |
+| 6 | Splitting work between processes needs blocks of equal size, so it keeps its own arithmetic |
+| 7 | Combining block sums reorders a fold, so it needs a licence |
+| 8.3 | The block size setting exists for measurements only |
+
+### `plan-unroll-and-jam.md`
+
+| Section | What it says |
+|---|---|
+| 1 | Computing up to four cells at once gave the same bits; eight did not, because the C++ compiler then fused multiply and add. The fix, turning that off, cannot be done inside a function body |
+| 3 | The running sums must be separate variables. As an array they were three times slower |
+| 4 | Grouped rows of different lengths must not be computed together: it would read past the short ones |
+| 5, 7 | The comparison with the interpreter cannot see a change in the last two digits. The speedup depends on the row length: 2.8 at 257, 3.5 at 2003 |
+| P1 | The other folds inside maps. 16 places in the whole corpus would have used it, so it was not built |
+
+### `plan-fortran-killer-2.md`
+
+| Section | What it says |
+|---|---|
+| 3 (P0) | One summary per function: reads, writes, output, may fail, unknown. Repeating a computation and moving it are different permissions |
+| 4 | Gate 1: a file writer uses the array's own memory. Gate 2: a finished array's memory is used again |
+| 5 | Random samples with addresses |
+| 6.1 | A gradient has the unit of the loss divided by the unit of the parameter |
+| 6.2, 6.3 | A factorization as a value; `jvp` and `vjp` for functions that return arrays. Solves are differentiated by more solves with the same factors |
+| 7 | The input list, the run record, and the check of a file's shape before reading |
+| Appendix A | A recursion whose test had a side effect was cut short and gave a wrong answer. Fixed 2026-09-05 |
+| Appendix B | Poisson draws ignored a large mean. Fixed 2026-09-05 with a second method for means of 10 and above |
+
+### `plan-fortran-killer.md`, before it was shortened
+
+| Section | What it says |
+|---|---|
+| 1, arc 1 | Joining elementwise steps into one loop |
+| 2, arc 2 | The `while` guard |
+| 6, arc 6 | Derivatives through recurrences |
+| 7, B1 to B18 | The bug list |
+
+### `plan-test-tiers.md`
+
+| Section | What it says |
+|---|---|
+| 3, D1 | Decided: a test counts as run if its program is run and checked, even when an unchanged program is not compiled again |
+| 7, D3 | Decided: joined test programs, about 25 tests each, one module per test. A trial with 25 programs of `basic` worked without renaming anything |
+| 8, D4 | How to check that `test integration` can be trusted: 10 double runs with equal results, each optimizer pass switched off once, 20 planted faults of which it must catch 90% |
+| D5 | Decided: the examples stay in their folder and run behind a flag |
+| P0 to P6 | Timing report; reuse of executables; comparisons in parallel; splitting the hand-written blocks (open); `test integration` and the table of keys; the check above (open); headers compiled once |

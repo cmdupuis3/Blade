@@ -78,7 +78,7 @@ To solve against one matrix many times, factor it once: `m.lu(A)`, then `m.lu_so
   reopening if a real workload runs 1.5x slower than a hand-tiled reference, if a GPU lane makes memory
   traffic the cost, or for the symmetric case in the next point.
 - **Per-particle sums over a symmetric pair kernel** in half the work without the pair array:
-  [plan-compact-sym-folds](../plans/plan-compact-sym-folds.md) §5.6.
+  [symmetric-arrays.md](symmetric-arrays.md).
 - **A running state that is a vector** without an allocation per step.
 - **An operator as a value** (`Gram`, `Diag`, `Kron`, their sums and compositions). An operator answers
   "apply", not "read a cell", so it needs its own rules for what forces the matrix and what it prints.
