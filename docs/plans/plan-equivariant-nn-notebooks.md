@@ -865,7 +865,7 @@ re-run-to-see. Decide before NB1 ships.
 ## 5. Reverse-mode combinator AD (the C-track reverse patch)
 
 Committed workstream (user decision 2026-08-25), amending
-`plan-ad-combinators.md` §4 C6's "do not build a general
+`plan-ad-combinators.md` ([retired](retired.md)) §4 C6's "do not build a general
 reverse-through-combinators pass — and stop." The amendment is deliberately
 narrower than a general pass, and C6's own reasoning still bounds it.
 **STATUS 2026-08-26: item 2 LANDED** (`GradNormalize.expandEagerMap`; census

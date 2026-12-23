@@ -559,7 +559,7 @@ With the within-group rank, this is the **ungroup**: `gv(bucket(i), rank(i))`
 recovers the original value at row `i` by ordinary gather. That is what lets a
 per-group aggregation be re-expressed as a dense gather through `bucket`, the
 shape reverse-mode AD needs through `group_by`
-(`docs/plans/plan-ad-combinators.md` §2.17a). A surface accessor for `rank` does not
+([automatic-differentiation.md](automatic-differentiation.md#groups)). A surface accessor for `rank` does not
 exist yet. The rule that makes this compose: a plain integer subscript of a grouped
 value is a group POSITION (what `group_bucket` returns), checked against the group count,
 while a value of the grouping's key type (`Nat<R>` over an `EnumIdx R` grouping) is a KEY,
@@ -571,7 +571,7 @@ reduced per-group loss over a group-linear peel kernel (`reduce(r, (+))`,
 `reduce(r, (+)) / extents(r)`, `extents(r)`) is **auto-lowered** to exactly this
 form — one loop over the source index space subscripted by `group_bucket(gk)`
 and `extents(gk)`, with the group axis never materialized
-(`docs/plans/plan-ad-combinators.md` §2.17c).
+([automatic-differentiation.md](automatic-differentiation.md#groups)).
 
 Tests: `sql-group-by` cases "Group Bucket Roundtrip", "Group Bucket Negative
 Key", and the four refusals "Group Bucket Inline Argument", "Group Bucket Non

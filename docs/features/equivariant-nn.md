@@ -324,75 +324,18 @@ those land.
 
 ### 11. AD posture
 
-**Reverse-mode `grad` is implemented (v7, v1 subset)** as an AST-level
-source-to-source transform (`Grad.fs`, pre-typecheck): the synthesized
-derivative is ordinary Blade source that flows through the standard
-typechecker/lowering/codegen — so gradients of symmetric computations will
-inherit triangular storage from the existing symmetry system rather than
-from AD-specific logic.
+`ad.grad`, `ad.jvp` and `ad.vjp`, how to call them and what they accept are described in
+[automatic-differentiation.md](automatic-differentiation.md). What matters for this module:
 
-**ABI.** `grad(f)` (call-shaped special form; `f` a same-module top-level
-function returning `Float64`) rewrites to `f__grad`, whose signature is f's
-parameters followed by **one `mut` out-buffer per Float-array parameter**
-(same type; ACCUMULATED into — callers zero them, PyTorch-style), returning
-the primal, or `(primal, dscalar…)` when f has Float scalar parameters.
-Int/int-array parameters (edge lists, sizes) are non-differentiable. Data
-enters by module-scope capture, so a loss function's parameters are exactly
-its trainables.
-
-**v1 subset** (clean errors outside it): lets, additive accumulation
-(`+=`/`-=`, scalar and array-element), element construction writes, additive
-`reduce(..., (+))` folds and rank-1 additive recursive arrays, scalar
-arithmetic and the math intrinsics, array reads at data-dependent indices
-(gather; adjoint is scatter), and calls to other AD-able functions (inlined). Adjoint loops run in the same direction
-— exact for the accumulation subset; the discipline that makes it exact is
-enforced (no non-additive scalar overwrites, no reads of loop-outliving
-accumulators mid-loop, no array recurrences, no read-then-later-write).
-Loop bodies are replayed inside the adjoint loop (recompute-based; no tape).
-
-**Verification** follows the module's differential-oracle stance: hand VJPs
-+ finite differences + gradient-rotation-invariance in `ml/`
-(`Autodiff.fs`, `Tests_Autodiff.fs`), value-pinned corpus tests (`ad/`),
-and the end-to-end training example (`ml-e2e/001`) whose loss trajectory,
-gradient snapshots, and final weights reproduce `ml/TrainingOracle.fs` to
-printed precision — including loss AND gradients invariant under rotated
-inputs.
-
-**Forward mode is implemented (`ad.jvp`)**, same pass and pipeline slot as
-`grad`: `ad.jvp(f)` rewrites to `f__jvp` — original params, then one
-tangent input per differentiable param (`__t_<p>`, typed with the primal
-annotation verbatim, units included), returning a `(primal, tangent)`
-tuple. No mut buffers; wrt-selection is a zero seed (which retires the
-wrt-lists item for forward mode). The jvp subset is a STRICT SUPERSET of
-grad's: forward tangents flow in program order, so non-additive
-overwrites, general immediate-predecessor recurrences (O(n), no
-triangular unroll), product folds, if/else (branch of tangents under the
-same condition, subgradient at the boundary), and unit-carrying
-params/returns all differentiate — the reverse-only refusals were
-reverse-sweep artifacts. The transforms compose in one expression:
-`ad.jvp(ad.grad(f))` is the blessed HVP route (tangent buffers pair the
-gradient buffers; corpus pins the Hessian columns, the symmetry residual,
-and FD-of-gradient), and `ad.jvp(ad.jvp(f))` is the second directional
-derivative. Rejects carry BL5501 (grad's stay BL5500). Corpus `ad-jvp/`
-(in the default suite and the interp slice); in-program jvp-vs-grad
-residual pins are the differential gate. Equivariance posture mirrors
-grad's: tangents are not re-judged (equivariance of the directional
-derivative is a theorem given the primal).
-
-Combinator rules are built in forward mode: maps, `halo`, `reynolds`, `gram`,
-pipelines, `sort`, grouped peels and pack kernels (`ad-jvp-comb/`), with
-symmetric tangent storage for a `comm` map, licensed by
-`proofs/BladeJacobian.v`'s `tangent_joint_swap`. Reverse mode lowers eager
-rank-0 maps (`GradNormalize.expandEagerMap`) and runs a first-order `let rec`
-backwards, nonlinear steps included (`ad/034`–`036`).
-
-Remaining: joins (`<&>`/`<&!>`), `<*>` and `>>=` in either mode; `match` in
-either mode, and `if`/`else` in reverse; `compound` and `<|:>` in reverse (the
-other surviving reverse refusals are in
-`docs/plans/plan-equivariant-nn-notebooks.md` §5/census row 15); recurrences
-that read further back than one step in reverse; triangular-tape exploitation
-for symmetric intermediates; wrt-lists for reverse mode; stencil/decomposition
-interactions; framework bindings.
+- The elaborated ops are ordinary Blade functions, so the transforms differentiate through them with
+  no rules of their own. Data enters a loss by reading the module, so the parameters of the loss are
+  exactly what is trained.
+- A derivative is not judged for equivariance again. That the derivative of an equivariant function is
+  equivariant is a theorem, given the function itself.
+- The derivatives are checked against the reference programs in `oracles/ml/`: hand-written reverse
+  rules, finite differences, and gradients that rotate with the input. The training example
+  `ml-e2e/001` reproduces the oracle's losses, gradients and final weights to printed precision, and
+  its loss and gradients do not change when the inputs are rotated.
 
 ### 11b. v7 implementation status (ops elaboration)
 

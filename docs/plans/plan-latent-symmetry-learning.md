@@ -699,7 +699,7 @@ the open-ended item.
 - `structural/05` ([Gram actions](../features/streaming-reductions.md)): `expm_apply(A, x)` (the exponential's
   ACTION, never the matrix) is the natural sibling of `gram_apply` if latents grow;
   not needed at `d ≤ 32`.
-- `plan-forward-mode-ad.md` / `plan-ad-combinators.md`: the Lie derivative is
+- [automatic-differentiation](../features/automatic-differentiation.md): the Lie derivative is
   `ad.jvp` of an array-valued map; reverse-over-forward (P5) is the first consumer
   that needs `grad` to see a `__jvp` call.
 - `docs/features/equivariant-nn.md` §12 item 7 ("user-defined representations beyond

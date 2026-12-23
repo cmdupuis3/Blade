@@ -10,8 +10,8 @@ file lists, are in git: `git show 2a5d2f36:docs/plans/structural/<file>`.
 
 | No. | Subject | Now | File in git |
 |---|---|---|---|
-| 01 | Reverse-mode AD of recurrences in linear time | [Recurrences](../../features/ad-recurrences-stencils.md#recurrences) | `01-linear-reverse-ad.md` |
-| 02 | One description of a stencil's reads, used forwards and in reverse | [Stencils](../../features/ad-recurrences-stencils.md#stencils) | `02-access-descriptions.md` |
+| 01 | Reverse-mode AD of recurrences in linear time | [Recurrences](../../features/automatic-differentiation.md#recurrences) | `01-linear-reverse-ad.md` |
+| 02 | One description of a stencil's reads, used forwards and in reverse | [Stencils](../../features/automatic-differentiation.md#stencils) | `02-access-descriptions.md` |
 | 03 | Reductions that never store the pair array | [Normalized pairwise sums](../../features/streaming-reductions.md#normalized-pairwise-sums), [the rewrite](../../features/streaming-reductions.md#the-fold-the-compiler-rewrites) | `03-streaming-reductions.md` |
 | 04 | Reusing output tiles across Icechunk snapshots | [Tile reuse](../../features/chunked-data.md#tile-reuse-across-snapshots) | `04-revision-reuse.md` |
 | 05 | Applying a Gram matrix without forming it | [Applying a Gram matrix](../../features/streaming-reductions.md#applying-a-gram-matrix) | `05-structured-operators.md` |
