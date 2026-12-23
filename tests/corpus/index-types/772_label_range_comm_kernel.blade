@@ -1,0 +1,8 @@
+// TEST: A comm kernel over two label ranges
+// Two range operands are no identity group, so the clause licenses nothing
+// (symmetry/037) and the map is dense; its subscripts are labels.
+// WARN: BL4017
+type P = EnumIdx<["a", "b"]>
+let x: Array<Float64 like P> = [1.5, 2.5]
+let y = method_for(range<P>, range<P>) <@> lambda(i, j) where comm(i, j) -> x(i) * x(j) |> compute
+// EXPECT: y = [[2.25, 3.75], [3.75, 6.25]]

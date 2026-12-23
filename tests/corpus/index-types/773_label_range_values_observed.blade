@@ -1,0 +1,35 @@
+// TEST: A label a range iterates is observed as its text
+// ============================================================================
+// Formalism 3.10: every observation of a value of P is its written value.
+// Returned from a kernel the label printed as an empty text in C++ and as its
+// ordinal in the interpreter and the LLVM lane; a comparison with a text was
+// refused (BL3001) as if the label were a number.
+// ============================================================================
+type P = EnumIdx<["a", "b"]>
+type I = Idx<3>
+let x: Array<Float64 like P> = [1.5, 2.5]
+let c: Array<P like I> = ["b", "a", "b"]
+function weight(s: String) -> Float64 = if s == "a" then 1.0 else 2.0
+
+let cells = method_for(range<P>) <@> lambda(i) -> i |> compute
+// EXPECT: cells = ["a", "b"]
+let is_a = method_for(range<P>) <@> lambda(i) -> i == "a" |> compute
+// EXPECT: is_a = [true, false]
+let not_a = method_for(range<P>) <@> lambda(i) -> "a" != i |> compute
+// EXPECT: not_a = [false, true]
+let below = method_for(range<P>) <@> lambda(i) -> i < "b" |> compute
+// EXPECT: below = [true, false]
+// text and subscript in one kernel
+let mixed = method_for(range<P>) <@> lambda(i) -> if i == "a" then x(i) else x(i) * 10.0 |> compute
+// EXPECT: mixed = [1.5, 25.0]
+let same = method_for(range<P>, range<P>) <@> lambda(i, j) -> i == j |> compute
+// EXPECT: same = [[true, false], [false, true]]
+// against the cells of a column of labels
+let hits = method_for(range<P>, range<I>) <@> lambda(p, i) -> if c(i) == p then x(p) else 0.0 |> compute
+// EXPECT: hits = [[0.0, 1.5, 0.0], [2.5, 0.0, 2.5]]
+let passed = method_for(range<P>) <@> lambda(i) -> weight(i) |> compute
+// EXPECT: passed = [1.0, 2.0]
+let member = method_for(range<P>) <@> lambda(i) -> { let t = (i, x(i)); if t[0] == "a" then t[1] else 0.0 } |> compute
+// EXPECT: member = [1.5, 0.0]
+let count = reduce(method_for(range<P>) <@> lambda(i) -> if i == "b" then 1 else 0, (+))
+// EXPECT: count = 1

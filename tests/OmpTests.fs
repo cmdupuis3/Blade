@@ -76,7 +76,7 @@ let private cppOf (testName: string) (src: string) : Result<string, string> =
     try
         match fst (lowerCaptured src) with
         | Error e -> Error ($"lower: {e}")
-        | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir testName))
+        | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
 /// A kernel body and the two arrays it folds over, spelled once. Each case
@@ -1145,7 +1145,7 @@ let private planAndCppOf (testName: string) (src: string) : Result<Blade.Effects
             match fst (lowerCaptured src) with
             | Error e -> Error ($"lower: {e}")
             | Ok ir ->
-                let cpp = fst (CodeGen.genSelfContainedProgramFromIR ir testName)
+                let cpp = withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName))
                 Ok (Blade.Effects.Decisions.drain (), cpp)
         with ex -> Error ($"codegen raised: {ex.Message}")
     Blade.Effects.Decisions.drain () |> ignore
@@ -2581,7 +2581,9 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                      match lower src with
                      | Error e -> Error ($"lower failed: {e}")
                      | Ok ir ->
-                         let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir name
+                         // (the heads are compared as text, and each form
+                         // leaves a different lambda uncalled)
+                         let (cpp, _) = withUncalled (fun () -> CodeGen.genSelfContainedProgramFromIR ir name)
                          let srcAbs = Path.GetFullPath(Path.Combine(outputDir, sanitizeFileName (name + tag) + ".cpp"))
                          File.WriteAllText(srcAbs, cpp)
                          let exeAbs = Blade.Nullness.changeExtension srcAbs (if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out")
@@ -4418,7 +4420,12 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
              use _o = pinEnv "BLADE_ORBIT_SCATTER" scatter
              use _g = pinEnv "BLADE_TILE_TUNE" null
              use _t = pinEnv "BLADE_OMP_THREADS" threads
-             compileProgramModeWith false (rawBitTransform "\n    double s1 = " pokes rawScalars) outputDir (name + "_" + tag) src
+             // The reference walk is compiled without inlining: which of two NaN
+             // operands survives an addition is g++'s choice (payloads are
+             // outside the contract, formalism 2.4), and it swaps them in an
+             // inlined walk. Uninlined, the payload is the first one met.
+             let asWritten cpp = if tag = "walk" then "#pragma GCC optimize (\"no-inline\")\n" + cpp else cpp
+             compileProgramModeWith false (rawBitTransform "\n    double s1 = " pokes rawScalars >> Result.map asWritten) outputDir (name + "_" + tag) src
          let routeOf (cpp: string) (s: string) =
              let scattered = System.Text.RegularExpressions.Regex.IsMatch(cpp, $@"\b{s} = blade_scatter::scatter[23]<")
              let slotted = cpp.Contains $"__rslot_{s}[__i0] = "
@@ -4923,8 +4930,8 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
             finally for (k, v) in priors do System.Environment.SetEnvironmentVariable(k, v)
         let funcBody (cpp: string) (fname: string) =
             let cpp = cpp.Replace("\r\n", "\n")
-            // the DEFINITION (`double f(...) {`), not the forward declaration
-            let m = System.Text.RegularExpressions.Regex.Match(cpp, "\ndouble " + fname + @"\([^;{]*\) \{\n")
+            // the DEFINITION (`static double f(...) {`), not the forward declaration
+            let m = System.Text.RegularExpressions.Regex.Match(cpp, "\nstatic double " + fname + @"\([^;{]*\) \{\n")
             let defAt = if m.Success then m.Index + m.Length - 2 else -1
             let endAt = if defAt < 0 then -1 else cpp.IndexOf("\n}\n", defAt)
             if endAt < 0 then None else Some (cpp.Substring(defAt, endAt - defAt))

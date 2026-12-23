@@ -680,6 +680,10 @@ to RK4 time-stepping and DP tables (`tests/corpus/recursive-arrays/007`, `008`).
   assertion in `src/` -- no other `Unchecked.nonNull`, and no `#nowarn`. An environment value is
   `string | null` (`Knobs.raw`); a flow-local cell of a reference type is `AsyncLocal<T | null>`
   with a `match` at its read.
+- **Functions nothing names are not written.** The C++ assembler (`CodeGen.settleCallables`) reads
+  the finished text: a callable no written text names is left out, a file-scope one is `static`, and a
+  closure that is only called is `auto` instead of `std::function`. An emission test that reads the
+  text of a function its program never calls wraps the emission in `TestHarness.withUncalled`.
 - **Error-or-continue staircases** in the type checker use the `typed { }` builder
   (`src/TypedBuilder.fs`). The hand-offs earlier rounds BOUND (`let r = f x in r`) to dodge the
   slow `tail.` helper are no longer needed for speed (tail calls are off, below).

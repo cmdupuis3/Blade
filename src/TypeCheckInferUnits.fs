@@ -22,6 +22,20 @@ open Blade.TypeLower
 open Blade.TypeCheckSupport
 open Blade.TypedBuilder
 
+/// The type of a value of the EnumIdx a type NAME names: an integer one's
+/// ordinal carrier, a string one's text. None when `name` is no EnumIdx.
+let enumValueTypeOf (env: TypeEnv) (name: string) : IRType option =
+    if (intEnumKeysOfTag env name).IsSome then Some (IRTIdxTagged (IRTScalar ETInt64, IRefNamed name))
+    elif (textEnumLabelsOfTag env name).IsSome then Some (IRTIdxTagged (IRTScalar ETString, IRefNamed name))
+    else None
+
+/// ...the same for an array's ELEMENT type, when its cells are such values.
+let enumValueTypeOfElem (env: TypeEnv) (elem: IRType) : IRType option =
+    match IR.stripUnits (env.Shared.Subst.Resolve elem) with
+    | IntTaggedIndex name when (intEnumKeysOfTag env name).IsSome -> enumValueTypeOf env name
+    | IRTIdxTagged (IRTScalar ETString, IRefNamed name) when (textEnumLabelsOfTag env name).IsSome -> enumValueTypeOf env name
+    | _ -> None
+
 /// R3 (deep review; the D2 ruling): a value of an INTEGER EnumIdx `R` is one
 /// of R's keys, represented as its POSITION. True when `t` is such a value
 /// (`R` itself, resolved through the substitution).
@@ -29,6 +43,36 @@ let rec intEnumValueType (env: TypeEnv) (t: IRType) : bool =
     match IR.stripUnits (env.Shared.Subst.Resolve t) with
     | IntTaggedIndex tag -> (intEnumKeysOfTag env tag).IsSome
     | _ -> false
+
+/// Is `t` a value of an integer EnumIdx whose keys are not its positions (one
+/// where the value held and the value meant differ), with the type's keys?
+and keyedEnumType (env: TypeEnv) (t: IRType) : (string * int64 list) option =
+    match IR.stripUnits (env.Shared.Subst.Resolve t) with
+    | IntTaggedIndex tag ->
+        intEnumKeysOfTag env tag |> Option.filter (keysArePositions >> not) |> Option.map (fun ks -> (tag, ks))
+    | _ -> None
+
+/// Would reading a value of type `have` as `want` read such a value as a
+/// `Nat<_>` integer INSIDE an array, a tuple or a function type? unify lets the
+/// wildcard meet any tag; only a scalar has a place to produce the written value.
+and wildcardHidesKeys (env: TypeEnv) (want: IRType) (have: IRType) : bool =
+    let rec hides (w: IRType) (h: IRType) =
+        match IR.stripUnits (env.Shared.Subst.Resolve w), IR.stripUnits (env.Shared.Subst.Resolve h) with
+        | ArrayElem wa, ArrayElem ha -> hides wa.ElemType ha.ElemType
+        | IRTTuple ws, IRTTuple hs when ws.Length = hs.Length -> List.exists2 hides ws hs
+        | FuncElem (ws, wr), FuncElem (hs, hr) when ws.Length = hs.Length ->
+            List.exists2 (fun a b -> hides a b || hides b a) (wr :: ws) (hr :: hs)
+        | IRTIdxTagged (_, IRefAny), _ -> (keyedEnumType env h).IsSome
+        | _ -> false
+    hides want have
+
+/// Does an operand hand its kernel such values: its element, or a coordinate
+/// of the range it is?
+and feedsEnumKeys (env: TypeEnv) (at: IRArrayType) : bool =
+    let cells =
+        if at.IsVirtual then at.IndexTypes |> List.collect (iterationComponentTypes env)
+        else [ at.ElemType ]
+    cells |> List.exists (fun t -> (keyedEnumType env t).IsSome)
 
 /// A typed value of an integer EnumIdx, OBSERVED: `Int64(t)`, the key (zonk
 /// reads it off the position). Anything else -- and a literal, whose R type

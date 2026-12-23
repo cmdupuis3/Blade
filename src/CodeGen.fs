@@ -39,6 +39,7 @@ let setCudaEmitMode = CodeGenState.setCudaEmitMode
 let setMpiEmitMode = CodeGenState.setMpiEmitMode
 let setSplitTimingMode = CodeGenState.setSplitTimingMode
 let setSplitTimingOnlyBinding = CodeGenState.setSplitTimingOnlyBinding
+let setKeepUncalled = CodeGenState.setKeepUncalled
 let setOmpTestMode = CodeGenState.setOmpTestMode
 let takeUnhandledIRNodeDiagnostics = CodeGenState.takeUnhandledIRNodeDiagnostics
 let takeCodegenRefusalDiagnostics = CodeGenState.takeCodegenRefusalDiagnostics
@@ -2234,11 +2235,52 @@ let private resolveShadowFrames (buckets: string list list) : string list list =
             elif t.StartsWith frameMarkEnd then None
             else Some line))
 
+/// Visit every identifier an emitted C++ text SPELLS -- outside comments and
+/// string and character literals -- in order: its start and its text. What the
+/// C++ compiler can bind to a definition is exactly this set, so a reader of it
+/// sees every way the emitters name a callable (a call, a value, a capture
+/// argument, a wrapper, an extent, a print statement) without a list of them.
+let private visitCppIdentifiers (text: string) (visit: int -> string -> unit) : unit =
+    let n = text.Length
+    let isPart (c: char) = System.Char.IsLetterOrDigit c || c = '_'
+    // past the literal the quote `q` opened: its closing quote, or the line's
+    // end (an `#error` line may hold a lone apostrophe)
+    let rec literalEnd (q: char) (i: int) : int =
+        if i >= n then n
+        elif text[i] = '\n' then i
+        elif text[i] = '\\' then literalEnd q (i + 2)
+        elif text[i] = q then i + 1
+        else literalEnd q (i + 1)
+    let mutable i = 0
+    while i < n do
+        let c = text[i]
+        if System.Char.IsDigit c then
+            // a number with its suffix or exponent
+            while i < n && (isPart (text[i]) || text[i] = '.') do i <- i + 1
+        elif isPart c then
+            let start = i
+            while i < n && isPart (text[i]) do i <- i + 1
+            visit start (text.Substring(start, i - start))
+        elif c = '"' || c = '\'' then i <- literalEnd c (i + 1)
+        elif c = '/' && i + 1 < n && text[i + 1] = '/' then
+            while i < n && text[i] <> '\n' do i <- i + 1
+        elif c = '/' && i + 1 < n && text[i + 1] = '*' then
+            let close = text.IndexOf("*/", i + 2, System.StringComparison.Ordinal)
+            i <- (if close < 0 then n else close + 2)
+        else i <- i + 1
+
+/// Does the emitted text spell the identifier `name`?
+let private spellsIdentifier (name: string) (text: string) : bool =
+    let found = ref false
+    if text.Contains(name, System.StringComparison.Ordinal) then
+        visitCppIdentifiers text (fun _ id -> if id = name then found.Value <- true)
+    found.Value
+
 /// A lifted callable's CAPTURE PARAMETERS, as (C++ type, name) pairs, in the
 /// order every call site forwards them (`captureForwardArgs`): the captures,
 /// then the grouped captures' gk side-state pairs. ONE rendering for the
 /// three places that declare them -- a file-scope definition (genFuncDef),
-/// its forward declaration (genForwardDecls) and a main-local closure
+/// its forward declaration (genForwardDecl) and a main-local closure
 /// (genFuncDefAsLambda) -- so a call site cannot disagree with any of them.
 ///
 /// Captures are passed by reference so mutation propagates and lifetimes tie
@@ -2561,13 +2603,11 @@ and private genFuncDefAsLambdaCore (ctx: CodeGenContext) (builder: IRBuilder) (f
              | _ -> irTypeToCpp p.Type))
         @ (captureDecls |> List.map fst)
         |> String.concat ", "
-    // a callable reading a deferred map, named only as a call's head
-    // (plainCallables: never a value, never recursive, defined before its uses),
-    // is a plain lambda, so its call inlines; anything else keeps the type-erased
-    // binding
-    let funcType =
-        if (plainCallables ()).Contains funcDef.Id then "auto"
-        else $"std::function<{retType}({paramTypeList})>"
+    // The declared type every use of the closure as a VALUE needs (a call's
+    // argument, a capture slot, a ternary's arm, an array's cell). A closure
+    // the finished unit only ever calls is re-declared `auto`, so its call
+    // inlines (noteBoundClosure below; settleCallables).
+    let funcType = $"std::function<{retType}({paramTypeList})>"
     // Statement-form body via genFuncBody -- the same renderer proper C++
     // functions use -- so for-in loops, local array literals, and element
     // assignment work in captured functions too. A bare `return <exprToCpp
@@ -2608,6 +2648,12 @@ and private genFuncDefAsLambdaCore (ctx: CodeGenContext) (builder: IRBuilder) (f
         if funcDef.IsRepro
         then [$"{bodyInd}// [repro] main-local emission: routing vetoed, but the contraction attribute cannot attach to a lambda -- bind this function's inputs at module level to restore the full guarantee"]
         else []
+    // `where repro` keeps the type-erased binding: a lambda cannot carry the
+    // attribute (above), and the indirect call is what keeps the body from
+    // being inlined into a caller whose contraction licence would re-fuse it.
+    noteBoundClosure
+        { Name = safeName; Erased = funcType
+          KeepErased = funcDef.IsRepro || bodyStmts |> List.exists (spellsIdentifier safeName) }
     // Shadow-stack frame; see genFuncDef. Name-only (nullptr/0),
     // and marker-form so resolveShadowFrames can drop it if no panic is
     // reachable from this body.
@@ -2621,34 +2667,191 @@ and private genFuncDefAsLambdaCore (ctx: CodeGenContext) (builder: IRBuilder) (f
     let ctx' = addVarName funcDef.Id funcDef.Name ctx
     (code, ctx')
 
-/// Generate C++ code for an entire IR module.
-/// Returns (functionDefs, bindingCode) -- functions go outside main(), bindings inside.
-/// Forward declarations for file-scope functions. Factored out so genModule
+/// The forward declaration of a file-scope function. Factored out so genModule
 /// and genModuleSplit share one source of truth. Signature uses Array<T,N> /
 /// Ragged<T> wrappers; captures appear after regular params as additional
 /// reference-typed args, matching genFuncDef's emission.
-let private genForwardDecls (fileScopeFuncs: IRFuncDef list) : string list =
-    let decls =
-        fileScopeFuncs |> List.map (fun funcDef ->
-            let paramList =
-                funcDef.Params
-                |> List.map (fun p ->
-                    match p.Type with
-                    | ArrayElem arr -> $"{(cppArrayTypeStr arr)} {p.Name}"
-                    | _ -> $"{(irTypeToCpp p.Type)} {p.Name}")
-            let captureList = (captureParamDecls funcDef.Captures @ rowDestParams funcDef.Id) |> List.map (fun (t, n) -> $"{t} {n}")
-            let allParams = (paramList @ captureList) |> String.concat ", "
-            let retType =
-                match funcDef.RetType with
-                | IRTInfer _ -> irTypeToCpp (inferExprType funcDef.Body)
-                | ArrayElem arr -> cppArrayTypeStr arr
-                | t -> irTypeToCpp t
-            let safeName = sanitizeCppName funcDef.Name
-            // Attribute on the declaration too: GCC wants function
-            // attributes visible at the first declaration.
-            let reproAttr = if funcDef.IsRepro then "BLADE_REPRO_FN " else ""
-            $"{reproAttr}{retType} {safeName}({allParams});")
-    if decls.IsEmpty then [] else decls @ [""]
+let private genForwardDecl (funcDef: IRFuncDef) : string =
+    let paramList =
+        funcDef.Params
+        |> List.map (fun p ->
+            match p.Type with
+            | ArrayElem arr -> $"{(cppArrayTypeStr arr)} {p.Name}"
+            | _ -> $"{(irTypeToCpp p.Type)} {p.Name}")
+    let captureList = (captureParamDecls funcDef.Captures @ rowDestParams funcDef.Id) |> List.map (fun (t, n) -> $"{t} {n}")
+    let allParams = (paramList @ captureList) |> String.concat ", "
+    let retType =
+        match funcDef.RetType with
+        | IRTInfer _ -> irTypeToCpp (inferExprType funcDef.Body)
+        | ArrayElem arr -> cppArrayTypeStr arr
+        | t -> irTypeToCpp t
+    let safeName = sanitizeCppName funcDef.Name
+    // Attribute on the declaration too: GCC wants function
+    // attributes visible at the first declaration.
+    let reproAttr = if funcDef.IsRepro then "BLADE_REPRO_FN " else ""
+    $"{reproAttr}{retType} {safeName}({allParams});"
+
+// ---------------------------------------------------------------------------
+// The callables of the finished unit (settleCallables)
+// ---------------------------------------------------------------------------
+
+/// One item of a module's emitted C++, kept apart from its neighbours until the
+/// assembler holds the whole unit.
+type private EmittedItem =
+    { /// The C++ name of the callable this item DEFINES and does nothing else:
+      /// a function, or a top-level `let` of a lambda. The assembler leaves it
+      /// out when nothing names it. None: a binding's statements, always written.
+      Callable: string option
+      /// A file-scope function's forward declaration; "" for any other item.
+      Forward: string
+      Lines: string list }
+
+/// A module's emitted C++. `Setup` is empty unless split timing asked for it.
+type private EmittedModule =
+    { /// The memo slots and their readers, ahead of every function.
+      Preamble: string list
+      Functions: EmittedItem list
+      Setup: EmittedItem list
+      Compute: EmittedItem list }
+
+let private itemLines (items: EmittedItem list) : string list = items |> List.collect _.Lines
+
+/// The file-scope text of a module: preamble, forward declarations, functions.
+let private fileScopeLines (m: EmittedModule) : string list =
+    let forwards = m.Functions |> List.filter (fun f -> f.Forward <> "") |> List.map _.Forward
+    m.Preamble @ (if forwards.IsEmpty then [] else forwards @ [ "" ]) @ itemLines m.Functions
+
+/// resolveShadowFrames over a module's items, all analyzed together (a
+/// file-scope function and a main-local lambda call each other).
+let private settleFrames (m: EmittedModule) : EmittedModule =
+    let settled =
+        List.map2 (fun (it: EmittedItem) lines -> { it with Lines = lines })
+            (m.Functions @ m.Setup @ m.Compute)
+            (resolveShadowFrames (m.Functions @ m.Setup @ m.Compute |> List.map _.Lines))
+    let (functions, rest) = List.splitAt m.Functions.Length settled
+    let (setup, compute) = List.splitAt m.Setup.Length rest
+    { m with Functions = functions; Setup = setup; Compute = compute }
+
+/// The item of a module binding. One whose whole code is a closure's definition
+/// (`let f = lambda(..) -> ..`: a copy of its captures, no other effect) is that
+/// callable's.
+let private bindingItem (binding: IRBinding) (code: string list) : EmittedItem =
+    let name = bindingCppName binding
+    let definesClosure (line: string) =
+        boundClosures () |> List.exists (fun c ->
+            c.Name = name && line.TrimStart().StartsWith($"{c.Erased} {name} = [", System.StringComparison.Ordinal))
+    let callable =
+        match code with
+        | [ line ] when line.Contains "std::function<" && definesClosure line -> Some name
+        | _ -> None
+    { Callable = callable; Forward = ""; Lines = code @ [ "" ] }
+
+/// An `[omp]` census line in emitted text: the phrase without its comment marks.
+let private ompCensusRe =
+    System.Text.RegularExpressions.Regex(
+        @"\[omp\][^\r\n]*?(?=\s*\*/|\s*[\r\n]|\s*$)", System.Text.RegularExpressions.RegexOptions.Compiled)
+
+/// THE CALLABLES OF THE FINISHED UNIT. Emission writes every function of the
+/// module; what the program does with each is only settled once all of it is
+/// written, so it is read off the TEXT -- the one place every channel that names
+/// a callable ends in (a call, a value, a kernel wrapper, a forwarded capture,
+/// an extent a type carries, a planned rewrite, a print statement).
+///
+///   1. A callable is WRITTEN when something written names it, starting from the
+///      statements of main, the print statements and the file-scope declarations
+///      (`outside`). A name the scan over-reads (a parameter or a field spelled
+///      like a function) keeps a function too many; one it could not see is an
+///      undeclared name at g++, never another value.
+///   2. A file-scope function has INTERNAL linkage (`static`), so g++ may
+///      inline it away. One the device unit (`device`, the .cu text) names stays
+///      external.
+///   3. A closure bound under its `std::function` type is re-declared `auto` when
+///      every use of its name is a call: the parameter list and the return type
+///      are spelled in the closure either way, so each call converts the same
+///      arguments to the same types, and the definition already precedes every
+///      use. A name used any other way, or in its own body, keeps the type.
+///
+/// WHAT A DROPPED FUNCTION LEAVES BEHIND. Its body was emitted, so its
+/// warnings, refusals and plan decisions are recorded already. A body holding a
+/// refusal is written regardless: the drivers deliver one only when the unit
+/// carries it. Its `[omp]` census lines are kept as comments.
+let private settleCallables (outside: string list) (device: string list) (m: EmittedModule) : EmittedModule =
+    let items = m.Functions @ m.Setup @ m.Compute
+    let definitions = System.Collections.Generic.Dictionary<string, ResizeArray<EmittedItem>>()
+    for it in items do
+        match it.Callable with
+        | Some name ->
+            (match definitions.TryGetValue name with
+             | true, its -> its.Add it
+             | _ -> definitions[name] <- ResizeArray<EmittedItem>([ it ]))
+        | None -> ()
+    // closure name -> the declared types of its definitions (two blocks can
+    // each bind a closure of one name)
+    let closures = System.Collections.Generic.Dictionary<string, System.Collections.Generic.HashSet<string>>()
+    let usedAsValue = System.Collections.Generic.HashSet<string>()
+    for c in boundClosures () do
+        (match closures.TryGetValue c.Name with
+         | true, types -> types.Add c.Erased |> ignore
+         | _ -> closures[c.Name] <- System.Collections.Generic.HashSet<string>([ c.Erased ]))
+        if c.KeepErased then usedAsValue.Add c.Name |> ignore
+    let written = System.Collections.Generic.HashSet<EmittedItem>(HashIdentity.Reference)
+    let pending = System.Collections.Generic.Queue<string>()
+    let write (it: EmittedItem) = if written.Add it then pending.Enqueue(String.concat "\n" it.Lines)
+    // is the name at `start` the declarator of `<erased> <name> = [`?
+    let declares (text: string) (start: int) (name: string) (erased: string) =
+        let at = start - 1 - erased.Length
+        at >= 0 && text[start - 1] = ' '
+        && System.String.CompareOrdinal(text, at, erased, 0, erased.Length) = 0
+        && System.String.CompareOrdinal(text, start + name.Length, " = [", 0, 4) = 0
+    let read (text: string) =
+        visitCppIdentifiers text (fun start name ->
+            (match definitions.TryGetValue name with
+             | true, its -> for it in its do write it
+             | _ -> ())
+            match closures.TryGetValue name with
+            | true, types ->
+                let next = start + name.Length
+                let called = next < text.Length && text[next] = '('
+                if not called && not (types |> Seq.exists (declares text start name)) then
+                    usedAsValue.Add name |> ignore
+            | _ -> ())
+    let deviceNames = System.Collections.Generic.HashSet<string>()
+    visitCppIdentifiers (String.concat "\n" device) (fun _ name -> deviceNames.Add name |> ignore)
+    let namedByDevice (it: EmittedItem) = match it.Callable with Some name -> deviceNames.Contains name | None -> false
+    let refuses (it: EmittedItem) =
+        it.Lines |> List.exists (fun l -> l.Contains "#error" || l.Contains "BLADE_CODEGEN_ERROR_")
+    let keepAll = keepUncalledEnabled ()
+    read (String.concat "\n" (outside @ m.Preamble))
+    for it in items do
+        if keepAll || it.Callable.IsNone || namedByDevice it || refuses it then write it
+    while pending.Count > 0 do read (pending.Dequeue())
+    let called =
+        [ for KeyValue (name, types) in closures do
+            if not (usedAsValue.Contains name) then
+                for erased in types do
+                    yield ($"{erased} {name} = [", $"auto {name} = [") ]
+    let redeclare (line: string) =
+        if called.IsEmpty || not (line.Contains "std::function<") then line
+        else called |> List.fold (fun (l: string) (erased: string, plain: string) -> l.Replace(erased, plain)) line
+    let settle (it: EmittedItem) : EmittedItem =
+        let lines = it.Lines |> List.map redeclare
+        match lines with
+        | header :: body when it.Forward <> "" && not (namedByDevice it) ->
+            { it with Forward = "static " + it.Forward; Lines = ("static " + header) :: body }
+        | _ -> { it with Lines = lines }
+    let keep (its: EmittedItem list) = its |> List.filter written.Contains |> List.map settle
+    let census =
+        items
+        |> List.filter (written.Contains >> not)
+        |> List.collect (fun it ->
+            ompCensusRe.Matches(String.concat "\n" it.Lines)
+            |> Seq.cast<System.Text.RegularExpressions.Match>
+            |> Seq.map (fun phrase -> $"// {phrase.Value}")
+            |> List.ofSeq)
+    let censusItems =
+        if census.IsEmpty then []
+        else [ { Callable = None; Forward = ""; Lines = "// Thread census of the functions nothing in this program calls (they are not written):" :: census @ [ "" ] } ]
+    { m with Functions = keep m.Functions @ censusItems; Setup = keep m.Setup; Compute = keep m.Compute }
 
 /// Classify a binding as a "computation" (forced combinator / compute) vs
 /// "data setup" (array literals, scalar lets, plain values). Used only by the
@@ -3096,13 +3299,8 @@ let private installMemoSlotReaders (modul: IRModule) : string list =
 ///   - recursive (a cycle of calls through it);
 ///   - called by a callable that can.
 /// A name bound to a callable (a binding or a let whose value is the plain name)
-/// is the callable: its calls are calls of it. Also returns the callables named
-/// somewhere other than a call's head, and the RECURSIVE ones -- their own set,
-/// because a callable keeps the FIRST reason it was marked with (a recursive one
-/// called inside a loop is recorded as called inside a loop), and a recursive
-/// callable can never bind as a plain lambda ('auto h = [&] ... h(..)' names h
-/// before its type is deduced).
-let private repeatableCallables (modul: IRModule) : Map<IRId, string> * Set<IRId> * Set<IRId> =
+/// is the callable: its calls are calls of it.
+let private repeatableCallables (modul: IRModule) : Map<IRId, string> =
     let funcById = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let aliases = System.Collections.Generic.Dictionary<IRId, IRId>()
     for b in modul.Bindings do
@@ -3126,8 +3324,6 @@ let private repeatableCallables (modul: IRModule) : Map<IRId, string> * Set<IRId
                 | _ -> steps <- 256
         result
     let reasons = System.Collections.Generic.Dictionary<IRId, string>()
-    let nonHead = System.Collections.Generic.HashSet<IRId>()
-    let recursive = System.Collections.Generic.HashSet<IRId>()
     let calls = System.Collections.Generic.Dictionary<IRId, System.Collections.Generic.HashSet<IRId>>()
     let mark (c: IRId) (why: string) = if not (reasons.ContainsKey c) then reasons[c] <- why
     let shownOf (c: IRId) = match Map.tryFind c funcById with Some f -> f.SourceName | None -> string c
@@ -3146,7 +3342,6 @@ let private repeatableCallables (modul: IRModule) : Map<IRId, string> * Set<IRId
         | IRVar (id, _) ->
             match resolve id with
             | Some c ->
-                nonHead.Add c |> ignore
                 mark c "it is named as a value (a kernel, a stage, a callback or a stored function), which may run it once per cell"
             | None -> ()
         | IRLet (_, IRVar (x, _), body) when (resolve x).IsSome -> walk container inLoop body
@@ -3173,9 +3368,7 @@ let private repeatableCallables (modul: IRModule) : Map<IRId, string> * Set<IRId
             let c = stack.Pop()
             if c = f.Id then cyc <- true
             elif seen.Add c then for d in callees c do stack.Push d
-        if cyc then
-            recursive.Add f.Id |> ignore
-            mark f.Id "it is recursive"
+        if cyc then mark f.Id "it is recursive"
     // a callee of a callable that can run repeatedly can too
     let work = System.Collections.Generic.Queue<IRId>(reasons.Keys |> List.ofSeq)
     while work.Count > 0 do
@@ -3185,16 +3378,15 @@ let private repeatableCallables (modul: IRModule) : Map<IRId, string> * Set<IRId
                 // the root reason, carried down the chain: "it is ..." -> "`c` is ..."
                 reasons[d] <- $"it is called from `{shownOf c}`, which {reasons[c].Substring 3}"
                 work.Enqueue d
-    (reasons |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq, Set.ofSeq nonHead, Set.ofSeq recursive)
+    reasons |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq
 
 let private rewriteOneCellReads (modul: IRModule) : IRModule =
     let deferred = Blade.IRLift.computeDeferredIds modul.Bindings
     let byId = modul.Bindings |> List.map (fun b -> (b.Id, b)) |> Map.ofList
     let valueOf = modul.Bindings |> List.filter (fun b -> deferred.Contains b.Id) |> List.map (fun b -> (b.Id, b.Value)) |> Map.ofList
     setReadHelperMaps Map.empty
-    setPlainCallables Set.empty
     if valueOf.IsEmpty then modul else
-    let (repeatable, namedAsValue, recursive) = repeatableCallables modul
+    let repeatable = repeatableCallables modul
     let probe = { emptyContext () with DeferredComputations = valueOf }
     // WALKER: spine -- follows a deferred alias chain to its root binder; default id = "this binder is the root", safe because the caller then reads that binder's value and rewrites only a plain map
     let rec root (seen: Set<IRId>) (id: IRId) =
@@ -3361,17 +3553,6 @@ let private rewriteOneCellReads (modul: IRModule) : IRModule =
                     f
             | _ -> f)
     setReadHelperMaps (helperMaps |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq)
-    // a callable that reads a deferred module map privately (a read helper, or a
-    // body naming the map), named only as a call's head and not recursive, binds
-    // as a plain lambda when it is main-local, so its calls (one per cell when a
-    // traversal runs it) inline with the slot read in them
-    let readsDeferred (f: IRFuncDef) =
-        helperMaps.ContainsKey f.Id || (collectVarRefsIR f.Body |> Set.exists valueOf.ContainsKey)
-    setPlainCallables
-        (funcs
-         |> List.filter (fun f -> readsDeferred f && not (namedAsValue.Contains f.Id) && not (recursive.Contains f.Id))
-         |> List.map _.Id
-         |> Set.ofList)
     if List.forall2 (fun (a: IRFuncDef) (b: IRFuncDef) -> obj.ReferenceEquals (a, b)) funcs modul.Functions then modul
     else { modul with Functions = funcs }
 
@@ -3766,7 +3947,11 @@ let private installModuleFacts (modul: IRModule) : unit =
     // PRINT REPLAY admission (after the write facts and callables table).
     planRecPrintReplays modul
 
-let private genModuleCore (wholeProgram: bool) (spool: Blade.OptimizePrivateSpool.Plan option) (modul: IRModule) (builder: IRBuilder) : string list * string list =
+/// A main-local or file-scope function's item (`forward`: "" for a main-local one).
+let private functionItem (funcDef: IRFuncDef) (forward: string) (code: string list) : EmittedItem =
+    { Callable = Some (sanitizeCppName funcDef.Name); Forward = forward; Lines = code @ [ "" ] }
+
+let private genModuleCore (wholeProgram: bool) (spool: Blade.OptimizePrivateSpool.Plan option) (modul: IRModule) (builder: IRBuilder) : EmittedModule =
     // Companion-array gap: populate the codegen-side struct fields
     // cache so inferExprType can resolve IRFieldAccess result types.
     setCodegenStructFieldsCache modul.Types
@@ -3854,18 +4039,17 @@ let private genModuleCore (wholeProgram: bool) (spool: Blade.OptimizePrivateSpoo
     // Generate forward declarations for all file-scope functions (shared
     // helper, also used by genModuleSplit). The private memo's slots first
     // (private-memo v1): every function may read one.
-    let forwardDecls = memoSlotDecls () @ installMemoSlotReaders modul @ genForwardDecls fileScopeFuncs
+    let preamble = memoSlotDecls () @ installMemoSlotReaders modul
+    let forwards = fileScopeFuncs |> List.map (fun f -> (f.Id, genForwardDecl f)) |> Map.ofList
 
     // S0 (plan section 6): module-level bindings a file-scope callable must be
     // able to NAME get their declaration promoted to namespace scope.
     let hoistIds = computeModuleCaptureHoistIds modul mainLocalFuncIds
 
-    // Line accumulation is a ResizeArray per bucket (the fold still threads the
-    // context, which is what makes emission order-dependent); the old
-    // `bc @ code @ [""]` copied the whole bucket once per item, quadratic in
-    // module size. Append order is byte-for-byte the same.
-    let funcLines = ResizeArray<string>(forwardDecls)
-    let bindLines = ResizeArray<string>()
+    // One item per binding and per function, in emission order (the fold still
+    // threads the context, which is what makes emission order-dependent).
+    let functions = ResizeArray<EmittedItem>()
+    let compute = ResizeArray<EmittedItem>()
     let finalCtx =
         allItems |> List.fold (fun c (_, item) ->
             match item with
@@ -3874,28 +4058,21 @@ let private genModuleCore (wholeProgram: bool) (spool: Blade.OptimizePrivateSpoo
                 (currentDeclIdCell ()).Value <- binding.Id
                 let (memberBuild, memberFree) = memberHoistBracket c modul binding
                 let (code, c') = StackGuard.at (Blade.IR.declSpanOf binding.Name) (fun () -> genModuleBinding c binding builder hoistIds)
-                bindLines.AddRange memberBuild
-                bindLines.AddRange code
-                bindLines.AddRange memberFree
-                bindLines.Add ""
+                compute.Add (bindingItem binding (memberBuild @ code @ memberFree))
                 c'
             | Choice2Of2 funcDef ->
                 setCurrentCodegenDecl funcDef.Name funcDef.SourceName
                 (currentDeclIdCell ()).Value <- funcDef.Id
                 if Set.contains funcDef.Id mainLocalFuncIds then
                     let (code, c') = StackGuard.at (let s = Blade.IR.declSpanOf funcDef.Name in if s.StartLine > 0 then s else Blade.IR.declSpanOf funcDef.SourceName) (fun () -> genFuncDefAsLambda c builder funcDef)
-                    bindLines.AddRange code
-                    bindLines.Add ""
+                    compute.Add (functionItem funcDef "" code)
                     c'
                 else
                     let (code, c') = StackGuard.at (let s = Blade.IR.declSpanOf funcDef.Name in if s.StartLine > 0 then s else Blade.IR.declSpanOf funcDef.SourceName) (fun () -> genFuncDef c builder funcDef)
-                    funcLines.AddRange code
-                    funcLines.Add ""
+                    functions.Add (functionItem funcDef (forwards[funcDef.Id]) code)
                     c'
         ) ctx0
     (currentDeclIdCell ()).Value <- -1
-    let funcCode = List.ofSeq funcLines
-    let bindCode = List.ofSeq bindLines
 
     // Merge context warnings into module-level collector
     let cell = exprWarningsCell ()
@@ -3904,14 +4081,16 @@ let private genModuleCore (wholeProgram: bool) (spool: Blade.OptimizePrivateSpoo
     (moduleTupleChildrenCell ()).Value <- finalCtx.TupleChildren
 
     // Settle every shadow-frame marker before the code leaves this function:
-    // both buckets are analyzed together (a file-scope function and a
+    // every item is analyzed together (a file-scope function and a
     // main-local lambda call each other across them) and rewritten apart.
-    match resolveShadowFrames [funcCode; bindCode] with
-    | [fc; bc] -> (fc, bc)
-    | _ -> (funcCode, bindCode)
+    settleFrames { Preamble = preamble; Functions = List.ofSeq functions; Setup = []; Compute = List.ofSeq compute }
 
-/// Low-level callers supply one module without whole-program demand evidence.
-let genModule modul builder = genModuleCore false None modul builder
+/// Low-level callers supply one module without whole-program demand evidence:
+/// (file-scope text, main's statements), every callable as emitted (the
+/// assembler's settleCallables needs the whole unit).
+let genModule (modul: IRModule) (builder: IRBuilder) : string list * string list =
+    let m = genModuleCore false None modul builder
+    (fileScopeLines m, itemLines m.Compute)
 
 /// Split-timing variant of genModule: identical context-threaded emission, but
 /// binding output is routed into TWO buckets -- `setupCode` (data-setup
@@ -3919,8 +4098,8 @@ let genModule modul builder = genModuleCore false None modul builder
 /// a timing checkpoint between them. Functions stay in `funcCode`. Context is
 /// still threaded through ALL items in ID order (later bindings reference
 /// earlier ones), so only the OUTPUT is partitioned, never the evaluation
-/// order. Returns (funcCode, setupCode, computeCode).
-let private genModuleSplitCore (wholeProgram: bool) (spool: Blade.OptimizePrivateSpool.Plan option) (modul: IRModule) (builder: IRBuilder) : string list * string list * string list =
+/// order.
+let private genModuleSplitCore (wholeProgram: bool) (spool: Blade.OptimizePrivateSpool.Plan option) (modul: IRModule) (builder: IRBuilder) : EmittedModule =
     setCodegenStructFieldsCache modul.Types
     let callables = IRPrint.buildCallablesTableForModule modul
     IR.setCallablesContext callables |> ignore
@@ -3958,7 +4137,8 @@ let private genModuleSplitCore (wholeProgram: bool) (spool: Blade.OptimizePrivat
             match item with
             | Choice2Of2 funcDef when not (Set.contains funcDef.Id mainLocalFuncIds) -> Some funcDef
             | _ -> None)
-    let forwardDecls = memoSlotDecls () @ installMemoSlotReaders modul @ genForwardDecls fileScopeFuncs
+    let preamble = memoSlotDecls () @ installMemoSlotReaders modul
+    let forwards = fileScopeFuncs |> List.map (fun f -> (f.Id, genForwardDecl f)) |> Map.ofList
     // S0 (plan section 6): same namespace-scope promotion as genModule.
     let hoistIds = computeModuleCaptureHoistIds modul mainLocalFuncIds
     // Single split point: emit in strict ID order (NO reordering), and once
@@ -3973,11 +4153,11 @@ let private genModuleSplitCore (wholeProgram: bool) (spool: Blade.OptimizePrivat
     // (Per-binding classification was wrong: it floated a non-compute consumer
     // like decompact UP into setup, above the compute binding it depends on,
     // producing an out-of-order "'sym' was not declared" C++ error.)
-    // Same ResizeArray accumulation as genModule -- see the comment there. The
-    // phase flag and the context are still threaded through the fold.
-    let funcLines = ResizeArray<string>(forwardDecls)
-    let setupLines = ResizeArray<string>()
-    let computeLines = ResizeArray<string>()
+    // Same items as genModule -- see the comment there. The phase flag and the
+    // context are still threaded through the fold.
+    let functions = ResizeArray<EmittedItem>()
+    let setup = ResizeArray<EmittedItem>()
+    let compute = ResizeArray<EmittedItem>()
     let (_seenCompute, finalCtx) =
         let onlyBinding = splitTimingOnlyBinding ()
         allItems |> List.fold (fun (seen, c) (_, item) ->
@@ -3995,14 +4175,12 @@ let private genModuleSplitCore (wholeProgram: bool) (spool: Blade.OptimizePrivat
                 (currentDeclIdCell ()).Value <- binding.Id
                 let (memberBuild, memberFree) = memberHoistBracket c modul binding
                 let (code, c') = StackGuard.at (Blade.IR.declSpanOf binding.Name) (fun () -> genModuleBinding c binding builder hoistIds)
-                let code = memberBuild @ code @ memberFree
+                let item = bindingItem binding (memberBuild @ code @ memberFree)
                 if nowCompute then
-                    computeLines.AddRange code
-                    computeLines.Add ""
+                    compute.Add item
                     (true, c')
                 else
-                    setupLines.AddRange code
-                    setupLines.Add ""
+                    setup.Add item
                     (false, c')
             | Choice2Of2 funcDef ->
                 setCurrentCodegenDecl funcDef.Name funcDef.SourceName
@@ -4012,35 +4190,31 @@ let private genModuleSplitCore (wholeProgram: bool) (spool: Blade.OptimizePrivat
                     // current phase -- setup if before the first compute, else
                     // compute -- so it never floats across a dependency.
                     let (code, c') = StackGuard.at (let s = Blade.IR.declSpanOf funcDef.Name in if s.StartLine > 0 then s else Blade.IR.declSpanOf funcDef.SourceName) (fun () -> genFuncDefAsLambda c builder funcDef)
+                    let item = functionItem funcDef "" code
                     if seen then
-                        computeLines.AddRange code
-                        computeLines.Add ""
+                        compute.Add item
                         (true, c')
                     else
-                        setupLines.AddRange code
-                        setupLines.Add ""
+                        setup.Add item
                         (false, c')
                 else
                     // True top-level function: always the function-def bucket,
                     // emitted in the preamble (no effect on the phase flag).
                     let (code, c') = StackGuard.at (let s = Blade.IR.declSpanOf funcDef.Name in if s.StartLine > 0 then s else Blade.IR.declSpanOf funcDef.SourceName) (fun () -> genFuncDef c builder funcDef)
-                    funcLines.AddRange code
-                    funcLines.Add ""
+                    functions.Add (functionItem funcDef (forwards[funcDef.Id]) code)
                     (seen, c')
         ) (false, ctx0)
     (currentDeclIdCell ()).Value <- -1
-    let funcCode = List.ofSeq funcLines
-    let setupCode = List.ofSeq setupLines
-    let computeCode = List.ofSeq computeLines
     let cell = exprWarningsCell ()
     cell.Value <- cell.Value @ finalCtx.Warnings.Value
     (moduleTupleChildrenCell ()).Value <- finalCtx.TupleChildren
-    // See genModule: markers are resolved across all three buckets at once.
-    match resolveShadowFrames [funcCode; setupCode; computeCode] with
-    | [fc; sc; cc] -> (fc, sc, cc)
-    | _ -> (funcCode, setupCode, computeCode)
+    // See genModule: markers are resolved across all the items at once.
+    settleFrames { Preamble = preamble; Functions = List.ofSeq functions; Setup = List.ofSeq setup; Compute = List.ofSeq compute }
 
-let genModuleSplit modul builder = genModuleSplitCore false None modul builder
+/// (file-scope text, setup statements, compute statements); see genModule.
+let genModuleSplit (modul: IRModule) (builder: IRBuilder) : string list * string list * string list =
+    let m = genModuleSplitCore false None modul builder
+    (fileScopeLines m, itemLines m.Setup, itemLines m.Compute)
 
 /// Generate a complete C++ program with main() from an IR module
 let genStructDef (name: string) (fields: (string * IRType) list) : string list =
@@ -5653,19 +5827,23 @@ let private genSelfContainedProgram (spool: Blade.OptimizePrivateSpool.Plan opti
     // preamble, computed after generation (genModule* populates the cells).
     // Print code is assembled AFTER body generation: genPrintStatements reads
     // the forced-deferred collector genModule* populates.
-    let mainFunc =
-        if splitTimingModeEnabled () then
-            let (funcDefs, setupCode, computeCode) = genModuleSplitCore true spool modul builder
-            let printCode = genPrintStatements modul
-            let setupIndented = setupCode |> List.map (fun s -> "    " + s)
-            let computeIndented = computeCode |> List.map (fun s -> "    " + s)
-            (funcDefs, genMainWrapperSplit (mpiOn, mpiOn && moduleHybridMpiOmp modul, moduleUsesNetcdf modul) testName setupIndented computeIndented printCode)
-        else
-            let (funcDefs, bindCode) = genModuleCore true spool modul builder
-            let printCode = genPrintStatements modul
-            let bodyIndented = bindCode |> List.map (fun s -> "    " + s)
-            (funcDefs, genMainWrapper (mpiOn, mpiOn && moduleHybridMpiOmp modul, moduleUsesNetcdf modul) testName bodyIndented printCode)
-    let (funcDefs, mainBody) = mainFunc
+    let splitTiming = splitTimingModeEnabled ()
+    let emitted =
+        if splitTiming then genModuleSplitCore true spool modul builder
+        else genModuleCore true spool modul builder
+    let printCode = genPrintStatements modul
+    // Everything the unit writes outside the module's own items is a root: the
+    // main wrappers, the includes and the run record name no callable of it.
+    let settled =
+        settleCallables
+            (typeDefs @ (symmDeclsCell ()).Value @ (moduleGlobalDeclsCell ()).Value @ printCode)
+            (cudaKernelDefsCell ()).Value emitted
+    let funcDefs = fileScopeLines settled
+    let mainBody =
+        let indented (items: EmittedItem list) = itemLines items |> List.map (fun s -> "    " + s)
+        let wrapper = (mpiOn, mpiOn && moduleHybridMpiOmp modul, moduleUsesNetcdf modul)
+        if splitTiming then genMainWrapperSplit wrapper testName (indented settled.Setup) (indented settled.Compute) printCode
+        else genMainWrapper wrapper testName (indented settled.Compute) printCode
     // blade_linalg.hpp include only when a linalg route (gram / matmul) was
     // actually emitted this assembly (collector fills during genModule*;
     // Build.fs keys -DBLADE_HAS_BLAS + the -I/link flags off this include
@@ -5742,7 +5920,8 @@ let private genSelfContainedProgram (spool: Blade.OptimizePrivateSpool.Plan opti
     // S0: module-level bindings promoted to namespace scope (declaration only).
     let moduleGlobalDecls = (moduleGlobalDeclsCell ()).Value
 
-    let rrLines = runRecordLines modul testName mpiOn (funcDefs @ mainBody)
+    // (the record reads the text as emitted, a function left out included)
+    let rrLines = runRecordLines modul testName mpiOn (fileScopeLines emitted @ itemLines emitted.Setup @ itemLines emitted.Compute @ printCode)
     (includes @ typeDefs @ [""] @ mpiDecls @ rrLines @ symmDecls @ moduleGlobalDecls @ memberDecls @ [""] @ cudaProtos @ dllBinds @ [""] @ funcDefs @ mainBody) |> String.concat "\n"
 
 /// Begin a program assembly: a FRESH emission state for the current flow (CodeGenState.newCppEmission,
@@ -5762,6 +5941,7 @@ let private genSelfContainedProgramFromIRWithOptionsUnguarded (options: ProgramE
     beginProgramAssembly ()
     // the totality reading's storage facts, from every module (deferredBinderIsTotal)
     installTopLevelStored program.Modules
+    installTextIndexAliases program.Modules
     // The external stable sort's grant (round 4 wave 4 D1, ST14, rule
     // `external-sort v1`): the SAME explicit BLADE_PRIVATE_SPOOL policy, its
     // own site admission (CodeGenBinding.genSortBinding). A sort is exact in

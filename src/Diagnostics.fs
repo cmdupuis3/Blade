@@ -383,8 +383,10 @@ module Codes =
             // target (project with real/imag/abs first), a float->int cast
             // whose rounding is not visible at the cast site (only
             // `Int64(floor(x))` / `Int64(ceil(x))` truncate on license), a
-            // non-numeric operand, an operand whose type is not yet known,
-            // or a wrong arity.
+            // non-numeric operand (a label of an EnumIdx of Strings
+            // included: a cast observes its written value, which is text,
+            // never its position, formalism 3.10), an operand whose type is
+            // not yet known, or a wrong arity.
             "BL3019", "invalid numeric cast"
             // BL3020: an ERROR (formalism 2.4, the mixing rule). Nothing
             // converts implicitly: an integer beside a float or complex in

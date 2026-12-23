@@ -565,6 +565,10 @@ value is a group POSITION (what `group_bucket` returns), checked against the gro
 while a value of the grouping's key type (`Nat<R>` over an `EnumIdx R` grouping) is a KEY,
 mapped to its position (the D2 rule); the row coordinate is checked against that group's
 own length (BL8006 at run time, BL4003 for a literal past a static group count).
+A per-group RESULT, `let s = method_for(gv) <@> lambda(r) -> reduce(r, (+)) |> compute`,
+has the group axis without the keys: it is indexed by position (checked, BL8006), and a
+value of the `EnumIdx R` is refused there (BL4003) until the result states its key type,
+`let s: Array<Float64 like R> = ...`.
 
 Under `ad.grad` / `ad.jvp` you no longer write that gather yourself: a fully
 reduced per-group loss over a group-linear peel kernel (`reduce(r, (+))`,

@@ -1,0 +1,31 @@
+// TEST: An integer label gives its written value at an integer stage, predicate and sort key
+// The other places a kernel is handed cells (index-types/790): every stage of a
+// `>>@` chain, under `reynolds`, a mask predicate and a sort key. The last two
+// refused `Int64` and read `Nat<_>` as the position.
+type R = EnumIdx<[20, 10]>
+type I = Idx<3>
+let codes: Array<R like I> = [20, 10, 20]
+let s1 = object_for(lambda(n: Int64) -> n * 2)
+let s2 = object_for(lambda(n: Int64) -> n + 1)
+let chain = (s1 >>@ s2) <@> codes |> compute
+// EXPECT: chain = [41, 21, 41]
+let carried = (object_for(lambda(c) -> c) >>@ object_for(lambda(n: Nat<_>) -> n + 1)) <@> codes |> compute
+// EXPECT: carried = [21, 11, 21]
+// WARN: BL4010
+let mirrored = object_for(reynolds(lambda(a: Int64, b: Int64) -> a * 2 + b)) <@> (codes, codes) |> compute
+// EXPECT: mirrored = [[120, 90, 120], [90, 60, 90], [120, 90, 120]]
+let above = mask(codes, lambda(n: Int64) -> n > 15)
+// EXPECT: above = [true, false, true]
+let above_wild = mask(codes, lambda(n: Nat<_>) -> n > 15)
+// EXPECT: above_wild = [true, false, true]
+let up = sort(codes, lambda(n: Int64) -> n)
+// EXPECT: up = [10, 20, 20]
+let down = sort(codes, lambda(n: Nat<_>) -> -n)
+// EXPECT: down = [20, 20, 10]
+// a value of a plain index type is its position, at the same two slots
+type Lat = Idx<3>
+let rows: Array<Lat like Idx<4>> = [2, 0, 1, 2]
+let past = mask(rows, lambda(n: Int64) -> n > 1)
+// EXPECT: past = [true, false, false, true]
+let falling = sort(rows, lambda(n: Int64) -> -n)
+// EXPECT: falling = [2, 2, 1, 0]

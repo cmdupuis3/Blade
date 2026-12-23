@@ -1,0 +1,10 @@
+// TEST: An integer label past its ragged row aborts (aborts)
+// The inner coordinate of a ragged array is no axis of `R`, so a label is read
+// there as its written value (formalism 3.10). The check compared the label's
+// hidden ordinal, 0, with the row's length, 1, and the read then used the written
+// value, 10.
+// ABORT: error[BL8006]: index out of bounds: a position outside its ragged row
+type R = EnumIdx<[10, 1]>
+let u = Float64([[1.0], [2.0, 3.0], [4.0, 5.0, 6.0]])
+let ps: Array<R like Idx<2>> = [10, 10]
+let bad = method_for(ps) <@> lambda(p) -> u(0, p) |> compute

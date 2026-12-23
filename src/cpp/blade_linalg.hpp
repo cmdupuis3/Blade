@@ -74,6 +74,29 @@
 
 namespace blade_linalg {
 
+    // EMPTY DIMENSIONS NEVER REACH THE LIBRARY. A contraction over zero terms is zero, the value Blade's own loops give,
+    // and no BLAS call can be trusted to write it, for two separate reasons:
+    //   * the leading dimension is a trailing extent, so it is 0 here, and the ?SYRK / ?HERK / ?GEMV contract asks for
+    //     at least max(1, .): the call is an ARGUMENT ERROR. xerbla reports it, and the routine returns with the output
+    //     untouched (OpenBLAS) or the program stops (reference BLAS).
+    //   * ?GEMV returns before it scales y whenever EITHER dimension is 0, whatever beta is.
+    // (With a legal leading dimension ?SYRK / ?HERK / ?GEMM do overwrite C with zeros at k = 0, beta = 0.) So every
+    // adapter that takes a leading dimension answers an empty extent itself. `dot` (returns 0) and `symv` (no leading
+    // dimension; n = 0 has no output) need nothing.
+    template <typename T>
+    inline void zero_cells(T* p, size_t n) {
+        for (size_t i = 0; i < n; i++) p[i] = T();
+    }
+    template <typename T>
+    inline void zero_rows(T** rows, size_t m, size_t ld) {
+        for (size_t i = 0; i < m; i++) zero_cells(rows[i], ld);
+    }
+    /// Blade's packed upper triangle: row i holds m - i cells.
+    template <typename T>
+    inline void zero_packed_upper(T** rows, size_t m) {
+        for (size_t i = 0; i < m; i++) zero_cells(rows[i], m - i);
+    }
+
     // The four blocks below are deliberately spelled out rather than generated from one template. cblas's signatures
     // are NOT uniform across precisions: `herk` takes REAL alpha/beta while `gemm` takes complex ones BY POINTER,
     // `sdot` returns by value while `zdotu` writes through an out parameter (the `_sub` form), and the complex arrays
@@ -145,6 +168,7 @@ namespace blade_linalg {
                              float** Arows, size_t Acells,
                              const float* BLADE_RESTRICT x,
                              float* BLADE_RESTRICT y) {
+        if (m == 0 || n == 0) { zero_cells(y, m); return; }
         in_view<float> A(Arows, m, n, Acells);
         cblas_sgemv(CblasRowMajor, CblasNoTrans,
                     (blasint)m, (blasint)n, 1.0f, A.p, (blasint)n, x, 1, 0.0f, y, 1);
@@ -154,6 +178,7 @@ namespace blade_linalg {
                              double** Arows, size_t Acells,
                              const double* BLADE_RESTRICT x,
                              double* BLADE_RESTRICT y) {
+        if (m == 0 || n == 0) { zero_cells(y, m); return; }
         in_view<double> A(Arows, m, n, Acells);
         cblas_dgemv(CblasRowMajor, CblasNoTrans,
                     (blasint)m, (blasint)n, 1.0, A.p, (blasint)n, x, 1, 0.0, y, 1);
@@ -163,6 +188,7 @@ namespace blade_linalg {
                              std::complex<float>** Arows, size_t Acells,
                              const std::complex<float>* x,
                              std::complex<float>* y) {
+        if (m == 0 || n == 0) { zero_cells(y, m); return; }
         in_view<std::complex<float>> A(Arows, m, n, Acells);
         const std::complex<float> alpha(1.0f, 0.0f), beta(0.0f, 0.0f);
         cblas_cgemv(CblasRowMajor, CblasNoTrans,
@@ -173,6 +199,7 @@ namespace blade_linalg {
                              std::complex<double>** Arows, size_t Acells,
                              const std::complex<double>* x,
                              std::complex<double>* y) {
+        if (m == 0 || n == 0) { zero_cells(y, m); return; }
         in_view<std::complex<double>> A(Arows, m, n, Acells);
         const std::complex<double> alpha(1.0, 0.0), beta(0.0, 0.0);
         cblas_zgemv(CblasRowMajor, CblasNoTrans,
@@ -189,6 +216,7 @@ namespace blade_linalg {
                                float** Arows, size_t Acells,
                                const float* BLADE_RESTRICT x,
                                float* BLADE_RESTRICT t) {
+        if (m == 0 || n == 0) { zero_cells(t, n); return; }
         in_view<float> A(Arows, m, n, Acells);
         cblas_sgemv(CblasRowMajor, CblasTrans,
                     (blasint)m, (blasint)n, 1.0f, A.p, (blasint)n, x, 1, 0.0f, t, 1);
@@ -198,6 +226,7 @@ namespace blade_linalg {
                                double** Arows, size_t Acells,
                                const double* BLADE_RESTRICT x,
                                double* BLADE_RESTRICT t) {
+        if (m == 0 || n == 0) { zero_cells(t, n); return; }
         in_view<double> A(Arows, m, n, Acells);
         cblas_dgemv(CblasRowMajor, CblasTrans,
                     (blasint)m, (blasint)n, 1.0, A.p, (blasint)n, x, 1, 0.0, t, 1);
@@ -207,6 +236,7 @@ namespace blade_linalg {
                                std::complex<float>** Arows, size_t Acells,
                                const std::complex<float>* x,
                                std::complex<float>* t) {
+        if (m == 0 || n == 0) { zero_cells(t, n); return; }
         in_view<std::complex<float>> A(Arows, m, n, Acells);
         const std::complex<float> alpha(1.0f, 0.0f), beta(0.0f, 0.0f);
         cblas_cgemv(CblasRowMajor, CblasConjTrans,
@@ -217,6 +247,7 @@ namespace blade_linalg {
                                std::complex<double>** Arows, size_t Acells,
                                const std::complex<double>* x,
                                std::complex<double>* t) {
+        if (m == 0 || n == 0) { zero_cells(t, n); return; }
         in_view<std::complex<double>> A(Arows, m, n, Acells);
         const std::complex<double> alpha(1.0, 0.0), beta(0.0, 0.0);
         cblas_zgemv(CblasRowMajor, CblasConjTrans,
@@ -311,6 +342,7 @@ namespace blade_linalg {
 
     inline void blade_gram_same_s(size_t m, size_t n, float** Arows, size_t Acells,
                                   float** Crows, bool threaded = false) {
+        if (m == 0 || n == 0) { zero_packed_upper(Crows, m); return; }
         in_view<float> A(Arows, m, n, Acells);
         std::unique_ptr<float[]> Cfull(new float[m * m]);
         cblas_ssyrk(CblasRowMajor, CblasUpper, CblasNoTrans,
@@ -321,6 +353,7 @@ namespace blade_linalg {
 
     inline void blade_gram_same_d(size_t m, size_t n, double** Arows, size_t Acells,
                                   double** Crows, bool threaded = false) {
+        if (m == 0 || n == 0) { zero_packed_upper(Crows, m); return; }
         in_view<double> A(Arows, m, n, Acells);
         std::unique_ptr<double[]> Cfull(new double[m * m]);
         cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans,
@@ -331,6 +364,7 @@ namespace blade_linalg {
 
     inline void blade_gram_same_c(size_t m, size_t n, std::complex<float>** Arows,
                                   size_t Acells, std::complex<float>** Crows, bool threaded = false) {
+        if (m == 0 || n == 0) { zero_packed_upper(Crows, m); return; }
         in_view<std::complex<float>> A(Arows, m, n, Acells);
         std::unique_ptr<std::complex<float>[]> Cfull(new std::complex<float>[m * m]);
         // cherk: REAL alpha/beta -- a Hermitian update cannot scale by a complex number and stay Hermitian.
@@ -342,6 +376,7 @@ namespace blade_linalg {
 
     inline void blade_gram_same_z(size_t m, size_t n, std::complex<double>** Arows,
                                   size_t Acells, std::complex<double>** Crows, bool threaded = false) {
+        if (m == 0 || n == 0) { zero_packed_upper(Crows, m); return; }
         in_view<std::complex<double>> A(Arows, m, n, Acells);
         std::unique_ptr<std::complex<double>[]> Cfull(new std::complex<double>[m * m]);
         cblas_zherk(CblasRowMajor, CblasUpper, CblasNoTrans,
@@ -366,6 +401,7 @@ namespace blade_linalg {
                                       float** Arows, size_t Acells,
                                       float** Brows, size_t Bcells,
                                       float** Crows, size_t Ccells) {
+        if (m == 0 || n == 0 || p == 0) { zero_rows(Crows, m, p); return; }
         in_view<float> A(Arows, m, n, Acells);
         in_view<float> B(Brows, p, n, Bcells);
         out_view<float> C(Crows, m, p, Ccells);
@@ -379,6 +415,7 @@ namespace blade_linalg {
                                       double** Arows, size_t Acells,
                                       double** Brows, size_t Bcells,
                                       double** Crows, size_t Ccells) {
+        if (m == 0 || n == 0 || p == 0) { zero_rows(Crows, m, p); return; }
         in_view<double> A(Arows, m, n, Acells);
         in_view<double> B(Brows, p, n, Bcells);
         out_view<double> C(Crows, m, p, Ccells);
@@ -392,6 +429,7 @@ namespace blade_linalg {
                                       std::complex<float>** Arows, size_t Acells,
                                       std::complex<float>** Brows, size_t Bcells,
                                       std::complex<float>** Crows, size_t Ccells) {
+        if (m == 0 || n == 0 || p == 0) { zero_rows(Crows, m, p); return; }
         in_view<std::complex<float>> A(Arows, m, n, Acells);
         in_view<std::complex<float>> B(Brows, p, n, Bcells);
         out_view<std::complex<float>> C(Crows, m, p, Ccells);
@@ -406,6 +444,7 @@ namespace blade_linalg {
                                       std::complex<double>** Arows, size_t Acells,
                                       std::complex<double>** Brows, size_t Bcells,
                                       std::complex<double>** Crows, size_t Ccells) {
+        if (m == 0 || n == 0 || p == 0) { zero_rows(Crows, m, p); return; }
         in_view<std::complex<double>> A(Arows, m, n, Acells);
         in_view<std::complex<double>> B(Brows, p, n, Bcells);
         out_view<std::complex<double>> C(Crows, m, p, Ccells);
@@ -430,6 +469,7 @@ namespace blade_linalg {
                                float** Arows, size_t Acells,
                                float** Brows, size_t Bcells,
                                float** Crows, size_t Ccells) {
+        if (m == 0 || k == 0 || n == 0) { zero_rows(Crows, m, n); return; }
         in_view<float> A(Arows, m, k, Acells);
         in_view<float> B(Brows, k, n, Bcells);
         out_view<float> C(Crows, m, n, Ccells);
@@ -443,6 +483,7 @@ namespace blade_linalg {
                                double** Arows, size_t Acells,
                                double** Brows, size_t Bcells,
                                double** Crows, size_t Ccells) {
+        if (m == 0 || k == 0 || n == 0) { zero_rows(Crows, m, n); return; }
         in_view<double> A(Arows, m, k, Acells);
         in_view<double> B(Brows, k, n, Bcells);
         out_view<double> C(Crows, m, n, Ccells);
@@ -456,6 +497,7 @@ namespace blade_linalg {
                                std::complex<float>** Arows, size_t Acells,
                                std::complex<float>** Brows, size_t Bcells,
                                std::complex<float>** Crows, size_t Ccells) {
+        if (m == 0 || k == 0 || n == 0) { zero_rows(Crows, m, n); return; }
         in_view<std::complex<float>> A(Arows, m, k, Acells);
         in_view<std::complex<float>> B(Brows, k, n, Bcells);
         out_view<std::complex<float>> C(Crows, m, n, Ccells);
@@ -470,6 +512,7 @@ namespace blade_linalg {
                                std::complex<double>** Arows, size_t Acells,
                                std::complex<double>** Brows, size_t Bcells,
                                std::complex<double>** Crows, size_t Ccells) {
+        if (m == 0 || k == 0 || n == 0) { zero_rows(Crows, m, n); return; }
         in_view<std::complex<double>> A(Arows, m, k, Acells);
         in_view<std::complex<double>> B(Brows, k, n, Bcells);
         out_view<std::complex<double>> C(Crows, m, n, Ccells);

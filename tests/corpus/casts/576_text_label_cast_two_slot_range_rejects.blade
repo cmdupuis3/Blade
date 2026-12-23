@@ -1,0 +1,7 @@
+// TEST: A numeric cast of a text label in a two-slot range (rejects)
+// ERROR: BL3019
+// ERROR-CONTAINS: this operand is a label of 'P'
+// casts/571 where the label is one coordinate of a product.
+type P = EnumIdx<["a", "b"]>
+type J = Idx<2>
+let y = method_for(range<P, J>) <@> lambda(i, j) -> 10 * Int64(i) + Int64(j) |> compute

@@ -83,7 +83,7 @@ let private cppOfGates (blasOn: bool) (cublasOn: bool) (testName: string) (src: 
     try
         match lower src with
         | Error e -> Error ($"lower: {e}")
-        | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir testName))
+        | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
 /// The host-only emit: BLAS as asked, cuBLAS explicitly OFF.
@@ -1551,6 +1551,187 @@ let runLinAlgProbeTests () : BlockResult =
                 printFooter blockName ["FAILED"]
                 { Block = blockName; Passed = pPassed; Failed = max 1 pFailed; Skipped = 0
                   FailedNames = (if failNames.IsEmpty then [$"<exit {rproc.ExitCode}>"] else failNames) }
+
+
+/// An OpenBLAS install for the checks that link the real library: the active
+/// configuration, else the variable's persisted value (`blade test` clears
+/// OPENBLAS_DIR from the process for its duration).
+let private installedOpenBlas () : string option =
+    let persisted (scope: EnvironmentVariableTarget) =
+        Environment.GetEnvironmentVariable(Knobs.openblasDir.Name, scope) |> Option.ofObj
+    [ (fun () -> Toolchain.get Knobs.openblasDir.Name)
+      (fun () -> persisted EnvironmentVariableTarget.User)
+      (fun () -> persisted EnvironmentVariableTarget.Machine) ]
+    |> List.tryPick (fun read -> read ())
+    |> Option.filter (fun dir -> (Platforms.findSharedLib dir "openblas").IsSome)
+
+/// EMPTY EXTENTS ON THE BLAS ROUTE. `gram(A, A)` over zero columns known only
+/// at run time printed an uninitialized staging buffer and exited 0: the
+/// leading dimension is the trailing extent, BLAS refuses one of 0, and the
+/// refused call writes nothing. Three checks:
+///   1. the shipped adapters against RECORDING stubs (cpp/linalg_empty_tests.cpp):
+///      no library call at an empty extent, zeros in the output, one call at a
+///      non-empty one. Needs g++ only, so it runs on a machine without BLAS;
+///   2. the same source against the installed OpenBLAS;
+///   3. whole programs, all four element types, BLAS route on and off.
+/// 2 and 3 are skipped without an OpenBLAS install.
+let runLinAlgEmptyTests () : BlockResult =
+    let blockName = "LinAlg Empty Extents"
+    printHeader "LinAlg Empty Extents (zero rows / columns on the BLAS route)"
+    let cppDir = Path.Combine(AppContext.BaseDirectory, "cpp")
+    let testSrc = Path.Combine(cppDir, "linalg_empty_tests.cpp")
+    if not capabilities.Value.HasGpp then
+        printfn "Skipped: g++ not found (cannot compile the C++ adapter tests)."
+        { Block = blockName; Passed = 0; Failed = 0; Skipped = 1; FailedNames = [] }
+    elif not (File.Exists testSrc) then
+        eprintfn "linalg_empty_tests.cpp not found at: %s" testSrc
+        { Block = blockName; Passed = 0; Failed = 1; Skipped = 0
+          FailedNames = ["linalg_empty_tests.cpp missing"] }
+    else
+    let work = Path.Combine(Path.GetTempPath(), "blade-linalg-empty-" + Guid.NewGuid().ToString("N"))
+    let stubs = Path.Combine(work, "stubs")
+    Directory.CreateDirectory stubs |> ignore
+    let mutable passed = 0
+    let mutable failed = 0
+    let mutable skipped = 0
+    let mutable names = []
+    let pass (n: string) (detail: string) =
+        passed <- passed + 1
+        resultLine Pass n detail
+    let fail (n: string) (detail: string) =
+        failed <- failed + 1
+        names <- names @ [ n ]
+        resultLine Fail n detail
+    let skip (n: string) (detail: string) =
+        skipped <- skipped + 1
+        resultLine Skip n detail
+    // (exit code or None on timeout, stdout, stderr); `libDirs` go before PATH.
+    let run (exe: string) (args: string) (libDirs: string list) : int option * string * string =
+        let psi = ProcessStartInfo(exe, args)
+        psi.RedirectStandardOutput <- true
+        psi.RedirectStandardError <- true
+        psi.UseShellExecute <- false
+        psi.CreateNoWindow <- true
+        psi.WorkingDirectory <- work
+        if not libDirs.IsEmpty then
+            let current = match Environment.GetEnvironmentVariable "PATH" with null -> [] | p -> [ p ]
+            psi.Environment["PATH"] <- String.concat (string Path.PathSeparator) (libDirs @ current)
+        use p = Blade.Nullness.startProcess psi
+        let o = Blade.Runtime.readToEndOffPool p.StandardOutput
+        let e = Blade.Runtime.readToEndOffPool p.StandardError
+        if p.WaitForExit 120000 then (Some p.ExitCode, o.Result, e.Result)
+        else
+            (try p.Kill(true) with _ -> ())
+            (None, "", "timed out (120s)")
+    let exeExt = Platforms.exeExtension
+    // Build and run the adapter tests with `flags` before the source and
+    // `link` after it.
+    let adapterTests (name: string) (flags: string) (link: string) (libDirs: string list) =
+        let exe = Path.Combine(work, name + exeExt)
+        match run "g++" $"-std=c++17 {optFlags ()} -fopenmp{flags} -o \"{exe}\" \"{testSrc}\"{link}" [] with
+        | Some 0, _, _ ->
+            let (code, out, err) = run exe "" libDirs
+            let text = out.Replace("\r\n", "\n")
+            let m = System.Text.RegularExpressions.Regex.Match(text, @"LINALG EMPTY TESTS:\s*(\d+)/(\d+)\s*passed")
+            let failures =
+                text.Split('\n') |> Array.filter (fun l -> l.Contains "[FAIL]") |> Array.truncate 8 |> String.concat " | "
+            let complaint = (out + err).Contains("illegal value", StringComparison.OrdinalIgnoreCase)
+            if code = Some 0 && m.Success && m.Groups[1].Value = m.Groups[2].Value && not complaint then
+                pass name $"{m.Groups[1].Value} checks"
+            elif complaint then fail name $"the library reported an illegal argument: {err.Trim()} {failures}"
+            else fail name $"exit {code}: {failures} {err.Trim()}"
+        | _, o, e -> fail name $"compile failed: {(o + e).Trim()}"
+
+    // 1. The recording build: empty cblas.h / lapacke.h, the stubs are in the source.
+    for header in [ "cblas.h"; "lapacke.h" ] do
+        File.WriteAllText(Path.Combine(stubs, header), "// empty: linalg_empty_tests.cpp declares the stubs\n")
+    adapterTests "adapters_against_recording_stubs" $" -DBLADE_HAS_BLAS -DBLADE_HAS_LAPACK -I\"{stubs}\"" "" []
+
+    match installedOpenBlas () with
+    | None ->
+        skip "adapters_against_openblas" "no OpenBLAS install (OPENBLAS_DIR)"
+        skip "programs_with_blas_on" "no OpenBLAS install (OPENBLAS_DIR)"
+    | Some dir ->
+        let libDirs = Platforms.sharedLibRuntimeDirs |> List.map (fun d -> Path.Combine(dir, d))
+        use _dir = pinEnv "OPENBLAS_DIR" dir
+        use _link = pinEnv "BLADE_BLAS_LINK" null
+        use _flavor = pinEnv "BLADE_BLAS_FLAVOR" null
+        use _prefer = pinEnv "BLADE_BLAS_PREFER" "native"
+        use _cublas = pinEnv "BLADE_CUBLAS" "0"
+        // 2. The installed library.
+        (use _blas = pinBlas true
+         let (compileHalf, linkHalf) = LinAlgPatterns.blasBuildFlags true true
+         adapterTests "adapters_against_openblas" (" -DBLADE_TEST_REAL_BLAS" + compileHalf) linkHalf libDirs)
+        // 3. Programs. `n0` is 0, known only at run time (a written `0..0` is BL3039).
+        CodeGen.deployRuntimeHeaders work
+        // The printed bindings of `src` with the gate at `blasOn`, and its C++.
+        let runProgram (name: string) (blasOn: bool) (src: string) : Result<string list * string, string> =
+            match cppOf blasOn name src with
+            | Error e -> Error e
+            | Ok cpp ->
+                use _blas = pinBlas blasOn
+                let cppFile = Path.Combine(work, (if blasOn then name + "_blas.cpp" else name + "_native.cpp"))
+                File.WriteAllText(cppFile, cpp)
+                match compileCpp cppFile work with
+                | Error e -> Error (BuildFailure.text e)
+                | Ok exe ->
+                    match run exe "" libDirs with
+                    | Some 0, out, err when not ((out + err).Contains("illegal value", StringComparison.OrdinalIgnoreCase)) ->
+                        let lines =
+                            out.Replace("\r\n", "\n").Split('\n')
+                            |> Array.map _.Trim()
+                            |> Array.filter (fun l -> l.Contains " = ")
+                            |> Array.toList
+                        Ok (lines, cpp)
+                    | code, out, err -> Error $"exit {code}: {out} {err}"
+        // (name, element expression over i and k, printed zero, precision letter)
+        let elements =
+            [ "f32", "Float32(i) + Float32(k)", "0.0", "s"
+              "f64", "Float64(i) + Float64(k)", "0.0", "d"
+              "c64", "complex(Float32(i), Float32(k))", "(0.0,0.0)", "c"
+              "c128", "complex(Float64(i), Float64(k))", "(0.0,0.0)", "z" ]
+        let matrix (name: string) (rows: string) (cols: string) (cell: string) =
+            $"let {name} = method_for(0..{rows}, 0..{cols}) <@> lambda(i, k) -> {cell} |> compute\n"
+        let cases =
+            [ for (ty, cell, zero, letter) in elements do
+                  // Zero columns: 3 x 3 packed (rows of 3, 2, 1) and dense 3 x 2, all zero.
+                  // Zero rows: the 0 x 0 result prints as the native route prints it.
+                  let src =
+                      "let n0 = Int64(floor(0.5))\n"
+                      + matrix "A" "3" "n0" cell + matrix "B" "2" "n0" cell + matrix "E" "n0" "3" cell
+                      + "let G = gram(A, A)\nlet H = gram(A, B)\nlet R = gram(E, E)\n"
+                  let row (n: int) = "[" + String.concat ", " (List.replicate n zero) + "]"
+                  let packed = [ 3; 2; 1 ] |> List.map row |> String.concat ", "
+                  let dense = List.replicate 3 (row 2) |> String.concat ", "
+                  yield ($"empty_gram_{ty}", src, [ $"G = [{packed}]"; $"H = [{dense}]" ],
+                         [ $"blade_linalg::blade_gram_same_{letter}("; $"blade_linalg::blade_gram_distinct_{letter}(" ])
+              // gram_apply: y = A (B^T x) through gemv_t then gemv. `p` has zero
+              // columns; in `q` B has zero rows, so t = B^T x is a sum over nothing.
+              yield ("empty_gram_apply_f64",
+                     "let n0 = Int64(floor(0.5))\n"
+                     + matrix "A" "3" "n0" "Float64(i) + Float64(k)" + matrix "B" "2" "n0" "Float64(i) + Float64(k)"
+                     + matrix "C" "3" "2" "Float64(i) + Float64(k)" + matrix "E" "n0" "2" "Float64(i) + Float64(k)"
+                     + "let v = Float64([1.0, 2.0])\nlet w = Float64(0..n0) |> compute\n"
+                     + "let p = gram_apply(A, B, v)\nlet q = gram_apply(C, E, w)\n",
+                     [ "p = [0.0, 0.0, 0.0]"; "q = [0.0, 0.0, 0.0]" ],
+                     [ "blade_linalg::blade_gemv_t_d("; "blade_linalg::blade_gemv_d(" ]) ]
+        for (name, src, expected, entries) in cases do
+            match runProgram name false src, runProgram name true src with
+            | Error e, _ -> fail name $"BLAS off: {e}"
+            | _, Error e -> fail name $"BLAS on: {e}"
+            | Ok (native, _), Ok (routed, cpp) ->
+                let unrouted = entries |> List.filter (fun e -> not (cpp.Contains e))
+                let absent = expected |> List.filter (fun l -> not (List.contains l routed))
+                if not unrouted.IsEmpty then fail name $"""not routed: {String.concat ", " unrouted}"""
+                elif not absent.IsEmpty then
+                    fail name $"""BLAS on does not print {String.concat " | " absent}; it prints {String.concat " | " routed}"""
+                elif native <> routed then
+                    fail name $"""BLAS off prints {String.concat " | " native}; BLAS on prints {String.concat " | " routed}"""
+                else pass name $"{routed.Length} bindings equal with BLAS on and off"
+
+    (try Directory.Delete(work, true) with _ -> ())
+    printFooter blockName [ $"{passed} passed"; $"{failed} failed"; $"{skipped} skipped" ]
+    { Block = blockName; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = names }
 
 
 /// RAW-BIT tests of the packed-triangle SYRK tile (cpp/syrk_tile_tests.cpp over

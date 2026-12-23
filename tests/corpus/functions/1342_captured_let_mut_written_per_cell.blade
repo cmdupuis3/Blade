@@ -1,0 +1,17 @@
+// TEST: a function writing a captured let mut runs its cells in order
+// B5: the function is a plain C++ lambda, so its body is inlined into the map's
+// loop. The loop still makes no independence claim: a kernel that writes
+// captured storage keeps its cells ordered, and each cell reads the sum the
+// cell before it left.
+let xs: Array<Float64 like Idx<9>> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+let mut seen: Float64 = 0.0
+function tick(x: Float64) -> Float64 = {
+    seen = seen + x
+    seen
+}
+let sums = method_for(xs) <@> lambda(x) -> tick(x) * 2.0 |> compute
+let last = seen
+let direct = tick(5.0)
+// EXPECT: sums = [2.0, 6.0, 12.0, 20.0, 30.0, 42.0, 56.0, 72.0, 90.0]
+// EXPECT: last = 45.0
+// EXPECT: direct = 50.0

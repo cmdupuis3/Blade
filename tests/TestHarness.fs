@@ -396,6 +396,15 @@ let ompConstructView (cpp: string) : string =
             | "PARALLEL_FOR" -> "#pragma omp parallel for"
             | _ -> "#pragma omp simd")
 
+/// Emit with every function of the program WRITTEN, the uncalled ones included
+/// (CodeGenState.setKeepUncalled). For a block that reads the text of a
+/// function: the generic copy its calls left for a specialization, the lifted
+/// kernel its nest inlined. Without it the assembler leaves those out
+/// (CodeGen.settleCallables; its own checks are Test_Functions').
+let withUncalled (emit: unit -> 'a) : 'a =
+    Blade.CodeGen.setKeepUncalled true
+    try emit () finally Blade.CodeGen.setKeepUncalled false
+
 /// `cpp` carries `pin`, in its own spelling or in the construct view.
 let hasOmpPin (cpp: string) (pin: string) : bool =
     cpp.Contains pin || (ompConstructView cpp).Contains pin

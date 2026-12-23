@@ -1,0 +1,23 @@
+// TEST: Integer labels cast to their written values
+// ============================================================================
+// The integer twin of casts/571-577: every cast of a value of an integer
+// EnumIdx is its written value, 10 or 20, never its position.
+// ============================================================================
+type R = EnumIdx<[10, 20]>
+type J = Idx<2>
+let codes: Array<R like Idx<3>> = [20, 10, 20]
+let as_float = method_for(range<R>) <@> lambda(i) -> Float64(Int64(i)) |> compute
+// EXPECT: as_float = [10.0, 20.0]
+let whole = Int64(range<R>)
+// EXPECT: whole = [10, 20]
+let cells = Int32(codes)
+// EXPECT: cells = [20, 10, 20]
+function f(v) = Float64(v)
+let generic = method_for(range<R>) <@> lambda(i) -> f(i) |> compute
+// EXPECT: generic = [10.0, 20.0]
+let pairs = method_for(range<R, J>) <@> lambda(i, j) -> Int64(i) + Int64(j) |> compute
+// EXPECT: pairs = [[10, 11], [20, 21]]
+let window = method_for(halo<R, [-1, 0]>) <@> lambda(w) -> Int64(w(0)) |> compute
+// EXPECT: window = [20]
+let printed = method_for(range<R>) <@> lambda(i) -> i |> compute
+// EXPECT: printed = [10, 20]

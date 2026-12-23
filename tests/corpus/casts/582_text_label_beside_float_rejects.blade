@@ -1,0 +1,6 @@
+// TEST: A text label compared with a float (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: a label is not a number
+// It was BL3020, which called the label `an Int64`.
+type P = EnumIdx<["a", "b"]>
+let y = method_for(range<P>) <@> lambda(i) -> i == 0.0 |> compute

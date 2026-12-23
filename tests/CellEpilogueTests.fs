@@ -172,7 +172,7 @@ let private injectProbe (p: Program) (cpp0: string) : string option =
         match p.LocalPool with
         | None -> Some cpp
         | Some fname ->
-            let fAt = cpp.IndexOf($"\ndouble {fname}(")
+            let fAt = cpp.IndexOf($"\nstatic double {fname}(")
             if fAt < 0 then None else
             let defAt = cpp.IndexOf("{\n", fAt)
             let m = System.Text.RegularExpressions.Regex.Match(cpp.Substring(defAt), @"Array<double, 2> (__v\d+) = \{ allocate")

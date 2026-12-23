@@ -1,0 +1,24 @@
+// TEST: An integer label gives its written value under an integer annotation
+// An integer annotation drops an index value's type (index-types/744); for a
+// label of an integer EnumIdx the integer is the written value. `(c : Nat<_>)`
+// computed on the position, and `let p: Int64 = c` was refused. A `>>@` chain of
+// inline stages is fused through such an ascription, one per stage parameter.
+type R = EnumIdx<[10, 20]>
+let codes: Array<R like Idx<3>> = [20, 10, 20]
+let wild = method_for(codes) <@> lambda(c) -> (c : Nat<_>) + 1 |> compute
+// EXPECT: wild = [21, 11, 21]
+let held = method_for(codes) <@> lambda(c) -> { let n: Int64 = c; n + 1 } |> compute
+// EXPECT: held = [21, 11, 21]
+function key(c: Nat<R>) -> Int64 = c
+let k = key(20)
+// EXPECT: k = 20
+let first: Int64 = codes(0)
+// EXPECT: first = 20
+let open_wild = (object_for(lambda(c) -> c) >>@ object_for(lambda(n: Nat<_>) -> n + 1)) <@> codes |> compute
+// EXPECT: open_wild = [21, 11, 21]
+let open_int = (object_for(lambda(c) -> c) >>@ object_for(lambda(n: Int64) -> n + 1)) <@> range<R> |> compute
+// EXPECT: open_int = [11, 21]
+let typed_wild = (object_for(lambda(c: Nat<R>) -> c) >>@ object_for(lambda(n: Nat<_>) -> n + 1)) <@> codes |> compute
+// EXPECT: typed_wild = [21, 11, 21]
+let typed_int = (object_for(lambda(c: Nat<R>) -> c) >>@ object_for(lambda(n: Int64) -> n + 1)) <@> codes |> compute
+// EXPECT: typed_int = [21, 11, 21]
