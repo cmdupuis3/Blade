@@ -5,7 +5,8 @@
 // `intersect` make such lengths. Values: one level, two collapsed levels under
 // `where omp`, a triangle, zero-length arrays outside and inside, a fold over
 // two levels, groups of unequal length, and a kernel that writes a captured
-// binding (it keeps the bound in its header).
+// binding (it keeps the bound in its header). (A full `axes = 2` fold needs static
+// extents, so the folds here peel one axis at a time.)
 let A = Int64([3, 1, 4, 1, 5])
 let B = Int64([2, 7, 2])
 let u = unique(A)
@@ -21,11 +22,15 @@ let t33 = tri(3, 3)
 let empty_one = method_for(nothing) <@> lambda(x) -> x * 2 |> compute
 let no_rows = method_for(nothing, u) <@> lambda(a, b) where omp(a: 1, b: 1) -> a * 10 + b |> compute
 let no_columns = method_for(u, nothing) <@> lambda(a, b) where omp(a: 1, b: 1) -> a * 10 + b |> compute
-let sum_no_rows = reduce(no_rows, (+), 5, axes = 2)
-let sum_no_columns = reduce(no_columns, (+), 7, axes = 2)
-let total = reduce(method_for(u, v) <@> lambda(a, b) -> a * b, (+), axes = 2)
+let rows_of_none = reduce(no_rows, (+), Int64(0)) |> compute
+let sum_no_rows = reduce(rows_of_none, (+), 5)
+let row_sums = reduce(no_columns, (+), Int64(0)) |> compute
+let sum_no_columns = reduce(row_sums, (+), 7)
+let total = reduce(method_for(u) <@> lambda(a) -> reduce(method_for(v) <@> lambda(b) -> a * b, (+)), (+))
 let region = Int64([0, 1, 0, 1, 1])
-let groups = group_by(Int64([1, 2, 3, 4, 5]), group_keys(region))
+let data = Int64([1, 2, 3, 4, 5])
+let gk = group_keys(region)
+let groups = group_by(data, gk)
 let group_sums = method_for(groups) <@> lambda(row: Array<Int64 like RaggedIdx<_>>) -> reduce(row, (+)) |> compute
 let mut count: Int64 = 0
 let counted = method_for(u) <@> lambda(x) -> { count = count + 1; x * count } |> compute
@@ -39,7 +44,9 @@ let count_after = count
 // EXPECT: t22 = 16
 // EXPECT: t33 = 25
 // EXPECT: empty_one = []
+// EXPECT: rows_of_none = []
 // EXPECT: sum_no_rows = 5
+// EXPECT: row_sums = [0, 0, 0, 0]
 // EXPECT: sum_no_columns = 7
 // EXPECT: total = 117
 // EXPECT: group_sums = [4, 11]

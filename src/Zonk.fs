@@ -1018,8 +1018,13 @@ let rec private observeKernel (subst: Subst) (fed: IRType list) (permuted: bool)
         |> Option.orElseWith (fun () -> if isWildcardInt t then keyedType (cell p) else None)
     // Under `reynolds` a parameter meets every operand.
     let pairs (ps: IRType list) = if permuted then List.allPairs ps cells else List.zip ps cells
+    // An inline lambda may carry no span of its own; its body does.
+    let at =
+        match k.Kind with
+        | TExprLambda li when k.Span.StartLine = 0 -> li.Body.Span
+        | _ -> k.Span
     let refuse (tag: string) =
-        refuseKeys k.Span $"this kernel takes an integer that names no index type, and it is handed values of the EnumIdx type '{tag}': each is a KEY, represented as its position. Take the value as it is and spell the key where it is used, `lambda(c) -> f(Int64(c))`, or hand over the keys, `Int64(xs)`"
+        refuseKeys at $"this kernel takes an integer that names no index type, and it is handed values of the EnumIdx type '{tag}': each is a KEY, represented as its position. Take the value as it is and spell the key where it is used, `lambda(c) -> f(Int64(c))`, or hand over the keys, `Int64(xs)`"
     match k.Kind with
     | TExprReynolds (inner, anti) ->
         let inner' = observeKernel subst fed true inner
@@ -1074,7 +1079,7 @@ let rec private observeKernel (subst: Subst) (fed: IRType list) (permuted: bool)
                      | Some (p, _) when p.Name = n -> Some held.Name
                      | _ -> None)
                  |> Option.defaultValue n
-             let parallel =
+             let licences =
                  li.Parallel |> List.map (function
                      | Blade.Ast.Omp o -> Blade.Ast.Omp { o with Vars = o.Vars |> List.map (fun (n, dims) -> (renamed n, dims)) }
                      | s -> s)
@@ -1083,7 +1088,7 @@ let rec private observeKernel (subst: Subst) (fed: IRType list) (permuted: bool)
                  | FuncElem (ps, ret) when ps.Length = parts.Length ->
                      mkFuncArrow (List.map2 (fun t (held: TypedParam, bound) -> if Option.isSome bound then held.Type else t) ps parts) ret
                  | t -> t
-             { k with Kind = TExprLambda { li with Params = parts |> List.map fst; Body = body; Parallel = parallel }; Type = ty })
+             { k with Kind = TExprLambda { li with Params = parts |> List.map fst; Body = body; Parallel = licences }; Type = ty })
     | TExprLambda _ -> k
     | _ ->
         match IR.stripUnits (subst.Resolve k.Type) with
@@ -2777,8 +2782,10 @@ and zonkLambdaInfo (subst: Subst) (info: TypedLambdaInfo) : TypedLambdaInfo =
                 && not (ctx.RangeFedParams.Contains p.VarId)
                 && userIndexValue (zonkType subst p.Type) then
                  ctx.Positions.Add p.VarId |> ignore
-             // A range-fed parameter is proven (G475's giving site).
-             if ctx.RangeFedParams.Contains p.VarId then ctx.Proven.Add p.VarId |> ignore
+             // A range-fed parameter is proven (G475's giving site), of the
+             // range's type: a `Nat<_>` one names none to be proven of.
+             if ctx.RangeFedParams.Contains p.VarId && not (isWildcardInt (zonkType subst p.Type)) then
+                 ctx.Proven.Add p.VarId |> ignore
              // A compiler-named parameter is one of its COORDINATES (G192 (2)).
              if p.Name.StartsWith "__" && not (isUserProvenanceName p.Name) then
                  ctx.CoordVars.Add p.VarId |> ignore
@@ -2796,8 +2803,10 @@ and zonkLambdaInfo (subst: Subst) (info: TypedLambdaInfo) : TypedLambdaInfo =
 /// Zonk a TypedFunctionDecl
 let zonkFunctionDecl (subst: Subst) (decl: TypedFunctionDecl) : TypedFunctionDecl =
     // A named function's parameter is proven: its callers pass through the
-    // call judgment's checks (G475's giving site).
-    for p in decl.Params do giveProof p.VarId
+    // call judgment's checks (G475's giving site). A `Nat<_>` parameter's do
+    // not -- it takes any integer -- so `let r: Nat<Lat> = n` of one is data.
+    for p in decl.Params do
+        if not (isWildcardInt (zonkType subst p.Type)) then giveProof p.VarId
     { decl with
         Params = decl.Params |> List.map (zonkParam subst)
         ReturnType = zonkType subst decl.ReturnType

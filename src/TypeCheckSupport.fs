@@ -2032,7 +2032,8 @@ let internal coerceIndexArgs (env: TypeEnv) (paramTys: IRType list) (tArgs: Type
                 | Some _, _ -> Ok a
                 | None, Some e ->
                     (match IR.stripUnits (env.Shared.Subst.Resolve a.Type) with
-                     | IRTScalar (ETInt32 | ETInt64) when not (isSynthesizedIndex a) ->
+                     | IRTScalar (ETInt32 | ETInt64)
+                     | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), IRefAny) when not (isSynthesizedIndex a) ->
                          Ok (checkedIndexConversion env a (env.Shared.Subst.Resolve (paramTys[i])) tag e a.Span)
                      | _ -> Ok a)
                 | None, None -> Ok a)
@@ -4863,7 +4864,9 @@ let rec internal argPairClash (subst: Subst) (copies: Set<int>) (widen: bool) (l
             | IRefNamed n1, IRefNamed n2 -> n1 = n2
             | IRefAnon (i1, _), IRefAnon (i2, _) -> i1 = i2
             | _ -> false
-        if same then recur widen litKind pi ai else mismatch ()
+        // (a `Nat<_>` argument is a plain integer, as in the next arm:
+        // coerceIndexArgs converts it at the same checked door)
+        if same || r2 = IRefAny then recur widen litKind pi ai else mismatch ()
     | IRTIdxTagged (pi, _), _ -> recur widen litKind pi a
     | _, IRTIdxTagged (ai, _) -> recur widen litKind p ai
     | IRTScalar pe, IRTScalar ae ->
@@ -4993,6 +4996,20 @@ let internal callableRefParamMeetsCells (env: TypeEnv) (k: TypedExpr) (cell: IRT
                   | Some e -> Error e)
          | _ -> Ok ())
     | _ -> Ok ()
+
+/// The one parameter of a `mask` predicate or a `sort` key meets the cells it is
+/// handed. A lambda's takes the cell type (an unannotated one learns it) -- but
+/// one declared `Int64` takes an index value as a map kernel's does: the index
+/// type drops, and an integer EnumIdx's value is read as written (Zonk.observeKernel).
+let internal cellParamMeets (env: TypeEnv) (k: TypedExpr) (cell: IRType) : Result<unit, TypeError> =
+    match k.Kind with
+    | TExprLambda info when info.Params.Length = 1 ->
+        let p = info.Params[0].Type
+        (match IR.stripUnits (env.Shared.Subst.Resolve p), IR.stripUnits (env.Shared.Subst.Resolve cell) with
+         | IRTScalar ETInt64, IRTIdxTagged (inner, _) when IR.stripUnits (env.Shared.Subst.Resolve inner) = IRTScalar ETInt64
+                                                          && IR.getUnits (env.Shared.Subst.Resolve p) = IR.getUnits (env.Shared.Subst.Resolve cell) -> Ok ()
+         | _ -> unify env.Shared.Subst p cell)
+    | _ -> callableRefParamMeetsCells env k cell
 
 /// SHARED STATIC-EXTENT REFINEMENT. Extents are deliberately NOT part of type
 /// identity (unify never compares them -- extents are shape-monomorphized at

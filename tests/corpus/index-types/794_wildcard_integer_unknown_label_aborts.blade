@@ -1,0 +1,7 @@
+// TEST: A wildcard integer that is no label aborts (aborts)
+// The lookup of index-types/793 fails: 1 is a position of R, not one of its values.
+// ABORT: error[BL8006]: index out of bounds: a key that is not a key of R
+type R = EnumIdx<[10, 20]>
+let t: Array<Float64 like R> = [1.5, 2.5]
+function look(n: Nat<_>) -> Float64 = { let r: Nat<R> = n; t(r) }
+let bad = look(1)

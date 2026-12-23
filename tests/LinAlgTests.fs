@@ -1694,14 +1694,16 @@ let runLinAlgEmptyTests () : BlockResult =
             $"let {name} = method_for(0..{rows}, 0..{cols}) <@> lambda(i, k) -> {cell} |> compute\n"
         let cases =
             [ for (ty, cell, zero, letter) in elements do
-                  // Zero columns: 3 x 3 packed (6 cells) and dense 3 x 2, all zero.
+                  // Zero columns: 3 x 3 packed (rows of 3, 2, 1) and dense 3 x 2, all zero.
                   // Zero rows: the 0 x 0 result prints as the native route prints it.
                   let src =
                       "let n0 = Int64(floor(0.5))\n"
                       + matrix "A" "3" "n0" cell + matrix "B" "2" "n0" cell + matrix "E" "n0" "3" cell
                       + "let G = gram(A, A)\nlet H = gram(A, B)\nlet R = gram(E, E)\n"
-                  let packed = String.concat ", " (List.replicate 6 zero)
-                  yield ($"empty_gram_{ty}", src, [ $"G = [{packed}]" ],
+                  let row (n: int) = "[" + String.concat ", " (List.replicate n zero) + "]"
+                  let packed = [ 3; 2; 1 ] |> List.map row |> String.concat ", "
+                  let dense = List.replicate 3 (row 2) |> String.concat ", "
+                  yield ($"empty_gram_{ty}", src, [ $"G = [{packed}]"; $"H = [{dense}]" ],
                          [ $"blade_linalg::blade_gram_same_{letter}("; $"blade_linalg::blade_gram_distinct_{letter}(" ])
               // gram_apply: y = A (B^T x) through gemv_t then gemv. `p` has zero
               // columns; in `q` B has zero rows, so t = B^T x is a sum over nothing.

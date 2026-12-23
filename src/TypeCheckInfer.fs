@@ -2093,11 +2093,7 @@ and inferSortExpr (env: TypeEnv) (array: Expr) (key: Expr) : TypeResult<TypedExp
                 // Same unification, same reason, as inferMask's predicate
                 // param; a named-function key already carries declared
                 // params, so only the lambda arm needs it.
-                let unifyKeyParam =
-                    match tKey.Kind with
-                    | TExprLambda info when info.Params.Length = 1 ->
-                        unify env.Shared.Subst (info.Params[0].Type) arrTy.ElemType
-                    | _ -> callableRefParamMeetsCells env tKey arrTy.ElemType
+                let unifyKeyParam = cellParamMeets env tKey arrTy.ElemType
                 // THE KEY'S RESULT TYPE (gap G126; docs/features/sql.md
                 // section 9): a real, integer, Bool or String scalar --
                 // the types sort's total preorder is written for, in
@@ -3017,11 +3013,7 @@ and inferMask (env: TypeEnv) array pred : TypeResult<TypedExpr> =
             // type into the standalone-lifted function signature and
             // the body's operator/field-access positions resolve
             // against the real element type.
-            let unifyPredParam =
-                match tPred.Kind with
-                | TExprLambda info when info.Params.Length = 1 ->
-                    unify env.Shared.Subst (info.Params[0].Type) arrTy.ElemType
-                | _ -> callableRefParamMeetsCells env tPred arrTy.ElemType
+            let unifyPredParam = cellParamMeets env tPred arrTy.ElemType
             unifyPredParam |> Result.bind (fun () ->
                 // (F2: and its field reads / tuple projections of that
                 // parameter take their types: `lambda(q) -> q.ok`)
@@ -6014,6 +6006,11 @@ and checkExprDefault (env: TypeEnv) (expr: Expr) (expected: IRType) : TypeResult
              match keyedEnumType env expected, IR.stripUnits (env.Shared.Subst.Resolve tE.Type) with
              | Some (tag, keys), IRTIdxTagged (_, IRefAny) when (untaggedInt tE.Type).IsSome ->
                  Ok (enumKeyToPosition env tag keys tE)
+             // ...and a value of R into `Nat<_>` (`(c : Nat<_>)`, the parameter
+             // of a fused `>>@` stage) is the integer it stands for.
+             | None, _ when (match IR.stripUnits (env.Shared.Subst.Resolve expected) with
+                             | IRTIdxTagged (_, IRefAny) -> true
+                             | _ -> false) -> Ok (observeEnumKeyTyped env tE)
              | _ -> Ok tE)
         | Error e ->
             // AN INDEX VALUE INTO AN INTEGER ANNOTATION (G289): an index value
@@ -6021,9 +6018,9 @@ and checkExprDefault (env: TypeEnv) (expr: Expr) (expected: IRType) : TypeResult
             // annotation may drop it as it drops a unit (`let x: Float64 = d`
             // over meters) -- `let p: Int64 = i + 1` / `-> Int64 = i` take the
             // integer, as the unannotated kernel parameter always did. The
-            // result is a plain integer: a subscript of it is checked. Not an
-            // EnumIdx value (its integer is the KEY, `Int64(c)` spells it),
-            // and never the other way (an integer into `Nat<I>` is the cast's
+            // result is a plain integer: a subscript of it is checked. An integer
+            // EnumIdx value gives its written value, as at an integer parameter
+            // (observeEnumKeyTyped). Never the other way (an integer into `Nat<I>` is the cast's
             // checked door).
             // Only the index type drops: the units must still agree exactly
             // (a meters position into `Int64<seconds>` stays refused).
@@ -6032,13 +6029,15 @@ and checkExprDefault (env: TypeEnv) (expr: Expr) (expected: IRType) : TypeResult
             let intoInteger =
                 sameUnits &&
                 match IR.stripUnits (env.Shared.Subst.Resolve expected), IR.stripUnits (env.Shared.Subst.Resolve tE.Type) with
-                | IRTScalar ((ETInt32 | ETInt64) as want), (IRTIdxTagged (inner, (IRefNamed _ | IRefAnon _)) as got)
-                    when not (intEnumValueType env got) ->
+                | IRTScalar ((ETInt32 | ETInt64) as want), IRTIdxTagged (inner, (IRefNamed _ | IRefAnon _)) ->
                     (match IR.stripUnits (env.Shared.Subst.Resolve inner) with
                      | IRTScalar have -> have = want
                      | _ -> false)
                 | _ -> false
-            if intoInteger then Ok { tE with Type = expected } else
+            if intoInteger then
+                let value = observeEnumKeyTyped env tE
+                Ok { value with Type = expected }
+            else
             // Mechanism 2: a scalar in a concretely-shaped array position
             // broadcasts to a fill; otherwise the normal mismatch stands.
             match tryScalarFill env tE expected with

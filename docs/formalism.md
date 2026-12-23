@@ -1495,7 +1495,8 @@ verdict and the value are the same whether the operand's type is written
 `range<I>`) (G289). An integer annotation drops the index type as an
 annotation drops a unit -- `let p: Int64 = i + 1`, `-> Int64 = i` -- and
 the value is then a plain integer (an integer enters `I` only through the
-cast below). Comparisons (`i < j`, `i == j`) are Bools. Beside a
+cast below; a value of an integer `EnumIdx` gives its written value).
+Comparisons (`i < j`, `i == j`) are Bools. Beside a
 float, a Bool or another non-integer the index value is refused exactly as
 an integer is (BL3020 for a float; `Float64(i)` is the conversion). A
 position keeps its type for the nominal rule: into a slot of that same type
@@ -1565,12 +1566,15 @@ doubles the written values. A parameter declared an ARRAY of such integers
 values, `Int64(xs)`; the call is refused, BL4003, for a `mut` parameter, a
 callee with a `comm` / `anticomm` clause, or an array that is not dense. A
 `Nat<_>` value is therefore a plain integer: where it subscripts an axis over R
-or is named R it is a written value, looked up (BL8006 if it is none of R's).
-Beside a value of R in one place (two branches of an `if`, two cells of a
-literal, a variable and what is assigned to it) it is refused, BL4003, and so
-are the two pairings that have no single value to observe: a fold kernel whose
-elements are declared such integers, over values of R, and a function that
-takes or answers such an integer where one over R is expected, or the reverse.
+or is named R (a `let` or an assignment of that type, a `Nat<R>` parameter) it
+is a written value, looked up (BL8006 if it is none of R's), and where it is
+named any other index type it is checked like an `Int64`: a `Nat<_>` parameter
+is never proven. Beside a value of R in one place (two branches of an `if`, two
+cells of a literal) it is refused, BL4003, and so are the two pairings that
+have no single value to observe: a fold kernel whose elements are declared
+such integers, over values of R (BL3001 for one declared `Int64`), and a
+function that takes or answers such an integer where one over R is expected,
+or the reverse.
 The written value of a String label is TEXT, so a use
 that wants a number refuses the label, as it refuses any String: a numeric
 cast (`Int64(p)`, `Float64(range<P>)`) is BL3019; an integer parameter or
