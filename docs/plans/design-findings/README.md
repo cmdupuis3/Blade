@@ -58,7 +58,7 @@ in git: `git show 2a5d2f36:docs/plans/design-findings/<file>`.
 
 | Note | The rule, and why it is settled | Where it lives | File in git |
 |---|---|---|---|
-| 1 | `range<SymIdx>` and `range<AntisymIdx>` hand the kernel a canonical index tuple, not storage coordinates. STILL OWED: the unmerged branch `feat/lie-stdlib-p0` was written against the old coordinates and must be migrated when it lands | formalism 7.3 | `01-symidx-range-parameters.md` |
+| 1 | `range<SymIdx>` and `range<AntisymIdx>` hand the kernel a canonical index tuple, not storage coordinates. The unmerged branch `feat/lie-stdlib-p0`, written against the old coordinates, was migrated when master was merged into it (a1cab37e) | formalism 7.3 | `01-symidx-range-parameters.md` |
 | 2 | A second name of a stored array is a copy in every lane, ragged and dependent-index arrays included. Grouped cell writes stay BL7004 in C++ | formalism 2.7 | `02-second-name-storage.md` |
 | 5 | A written `T^0` declares a scalar. A bare `T` keeps any rank, so it may stand for a whole array | formalism 5.1, `arity/511`-`523` | `05-caret-zero.md` |
 | 6 | A named integer literal stays Int32: the Int, Float and Complex defaults move together or not at all, so Int64 for integers alone is out. The BL3020 message names the binding instead | formalism 2.4, `numeric-defaults/179`-`181` | `06-integer-literal-width.md` |

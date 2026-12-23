@@ -393,5 +393,5 @@ of three or more factors and for a kept column whose rows have weight zero.
 - M. E. Wolf, M. S. Lam, "A loop transformation theory and an algorithm to maximize
   parallelism", IEEE TPDS 2 (1991).
 - `bench/mypi/README.md` (the measurements), `plan-rec-array-windowing.md` (storage),
-  `structural/06-enumerable-domains.md` (domains), `structural/07-segmented-domains.md` (chunks),
+  [domains](../features/domains.md), [chunked data](../features/chunked-data.md),
   `plan-fastest-way-principles.md` (derived, parametric and licensed decisions).

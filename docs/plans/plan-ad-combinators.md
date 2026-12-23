@@ -8,7 +8,7 @@ Status: **FORWARD MODE BUILT, REVERSE MODE IN PART**, on master (#38,
   grouped peels and pack kernels (`tests/corpus/ad-jvp-comb/`).
 - Built in reverse: the C1 flows except the two below, `gram`, `sort`, grouped
   peels, and eager rank-0 maps, `halo` stencils included
-  (`plan-equivariant-nn-notebooks.md` §5, `structural/02-access-descriptions.md`).
+  (`plan-equivariant-nn-notebooks.md` §5, [ad-recurrences-stencils](../features/ad-recurrences-stencils.md)).
 - Open, each refused by name: joins (`<&>` / `<&!>`), `<*>` and `>>=` in both
   modes; `compound` and `<|:>` in reverse (`ad-jvp-comb/106`, `107`).
 - `<|>` is refused for good (§2.13).

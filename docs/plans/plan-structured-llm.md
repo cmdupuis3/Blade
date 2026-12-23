@@ -48,7 +48,7 @@ The claims are of three kinds and must not be averaged.
 | Speculative | higher-order terms improving language quality; a gate that finds where they are needed | unknown; P1 decides |
 
 Non-goals: frontier-scale training; a tokenizer; a claim to a novel FlashAttention
-([structural/03](structural/03-streaming-reductions.md) already declines that claim); any
+([streaming-reductions](../features/streaming-reductions.md) already declines that claim); any
 compiler work before P1 reports.
 
 Terms coined here, used with these meanings only: the **gate** (the per-token score that
@@ -64,14 +64,14 @@ Every row was checked against the tree on 2026-11-13; the last seven on 2026-11-
 | Piece | Witness | State |
 |---|---|---|
 | Online-softmax merge as a tuple-state fold; the two-pass softmax as a max fold plus a `<&!>` reduction join | [examples/10](../../examples/10_pairwise_normalized_sums.blade), corpus [loops/200](../../tests/corpus/loops/200_per_row_reduction_join_streams.blade), [loops/201](../../tests/corpus/loops/201_tuple_state_online_fold.blade) | runs in both lanes; the score there is a toy distance kernel, not a learned dot product |
-| Constrained index domains enumerated in closed form, no mask | corpus [domains/004](../../tests/corpus/domains/004_strict_triangle_sum.blade) (`i < j`), [index-types/489](../../tests/corpus/index-types/489_domain_lower_bound_with_other_constraints.blade) (a `j <= i` conjunct); [structural/06](structural/06-enumerable-domains.md); formalism 3.5 | built |
+| Constrained index domains enumerated in closed form, no mask | corpus [domains/004](../../tests/corpus/domains/004_strict_triangle_sum.blade) (`i < j`), [index-types/489](../../tests/corpus/index-types/489_domain_lower_bound_with_other_constraints.blade) (a `j <= i` conjunct); [structural/06](../features/domains.md); formalism 3.5 | built |
 | Budgeted recurrence with a `while` guard | corpus [recursive-arrays/013](../../tests/corpus/recursive-arrays/013_while_guard_budget_aborts.blade); formalism 7.5 | built; BL8010 when the budget ends with the guard true; not reverse-differentiable |
 | Training loop as a `let rec` over an epoch axis, `ad.grad` inside the step | corpus [ml-e2e/001](../../tests/corpus/ml-e2e/001_invariant_regression_training.blade), [ml-e2e/002](../../tests/corpus/ml-e2e/002_ops_elaboration_training.blade) | built |
 | Equivariant module: `IrrepsIdx<spec>`, Clebsch-Gordan tables, `tensor_product` / `linear` / `gated`, `ml.derive_poly<k>` (k <= 4), `grad` through all of it | [features/equivariant-nn.md](../features/equivariant-nn.md) | built; **attention is open item 2 of its section 12** |
 | Certificates `where ml.equiv(G)`, `ml.galilean`, `ml.perm_equiv(N)` | corpus [ml-equiv/001](../../tests/corpus/ml-equiv/001_certified_identity.blade), [ml-equiv/039](../../tests/corpus/ml-equiv/039_perm_certified.blade); `src/ml/compiler/MLPerm.fs` | built; a `reduce` over a node-covariant value is refused (BL4012: the combiner's commutativity is not checked) |
 | Group averaging as a primitive | `reynolds(g)`, formalism 5.3; [literature survey](../blade_literature_survey.md) ("frame averaging is the Reynolds operator") | built for scalar lambdas |
 | Rank-3 symmetric comoments: `where comm(a, b, c)` over `prodsum(a, b, c)`, packed simplex storage and tile | [plan-paper-1-comoment.md](plan-paper-1-comoment.md); [plan-rank-r-former.md](plan-rank-r-former.md) (design) | rank 3 built |
-| Matrix-free Gram action `gram_apply(A, B, x)` | formalism 6.4; [structural/05](structural/05-structured-operators.md) | built, differentiable |
+| Matrix-free Gram action `gram_apply(A, B, x)` | formalism 6.4; [streaming-reductions](../features/streaming-reductions.md) | built, differentiable |
 | Dispatch by key | `group_keys` / `group_by`, corpus [sql-group-by/001](../../tests/corpus/sql-group-by/001_groupby_idx_first.blade); [features/sql.md](../features/sql.md) | built |
 | Argsort | `sort(range<I>, key)`, corpus `sql-sort/007` | built, C++ lane only |
 | Address-indexed draws | `r.uniform_at(key, stream, offset, n)`, corpus [rand/019](../../tests/corpus/rand/019_indexed_uniform_addressed_samples.blade) | built |

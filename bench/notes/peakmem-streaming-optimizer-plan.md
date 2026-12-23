@@ -49,7 +49,7 @@ deciding how to execute.
 | `src/EmitLlvm.fs:7468`; `src/Interp/Run.fs:363`, 569 | Explicit provider limitations | LLVM rejects provider I/O; interpreter rejects streamed reads and writes. Initial provider experiments are C++ only |
 | `src/CodeGenTiles.fs:8`, 26 | Persistent revision cache with useful identity/publication precedents | Current route retains materialized output and excludes computed inputs/reductions; it is not a mandatory-intermediate store |
 
-The [earlier reduction-streaming study](../../docs/plans/structural/03-streaming-reductions.md)
+The [earlier reduction-streaming study](../../docs/features/streaming-reductions.md)
 already established bounded pairwise idioms and landed specific fixes. Its general summary
 feature remained deferred. Do not reopen that feature merely to implement this plan:
 first compare the best current deferred row/reduction-join spelling with the natural

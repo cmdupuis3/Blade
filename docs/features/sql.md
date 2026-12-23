@@ -625,7 +625,7 @@ pinned by the "Group Gather Elision" block in `tests/Test_Sqlish.fs`.
 ## 7c. `segments(A)`, `files(A)`, `ungroup` — structural groupings of a segmented axis
 
 A chunked dimension is a grouping of its axis whose keys are given by STRUCTURE
-rather than by values (docs/plans/structural/07). The surface is one type and
+rather than by values (the decisions: [chunked-data.md](chunked-data.md)). The surface is one type and
 three name-keyed forms:
 
 ```blade sketch
@@ -691,7 +691,7 @@ let tiles = group_by(T, segments(T))          // each tile one window read; with
   materialized array -- runs one block of the leading chunk edge at a time (a
   band of rows above rank 1), each streamed operand its own window; a halo map
   over `A`'s axis runs one segment at a time, reading each run plus the ghost
-  cells its reach demands (docs/plans/structural/07 §2.3). The traversal order is
+  cells its reach demands. The traversal order is
   the store's own. A fiber kernel over a streamed rank-2 variable keeps the older
   fiber path; a key grouping over a streamed variable keeps its refusal. Zarr
   today; the hooks exist for the other providers.
@@ -973,7 +973,7 @@ under the default `axes = 1` -- `reduce(method_for(A, B) <@> lambda(a, b) ->
 f(a, b), op[, init])` with two named rank-1 plain sources, no `where` clause on
 the map kernel, and a `(+)`/`(*)` section or a seeded fold -- is rewritten into
 an outer apply over `A` whose row kernel is the fused fold over `B`, so the
-|A| x |B| product is never materialized (docs/plans/structural/03, piece D;
+|A| x |B| product is never materialized ([streaming-reductions.md](streaming-reductions.md);
 `tests/corpus/loops/206` pins it bit-for-bit against the forced spelling). A
 named operand, a `where comm` map kernel, or three or more sources keep the
 materialized route.
