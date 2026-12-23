@@ -25,7 +25,7 @@ full array. A sum over an antisymmetric array is zero, as it should be.
 A build that must be reproducible ([fast-folds.md](fast-folds.md)) keeps the exact order of additions of
 the full array and still makes only one pass over the stored cells.
 
-Not every fold has a meaning that is safe to guess, so these are refused (BL3026), with `decompact` as the
+Not every fold has a meaning that is safe to guess, so these are refused (most as BL3026), with `decompact` as the
 way through:
 
 ```blade rejects
